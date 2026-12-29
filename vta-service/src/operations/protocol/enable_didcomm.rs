@@ -42,9 +42,13 @@ use crate::messaging::handshake::{
     HandshakeError, HandshakeOptions, ListenerProver, mediator_handshake,
 };
 use crate::messaging::registry::{MediatorBinding, RegistryError};
+use crate::operations::config::{
+    CONFIG_FILE_REFUSED, CONFIG_FILE_REFUSED_AFTER_PUBLISH, change_config, check_config_file,
+};
 use crate::operations::did_webvh::UpdateDidWebvhError;
 use crate::operations::protocol::document::{DocumentPatchError, with_didcomm_service};
 use crate::operations::protocol::preconditions::VtaDocBacking;
+use crate::operations::protocol::service_lifecycle::config_file_failure;
 use crate::operations::protocol::{OpContext, PROTOCOL_LOCK, ServiceOpDeps};
 use crate::store::KeyspaceHandle;
 
@@ -147,6 +151,12 @@ pub async fn enable_didcomm(
     let (vta_did, backing, current_doc) =
         read_preconditions(deps.config, deps.webvh_ks, deps.webs_ks).await?;
 
+    // Before the mediator or the DID document is touched: a config file that
+    // cannot take the change refuses the enable with nothing to undo.
+    check_config_file(deps.config).await.map_err(|e| {
+        EnableDidcommError::ConfigPersistence(config_file_failure(&e, CONFIG_FILE_REFUSED))
+    })?;
+
     // Step 1–5: handshake (with --force gating step 2–5). On failure
     // this returns before any LogEntry is published — atomicity
     // guarantee.
@@ -197,9 +207,11 @@ pub async fn enable_didcomm(
     //   * `messaging.mediator_did` / `mediator_url` to disk — that's operator
     //     config (the endpoint to register with), not runtime state, so it
     //     belongs in config.toml.
-    crate::operations::protocol::runtime_state::set_didcomm_enabled(deps.service_state_ks, true)
-        .await
-        .map_err(|e| EnableDidcommError::ConfigPersistence(format!("runtime state: {e}")))?;
+    //
+    // The file goes first. DIDComm switched on without a mediator would survive
+    // a restart; a mediator with DIDComm still off is only unused. Stopped after
+    // either step, DIDComm is off here while the document advertises it, and
+    // enabling again completes it.
     persist_didcomm_enabled(
         deps.config,
         &resolved.mediator_did,
@@ -207,6 +219,15 @@ pub async fn enable_didcomm(
         params.setup_acl,
     )
     .await?;
+    if let Err(e) =
+        crate::operations::protocol::runtime_state::set_didcomm_enabled(deps.service_state_ks, true)
+            .await
+    {
+        deps.config.write().await.services.didcomm = false;
+        return Err(EnableDidcommError::ConfigPersistence(format!(
+            "runtime state: {e}"
+        )));
+    }
 
     // Register the mediator as active. The caller (the route layer)
     // is responsible for opening the upstream listener if it isn't
@@ -269,8 +290,7 @@ async fn persist_didcomm_enabled(
     mediator_endpoint: &str,
     setup_acl: bool,
 ) -> Result<(), EnableDidcommError> {
-    let (contents, path) = {
-        let mut cfg = config.write().await;
+    change_config(config, |cfg| {
         cfg.services.didcomm = true;
         cfg.messaging = Some(MessagingConfig {
             mediator_url: mediator_endpoint.to_string(),
@@ -282,15 +302,15 @@ async fn persist_didcomm_enabled(
                 .as_ref()
                 .is_some_and(|m| m.drain_inbox_on_start),
         });
-        let contents = cfg
-            .to_runtime_toml()
-            .map_err(|e| EnableDidcommError::ConfigPersistence(e.to_string()))?;
-        let path = cfg.config_path.clone();
-        (contents, path)
-    };
-    std::fs::write(&path, contents)
-        .map_err(|e| EnableDidcommError::ConfigPersistence(e.to_string()))?;
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| {
+        EnableDidcommError::ConfigPersistence(config_file_failure(
+            &e,
+            CONFIG_FILE_REFUSED_AFTER_PUBLISH,
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -337,7 +357,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(name).unwrap();
         (dir, ks)
     }
@@ -430,13 +451,14 @@ mod tests {
         imported_ks: KeyspaceHandle,
         contexts_ks: KeyspaceHandle,
         webvh_ks: KeyspaceHandle,
+        plans_ks: KeyspaceHandle,
         webs_ks: KeyspaceHandle,
         audit: vta_audit::SharedAuditSink,
         snapshot_ks: KeyspaceHandle,
         service_state_ks: KeyspaceHandle,
         drains_ks: KeyspaceHandle,
         config: Arc<RwLock<AppConfig>>,
-        seed: Arc<dyn SeedStore>,
+        engine: crate::keys::engine::KeyEngine,
         resolver: DIDCacheClient,
         bridge: Arc<DIDCommBridge>,
         sink: SharedTelemetrySink,
@@ -452,6 +474,7 @@ mod tests {
             let (d3, contexts_ks) = empty_keyspace("contexts").await;
             let (d4, webvh_ks) = empty_keyspace("webvh").await;
             let (d_webs, webs_ks) = empty_keyspace("webs").await;
+            let (d_plans, plans_ks) = empty_keyspace("dids_plans").await;
             let (d5, audit_ks) = empty_keyspace("audit").await;
             let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks);
             let (d6, snapshot_ks) = empty_keyspace(snapshot::KEYSPACE_NAME).await;
@@ -469,18 +492,19 @@ mod tests {
             .await
             .unwrap();
             Self {
-                _dirs: vec![d1, d2, d3, d4, d_webs, d5, d6, d7, d8],
+                _dirs: vec![d1, d2, d3, d4, d_webs, d_plans, d5, d6, d7, d8],
                 keys_ks,
                 imported_ks,
                 contexts_ks,
                 webvh_ks,
+                plans_ks,
                 webs_ks,
                 audit,
                 snapshot_ks,
                 service_state_ks,
                 drains_ks,
                 config,
-                seed: dummy_seed_store(seed_dir),
+                engine: crate::keys::engine::KeyEngine::new(dummy_seed_store(seed_dir)),
                 resolver,
                 bridge,
                 sink,
@@ -496,13 +520,14 @@ mod tests {
                 imported_ks: &self.imported_ks,
                 contexts_ks: &self.contexts_ks,
                 webvh_ks: &self.webvh_ks,
+                plans_ks: &self.plans_ks,
                 webs_ks: &self.webs_ks,
                 webs_host: None,
                 audit: &self.audit,
                 snapshot_ks: &self.snapshot_ks,
                 service_state_ks: &self.service_state_ks,
                 drains_ks: &self.drains_ks,
-                seed_store: &*self.seed,
+                key_engine: &self.engine,
                 did_resolver: &self.resolver,
                 didcomm_bridge: &self.bridge,
                 telemetry: &self.sink,

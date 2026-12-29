@@ -23,17 +23,18 @@
 //! - `revoke` removes an invite by deleting its install-token row, and with it
 //!   the provisional entry an unclaimed wallet invitation wrote.
 
+use crate::clock;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::Serialize;
 use tracing::info;
 use uuid::Uuid;
 use vtc_audit::{AdminInviteData, AuditEvent};
 use vti_common::error::AppError;
 
-use crate::acl::{VtcAclEntry, VtcRole, get_acl_entry, store_acl_entry};
+use crate::acl::{VtcAclEntry, VtcRole, get_acl_entry};
 use crate::auth::session::now_epoch;
 use crate::error::TaskError;
 use crate::install::{
@@ -66,7 +67,9 @@ pub struct CreateInviteResponse {
     /// and code through separate channels.
     pub claim_code: String,
     /// Wall-clock expiry for the token.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub expires_at: SystemTime,
     /// `true` when the call also wrote the ACL entry; `false` when a wallet
     /// invitation's DID was already an admin (idempotent), and always for a
     /// passkey invitation, whose entry is written when it is claimed.
@@ -90,11 +93,15 @@ pub struct InviteSummary {
     /// `Issued` token expiry. `None` for `Consumed` rows (the
     /// state machine clears the timing data on transition).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub expires_at: Option<SystemTime>,
     /// `Consumed` rows record the wall-clock at which the
     /// ceremony succeeded.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub consumed_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub consumed_at: Option<SystemTime>,
 }
 
 /// `vtc/_shared/0.2/invite#InviteKind`: whether an invitation names the DID
@@ -296,7 +303,7 @@ pub(crate) async fn commit_invite(
             .await
             .map_err(|e| AppError::Internal(format!("claim-secret hash task failed: {e}")))??
     };
-    let expires_at = Utc::now() + ChronoDuration::seconds(ttl_seconds as i64);
+    let expires_at = SystemTime::now() + clock::seconds(ttl_seconds as i64);
 
     let (minted, kind, acl_entry_created) = match req.did.as_ref().map(|d| d.as_str()) {
         None => {
@@ -334,7 +341,10 @@ pub(crate) async fn commit_invite(
                 // since the check must not be overwritten by an unrestricted
                 // admin row — unless it is itself only provisional.
                 let mut floor = None;
-                if let Some(existing) = get_acl_entry(&state.acl_ks, did).await? {
+                let mut replacing = None;
+                if let Some((existing, bytes)) =
+                    crate::acl::get_acl_entry_with_bytes(&state.acl_ks, did).await?
+                {
                     if !replaceable_by_invite(state, &existing).await? {
                         return Err(AppError::Conflict(format!(
                             "did {did} gained an ACL entry while this invite was being \
@@ -344,6 +354,7 @@ pub(crate) async fn commit_invite(
                     }
                     // Never shorten another open invitation's entry.
                     floor = existing.expires_at;
+                    replacing = Some(bytes);
                 }
                 let label = req
                     .label
@@ -367,10 +378,12 @@ pub(crate) async fn commit_invite(
                         resource_grants: Vec::new(),
                         group_grants: Vec::new(),
                         label_set_by_subject: false,
+                        lineage: Default::default(),
                         suspension: None,
                     },
                     expires_at,
                     floor,
+                    replacing,
                 )
                 .await?;
                 true
@@ -436,7 +449,7 @@ pub(crate) async fn commit_invite(
 
 /// `vtc/admin/invites/list/0.2`.
 pub(crate) async fn list_invites(state: &AppState) -> Result<ListInvitesResponse, AppError> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut invites: Vec<InviteSummary> = state
         .install_store
         .list_tokens()
@@ -545,8 +558,9 @@ pub(crate) async fn write_provisional_entry(
     state: &AppState,
     jti: &Uuid,
     entry: VtcAclEntry,
-    invite_expires: DateTime<Utc>,
+    invite_expires: SystemTime,
     floor: Option<u64>,
+    replacing: Option<Vec<u8>>,
 ) -> Result<(), AppError> {
     crate::install::write_invite_entry(
         &state.acl_ks,
@@ -555,6 +569,7 @@ pub(crate) async fn write_provisional_entry(
         entry,
         invite_expires,
         floor,
+        replacing,
     )
     .await
 }
@@ -587,12 +602,18 @@ pub(crate) async fn confirm_invite_grant(state: &AppState, did: &str) -> Result<
     if grants.is_empty() {
         return Ok(());
     }
-    if let Some(mut entry) = get_acl_entry(&state.acl_ks, did).await?
-        && grants.iter().any(|(_, g)| g.is_unchanged(&entry))
-        && !entry.is_expired(now_epoch())
-    {
-        entry.expires_at = None;
-        store_acl_entry(&state.acl_ks, &entry).await?;
+    // Decided on the entry as stored when the write lands: rewritten since,
+    // it is left as it is.
+    let now = now_epoch();
+    let confirmed = crate::acl::modify_acl_entry(&state.acl_ks, did, |entry| {
+        if grants.iter().any(|(_, g)| g.is_unchanged(entry)) && !entry.is_expired(now) {
+            entry.expires_at = None;
+            return Ok(true);
+        }
+        Ok(false)
+    })
+    .await?;
+    if confirmed.is_some_and(|(_, c)| c) {
         crate::admin_actions::record_effect(state).await;
     }
     for (jti, _) in grants {
@@ -613,13 +634,38 @@ pub(crate) async fn withdraw_invite_grant(
         return Ok(None);
     };
     let _admin_set = crate::ceremony::lock_admin_set().await;
-    let Some(entry) = get_acl_entry(&state.acl_ks, &grant.did).await? else {
-        return Ok(None);
-    };
-    if !grant.is_unchanged(&entry) {
-        return Ok(None);
+    // Removed only while the row is still exactly the provisional entry
+    // checked here: rewritten meanwhile, it is re-read and left alone.
+    let mut retry = crate::acl::AclWriteRetry::privilege_reducing();
+    loop {
+        let Some((entry, bytes)) =
+            crate::acl::get_acl_entry_with_bytes(&state.acl_ks, &grant.did).await?
+        else {
+            return Ok(None);
+        };
+        if !grant.is_unchanged(&entry) {
+            return Ok(None);
+        }
+        // A departure: anything the invited administrator wrote meanwhile is
+        // suspended in the batch that removes the entry (VTI-ACL-075).
+        if crate::acl::departure::depart(
+            state,
+            crate::acl::departure::Departure::new(
+                &grant.did,
+                bytes,
+                crate::acl::departure::DepartureKind::Removal,
+                actor,
+            ),
+        )
+        .await?
+        .is_some()
+        {
+            break;
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(&grant.did));
+        }
     }
-    crate::acl::delete_acl_entry(&state.acl_ks, &grant.did).await?;
     crate::admin_actions::record_effect(state).await;
     drop(_admin_set);
     crate::routes::auth::revoke_sessions_for_did(&state.sessions_ks, &grant.did).await?;
@@ -645,7 +691,7 @@ pub(crate) async fn withdraw_invite_grant(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn summarise(jti: Uuid, state: InstallTokenState, now: DateTime<Utc>) -> InviteSummary {
+fn summarise(jti: Uuid, state: InstallTokenState, now: SystemTime) -> InviteSummary {
     match state {
         InstallTokenState::Issued {
             exp,

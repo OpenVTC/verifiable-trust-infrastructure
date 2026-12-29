@@ -24,6 +24,24 @@ fn looks_secret(member: &str) -> bool {
 /// Type URI prefix they appear under: `(prefix, member, why)`.
 const NOT_SECRET: &[(&str, &str, &str)] = &[
     (
+        "https://trusttasks.org/spec/hcp/grants/list/",
+        "code",
+        "a grant purpose's `code`, the purpose IRI (HCP 6.1.5), never a credential; a \
+         Context Client's token is only ever in its request",
+    ),
+    (
+        "https://trusttasks.org/spec/hcp/grants/read-own/",
+        "code",
+        "a grant purpose's `code`, the purpose IRI (HCP 6.1.5), never a credential; the \
+         client's access token is only ever in its request",
+    ),
+    (
+        "https://trusttasks.org/spec/vta/calendar/connectors/",
+        "code",
+        "a connector's `lastFault.code`, the class of the provider's last fault (`rateLimited`, \
+         `grantRevoked`), never an authorization code; that is only ever in a request",
+    ),
+    (
         "https://trusttasks.org/spec/vta/calendar/sync/",
         "code",
         "the refusal code a community answered a read with, never a credential",
@@ -184,4 +202,63 @@ fn no_recorded_response_carries_a_secret_member() {
          the member is not a secret — add it to `NOT_SECRET` with the reason:\n  {}",
         recorded_with_secret.join("\n  ")
     );
+}
+
+/// `hcp/export/0.1`'s *Repeated requests* section answers a re-delivered
+/// document with the original response, and a rebuilt export is not the
+/// original, so the export stays in the record (see
+/// [`super::records_response`]): encrypted, never backed up, gone with the
+/// acceptance window. Excluding it would break the specification, not harden
+/// the VTA.
+#[cfg(feature = "hcp")]
+#[test]
+fn the_export_is_kept_for_its_redelivery() {
+    assert!(
+        super::records_response(vta_sdk::trust_tasks::TASK_HCP_EXPORT_0_1),
+        "hcp/export/0.1 must answer a redelivery with its original response"
+    );
+}
+
+/// A chunk of an HCP transfer is part of the person's whole context
+/// (`hcp/transfer/get-chunk`, trust-tasks-tf #1486): never kept in the
+/// duplicate-execution record, so a hard delete has no copy there to strip.
+#[cfg(feature = "hcp")]
+#[test]
+fn an_hcp_chunk_is_never_recorded() {
+    assert!(
+        !super::records_response(vta_sdk::trust_tasks::TASK_HCP_TRANSFER_GET_CHUNK_0_1),
+        "hcp/transfer/get-chunk/0.1 discloses part of the person's context"
+    );
+}
+
+/// VTI-VOT-100, `vta/pcs/vote` *Retention*: no dispatched task that takes a ballot, or that takes
+/// or answers a ballot box's receipt for one, has its response kept, in the duplicate-execution record or, being keyed, in the idempotency cache.
+#[test]
+fn no_response_to_a_ballot_is_kept() {
+    let mut checked = 0usize;
+    for uri in super::dispatched_uris() {
+        let Some(schema) = schema_index::schema_for(uri) else {
+            continue;
+        };
+        let schema: Value = serde_json::from_str(schema).unwrap_or_else(|e| panic!("{uri}: {e}"));
+        let takes = |m: &str| schema["properties"].get(m).is_some();
+        if !takes("ballot")
+            && !(uri.contains("/vta/pcs/") && (takes("receipt") || takes("reveal")))
+            && !uri.contains("/vta/pcs/voter/receipts/")
+        {
+            continue;
+        }
+        checked += 1;
+        assert!(
+            super::carries_ballot(uri),
+            "{uri} carries a ballot or its receipt, which a schema error would quote in the log"
+        );
+        assert!(!super::records_response(uri), "{uri}'s response is kept");
+        assert_eq!(
+            vta_sdk::retry_safety::retry_safety(uri).map(|s| s.needs_key()),
+            Some(false),
+            "{uri} is keyed, so its response is cached"
+        );
+    }
+    assert!(checked >= 11, "found {checked} tasks that carry a ballot");
 }

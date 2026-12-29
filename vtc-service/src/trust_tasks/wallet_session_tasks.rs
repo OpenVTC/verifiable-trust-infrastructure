@@ -10,6 +10,7 @@
 //! [`crate::oid4vp::wallet`]; this module maps the wire to it.
 
 use serde_json::Value;
+use std::time::SystemTime;
 use trust_tasks_rs::TrustTask;
 use vti_specs::vtc::join_requests::wallet_session::{start::v0_1 as start, status::v0_1 as status};
 
@@ -50,7 +51,7 @@ pub(super) async fn handle_start(
         body.criterion.as_str(),
         body.request_id.as_deref().map(String::as_str),
         prefix.as_deref(),
-        chrono::Utc::now(),
+        SystemTime::now(),
     )
     .await;
     let started = match started {
@@ -67,7 +68,7 @@ pub(super) async fn handle_start(
         .wallet_uri(started.wallet_uri)
         .client_id(started.session.client_id.clone())
         .dcql_query(dcql_query)
-        .expires_at(started.session.expires_at)
+        .expires_at(vta_sdk::tt_time::stamp(started.session.expires_at))
         .try_into()
     {
         Ok(r) => r,
@@ -147,13 +148,15 @@ pub(super) async fn handle_status(
         Err(e) => return app_error_to_reject(&doc, &e),
     };
     // Consumer rule 1: unknown and somebody else's are the same answer.
-    let Some(s) = found.filter(|s| s.applicant_did == applicant_did) else {
+    // An event's door session (VTI-EVT-173) is no join session: read with
+    // `vtc/events/checkin/ticket-session/status`.
+    let Some(s) = found.filter(|s| s.door.is_none() && s.applicant_did == applicant_did) else {
         return not_found(&doc);
     };
 
     // A session past `expiresAt` reads as expired even before the sweeper has
     // closed it.
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
     let phase = if s.phase.is_open() && now >= s.expires_at {
         SessionPhase::Expired
     } else {
@@ -174,7 +177,7 @@ pub(super) async fn handle_status(
     let mut builder = status::Response::builder()
         .session_id(s.id.clone())
         .state(state_value)
-        .expires_at(s.expires_at);
+        .expires_at(vta_sdk::tt_time::stamp(s.expires_at));
     if let Some(request_id) = s.request_id {
         builder = builder.request_id(Some(
             request_id
@@ -209,7 +212,7 @@ pub(super) async fn handle_status(
                 .satisfied(evidence.satisfied)
                 .holder(evidence.holder.clone())
                 .credentials(credentials)
-                .held_until(s.held_until)
+                .held_until(s.held_until.map(vta_sdk::tt_time::stamp))
                 .try_into()
         });
         match evidence {

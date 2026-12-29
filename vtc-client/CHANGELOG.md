@@ -2,6 +2,397 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.76.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.75.0...vtc-client-v0.76.0) — 2026-12-27
+
+
+### Added
+
+- **vta-service**: Voters and trustees take part in voting/election/register/0.5 elections ([#3554](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3554))
+
+
+## [0.75.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.74.0...vtc-client-v0.75.0) — 2026-12-27
+
+
+### Fixed
+
+- **vtc-client**: Form the TSP relationship before a bundle identity sends over TSP ([#3489](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3489))
+
+* fix(vtc-client): form the TSP relationship before a bundle identity sends over TSP
+
+
+
+### Security
+
+- **vtc-client**: Verify the proof on every HTTPS reply ([#3488](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3488))
+
+## What and why
+
+  HTTPS replies were not verified before this change. `VtcClient` posted a signed Trust Task document to `{base}/trust-tasks` and believed whatever came back: a body with no proof, a proof by another DID, or a genuine answer to a different request was parsed and used. Anyone able to answer on the wire (a TLS-terminating proxy, a hostile or misdirected endpoint, a replay) could forge a community's answer, including the refusals the client reads as "not found" or "not supported". The DIDComm and TSP session paths were not affected: `VtaClient` already verifies the reply proof there. Until this lands, do not use VTC admission over HTTPS for a real community.
+
+  Every document posted over HTTPS now has its reply checked before it is read:
+
+  - a proof must be present (absent, null or empty is refused);
+  - every proof member must use `eddsa-jcs-2022`, `mldsa44-jcs-2024`, `mldsa65-jcs-2024` or `mldsa87-jcs-2024` (the four `vta-mobile-core`'s `REPLY_CRYPTOSUITES` accepts; which one a signer must carry for its posture stays the SDK's rule), purpose `authentication`, and a verification method belonging to the community DID the client was built with. This runs before any DID is resolved, so a server cannot make the client resolve a DID of its choosing;
+  - `threadId` must equal the id of the document sent (a genuine answer to another request is refused);
+  - the proof, or every member of a set, must verify against the key the method resolves to, via `vta_sdk::trust_task_proof::verify_trust_task_proof_value` (no new cryptography; the SDK's proof-set, key-purpose and post-quantum-posture rules apply), and the proven signer must be the community DID.
+
+  `eddsa-jcs-2022` alone and a hybrid set with ML-DSA-44, -65 or -87 are accepted. Everything else fails closed with the new `VtcError::UnverifiedReply { vtc_did, status, reason }`, `reason` being a `ReplyRefusal` (Unsigned, Malformed, UnsupportedSuite, WrongPurpose, WrongSigner, BadProof, KeyUnavailable, NotThisRequest, NotADocument). A 2xx reply, and any refusal that carries a proof, is held to the same rule, so a forged refusal cannot steer a fallback. A non-2xx reply with no proof (a proxy's 502 page, the VTC's own unsigned rate-limit `429` or `client_address` `403` / `400`, which it cannot sign before admission) is the new `VtcError::HttpStatus { status, body: UnsignedBody }`: the status is believed, and the body is kept for display only (escaped, bounded, no accessor), so no refusal reader (`task_error`, `step_up_request`, `is_unsupported_type`, cnm's `declared_code`) can take a code from it. `verify_https_reply` returns a verified type (`HttpsReply::Verified(VerifiedReply)` or `HttpsReply::NonDocumentFailure`), constructed nowhere else, and every HTTPS call site reads the answer's payload from it rather than re-parsing the text. `cnm storage`'s step-down from ML-KEM-1024 / X-Wing sealing to v1 X25519 now branches on the verified refusal document's `payload.code` (`task_error`), never on a substring of a body. The check is wired into every HTTPS call site: `post_document`, git-ns (its one-off signer comparison, on one path only, is replaced), elections, wallet sign-in `oob_post`, and the room posts.
+
+  New public API: `VtcError::UnverifiedReply`, `VtcError::HttpStatus` (with `UnsignedBody` and `VtcError::http_status()`), `ReplyRefusal`, `ACCEPTED_SUITES`, `VtcClient::with_reply_resolver` (default is the SDK's shared resolver), and, behind the `test-support` feature, `vtc_client::test_support::FakeVtc` (a community that signs replies; no production code uses it). `VtcError` and `ReplyRefusal` are `#[non_exhaustive]`.
+
+  Behaviour change for callers: a community that answers HTTPS without a proof is now refused. That includes a VTC that is not yet provisioned, which answers unsigned: it is now refused over HTTPS. In `room-host`, a mirror pull now needs the primary's DID and a primary that signs its answers (the primary already signs when it has an identity); a mirror configured with no `primary_did` refuses the pull with a message naming the setting, instead of checking against a placeholder DID.
+
+  Not covered, left for follow-ups: a room read refused `429` is retried on its status and `Retry-After` before the body is verified (`rooms/mod.rs`, `room_task` / `send_signed_room_document`); nothing in the body is read, the retry is bounded (5 attempts, at most 30 s each), and the final answer is verified as usual. Also the role the signing key holds (VTI-KEY-087/088; the SDK exposes it only for approvals), the `member/sign-in/config` GET (no proof exists on it) and the challenge-response in `connect()`. `VtaClient`'s own REST path does not check `threadId`; separate change.
+
+  Tests (fake community signs its replies): good Ed25519 accepted; good hybrid accepted; tampered body, signer by another DID, no proof, answer to another request, tampered ML-DSA-44 member, tampered Ed25519 member of a set, unsupported suite and wrong purpose each refused. Written first and run red against a stub (11 passed, 12 failed), then green: `vtc-client` 92 passed (95 with `--features tsp`); `vtc-service` live pairs (real VTC router, real client, 6 test files) 27 passed; `room-host` 114 + 5, `vtc-mcp` 62, `vta-cli-common` 306, `cnm-cli` 161, all passed after their fakes were made to sign. Doc tests pass. Clippy `--workspace --all-targets -D warnings` and `cargo fmt --check` are clean; the CI scripts pass.
+
+  Not run: `cargo nextest`, `cargo deny`, `machete`, `semver-checks`, shellcheck/actionlint, `check-branch-rules.py`, the whole-workspace test run. The `vti-oidc-provider` tests ran in CI's `Test (workspace)`.
+
+
+  ## Requirements
+
+  VTI-KEY-022 (key purpose binding), VTI-KEY-106 (replies signed with the authentication key). VTI-KEY-087/088 (role by level) not checked here, see above.
+
+  ## Backport
+
+  none for now; a maintainer should decide whether the supported releases need it, since it is a security fix.
+
+  ## Checklist
+
+  - [x] Targets `main` (or is a backport / `release-direct` PR into `release/<name>`)
+  - [x] No `version =` edits in any `Cargo.toml`
+  - [x] Tests cover the change; `cargo fmt` and `cargo clippy --all-targets -- -D warnings` are clean
+
+  ## Review fixes (maintainer)
+
+  - Merged `origin/main`; the `vti-oidc-provider` dev-dependency on `vtc-client` now says `0.74` like its normal one, so `cargo metadata --locked` resolves.
+  - `ACCEPTED_SUITES` is a `&[&str]` of the four suites above; tests sign Ed25519 + ML-DSA-65 and Ed25519 + ML-DSA-87 sets and both verify.
+  - `vtc_client::test_support::FakeVtc` now signs with `vta-signing` (no hand-rolled or second signing stack), and gains `hybrid_ml_dsa_65` / `hybrid_ml_dsa_87`; `seal` signs any JSON object.
+  - An unsigned `400 {"error":"unsupportedType"}` is never read as a code (now `HttpStatus`, see the second round below); tests in `vtc-client` and in `cnm-cli` (`storage`) show neither that body nor a plain-text `unsupportedType` steps the seal down, and the community's own signed `unsupportedType` still does.
+  - Typestate: `verify_https_reply` returns `HttpsReply`; `post_document`, `elections`, `git_ns`, `signin` (`oob_post`) and `rooms` read through `VerifiedReply`.
+
+
+  ## Review fixes, second round (maintainer)
+
+  - **The VTC's own throttle reads as a 429 again.** Its rate-limit body (and its `client_address` 403 / 400) is unsigned JSON, because the VTC refuses before admission. `verify_https_reply` now returns a non-2xx reply with no proof (not JSON, or JSON without a `proof`) as `HttpsReply::NonDocumentFailure`, which becomes the new `VtcError::HttpStatus { status, body: UnsignedBody }`. `UnsignedBody` has no accessor, and its `Display` is escaped and bounded to 200 characters, so `refusal_document` / `task_error` / `step_up_request` / `is_unsupported_type` never see it. A non-2xx reply that does carry a proof is still held to it (another signer, a bad proof or another request's answer is still `UnverifiedReply`). `VtcError::http_status()` gives either variant's status. cnm's rate-limit and super-admin messages, the vetting guidance, `vtc-mcp`'s `httpError` and health signal, and the OIDC provider's 403 classification read `HttpStatus` too. Tests: an unsigned 429 JSON body gives cnm's throttle message, and an unsigned 400 `{"error":"unsupportedType"}` still steps nothing down.
+  - **Parked is matched by type, not text.** `cnm rooms` decided "scheduled, exit 0" by checking whether the error text contained `sent for approval as action`. That text can come from a body someone else wrote, and the genuine case never reached it: `git_ns_send_signed` returned a `trust-task-next-step` payload as though it were the answer. git-ns now returns a verified next-step as `VtcError::Parked` over both HTTPS and a session. cnm's `explain` / `change` keep it typed, and `is_parked` downcasts to `VtcError::Parked`. `cnm storage credentials set` handles a parked set the same way and still exits 0. Tests: a signed next-step over HTTPS is `Parked`, and a failure whose text or body contains the phrase is not parked. Side effect: a parked `cnm git …` change now exits non-zero with "sent for approval as action …" instead of printing the next-step payload as a result.
+  - The wallet sign-in config GET (unsigned by design) returns a non-2xx as `HttpStatus`, not as `Http` with a parseable body.
+  - `ReplyRefusal`'s `UnsupportedSuite`, `WrongPurpose`, `WrongSigner` and `BadProof` show the reply-supplied string with `{:?}`, and every such string is cut to 200 characters when the refusal is built.
+  - `test_support` module docs: test-only, never enable in production, fixed public seeds.
+  - New `verify_https_reply`-level test: an unsigned 2xx JSON body is refused (`UnverifiedReply { reason: Unsigned }`).
+  - Room-host mirrors now require `primary_did` (`room-host/src/mirror.rs:156`). A mirror configured without it refuses to pull.
+
+
+
+## [0.74.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.73.0...vtc-client-v0.74.0) — 2026-12-26
+
+
+### Added
+
+- An optional OIDC provider for wallet sign-in (vti-oidc-provider) ([#3449](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3449))
+
+* docs(oidc): propose an optional OIDC provider for wallet sign-in
+
+  A design note and build plan for an optional sidecar that is an auth/oob relying party on one side and an ordinary OpenID Connect provider on the other, so an existing web app can offer wallet sign-in by configuration alone. Admission is an allow list of DIDs, closed by default; apps receive a pairwise subject and never a verified email.
+
+  The plan breaks the work into steps, each its own commit in this branch: shared-crate prerequisites (inbound cookies, the Ed25519 JWS algorithm name), the provider crate, safe identity linking, conformance, operations, back-channel logout and admission from VTC membership.
+
+
+
+## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.72.0...vtc-client-v0.73.0) — 2026-12-23
+
+
+### Added
+
+- **vtc-service**: Show administrators whether an election's ballot box is answering (vtc/elections/show/0.7, list/0.6, VTI-VOT-051) ([#3445](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3445))
+
+The community already watched each election's ballot box ([#3441](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3441)), but said so
+  only in its logs and the action list: the election itself read `registered` or
+  `voting` throughout. trust-tasks-tf #1649 adds the members that carry it, and
+  this serves them.
+
+  - Pins vtc/elections/show/0.7 and list/0.6; show/0.6 and list/0.5 stay served,
+    answered without them.
+  - show/0.7 carries `ballotBox` to a holder of vtc.elections.manage only
+    (`store::ballot_box_view`): when the box last answered, the outage it is in
+    (the registration's delivery while that is pending), when it said it holds
+    no such election, the last probe, and under `attention` the trouble
+    `store::box_trouble` finds — the same function the action list raises
+    `elections.ballotBox.review` from, so the two cannot disagree. Text members
+    are bounded to the schema.
+  - list/0.6 carries `ballotBoxAttention` per election, for the same callers.
+  - vtc-client moves to show/0.7 and list/0.6; cnm `elections show` prints the
+    ballot box and what to do, `elections list` flags the election; vtc-mcp's
+    workflow reads show/0.7.
+  - The console shows a Ballot box card on the election (with the remedy per
+    reason) and a warning in the list.
+
+
+
+## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.71.0...vtc-client-v0.72.0) — 2026-12-20
+
+
+## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.69.0...vtc-client-v0.71.0) — 2026-12-18
+
+
+### Build & CI
+
+- **deps**: Trust-tasks-rs 0.48, trust-tasks-build 0.5, messaging-sdk 0.58 and tdk 0.60 ([#3403](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3403))
+
+* build(deps)!: trust-tasks-rs 0.48, trust-tasks-build 0.5, messaging-sdk 0.58 and tdk 0.60
+
+  Move the workspace to the trust-tasks-rs 0.48 generation:
+
+  - affinidi-tdk 0.60 and affinidi-messaging-sdk 0.58
+  - trust-tasks-rs 0.48, with its siblings on the same generation:
+    trust-tasks-capability-client 0.48, trust-tasks-https 0.49,
+    trust-tasks-didcomm 0.50, trust-tasks-tsp 0.50 (trust-tasks-proof 0.50
+    follows through them)
+  - trust-tasks-build 0.5
+
+
+
+## [0.69.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.68.0...vtc-client-v0.69.0) — 2026-12-17
+
+
+## [0.68.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.67.0...vtc-client-v0.68.0) — 2026-12-17
+
+
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.66.0...vtc-client-v0.67.0) — 2026-12-16
+
+
+## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.65.0...vtc-client-v0.66.0) — 2026-12-15
+
+
+## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.64.0...vtc-client-v0.65.0) — 2026-12-14
+
+
+### Changed
+
+- Affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common ([#3282](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3282))
+
+* refactor!: affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common
+
+  Moves the did:webs stack to affinidi-did-webs 0.17 (affinidi-keri 0.11,
+  did-scid 0.8, affinidi-did-resolver-cache-sdk 0.11.1) and affinidi-vc 0.4,
+  and removes chrono from vta-sdk and vti-common, so a consumer of those two
+  (webvh-service, trust-registry) no longer needs the RUSTSEC-2026-0543 ignore
+  on VTI's account. Time is std `SystemTime` / `Duration` and the first-party
+  `affinidi-time` crate.
+
+  affinidi-tdk stays at 0.55: 0.56 changes only the optional did-webs / did-scid
+  dependencies VTI does not enable, and test-mediator 0.62 (a dev-dependency)
+  needs ^0.55, so 0.56 would put two affinidi-tdk copies in the graph. VTI takes
+  did-webs 0.17 directly; every crate above resolves to one copy, with no new
+  cargo-deny skip. deploy/nitro/enclave-proxy moves with it.
+
+  Wire formats are unchanged:
+  - Trust Task `issuedAt` / `expiresAt` and every `_secs` stamp keep whole
+    seconds with `Z`; serde timestamps keep chrono's form (`Z`, 0/3/6/9
+    fractional digits).
+  - Audit chain digests, checkpoint signatures, audit storage keys and the
+    audit-log `recordedAt` keep chrono's `to_rfc3339` form (`+00:00`), so
+    existing chains and checkpoints verify unchanged.
+  - Response bodies built with `json!` (chunked backup and HCP transfer,
+    room blob targets, website uploads, the MCP bridge's `retryAfter`) write
+    RFC 3339, never `SystemTime`'s own serde form.
+  - Expiry, freshness and window checks compare instants and refuse on
+    overflow (fail closed): card and statement windows, auth retry windows,
+    provisioning credential and request validity, the acceptance window,
+    presigned-URL reuse, idempotency grace.
+
+  Behaviour changes:
+  - Timestamps are parsed as strict RFC 3339: chrono's lenient forms (a space
+    for `T`) are refused. An HTTP-date `Retry-After` is read by a std parser
+    (IMF-fixdate and `+hhmm` offsets; RFC 850 and asctime forms are refused).
+  - A timestamp past year 9999 cannot be written: where a request states one,
+    it is refused (`BadIssuedAt`, `Validation`) instead of formatted as
+    `+10000-…`.
+  - `VtaError::Unavailable` / `RateLimited` and `TaskConsentError::Expired`
+    display their instant as RFC 3339 instead of chrono's `… UTC` form.
+  - provision/integration refuses a `vcValiditySeconds` that is not positive
+    rather than issuing an already-expired credential, and the VTA's
+    `--vc-validity-hours` refuses one that is not positive and finite.
+
+  Breaking API changes (vta-sdk, vti-common and the crates on them):
+  - Every `chrono::DateTime<Utc>` in a public type, field or signature is
+    `std::time::SystemTime`; every `chrono::Duration` is `std::time::Duration`.
+    This includes the SDK's wire and client types, `VtaError::Unavailable` /
+    `RateLimited` (`retry_after`), `TaskConsentError::Expired`,
+    `vetting::card::{MAX_CARD_VALIDITY, CLOCK_SKEW}`,
+    `vetting::max_statement_age` / `parse_iso8601_duration`,
+    `provision_integration::{DEFAULT_VALIDITY, VtaAuthorizationParams::with_validity}`,
+    `ProvisionRequestBuilder::validity`, `BootstrapRequest::sign`,
+    `verify_template_bootstrap`, vti-common's `trust_task::ACCEPTANCE_WINDOW`,
+    `AcceptanceWindow { max_age, clock_skew, expiry_horizon }`,
+    `acceptance::retain_until`, `IdempotencyStore::claim_retained`'s grace,
+    `blob_store` presigned requests, the telemetry filter and the backup
+    bundle records.
+  - `vta_sdk::tt_time`: `to_chrono`, `to_naive_date` and `to_rfc3339_date` are
+    gone; `to_timestamp` / `stamp` take `impl Into<SystemTime>`; new
+    `rfc3339_secs`, `stamp_secs`, `now_rfc3339_secs`, `rfc3339_offset`,
+    `now_rfc3339_offset`, `truncate_to_seconds` and `parse_http_date`.
+  - `vti_common::backup_transfer::sweeper::RETENTION_DURATION_HOURS` is `u64`.
+  - vta-sdk's `vetting` feature still pulls chrono through dtg-credentials 0.18,
+    whose API is chrono's; it is used only at that boundary. vti-common's
+    `policy` (regorus) and `blob-s3` / `blob-gcs` (object_store) features pull it
+    through those crates.
+  - vta-audit, vti-trust-task-server, vti-oob-server, vta-test-support and
+    vta-webvh drop chrono too. The other crates keep it internally and convert
+    at the SDK boundary.
+
+
+
+## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.63.0...vtc-client-v0.64.0) — 2026-12-13
+
+
+### Added
+
+- **git-ns**: Serve the git-ns/_shared 0.7 versions whose DIDs admit 4,096 characters ([#3260](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3260))
+
+* feat(git-ns)!: serve the git-ns/_shared 0.7 versions whose DIDs admit 4,096 characters
+
+
+
+## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.62.0...vtc-client-v0.63.0) — 2026-12-12
+
+
+### Added
+
+- **sealed-transfer**: Trust Tasks carry the post-quantum v2 recipient key ([#3184](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3184))
+
+* feat(sealed-transfer): Trust Tasks carry the post-quantum v2 recipient key
+
+  Pins provision/integration/0.4, vta/attestation/mnemonic-export/1.2,
+  keys/import-wrapping-key/0.2, keys/import/0.3 and
+  vtc/storage/credentials/recipient/0.2 from trustoverip/dtgwg-trust-tasks-tf#1518's
+  branch, and serves the VTA's four:
+
+  - provision/integration/0.4: the holder's VP carries kemKey (derived from its
+    seed), the VTA seals v2 to it, and the holder refuses a v1 bundle.
+  - vta/attestation/mnemonic-export/1.2: a kemKey is sealed v2 to.
+  - keys/import-wrapping-key/0.2: an X-Wing key pair is generated with every
+    wrapping key and held like its private half; every opener opens v1 or v2
+    by the armor's version, and clients seal v2 when kemKey is present.
+  - keys/import/0.3: served without privateKeyJwe; 0.1/0.2 and their JWE
+    opener stay until they are unpinned.
+
+
+
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.61.0...vtc-client-v0.62.0) — 2026-12-08
+
+
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.60.0...vtc-client-v0.61.0) — 2026-12-06
+
+
+## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.59.0...vtc-client-v0.60.0) — 2026-12-06
+
+
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.58.0...vtc-client-v0.59.0) — 2026-12-05
+
+
+### Added
+
+- **specs**: Pin the latest trust task versions ([#3024](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3024))
+
+Re-resolve every pin against https://trusttasks.org and pin the newer
+  versions of tasks VTI already speaks.
+
+  - Drafts changed in place, re-pinned: the auth/oob request, claim,
+    identify, prove, respond, grant and redeem versions served now,
+    auth/step-up/approve-request 0.5, push/register 0.2, rooms/keys/list
+    0.2 and rooms/records/put 0.1-0.5 (deprecation notes only), and
+    rooms/{epoch,keys}/chain 0.3, whose EpochFloorAuthority text adds the
+    notAhead check and states that its recipient and age are not checked.
+    The key holder already does all three (room_group::verify_floor_authority).
+  - Newly pinned beside the versions served: auth/oob claim 0.3, grant 0.4,
+    identify 0.2, prove 0.4, redeem 0.3, request 0.3 and respond 0.4 (device
+    enrolment, 4-digit match numbers); auth/step-up/approve-request 0.6;
+    push/register 0.3 (selfControl); rooms/records/put 0.6 (2 MiB request
+    documents); vta/did-templates/{create,get,list,update} 3.2 (keyRoles,
+    schemaVersion 3). None is served or sent yet; the versions still
+    served carry allow(deprecated) with the reason.
+  - vta-sdk: room_list asks rooms/keys/list 0.3, falling back to 0.2 at a
+    VTA without it, and answers the 0.3 response (readMarker under
+    includePersonal).
+  - vti-rooms holds an open record's members to put 0.6's schema, whose
+    members are 0.5's.
+
+  Not pinned: vta/webvh/dids/rotate-keys 2.0 and update 2.1, retired in the
+  registry in favour of vta/dids/keys/rotate and vta/dids/update.
+
+
+
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.57.0...vtc-client-v0.58.0) — 2026-12-04
+
+
+## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.56.0...vtc-client-v0.57.0) — 2026-12-03
+
+
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.55.0...vtc-client-v0.56.0) — 2026-12-02
+
+
+### Security
+
+- **rooms**: Raise an epoch floor only on the room admin's prune ([#2994](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2994))
+
+A floor makes a member's key holder discard keys for good, and until now it
+  was raised on a bare number: relayed by the member's client on
+  rooms/keys/chain/0.2, or served by whichever host the caller named on backfill
+  and catch-up. Nothing maps a room to its host, so a host's number is not the
+  room's decision (trust-tasks-tf #1477, EpochFloorAuthority).
+
+  Hosts keep each prune request exactly as received and serve it as
+  epochFloorAuthority on rooms/epoch/chain/0.3 (vti_rooms_host::dispatch_received).
+  The VTA raises its floor only on a verified authority: a prune of this room,
+  its proof made by its issuer, a chain from the room conferring admin at its
+  issuedAt, not withdrawn (vti_rooms_dtg::floor, room_group::verified_floor).
+  rooms/keys/chain/0.3 and rooms/keys/backfill/0.3 are served; 0.2 keeps rungs
+  and raises no floor; #2947's cap is removed; backfill and catch-up fetch with
+  epoch/chain 0.3, falling back to 0.2.
+
+
+
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.54.0...vtc-client-v0.55.0) — 2026-12-02
+
+
+## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.53.0...vtc-client-v0.54.0) — 2026-12-01
+
+
+## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.52.0...vtc-client-v0.53.0) — 2026-12-01
+
+
+### Added
+
+- **vtc**: Event attachments and event boards (VTI-EVT-240 – 245, 250 – 251) ([#2872](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2872))
+
+Phase 6, first part. An event's hosts attach things to it with
+  vtc/events/attachments/{add,remove,list}/0.1:
+
+  - room: a community room bound to the event's roster. The group-binding
+    reconciler reads it as a binding of group `event:<eventId>`, covering the
+    event's active member registrants going (and maybe, with goingAndMaybe) on
+    a visible roster: offered admission, the attachment recorded as the
+    admission's source, a withdrawal owing the removal of an admission nothing
+    else covers (VTI-EVT-240 – 242, VTI-DIR-090 – 093). It stands for
+    `[events] room_retention_days` (default 90) after the event ends.
+  - optInRoom: on a hidden roster, with its disclosure (VTI-EVT-244). Nobody
+    is admitted: no task for a registrant's own request to enter is pinned.
+  - board (whose audience is the event), election (a link, VTI-EVT-245),
+    material (answered only to hosts and registrants going, VTI-EVT-243).
+
+  vtc/boards/{create,update,show,list} 0.2 are pinned and served beside 0.1:
+  a board's audience may be an event — its registrants going and its hosts,
+  read live (VTI-EVT-250). Under 0.1 such a board does not exist. An idea's
+  election on it is enfranchised by roll rule `listed`. On a hidden roster
+  authors are shown only to hosts and the author; on an anonymous one to
+  nobody, and the board takes no post (VTI-EVT-251). vtc-client and the admin
+  UI stay on boards 0.1 deliberately (allow(deprecated)).
+
+  Also fixes board_wire writing `timetable: null` into a board without one.
+
+
+
 ## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.51.0...vtc-client-v0.52.0) — 2026-11-28
 
 

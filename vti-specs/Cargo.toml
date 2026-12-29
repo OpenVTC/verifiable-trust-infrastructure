@@ -2,7 +2,7 @@
 name = "vti-specs"
 description = "VTI's generated Trust Task wire types, one module per spec family, and a Type URI index over exactly the versions VTI pins"
 readme = "README.md"
-version = "0.20.0"
+version = "0.39.0"
 edition.workspace = true
 # Published, because `vta-sdk` is and re-exports this crate as `vta_sdk::specs`.
 publish.workspace = true
@@ -11,14 +11,31 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# One feature per generated crate. A family compiles one large unit — rustc
+# peaks at about 8.5 GB on `vti-specs-vtc`, 6.5 GB on `vti-specs-core` and
+# 6 GB on `vti-specs-vta` — so a consumer that speaks only some of them turns
+# the default off and names those. The default keeps every family, which is
+# what this crate always was. `schema_index` covers exactly the families that
+# are on: a Type URI from a family that is off is not pinned by that build.
+[features]
+default = ["core", "vta", "vtc", "vtn", "hcp", "rooms"]
+core = ["dep:vti-specs-core"]
+vta = ["dep:vti-specs-vta"]
+vtc = ["dep:vti-specs-vtc"]
+vtn = ["dep:vti-specs-vtn"]
+hcp = ["dep:vti-specs-hcp"]
+rooms = ["dep:vti-specs-rooms"]
+
 [dependencies]
 trust-tasks-rs = { workspace = true }
-vti-specs-core = { path = "../vti-specs-core", version = "0.8" }
-vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.12" }
-vti-specs-vta = { path = "../vti-specs-vta", version = "0.14" }
-vti-specs-vtc = { path = "../vti-specs-vtc", version = "0.11" }
-vti-specs-vtn = { path = "../vti-specs-vtn", version = "0.5" }
-vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.1" }
+vti-specs-core = { path = "../vti-specs-core", version = "0.20", optional = true }
+# 0.17.1: `rooms/owner/retire/0.1` (#3406), which vta-sdk 0.115.1 calls. A
+# `0.17` floor let a published build resolve 0.17.0 and fail to compile.
+vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.17.1", optional = true }
+vti-specs-vta = { path = "../vti-specs-vta", version = "0.28", optional = true }
+vti-specs-vtc = { path = "../vti-specs-vtc", version = "0.19", optional = true }
+vti-specs-vtn = { path = "../vti-specs-vtn", version = "0.8", optional = true }
+vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.8", optional = true }
 
 [lints]
 workspace = true

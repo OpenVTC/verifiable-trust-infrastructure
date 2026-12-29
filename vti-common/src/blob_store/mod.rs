@@ -196,7 +196,7 @@ pub enum Deletion {
     Deleted,
     /// The store keeps it until a time it controls (a lease that is not
     /// renewed); it is unreadable to members once the room's keys are pruned.
-    Lapses { at: chrono::DateTime<chrono::Utc> },
+    Lapses { at: std::time::SystemTime },
     /// The store cannot delete.
     Unsupported,
 }
@@ -221,7 +221,7 @@ pub struct PresignedRequest {
     pub url: String,
     /// Headers the request must carry for its signature to verify.
     pub headers: std::collections::BTreeMap<String, String>,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: std::time::SystemTime,
 }
 
 impl std::fmt::Debug for PresignedRequest {

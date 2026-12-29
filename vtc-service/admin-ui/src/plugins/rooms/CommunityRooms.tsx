@@ -36,7 +36,7 @@ import {
   AUTHORITY_WARN_DAYS,
   COMMUNITY_ROOMS_LIST_KEY,
   MAX_DESCRIPTION,
-  REPLIES_AND_REACTIONS,
+  createRecordMembers,
   createCommunityRoom,
   daysUntil,
   fetchCommunityRooms,
@@ -58,7 +58,7 @@ import { useCan } from "@/lib/viewer";
 import type { CommunityRoom, CommunityRoomCreatePayload, SignalDelay } from "@/lib/wire-types";
 
 import { RefusalCard, VtaFixCommands } from "./CommunityRefusal";
-import { LifecyclePill, RepliesChoice, RoomStateChip, SignalDelayChoice, TIER_BLURB, communityRoomPath } from "./shared";
+import { LifecyclePill, NamesChoice, RepliesChoice, RoomStateChip, SignalDelayChoice, TIER_BLURB, communityRoomPath } from "./shared";
 
 /** The query key of the owner's reads, which a live `communityRooms` hint
  *  invalidates. Under `["rooms"]`, which a live `rooms` hint invalidates. */
@@ -353,6 +353,7 @@ function NewCommunityRoom({ onDone }: { onDone: () => void }) {
   const [signalDelay, setSignalDelay] = useState<SignalDelay>("randomised");
   // On for a new room: the request still says so explicitly (`create/0.6`).
   const [replies, setReplies] = useState(true);
+  const [names, setNames] = useState(true);
   const [reason, setReason] = useState("");
 
   // Where the room's files go: only a holder of the host's authority can list
@@ -371,6 +372,7 @@ function NewCommunityRoom({ onDone }: { onDone: () => void }) {
 
   const create = useMutation({
     mutationFn: () => {
+      const recordMembers = createRecordMembers(replies, names);
       const payload: CommunityRoomCreatePayload = {
         label: label.trim(),
         visibility,
@@ -381,7 +383,7 @@ function NewCommunityRoom({ onDone }: { onDone: () => void }) {
         ...(days !== undefined ? { retentionDays: days } : {}),
         ...(storageConfig ? { storageConfig } : {}),
         ...(signalDelay !== "randomised" ? { signalDelay } : {}),
-        ...(replies ? { recordMembers: [...REPLIES_AND_REACTIONS] } : {}),
+        ...(recordMembers ? { recordMembers } : {}),
       };
       return createCommunityRoom(payload, gestureFromConfirm(confirm));
     },
@@ -507,6 +509,7 @@ function NewCommunityRoom({ onDone }: { onDone: () => void }) {
         )}
         <SignalDelayChoice name="community-room-signal-delay" value={signalDelay} onChange={setSignalDelay} />
         <RepliesChoice checked={replies} onChange={setReplies} />
+        <NamesChoice checked={names} onChange={setNames} />
         <Field label="Reason" hint="Recorded in the audit trail.">
           <input required maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} />
         </Field>

@@ -23,12 +23,12 @@ pub mod plan;
 mod test_web;
 pub mod wot;
 
-use chrono::{DateTime, Utc};
 use clap::{Subcommand, ValueEnum};
 use ratatui::layout::Constraint;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, Cell, Row, Table};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_cli_common::display::did_cell;
 use vta_cli_common::duration::{humanize_duration, parse_duration_secs};
 use vta_cli_common::render::{
@@ -37,6 +37,7 @@ use vta_cli_common::render::{
 };
 use vtc_client::join_requests::manifest::v0_4::{
     CommunityBranding, CommunityBrandingAccentColor, CommunityBrandingDisplayName,
+    CommunityBrandingLogoUrl,
 };
 use vtc_client::vetting::vetters::grant::v0_1 as grant_wire;
 use vtc_client::vetting::{
@@ -409,7 +410,7 @@ async fn cmd_vetters_list(vtc: &VtcClient) -> CliResult {
         );
         return Ok(());
     }
-    let now = Utc::now();
+    let now = affinidi_time::now();
     if is_full_display() {
         print_full_list_title("Vetter grants", list.vetters.len());
         for row in &list.vetters {
@@ -533,8 +534,8 @@ async fn cmd_vetters_grant(vtc: &VtcClient, member_did: &str, validity: Option<&
     println!("  Credential:   {}", grant.credential_id.as_str());
     println!(
         "  Valid:        {} → {}",
-        date(grant.valid_from),
-        date(grant.valid_until)
+        date(grant.valid_from.system_time()),
+        date(grant.valid_until.system_time())
     );
     println!(
         "  {DIM}Withdraw it with `{} vetting vetters revoke {}`.{RESET}",
@@ -657,7 +658,7 @@ fn print_auto_grant(status: &AutoGrantStatus) -> CliResult {
     match &status.last_sweep {
         Some(sweep) => println!(
             "  Last sweep:     {} — {} granted, {} revoked, {} errors",
-            sweep.ran_at.to_rfc3339(),
+            rfc3339_offset(sweep.ran_at),
             sweep.granted,
             sweep.revoked,
             sweep.errors
@@ -769,8 +770,11 @@ fn merged_branding(
                 .map_err(|e| format!("--accent-color must be #rrggbb: {e}"))?,
         );
     }
-    if change.logo_url.is_some() {
-        current.logo_url = change.logo_url;
+    if let Some(url) = change.logo_url {
+        current.logo_url = Some(
+            CommunityBrandingLogoUrl::try_from(url)
+                .map_err(|e| format!("--logo-url is not a valid URL: {e}"))?,
+        );
     }
     Ok(current)
 }
@@ -790,7 +794,10 @@ fn print_branding(branding: &CommunityBranding) -> CliResult {
         "  Accent colour: {}",
         show(branding.accent_color.as_ref().map(|v| v.as_str()))
     );
-    println!("  Logo URL:      {}", show(branding.logo_url.as_deref()));
+    println!(
+        "  Logo URL:      {}",
+        show(branding.logo_url.as_ref().map(|v| v.as_str()))
+    );
     if branding.display_name.is_none()
         && branding.accent_color.is_none()
         && branding.logo_url.is_none()
@@ -825,7 +832,7 @@ async fn cmd_revocations(vtc: &VtcClient) -> CliResult {
         print_full_list_title("Statement withdrawals", notices.len());
         for n in &notices {
             print_full_entry(&[
-                ("Recorded", &n.recorded_at.to_rfc3339()),
+                ("Recorded", &rfc3339_offset(n.recorded_at)),
                 ("Vetter", &n.issuer),
                 ("Statement", &n.statement_id),
                 ("Digest", &n.statement_digest_multibase),
@@ -940,11 +947,13 @@ impl Op<'_> {
 fn guidance(err: VtcError, op: Op<'_>) -> Box<dyn std::error::Error> {
     let bin = bin_name();
     let message = match err {
-        VtcError::Http { status: 401, .. } => "the VTC refused this command's token (401). It \
+        VtcError::Http { status: 401, .. } | VtcError::HttpStatus { status: 401, .. } => {
+            "the VTC refused this command's token (401). It \
              was minted moments ago, so the VTC has likely revoked the session or changed its \
              signing key; re-run the command."
-            .to_string(),
-        VtcError::Http { status: 403, .. } => format!(
+                .to_string()
+        }
+        VtcError::Http { status: 403, .. } | VtcError::HttpStatus { status: 403, .. } => format!(
             "this identity is not a community admin (403); vetting administration is admin-only.\n\
              `{bin} auth status` shows the DID it authenticates as (Client DID). Give it an admin \
              entry in the VTC's ACL. On the VTC host, with the daemon stopped:\n  \
@@ -993,6 +1002,10 @@ fn guidance(err: VtcError, op: Op<'_>) -> Box<dyn std::error::Error> {
                 ),
                 (_, _) => format!("the VTC answered HTTP {status}: {detail}"),
             }
+        }
+        // An unsigned refusal: the status is believed, the body only shown.
+        VtcError::HttpStatus { status, body } => {
+            format!("the VTC answered HTTP {status} (unsigned): {body}")
         }
         VtcError::Transport(e) => format!(
             "could not reach the VTC: {e}.\nCheck the community is up and its URL resolves with \
@@ -1043,7 +1056,7 @@ fn parse_grant_validity(flag: &str, value: &str) -> CliResult<u64> {
     Ok(secs)
 }
 
-fn grant_status(row: &VetterGrantRow, now: DateTime<Utc>) -> &'static str {
+fn grant_status(row: &VetterGrantRow, now: SystemTime) -> &'static str {
     if row.revoked {
         "revoked"
     } else if row.live {
@@ -1079,8 +1092,15 @@ fn profile_label(row: &VetterGrantRow) -> String {
     parts.join(" · ")
 }
 
-fn date(at: DateTime<Utc>) -> String {
-    at.format("%Y-%m-%d").to_string()
+/// The UTC day of `at`, `YYYY-MM-DD` (chrono's `format("%Y-%m-%d")`).
+fn date(at: SystemTime) -> String {
+    vta_sdk::tt_time::utc_date(at).unwrap_or_else(|_| format!("{at:?}"))
+}
+
+/// `at` as chrono's `to_rfc3339()` wrote it: `+00:00`, as many fractional
+/// digits as needed.
+fn rfc3339_offset(at: SystemTime) -> String {
+    vta_sdk::tt_time::rfc3339_offset(at).unwrap_or_else(|_| format!("{at:?}"))
 }
 
 fn join_or_dash(items: &[String]) -> String {
@@ -1110,6 +1130,16 @@ fn height(rows: usize) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The day and the last-sweep instant print as chrono printed them.
+    #[test]
+    fn dates_and_sweep_times_print_as_chrono_printed_them() {
+        let at = affinidi_time::parse_rfc3339("2026-12-13T23:59:59.25Z").unwrap();
+        assert_eq!(date(at), "2026-12-13");
+        assert_eq!(rfc3339_offset(at), "2026-12-13T23:59:59.250+00:00");
+        let whole = affinidi_time::parse_rfc3339("2026-12-13T05:00:00Z").unwrap();
+        assert_eq!(rfc3339_offset(whole), "2026-12-13T05:00:00+00:00");
+    }
 
     #[test]
     fn grant_validity_is_bounded_with_a_suggestion() {

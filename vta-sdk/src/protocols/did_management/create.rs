@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// How the `<path>` segment of a server-managed `did:webvh` is chosen.
@@ -281,7 +280,9 @@ pub struct CreateDidWebvhResultBody {
     #[serde(alias = "pre_rotation_key_count")]
     pub pre_rotation_key_count: u32,
     #[serde(alias = "created_at")]
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub created_at: std::time::SystemTime,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

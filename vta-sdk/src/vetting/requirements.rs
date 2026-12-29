@@ -18,7 +18,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::{VettingError, digest};
@@ -107,7 +106,7 @@ pub struct StatementFacts {
     /// Identity commitment.
     pub identity_commitment: String,
     /// `validFrom`.
-    pub valid_from: DateTime<Utc>,
+    pub valid_from: std::time::SystemTime,
     /// The statement's community is the one evaluating.
     pub community_matches: bool,
     /// The vetter is eligible (held the role at issuance and still does, as
@@ -243,7 +242,7 @@ fn saturating_u32(n: u64) -> u32 {
 pub fn evaluate(
     requirements: &VettingRequirements,
     statements: &[StatementFacts],
-    now: DateTime<Utc>,
+    now: std::time::SystemTime,
 ) -> Evaluation {
     let max_age_declared = requirements.max_statement_age.is_some();
     let max_age = max_statement_age(requirements);
@@ -294,7 +293,10 @@ pub fn evaluate(
             }
         }
         let too_old = match max_age {
-            Some(age) => now - s.valid_from > age,
+            // A statement dated after `now` has no age yet.
+            Some(age) => now
+                .duration_since(s.valid_from)
+                .is_ok_and(|held| held > age),
             None => max_age_declared,
         };
         if too_old {
@@ -365,7 +367,6 @@ pub fn evaluate(
 mod tests {
     use super::*;
     use crate::protocols::vetting::VETTED_PREDICATE;
-    use chrono::Duration;
     use serde_json::json;
 
     /// Republishing how hidden vetting runs — a new drip rate, a new live
@@ -443,7 +444,8 @@ mod tests {
             document_classes: vec!["passport".into()],
             declared_relationship: VettingRelationship::None,
             identity_commitment: "zSame".into(),
-            valid_from: Utc::now() - Duration::days(age_days),
+            valid_from: affinidi_time::now()
+                - std::time::Duration::from_secs(86_400 * age_days.unsigned_abs()),
             community_matches: true,
             eligible: true,
             revoked: false,
@@ -458,7 +460,7 @@ mod tests {
                 fact("s1", "carol", VettingMethod::Video, 10),
                 fact("s2", "dave", VettingMethod::InPerson, 3),
             ],
-            Utc::now(),
+            affinidi_time::now(),
         );
         assert_eq!(e.distinct_vetters(), 2);
         assert!(e.satisfied(), "{e:?}");
@@ -472,7 +474,7 @@ mod tests {
                 fact("old", "carol", VettingMethod::InPerson, 30),
                 fact("new", "carol", VettingMethod::InPerson, 1),
             ],
-            Utc::now(),
+            affinidi_time::now(),
         );
         assert_eq!(
             e.counted,
@@ -491,7 +493,7 @@ mod tests {
                 fact("s1", "carol", VettingMethod::Video, 1),
                 fact("s2", "dave", VettingMethod::Video, 1),
             ],
-            Utc::now(),
+            affinidi_time::now(),
         );
         assert_eq!(e.needs, vec![Need::Method(VettingMethod::InPerson, 1)]);
         assert_eq!(e.needs[0].to_wire(), "vetting:method:inPerson:1");
@@ -515,7 +517,7 @@ mod tests {
             .collect(),
         );
         for _ in 0..8 {
-            let e = evaluate(&req, &[], Utc::now());
+            let e = evaluate(&req, &[], affinidi_time::now());
             assert_eq!(
                 e.needs,
                 vec![
@@ -543,7 +545,7 @@ mod tests {
         let e = evaluate(
             &requirements(),
             &[ineligible, revoked, stale, foreign, unverified],
-            Utc::now(),
+            affinidi_time::now(),
         );
         assert!(e.counted.is_empty());
         let codes: BTreeSet<&str> = e
@@ -569,7 +571,7 @@ mod tests {
         let e = evaluate(
             &requirements(),
             &[fact("s1", "carol", VettingMethod::Video, 1), family],
-            Utc::now(),
+            affinidi_time::now(),
         );
         assert!(e.needs.is_empty());
         assert!(!e.independence_ok);
@@ -583,7 +585,7 @@ mod tests {
         let e = evaluate(
             &requirements(),
             &[fact("s1", "carol", VettingMethod::Video, 1), other],
-            Utc::now(),
+            affinidi_time::now(),
         );
         assert!(!e.commitments_consistent);
         assert!(!e.satisfied());
@@ -596,12 +598,16 @@ mod tests {
         let mut odd = fact("s2", "dave", VettingMethod::InPerson, 1);
         odd.document_classes = vec!["libraryCard".into()];
 
-        let e = evaluate(&requirements(), &[known.clone(), odd.clone()], Utc::now());
+        let e = evaluate(
+            &requirements(),
+            &[known.clone(), odd.clone()],
+            affinidi_time::now(),
+        );
         assert!(e.satisfied(), "each vetter decides (D16): {e:?}");
 
         let mut floored = requirements();
         floored.accepted_document_classes = Some(vec!["passport".try_into().unwrap()]);
-        let e = evaluate(&floored, &[known, odd], Utc::now());
+        let e = evaluate(&floored, &[known, odd], affinidi_time::now());
         assert_eq!(
             e.counted,
             vec!["s1".to_string()],
@@ -616,7 +622,7 @@ mod tests {
         let e = evaluate(
             &req,
             &[fact("s1", "carol", VettingMethod::InPerson, 0)],
-            Utc::now(),
+            affinidi_time::now(),
         );
         assert!(e.counted.is_empty());
     }

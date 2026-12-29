@@ -70,6 +70,33 @@ fn body(value: impl serde::Serialize) -> Result<Value, VtaError> {
         .map_err(|e| VtaError::Validation(format!("encode persona payload: {e}")))
 }
 
+impl VtaClient {
+    /// Dispatch at `newest`, or at `earlier` to a VTA that does not serve
+    /// `newest` (it answers `UnsupportedTaskType`). For the persona tasks
+    /// trust-tasks-tf #1552 widened: the newer version admits a DID of up to
+    /// 4,096 characters (an ML-DSA `did:key`) and is otherwise the same task,
+    /// request and response, so the older one is the same call with the
+    /// narrower bound. A DID only the newer version can carry is refused by
+    /// the older one, never truncated.
+    async fn dispatch_newest_or(
+        &self,
+        newest: &str,
+        earlier: &str,
+        payload: Value,
+    ) -> Result<Value, VtaError> {
+        match self
+            .dispatch_trust_task(newest, payload.clone(), PERSONA_TT_TIMEOUT)
+            .await
+        {
+            Err(VtaError::UnsupportedTaskType { .. }) => {
+                self.dispatch_trust_task(earlier, payload, PERSONA_TT_TIMEOUT)
+                    .await
+            }
+            other => other,
+        }
+    }
+}
+
 /// Read a response into its generated type.
 ///
 /// The older methods on this slice return `Value`, because they predate the
@@ -285,8 +312,9 @@ impl VtaClient {
     // Profiles — holder-scoped
     // -----------------------------------------------------------------------
 
-    /// `persona/profile/compose/1.1` — compose a face for one context where it
-    /// is asked for, local by default, and optionally wear it there.
+    /// `persona/profile/compose/1.2` (or 1.1 from a VTA that predates it) —
+    /// compose a face for one context where it is asked for, local by
+    /// default, and optionally wear it there.
     ///
     /// Takes the generated payload: a claim is either typed now
     /// (`NewClaim`, `share: local` unless the holder chose to pool it) or an
@@ -294,14 +322,29 @@ impl VtaClient {
     /// in `scope`.
     pub async fn persona_profile_compose(
         &self,
-        payload: &vti_specs::persona::profile::compose::v1_1::Payload,
-    ) -> Result<vti_specs::persona::profile::compose::v1_1::Response, VtaError> {
-        self.rpc_tt(
-            trust_tasks::TASK_PERSONA_PROFILE_COMPOSE_1_1,
-            body(payload)?,
-            PERSONA_TT_TIMEOUT,
-        )
-        .await
+        payload: &vti_specs::persona::profile::compose::v1_2::Payload,
+    ) -> Result<vti_specs::persona::profile::compose::v1_2::Response, VtaError> {
+        let payload = body(payload)?;
+        // 1.2 only widens `personaDid` to 4,096 characters; a 1.1 response is
+        // a 1.2 one, so a VTA that predates 1.2 is asked 1.1.
+        match self
+            .rpc_tt(
+                trust_tasks::TASK_PERSONA_PROFILE_COMPOSE_1_2,
+                payload.clone(),
+                PERSONA_TT_TIMEOUT,
+            )
+            .await
+        {
+            Err(VtaError::UnsupportedTaskType { .. }) => {
+                self.rpc_tt(
+                    trust_tasks::TASK_PERSONA_PROFILE_COMPOSE_1_1,
+                    payload,
+                    PERSONA_TT_TIMEOUT,
+                )
+                .await
+            }
+            other => other,
+        }
     }
 
     /// `persona/profile/put/1.1` — create or update an agent-scoped profile.
@@ -506,7 +549,7 @@ impl VtaClient {
     // Bindings — context-scoped
     // -----------------------------------------------------------------------
 
-    /// `persona/binding/set/1.0` — assign a profile to a persona DID in one
+    /// `persona/binding/set/1.1` (or `1.0` from a VTA that predates it) — assign a profile to a persona DID in one
     /// context.
     ///
     /// The push across the boundary. The profile is resolved above the context
@@ -533,15 +576,15 @@ impl VtaClient {
             expected_version,
             ext: None,
         })?;
-        self.dispatch_trust_task(
+        self.dispatch_newest_or(
+            trust_tasks::TASK_PERSONA_BINDING_SET_1_1,
             trust_tasks::TASK_PERSONA_BINDING_SET_1_0,
             payload,
-            PERSONA_TT_TIMEOUT,
         )
         .await
     }
 
-    /// `persona/binding/get/1.0` — what one persona DID presents in one
+    /// `persona/binding/get/1.1` (or `1.0` from a VTA that predates it) — what one persona DID presents in one
     /// context.
     pub async fn persona_binding_get(
         &self,
@@ -553,10 +596,10 @@ impl VtaClient {
             persona_did: persona_did.to_string(),
             ext: None,
         })?;
-        self.dispatch_trust_task(
+        self.dispatch_newest_or(
+            trust_tasks::TASK_PERSONA_BINDING_GET_1_1,
             trust_tasks::TASK_PERSONA_BINDING_GET_1_0,
             payload,
-            PERSONA_TT_TIMEOUT,
         )
         .await
     }
@@ -586,7 +629,7 @@ impl VtaClient {
     // Contacts — context-scoped
     // -----------------------------------------------------------------------
 
-    /// `persona/contact/put/1.2` — record what a peer disclosed.
+    /// `persona/contact/put/1.3` (or `1.2` from a VTA that predates it) — record what a peer disclosed.
     ///
     /// Writes a new revision rather than overwriting: the previous one is
     /// retained while anything still references it, so "what did they tell me
@@ -609,10 +652,10 @@ impl VtaClient {
             notes: notes.map(str::to_string),
             ext: None,
         })?;
-        self.dispatch_trust_task(
+        self.dispatch_newest_or(
+            trust_tasks::TASK_PERSONA_CONTACT_PUT_1_3,
             trust_tasks::TASK_PERSONA_CONTACT_PUT_1_2,
             payload,
-            PERSONA_TT_TIMEOUT,
         )
         .await
     }
@@ -689,7 +732,7 @@ impl VtaClient {
     // Disclosure — context-scoped, and deliberately two calls
     // -----------------------------------------------------------------------
 
-    /// `persona/disclosure/preview/1.0` — what would this disclosure reveal?
+    /// `persona/disclosure/preview/1.1` (or `1.0` from a VTA that predates it) — what would this disclosure reveal?
     ///
     /// Signs nothing, sends nothing, and is the **only** way to obtain the
     /// `previewId` that
@@ -720,10 +763,10 @@ impl VtaClient {
             renderer: renderer.map(str::to_string),
             ext: None,
         })?;
-        self.dispatch_trust_task(
+        self.dispatch_newest_or(
+            trust_tasks::TASK_PERSONA_DISCLOSURE_PREVIEW_1_1,
             trust_tasks::TASK_PERSONA_DISCLOSURE_PREVIEW_1_0,
             payload,
-            PERSONA_TT_TIMEOUT,
         )
         .await
     }
@@ -756,7 +799,7 @@ impl VtaClient {
         .await
     }
 
-    /// `persona/disclosure/history/1.0` — what was disclosed, to whom, when.
+    /// `persona/disclosure/history/1.1` (or `1.0` from a VTA that predates it) — what was disclosed, to whom, when.
     ///
     /// Omitting `context_id` reads across every context, which is a
     /// holder-scoped read and gated as one.
@@ -778,10 +821,10 @@ impl VtaClient {
             cursor: cursor.map(str::to_string),
             ext: None,
         })?;
-        self.dispatch_trust_task(
+        self.dispatch_newest_or(
+            trust_tasks::TASK_PERSONA_DISCLOSURE_HISTORY_1_1,
             trust_tasks::TASK_PERSONA_DISCLOSURE_HISTORY_1_0,
             payload,
-            PERSONA_TT_TIMEOUT,
         )
         .await
     }
@@ -1017,7 +1060,7 @@ impl VtaClient {
         .await
     }
 
-    /// `persona/local/binding/set/1.0` — bind a persona DID to a
+    /// `persona/local/binding/set/1.1` (or `1.0` from a VTA that predates it) — bind a persona DID to a
     /// context-local profile.
     ///
     /// The counterpart to [`persona_binding_set`](Self::persona_binding_set)
@@ -1041,10 +1084,10 @@ impl VtaClient {
             expected_version,
             ext: None,
         })?;
-        self.dispatch_trust_task(
+        self.dispatch_newest_or(
+            trust_tasks::TASK_PERSONA_LOCAL_BINDING_SET_1_1,
             trust_tasks::TASK_PERSONA_LOCAL_BINDING_SET_1_0,
             payload,
-            PERSONA_TT_TIMEOUT,
         )
         .await
     }

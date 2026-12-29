@@ -2,9 +2,10 @@
 //! the registrar key and the link to the ballot box. The task handlers
 //! (`trust_tasks::election_tasks`) map these errors to each task's declared codes.
 
+use crate::clock;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
 use hkdf::Hkdf;
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -12,20 +13,27 @@ use vti_specs::voting::election::register::v0_4::Manifest;
 use vti_voting::{
     election::{Election, ElectionId},
     registrar::Registrar,
+    rule_set::RuleSet,
     rules::{self, RuleError},
     steps::ProvenRequests,
 };
 
-use super::link::{BoxAnswer, LinkError};
+use super::link::{BallotBoxChannel, BoxAnswer, LinkError};
 use super::presentation::{Check, Outcome};
 use super::roll;
-use super::store::{self, Delivery, ElectionRecord, RollParty, Standing, TicketIssued};
+use super::store::{
+    self, BoxContact, BoxTrouble, Delivery, ElectionRecord, RollParty, Standing, TicketIssued,
+};
 use crate::error::AppError;
 use crate::server::AppState;
 
 /// HKDF info for the voting registrar's secret. Versioned: changing it changes the community's
 /// voting key, and every ticket of an open election stops verifying.
 const KEY_INFO: &[u8] = b"vtc-voting-pcs-secret/v1";
+
+/// The rules every election here runs under: this VTC registers none under
+/// `voting/election/register/0.5`. An audit by these refuses a board that holds one's entries.
+const REGISTERED_UNDER: RuleSet = RuleSet::Earlier;
 
 /// The PCS suite every ticket is issued under (`VotingParameters.suite`).
 pub const SUITE: &str = "ps-ddh-bls12381";
@@ -79,14 +87,37 @@ pub async fn registrar(state: &AppState) -> Result<Arc<Registrar>, AppError> {
         .cloned()
 }
 
-/// `VotingParameters`: what a member's agent takes a ticket under (VTI-VOT-020).
+/// The scheme's view of a stored election: the community, its identifier and its manifest
+/// digest.
 ///
 /// # Errors
-/// As [`registrar`].
-pub async fn parameters(state: &AppState) -> Result<Value, AppError> {
+/// [`AppError::Internal`] if the stored identifier or digest does not read.
+pub async fn election_of_record(
+    state: &AppState,
+    rec: &ElectionRecord,
+) -> Result<Election, AppError> {
+    let digest = rules::digest_from_multibase(&rec.manifest_digest)
+        .ok_or_else(|| AppError::Internal("a stored manifest digest does not decode".into()))?;
+    Election::new(
+        &community_did(state).await,
+        ElectionId::new(&rec.election_id)
+            .map_err(|e| AppError::Internal(format!("a stored election id: {e}")))?,
+        digest,
+    )
+    .map_err(|e| AppError::Internal(format!("election: {e}")))
+}
+
+/// `VotingParameters`: what a member's agent takes a ticket to `rec` under (VTI-VOT-020). Under
+/// `pcreds` every election has its own voting key (`vti_voting::scheme`), so these are the
+/// election's.
+///
+/// # Errors
+/// As [`registrar`] and [`election_of_record`].
+pub async fn parameters(state: &AppState, rec: &ElectionRecord) -> Result<Value, AppError> {
     let reg = registrar(state).await?;
+    let election = election_of_record(state, rec).await?;
     let key = reg
-        .public_text()
+        .public_text(&election)
         .map_err(|e| AppError::Internal(format!("encode the voting key: {e}")))?;
     Ok(json!({ "suite": SUITE, "votingKey": key }))
 }
@@ -256,7 +287,7 @@ pub struct CheckedManifest {
 pub async fn check_create(
     state: &AppState,
     manifest: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<CheckedManifest, CreateError> {
     // What needs only the manifest and the clock; `cnm elections manifest check` runs the same.
     let m = rules::check_new_manifest(manifest, now).map_err(|e| match e {
@@ -314,7 +345,7 @@ pub async fn create(
     manifest: &Value,
     checked: CheckedManifest,
     action_id: Option<String>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<ElectionRecord, CreateError> {
     let m = &checked.manifest;
     let rec = ElectionRecord {
@@ -324,14 +355,16 @@ pub async fn create(
         standing: Standing::PendingRegistration,
         binding: m.binding,
         ballot_box: m.ballot_box.as_str().to_string(),
-        registration_opens: m.registration_opens_at,
-        voting_opens: m.voting_opens_at,
-        voting_closes: m.voting_closes_at,
+        // The record keeps instants; the manifest's own text is in `manifest`.
+        registration_opens: m.registration_opens_at.system_time(),
+        voting_opens: m.voting_opens_at.system_time(),
+        voting_closes: m.voting_closes_at.system_time(),
         created_by: requester.to_string(),
         created_at: now,
         action_id,
         issuance_stopped: false,
         close_in_flight: false,
+        close_sent_at: None,
         issuance_closed_by_restore: None,
         tickets_issued: 0,
         delivery: Some(Delivery {
@@ -350,6 +383,7 @@ pub async fn create(
         roll_party: checked.roll_party.clone(),
         verified: None,
         pending_end: None,
+        box_contact: None,
     };
     if !store::put_new(state.elections.ks(), &rec).await? {
         return Err(CreateError::ElectionExists);
@@ -381,13 +415,46 @@ pub enum Delivered {
 const DELIVERY_BASE_SECS: i64 = 30;
 const DELIVERY_CAP_SECS: i64 = 3600;
 
-fn delivery_backoff(attempts: u32) -> chrono::Duration {
+fn delivery_backoff(attempts: u32) -> Duration {
     let factor = 1i64.checked_shl(attempts.min(16)).unwrap_or(i64::MAX);
-    chrono::Duration::seconds(
+    clock::seconds(
         DELIVERY_BASE_SECS
             .saturating_mul(factor)
             .min(DELIVERY_CAP_SECS),
     )
+}
+
+/// Send `task`, whose request or answer carries `rec`'s manifest (`voting/election/register`,
+/// `voting/election/show`), at the newest version the ballot box serves: 0.4 first. A ballot box
+/// from before it refuses it by version; 0.3 carries the same manifest wherever the roll is not a
+/// credential roll (voting/_shared/0.4, VTI-VOT-025), and 0.2 wherever the threshold is also 10
+/// or more (VTI-VOT-065). A manifest neither can carry keeps the refusal. Each is a different
+/// request on a definite refusal, not a retry: the sweeper stays the one retry owner.
+async fn exchange_with_manifest(
+    link: &dyn BallotBoxChannel,
+    rec: &ElectionRecord,
+    task: &str,
+    payload: &Value,
+) -> Result<BoxAnswer, LinkError> {
+    let mut answer = link
+        .exchange(&rec.ballot_box, &format!("{SPEC}{task}/0.4"), payload)
+        .await;
+    for (version, fits) in [
+        ("0.3", fits_register_0_3(&rec.manifest)),
+        ("0.2", fits_register_0_2(&rec.manifest)),
+    ] {
+        let refused_by_version = matches!(
+            &answer,
+            Ok(BoxAnswer::Refused { code, .. }) if code == "unsupportedVersion"
+        );
+        if !(refused_by_version && fits) {
+            break;
+        }
+        answer = link
+            .exchange(&rec.ballot_box, &format!("{SPEC}{task}/{version}"), payload)
+            .await;
+    }
+    answer
 }
 
 /// Send `voting/election/register` for `rec`, signed as the community, and record what came of
@@ -399,49 +466,17 @@ fn delivery_backoff(attempts: u32) -> chrono::Duration {
 pub async fn deliver_registration(
     state: &AppState,
     mut rec: ElectionRecord,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Delivered, AppError> {
     let payload = json!({
         "community": community_did(state).await,
         "manifest": rec.manifest,
         "manifestDigest": rec.manifest_digest,
-        "parameters": parameters(state).await?,
+        "parameters": parameters(state, &rec).await?,
     });
     let answer = match state.elections.link() {
         Some(link) => {
-            // voting/election/register/0.4 first. A ballot box from before it refuses it by
-            // version; 0.3 carries the same manifest wherever the roll is not a credential roll
-            // (voting/_shared/0.4, VTI-VOT-025), and 0.2 wherever the threshold is also 10 or
-            // more (VTI-VOT-065). A manifest neither can carry keeps the refusal. Each is a
-            // different request on a definite refusal, not a retry: the sweeper stays the one
-            // owner of redelivery.
-            let mut answer = link
-                .exchange(
-                    &rec.ballot_box,
-                    &format!("{SPEC}voting/election/register/0.4"),
-                    &payload,
-                )
-                .await;
-            for (version, fits) in [
-                ("0.3", fits_register_0_3(&rec.manifest)),
-                ("0.2", fits_register_0_2(&rec.manifest)),
-            ] {
-                let refused_by_version = matches!(
-                    &answer,
-                    Ok(BoxAnswer::Refused { code, .. }) if code == "unsupportedVersion"
-                );
-                if !(refused_by_version && fits) {
-                    break;
-                }
-                answer = link
-                    .exchange(
-                        &rec.ballot_box,
-                        &format!("{SPEC}voting/election/register/{version}"),
-                        &payload,
-                    )
-                    .await;
-            }
-            answer
+            exchange_with_manifest(link.as_ref(), &rec, "voting/election/register", &payload).await
         }
         None => Err(LinkError::Unavailable(
             "this VTC has no messaging link to ballot boxes yet".into(),
@@ -470,9 +505,20 @@ pub async fn deliver_registration(
         }
         Err(e) => {
             let attempts = delivery.attempts.saturating_add(1);
+            let wait = delivery_backoff(attempts);
+            // Said every time: until the box answers, nothing else tells the operator the
+            // election is not registered (the console shows `pendingRegistration` only).
+            tracing::warn!(
+                election = %rec.election_id,
+                ballot_box = %rec.ballot_box,
+                attempts,
+                retry_in_secs = wait.as_secs(),
+                error = %e,
+                "the ballot box did not answer the election's registration; delivering it again"
+            );
             rec.delivery = Some(Delivery {
                 attempts,
-                next_at: now + delivery_backoff(attempts),
+                next_at: now + wait,
                 last_error: Some(e.to_string()),
             });
             Delivered::Pending(rec.clone())
@@ -560,7 +606,7 @@ async fn credential_eligible(
     rec: &ElectionRecord,
     signer: &str,
     outcome: Option<&Outcome>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, IssueError> {
     // 6.1.
     let Some(outcome) = outcome else {
@@ -628,7 +674,7 @@ async fn credential_eligible(
 pub async fn issue_ticket(
     state: &AppState,
     ask: TicketAsk<'_>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Issued, IssueError> {
     let ks = state.elections.ks();
     // Item 9: one critical section for items 7 – 11.
@@ -650,7 +696,7 @@ pub async fn issue_ticket(
     // Item 3: unknown and unseen are the same answer (VTI-VOT-015, VTI-VOT-017). A member-party
     // election is seen by anyone else only on this request's own presentation, decided before
     // its state or manifest is compared.
-    let Some(mut rec) = store::get(ks, ask.election_id).await? else {
+    let Some(rec) = store::get(ks, ask.election_id).await? else {
         return Err(IssueError::ElectionUnknown);
     };
     let seen = may_see(state, &rec, ask.signer, ask.manager).await?
@@ -711,7 +757,7 @@ pub async fn issue_ticket(
         vti_vetting_pcs::scheme::point_from_text(ask.request["id"].as_str().unwrap_or_default())
             .map_err(|e| IssueError::RequestInvalid(format!("id: {e}")))?;
     let request: vti_voting::voter::TicketRequest =
-        serde_json::from_value(ask.request["request"].clone())
+        vti_vetting_pcs::issuer::request_from_value(&ask.request["request"])
             .map_err(|e| IssueError::RequestInvalid(format!("request: {e}")))?;
     let digest = rules::digest_from_multibase(&rec.manifest_digest)
         .ok_or_else(|| AppError::Internal("a stored manifest digest does not decode".into()))?;
@@ -745,11 +791,15 @@ pub async fn issue_ticket(
     }
     // An automatic badge may count the elections a member took a ticket in (VTI-BDG-015).
     crate::groups::dynamic::kick();
-    rec.tickets_issued = rec.tickets_issued.saturating_add(1);
-    store::update(ks, &rec.election_id, |cur| {
+    // The ticket is issued once its record is written: a running count that then cannot be is not
+    // the party's failure, and `store::tickets_issued` counts the ticket without it.
+    if let Err(e) = store::update(ks, &rec.election_id, |cur| {
         cur.tickets_issued = cur.tickets_issued.saturating_add(1);
     })
-    .await?;
+    .await
+    {
+        tracing::warn!(election = %rec.election_id, error = %e, "could not write the running count of tickets issued; the tickets themselves are counted");
+    }
     Ok(Issued {
         pre_credential: pre,
         resend: false,
@@ -776,7 +826,145 @@ impl From<AppError> for EndError {
     }
 }
 
+/// How long an unanswered close may still take effect: the ballot box accepts a document this
+/// long after it was issued, with each side's clock skew and the time the community had to send
+/// it. Until then "voting is open" does not mean the close failed: it may still be on its way.
+fn close_may_act_for() -> Duration {
+    let w = vti_common::trust_task::acceptance::VTI_ACCEPTANCE_WINDOW;
+    w.max_age + w.clock_skew * 2 + super::link::REPLY_TIMEOUT
+}
+
+/// Longer than [`close`] can take from sending to recording what came of it (one request, and a
+/// read of the state at up to three versions): the sweeper leaves a close that long to it.
+const CLOSE_RUNS_FOR: Duration = clock::minutes(2);
+
+/// What the ballot box says of an election the community asked it to close.
+enum AtBox {
+    /// Voting is over: its state, `closed` or `tallied`.
+    Ended(String),
+    Cancelled,
+    /// Voting is open, or has yet to open by the ballot box's clock.
+    Open,
+    /// It did not say.
+    Unknown,
+}
+
+/// Read `rec`'s state from its ballot box (`voting/election/show`), as the close specification
+/// tells a community that lost the answer to do.
+async fn state_at_box(state: &AppState, rec: &ElectionRecord, now: SystemTime) -> AtBox {
+    let id = rec.election_id.as_str();
+    let payload = json!({ "community": community_did(state).await, "electionId": id });
+    let answer = match box_link(state, &rec.ballot_box).await {
+        Ok(link) => {
+            exchange_with_manifest(link.as_ref(), rec, "voting/election/show", &payload).await
+        }
+        Err(e) => Err(e),
+    };
+    heard_from_box(state, id, &answer, now).await;
+    let Ok(BoxAnswer::Success { payload, .. }) = answer else {
+        return AtBox::Unknown;
+    };
+    let e = &payload["election"];
+    if e["electionId"] != id || e["manifestDigest"] != rec.manifest_digest.as_str() {
+        tracing::warn!(election = id, ballot_box = %rec.ballot_box, "the ballot box answered with the state of another election");
+        return AtBox::Unknown;
+    }
+    match e["state"].as_str().unwrap_or_default() {
+        s @ ("closed" | "tallied") => AtBox::Ended(s.to_string()),
+        "cancelled" => AtBox::Cancelled,
+        "registered" | "registration" | "voting" => AtBox::Open,
+        _ => AtBox::Unknown,
+    }
+}
+
+/// Record that `election_id` ended as the community asked, unless it already has. Returns
+/// whether this call did.
+async fn record_ended(
+    state: &AppState,
+    election_id: &str,
+    standing: Standing,
+) -> Result<bool, AppError> {
+    let ended = store::update(state.elections.ks(), election_id, |cur| {
+        cur.close_in_flight = false;
+        cur.close_sent_at = None;
+        let first = cur.standing == Standing::Registered;
+        if first {
+            cur.standing = standing;
+        }
+        first
+    })
+    .await?;
+    Ok(ended.unwrap_or(false))
+}
+
+/// Issue tickets again: the close sent at `sent` came to nothing. Not when another was sent
+/// since, which may yet close the election.
+async fn resume_issuing(
+    state: &AppState,
+    election_id: &str,
+    sent: Option<SystemTime>,
+) -> Result<(), AppError> {
+    store::update(state.elections.ks(), election_id, |cur| {
+        if cur.close_sent_at == sent {
+            cur.close_in_flight = false;
+            cur.close_sent_at = None;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+/// Find out what came of a close the ballot box never answered, or refused without the community
+/// learning whether voting is open: record the close if it took effect, and issue tickets again
+/// only once voting is open and no close sent can still end it. Until the ballot box says, nothing
+/// changes. The elections sweeper calls it on every pass; it sends no close. Returns the change
+/// recorded, for the audit.
+///
+/// # Errors
+/// A store failure.
+pub async fn resolve_close(
+    state: &AppState,
+    election_id: &str,
+    now: SystemTime,
+) -> Result<Option<&'static str>, AppError> {
+    let Some(rec) = store::get(state.elections.ks(), election_id).await? else {
+        return Ok(None);
+    };
+    // Once voting is over by the clock nothing is issued, whatever came of the close.
+    if rec.standing != Standing::Registered || !rec.close_in_flight || now >= rec.voting_closes {
+        return Ok(None);
+    }
+    let sent_for = rec.close_sent_at.map(|at| clock::since(now, at));
+    if sent_for.is_some_and(|d| d < CLOSE_RUNS_FOR) {
+        return Ok(None);
+    }
+    match state_at_box(state, &rec, now).await {
+        AtBox::Ended(_) => {
+            let first = record_ended(state, election_id, Standing::Closed).await?;
+            checkpoint(state, election_id, true).await;
+            Ok(first.then_some("closedEarly"))
+        }
+        // Only the community cancels, and it stops issuing before it asks.
+        AtBox::Cancelled if rec.issuance_stopped => {
+            let first = record_ended(state, election_id, Standing::Cancelled).await?;
+            Ok(first.then_some("cancelled"))
+        }
+        AtBox::Open if sent_for.is_none_or(|d| d >= close_may_act_for()) => {
+            resume_issuing(state, election_id, rec.close_sent_at).await?;
+            tracing::info!(
+                election = election_id,
+                "an early close did not take effect; tickets are issued again"
+            );
+            Ok(None)
+        }
+        AtBox::Open | AtBox::Cancelled | AtBox::Unknown => Ok(None),
+    }
+}
+
 /// Close `election_id` early (close items 2 – 5). Returns the ballot box's state.
+///
+/// No ticket is issued from before the close is sent until the community knows what came of it.
+/// Where this call cannot tell, [`resolve_close`] does later.
 ///
 /// # Errors
 /// As the close specification lists.
@@ -784,7 +972,7 @@ pub async fn close(
     state: &AppState,
     election_id: &str,
     reason: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, EndError> {
     let ks = state.elections.ks();
     let Some(rec) = store::get(ks, election_id).await? else {
@@ -796,23 +984,43 @@ pub async fn close(
     if !rec.manifest["allowEarlyClose"].as_bool().unwrap_or(false) {
         return Err(EndError::EarlyCloseNotAllowed);
     }
-    // Item 4: no ticket while the close is in flight.
-    store::update(ks, election_id, |cur| cur.close_in_flight = true).await?;
+    // A close that cannot be sent stops nothing.
+    if let Err(e) = box_link(state, &rec.ballot_box).await {
+        return Err(EndError::BallotBoxUnavailable(e.to_string()));
+    }
+    // Item 4: no ticket while the close is in flight. Stopped inside the critical section a
+    // ticket is issued in, so one being issued is recorded before the close is sent; the section
+    // is left before anything is sent (R1.3).
+    let (sent, stopped) = {
+        let _issuing = state.elections.issue_lock.lock().await;
+        // The wait above may have been long, and the close is not sent before now.
+        let sent = now.max(SystemTime::now());
+        let stopped = store::update(ks, election_id, |cur| {
+            if cur.state(now) != "voting" {
+                return None;
+            }
+            // Whether this close is the only one that can still take effect.
+            let only = !cur.close_in_flight
+                || cur
+                    .close_sent_at
+                    .is_none_or(|at| clock::since(now, at) >= close_may_act_for());
+            cur.close_in_flight = true;
+            cur.close_sent_at = Some(sent);
+            Some(only)
+        })
+        .await?;
+        (sent, stopped)
+    };
+    let Some(only_close) = stopped.ok_or(EndError::ElectionUnknown)? else {
+        return Err(EndError::NotOpen);
+    };
     let mut payload = json!({ "community": community_did(state).await, "electionId": election_id });
     if let Some(r) = reason {
         payload["reason"] = json!(r);
     }
-    let answer = exchange(state, &rec.ballot_box, "voting/election/close", &payload).await;
-    let closed = matches!(answer, Ok(BoxAnswer::Success { .. }));
-    store::update(ks, election_id, |cur| {
-        cur.close_in_flight = false;
-        if closed {
-            cur.standing = Standing::Closed;
-        }
-    })
-    .await?;
-    match answer {
+    match exchange(state, &rec.ballot_box, "voting/election/close", &payload).await {
         Ok(BoxAnswer::Success { payload, .. }) => {
+            record_ended(state, election_id, Standing::Closed).await?;
             // Item 5: keep the final head.
             checkpoint(state, election_id, true).await;
             Ok(payload["election"]["state"]
@@ -820,10 +1028,29 @@ pub async fn close(
                 .unwrap_or("closed")
                 .to_string())
         }
+        // A refusal alone does not say voting is open: `notOpen` is also the answer to a repeat
+        // of a close that took effect, which the box tells its community to read from `show`.
         Ok(BoxAnswer::Refused { code, message }) => {
+            match state_at_box(state, &rec, now).await {
+                AtBox::Ended(at_box) => {
+                    record_ended(state, election_id, Standing::Closed).await?;
+                    checkpoint(state, election_id, true).await;
+                    return Ok(at_box);
+                }
+                AtBox::Open if only_close => {
+                    resume_issuing(state, election_id, Some(sent)).await?;
+                }
+                AtBox::Open | AtBox::Cancelled | AtBox::Unknown => {}
+            }
             Err(EndError::BallotBoxRefused { code, message })
         }
-        Err(e) => Err(EndError::BallotBoxUnavailable(e.to_string())),
+        Err(e) => {
+            // With no transport in common nothing was sent.
+            if only_close && matches!(e, LinkError::NoMatchingProtocol(_)) {
+                resume_issuing(state, election_id, Some(sent)).await?;
+            }
+            Err(EndError::BallotBoxUnavailable(e.to_string()))
+        }
     }
 }
 
@@ -835,7 +1062,7 @@ pub async fn cancel(
     state: &AppState,
     election_id: &str,
     reason: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, EndError> {
     let ks = state.elections.ks();
     let Some(rec) = store::get(ks, election_id).await? else {
@@ -901,7 +1128,7 @@ pub async fn record_end(
     election_id: &str,
     kind: store::EndKind,
     reason: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     let ks = state.elections.ks();
     let recorded = store::update(ks, election_id, |rec| {
@@ -936,7 +1163,7 @@ pub async fn request_end(
     election_id: &str,
     kind: store::EndKind,
     reason: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<EndAttempt, AppError> {
     let ks = state.elections.ks();
     let started = store::update(ks, election_id, |rec| {
@@ -1002,10 +1229,10 @@ pub async fn checkpoint(state: &AppState, election_id: &str, final_head: bool) {
         return;
     };
     let payload = json!({ "community": community_did(state).await, "electionId": election_id });
-    let asked = Utc::now();
-    let Ok(BoxAnswer::Success { payload, document }) =
-        exchange(state, &rec.ballot_box, "voting/board/head", &payload).await
-    else {
+    let asked = SystemTime::now();
+    let answer = exchange(state, &rec.ballot_box, "voting/board/head", &payload).await;
+    heard_from_box(state, election_id, &answer, asked).await;
+    let Ok(BoxAnswer::Success { payload, document }) = answer else {
         return;
     };
     let head = payload["head"].clone();
@@ -1053,7 +1280,13 @@ pub async fn read_election_key(state: &AppState, election_id: &str) {
         return;
     };
     let proven = prove_trustee_steps(state, &entries).await;
-    let key = match vti_voting::audit::election_key(&rec.manifest, &community, &entries, &proven) {
+    let key = match vti_voting::audit::election_key(
+        &REGISTERED_UNDER,
+        &rec.manifest,
+        &community,
+        &entries,
+        &proven,
+    ) {
         Ok(Some(key)) => key,
         Ok(None) => return,
         Err(why) => {
@@ -1101,9 +1334,13 @@ pub async fn authorize_decryption(state: &AppState, election_id: &str) {
     let Ok(reg) = registrar(state).await else {
         return;
     };
+    let Ok(election) = election_of_record(state, &rec).await else {
+        return;
+    };
     let closing = match vti_voting::audit::decryption(
+        &REGISTERED_UNDER,
         &rec.manifest,
-        &reg.params(),
+        &reg.params(&election),
         &entries,
         &proven,
     ) {
@@ -1253,7 +1490,7 @@ impl From<AppError> for CertifyError {
 pub struct Certified {
     pub result: Value,
     pub head: Value,
-    pub certified_at: DateTime<Utc>,
+    pub certified_at: SystemTime,
     pub attestations: Vec<Value>,
     pub attestation_issuers: Vec<String>,
 }
@@ -1308,15 +1545,19 @@ pub async fn verify(
         .filter_map(|c| HeadRef::from_wire(&c["head"]).ok())
         .collect();
     let reg = registrar(state).await?;
-    let params = reg.params();
+    let election = election_of_record(state, rec)
+        .await
+        .map_err(CertifyError::App)?;
+    let params = reg.params(&election);
     vti_voting::audit::audit(Evidence {
+        rules: REGISTERED_UNDER,
         manifest: &rec.manifest,
         params: &params,
         entries: &entries,
         head: final_head,
         checkpoints: &checkpoints,
-        result: &result,
-        tickets_issued: rec.tickets_issued,
+        result: Some(&result),
+        tickets_issued: Some(store::tickets_issued(state.elections.ks(), rec).await?),
         proven: &proven,
     })
     .map_err(|f| match f {
@@ -1357,7 +1598,7 @@ pub async fn verify(
 pub async fn verify_and_keep(
     state: &AppState,
     election_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, CertifyError> {
     let ks = state.elections.ks();
     let Some(rec) = store::get(ks, election_id).await? else {
@@ -1377,7 +1618,7 @@ pub async fn verify_and_keep(
             rec.verified = Some(json!({
                 "result": result,
                 "head": result["head"],
-                "verifiedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "verifiedAt": clock::secs(now),
             }));
         }
     })
@@ -1396,7 +1637,7 @@ pub async fn certify(
     state: &AppState,
     election_id: &str,
     attestations: &[Value],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Certified, CertifyError> {
     let ks = state.elections.ks();
     let Some(rec) = store::get(ks, election_id).await? else {
@@ -1457,7 +1698,7 @@ pub async fn certify(
         }
         rec.certified = Some(json!({
             "result": result,
-            "certifiedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "certifiedAt": clock::secs(now),
             "auditAttestations": attestations,
         }));
         rec.standing = Standing::Tallied;
@@ -1477,12 +1718,323 @@ pub async fn certify(
     })
 }
 
-async fn exchange(
+// ─── the ballot box's health ─────────────────────────────────────────────
+
+/// How often a registered election is probed before voting opens, while its ballot box answers.
+/// No head is read before then, so without a probe a box that lost the election is first noticed
+/// when voting opens, too late to register it again.
+pub const PROBE_EVERY: Duration = clock::hours(6);
+
+/// How often it is probed while its ballot box does not answer, or answers `electionUnknown`.
+pub const PROBE_EVERY_FAILING: Duration = clock::hours(1);
+
+/// What one request for a registered election told the community about its ballot box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Heard {
+    /// It answered for the election (a refusal other than `electionUnknown` is an answer too).
+    Answered,
+    /// It answered that it holds no such election.
+    Unknown,
+    /// It did not answer.
+    Unanswered(String),
+}
+
+fn is_election_unknown(code: &str) -> bool {
+    code == "electionUnknown" || code.ends_with(":electionUnknown")
+}
+
+fn heard(answer: &Result<BoxAnswer, LinkError>) -> Heard {
+    match answer {
+        Ok(BoxAnswer::Success { .. }) => Heard::Answered,
+        Ok(BoxAnswer::Refused { code, .. }) if is_election_unknown(code) => Heard::Unknown,
+        Ok(BoxAnswer::Refused { .. }) => Heard::Answered,
+        Err(e) => Heard::Unanswered(e.to_string()),
+    }
+}
+
+/// Whether a probe of `rec` is due: before voting opens only, paced by the community's clock.
+#[must_use]
+pub fn probe_due(rec: &ElectionRecord, now: SystemTime) -> bool {
+    if rec.standing != Standing::Registered || now >= rec.voting_opens {
+        return false;
+    }
+    let c = rec.box_contact.as_ref();
+    let failing = c.is_some_and(|c| c.failing_since.is_some() || c.unknown_since.is_some());
+    let every = if failing {
+        PROBE_EVERY_FAILING
+    } else {
+        PROBE_EVERY
+    };
+    c.and_then(|c| c.probed_at)
+        .is_none_or(|at| clock::since(now, at) >= every || now < at)
+}
+
+/// Ask the ballot box for a registered election's head without keeping it, to learn that it
+/// still holds the election (before voting opens, when no head is kept). Best effort.
+pub async fn probe(state: &AppState, election_id: &str, now: SystemTime) {
+    let ks = state.elections.ks();
+    let Ok(Some(rec)) = store::get(ks, election_id).await else {
+        return;
+    };
+    let payload = json!({ "community": community_did(state).await, "electionId": election_id });
+    let answer = exchange(state, &rec.ballot_box, "voting/board/head", &payload).await;
+    if let Err(e) = store::update(ks, election_id, |r| {
+        r.box_contact
+            .get_or_insert_with(BoxContact::default)
+            .probed_at = Some(now);
+    })
+    .await
+    {
+        tracing::warn!(election = election_id, error = %e, "could not record a probe of the ballot box");
+    }
+    heard_from_box(state, election_id, &answer, now).await;
+}
+
+/// Record what `answer` told the community about the ballot box of the registered election
+/// `election_id`, log what changed, and act on `electionUnknown` ([`lost_by_box`]).
+async fn heard_from_box(
     state: &AppState,
+    election_id: &str,
+    answer: &Result<BoxAnswer, LinkError>,
+    now: SystemTime,
+) {
+    let heard = heard(answer);
+    let ks = state.elections.ks();
+    let recorded = store::update(ks, election_id, |rec| {
+        let before = rec.box_contact.clone().unwrap_or_default();
+        let c = rec.box_contact.get_or_insert_with(BoxContact::default);
+        match &heard {
+            Heard::Answered | Heard::Unknown => {
+                c.last_answered_at = Some(now);
+                c.failing_since = None;
+                c.failures = 0;
+                c.last_error = None;
+                if heard == Heard::Answered {
+                    c.unknown_since = None;
+                } else {
+                    c.unknown_since.get_or_insert(now);
+                }
+            }
+            Heard::Unanswered(why) => {
+                c.failing_since.get_or_insert(now);
+                c.failures = c.failures.saturating_add(1);
+                c.last_error = Some(why.clone());
+            }
+        }
+        (before, rec.clone())
+    })
+    .await;
+    let (before, rec) = match recorded {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(election = election_id, error = %e, "could not record what the ballot box answered");
+            return;
+        }
+    };
+    let ballot_box = rec.ballot_box.as_str();
+    match &heard {
+        // Said on the first failure and on recovery; the failures between are counted, not logged.
+        Heard::Unanswered(why) if before.failing_since.is_none() => tracing::warn!(
+            election = election_id, %ballot_box, error = %why,
+            "the ballot box did not answer for a registered election; asking again on later passes \
+             (an administrator is asked to look after a day)"
+        ),
+        Heard::Unanswered(why) => tracing::debug!(
+            election = election_id, %ballot_box, failures = rec.box_contact.as_ref().map_or(0, |c| c.failures),
+            error = %why, "the ballot box still does not answer"
+        ),
+        Heard::Answered if before.failing_since.is_some() || before.unknown_since.is_some() => {
+            tracing::info!(
+                election = election_id, %ballot_box, unanswered = before.failures,
+                "the ballot box answers for the election again"
+            );
+        }
+        Heard::Answered => {}
+        Heard::Unknown => lost_by_box(state, &rec, before.unknown_since.is_none(), now).await,
+    }
+}
+
+/// Whether the community may register `rec` again by itself after its ballot box answered
+/// `electionUnknown`: only while nothing can have been cast or kept on the board it lost. Before
+/// voting opens nobody has cast; with no head kept, no trustee key formed and no decryption
+/// authorized, the community holds nothing a new board would contradict (VTI-VOT-050,
+/// VTI-VOT-051). The manifest is unchanged, so the registration is the one voters' tickets are
+/// bound to (VTI-VOT-013). After that, a new board is not the board voters cast on, and only an
+/// administrator decides.
+#[must_use]
+pub fn may_register_again(rec: &ElectionRecord, now: SystemTime) -> bool {
+    rec.standing == Standing::Registered
+        && now < rec.voting_opens
+        && rec.checkpoints.is_empty()
+        && rec.election_key.is_none()
+        && rec.ceremony.is_none()
+        && !rec.decryption_authorized
+        && !rec.issuance_stopped
+        && !rec.close_in_flight
+        && rec.pending_end.is_none()
+}
+
+/// The ballot box answered `electionUnknown` for the registered election `rec`. Register it again
+/// where [`may_register_again`] allows; otherwise leave it to an administrator
+/// (`elections.ballotBox.review`, raised by the action list's sweep).
+async fn lost_by_box(state: &AppState, rec: &ElectionRecord, first: bool, now: SystemTime) {
+    let id = rec.election_id.as_str();
+    if may_register_again(rec, now) {
+        let moved = store::update(state.elections.ks(), id, |cur| {
+            if !may_register_again(cur, now) {
+                return false;
+            }
+            cur.standing = Standing::PendingRegistration;
+            cur.delivery = Some(Delivery {
+                attempts: 0,
+                next_at: now,
+                last_error: None,
+            });
+            if let Some(c) = cur.box_contact.as_mut() {
+                c.unknown_since = None;
+            }
+            true
+        })
+        .await;
+        match moved {
+            Ok(Some(true)) => {
+                tracing::warn!(
+                    election = id, ballot_box = %rec.ballot_box,
+                    "the ballot box no longer holds this election; voting has not opened and no \
+                     head was kept, so it is registered again"
+                );
+                super::sweeper::audit(state, id, "registeringAgain", "electionUnknown".into())
+                    .await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(election = id, error = %e, "could not register again an election its ballot box lost");
+            }
+        }
+        return;
+    }
+    if first {
+        tracing::warn!(
+            election = id, ballot_box = %rec.ballot_box, heads_kept = rec.checkpoints.len(),
+            security_alert = true,
+            "the ballot box no longer holds this election, and it cannot be registered again: \
+             voting has opened or a board head was kept, so a new board would not be the one \
+             voters cast on. An administrator is asked to look (elections.ballotBox.review)"
+        );
+        super::sweeper::audit(state, id, "ballotBoxLostElection", "electionUnknown".into()).await;
+    }
+}
+
+/// An administrator asked, from the action list, that the community try the ballot box again for
+/// `election_id` now (`elections.ballotBox.review` approved). What came of it, for the decision's
+/// result; `Err` leaves the item open, with the reason shown.
+///
+/// # Errors
+/// A store failure, or why the ballot box is still not answering for the election.
+pub async fn ask_box_again(
+    state: &AppState,
+    election_id: &str,
+    now: SystemTime,
+) -> Result<Value, String> {
+    let ks = state.elections.ks();
+    let rec = store::get(ks, election_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no election {election_id}"))?;
+    match rec.standing {
+        Standing::PendingRegistration | Standing::RegistrationRefused => {
+            // A refused registration is delivered again only on an administrator's word: the
+            // refusal may have been fixed at the box (its `[communities] allowed`, say).
+            let mut rec = rec;
+            if rec.standing == Standing::RegistrationRefused {
+                let reopen = |r: &mut ElectionRecord| {
+                    r.standing = Standing::PendingRegistration;
+                    r.refusal = None;
+                    r.delivery = None;
+                };
+                store::update(ks, election_id, reopen)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                reopen(&mut rec);
+            }
+            match deliver_registration(state, rec, now)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                Delivered::Registered(_) => {
+                    super::sweeper::audit(state, election_id, "registered", "success".into()).await;
+                    Ok(json!({ "electionId": election_id, "registered": true }))
+                }
+                Delivered::Pending(r) => Err(format!(
+                    "the ballot box {} did not answer: {}. The community keeps delivering the \
+                     registration by itself",
+                    r.ballot_box,
+                    r.delivery
+                        .and_then(|d| d.last_error)
+                        .unwrap_or_else(|| "no answer".into())
+                )),
+                Delivered::Refused { rec, code, message } => {
+                    store::update(ks, election_id, |cur| {
+                        cur.standing = Standing::RegistrationRefused;
+                        cur.refusal = Some(store::BoxRefusal {
+                            code: code.clone(),
+                            message: message.clone(),
+                        });
+                        cur.delivery = None;
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    Err(format!(
+                        "the ballot box {} refused the registration again: {code} {message}",
+                        rec.ballot_box
+                    ))
+                }
+            }
+        }
+        Standing::Registered | Standing::Closed => {
+            probe(state, election_id, now).await;
+            let rec = store::get(ks, election_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("no election {election_id}"))?;
+            match store::box_trouble(&rec, now) {
+                // Registered again by the probe: the sweeper delivers it.
+                _ if rec.standing == Standing::PendingRegistration => {
+                    Ok(json!({ "electionId": election_id, "registeringAgain": true }))
+                }
+                Some(BoxTrouble::Unknown { .. }) => Err(format!(
+                    "the ballot box {} still holds no election {election_id}, and it cannot be \
+                     registered again: {}. Restore the ballot box's journal for it, or cancel \
+                     the election and create it again",
+                    rec.ballot_box,
+                    if now >= rec.voting_opens {
+                        "voting has opened"
+                    } else {
+                        "a board head was kept"
+                    }
+                )),
+                _ => match rec.box_contact.as_ref().and_then(|c| c.failing_since) {
+                    Some(_) => Err(format!(
+                        "the ballot box {} did not answer: {}. The community keeps asking by itself",
+                        rec.ballot_box,
+                        rec.box_contact
+                            .and_then(|c| c.last_error)
+                            .unwrap_or_else(|| "no answer".into())
+                    )),
+                    None => Ok(json!({ "electionId": election_id, "answering": true })),
+                },
+            }
+        }
+        _ => Ok(json!({ "electionId": election_id, "nothingToDo": true })),
+    }
+}
+
+/// The link to `ballot_box`, where a request can be sent to it at all.
+async fn box_link<'a>(
+    state: &'a AppState,
     ballot_box: &str,
-    task: &str,
-    payload: &Value,
-) -> Result<BoxAnswer, LinkError> {
+) -> Result<&'a Arc<dyn BallotBoxChannel>, LinkError> {
     // Every request to a ballot box goes to one this community still trusts (VTI-VOT-082): a box
     // dropped from the list after an election was created is sent nothing more.
     if state
@@ -1497,19 +2049,25 @@ async fn exchange(
             "{ballot_box} is no longer a ballot box this community trusts"
         )));
     }
-    match state.elections.link() {
-        Some(link) => {
-            link.exchange(
-                ballot_box,
-                &format!("{SPEC}{task}/{}", box_version(task)),
-                payload,
-            )
-            .await
-        }
-        None => Err(LinkError::Unavailable(
-            "this VTC has no messaging link to ballot boxes".into(),
-        )),
-    }
+    state.elections.link().ok_or_else(|| {
+        LinkError::Unavailable("this VTC has no messaging link to ballot boxes".into())
+    })
+}
+
+async fn exchange(
+    state: &AppState,
+    ballot_box: &str,
+    task: &str,
+    payload: &Value,
+) -> Result<BoxAnswer, LinkError> {
+    box_link(state, ballot_box)
+        .await?
+        .exchange(
+            ballot_box,
+            &format!("{SPEC}{task}/{}", box_version(task)),
+            payload,
+        )
+        .await
 }
 
 /// Whether `manifest` can be registered under `voting/election/register/0.3`, whose manifest
@@ -1529,8 +2087,8 @@ fn fits_register_0_2(manifest: &Value) -> bool {
 
 /// The version of a ballot-box task the community sends: `voting/board/read` at 0.2, whose
 /// lifecycle entries name their instant `occurredAt` (voting/_shared/0.2), every other task this
-/// path sends at 0.1, its current version. `voting/election/register` is sent at 0.4 directly
-/// ([`deliver_registration`]).
+/// path sends at 0.1, its current version. `voting/election/register` and
+/// `voting/election/show` carry the manifest and go through [`exchange_with_manifest`].
 fn box_version(task: &str) -> &'static str {
     match task {
         "voting/board/read" => "0.2",
@@ -1543,9 +2101,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vti_vot_051_an_election_is_registered_again_only_before_anything_was_cast_or_kept() {
+        let now = SystemTime::now();
+        let mut rec = store::test_record(now);
+        rec.voting_opens = now + clock::hours(2);
+        assert!(may_register_again(&rec, now));
+        // Voting has opened: someone may have cast on the lost board.
+        assert!(!may_register_again(&rec, now + clock::hours(3)));
+        // A head kept: a new board would be inconsistent with it.
+        rec.checkpoints.push(json!({ "head": { "treeSize": 0 } }));
+        assert!(!may_register_again(&rec, now));
+        rec.checkpoints.clear();
+        // The trustees' key was formed on the lost board.
+        rec.election_key = Some(json!({}));
+        assert!(!may_register_again(&rec, now));
+        rec.election_key = None;
+        rec.issuance_stopped = true;
+        assert!(!may_register_again(&rec, now));
+    }
+
+    #[test]
+    fn a_registered_election_is_probed_before_voting_opens_and_more_often_while_failing() {
+        let now = SystemTime::now();
+        let mut rec = store::test_record(now);
+        rec.voting_opens = now + clock::days(2);
+        assert!(probe_due(&rec, now), "never probed");
+        rec.box_contact = Some(BoxContact {
+            probed_at: Some(now),
+            ..BoxContact::default()
+        });
+        assert!(!probe_due(&rec, now + clock::hours(2)));
+        assert!(probe_due(&rec, now + PROBE_EVERY));
+        rec.box_contact.as_mut().unwrap().failing_since = Some(now);
+        assert!(probe_due(&rec, now + PROBE_EVERY_FAILING));
+        // Once voting opens, heads are read instead.
+        assert!(!probe_due(&rec, now + clock::days(3)));
+    }
+
+    #[test]
     fn the_delivery_backoff_grows_to_its_cap() {
-        assert_eq!(delivery_backoff(0).num_seconds(), DELIVERY_BASE_SECS);
-        assert_eq!(delivery_backoff(1).num_seconds(), DELIVERY_BASE_SECS * 2);
-        assert_eq!(delivery_backoff(40).num_seconds(), DELIVERY_CAP_SECS);
+        assert_eq!(delivery_backoff(0).as_secs() as i64, DELIVERY_BASE_SECS);
+        assert_eq!(delivery_backoff(1).as_secs() as i64, DELIVERY_BASE_SECS * 2);
+        assert_eq!(delivery_backoff(40).as_secs() as i64, DELIVERY_CAP_SECS);
     }
 }

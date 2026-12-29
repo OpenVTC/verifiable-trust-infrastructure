@@ -356,6 +356,30 @@ pub(crate) enum Commands {
         command: CalendarCommands,
     },
 
+    /// Find a time with your contacts, across communities — or answer a contact who asks.
+    ///
+    /// Backed by the `vta/findtime/*/0.1` Trust Tasks (VTI-PEV-050 – 063). Your VTA asks as
+    /// one of your personas; an invitee's VTA answers as the identifier you invited, and only
+    /// one word per time — `yes`, `if need be` or `no` — ever leaves it.
+    #[command(name = "findtime")]
+    Findtime {
+        #[command(subcommand)]
+        command: FindtimeCommands,
+    },
+
+    /// The person's HCP Management Client: the admin DID this VTA puts grant
+    /// requests to.
+    ///
+    /// Backed by the `hcp/management-client/{get,set}/0.1` Trust Tasks (hcp.md §4.4).
+    /// `get` is open to any admin; `set` to an admin unrestricted in scope. A Management
+    /// Client named in the VTA's configuration (`[hcp] management_client`) wins, and `set`
+    /// then changes nothing.
+    #[command(name = "hcp")]
+    Hcp {
+        #[command(subcommand)]
+        command: HcpCommands,
+    },
+
     /// The notifications this VTA holds for you — an election you were told of, and who
     /// passed it on.
     ///
@@ -777,6 +801,34 @@ pub(crate) enum MessagingCommands {
         #[arg(long, conflicts_with = "context")]
         as_session: bool,
     },
+
+    /// Register a new pnm identity at a mediator that admits only registered
+    /// DIDs (`mediator_acl_mode = "explicit_allow"`).
+    ///
+    /// For `pnm auth upgrade-pq`, which such a mediator stops until its new
+    /// identity is known. Without a DID, registers the identity that upgrade
+    /// is waiting with. The account is a standard one with the same
+    /// permissions as this pnm's current account; it gives no role.
+    ///
+    /// Two identities are involved. The one registered is pnm's own. The one
+    /// acting is the mediator's administrator, a different DID held in one of
+    /// your contexts: it is chosen as for `console` (pnm's own is not
+    /// offered), needs the same key export, and is not changed.
+    Admit {
+        /// The DID to register. Defaults to the one an unfinished
+        /// `pnm auth upgrade-pq` is waiting with.
+        target: Option<String>,
+        /// Context whose DID to act as.
+        #[arg(long)]
+        context: Option<String>,
+        /// The DID to act as, when a context holds several.
+        #[arg(long)]
+        did: Option<String>,
+        /// Mediator DID. Defaults to the acting DID's DIDCommMessaging
+        /// service, then this pnm's configured mediator.
+        #[arg(long)]
+        mediator: Option<String>,
+    },
 }
 
 /// The roles `pnm messaging grant` may give.
@@ -796,6 +848,33 @@ pub(crate) enum GrantRole {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub(crate) enum RoomCommands {
+    /// Retire a room you own, for good (`rooms/owner/retire`, VTI-VTA-021).
+    /// IRREVERSIBLE.
+    ///
+    /// Your VTA, which holds the room's keys, signs the room's final revocation
+    /// list — everything it issued, withdrawn — and delivers it to every host you
+    /// name, deactivates the room's DID, stops acting for the room, and destroys
+    /// its keys. Every member loses access at every host that takes the list; the
+    /// room can never issue, sign or be updated again. Asks first; without a
+    /// terminal it refuses unless `--yes` is given. Running it again is safe: it
+    /// answers from your VTA's record and delivers the final list once more.
+    Retire {
+        /// The room's DID.
+        room_id: String,
+        /// The room's signing key id, as printed when its DID was minted.
+        #[arg(long = "signing-key")]
+        signing_key_id: String,
+        /// Every host serving the room. Repeatable; one to eight.
+        #[arg(long = "host", required = true)]
+        hosts: Vec<String>,
+        /// Why, for your own record. Never kept, signed or published.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Retire without asking. Required when there is no terminal to ask.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
     /// Remember a room's host, host DID and signing key, and make it the room
     /// every `pnm rooms …` command means when it names none (#2590).
     ///
@@ -1631,8 +1710,8 @@ pub(crate) enum RoomOwnerCommands {
         mirrors: Vec<String>,
         /// When the last credential the room issued them expires (RFC 3339), after
         /// which the withdrawal can be dropped from the room's list.
-        #[arg(long)]
-        until: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, value_parser = vta_cli_common::time_fmt::instant_arg)]
+        until: Option<std::time::SystemTime>,
         /// Why, carried to the host's epoch advance. Never put in the list.
         #[arg(long)]
         reason: Option<String>,
@@ -1664,8 +1743,8 @@ pub(crate) enum RoomOwnerCommands {
         #[arg(long)]
         reset: bool,
         /// When the withdrawn credentials expire anyway (RFC 3339).
-        #[arg(long)]
-        until: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, value_parser = vta_cli_common::time_fmt::instant_arg)]
+        until: Option<std::time::SystemTime>,
         /// Why, for your own record. Never put in the list.
         #[arg(long)]
         reason: Option<String>,
@@ -2328,10 +2407,72 @@ pub(crate) enum CalendarCommands {
         #[command(subcommand)]
         command: CalendarAlertsCommands,
     },
+    /// Invitations from people hosting events: list them, open one, answer it.
+    Invited {
+        #[command(subcommand)]
+        command: CalendarInvitedCommands,
+    },
     /// Private iCalendar feeds for a calendar application.
     Feeds {
         #[command(subcommand)]
         command: CalendarFeedsCommands,
+    },
+    /// Find-a-time: let your VTA answer a community's scheduling polls from your calendar.
+    Polls {
+        #[command(subcommand)]
+        command: CalendarPollsCommands,
+    },
+    /// Connect a calendar, guided: Apple iCloud, Google, Microsoft, busy time from a private
+    /// iCal address, or another CalDAV server — only what this VTA offers. Writes busy time
+    /// (no titles) and reads busy time back unless told otherwise; every question has a flag.
+    Connect {
+        /// `apple`, `google`, `microsoft`, `ics-busy` or `caldav`; asked when omitted.
+        #[arg(long, value_parser = ["apple", "icloud", "google", "microsoft", "ics-busy", "caldav"])]
+        provider: Option<String>,
+        /// TARGET SCOPE: the context the connector belongs to; asked when omitted.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: Option<String>,
+        /// Your own name for it (never sent to the provider).
+        #[arg(long)]
+        label: Option<String>,
+        /// What is written: `busy` (times only; the default), `titles` or `off`.
+        #[arg(long, value_parser = ["busy", "titles", "off"])]
+        write: Option<String>,
+        /// Do not read busy time back.
+        #[arg(long)]
+        no_busy: bool,
+        /// Google or Microsoft: `device-code` (enter a code at the provider, on any device)
+        /// or `authorization-code` (a browser on this machine). Default: what the VTA
+        /// recommends.
+        #[arg(long, value_parser = ["device-code", "authorization-code"])]
+        flow: Option<String>,
+        /// iCloud or CalDAV: the account (an Apple ID for iCloud).
+        #[arg(long)]
+        username: Option<String>,
+        /// Another CalDAV server: its HTTPS address.
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Ask nothing; fail with the missing flag instead. The default without a terminal.
+        #[arg(long)]
+        non_interactive: bool,
+        /// More trust contexts the same sign-in serves (repeatable), each written into a
+        /// calendar of its own at the provider. The provider can relate them: they are in one
+        /// account.
+        #[arg(long = "also-context", value_name = "ID")]
+        also_contexts: Vec<String>,
+        /// The name of the context's calendar at the provider; default `VTI — <context>`.
+        #[arg(long)]
+        calendar_name: Option<String>,
+        /// Print what this VTA does not offer and the operator's exact fix for each (Google
+        /// Cloud / Microsoft Entra steps and the config to add), ready to copy; connect nothing.
+        #[arg(long)]
+        help_operator: bool,
+    },
+    /// Calendars at Google, Microsoft or a CalDAV server (iCloud, Fastmail) the VTA writes
+    /// your events into and reads busy time from. The connection is held by the VTA.
+    Connectors {
+        #[command(subcommand)]
+        command: CalendarConnectorsCommands,
     },
     /// Write the calendar as an iCalendar file, and optionally the receipts kept.
     Export {
@@ -2375,12 +2516,84 @@ pub(crate) enum CalendarSettingsCommands {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub(crate) enum CalendarPollsCommands {
+    /// The communities whose scheduling polls your VTA answers for you in one context.
+    Show {
+        /// TARGET SCOPE: the context.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+    },
+    /// Let your VTA answer one community's scheduling polls from your calendar, or stop it.
+    /// Only `yes` / `if need be` / `no` per time leaves the VTA; your own answer always wins.
+    Set {
+        /// TARGET SCOPE: the context you hold your membership of the community in.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// The community's DID.
+        #[arg(long)]
+        community: String,
+        /// Answer (`--on`) or stop (`--off`).
+        #[arg(long, conflicts_with = "off", required_unless_present = "off")]
+        on: bool,
+        #[arg(long)]
+        off: bool,
+        /// Other contexts whose events count as busy too (repeatable).
+        #[arg(long = "also-count", value_name = "ID")]
+        also_count: Vec<String>,
+    },
+}
+
 fn parse_on_off(s: &str) -> Result<bool, String> {
     match s {
         "on" | "true" | "yes" => Ok(true),
         "off" | "false" | "no" => Ok(false),
         _ => Err(format!("`{s}`: expected on or off")),
     }
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum CalendarInvitedCommands {
+    /// The invitations held in a context (sends nothing to any host).
+    List {
+        /// TARGET SCOPE: the context of the invited identifier.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// Only these states (`inForce`, `withdrawn`, `lapsed`; repeatable). Default `inForce`.
+        #[arg(long = "state", value_name = "STATE")]
+        states: Vec<String>,
+    },
+    /// Open an invitation: read the event from its host, as the invited identifier.
+    Show {
+        /// The event identifier `pnm calendar invited list` printed.
+        event_id: String,
+        /// The host the invitation names (its DID).
+        #[arg(long, value_name = "DID")]
+        host: String,
+        /// TARGET SCOPE: the context of the invited identifier.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+    },
+    /// Answer an invitation, as the invited identifier: `going`, `maybe` or `withdraw`.
+    Respond {
+        /// The event identifier.
+        event_id: String,
+        /// `going`, `maybe` or `withdraw`.
+        #[arg(value_parser = ["going", "maybe", "withdraw"])]
+        answer: String,
+        /// The host the invitation names (its DID).
+        #[arg(long, value_name = "DID")]
+        host: String,
+        /// TARGET SCOPE: the context of the invited identifier.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// Plus-ones (going or maybe).
+        #[arg(long)]
+        guests: Option<u32>,
+        /// The name to be shown by on a visible roster.
+        #[arg(long)]
+        display_name: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2409,6 +2622,170 @@ pub(crate) enum CalendarAlertsCommands {
         /// TARGET SCOPE: the context.
         #[arg(long = "context", alias = "context-id", value_name = "ID")]
         context: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum CalendarConnectorsCommands {
+    /// Connect a calendar (`pnm calendar connect` is the guided way). For Google or Microsoft
+    /// this prints the provider's address to open in a browser and waits on a loopback port
+    /// for it to redirect back — or, with `--device-code`, shows a code to enter at Microsoft;
+    /// for CalDAV it asks for an app-specific password, and for `icsBusy` a private iCal
+    /// address, and seals it to the VTA.
+    Create {
+        /// TARGET SCOPE: the context the connector belongs to.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// `google`, `microsoft`, `caldav` or `icsBusy` (busy time only, from a private iCal
+        /// address).
+        #[arg(long, value_parser = ["google", "microsoft", "caldav", "icsBusy"])]
+        provider: String,
+        /// Microsoft: sign in by entering a code at Microsoft on any device; the VTA takes the
+        /// grant itself.
+        #[arg(long, conflicts_with = "redirect_uri")]
+        device_code: bool,
+        /// Your own name for it (never sent to the provider).
+        #[arg(long, default_value = "My calendar")]
+        label: String,
+        /// What is written for the context's events: `busy` (times only), `titles` or `off`.
+        #[arg(long, default_value = "busy", value_parser = ["busy", "titles", "off"])]
+        write: String,
+        /// Also read busy time back, so poll answers and find-a-time count it.
+        #[arg(long)]
+        read_busy: bool,
+        /// Contexts the busy time read counts in (repeatable); default the connector's own.
+        #[arg(long = "busy-context", value_name = "ID")]
+        busy_contexts: Vec<String>,
+        /// Calendars at the provider to read busy time from (repeatable); default the primary.
+        #[arg(long = "busy-calendar", value_name = "ID")]
+        busy_calendars: Vec<String>,
+        /// A redirect address your own client handles; default a loopback port here.
+        #[arg(long)]
+        redirect_uri: Option<String>,
+        /// CalDAV: the server's HTTPS address (e.g. `https://caldav.icloud.com/`).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// CalDAV: the account's user name.
+        #[arg(long)]
+        username: Option<String>,
+        /// The name of the context's calendar at the provider; default `VTI — <context>`.
+        #[arg(long)]
+        calendar_name: Option<String>,
+    },
+    /// Which trust contexts a connector serves: each written into a calendar of its own at the
+    /// provider, under the one sign-in.
+    Contexts {
+        #[command(subcommand)]
+        command: CalendarConnectorContextsCommands,
+    },
+    /// Relay the code a provider redirected back with, for a client that caught it itself.
+    Complete {
+        /// The connector `create` printed.
+        connector_id: String,
+        /// The `state` of the authorization request.
+        #[arg(long)]
+        state: String,
+        /// The code the provider redirected back with.
+        #[arg(long, conflicts_with = "error", required_unless_present = "error")]
+        code: Option<String>,
+        /// The `error` the provider redirected back with instead.
+        #[arg(long)]
+        error: Option<String>,
+    },
+    /// The connectors you may see, each once across every context it serves, never with a
+    /// credential or the provider account.
+    List {
+        /// TARGET SCOPE: only those serving this context.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: Option<String>,
+    },
+    /// One connector: its state, what it writes and reads, and its last fault.
+    Show { connector_id: String },
+    /// Change what a connector writes or reads, ask the provider again, or give a CalDAV
+    /// server a new password.
+    Update {
+        connector_id: String,
+        #[arg(long)]
+        label: Option<String>,
+        /// What is written for the connector's own context: `busy`, `titles` or `off`.
+        #[arg(long, value_parser = ["busy", "titles", "off"])]
+        write: Option<String>,
+        /// Read busy time back (`on` / `off`).
+        #[arg(long = "read-busy", value_parser = parse_on_off)]
+        read_busy: Option<bool>,
+        /// Contexts the busy time read counts in (repeatable).
+        #[arg(long = "busy-context", value_name = "ID")]
+        busy_contexts: Vec<String>,
+        /// Ask the provider for a new grant (Google, Microsoft).
+        #[arg(long)]
+        reauthorize: bool,
+        /// With `--reauthorize`: a redirect address your own client handles.
+        #[arg(long, requires = "reauthorize")]
+        redirect_uri: Option<String>,
+        /// With `--reauthorize`: by a code entered at Microsoft rather than a redirect.
+        #[arg(long, requires = "reauthorize", conflicts_with = "redirect_uri")]
+        device_code: bool,
+        /// A new private iCal address (`icsBusy`), read without echo or from stdin.
+        #[arg(long)]
+        ics_address: bool,
+        /// A new app-specific password (CalDAV); give the server and account again.
+        #[arg(long, requires_all = ["endpoint", "username"])]
+        password: bool,
+        #[arg(long, requires = "password")]
+        endpoint: Option<String>,
+        #[arg(long, requires = "password")]
+        username: Option<String>,
+    },
+    /// Remove a connector: the VTA deletes its calendar at the provider (unless kept),
+    /// revokes the grant and forgets the credential.
+    Remove {
+        connector_id: String,
+        /// Leave the VTA's calendar at the provider as it stands.
+        #[arg(long)]
+        keep_calendar: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum CalendarConnectorContextsCommands {
+    /// Serve another context: the VTA makes its calendar at the provider before writing into
+    /// it. Asks first, unless `--yes`: the provider holds it in the same account as the others.
+    Add {
+        connector_id: String,
+        /// TARGET SCOPE: the context to add; you need standing in it.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// What is written for it: `busy` (times only) or `titles`.
+        #[arg(long, default_value = "busy", value_parser = ["busy", "titles"])]
+        write: String,
+        /// Its calendar's name at the provider; default `VTI — <context>`.
+        #[arg(long)]
+        calendar_name: Option<String>,
+        /// Do not count busy time read back in it.
+        #[arg(long)]
+        no_busy: bool,
+        /// Add it without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Stop serving a context: its calendar at the provider and everything written there are
+    /// deleted, and its busy time stops counting there.
+    Remove {
+        connector_id: String,
+        /// TARGET SCOPE: the context to stop serving.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+    },
+    /// Change what is written for a context, or rename its calendar at the provider.
+    Set {
+        connector_id: String,
+        /// TARGET SCOPE: the context.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        #[arg(long, value_parser = ["busy", "titles", "off"])]
+        write: Option<String>,
+        #[arg(long)]
+        calendar_name: Option<String>,
     },
 }
 
@@ -2447,6 +2824,422 @@ pub(crate) enum CalendarFeedsCommands {
     Revoke {
         /// The feed identifier `list` printed.
         feed_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum FindtimeCommands {
+    /// Ask contacts when they are free: 2 – 30 candidate times, each told by a notification.
+    Create {
+        /// TARGET SCOPE: the context the host persona is held in.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// The persona DID to ask as.
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        description: Option<String>,
+        /// Who sees the answers: `visible` (each other, by display name), `hostsOnly` or
+        /// `hidden` (counts only). Fixed once made.
+        #[arg(long, default_value = "hostsOnly")]
+        voters: String,
+        /// A candidate time `<id>=<YYYY-MM-DDTHH:MM>` (repeat 2 – 30 times).
+        #[arg(long = "slot", value_name = "ID=START", required = true)]
+        slots: Vec<String>,
+        /// The IANA zone the times are in.
+        #[arg(long = "time-zone", value_name = "ZONE")]
+        time_zone: String,
+        /// How long each lasts (ISO 8601, e.g. `PT1H`).
+        #[arg(long, default_value = "PT1H")]
+        duration: String,
+        /// A contact to ask (repeatable).
+        #[arg(long = "invite", value_name = "DID", required = true)]
+        invitees: Vec<String>,
+        /// When it stops taking answers (RFC 3339).
+        #[arg(long = "closes-at")]
+        closes_at: Option<String>,
+    },
+    /// One of your requests, with the answers its voters setting lets you see.
+    Show {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        request_id: String,
+    },
+    /// Your requests in one context.
+    List {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// `open` or `closed`.
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// Close a request; `--chosen` makes a draft event of that time (nobody is invited yet).
+    Close {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        request_id: String,
+        #[arg(long)]
+        chosen: Option<String>,
+    },
+    /// Delete a request and its answers.
+    Delete {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        request_id: String,
+    },
+    /// The requests your contacts sent you. Tells no host.
+    Invited {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// `open` or `closed`.
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Read a request from its host, as the identifier it invited.
+    Read {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        #[arg(long)]
+        host: String,
+        request_id: String,
+    },
+    /// Answer a request yourself; your VTA answers it for you no more.
+    Answer {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        #[arg(long)]
+        host: String,
+        request_id: String,
+        /// `<id>=yes|if-need-be|no` (repeatable).
+        #[arg(long = "answer", value_name = "ID=CHOICE", required = true)]
+        answers: Vec<String>,
+        /// The name other invitees see, where the host chose `visible`.
+        #[arg(long = "display-name")]
+        display_name: Option<String>,
+    },
+    /// Let your VTA answer one host's requests from your calendar.
+    Auto {
+        #[command(subcommand)]
+        command: FindtimeAutoCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum FindtimeAutoCommands {
+    /// The hosts your VTA answers for, in one context.
+    Show {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+    },
+    /// Answer (`--on`) or stop (`--off`) one host's requests from your calendar.
+    Set {
+        /// TARGET SCOPE: the context of the identifier the host invites.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long, conflicts_with = "off", required_unless_present = "off")]
+        on: bool,
+        #[arg(long)]
+        off: bool,
+        /// Other contexts whose events count as busy too (repeatable).
+        #[arg(long = "also-count", value_name = "ID")]
+        also_count: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpCommands {
+    /// Which Management Client grant requests are put to.
+    #[command(name = "management-client")]
+    ManagementClient {
+        #[command(subcommand)]
+        command: HcpManagementClientCommands,
+    },
+    /// The person's grants: list them, revoke one (`hcp/grants/{list,revoke}`).
+    Grants {
+        #[command(subcommand)]
+        command: HcpGrantsCommands,
+    },
+    /// Read the person's HCP audit log (`hcp/audit/read`).
+    Audit {
+        #[command(flatten)]
+        filter: HcpReadFilter,
+        /// Only events of this type, such as `context.read`.
+        #[arg(long, value_name = "TYPE")]
+        event_type: Option<String>,
+    },
+    /// What each client was disclosed, and how revocation notices are delivered
+    /// (`hcp/disclosures/summary`).
+    Disclosures {
+        #[command(flatten)]
+        filter: HcpReadFilter,
+    },
+    /// The directives the person gives Context Clients (`hcp/directives/{list,remove}`).
+    Directives {
+        #[command(subcommand)]
+        command: HcpDirectivesCommands,
+    },
+    /// Standing rules: grant requests refused without asking (`hcp/rules/*`).
+    Rules {
+        #[command(subcommand)]
+        command: HcpRulesCommands,
+    },
+    /// Govern one entry: erase, confirm, recategorise, restrict its purposes.
+    Entries {
+        #[command(subcommand)]
+        command: HcpEntriesCommands,
+    },
+    /// Export the person's whole HCP context to a file, written owner-only (`hcp/export`;
+    /// in chunks when the VTA answers `tooLarge`, or with `--chunked`).
+    Export {
+        /// Where to write the export document.
+        #[arg(long, value_name = "FILE")]
+        out: std::path::PathBuf,
+        /// Include superseded versions.
+        #[arg(long)]
+        include_versions: bool,
+        /// Include the audit log.
+        #[arg(long)]
+        include_audit: bool,
+        /// Omit deleted entries.
+        #[arg(long)]
+        exclude_deleted: bool,
+        /// Use the chunked transfer from the start.
+        #[arg(long)]
+        chunked: bool,
+    },
+    /// Import an HCP export document from a file (`hcp/import`; in chunks above 512 KiB, or
+    /// with `--chunked`).
+    Import {
+        /// The export document (JSON).
+        #[arg(long, value_name = "FILE")]
+        file: std::path::PathBuf,
+        /// Report what the import would do and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Use the chunked transfer whatever the size.
+        #[arg(long)]
+        chunked: bool,
+    },
+    /// Which VTA context is the person's HCP context, and how its keys map to categories
+    /// (`hcp/context-sources/{get,set}`).
+    #[command(name = "context-sources")]
+    ContextSources {
+        #[command(subcommand)]
+        command: HcpContextSourcesCommands,
+    },
+}
+
+/// The filters `pnm hcp audit` and `pnm hcp disclosures` share.
+#[derive(clap::Args, Debug)]
+pub(crate) struct HcpReadFilter {
+    /// Only this HCP category.
+    #[arg(long)]
+    pub(crate) category: Option<String>,
+    /// Only this HCP Client, by its client identifier.
+    #[arg(long)]
+    pub(crate) client: Option<String>,
+    /// At or after this instant (RFC 3339).
+    #[arg(long, value_name = "INSTANT")]
+    pub(crate) from: Option<String>,
+    /// At or before this instant (RFC 3339).
+    #[arg(long, value_name = "INSTANT")]
+    pub(crate) to: Option<String>,
+    /// Page size.
+    #[arg(long)]
+    pub(crate) limit: Option<u64>,
+    /// Continue from a previous page's cursor.
+    #[arg(long)]
+    pub(crate) cursor: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpGrantsCommands {
+    /// List the person's grants by status (default: active).
+    List {
+        /// `active`, `revoked` or `expired`.
+        #[arg(long, value_parser = ["active", "revoked", "expired"])]
+        status: Option<String>,
+        /// Page size.
+        #[arg(long)]
+        limit: Option<u64>,
+        /// Continue from a previous page's cursor.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Revoke a grant; its client is notified. A repeat revoke succeeds.
+    Revoke {
+        /// The grant's id (`urn:uuid:…`).
+        grant_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpDirectivesCommands {
+    /// List the directives the person has set.
+    List,
+    /// Remove a directive.
+    Remove {
+        /// The directive's id (`urn:uuid:…`).
+        directive_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpRulesCommands {
+    /// Set a standing rule. Without `--operator` it applies to every operator, which needs
+    /// `--requires`; without `--category`, to every category.
+    Set {
+        /// A Client Operator, or a DNS domain covering its subdomains (repeatable).
+        #[arg(long = "operator", value_name = "OPERATOR")]
+        operators: Vec<String>,
+        /// An HCP category (repeatable).
+        #[arg(long = "category", value_name = "CATEGORY")]
+        categories: Vec<String>,
+        /// A conformance claim a client must make to escape the rule (repeatable).
+        #[arg(long = "requires", value_name = "URI")]
+        requires: Vec<String>,
+    },
+    /// List the standing rules.
+    List,
+    /// Remove a standing rule.
+    Remove {
+        /// The rule's id (`urn:uuid:…`).
+        rule_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpEntriesCommands {
+    /// Erase an entry and every version of it. Not reversible.
+    #[command(name = "hard-delete")]
+    HardDelete {
+        /// The entry's id (`urn:uuid:…`).
+        entry_id: String,
+    },
+    /// Confirm (or `--reject`) the entry's current version.
+    Confirm {
+        /// The entry's id.
+        entry_id: String,
+        /// The version confirmed; it must still be current.
+        #[arg(long)]
+        version: u64,
+        /// Reject the version instead.
+        #[arg(long)]
+        reject: bool,
+    },
+    /// Replace the entry's categories whole.
+    #[command(name = "set-categories")]
+    SetCategories {
+        /// The entry's id.
+        entry_id: String,
+        /// The version changed; it must still be current.
+        #[arg(long)]
+        version: u64,
+        /// An HCP category (repeatable, at least one).
+        #[arg(long = "category", value_name = "CATEGORY", required = true)]
+        categories: Vec<String>,
+    },
+    /// Set the purposes the entry may be used for; with no `--purpose`, lift the limit.
+    #[command(name = "restrict-purposes")]
+    RestrictPurposes {
+        /// The entry's id.
+        entry_id: String,
+        /// The version changed; it must still be current.
+        #[arg(long)]
+        version: u64,
+        /// A purpose code URI (repeatable).
+        #[arg(long = "purpose", value_name = "URI")]
+        purposes: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpContextSourcesCommands {
+    /// Show the person's HCP context sources and the VTA's own exclusions.
+    Get,
+    /// Replace the setting whole: one context, its default category, its prefix map.
+    /// `--clear` names no context (nothing is deleted; setting it back restores its entries).
+    Set {
+        /// The VTA context whose memory items are HCP entries.
+        #[arg(
+            long,
+            value_name = "ID",
+            required_unless_present = "clear",
+            conflicts_with = "clear"
+        )]
+        context: Option<String>,
+        /// The category of an item no prefix maps.
+        #[arg(long, value_name = "CATEGORY", requires = "context")]
+        default_category: Option<String>,
+        /// PREFIX=CATEGORY: items whose key begins with PREFIX take CATEGORY (repeatable).
+        #[arg(long = "map", value_name = "PREFIX=CATEGORY", requires = "context")]
+        maps: Vec<String>,
+        /// A key prefix whose items are never HCP entries (repeatable).
+        #[arg(long = "exclude", value_name = "PREFIX", requires = "context")]
+        excluded: Vec<String>,
+        /// Name no context.
+        #[arg(long)]
+        clear: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpManagementClientCommands {
+    /// Show the Management Client keys, the primary grant requests are put to, the keys that
+    /// left (and any compromise mark), where the choice comes from, when the primary was last
+    /// seen, and whether a grant request could reach it now.
+    Get,
+    /// Make one key the whole Management Client list and its primary: an admin of this VTA
+    /// unrestricted in scope.
+    ///
+    /// Replacing a list in effect needs `--replace`, sent as a key on that list.
+    Set {
+        /// The admin DID to put grant requests to.
+        did: String,
+        /// Replace the list in effect (sent as a key on it).
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Add another device's key to the list (sent as a key on it). The new key must be an
+    /// admin of this VTA unrestricted in scope.
+    Add {
+        /// The new key's DID.
+        did: String,
+    },
+    /// Take a key off the list (sent as a key on it). A key removing itself leaves at once;
+    /// removing another key is pending for the VTA's removal delay (24 hours by default),
+    /// during which any listed key can cancel it. Removing the primary makes the next key
+    /// primary; the list is never left empty.
+    Remove {
+        /// The key's DID.
+        did: String,
+        /// Mark the key compromised, so its writes stop counting as the person's until
+        /// confirmed from another key. May name a key removed earlier; the mark waits the
+        /// removal delay too.
+        #[arg(long)]
+        compromised: bool,
+        /// With `--compromised`: from when (RFC 3339). Default: from when it joined.
+        #[arg(
+            long,
+            requires = "compromised",
+            value_name = "INSTANT",
+            value_parser = vta_cli_common::time_fmt::instant_arg
+        )]
+        since: Option<std::time::SystemTime>,
+    },
+    /// Make a key already on the list the primary that grant requests are put to.
+    Primary {
+        /// The key's DID.
+        did: String,
+    },
+    /// Cancel the pending removal of a key (sent as any key on the list, the target included).
+    CancelRemoval {
+        /// The DID whose removal is pending.
+        did: String,
     },
 }
 
@@ -2590,11 +3383,11 @@ pub(crate) enum MemoryCommands {
         #[arg(long)]
         actor: Option<String>,
         /// From this time, RFC 3339 (e.g. 2026-11-01T00:00:00Z). Inclusive.
-        #[arg(long)]
-        from: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, value_parser = vta_cli_common::time_fmt::instant_arg)]
+        from: Option<std::time::SystemTime>,
         /// Until this time, RFC 3339. Exclusive.
-        #[arg(long)]
-        to: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, value_parser = vta_cli_common::time_fmt::instant_arg)]
+        to: Option<std::time::SystemTime>,
         /// Show at most this many rows.
         #[arg(long, default_value_t = 50)]
         limit: usize,
@@ -2657,10 +3450,19 @@ pub(crate) enum ClaimDidCommands {
 pub(crate) enum BootstrapCommands {
     /// Generate an ephemeral keypair and emit a BootstrapRequest for the producer.
     ///
-    /// The X25519 secret is stored on disk under
-    /// `~/.config/pnm/bootstrap-secrets/<bundle_id>.key` (mode 0600). The
-    /// emitted JSON file contains only the public key, a fresh nonce, and an
+    /// The Ed25519 seed is stored on disk under
+    /// `~/.config/pnm/bootstrap-secrets/<bundle_id>.v2.key` (mode 0600). The
+    /// emitted JSON file contains only public keys, a fresh nonce, and an
     /// optional label — no secrets cross the boundary.
+    ///
+    /// The request is version 2: it carries a post-quantum (X-Wing) key the
+    /// producer seals to, and `bootstrap open` refuses a bundle sealed
+    /// without it.
+    ///
+    /// It also declares, signed by its key, that this pnm can take up a
+    /// context admin grant (`bootstrap open --out`), so `contexts
+    /// reprovision` sends one — no admin private key — instead of minting a
+    /// key for you.
     Request {
         /// Output path for the BootstrapRequest JSON.
         #[arg(long)]
@@ -2668,6 +3470,24 @@ pub(crate) enum BootstrapCommands {
         /// Optional human-readable label visible to the operator.
         #[arg(long)]
         label: Option<String>,
+        /// Make a version 1 (X25519-only) request, for a producer that takes
+        /// only a did:key and a nonce — such as a VTA serving only
+        /// `vta/attestation/mnemonic-export/1.1`. Not post-quantum. The
+        /// same as `--suite v1`.
+        #[arg(long, conflicts_with = "suite")]
+        classical: bool,
+        /// The sealed-transfer suite to ask for: v2 (X-Wing, the default),
+        /// v3 (ML-KEM-1024, for a producer that seals it) or v1.
+        #[arg(long, value_enum)]
+        suite: Option<vta_cli_common::sealed_consumer::SuiteArg>,
+        /// Leave out the declaration that this pnm can take up a context
+        /// admin grant: a reprovision then mints an admin key and seals it in.
+        /// Needed only for a producer too old to read the declaration (it
+        /// refuses the request with "unknown field `accepts`"). A Fig-era
+        /// producer is also older than version 2 requests: pair this with
+        /// `--classical`, or it refuses with "unknown field `kem_key`".
+        #[arg(long)]
+        no_admin_grant: bool,
     },
     /// Open an armored sealed bundle returned by the producer.
     ///
@@ -2679,6 +3499,19 @@ pub(crate) enum BootstrapCommands {
     /// the admin `CredentialBundle` as JSON for services that read one
     /// from a file (e.g. the trust registry's `TR_VTA_CREDENTIAL`).
     ///
+    /// A `ContextAdminGrant` (what `contexts reprovision` makes for a
+    /// request from this pnm) carries no private key: it enrols the request key
+    /// provisionally. `--out` takes it up — signs in to the VTA with the
+    /// request key, rolls the entry over to a long-term key minted here
+    /// (VTI-CLT-017) and writes that key's credential. Run it before the
+    /// grant lapses. Until the take-up succeeds, the new key is kept in
+    /// pnm's bootstrap secret store beside the request seed, bound to the
+    /// bundle, and `--out` is written only once the VTA shows the new key as
+    /// the context's admin and the provisional entry gone. An interrupted run
+    /// resumes with that same key when run again, to the same or another
+    /// `--out` path. The take-up refuses an `--out` that already exists
+    /// unless `--force` is given, and never uses the key in such a file.
+    ///
     /// Only a successful `--out` write consumes the single-use bootstrap
     /// secret. Inspecting keeps it, so the bundle can still be installed.
     Open {
@@ -2686,13 +3519,21 @@ pub(crate) enum BootstrapCommands {
         #[arg(long)]
         bundle: std::path::PathBuf,
         /// Write the extracted admin credential to this path as JSON
-        /// (created 0600). Only valid for `AdminCredential` and
-        /// `ContextProvision` payloads. The bundle must be anchored: by
+        /// (created 0600). Only valid for `AdminCredential`,
+        /// `ContextProvision` and `ContextAdminGrant` payloads (the last
+        /// writes the long-term key it takes the grant up with). The bundle must be anchored: by
         /// `--expect-digest`, or by a signature from `--expect-vta-did`.
         /// When `--expect-vta-did` is given, the credential must be for
         /// that VTA.
         #[arg(long)]
         out: Option<std::path::PathBuf>,
+        /// When taking up a `ContextAdminGrant`, replace an `--out` file that
+        /// already exists. A new long-term key is still minted for the grant
+        /// (or the one an interrupted take-up of it kept is reused); the key
+        /// in the existing file is never used. The file is replaced only once
+        /// the take-up has succeeded.
+        #[arg(long, requires = "out")]
+        force: bool,
         /// Expected SHA-256 digest, communicated out-of-band by the producer.
         #[arg(long)]
         expect_digest: Option<String>,
@@ -2757,6 +3598,18 @@ pub(crate) enum BootstrapCommands {
         /// `--expect-pcr0`, but for the signing cert.
         #[arg(long)]
         expect_pcr8: Option<String>,
+        /// Pin the KMS key the enclave seals its seed under
+        /// (`arn:aws:kms:<region>:<account>:key/<id>`). Before claiming,
+        /// fetch a fresh config attestation and refuse unless the pinned
+        /// image reports booting with this `tee.kms.key_arn`. Required in
+        /// practice for fleet (un-baked, `BAKE_CONFIG=false`) images, where
+        /// the parent host supplies the key and PCR0 does not cover it;
+        /// without it, connect warns. Needs `--expect-pcr0`.
+        // `--expect-pcr0` is required by `validate_connect_anchor`, not by
+        // clap: clap drops a `requires` when the required arg conflicts with
+        // one present (`--no-verify-pcr0`), which is exactly the case to refuse.
+        #[arg(long, value_name = "ARN", env = "PNM_EXPECT_KEY_ARN")]
+        expect_key_arn: Option<String>,
         /// Public claim DID printed by `claim-did create` and supplied at VTA
         /// creation. Selects the claim key in the OS keyring. Never the private key.
         /// Without it, the key stored under the slug by older pnm is used.
@@ -2804,6 +3657,11 @@ pub(crate) enum BootstrapCommands {
         /// Free-form human label echoed back in audit logs.
         #[arg(long)]
         label: Option<String>,
+        /// The sealed-transfer suite to ask for: v2 (X-Wing, the default,
+        /// `provision/integration/0.4`), v3 (ML-KEM-1024, `0.5`) or v1
+        /// (`0.3`).
+        #[arg(long, value_enum, default_value_t)]
+        suite: vta_cli_common::sealed_consumer::SuiteArg,
         /// Output path for the signed BootstrapRequest JSON.
         #[arg(long)]
         out: std::path::PathBuf,
@@ -3037,6 +3895,13 @@ pub(crate) enum BackupCommands {
         /// a DID of its own. Without it a backup of another DID is refused.
         #[arg(long)]
         replace_identity: bool,
+        /// A **move**: the backup's VTA has been retired, and this one takes
+        /// over its identity *and* its hosted-DID registrations (which a plain
+        /// `--replace-identity` detaches). Implies `--replace-identity`. Use it
+        /// only when the source no longer runs — two VTAs with one identity
+        /// would publish over each other.
+        #[arg(long = "move")]
+        move_identity: bool,
         /// Read the backup password from this file, or `-` for stdin. Without
         /// it, PNM_BACKUP_PASSWORD is read, then the terminal is asked (no echo).
         /// With none of them and no terminal, the command fails rather than
@@ -3087,7 +3952,27 @@ pub(crate) enum VtaCommands {
     },
     /// Restart the VTA service (soft restart — reloads config and reconnects)
     Restart,
-    /// Open a sealed `vta/attestation/mnemonic-export/1.1` backup bundle.
+    /// List the Trust Tasks this VTA serves, grouped by family, with the
+    /// versions served for each — or check for specific ones.
+    ///
+    /// Asks the VTA (`trust-task-discovery`), which answers from its own
+    /// dispatch table. Needs an authenticated connection, like any other
+    /// task.
+    ///
+    ///   pnm vta tasks
+    ///   pnm vta tasks --check rooms/owner/retire/0.1
+    ///   pnm vta tasks --check vta/dids/attest --check acl/list/0.4
+    ///
+    /// Exits 3 if any check is not served.
+    Tasks {
+        /// A Trust Task to check for; repeatable. With a version
+        /// (`rooms/owner/retire/0.1`) it is served or missing; a bare slug
+        /// (`rooms/owner/retire`) reports every version served. The full
+        /// Type URI (`https://trusttasks.org/spec/…`) is accepted too.
+        #[arg(long = "check", value_name = "TYPE")]
+        check: Vec<String>,
+    },
+    /// Open a sealed `vta/attestation/mnemonic-export` (1.1 – 1.3) backup bundle.
     Mnemonic {
         #[command(subcommand)]
         command: MnemonicCommands,
@@ -3245,9 +4130,8 @@ pub(crate) enum WebvhCommands {
     ///
     /// **Non-interactive:** supply `--document <file>` (and
     /// optionally per-field flags) or `--options-file <file>` for
-    /// scripted updates. Witness changes need `--options-file`
-    /// because the multibase-id wire shape is awkward to express
-    /// on the command line.
+    /// scripted updates. Witnesses aren't supported yet: an options
+    /// file naming some is refused.
     ///
     /// The DID's top-level `id` is treated as a permanent
     /// commitment from the first LogEntry — changing it in the
@@ -3310,6 +4194,188 @@ pub(crate) enum WebvhCommands {
         /// Remove every did:scid entry for this log from `alsoKnownAs`.
         #[arg(long, visible_alias = "off")]
         remove: bool,
+        /// Audit label for this update.
+        #[arg(long)]
+        label: Option<String>,
+        /// Skip the "Publish?" confirmation prompt. `--yes`, as on every
+        /// other command; `--no-confirm` is still accepted (#2591).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+    },
+    /// Remove the X-Wing key-agreement key of an existing DID
+    /// (`vta/webvh/dids/update/1.4`, `xwingKeyAgreement: false`).
+    ///
+    /// Versions 1.2 and 1.3 derived it from the DID's X25519 key-agreement
+    /// secret, so it protects nothing against a quantum adversary; this VTA
+    /// lists none, and refuses an update whose entry would still carry one
+    /// (`derivedXWingKey`) until it is removed. Like any document change this
+    /// publishes an entry and ROTATES the DID's update key.
+    XwingKeyDid {
+        /// The DID (its did:webvh or did:scid form).
+        #[arg(long)]
+        did: String,
+        /// Remove every X-Wing key-agreement method (required: this VTA lists
+        /// no X-Wing key).
+        #[arg(long, visible_alias = "off", required = true)]
+        remove: bool,
+        /// Audit label for this update.
+        #[arg(long)]
+        label: Option<String>,
+        /// Skip the "Publish?" confirmation prompt. `--yes`, as on every
+        /// other command; `--no-confirm` is still accepted (#2591).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+    },
+    /// Raise a single-key (level-1) identity to a key-role identity at key
+    /// assurance level 2 (`vta/dids/upgrade/1.3`, CONVENTIONS §3.5), in place
+    /// and without changing its identifier.
+    ///
+    /// The VTA mints a key for every role, settles the single key as
+    /// `--previous-keys` says, moves the update authority to a level-2 key and
+    /// declares the new level, in one log entry, which also ROTATES the update
+    /// key. A level is never lowered. Raise an identity before setting its
+    /// posture (`dids posture`). The preview is shown first; nothing is
+    /// published until you confirm and approve.
+    UpgradeDid {
+        /// The DID (did:webvh or did:scid).
+        #[arg(long)]
+        did: String,
+        /// The level to raise to. Only 2: level 3 needs a recovery commitment
+        /// this command does not take.
+        #[arg(long, default_value = "2", value_parser = ["2"])]
+        level: String,
+        /// What becomes of the single key: `keep` (default; it stays, bound as
+        /// the `operational` key only, so what it signed and the sessions it
+        /// holds keep working), `retire` (removed; what it signed stays valid)
+        /// or `revoke` (it may have been exposed: marked revoked from
+        /// `--compromised-since`, and everything it signed must be re-issued).
+        #[arg(long, default_value = "keep", value_parser = ["keep", "retire", "revoke"])]
+        previous_keys: String,
+        /// With `--previous-keys revoke` (and only then): when the key may
+        /// first have been exposed, RFC 3339. Err early.
+        #[arg(long, required_if_eq("previous_keys", "revoke"))]
+        compromised_since: Option<String>,
+        /// The roles and algorithms to mint, one `role=alg[,alg]` per role
+        /// (e.g. `--layout attestation=ed25519,mldsa44
+        /// operational=ed25519,mldsa65
+        /// messaging=x25519,mlkem768x25519,mlkem1024` for hybrid post-quantum
+        /// keys). Names `operational` and `messaging`, and `attestation` to
+        /// mint attestation keys: a layout without `attestation` mints none.
+        /// Each algorithm must suit its role. Without `--layout` the VTA mints
+        /// one `attestation` and one `operational` key of the single key's
+        /// algorithm and one `x25519` `messaging` key.
+        #[arg(
+            long,
+            num_args = 1..,
+            value_name = "ROLE=ALG[,ALG]",
+            value_parser = vta_cli_common::commands::did_raise::parse_role_layout
+        )]
+        layout: Vec<vta_sdk::specs::vta::dids::upgrade::v1_5::RoleLayout>,
+        /// Reason recorded in the audit trail.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Apply the raise although a holder of the DID's keys outside this
+        /// VTA (a service it provisioned, such as did-hosting) loses the keys
+        /// it uses; the holder must then be given the new keys. See
+        /// `--help` for what a holder break means.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::UPGRADE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
+        /// Skip the "Publish?" confirmation prompt (the preview is still
+        /// shown).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Set a key-role identity's cryptographic posture
+    /// (`vta/dids/posture/set/1.0`, CONVENTIONS §21): `classical`, `hybrid`
+    /// or `pq`.
+    ///
+    /// The VTA mints the posture's keys, sets the DIDComm `accept` lists and
+    /// publishes them in one log entry, which also rotates the update key.
+    /// Moving down retires the post-quantum keys for good. The preview is
+    /// shown first; nothing is published until you confirm and approve.
+    PostureDid {
+        /// The DID (a level-2 key-role identity, did:webvh or did:scid).
+        #[arg(long)]
+        did: String,
+        /// The posture: classical, hybrid or pq.
+        #[arg(value_parser = ["classical", "hybrid", "pq"])]
+        posture: String,
+        /// Algorithm of a new attestation key: mldsa44 (default) or the
+        /// draft mldsa65 / mldsa87. An existing attestation key keeps its own.
+        #[arg(long, value_parser = ["mldsa44", "mldsa65", "mldsa87"])]
+        attestation_key_type: Option<String>,
+        /// Reason recorded in the audit trail.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Apply the change although a holder of the DID's keys outside this
+        /// VTA (a service it provisioned, such as did-hosting) loses keys it
+        /// uses; the holder must then be given the new keys. See `--help`
+        /// for what a holder break means.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::POSTURE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
+        /// Skip the "Publish?" confirmation prompt (the preview is still
+        /// shown).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
+    },
+    /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
+    /// advertise or withdraw the hybrid post-quantum DIDComm profile
+    /// (`vta/webvh/dids/update/1.4`).
+    ///
+    /// The VTA mints the key from its seed under the DID's context and keeps
+    /// it (keys/_shared/0.4 CONVENTIONS §8); the caller never sends one. It is
+    /// listed under `keyAgreement` after the X25519 key, and exported to
+    /// whoever operates the DID (`vta/contexts/secrets`): a mediator whose DID
+    /// the VTA manages loads it at its next refresh (at most an hour) or
+    /// restart. `--pq-hybrid` adds `didcomm/v2;env=pq-hybrid` to the DIDComm
+    /// services' `accept` lists — on the VTA's own DID only while `[crypto]
+    /// pq_hybrid_didcomm` is on; on any other DID you vouch that its receivers
+    /// hold the key (audited). Like any document change this publishes an
+    /// entry and ROTATES the DID's update key.
+    #[command(group(
+        clap::ArgGroup::new("ml_kem")
+            .required(true)
+            .multiple(true)
+            .args(["list", "remove", "pq_hybrid", "no_pq_hybrid"])
+    ))]
+    MlKemKeyDid {
+        /// The DID (its did:webvh or did:scid form).
+        #[arg(long)]
+        did: String,
+        /// List an ML-KEM-1024 key under `keyAgreement` (minted unless one the
+        /// VTA holds is already listed).
+        #[arg(long, visible_alias = "on", conflicts_with = "remove")]
+        list: bool,
+        /// Remove every ML-KEM-1024 key-agreement method — and, with the last,
+        /// the hybrid profile.
+        #[arg(long, visible_alias = "off")]
+        remove: bool,
+        /// Advertise the hybrid post-quantum DIDComm profile. Without
+        /// `--remove` it also lists the key, as `--list` does: the profile
+        /// needs one the VTA holds.
+        #[arg(long, conflicts_with = "no_pq_hybrid")]
+        pq_hybrid: bool,
+        /// Withdraw the hybrid post-quantum DIDComm profile.
+        #[arg(long)]
+        no_pq_hybrid: bool,
         /// Audit label for this update.
         #[arg(long)]
         label: Option<String>,
@@ -3671,9 +4737,8 @@ pub(crate) enum DidMgmtDidCommands {
     ///
     /// **Non-interactive:** supply `--document <file>` (and
     /// optionally per-field flags) or `--options-file <file>` for
-    /// scripted updates. Witness changes need `--options-file`
-    /// because the multibase-id wire shape is awkward to express
-    /// on the command line.
+    /// scripted updates. Witnesses aren't supported yet: an options
+    /// file naming some is refused.
     Edit {
         /// The DID to edit.
         #[arg(long)]
@@ -3731,6 +4796,188 @@ pub(crate) enum DidMgmtDidCommands {
         /// Remove every did:scid entry for this log from `alsoKnownAs`.
         #[arg(long, visible_alias = "off")]
         remove: bool,
+        /// Audit label for this update.
+        #[arg(long)]
+        label: Option<String>,
+        /// Skip the "Publish?" confirmation prompt. `--yes`, as on every
+        /// other command; `--no-confirm` is still accepted (#2591).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+    },
+    /// Remove the X-Wing key-agreement key of an existing DID
+    /// (`vta/webvh/dids/update/1.4`, `xwingKeyAgreement: false`).
+    ///
+    /// Versions 1.2 and 1.3 derived it from the DID's X25519 key-agreement
+    /// secret, so it protects nothing against a quantum adversary; this VTA
+    /// lists none, and refuses an update whose entry would still carry one
+    /// (`derivedXWingKey`) until it is removed. Like any document change this
+    /// publishes an entry and ROTATES the DID's update key.
+    XwingKey {
+        /// The DID (its did:webvh or did:scid form).
+        #[arg(long)]
+        did: String,
+        /// Remove every X-Wing key-agreement method (required: this VTA lists
+        /// no X-Wing key).
+        #[arg(long, visible_alias = "off", required = true)]
+        remove: bool,
+        /// Audit label for this update.
+        #[arg(long)]
+        label: Option<String>,
+        /// Skip the "Publish?" confirmation prompt. `--yes`, as on every
+        /// other command; `--no-confirm` is still accepted (#2591).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+    },
+    /// Raise a single-key (level-1) identity to a key-role identity at key
+    /// assurance level 2 (`vta/dids/upgrade/1.3`, CONVENTIONS §3.5), in place
+    /// and without changing its identifier.
+    ///
+    /// The VTA mints a key for every role, settles the single key as
+    /// `--previous-keys` says, moves the update authority to a level-2 key and
+    /// declares the new level, in one log entry, which also ROTATES the update
+    /// key. A level is never lowered. Raise an identity before setting its
+    /// posture (`dids posture`). The preview is shown first; nothing is
+    /// published until you confirm and approve.
+    Upgrade {
+        /// The DID (did:webvh or did:scid).
+        #[arg(long)]
+        did: String,
+        /// The level to raise to. Only 2: level 3 needs a recovery commitment
+        /// this command does not take.
+        #[arg(long, default_value = "2", value_parser = ["2"])]
+        level: String,
+        /// What becomes of the single key: `keep` (default; it stays, bound as
+        /// the `operational` key only, so what it signed and the sessions it
+        /// holds keep working), `retire` (removed; what it signed stays valid)
+        /// or `revoke` (it may have been exposed: marked revoked from
+        /// `--compromised-since`, and everything it signed must be re-issued).
+        #[arg(long, default_value = "keep", value_parser = ["keep", "retire", "revoke"])]
+        previous_keys: String,
+        /// With `--previous-keys revoke` (and only then): when the key may
+        /// first have been exposed, RFC 3339. Err early.
+        #[arg(long, required_if_eq("previous_keys", "revoke"))]
+        compromised_since: Option<String>,
+        /// The roles and algorithms to mint, one `role=alg[,alg]` per role
+        /// (e.g. `--layout attestation=ed25519,mldsa44
+        /// operational=ed25519,mldsa65
+        /// messaging=x25519,mlkem768x25519,mlkem1024` for hybrid post-quantum
+        /// keys). Names `operational` and `messaging`, and `attestation` to
+        /// mint attestation keys: a layout without `attestation` mints none.
+        /// Each algorithm must suit its role. Without `--layout` the VTA mints
+        /// one `attestation` and one `operational` key of the single key's
+        /// algorithm and one `x25519` `messaging` key.
+        #[arg(
+            long,
+            num_args = 1..,
+            value_name = "ROLE=ALG[,ALG]",
+            value_parser = vta_cli_common::commands::did_raise::parse_role_layout
+        )]
+        layout: Vec<vta_sdk::specs::vta::dids::upgrade::v1_5::RoleLayout>,
+        /// Reason recorded in the audit trail.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Apply the raise although a holder of the DID's keys outside this
+        /// VTA (a service it provisioned, such as did-hosting) loses the keys
+        /// it uses; the holder must then be given the new keys. See
+        /// `--help` for what a holder break means.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::UPGRADE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
+        /// Skip the "Publish?" confirmation prompt (the preview is still
+        /// shown).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Set a key-role identity's cryptographic posture
+    /// (`vta/dids/posture/set/1.0`, CONVENTIONS §21): `classical`, `hybrid`
+    /// or `pq`.
+    ///
+    /// The VTA mints the posture's keys, sets the DIDComm `accept` lists and
+    /// publishes them in one log entry, which also rotates the update key.
+    /// Moving down retires the post-quantum keys for good. The preview is
+    /// shown first; nothing is published until you confirm and approve.
+    Posture {
+        /// The DID (a level-2 key-role identity, did:webvh or did:scid).
+        #[arg(long)]
+        did: String,
+        /// The posture: classical, hybrid or pq.
+        #[arg(value_parser = ["classical", "hybrid", "pq"])]
+        posture: String,
+        /// Algorithm of a new attestation key: mldsa44 (default) or the
+        /// draft mldsa65 / mldsa87. An existing attestation key keeps its own.
+        #[arg(long, value_parser = ["mldsa44", "mldsa65", "mldsa87"])]
+        attestation_key_type: Option<String>,
+        /// Reason recorded in the audit trail.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Apply the change although a holder of the DID's keys outside this
+        /// VTA (a service it provisioned, such as did-hosting) loses keys it
+        /// uses; the holder must then be given the new keys. See `--help`
+        /// for what a holder break means.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::POSTURE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
+        /// Skip the "Publish?" confirmation prompt (the preview is still
+        /// shown).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
+    },
+    /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
+    /// advertise or withdraw the hybrid post-quantum DIDComm profile
+    /// (`vta/webvh/dids/update/1.4`).
+    ///
+    /// The VTA mints the key from its seed under the DID's context and keeps
+    /// it (keys/_shared/0.4 CONVENTIONS §8); the caller never sends one. It is
+    /// listed under `keyAgreement` after the X25519 key, and exported to
+    /// whoever operates the DID (`vta/contexts/secrets`): a mediator whose DID
+    /// the VTA manages loads it at its next refresh (at most an hour) or
+    /// restart. `--pq-hybrid` adds `didcomm/v2;env=pq-hybrid` to the DIDComm
+    /// services' `accept` lists — on the VTA's own DID only while `[crypto]
+    /// pq_hybrid_didcomm` is on; on any other DID you vouch that its receivers
+    /// hold the key (audited). Like any document change this publishes an
+    /// entry and ROTATES the DID's update key.
+    #[command(group(
+        clap::ArgGroup::new("ml_kem")
+            .required(true)
+            .multiple(true)
+            .args(["list", "remove", "pq_hybrid", "no_pq_hybrid"])
+    ))]
+    MlKemKey {
+        /// The DID (its did:webvh or did:scid form).
+        #[arg(long)]
+        did: String,
+        /// List an ML-KEM-1024 key under `keyAgreement` (minted unless one the
+        /// VTA holds is already listed).
+        #[arg(long, visible_alias = "on", conflicts_with = "remove")]
+        list: bool,
+        /// Remove every ML-KEM-1024 key-agreement method — and, with the last,
+        /// the hybrid profile.
+        #[arg(long, visible_alias = "off")]
+        remove: bool,
+        /// Advertise the hybrid post-quantum DIDComm profile. Without
+        /// `--remove` it also lists the key, as `--list` does: the profile
+        /// needs one the VTA holds.
+        #[arg(long, conflicts_with = "no_pq_hybrid")]
+        pq_hybrid: bool,
+        /// Withdraw the hybrid post-quantum DIDComm profile.
+        #[arg(long)]
+        no_pq_hybrid: bool,
         /// Audit label for this update.
         #[arg(long)]
         label: Option<String>,
@@ -3954,6 +5201,72 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     label,
                     no_confirm,
                 },
+                DidMgmtDidCommands::XwingKey {
+                    did,
+                    remove,
+                    label,
+                    no_confirm,
+                } => WebvhCommands::XwingKeyDid {
+                    did,
+                    remove,
+                    label,
+                    no_confirm,
+                },
+                DidMgmtDidCommands::Upgrade {
+                    did,
+                    level,
+                    previous_keys,
+                    compromised_since,
+                    layout,
+                    reason,
+                    acknowledge_holder_break,
+                    no_confirm,
+                    approve,
+                } => WebvhCommands::UpgradeDid {
+                    did,
+                    level,
+                    previous_keys,
+                    compromised_since,
+                    layout,
+                    reason,
+                    acknowledge_holder_break,
+                    no_confirm,
+                    approve,
+                },
+                DidMgmtDidCommands::Posture {
+                    did,
+                    posture,
+                    attestation_key_type,
+                    reason,
+                    acknowledge_holder_break,
+                    no_confirm,
+                    approve,
+                } => WebvhCommands::PostureDid {
+                    did,
+                    posture,
+                    attestation_key_type,
+                    reason,
+                    acknowledge_holder_break,
+                    no_confirm,
+                    approve,
+                },
+                DidMgmtDidCommands::MlKemKey {
+                    did,
+                    list,
+                    remove,
+                    pq_hybrid,
+                    no_pq_hybrid,
+                    label,
+                    no_confirm,
+                } => WebvhCommands::MlKemKeyDid {
+                    did,
+                    list,
+                    remove,
+                    pq_hybrid,
+                    no_pq_hybrid,
+                    label,
+                    no_confirm,
+                },
                 DidMgmtDidCommands::Register {
                     did,
                     server,
@@ -4015,6 +5328,27 @@ pub(crate) enum AuthCommands {
     /// If no token is cached, performs a fresh authentication first.
     /// Fails if PNM hasn't been set up (`pnm setup`).
     ShowToken,
+    /// Move this session onto a fresh post-quantum identity.
+    ///
+    /// Mints a `did:peer:2` holding an Ed25519, an X25519, an ML-DSA-65 and
+    /// an ML-KEM-1024 key (and, when the VTA names a DIDComm mediator, a
+    /// DIDComm service through it accepting `didcomm/v2;env=pq-hybrid`), moves
+    /// this session's ACL entry onto it with `acl/swap-key` (the entry's role,
+    /// scope, expiry and granter are unchanged), signs in as it to confirm,
+    /// and replaces the stored session, dropping the old identity. From then
+    /// on every Trust Task this session sends carries an Ed25519 + ML-DSA-65
+    /// proof set — what a VTA whose posture is `pq` requires — and DIDComm to
+    /// it can be the hybrid envelope. Run it again on a post-quantum identity
+    /// minted without the ML-KEM key to move onto one that has it.
+    ///
+    /// Goes through the mediator the VTA advertises (TSP, else DIDComm), else
+    /// its REST service; `--transport` picks one. If it is interrupted or an
+    /// answer is lost, run it again: the new identity is kept until the VTA
+    /// has answered to it.
+    ///
+    /// A mediator that admits only registered DIDs refuses the new identity
+    /// at first. Register it with `pnm messaging admit`, then run this again.
+    UpgradePq,
 }
 
 #[derive(Subcommand)]
@@ -4328,14 +5662,26 @@ pub(crate) enum ContextCommands {
         /// Super-admin only, like every grant of holder authority.
         #[arg(long, requires = "admin_did")]
         admin_holder: bool,
-        /// Mark the admin entry as a **one-time hand-off** (VTI-ACL-054): the
-        /// admin DID may roll over once, while the entry is live, to a long-term
-        /// admin DID the VTA mints for it (provision-integration with an admin
-        /// template). The long-term admin is bounded by your own authority, and
-        /// takes your expiry rather than this entry's. Without it, the rollover
-        /// is refused because the long-term admin would outlive this entry.
-        /// Requires `--admin-expires`.
-        #[arg(long, requires = "admin_expires")]
+        /// Make the admin entry a **bootstrap entry** with this claim deadline
+        /// (`claimBy`, VTI-CLT-014) — accepts `N[s|m|h|d|w]` (e.g. `1h`). The
+        /// admin DID must rotate the entry onto a long-term key before then —
+        /// `acl/swap-key`, or provision-integration with an admin template,
+        /// which rotates it onto the admin DID the VTA mints — or the entry
+        /// lapses. Until it does, it writes no entry for anyone else
+        /// (VTI-ACL-053). The rotation keeps everything else, `--admin-expires`
+        /// included, so leave that out for a standing admin. Requires
+        /// `--admin-did`.
+        #[arg(long, requires = "admin_did")]
+        admin_claim_by: Option<String>,
+        /// Deprecated: the one-time hand-off is withdrawn (VTI-ACL-054 – 058).
+        /// Read as `--admin-claim-by <the --admin-expires value>` with no
+        /// expiry, which leaves what the hand-off did. Use `--admin-claim-by`.
+        #[arg(
+            long,
+            hide = true,
+            requires = "admin_expires",
+            conflicts_with = "admin_claim_by"
+        )]
         admin_handoff: bool,
     },
     /// Update an existing context
@@ -4345,7 +5691,8 @@ pub(crate) enum ContextCommands {
         /// New name
         #[arg(long)]
         name: Option<String>,
-        /// Set the DID for this context
+        /// Set the DID for this context: one the VTA holds in it, of a class
+        /// that may be its identity (as `update-did` requires).
         #[arg(long, conflicts_with = "clear_did")]
         did: Option<String>,
         /// Clear this context's DID, leaving it with no identity of its own.
@@ -4471,26 +5818,73 @@ pub(crate) enum ContextCommands {
     },
     /// Regenerate a provision bundle for an existing context.
     ///
+    /// When the recipient's request declares it can take up an admin grant
+    /// (`pnm bootstrap request` does), their own request key (its
+    /// `did:key`) becomes the context's admin and the bundle carries **no
+    /// admin private key** (VTI-CLT-001/002). Its entry is a bootstrap entry
+    /// whose claim deadline (`claimBy`) is `--admin-expires` (24h) away:
+    /// `pnm bootstrap open --out` on the recipient's side signs in with the
+    /// request key and rotates the entry onto a long-term key minted there
+    /// (`acl/swap-key`, VTI-CLT-025), after which it stands with no expiry.
+    /// Unrotated, it lapses at the deadline. Confirm the recipient's `did:key`
+    /// with them out of band (VTI-CLT-015).
+    ///
+    /// A request without that declaration (an older pnm, an inline
+    /// --recipient-did, mediator or trust-registry setup) gets what it can
+    /// install: an admin key minted here, sealed into the bundle — and the
+    /// command says so. `--grant` requires the grant and refuses such a
+    /// request; `--mint-admin-key` always mints; `--admin-key [<id>]`
+    /// exports a VTA-held key (no id: pick from the context's existing admin
+    /// credential keys). A DID's verification-method key is never offered,
+    /// and `--admin-key` naming one is refused (VTI-KEY-021).
+    ///
     /// The DID's operational keys (signing, KA, any pre-rotation) are
-    /// auto-included in the bundle. `--admin-key` separately picks which
-    /// existing VTA-stored Ed25519 key's seed backs the admin credential
-    /// — the `did:key` the mediator operator uses to authenticate back
-    /// to the VTA for ACL-gated operations. Omit to interactively select
-    /// from existing keys or create a new one.
+    /// included either way. Earlier reprovisions' admin entries for this
+    /// context (labelled `admin-reprovision`, acting in this context only)
+    /// can be revoked once the new bundle is out: asked on a terminal
+    /// (default yes), kept otherwise unless `--revoke-previous`. Your own
+    /// entry is never revoked.
     Reprovision {
         /// Context ID to reprovision
         #[arg(long)]
         id: String,
-        /// Key ID of an existing VTA-stored Ed25519 key whose seed backs
-        /// the exported admin credential. Kept as `--key` for backward
-        /// compatibility.
-        #[arg(long = "admin-key", alias = "key")]
+        /// Require the no-key grant: refuse a request that does not declare
+        /// it can take one up, rather than minting a key for it.
+        #[arg(long, conflicts_with_all = ["admin_key", "mint_admin_key"])]
+        grant: bool,
+        /// Export an existing VTA-stored Ed25519 key into the bundle as the
+        /// admin credential, instead of enrolling the recipient's own key.
+        /// With no value, pick from the context's existing admin credential
+        /// keys. Kept as `--key` for backward compatibility.
+        #[arg(
+            long = "admin-key",
+            alias = "key",
+            num_args = 0..=1,
+            default_missing_value = "",
+            conflicts_with = "mint_admin_key"
+        )]
         admin_key: Option<String>,
-        /// Label for a newly created admin key (used when no
-        /// `--admin-key` is provided and the interactive prompt selects
-        /// "create new").
+        /// Mint a new admin key here and seal its private half into the
+        /// bundle, even for a recipient that could take up a grant. The VTA
+        /// never holds it; only its `did:key` is registered, permanently.
+        #[arg(long)]
+        mint_admin_key: bool,
+        /// Added to the `admin-reprovision` label of the admin ACL entry
+        /// this creates (`admin-reprovision: <label>`).
         #[arg(long)]
         admin_label: Option<String>,
+        /// How long the recipient's provisional entry lasts unless they take
+        /// it up (default 24h). E.g. `2h`, `3d`. Only for the grant.
+        #[arg(long, conflicts_with_all = ["admin_key", "mint_admin_key"])]
+        admin_expires: Option<String>,
+        /// Revoke earlier reprovisions' admin entries for this context once
+        /// the new bundle is out, without asking.
+        #[arg(long, conflicts_with = "keep_previous")]
+        revoke_previous: bool,
+        /// Keep earlier reprovisions' admin entries for this context, without
+        /// asking (the default with no terminal).
+        #[arg(long)]
+        keep_previous: bool,
         /// Path to a BootstrapRequest JSON file produced by `pnm bootstrap request`.
         #[arg(long, conflicts_with_all = ["recipient_did", "recipient_nonce"])]
         recipient: Option<std::path::PathBuf>,
@@ -4561,19 +5955,28 @@ pub(crate) enum AclCommands {
         /// Without this flag the entry is permanent.
         #[arg(long)]
         expires: Option<String>,
-        /// Mark the entry as a **one-time hand-off** (VTI-ACL-054): its subject
-        /// may roll over once, while the entry is live, to a successor bounded
-        /// by your own authority and expiry instead of this entry's. Requires
+        /// Make the entry a **bootstrap entry** with this claim deadline
+        /// (`claimBy`, VTI-CLT-014) — accepts `N[s|m|h|d|w]` (e.g. `1h`). Its
+        /// subject must rotate it onto a key its client minted (`acl/swap-key`)
+        /// before then, or the entry lapses; until it does, it writes no entry
+        /// for anyone else (VTI-ACL-053). The rotation clears the deadline and
+        /// keeps everything else, `--expires` included. Must fall before
         /// `--expires`.
-        #[arg(long, requires = "expires")]
+        #[arg(long)]
+        claim_by: Option<String>,
+        /// Deprecated: the one-time hand-off is withdrawn (VTI-ACL-054 – 058).
+        /// Read as `--claim-by <the --expires value>` with no expiry, which
+        /// leaves what the hand-off did. Use `--claim-by`.
+        #[arg(long, hide = true, requires = "expires", conflicts_with = "claim_by")]
         handoff: bool,
         /// DID of the delegated AAL2 step-up approver for this subject
         /// (`stepUp.approver`) — the VID that ratifies the subject's step-ups
         /// when policy `mode: delegated` applies (e.g. the holder's phone).
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Per-entry step-up override (`self` | `delegated`) raising the system
-        /// floor for this subject (`stepUp.require`). Omit for none.
+        /// Require the subject to re-authenticate (step up) before it acts
+        /// (`stepUp.require`): `self`. Omit, or `none`, for no requirement.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts: this DID may *approve*
@@ -4615,6 +6018,23 @@ pub(crate) enum AclCommands {
         /// (VTI-VTA-044); every memory read it makes is then held to them.
         #[arg(long, value_delimiter = ',')]
         purposes: Option<Vec<String>>,
+        /// Let the entry sign attestation artefacts as this identity (a DID),
+        /// through `vta/dids/attest` only — a `sign-attestation` grant
+        /// qualified by that DID (Appendix C.2). Repeatable. Only an
+        /// `initiator` or `application` entry holds one (VTI-ACL-111): a
+        /// community's or a network's own service process, granted its own
+        /// seal — on `initiator` when it also mints its rooms' keys. A grant
+        /// for this VTA's own DID is written only by a super-admin; one for
+        /// another identity, by an administrator whose contexts reach it. The
+        /// grant lasts only while the entry that wrote it holds the capability
+        /// (VTI-ACL-112).
+        #[arg(long = "attestation-grant", value_name = "DID")]
+        attestation_grants: Vec<String>,
+        /// Grant `service-owner` without asking (scripts). The notice of what
+        /// it reaches is still printed. Without a terminal, needed for such a
+        /// grant.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Change a subject's role, guarded by a compare-and-swap.
     ///
@@ -4664,8 +6084,10 @@ pub(crate) enum AclCommands {
         /// empty string to clear it; omit to leave it unchanged.
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Set the per-entry step-up override (`self` | `delegated`). Pass an
-        /// empty string to clear it; omit to leave it unchanged.
+        /// Set the entry's step-up requirement (`stepUp.require`): `self`
+        /// requires the subject to re-authenticate before it acts. Pass an
+        /// empty string (or `none`) to clear it; omit to leave it unchanged.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts. Super-admin only.
@@ -4729,10 +6151,79 @@ pub(crate) enum AclCommands {
         /// Set the purposes to `any` (never `modelTraining`).
         #[arg(long)]
         purposes_any: bool,
+        /// Make the entry's `sign-attestation` grants exactly these identities
+        /// (DIDs), as on `acl create`. Repeatable; a grant already held is kept
+        /// with its original writer, one not named is removed. Omit to leave
+        /// them unchanged — changing `--capabilities` keeps them too.
+        #[arg(
+            long = "attestation-grant",
+            value_name = "DID",
+            conflicts_with = "clear_attestation_grants"
+        )]
+        attestation_grants: Option<Vec<String>>,
+        /// Remove every `sign-attestation` grant from the entry.
+        #[arg(long)]
+        clear_attestation_grants: bool,
+        /// Remove the `sign-attestation` grant for this identity (a DID),
+        /// keeping the entry's others. Repeatable. To restore a grant that is
+        /// no longer honoured because the entry that wrote it is gone
+        /// (VTI-ACL-112), remove it with this, then grant it again with
+        /// `--attestation-grant`: stating a grant the entry already holds
+        /// keeps it as it is.
+        #[arg(
+            long = "remove-attestation-grant",
+            value_name = "DID",
+            conflicts_with_all = ["attestation_grants", "clear_attestation_grants"]
+        )]
+        remove_attestation_grants: Vec<String>,
         /// Optional rationale, recorded in the audit log (`acl/update/0.3`
         /// `reason`).
         #[arg(long)]
         reason: Option<String>,
+        /// Grant `service-owner` without asking (scripts). The notice of what
+        /// it reaches is still printed. Without a terminal, needed for such a
+        /// grant.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Limit, or stop limiting, the rooms an entry may present or act in as the
+    /// person (`rooms/keys/present`, `rooms/keys/act` and the member tasks).
+    ///
+    /// At most one of `--rooms`, `--rooms-none` or `--rooms-all`, and at most
+    /// one of `--leaf-lifetime` or `--leaf-lifetime-none`. An entry limited to
+    /// rooms is refused `permissionDenied` in any other room, and in a room
+    /// whose `--until` has passed; the limit is read on every request, so a
+    /// narrowing binds the next one.
+    Rooms {
+        /// DID of the entry to change.
+        did: String,
+        /// Limit the entry to exactly these room ids (comma-separated).
+        #[arg(long, value_delimiter = ',', conflicts_with_all = ["rooms_none", "rooms_all"])]
+        rooms: Option<Vec<String>>,
+        /// Allow the entry no room at all. Its own flag, because an empty
+        /// `--rooms` cannot mean both "no room" and "every room".
+        #[arg(long, conflicts_with = "rooms_all")]
+        rooms_none: bool,
+        /// Remove the limit: every room the entry's persona reach allows. A
+        /// privilege increase.
+        #[arg(long)]
+        rooms_all: bool,
+        /// End the entry's reach into every room in `--rooms` at this time: an
+        /// RFC 3339 instant (`2026-12-14T00:00:00Z`) or a duration from now
+        /// (`30m`, `7d`). A presentation minted before it expires no later than
+        /// it. Needs a VTA that understands end times; an older one refuses the
+        /// change and keeps the entry as it was.
+        #[arg(long, requires = "rooms")]
+        until: Option<String>,
+        /// Cap each presentation leaf minted for the entry at this lifetime
+        /// (`1h`, `30m`; at least 1m, at most the VTA's own 4h), so turning
+        /// access off binds an issued leaf sooner. Read the entry back with
+        /// `pnm acl get` to confirm: an older VTA ignores the cap.
+        #[arg(long, conflicts_with = "leaf_lifetime_none")]
+        leaf_lifetime: Option<String>,
+        /// Remove the entry's presentation lifetime cap.
+        #[arg(long)]
+        leaf_lifetime_none: bool,
     },
     /// Delete an ACL entry. Irreversible: asks first on a terminal, and
     /// without one needs `--yes`.
@@ -4740,10 +6231,20 @@ pub(crate) enum AclCommands {
     Delete {
         /// DID of the entry to delete
         did: String,
-        /// Optional rationale, recorded in the audit log (`acl/revoke/0.3`
+        /// Optional rationale, recorded in the audit log (`acl/revoke`
         /// `reason`).
         #[arg(long)]
         reason: Option<String>,
+        /// Transfer the entries and grants this entry wrote to the
+        /// administrator `<DID>` where it could write them, suspending the
+        /// rest (`acl/revoke/0.4`, VTI-ACL-075). Needed, or
+        /// `--suspend-dependants`, when the entry wrote any.
+        #[arg(long, value_name = "DID", conflicts_with = "suspend_dependants")]
+        adopt: Option<String>,
+        /// Suspend the entries and grants this entry wrote until an
+        /// administrator re-establishes them (`acl/revoke/0.4`, VTI-ACL-075).
+        #[arg(long)]
+        suspend_dependants: bool,
         /// Delete without asking.
         #[arg(long, short = 'y')]
         yes: bool,
@@ -5225,11 +6726,11 @@ pub(crate) enum AuditCommands {
     /// List audit log entries with optional filtering
     List {
         /// Start time, RFC 3339 (e.g. 2026-07-01T00:00:00Z). Inclusive.
-        #[arg(long)]
-        from: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, value_parser = vta_cli_common::time_fmt::instant_arg)]
+        from: Option<std::time::SystemTime>,
         /// End time, RFC 3339. Exclusive.
-        #[arg(long)]
-        to: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, value_parser = vta_cli_common::time_fmt::instant_arg)]
+        to: Option<std::time::SystemTime>,
         /// Filter by action — exact match (e.g. "auth.challenge", "key.create")
         #[arg(long)]
         action: Option<String>,
@@ -5278,8 +6779,8 @@ pub(crate) enum KeyCommands {
     /// identical arguments). Use `pnm keys list` to discover existing keys
     /// in a context first if you're trying to avoid duplicates.
     Create {
-        /// Key type: ed25519, x25519, p256, mldsa44 or mldsa65 (the last two are
-        /// post-quantum signing, FIPS 204)
+        /// Key type: ed25519, x25519, p256, mldsa44, mldsa65, mldsa87 (post-quantum
+        /// signing, FIPS 204) or mlkem1024 (post-quantum key agreement, FIPS 203)
         #[arg(long)]
         key_type: String,
         /// BIP-32 derivation path (auto-derived from context if omitted)
@@ -5338,6 +6839,11 @@ pub(crate) enum KeyCommands {
     Get {
         /// Key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// Reveal private key material (multibase)
         #[arg(long)]
         secret: bool,
@@ -5347,6 +6853,11 @@ pub(crate) enum KeyCommands {
     Revoke {
         /// Key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// Optional rationale, recorded in the audit log (`keys/revoke/0.1`
         /// `reason`).
         #[arg(long)]
@@ -5375,6 +6886,11 @@ pub(crate) enum KeyCommands {
     SetExportability {
         /// Key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// Whether the private half may be released.
         #[arg(long)]
         exportable: bool,
@@ -5383,6 +6899,11 @@ pub(crate) enum KeyCommands {
     Rename {
         /// Current key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// New key ID
         new_key_id: String,
     },
@@ -5400,6 +6921,10 @@ pub(crate) enum KeyCommands {
         /// FILTER: only keys belonging to this context.
         #[arg(long)]
         context: Option<String>,
+        /// FILTER: only free-standing keys this owner (a DID) holds
+        /// (`keys/list/0.3`).
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
     },
     /// Export secret key material for one or more keys
     Secrets {
@@ -5432,6 +6957,11 @@ pub(crate) enum KeyCommands {
     BundleKey {
         /// The key's id (`pnm keys list`)
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// Path to the recipient's request JSON (`vtc oid4vp request`,
         /// `pnm bootstrap request`).
         #[arg(long, conflicts_with_all = ["recipient_did", "recipient_nonce"])]
@@ -5454,6 +6984,11 @@ pub(crate) enum KeyCommands {
     SignCsr {
         /// The key's id (`pnm keys list`); P-256 or Ed25519
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// CN: the common name
         #[arg(long)]
         common_name: String,
@@ -5516,11 +7051,11 @@ pub(crate) enum KeyCommands {
 
 /// Returns true if this command requires authentication.
 pub(crate) fn requires_auth(cmd: &Commands) -> bool {
-    // VTA restart requires auth; other VTA subcommands don't
+    // VTA restart and tasks require auth; other VTA subcommands don't
     if matches!(
         cmd,
         Commands::Vta {
-            command: VtaCommands::Restart
+            command: VtaCommands::Restart | VtaCommands::Tasks { .. }
         }
     ) {
         return true;
@@ -5734,6 +7269,55 @@ mod bootstrap_connect_flag_tests {
                 .is_ok()
             );
         }
+    }
+
+    /// VTI-B034: `--expect-key-arn` parses alongside `--expect-pcr0`. Its
+    /// refusal without one is `validate_connect_anchor`'s
+    /// (`connect_key_arn_is_checked_before_anything_is_sent`).
+    #[test]
+    fn bootstrap_connect_accepts_a_key_arn_pin() {
+        let parsed = Cli::try_parse_from([
+            "pnm",
+            "bootstrap",
+            "connect",
+            "--vta-did",
+            "did:webvh:scid:vta.example.com",
+            "--claim-did",
+            CLAIM_DID,
+            "--expect-pcr0",
+            "abcd",
+            "--expect-key-arn",
+            "arn:aws:kms:us-east-1:111122223333:key/abcd",
+        ]);
+        assert!(parsed.is_ok(), "{:?}", parsed.err());
+    }
+
+    /// VTI-ACL-076: `pnm acl delete` states a disposition with `--adopt` or
+    /// `--suspend-dependants`, never both.
+    #[test]
+    fn acl_delete_states_a_disposition() {
+        for extra in [
+            &["--adopt", "did:key:zAdmin"][..],
+            &["--suspend-dependants"],
+            &[],
+        ] {
+            let mut args = vec!["pnm", "acl", "delete", "did:key:zGone", "--yes"];
+            args.extend_from_slice(extra);
+            let parsed = Cli::try_parse_from(&args);
+            assert!(parsed.is_ok(), "{args:?}: {:?}", parsed.err());
+        }
+        assert!(
+            Cli::try_parse_from([
+                "pnm",
+                "acl",
+                "delete",
+                "did:key:zGone",
+                "--adopt",
+                "did:key:zAdmin",
+                "--suspend-dependants",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -6860,6 +8444,48 @@ mod removal_verb_tests {
         };
         assert_eq!(did.as_deref(), Some("did:key:z6Mk"));
         assert_eq!(out.as_deref(), Some(std::path::Path::new("vta.svg")));
+    }
+
+    /// `vta tasks` asks the VTA, so it needs the authenticated connection;
+    /// `--check` repeats.
+    #[test]
+    fn vta_tasks_parses_repeated_checks_and_needs_auth() {
+        let cli = Cli::try_parse_from(["pnm", "vta", "tasks"]).unwrap();
+        assert!(requires_auth(&cli.command));
+        let Commands::Vta {
+            command: VtaCommands::Tasks { check },
+        } = cli.command
+        else {
+            panic!("expected `vta tasks`");
+        };
+        assert!(check.is_empty());
+
+        let cli = Cli::try_parse_from([
+            "pnm",
+            "vta",
+            "tasks",
+            "--check",
+            "rooms/owner/retire/0.1",
+            "--check",
+            "https://trusttasks.org/spec/vta/dids/attest",
+        ])
+        .unwrap();
+        let Commands::Vta {
+            command: VtaCommands::Tasks { check },
+        } = cli.command
+        else {
+            panic!("expected `vta tasks`");
+        };
+        assert_eq!(
+            check,
+            [
+                "rooms/owner/retire/0.1",
+                "https://trusttasks.org/spec/vta/dids/attest"
+            ]
+        );
+        // The other `vta` verbs stay offline.
+        let list = Cli::try_parse_from(["pnm", "vta", "list"]).unwrap();
+        assert!(!requires_auth(&list.command));
     }
 
     /// `remove` was the name before removal commands were standardised on

@@ -1,4 +1,4 @@
-//! `pnm vta mnemonic open` — decrypt a sealed `vta/attestation/mnemonic-export/1.1`
+//! `pnm vta mnemonic open` — decrypt a sealed `vta/attestation/mnemonic-export` (1.1 – 1.3)
 //! bundle locally, with the key that requested it.
 //!
 //! Thin, payload-specific wrapper over [`vta_cli_common::sealed_consumer`] (the
@@ -63,7 +63,7 @@ async fn run_open_in(
         SealedPayloadV1::SeedMnemonic(m) => m,
         other => {
             return Err(format!(
-                "expected a mnemonic-export bundle (vta/attestation/mnemonic-export/1.1), got {}; \
+                "expected a mnemonic-export bundle (vta/attestation/mnemonic-export), got {}; \
                  use `pnm bootstrap open` for other sealed-bundle kinds",
                 payload_kind(&other)
             )
@@ -125,6 +125,7 @@ fn payload_kind(p: &SealedPayloadV1) -> &'static str {
         SealedPayloadV1::RawPrivateKey(_) => "RawPrivateKey",
         SealedPayloadV1::TemplateBootstrap(_) => "TemplateBootstrap",
         SealedPayloadV1::TemplateBootstrapV2(_) => "TemplateBootstrapV2",
+        SealedPayloadV1::TemplateBootstrapKeyRoles(_) => "TemplateBootstrapKeyRoles",
         SealedPayloadV1::AdminRotation(_) => "AdminRotation",
         SealedPayloadV1::IssuedCredential(_) => "IssuedCredential",
         SealedPayloadV1::MessagingBridgeCredentials(_) => "MessagingBridgeCredentials",

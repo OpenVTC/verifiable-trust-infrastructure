@@ -10,7 +10,8 @@ Rust workspace for **Verifiable Trust Communities (VTC)**. A VTC manages a commu
 
 `vtc-service` sits inside the wider workspace at the repo root. Key sibling crates:
 
-- **vti-common** (`../vti-common/`) — Shared library: auth (JWT, passkey), ACL, store (local fjall + vsock), audit envelope/chain/writer + HMAC key store (the VTC event vocabulary is `vtc-audit`), error types, config, pagination cursors.
+- **vti-passkey** (`../vti-passkey/`) — The passkey ceremonies and storage shared with the VTA, over our own relying party (`vti_webauthn::rp`, aws-lc-rs; no OpenSSL).
+- **vti-common** (`../vti-common/`) — Shared library: auth (JWT), ACL, store (local fjall + vsock), audit envelope/chain/writer + HMAC key store (the VTC event vocabulary is `vtc-audit`), error types, config, pagination cursors.
 - **vta-sdk** (`../vta-sdk/`) — Shared SDK: types, VTA HTTP client, DIDComm protocol surfaces, `sealed_transfer`, provision-integration.
 - **vta-service** (`../vta-service/`) — VTA library + local/dev binary (key management, did:webvh, mediator).
 - **vtc-service** (this crate) — VTC binary service. Community management, policy, audit, public website, admin SPA.
@@ -19,7 +20,7 @@ Rust workspace for **Verifiable Trust Communities (VTC)**. A VTC manages a commu
 
 ## Key Differences from VTA
 
-- **VTC isn't the key authority.** The VTA mints the integration DID + signing keys; the VTC stores the bundle in `secrets` and signs locally for VMC / VAC / status-list issuance (cached-locally pattern). No BIP-32 here.
+- **VTC isn't the key authority.** The VTA mints the integration DID + signing keys; the VTC stores the bundle in `secrets`. Every credential it issues goes through `credentials::Issuer` (`sign_held` for an identity the VTA holds), chosen by the DID's own declared key assurance level: level 1 signs locally (cached-locally pattern, bytes unchanged); level 2 or 3 asks the VTA through `vta/dids/attest` (VTI-KEY-080, 110, 111) and never falls back to the local operational key. `tests/it/issuer_census.rs` fails on a site that bypasses it. The level only goes up: the highest read per DID is recorded (`community` keyspace, `key_assurance_floor:`) and never undercut by a later read; a raise calls `IssuanceContext::refresh`. Status lists are signed on change, bound to the issuer's DID, level and attestation keys, and served as stored without signing or waiting (`status_list::publish`); never hold the status-list lock across a signature — reserve the slot (`status_list::reserve`), sign outside, and on failure `status_list::settle_unissued` — release only a definitive refusal, keep (never reuse, bit set, counted in `keptSlots`, alerted) a slot the VTA may have signed for (`Issuer::vta_signatures`, `AttestFailure::may_have_signed`); on success call `status_list::confirm_issued` only after the slot's owner is stored — a reservation left unsettled is kept by the boot sweep (`status_list::pending`) unless a record in `SlotOwners` names it (member, invitation, endorsement / vetter-grant row, a registration's `ticket_slot`, group or event-identity authority): a new caller of `reserve` adds its record there. A ticket's slot is reserved and recorded on its registration before signing and reused by every attempt (set its bit once no longer owed, and clear the record only after the flip lands; a recorded slot whose bit is already set is given up, never reused; it never passes to another registration — `series/split` gives a moved one's up and revokes its held ticket first); the boot sweep counts a stored ticket's slot too; the events sweeper records as revoked (and reissues, if owed) a held ticket whose bit is set though its record says live, healing any flip-then-write crash; only a ticket in the slot still recorded is stored (`tickets::keep`). Only `HolderError::NoAnswer` (the transport gave no answer) ends a sweep pass; a ticket's own failure backs off alone. Floors are recorded only for the community's own DID and did:webvh / did:webs / did:scid (`issuer::floor_recordable`, never did:web), seeded at setup and merged up on restore. No BIP-32 here.
 - **Audience-isolated JWTs.** `aud = "VTC"`; cross-audience tokens are rejected.
 - **Default port** 8200 (VTA uses 8100).
 - **Twenty-odd keyspaces**, not the original two: `acl`, `sessions`, `members`, `community`, `policies`, `active_policies`, `audit`, `audit_key`, `install`, `passkey`, `status_lists`, `relationships`, `relationships_by_did`, `endorsement_types`, `endorsements`, `join_requests`, `sync_queue`, `sync_cursor`, `registry_records`, `config`, plus the website filesystem. The full live list is the keyspace fields on `AppState` in `src/server.rs`.
@@ -209,9 +210,44 @@ When adding a flow, add it here and a line to the root index.
 
 ### VTC first-boot setup (VTA-provisioned)
 - **What**: Stands up a VTC by provisioning its DID + keys from a running
-  VTA via the `vtc-host` DID template, then writing `config.toml`, the
-  `did.jsonl`, the sealed key bundle, and a one-shot admin install URL.
-  The VTC is **not** the key authority — the VTA mints; the VTC caches.
+  VTA via a DID template (`vtc-key-roles` at level 2, the default;
+  `vtc-host` at level 1; `vtc-host-classical` for a did:webs), then writing
+  `config.toml`, the `did.jsonl`, the sealed key bundle, and a one-shot admin
+  install URL. The VTC is **not** the key authority — the VTA mints; the VTC
+  caches.
+- **Key assurance level** (services slice 4, VTI-KEY-070 onward; D3: new
+  communities only): `WizardInputs::key_assurance`, level 2 unless opted out
+  (`key_assurance_level = 1` / `--key-assurance 1` / the wizard's prompt,
+  `key_assurance_answer`, scripted with `Answer::Label`). `level_refusals` is
+  the one list of what stands in the way of level 2 — did:webs (stays level 1,
+  its default), no `[messaging]` (`VtaLink` rides the mediator), `did_method =
+  scid` / `scid_also_known_as` (the VTA refuses them for key roles), and no
+  TSP / DIDComm shared with the VTA's DID document (`messaging_leg`: `VtaLink`
+  has no REST arm) — used by both front-ends and again in `provision_ask`.
+  Before provisioning, level 2 asks the VTA with the setup key whether it
+  serves `vta/dids/attest/0.1` (`probe_attest`, over `leg_order`: the
+  operator's `provision_transport`, else the community's own leg first, then
+  TSP > DIDComm > REST; bounded): the wizard explains and asks whether to go
+  on at level 1 (default no); `--from` refuses (`require_attest`) naming the
+  opt-out — **never a silent level 1**. `persist_then_grant` saves everything
+  **first** (until then the minted keys exist only in memory: R2.1), then
+  writes the community's entry as the rolled-over admin DID (D6,
+  `write_attestation_grant`: `initiator` in `vta_context`, room capabilities,
+  `attestation_grants = [vtc_did]`, VTI-ACL-111), each connection bounded
+  by `CONNECT_TIMEOUT` and the request by `REQUEST_TIMEOUT` through
+  `bounded_request`, which shuts the client down on every path (a dropped
+  messaging client keeps reconnecting and fights the next one for the DID);
+  a failure is not fatal and prints
+  `rooms::vta_access::community_entry_command`. Both summaries say the grant
+  dies with its writer's entry (VTI-ACL-112, `grant_writer_note`); a level-1
+  delivery for a level-2 ask is warned (wizard) or fails after saving
+  (`--from`, `level_shortfall`). A delivered level-2
+  bundle gets `VtcKeyBundle::generate_derivation_root` (OS random) before it is
+  stored, so nothing derives from the operational key (VTI-KEY-079, 114).
+  **What breaks it:** deriving the level from the inputs instead of the
+  delivered bundle (`provisioned_level_of`), regenerating a root a bundle
+  already stores, or moving any remote call between the provision and
+  `persist_provisioned`.
 - **Entry point**: `vtc setup` (interactive) or, for headless bring-up, a
   **two-phase** flow mirroring mediator / did-hosting:
   1. `vtc setup --setup-key-out <path> [--context <id>]` — mint + persist
@@ -252,7 +288,12 @@ When adding a flow, add it here and a line to the root index.
   `"keyring"|"config"|"plaintext"` selects the store explicitly (validated,
   fail-closed); omit for legacy implicit resolution. All backends except
   TEE-KMS (a permanent VTC non-goal) are supported. Factory:
-  `vtc-service/src/keys/seed_store/mod.rs::create_secret_store`.
+  `vtc-service/src/keys/seed_store/mod.rs::create_secret_store`. The
+  interactive wizard's question (`setup/secrets_prompt.rs`) is built on the
+  host probe and menu `vta setup` uses (`vti_secrets::setup`): never a
+  cleartext backend (the explicit `backend = "plaintext"|"config"` in a
+  `--from` file is the VTC's only way to one — don't add an interactive
+  opt-in), the keyring only where reachable, otherwise an encrypted file.
 - **First administrators**: the install claim writes the first
   `community-admin` (the passkey install `vtc/install/claim/passkey/*/0.1`,
   whose administrator DID is the passkey's own Ed25519 or P-256 `did:key`,
@@ -276,6 +317,47 @@ When adding a flow, add it here and a line to the root index.
 - **Docs**: `docs/03-vtc/non-interactive-setup.md`,
   `docs/03-vtc/getting-started.md`,
   `docs/03-vtc/examples/vtc-setup.example.toml`.
+
+### VTC link to its VTA: health (`vta_link::health`)
+- **What**: Whether the community's VTA answers, for a community whose
+  credentials it signs (slice 5, decision D2). `VtaLinkHealth` on `AppState`
+  is fed by every `VtaLink::exchange` outcome and by a prober (`spawn_prober`:
+  `trust-task-discovery/0.3`, also confirming `vta/dids/attest/0.1`; 5 s
+  doubling to 60 s while down or refusing, 5 min while healthy). States
+  `unknown` / `reachable` / `unreachable` / `refusing`. Reported in
+  diagnostics (`ext.org.openvtc.vtaLink`), the action list's
+  `ext["org.openvtc"].vtaLink` (`critical` at level ≥ 2, or when the level
+  cannot be read) and the console dashboard, with the prober's own state.
+- **Invariants to preserve**: the total deadline (VTI-TRN-050) is the
+  exchange's own — `PeerTasks::exchange_by` holds selection, signing **and
+  the send** to it and gives the reply wait what is left, so once the frame is
+  out its timeout path (waiter abandoned, D4 TSP reset — local, may finish a
+  moment past the deadline) always runs; never wrap an exchange in an outer
+  timer of the same length (`the_vta_link_ends_an_unanswered_exchange_through_the_inner_path`
+  fails if one comes back). A waiter is abandoned on drop
+  (`PendingReplies::register_guarded`). Only a refusal of authority to
+  `vta/dids/attest` or the probe is `refusing`; another task's refusal is an
+  answer. A refusal ends only on evidence (an accepted attestation; for a
+  refused probe, discovery listing attest), never by decay, and is reported
+  only on fresh evidence (`refused_at`, a refusal within `DECAY`): an answer
+  is not evidence, so it decays to `unknown`, raising no recovery. Never latched
+  (R6.2, VTI-TRN-052/053): a reading decays to `unknown` after `DECAY`. The
+  prober retries **no work** — on a fresh recovery it only wakes the owners
+  (`Publication::wake`, which keeps the backoff; `community_events::kick`,
+  `groups::bindings::kick`), each still the one retry owner of its own work;
+  hooks run outside the lock and a panicking one is contained. One
+  `security_alert` per transition of the **reported** state (freshness
+  included, `state_of`) — never of the raw reading, or a decayed refusal
+  alerts `refusing` with no code and a fresh one after decay stays silent;
+  `recovered` only on evidence; none for a good first reading. A send cut
+  off at the deadline returns at once, without the D4 reset. Readiness is
+  unchanged.
+- **Code**: `vtc-service/src/vta_link/health.rs` (+ `health_tests.rs`),
+  `vtc-service/src/vta_link.rs`, `vtc-service/src/routes/health.rs`,
+  `vtc-service/src/admin_actions/mod.rs`, `admin-ui/src/plugins/dashboard.tsx`;
+  `MockVta::{suspend_messaging, resume_messaging}` (vta-test-support) makes a
+  VTA go quiet for tests.
+- **Docs**: `docs/03-vtc/credentials.md` (*Watching the link to the VTA*).
 
 ### VTC community-owned rooms (`vtc/rooms/community/*`, `vtc/rooms/offers/*`)
 - **What**: Data rooms the community itself owns (design §8.4). The VTC is the
@@ -333,8 +415,8 @@ When adding a flow, add it here and a line to the root index.
   only the written set, never a pending request's; a request arriving while a write is in
   flight keeps the room pending. Never refuse an unknown value. The console's box starts
   ticked on create and sends the set on edit only when it changed.
-- **Archive and remove** (`vtc/rooms/community/{archive,unarchive,remove}/0.1`,
-  `removal/cancel/0.1`; `rooms::community_lifecycle`): the **owner's** lifecycle, stored on
+- **Archive and remove** (`vtc/rooms/community/{archive,unarchive}/0.1`, `remove/0.2` and
+  `removal/cancel/0.2` (0.1 still served); `rooms::community_lifecycle`): the **owner's** lifecycle, stored on
   `OwnedRoom.status` — `active → archived(readOnly|noAccess) → removalScheduled → purging →
   removed` — beside the host's, which stays computed and never set. `readOnly` freezes the
   host record (`vti_rooms::Room::frozen_at`: every task but a read refused, the owner's
@@ -345,11 +427,86 @@ When adding a flow, add it here and a line to the root index.
   `Pending` change **before** it is asked for and finished by the lifecycle worker (the
   one retry owner, also for purges and for restoring suspended members by renewal);
   never reset twice once the host accepted one. Removal only from archived; the purge
-  deletes host rows, every blob (incl. moved copies), assignment, bindings, the served DID
-  log, then asks the VTA to delete the DID (a SHOULD: reported, never holding the purge),
-  and keeps a tombstone (`hosted_snapshot`, members' records without credentials). The
+  first has the VTA **retire** the room as its owner (`rooms/owner/retire/0.1`,
+  VTI-VTA-021, through `vta_link` like `revoke_at_host` — never `vta/webvh/dids/delete`,
+  never `VtaClient`) — **before** host rows go and while the served DID log is still
+  served, so the VTA resolves the room and this community takes the final list as its
+  host (#3179) — then deletes host rows, every blob (incl. moved copies), assignment and
+  bindings, and keeps a tombstone (`hosted_snapshot`, members' records without
+  credentials). **The served log is never deleted** (VTI-KEY-064): a serverless answer's
+  `deactivation.logEntry` is appended to it (`CommunityRooms::append_did_log`) **only once
+  verified** — `did_log_install::check` over the served log plus the entry (proofs, chain,
+  DID, byte prefix), exactly one entry added, `deactivated: true` — else nothing is written
+  and the retirement stays pending as the community's own refusal `deactivationUnverified`
+  (never append an unverified line); the entry already the last line, byte for byte, is
+  appended (a repeat after a lost answer is answered from the VTA's record with the same
+  entry), and it stays served deactivated. A serverless room's `published` is true only once
+  the entry is the served log's last line; a room with no log kept is retired serving
+  nothing (`published: false`). A hosted one records `published` only (the VTA republishes
+  by itself). The community is a room's only host (no mirrors), so `hosts` names it alone. `retiredAt`, the final head
+  and the versionId go on `OwnerStatus::room_retired`. `remove/0.1` items 7–8 (stop
+  serving, delete the DID) are superseded by VTI-KEY-064 and trust-tasks-tf #1639. The
+  retirement never holds the purge: a refusal or no answer is
+  `OwnerStatus::did_retirement_pending`, retried by the lifecycle worker (its one retry
+  owner: 5 min doubling with jitter to 24 h, 24 h after a refusal). **No fallback**: a VTA
+  answering `unsupportedType` / `unsupportedVersion` is a refusal like any other (the item
+  says to upgrade the VTA) — never delete the DID instead. A refusal, or a day unanswered,
+  raises one `rooms.didRetirement.review` queue item per room (`Act::RoomDidRetirementReview`,
+  serde name stored — never rename; `vtc.rooms.manage`) whose fix is chosen by the code
+  (`retirement_fix`: `noAuthority` = the community's authority over the room lapsed,
+  renewal must be live; `noSigningKey`; `notDeactivatable`; unsupported) plus the owner's
+  manual `pnm rooms retire` (`retirement_command`), refreshed on the open item whenever the
+  instructions, command or code change (`queues::refresh_room_did_item`: digest and slots
+  made again, deciders asked again); approve retries now, decline writes the
+  done marker (never re-raised), a background success closes it (audited `roomRetired`,
+  the note naming the versionId, never the `reason`; older chains carry `didRetired`), and
+  `queues::reconcile` raises a missing one. Rooms removed earlier with a `not retired`
+  note are backfilled by the worker. The
   0.3 / 0.1 reads stay served: purged rooms hidden, `suspended` read as `admitted`.
-- **Code**: `vtc-service/src/rooms/{community,community_profile,community_lifecycle}.rs`,
+  **Renewal keeps the community's authority in force through the purge** until the room is
+  retired, whatever the VTA refused with — the worker retries every refusal, and each retry
+  needs the authority (`retirement_needs_authority`): `forget_room_state` never deletes
+  `authority-renewal:<room>`, the sweeper forgets it.
+- **The stated minimum** (`remove/0.2`, VTI-APV-025; `rooms::community_removal`): every
+  removal carries a `RemovalRecord` (`Pending`/`OwnerStatus.removal`, wire
+  `RemovalSchedule`) fixed at its **first** request — a reschedule keeps it, never restarts
+  the minimum. The settings (`removal-settings` in `community_rooms`, backed up; seeded from
+  `[rooms.community] removal_minimum_grace_days` (default 7, 0 allowed) and
+  `removal_grace_days`) are data, not runtime config: `removal/settings/update/0.1` raises
+  at once on a bound step-up; a lowering is `Act::LowerRoomRemovalMinimum` (threshold one),
+  waived only in single-administrator mode, else `pendingMinimum` after the old minimum when
+  nobody else holds `vtc.rooms.manage`; applied on `load`. Below the minimum is
+  `Act::ExpediteRoomRemoval` through `gesture_then_one_agreement`: approvers are other
+  **holders** of `vtc.rooms.manage` (`threshold_one`, not approve scope); park → scheduled
+  at the minimum, `expediteActionId` + `requestedPurgeAt` recorded, the approved re-run
+  `bring_forward`s (audited `removalExpedited`); single-administrator mode waives it on the
+  bound step-up (`Critical`, whether or not other entries exist — the existing
+  `gesture_then_consent_for` semantics); nobody to agree → `graceBelowMinimum`. `remove/0.1`
+  is held to the minimum and refuses an expedite (`permissionDenied`, naming 0.2). Every
+  removal scheduled, moved or cancelled raises an acknowledge item
+  (`Act::RoomRemovalNotice`, kind `rooms.community.removal`, `admin_actions::removal_notices`)
+  for the other holders — **holders**, like the threshold-one acts (`may_decide`), never
+  approve scope — an expedite held at the minimum included; a revision invalidates the last,
+  and `settle_purging` closes the notice and any open expedite when the purge begins; a
+  cancel closes them. An expedited purge begun at once raises an unrecorded notice saying so.
+  Any holder of `vtc.rooms.manage` cancels. Never move a scheduled removal from a settings
+  change. Judged outside the locks, so: the worker begins a purge only if, under the room
+  lock, it is still the removal it read and still due (`purge_due`); a removal whose room
+  moved is `Refusal::Moved`, re-judged once, then `taskFailed`/`conflict` — never
+  `wrongState`, whose details cannot name a removable state; `community_removal::write`
+  refuses (`Conflict`) a minimum that moved since it was judged. A grant (waiver or
+  agreement) is spent inside `schedule` / `bring_forward` / `write`, under the lock after
+  the re-check and before the write — never before the call. An expedite is credited to
+  its own requester (the approved action's, or the signer), never `removal.requested_by`,
+  which a reschedule keeps as the first requester: audit actor, notice exclusion and text.
+  An approved expedite runs only while the removal's `expediteActionId` is that action
+  (`bring_forward` re-checks under the lock) — the state pin alone cannot tell two
+  expedites of one removal apart. In single-administrator mode a superseded action is
+  closed only after the write that supersedes it lands; a held expedite closes the one it
+  replaces before recording itself, which fails closed (a lost record leaves no live
+  expedite). A later reschedule that is not expedited keeps a waiting expedite standing
+  (a decision: the agreement is the consent; cancel to withdraw it).
+- **Code**: `vtc-service/src/rooms/{community,community_profile,community_lifecycle,community_removal}.rs`,
   `vtc-service/src/trust_tasks/community_room_tasks.rs`,
   `cnm-cli/src/rooms.rs` (`cnm rooms …`).
 - **Docs**: `docs/03-vtc/community-rooms.md`.
@@ -451,7 +608,7 @@ When adding a flow, add it here and a line to the root index.
   `project`, `read`, `write_policy`, `images`, `external`, `sweep`),
   `vtc-service/src/trust_tasks/directory_tasks.rs`,
   `vtc-service/policies/default/{directory,directory_write}.rego`.
-- **The portal's key**: a member sign-in at `auth/oob/*/0.2` offers
+- **The portal's key**: a member sign-in (`auth/oob/prove/0.3` or `0.6`) offers
   `signingScope: ["vtc/directory"]`; `redeem` records a delegation for `K_b`
   (`member_portal::delegation`), and the member directory tasks read a
   document `K_b` signs as the member's while that session is live
@@ -465,7 +622,8 @@ When adding a flow, add it here and a line to the root index.
 - **What**: The community's groups, each with its own `did:webvh` that the
   community's VTA mints from the `vtc-group` template and holds, and a community →
   group DTG `AuthorityCredential` (`issue-membership`) the VTA signs **as the
-  community** through `keys/sign-document`, with a slot in the community's
+  community** through `keys/sign-document` (`vta/dids/attest` at level 2,
+  `credentials::issuer::sign_held`), with a slot in the community's
   revocation list and an expiry. Served: `create`, `update`, `delete`, `list`,
   `show`, `members/{add,remove,list}`, `join`, `leave`, `requests/{list,decide}`
   `managers/{add,remove}` for **static** and **dynamic** groups, and
@@ -536,7 +694,8 @@ When adding a flow, add it here and a line to the root index.
   date), never a `member`-sourced field. The group's DID document carries no name
   or description. The `groups` policy only refuses. Audit by reference. A
   member's group credential is a DTG `MembershipCredential` the VTA signs **as
-  the group** (`keys/sign-document`, the group's own key), issued and offered
+  the group** (`keys/sign-document`, the group's own key; `vta/dids/attest` at
+  level 2, via `credentials::issuer::sign_held`), issued and offered
   **before** the membership is recorded, with no status list (expiry is the
   revocation). The directory's `groups` audience counts only groups both belong
   to whose member list the viewer may see (`groups::audience_groups`). Departure
@@ -600,8 +759,20 @@ When adding a flow, add it here and a line to the root index.
   which presents its own `did:key`. For `auth/oob`: the ACL string check comes
   before any DID resolution; every state change is a compare-and-set under one
   process lock; a failed step from the lock holder declines the request; step
-  1 and 2 responses are signed for `assertionMethod`; `identify` is verified
-  for `authentication`, `grant` for `assertionMethod`.
+  1 and 2 responses are signed for `assertionMethod` in the attested exchange
+  (`claim/0.2`, `prove/0.3`, `respond/0.3`, level 1 only) and for
+  `authentication` by the key the community lists there in the operational
+  exchange (`claim/0.4`, `prove/0.6`, `respond/0.4` or `0.5`, every level); at key
+  assurance level 2 or 3 the attested exchange is refused as
+  `unsupportedVersion` before anything changes (VTI-KEY-087) — never sign a
+  sign-in reply through the VTA, and never serve the attested exchange at
+  level 2; `identify` is verified for `authentication`, `grant` 0.3 / 0.4 for
+  `assertionMethod` and `grant` 0.5 for `authentication` — from an approver at
+  key level 2 or 3 only under its `operational` key (VTI-KEY-089, 234) — and
+  `respond` takes only the grant version its `prove` offered towards. A key
+  acting for someone (a console key, a portal sign-in key) is refused on every
+  grant, `approve-response` and `task-consent/decision`, in every version
+  (VTI-KEY-235, `helpers::acts_for_approver`).
 - **Invariants to preserve**: only an **active member** (live ACL entry, not
   expired/suspended/`application`, member record not removed) signs in, and
   that is re-read on every request and refresh — never trusted from the
@@ -701,6 +872,20 @@ When adding a flow, add it here and a line to the root index.
   `declinedInWallet` read the wallet error's `code` first (`REFUSAL_BY_CODE` for Trust Task
   codes, `WALLET_OUTCOME_BY_CODE` for the wallet's own), its words only for an older wallet
   or an unknown code.
+- **Held notifications in the portal** (`src/members/wallet-notifications.ts`,
+  `HeldNotices.tsx`; VTI-NTF-064 – 077): the `event`, `bookingHost`, `schedulingPoll`,
+  `eventFeedback` and `eventSpeaker` notifications the member's agent holds come only from the
+  wallet (`window.vtaWallet.notifications`, vta-browser-plugin #465), feature-detected — a wallet
+  without it leaves every page as it was. The page keeps only the reference (`heldListOf` drops
+  anything else, a sender included), shows a kind and an identifier, and opens the thing from the
+  community only when the member follows the link (`hrefFor`; `#/events/feedback/<formId>` reads
+  `feedback/show` by `formId`). Never render content a notification does not carry
+  (VTI-NTF-003). An invitation to host a team page or to speak is answered **only** through
+  `notifications.answer` — the wallet decides in its own window, signs as the member and sends —
+  or in the console; never with the portal's key (VTI-BKG-061, VTI-EVT-305). A choice made in the
+  wallet's window (`declined`) is no error; a notification gone since the page read it
+  (`notFound`) re-reads the list. The home page's attention list and the Events (*Invitations*)
+  and Book pages share one `member-notifications` query (`useHeld`).
 - **Join page** (`/members/?join`, the landing page's *Join this community*):
   the sign-in page's wallet code, worded for a newcomer, with no
   membership-only option. It changes words only — the wallet decides from
@@ -793,23 +978,36 @@ When adding a flow, add it here and a line to the root index.
   themselves; a revoked approver DID is never bound again. Once a subject holds
   a dedicated factor, their session passkeys stop counting. A
   console-key-signed answer is `subjectMismatch`.
-- **The hand-off** (`auth/step-up/requests/show/0.1`, VTI-LNK-125 – 131): a
+- **The hand-off** (`auth/step-up/requests/show/0.2` and `0.1`, VTI-LNK-125 – 131): a
   refusal for a subject holding an approver carries `details.stepUpHandoff`
   beside the inline request — a 16-byte handle naming the pending step-up, the
   inline request and the operation **as received** (`handoff:<handle>` in
   `step_up_marks`, its expiry the pending mark's). The party refused (a
-  delegated key, `vtc-mcp`) shows the subject a `step-up` link; their wallet
-  reads it with a fresh `did:key` and gets the request as a document this
-  community signs to the subject, plus the operation. Keep: the read takes the
-  row atomically, is answered at most once, and every unanswerable handle
-  (never minted, read, expired, step-up already answered) is the one
-  `notFound`; reading is no part of an approval — the step-up is recorded
-  only from an approve-response as before; no hand-off on an enrolment
+  delegated key, `vtc-mcp`, or the console when it holds no factor the request
+  accepts — `signed-act.ts`'s `handOffToWallet`, the link built byte for byte as
+  `vtc_client::step_up::link`) shows the subject a `step-up` link; their wallet
+  reads it **signed as the subject** (VTI-LNK-129) and gets the request as a
+  document this community signs to the subject (approve-request 0.7 for a 0.2 reading, 0.5
+  for a 0.1 one), plus the operation. Keep: the handle is answered **only to a
+  reading signed by its step-up's subject** for `authentication`, never by a
+  key recorded as acting for someone (`acts_for_approver`); any other reading
+  is the same `notFound` and does **not** spend it — `take_handoff` looks the
+  row up, compares the subject, and only then takes it (VTI-LNK-126); the
+  subject's read takes the row atomically, is answered at most once, and
+  every unanswerable handle (never minted, read, expired, step-up already
+  answered, someone else's reading) is the one `notFound`; reading is no part of an approval — the step-up is recorded
+  only from an approve-response as before: 0.8 signed for `authentication`, or
+  0.7 signed for `assertionMethod` by a level-1 approver (show 0.2 consumer
+  item 6), and every step-up refusal's `details.expects` names 0.7 then 0.8,
+  each with the inline request as `hint` (`refusal_details`; approve-response
+  0.8 item 6a); no hand-off on an enrolment
   step-up (it reaches only its requester) or a passkey-only subject.
 - **Code**: `vtc-service/src/acl/{bound_step_up,approver}.rs`,
   `vtc-service/src/step_up_approver.rs`,
   `vtc-service/src/trust_tasks/{step_up_approver_tasks,step_up_handoff_tasks}.rs`,
-  `vtc-client/src/step_up.rs` (the link a refused party builds).
+  `vtc-client/src/step_up.rs` (the link a refused party builds),
+  `admin-ui/src/lib/{bound-step-up,signed-act}.ts` and
+  `admin-ui/src/components/StepUpHandoff.tsx` (the console's).
 - **Docs**: `docs/03-vtc/admin-access.md` §3.1,
   `docs/05-design-notes/vtc-approver-step-up.md`.
 
@@ -831,10 +1029,25 @@ When adding a flow, add it here and a line to the root index.
   the granter's departure from the community, never on a narrowing. `acl/swap-key/0.1` is the only self-modification: same authority,
   link proof from the new key, audited before the atomic move, delegations
   re-pointed.
-- **Code**: `vtc-service/src/acl/{capability,roles,granting,delegation,admin_consent}.rs`,
-  `vtc-service/src/trust_tasks/{acl_tasks,role_tasks}.rs`,
+- **Writer departure** (VTI-ACL-074 – 079, VTI-VTC-055): every entry has an
+  `entryId`; its writer (`writerEntry`) and each appointment's or grant's
+  appointer (`delegatorEntry`) are recorded by id, and stay as recorded:
+  `storage::stamp` carries them (and a suspension) over on every write; only
+  a transfer or re-establishment changes them. A suspended entry is not
+  amended, and a renewal of a lapsed entry carries out the lapse first.
+  Every path that removes an ACL entry goes through `acl::departure`
+  (`depart`, or `remove_offline` without a daemon), which transfers or
+  suspends the dependants in the **same batch** — never a bare delete of an
+  entry that may have written something. A suspended dependant, and anything
+  standing on a writer that is gone or expired, confers nothing. A departed
+  writer's dependants are the departure's, not the delegation or appointment
+  review's. `acl/revoke/0.2` refuses an entry with dependants (0.4 states the
+  disposition). Lapse and withdrawal: `acl::suspended::sweep`.
+- **Code**: `vtc-service/src/acl/{capability,roles,granting,delegation,admin_consent,lineage,departure,suspended}.rs`,
+  `vtc-service/src/trust_tasks/{acl_tasks,acl_departure_tasks,role_tasks}.rs`,
   `vtc-service/src/admin_actions/`.
-- **Docs**: `docs/03-vtc/admin-access.md`, `docs/05-design-notes/vtc-admin-roles.md`.
+- **Docs**: `docs/03-vtc/admin-access.md`, `docs/05-design-notes/vtc-admin-roles.md`,
+  `docs/05-design-notes/vtc-writer-departure.md`.
 
 ### VTC admin console live channel (`vtc/admin/events/*`)
 - **What**: An open admin console learns *when* to re-read — the action list,
@@ -928,7 +1141,7 @@ When adding a flow, add it here and a line to the root index.
   on backup import (`git_ns::migrate`); unmappable ones are kept inert under
   `rights-unmapped:*` with an acknowledge item. The former admin REST routes (`/v1/git-ns/*`) are gone;
   the administrator's view, namespace and repository
-  listings and break-glass list are signed reads (`git-ns/view/0.6`,
+  listings and break-glass list are signed reads (`git-ns/view/0.7`,
   `git-ns/namespace/list`, `git-ns/repo/list` in `git_ns::admin_reads`),
   answered to a namespace's administrators only, never to a bearer session.
 - **Invariants to preserve**: the fixed rules of `git-ns/right/grant` live in
@@ -937,8 +1150,8 @@ When adding a flow, add it here and a line to the root index.
   new repository at the old name inherits nothing); the projection withdraws
   before it publishes, and publishes the implied `git.commit.sign` of every
   `own`, `maintain` and `ns.admin`; a grant's `reason` is never published or
-  audited. Grant and revoke are served at 0.3 only (no 0.1/0.2), repo/create
-  at 0.3: an implied `repo.create` (from `ns.admin`) carries no creator
+  audited. Grant and revoke are served at 0.5 and 0.4 only (no 0.1 – 0.3), repo/create
+  at 0.5 and 0.4: an implied `repo.create` (from `ns.admin`) carries no creator
   ownership. Elevated rights go only to, and only from, ACL-backed members.
   **Separation of duties** (grant 0.3 rule 7): no elevated self-grant
   through any task; the only way is `git-ns/right/break-glass` (`git_ns::break_glass`),
@@ -967,8 +1180,15 @@ When adding a flow, add it here and a line to the root index.
   A namespace admin gets no forge role: role projection (`bridge::highest_repo_rights`) counts only rights held in the person's own
   name, sends an admin with none as `git.ns.admin` (no role), one entry per
   account, and never a namespace-level `projectRoles` job. Jobs are
-  `git-ns/bridge/job` 0.7 only, sent only to a bridge that lists 0.7 in
-  `trust-task-discovery` 0.3 (`bridge::send_versioned`); never downgrade.
+  `git-ns/bridge/job` 0.8, or 0.7 to a bridge that lists 0.7 and not 0.8 in
+  `trust-task-discovery` 0.3 (`bridge::send_versioned`); a job 0.7 cannot
+  carry (a DID over 2,048 characters) goes only as 0.8 (`fits_job_version`);
+  never older than 0.7.
+  **Superseded versions** (trust-tasks-tf #1544, `git-ns/_shared/0.7`: DIDs
+  admit 4,096 characters): the operations take and answer the current version
+  only; `tasks::superseded` answers the version before by reading its request
+  as the current one and its answer back, refusing an answer the older schema
+  cannot carry as `unsupportedVersion` — never an out-of-schema answer.
   The bridge's `event` (0.6) and `result` (0.2) are served at their current
   version only.
 - **Code**: `vtc-service/src/git_ns/` (`rules`, `ops`, `tasks`, `projection`,
@@ -1009,7 +1229,17 @@ When adding a flow, add it here and a line to the root index.
   reached over TSP > DIDComm as the community (`elections::link`, `PeerTasks`), never HTTPS
   (VTI-VOT-005). Remote first: `registered` / `closed` / `cancelled` only after the ballot box
   answered; a registration it has not answered is redelivered by `elections::sweeper`, the one
-  retry owner; cancel stops issuance durably **before** it asks. Tickets: one per party per
+  retry owner. What each request heard from the box is kept (`ElectionRecord::box_contact`; a
+  probe before voting opens, when no head is read). A box answering `electionUnknown` is sent the
+  registration again only under `ops::may_register_again` (voting not open, no head kept, no
+  trustee key formed): anything later would fork the board heads the community kept
+  (VTI-VOT-051), so it goes to an administrator instead. `store::box_trouble` decides when the
+  action list raises `elections.ballotBox.review` (`Act::ElectionBallotBoxReview`,
+  `vtc.elections.manage`): a registration unanswered for a day or refused, a box unanswering for
+  a day, or a lost election. Approving asks the box again; the item closes by itself once the
+  trouble clears; `show/0.7` (`ballotBox`, `store::ballot_box_view`) and `list/0.6`
+  (`ballotBoxAttention`) show the same to `vtc.elections.manage` holders only, `attention` from
+  `box_trouble` itself (never the item's state), so the two cannot disagree; cancel stops issuance durably **before** it asks. Tickets: one per party per
   election, recorded before answering, one critical section (`Elections::issue_lock`); the
   audit row never carries the request's identifier, commitment or pre-credential. Unknown and
   unseen are the same `electionUnknown`. A binding election parks as
@@ -1026,7 +1256,7 @@ When adding a flow, add it here and a line to the root index.
   `roll.memberOf` is classified at create (community, group, or an active member party holding an
   unrevoked VMC of ours; else `rollUntrusted`) and **recorded** (`ElectionRecord::roll_party`) —
   never re-derived, so a deleted group's DID is never read as a member party. A claim's (and a
-  `show/0.6` read's) presentation is checked **before** the election is looked up and without
+  `show/0.6` / `0.7` read's) presentation is checked **before** the election is looked up and without
   reference to it; an unobtainable DID document or status list is the standard `indeterminate`,
   identical whatever the election, recording nothing. Never move that check after the lookup,
   and never read anything but the community's own records after it (own status lists, the
@@ -1103,7 +1333,8 @@ When adding a flow, add it here and a line to the root index.
   issue and show nothing; `mine/accept` issues the badge credential **as the community**
   (`badges::credential`, an Open Badges 3.0 `OpenBadgeCredential`, VTI-BDG-060: `issuer` and
   the Achievement's `creator` the community's named `Profile`, `credentialSchema` the OB3
-  schema, one `evidence` per award) through `keys/sign-document` **before** recording the
+  schema, one `evidence` per award) through `credentials::issuer::sign_held`
+  (`keys/sign-document` at level 1, `vta/dids/attest` at level 2) **before** recording the
   membership; `groups::credential::issue` branches to it for any group with `badge_id`, so
   admission by request, rule and renewal issue the same profile. Never sign it as the badge
   group: an outside verifier knows the community, not a group's DID (VTI-BDG-064); the group
@@ -1175,14 +1406,14 @@ When adding a flow, add it here and a line to the root index.
   `admin-ui/src/plugins/badges.tsx`, `admin-ui/src/members/Badges.tsx`.
 - **Docs**: `docs/03-vtc/badges.md`, `docs/05-design-notes/vtc-badges.md`.
 
-### VTC community events (`vtc/events/*`, VTI-EVT-001 – 232)
+### VTC community events (`vtc/events/*`, VTI-EVT-001 – 251)
 - **What**: Calendars (the community's own, made on first need, and one per group), events
   in them, registrations, hosts by appointment, reports, invitations (audience, host, member,
   link), opt-outs, announcements, partner communities, and the `event` notification kind
   (`crate::community_events`, records in the `events` keyspace, backed up). Phases 1 – 2 of
   `docs/05-design-notes/vtc-events.md`, and phase 4 (identity, guests, the door, tickets,
   attendance), and phase 5 (series; anonymous and persona registration). `create`/`update`/`publish`/`cancel`/
-  `show`/`list` are served at 0.4, `mine/list` and `registrations/*` at 0.3, `calendars/*`,
+  `show`/`list` and `registrations/list` are served at 0.4, `mine/list` and the other `registrations/*` at 0.3, `calendars/*`,
   `invitations/links/create`, `checkin/*` and `access/show` at 0.2, the rest at 0.1; no earlier
   version is served.
 - **Invariants to preserve**: the **roster setting is fixed at publish** — an update that
@@ -1193,7 +1424,10 @@ When adding a flow, add it here and a line to the root index.
   `revealAt` (VTI-EVT-060/061). Capacity counts going + guests; the waitlist moves in order,
   each that fits, under `community_events::WRITE_LOCK` (every read-modify-write of
   registrations takes it). The audience is checked live; a held registration still lets its
-  holder see and change it; anything not visible is the same `notFound` (VTI-EVT-021/023).
+  holder see and change it; anything not visible is the same `notFound` (VTI-EVT-021/023),
+  answered as the task's own declared `vtc/events/<task>:notFound` — `community_event_tasks::
+  not_found` / `event_reject` read it off the pinned specification, falling back to the
+  generic not-found only for a task that declares none.
   Withdrawal is always allowed and never parked (VTI-EVT-037). Time is local + IANA zone +
   duration, resolved on read (`When::interval`), never stored as an instant. The community
   sends **no reminder** (VTI-EVT-040). Hosts are `acl::appointment` grants
@@ -1207,8 +1441,8 @@ When adding a flow, add it here and a line to the root index.
   signs with the console key only; the portal (`admin-ui/src/members/Events.tsx` over
   `members/events-api.ts`, styles `members/events.css`, home tile + `eventsStatus` /
   `eventsAttention`) signs with `K_b` through `send`. Time and the `.ics` file are
-  `lib/event-time.ts`, which resolves a skipped local time forward a quarter hour at a time to
-  match `community_events::resolve_local` — keep the two in step. Never show an access detail,
+  `lib/event-time.ts`, which reads a skipped local time with the offset before the gap
+  (RFC 5545 §3.3.5, VTI-EVT-005) to match `clock::resolve_local` — keep the two in step. Never show an access detail,
   answer or roster the API did not return. The Type URIs are spelled out in full in both API
   modules (the list-limit census matches the literal) and listed in
   `tests/it/trust_task_manifest.rs`; the console's wire types are the `Events*01` / `*02` / `*03` wrappers in
@@ -1227,6 +1461,22 @@ When adding a flow, add it here and a line to the root index.
   announcement. Link codes are 256 random bits, kept only as their SHA-256 digest, answered
   once (`SECRET_RESPONSES`: the response is not recorded for redelivery), and every failure is
   the one `linkInvalid`.
+- **The programme** (`community_events::sessions`, `trust_tasks/community_event_session_tasks.rs`,
+  VTI-EVT-300 – 312): sessions are child records of one event held as minute **offsets from its
+  start** (never instants), so they move with it; `vtc/events/update` refuses a `when` leaving
+  a scheduled session past the end (`sessionOutsideEvent`) and making an event with sessions a
+  series. Registration, tickets, check-in and attendance stay the event's — never add a
+  per-session registration or check-in. A speaker is named only after accepting **signed as
+  the named identifier** (persona or guest included; `own_identifier` refuses the portal key);
+  the `eventSpeaker` notice row is written before sending and `sessions::notices::settle` is
+  its only sender (withdrawn when the hosts end it, lapsing on the party's answer). Seats
+  exist only on a session with `capacity`, are reserved under `WRITE_LOCK`, and are released by
+  `put_registration` the moment a registration stops being `going` — keep that the one place.
+  Who holds a seat follows the roster setting (hosts on `visible` only). Audit by the session's
+  reference only. On an `anonymous` event seats take `sessions/seats/anonymous/*`
+  (`vetting-pcs`, `[events] anonymous`): checked by `checked_attestation` before any
+  registration is read, the registration found by its tag, then the same `hold_seat` rules the
+  identified task uses — keep one copy of those rules.
 - **Announcements** (VTI-EVT-120): no `sequence` change, but `updated_at` moves; text never in
   a notification; read by hosts and live registrants only (`notRegistered` otherwise); within
   `[events] announcements_per_day` per event (invitations: `invitations_per_day` per inviter).
@@ -1257,11 +1507,122 @@ When adding a flow, add it here and a line to the root index.
   `check_in_counts` (never a guest's or partner's); `groups::dynamic::Counts::attendance` feeds
   `eventsAttended` (badge rules only; `calendarId`/`withinDays` qualify it alone); the
   attendance badge is offered as an award, never issued. **Tickets**
-  (`community_events::tickets`): signed via `keys/sign-document` by the event's identity or the
-  community, slot in the community's revocation list; the sweeper is the one issuer and
+  (`community_events::tickets`): signed via `credentials::issuer::sign_held` (`keys/sign-document`
+  at level 1, `vta/dids/attest` at level 2) by the event's identity or the community, slot in the community's revocation list; the sweeper is the one issuer and
   revoker (and re-issues to a registrant going again); `tickets/show` may issue an owed one at
-  once and revokes its spare if it lost a race. The community does **not** check tickets by
-  OpenID4VP at its door (recorded).
+  once and revokes its spare if it lost a race. **The ticket door**
+  (`community_events::ticket_door`, VTI-EVT-173, `checkin/ticket-session/{start,status}/0.1`):
+  a door session is an `oid4vp_sessions` row with `door: Some(DoorBinding)` — opener in
+  `applicant_did`, criterion fields empty — so join code must keep filtering `door.is_none()`
+  (`open_count`, `held_for`, the join status task). `wallet::receive` branches to
+  `ticket_door::answer` for it. Refusals in the specification's order (`ticketInvalid`,
+  `wrongEvent`, `ticketRevoked`, `notGoing`, `ticketUsed`); the used-ticket record
+  (`tkused:<event>:<occurrence|->:<sha256(ticket id)>`) is written under
+  `community_events::WRITE_LOCK` with the check-in (method `ticket`, counts like `challenge`).
+  Pass `verify_vp_token_with_anchors` the DCQL **map** (`{ "ticket": [vp] }`): a bare VP
+  object is read as a map of presentations.
+- **Phase 6 — attachments and event boards** (VTI-EVT-240 – 252;
+  `community_events::attachments`, `trust_tasks/community_event_attachment_tasks.rs`). A `room`
+  attachment is read by the **group-binding reconciler** as a binding of group
+  `event:<eventId>` (`Attachment::as_binding`, `EVENT_SOURCE_PREFIX`) whose members are the
+  event's active member registrants going (and `maybe` with `goingAndMaybe`) on a `visible`
+  roster (`attachments::room_members`) — never a guest, partner's member or persona. Keep it
+  on that reconciler: one owner of offers, sources and withdrawals. Removal and the
+  `[events] room_retention_days` expiry put it into `removing`; it is forgotten once no
+  admission names it. `put_registration` kicks the reconciler. Records `eatt:` / `eatti:` in
+  `events` (`att:` is the attendance tally — never reuse it). `attachments/list` answers a
+  `material` only to hosts and registrants going. **Boards 0.2**: `BoardAudience::Event`;
+  `boards::Who::read` precomputes `EventStanding` (host, going, roster) for each event a board
+  names, so `in_audience` stays synchronous; `Who::may_post` refuses every post on an
+  `anonymous` event's board; `Authors::for_viewer` takes the board and hides authors on a
+  hidden roster (but to hosts and the author) and on an anonymous one (to all). A 0.1
+  `create`/`update`/`show`/`list` never sees an event-audience board (`version_reads`); the
+  idea and note tasks are 0.1 only and serve it. An idea's roll on such a board is `listed` —
+  the registrants going and the hosts (`attachments::going_dids`, `host_dids`) — so on a
+  `hidden` or `anonymous` roster no idea is accepted (`boards::ops::open_election`, code
+  `rosterNotListable`), as no meeting motion is opened (VTI-EVT-250, 262). `vtc-client` and the admin UI stay on boards 0.1 deliberately.
+  **Opt-in rooms** (VTI-EVT-244, 246; `attachments/{enter,leave}`): an `optInRoom` is read
+  by the same reconciler as a binding of `event:<eventId>` whose members are its **entries**
+  that still stand (`attachments::Entry`, records `eopt:<attachmentId>:<identifier>`), never the
+  registrants — the community admits nobody of its own accord. An entry names the identifier
+  that signed `enter` (the member's DID, or a persona's), and stands while a registration
+  `going` by that identifier holds on a `hidden` roster (`attachments::going_by`); one that stops
+  is **ended for good** inside `room_members` (re-registering must not readmit without a new
+  request). `remove` of an opt-in room goes through `removing` like a bound room
+  (`settles_admissions`), and `forget` drops its entries. Not subject to
+  `room_retention_days`. `vtc/rooms/offers/*`'s `active_signer` also answers a **persona whose
+  entry stands** (`attachments::persona_entered`) — the one non-member who may list and accept
+  an offer. Nothing about an entry is answered to anyone; it is audited by attachment only.
+  **Anonymous board posts** (VTI-EVT-252; `trust_tasks/board_anonymous_tasks.rs`, module
+  `board_tasks::anonymous`, `vetting-pcs` only, served under `[events] anonymous`): `propose`,
+  `note`, `withdraw` reuse `community_event_tasks::anonymous::{door_signer,
+  checked_attestation}` (a one-time key; the attestation checked and recorded as carried before
+  any registration is read) and require a registration `going` keyed `tag:<tag>`. The post's
+  `proposer`/`author` is that `tag:` key (`boards::ANONYMOUS_AUTHOR`), so limits and the note
+  rate are per tag and withdraw is by the same tag; `Authors::author` answers `{}` for any
+  `tag:` author to every reader — never show the tag. The ordinary idea/note tasks still refuse
+  every post there (`Who::may_post`).
+- **Phase 6 — meetings** (VTI-EVT-255 – 268; `community_events::meetings`,
+  `trust_tasks/community_event_meeting_tasks.rs`). The chair and secretary are appointments
+  (`appointment::Kind::MeetingChair` / `MeetingSecretary`, capabilities `vtc.events.chair` /
+  `vtc.events.secretary` at `event:<id>`), covered by the granter's `vtc.events.manage` at the
+  event (`Kind::covered_by`), and reviewed in the same `eventGrants` list as hosts (each
+  `hosts::ReviewItem` names its `role`). Check them with `Viewer::holds_meeting_role` — never
+  `can()`, which a `community-admin` ceiling would satisfy. Quorum is computed from check-ins on
+  every read (`meetings::quorum`); never store who is present. A motion's election is
+  `meeting.<eventId>.<motionId>`, recorded on the meeting before `elections::ops::create`, and
+  removed again if creation fails; the registrar is behind `voting` (`registrar` module in the
+  handler file). Records `mtg:` / `mact:` / `macti:` in `events`; `meetings::on_event_deleted`
+  runs with a draft's deletion.
+- **Phase 6 — polls and public pages** (VTI-EVT-270 – 273, 280 – 282;
+  `community_events::{polls,publication}`, `trust_tasks/community_event_poll_tasks.rs`,
+  `routes/events_public.rs`). A poll's `voters` is fixed at creation; answers are keyed by entry
+  (`epans:<poll>:<entry>`) and deleted by the events sweeper once the poll has been closed for
+  `answers_retention_days`, leaving `kept_counts`. Closing with `createEvent` goes through
+  `make_draft` — the same function `vtc/events/create` uses, so every create check applies;
+  never build an `EventRecord` by hand for it. Publication is a flag per calendar or event
+  (`epub:cal:` / `epub:evt:`), and the projection is computed on every read
+  (`publication::projection`), never stored; `publication::projectable` is VTI-EVT-280 and
+  `project_event` never reads `access` (VTI-EVT-281, stricter than the task's own prose, which
+  the VTI specification overrides). The two public routes are on the governed unauthenticated
+  chain and listed in `REST_EXCEPTIONS` / `GOVERNED_UNAUTH`.
+- **Phase 9 — find-a-time** (VTI-EVT-274 – 276, `community_events::poll_notices`,
+  `polls/{show,answer}/0.2`): an answer carries `answeredBy` (`member` when absent), held on
+  `PollAnswers::answered_by` and told only to that member (`answeredBy` / `myAnswersBy`) —
+  never in tallies or `voters`. `polls::may_replace` is VTI-EVT-276: an agent's answer after the
+  member's is `memberAnswered`, for good. `poll_notices::settle` (events sweeper, kicked on
+  poll create / close) is the one sender of `schedulingPoll`: a row per member the audience
+  admits while the poll takes answers (`pnote:<poll>:<entry>:<nid>`), recorded before it is
+  pushed, withdrawn on close or leaving the audience, a never-queued withdrawal dropped. The
+  notification carries only community, poll id and `polls/show/0.2`, no period, never relayed
+  (VTI-NTF-075).
+- **Phase 9 — feedback forms** (VTI-EVT-290 – 299, VTI-NTF-076; `community_events::feedback`,
+  `trust_tasks/community_event_feedback_tasks.rs`). Respondents are **check-ins**, never
+  registrations (`feedback::checked_in`, `respondent_of`: `e:<entry>` / `d:<did>` / `t:<tag>`).
+  A form opens only through `feedback::ensure_opened` — called under `WRITE_LOCK` by every
+  handler and by the events sweeper (`feedback::settle`), which also records the `eventFeedback`
+  notices (`fbnote:`) and is their one sender; never set `opened_at` anywhere else. `mode` is
+  fixed at create; `hostsOnly` holds the respondent only as the answer's key (`fbans:<form>:<r>`)
+  and audits with the community as actor — never hand an answer's respondent to an audit row,
+  a reply or a result unless the form is `identified`. Results under `hostsOnly`/`anonymous` are
+  withheld until closed and their texts ordered by digest (`feedback::results`). The retention
+  pass (`feedback::sweep`) deletes `fbans:` / `fbiss:` / `fbnote:` and keeps `Form::kept`.
+  **Anonymous** forms (`vetting-pcs`, `[events] anonymous`): own PCS identity
+  (`ClassIssuer::form_identity`) and class `feedback/<formId>` (`vti_vetting_pcs::events::
+  feedback_class`); `enrol` issues blind once per respondent (`fbiss:`), on an `anonymous` event
+  through the anonymous door's `checked_attestation`; `anonymous/answer` verifies against the
+  form's identity with `Binding { event_identity: form identity, event_id: formId, .. }` and
+  records the attestation carried before the answer changes. The floor is counted twice
+  (VTI-EVT-296): a form opens at the floor of **check-ins**, then takes no answer, and once
+  closed shows no results, while fewer **class credentials** than the floor are issued
+  (`feedback::below_issued_floor` over `issued_count`; the sweep freezes the count in
+  `Form::issued` before deleting `fbiss:`). The issued count is not yet shown with the form:
+  `FeedbackAnonymity` has no member for it. `show/0.2` (VTI-EVT-313) adds the
+  community's class verification key and deployment to an anonymous form's `anonymity`, read
+  from the same issuer `classes/show` answers from (`class_key` in the handler), via
+  `Reader::class_key`; 0.1 is still answered without them, and `eventFeedback` opens with 0.2.
+  The member's VTA half (`attest` 0.2 `feedbackAnswer`, `enrol-request`/`enrol-accept` 0.2) is
+  served by `vta-service`'s events engine (`docs/02-vta/pcs-engine.md`).
 - **Phase 5 — series** (VTI-EVT-190 – 198, `community_events::series`): `recurrence` is one
   rule of the JSCalendar subset plus overrides keyed by **original start**; occurrences are
   expanded on read only (≤ 400 days, `series::within`), never stored. Never key anything by an
@@ -1288,18 +1649,169 @@ When adding a flow, add it here and a line to the root index.
   (`pcs-att:<sha256>`) before the registration changes (so a resend after a refusal is
   `attestationReplayed`), and keys the registration by `tag:<tag>`: no DID, no entry, audit by
   tag only, hosts see a count only, never an attendance tally. A persona (`personas/*`) is a
-  `registrant_did` registration whose tag is indexed (`pcs-tag:<event>:<tag>`) so one member
-  holds one place; refused on `identified` events and unprovable audiences; never counted
+  `registrant_did` registration marked `persona: true` whose tag is indexed
+  (`pcs-tag:<event>:<tag>`) so one member holds one place. On a `visible` roster
+  (`registrations/list/0.4`) it is named by `registrantDid` — never the member's entry — after
+  those named by `entryId`; `othersGoing` counts only partners' members and guests, and an
+  anonymous registration is neither named nor counted (`community_events::roster_names` /
+  `roster_counts_only`). `mine/list` signed as a persona identifier (no ACL entry, never the
+  portal's key) answers that persona's persona registrations alone (`MineCaller::Persona`,
+  VTI-EVT-233); a signer with none is refused as a stranger is. Refused on `identified` events
+  and unprovable audiences; never counted
   toward attendance or offered a badge (`door::check_in_counts`). `anonymity` on every event
   answer is computed when read (`event_wire_live`), never stored — only the event's PCS
   identity, minted at publish, is.
-- **Not yet**: the VTA calendar (`vta/calendar/*`), meetings, booking pages — see the design
-  note. A revoked invitation is kept, so the sweeper never re-invites from it.
+- **Not yet**: nothing of the plan's phases 1 – 7 at the community beyond team booking pages —
+  see the design note. The console and portal screens for meetings, attachments, polls and
+  booking pages, team pages and invitations to host included, are `admin-ui/src/plugins/eventMore.tsx` and `admin-ui/src/members/EventsMore.tsx`. A revoked invitation is kept, so the sweeper never
+  re-invites from it.
 - **Code**: `vtc-service/src/community_events/{mod,hosts,policy,invitations,identity,door,tickets,series}.rs`,
   `vtc-service/src/trust_tasks/community_event_tasks.rs` (not `event_tasks.rs`, which is the
   console's live channel), `vtc-service/policies/default/events.rego`,
   `vtc-service/tests/it/{community_events,community_events_door,community_events_series}.rs`.
 - **Docs**: `docs/03-vtc/events.md`, `docs/05-design-notes/vtc-events.md`.
+
+### VTC booking pages (`vtc/booking/*`, VTI-BKG-001 – 067)
+- **What**: a member's page where others book time with them — meeting types, weekly
+  availability in the host's zone with dated exceptions, and per meeting type a rule for each
+  of three tiers (`members`, `known`, `guests`). `[events] booking_pages` (default on, wherever
+  events are) turns it off: every task then answers `bookingOff` or as if nothing existed.
+- **A booking is an event** (VTI-BKG-050): `bookings/book` makes an unlisted `meeting` in the
+  community calendar, roster `hidden`, `EventRecord::booking` set. A booking event is **run by
+  its hosts alone** — the page's owner (`created_by`) and the hosts it books
+  (`EventRecord::booking_hosts`), via `EventRecord::booking_hosted_by`; never the calendar
+  runners, an appointment, or a team page's other hosts (VTI-BKG-067) — admitted by **nobody's
+  audience**
+  (`Viewer::in_audience_of` — never test `in_audience(&ev.audience)` on an event that may be a
+  booking), and takes no invitation, link or appointed host. The booker is registered `going`
+  (or `pending` where the tier needs approval, decided with `vtc/events/registrations/decide`);
+  **each of its hosts is registered `going` too** (`booking::host_registration`), so
+  `vtc/events/mine/list` carries it to every host's agent. A booking's time is its event's and its status its booker's registration's, read when
+  answered. Its audience is answered as **`parties`** (`vtc/events/show` / `list` 0.5,
+  `event_wire`), never `members`; and because an `Event` older than `_shared/0.5` cannot carry
+  `parties`, `vtc/events/update` / `publish` / `cancel` refuse a booking
+  (`hosted_not_booking`) — it is rescheduled and cancelled with `vtc/booking/bookings/*`.
+- **Tiers are proven, never asserted** (VTI-BKG-031, `booking::placement`): membership, else a
+  partner's credential presented with the request (verified first; one that fails, or names no
+  partner a known rule admits, is `presentationInvalid`) or a relationship in force, else the
+  page's link code (`linkCode`, the trigger link's `_id`). The link code is kept on the page and
+  shown to the host only.
+- **Slots** (`booking::Offer`): the tier's availability within the page's, stepping by the
+  meeting's length; notice, horizon (60 days), daily cap and booker limit (counted over the
+  page's bookings, `Clear::on_page`); each bookable host clear of buffers around every live
+  booking that takes **their** time on every page they host, their events (registered or
+  appointed; series expanded) and the busy time **their** agent supplied
+  (`booking::clear_for(state, page, host)`, `booking::clearings`). `team_judge` maps one start
+  to `slotNotOffered` / `slotTaken` / `limitReached` and the hosts free for it; booking holds
+  `community_events::WRITE_LOCK` across judge and write. A pending booking holds its slot,
+  except a `guests` one against a `members` booker (VTI-BKG-051: `Taken::yields_to_members`,
+  `Offer::for_tier`): that booking declines it (`booking::decline_displaced`, note
+  `SLOT_NO_LONGER_AVAILABLE`, nothing more). Pending bookings are bounded per booker per page
+  (`MAX_PENDING_PER_BOOKER`) and in the `guests` tier per page (`MAX_GUEST_PENDING_PER_PAGE`),
+  refused `limitReached`. A reschedule does not displace (it judges without a tier).
+- **Team pages** (VTI-BKG-060 – 067, `pages/*` 0.2, `pages/hosts/accept|leave` 0.1):
+  `Page::team` — a mode fixed at creation and up to seven other hosts, each `invited` until
+  their own signed acceptance (never the portal's key). Only accepted hosts are bookable
+  (`Page::bookable_hosts`, owner first). `roundRobin` offers a slot where one host is free and
+  books the one `booking::round_robin_choice` names (fewest not-started bookings on the page,
+  then earliest acceptance, owner first); `collective` needs and books every one.
+  `Booking::booked` is whom it takes (empty on an older record: the owner). Only the owner
+  changes or deletes a page; `booking::remove_host` (leave, `removeHosts`, departure) discards
+  their busy time and reassigns or cancels their round-robin bookings / drops them from
+  collective ones, raising each event's `sequence`. Inviting a member sends no notification —
+  no notification kind carries it; the invitee finds it with `pages/list` `mine`.
+- **Busy time** (`busy/put`, VTI-BKG-040, 041, 065): only from a host of the page — the owner
+  or an accepted host — as their membership identifier, stored per host (`Busy::host_entry`)
+  and applied to that host alone; merged, quarter hours, ≤ 90 days (`booking::check_busy`);
+  replaces that host's last, empty withdraws; read only as an absence of slots — never
+  answered, never audited by content.
+- **Departure** (VTI-BKG-003, 061): `booking::on_departure` (called from `ceremony::execute`)
+  deletes the pages the member owns, cancelling bookings not yet started, and takes them off
+  every team page that names them as `remove_host` does; `pages/delete` does the same for one
+  page.
+- **Invitees' notification** (VTI-BKG-068, VTI-NTF-069): `booking::notices` — a `bookingHost`
+  row per invitation (`bknote:<page>:<entry>:<notificationId>`) written on `pages/create` /
+  `update` `invite`, withdrawn on `removeHosts` of an invitee, `pages/delete` and departure
+  before accepting, dropped (lapsed) on `hosts/accept` / `hosts/leave`; `notices::settle`, run
+  by the events sweeper (kicked on each change), is the only sender, through
+  `notifications::push_signed`. Only the reference — never the page's content (VTI-NTF-003).
+- **Policy**: the `events` policy is asked last on `pages/create` / `update` with
+  `input.operation` `bookingPageCreate` / `bookingPageUpdate` and `input.page`
+  (`policy::decide_page`).
+- **Storage**: the `events` keyspace, prefixes `bkp:` / `bkph:` (pages, by owner) / `bkpt:`
+  (team pages, by other host), `bkg:` / `bkgp:` / `bkgb:` (bookings), `bkbusy:` (the owner's
+  busy time) / `bkbusyh:` (another host's) / `bknote:` (invitees' `bookingHost` notices).
+- **Code**: `vtc-service/src/booking/mod.rs`, `vtc-service/src/trust_tasks/booking_tasks.rs`
+  (a child of `community_event_tasks`), `vtc-service/tests/it/booking.rs`,
+  `vtc-service/tests/it/booking_team.rs`.
+- **Docs**: `docs/03-vtc/booking.md`, `docs/05-design-notes/vtc-events.md` (decision 28).
+
+### VTC bookable resources (`vtc/resources/*`, VTI-RES-001 – 063)
+- **What**: the rooms, equipment and vehicles the community owns, booked by its members. A
+  resource is a community-owned booking page: availability, buffers, notice, horizon and the
+  three proven tiers are read with the booking pages' own code (`booking::read_availability`,
+  `meeting_types_problem`, `rule_admits`, `needs_approval`); only a booking of any length within
+  `minimumLengthMinutes`–`maximumLengthMinutes`, starting on `slotStepMinutes` after local
+  midnight, is the resource's own (`resources::Offer`). `[events] resources` (default on,
+  wherever events are) turns it off: changes answer `resourcesOff`, reads `notFound` / an
+  empty list; `bookings/book` answers `resourcesOff` only to a manager. **Refusals reveal no
+  resource** (VTI-RES-014): to a party no tier admits who manages none of it, a retired
+  resource, resources off, a tier not offered and a partner the resource does not name are all
+  `notFound` (`bookable`, `booker_tier`); `resourceRetired` / `tierNotOffered` go to managers.
+- **Authority**: `vtc.resources.manage` (`Capability::ResourcesManage`) unqualified creates
+  and manages every resource, qualified `resource:<id>` (`ResourceQualifier::Resource`) manages
+  that one (`Viewer::manages_resource`). Managers' acts (`create`, `update`, `retire`,
+  `bookings/decide`) and booking **for an event** take the signer's own key only — never the
+  portal's (VTI-RES-063); a member's standalone booking may use the portal key. `update` /
+  `retire` answer `permissionDenied` to one who may book but not manage, `notFound` to anyone
+  else.
+- **Two kinds of booking** (`resources::Booking`): **for an event** — by a host of it
+  (`Viewer::hosts`), taking the event's span or, for a series, one occurrence's
+  (`resources::span_of`; a series without `occurrence` is `occurrenceUnknown`); in the tier
+  the resource admits the host by, under that tier's windows, notice, approval and limit
+  (VTI-RES-020; `bookerLimit` counts a booker's bookings of both kinds). **Standalone** — by a booker the tiers admit; a member's is
+  an event of its own: `EventRecord::booking` set to the booking id, `created_by` the booker,
+  audience `parties`, roster `hidden`, unlisted, `countsAttendance: false`, with the booker's
+  `going` host registration — so it is run and seen by the booker alone and reaches their
+  calendar; a non-member's is a booking alone. Conflicts are checked under
+  `community_events::WRITE_LOCK` against every `pending` / `confirmed` booking, buffers around
+  each (`resources::free`); a pending booking holds its slot.
+- **A booking follows its event** (VTI-RES-040, 041): the events handlers carry it —
+  `update` (non-series `when`), `occurrences/update` and `series/split` compute
+  `resources::moves_for` / the carried occurrences and refuse `resourceTaken` **before** any
+  write when a resource is not free at the new time (`moves_fit`), then `apply_moves`; `cancel`,
+  `delete` and a cancelled occurrence `release_for_event` what has not started
+  (`releasedBecause`), and `retire` releases a resource's. A released standalone booking
+  cancels its own event. Each release is audited.
+- **Capacity** (VTI-RES-030): `resources::capacity_problem` — a live booking for an event of a
+  room with a capacity, the event's `registration.capacity` absent or larger — refuses
+  `publish` and a published event's capacity change (`resourceCapacityExceeded`), a booking for
+  a published event (`capacityExceeded`), an approval (`capacityExceeded`), and a resource
+  capacity lowered below such an event (`capacityBelowBooked`).
+- **Disclosure** (VTI-RES-050 – 052): `bookings/list` and a booking's reads go to the
+  resource's managers, its booker and — for an event — that event's hosts; an event only by its
+  identifier. Everyone else gets `slots/list`'s merged, buffered `booked` intervals and free
+  slots. A booker sees their own tier's rule only (`resource_wire(r, Some(tier))`).
+- **Guests** (VTI-RES-013, 014): `Resource::link_code` is held only while the resource offers
+  `guests` (`settle_link` on create, update and retire; `rotate_link` on `rotateLink`), answered as
+  `link` to managers only (`manager_wire`), and matched by `link_matches` — a stale or revoked code
+  places nobody. Bookings made with it stand.
+- **Retention**: `resources::sweep`, run hourly by the events sweeper on
+  `answers_retention_days`, deletes bookings over and past it, then a retired resource with
+  none left (VTI-RES-003, 061).
+- **Storage**: the `events` keyspace, under the events' write lock so a booking and its event
+  change together — prefixes `res:` (resources), `rbk:` (bookings), `rbkr:` / `rbke:` /
+  `rbkb:` (by resource, by event, by booker).
+- **Code**: `vtc-service/src/resources/mod.rs`, `vtc-service/src/trust_tasks/resource_tasks.rs`
+  (a child of `community_event_tasks`), the resource hooks in `community_event_tasks.rs`,
+  `vtc-service/tests/it/resources.rs`.
+- **Screens**: console `plugins/resources.tsx` (managers at `/events/resources`; an event's
+  host books one from the event's Details tab, `EventResourcesCard`) over `lib/resources.ts`;
+  portal `members/Resources.tsx` (`#/resources`, standalone booking and cancelling) over
+  `members/resources-api.ts`. Every task the console or portal sends is in
+  `trust_task_manifest::SPINE_DOCUMENT_TYPES`; the wire types are the `vta_sdk::openapi`
+  `Resources*` wrappers.
+- **Docs**: `docs/03-vtc/resources.md`, `docs/05-design-notes/vtc-events.md` (decision 20).
 
 ### VTC notifications (`notifications/*`, VTI-NTF-040 – 063)
 - **What**: The community as **originator** of the `election` kind — an election under a

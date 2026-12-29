@@ -1,0 +1,45 @@
+[package]
+name = "vta-key-roles"
+description = "Key roles for the VTA's durable identities: method profiles, the eligibility gate, the role model and preview plans"
+readme = "README.md"
+version = "0.14.0"
+edition.workspace = true
+# Published: `vta-service`, which publishes, depends on it (step 3 of the
+# key-roles plan, the key-role-identity check), and a published crate needs its
+# whole dependency closure on crates.io.
+publish.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# `key_assurance` (the `keyAssurance` declaration and its recovery commitment),
+# `keys::KeyType`'s multicodec table, and the generated `vta/dids/*` wire types
+# re-exported as `vta_sdk::specs` (`specs-vta`).
+vta-sdk = { path = "../vta-sdk", version = "0.121", default-features = false, features = [
+  "specs-vta",
+] }
+# `task_consent::domain_digest`: the one digest construction a plan's
+# request digest and its step-up binding are computed with, each under a
+# domain tag of its own (`plan`).
+vti-common = { path = "../vti-common", version = "0.97" }
+multibase = { workspace = true }
+serde = { workspace = true }
+uuid = { workspace = true }
+sha2 = { workspace = true }
+affinidi-time = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# Validates `methodParameters` against the method profile's own schema
+# (CONVENTIONS §3.3). Default features off, as the workspace pins it: no
+# remote or file resolvers, so a schema can never reach out.
+jsonschema = { workspace = true }
+
+[dev-dependencies]
+hex = { workspace = true }
+trust-tasks-rs = { workspace = true }
+vti-specs = { path = "../vti-specs" }
+
+[lints]
+workspace = true

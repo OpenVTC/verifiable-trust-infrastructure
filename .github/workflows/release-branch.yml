@@ -29,7 +29,15 @@ jobs:
     name: Prepare ${{ inputs.kind }} on ${{ github.ref_name }}
     if: startsWith(github.ref, 'refs/heads/release/')
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # A change to the root Cargo.toml patches every published crate (~42),
+    # and each is semver-checked in turn — two rustdoc builds apiece. Fig's GA
+    # and R1 preps both ran past 90 minutes and were cancelled mid-check.
+    timeout-minutes: 300
+    # The release identity's credentials (RELEASE_PLZ_TOKEN, or the optional
+    # App's key) are `release` environment secrets (SEC-4254): a repository secret is readable by any writer's pull
+    # request, and `release-bot` allows main only. So a prep run waits for
+    # the release reviewer, which is also who merges the PR it opens.
+    environment: release
     permissions:
       contents: write
       pull-requests: write
@@ -59,13 +67,14 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-semver-checks,git-cliff
       - name: Bump changed crates, write changelogs, move RELEASE
         env:
           KIND: ${{ inputs.kind }}
-        run: python3 scripts/prepare-release-branch.py --kind "$KIND" --pr-body "$RUNNER_TEMP/body.md"
+        # -u: progress shows as each crate is checked, not all at once at the end.
+        run: python3 -u scripts/prepare-release-branch.py --kind "$KIND" --pr-body "$RUNNER_TEMP/body.md"
       # Minted again: the semver checks above can outlast an App installation
       # token's one-hour life.
       - name: Release token (for the push)

@@ -953,7 +953,7 @@ mod tests {
     /// presigned requests answers [`BlobStore::read_target`] with.
     struct Presigning {
         inner: vti_common::blob_store::local::LocalDirStore,
-        lifetime: chrono::Duration,
+        lifetime: std::time::Duration,
     }
 
     #[async_trait::async_trait]
@@ -998,12 +998,12 @@ mod tests {
                     at.key.as_str()
                 ),
                 headers: Default::default(),
-                expires_at: chrono::Utc::now() + self.lifetime,
+                expires_at: vti_rooms::clock::add(vti_rooms::clock::now(), self.lifetime),
             }))
         }
     }
 
-    fn presigning_host(lifetime: chrono::Duration) -> Host {
+    fn presigning_host(lifetime: std::time::Duration) -> Host {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Presigning {
             inner: vti_common::blob_store::local::LocalDirStore::new(dir.path().join("b")),
@@ -1049,7 +1049,7 @@ mod tests {
     /// issued, at the blob's size, since its bytes never pass through the host.
     #[tokio::test]
     async fn get_v2_is_direct_where_storage_presigns_and_counts_the_download() {
-        let h = presigning_host(chrono::Duration::minutes(5));
+        let h = presigning_host(std::time::Duration::from_secs(5 * 60));
         let f = room(&h).await;
         let b = blob(CHUNK + 7, 5);
         let blob_ref = upload(&h, &f, &b).await;
@@ -1066,12 +1066,17 @@ mod tests {
                 .unwrap()
                 .starts_with("https://")
         );
-        let expires: chrono::DateTime<chrono::Utc> =
-            serde_json::from_value(out["expiresAt"].clone()).unwrap();
-        assert!(expires <= chrono::Utc::now() + chrono::Duration::seconds(301));
+        let expires = vti_rooms::clock::parse_rfc3339(out["expiresAt"].as_str().unwrap()).unwrap();
+        assert!(
+            expires
+                <= vti_rooms::clock::add(
+                    vti_rooms::clock::now(),
+                    std::time::Duration::from_secs(301)
+                )
+        );
         assert_eq!(out["expiresAt"], out["target"]["expiresAt"]);
 
-        let today = chrono::Utc::now().date_naive();
+        let today = vti_rooms::clock::Day::today();
         let a = h
             .state
             .files
@@ -1091,7 +1096,7 @@ mod tests {
     /// through itself instead.
     #[tokio::test]
     async fn a_long_lived_read_target_is_never_issued() {
-        let h = presigning_host(chrono::Duration::hours(1));
+        let h = presigning_host(std::time::Duration::from_secs(3600));
         let f = room(&h).await;
         let b = blob(CHUNK, 6);
         let blob_ref = upload(&h, &f, &b).await;
@@ -1135,7 +1140,10 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let client = VtcClient::anonymous(&url, "did:key:zHost");
+        // The client believes only an answer signed by the host it was told of.
+        let host_key = crate::test_signer::DidKeySigner::from_seed(0x51);
+        let client = VtcClient::anonymous(&url, host_key.did());
+        h.state.set_answer_signer(host_key.shared());
         let owner = f.as_owner();
         let session =
             RoomSession::new(&f.room.room_id, &owner.membership, owner.authority.clone()).unwrap();
@@ -1287,9 +1295,13 @@ mod tests {
             assert!(t["url"].as_str().unwrap().starts_with("https://"));
             assert!(t["headers"]["x-amz-checksum-sha256"].is_string());
             assert!(t["headers"]["Content-Length"].is_string());
-            let exp: chrono::DateTime<chrono::Utc> =
-                serde_json::from_value(t["expiresAt"].clone()).unwrap();
-            assert!(exp <= chrono::Utc::now() + chrono::Duration::seconds(301));
+            let exp = vti_rooms::clock::parse_rfc3339(t["expiresAt"].as_str().unwrap()).unwrap();
+            assert!(
+                exp <= vti_rooms::clock::add(
+                    vti_rooms::clock::now(),
+                    std::time::Duration::from_secs(301)
+                )
+            );
         }
         let id = begun["uploadId"].as_str().unwrap().to_string();
         // Storage refuses bytes other than the part's.
@@ -2233,7 +2245,10 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let client = VtcClient::anonymous(&url, "did:key:zHost");
+        // The client believes only an answer signed by the host it was told of.
+        let host_key = crate::test_signer::DidKeySigner::from_seed(0x51);
+        let client = VtcClient::anonymous(&url, host_key.did());
+        h.state.set_answer_signer(host_key.shared());
         let owner = f.as_owner();
         let session =
             RoomSession::new(&f.room.room_id, &owner.membership, owner.authority.clone()).unwrap();
@@ -2848,6 +2863,32 @@ mod tests {
         assert!(again.get("prune").is_none());
         let audited = crate::tests_audited();
         assert!(audited.contains(&"room.records.prune"), "{audited:?}");
+    }
+
+    /// VTI-B022: a curation's trail line carries what it changed — the standing and pin
+    /// it left, the version it assigned and the member's reason, bounded.
+    #[tokio::test]
+    async fn a_curation_is_audited_with_its_result() {
+        let h = host(eager());
+        let f = room(&h).await;
+        aged(&h, &f, "note", 0, None).await;
+        let long_reason = "x".repeat(500);
+        let (status, out) = call(
+            &h.app,
+            vti_rooms::wire::ROOMS_RECORDS_CURATE_TYPE,
+            json!({ "roomId": f.room.room_id, "key": "note", "presentation": f.as_owner(),
+                    "status": "deprecated", "pinned": true, "reason": long_reason }),
+            &f.owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        let curated = crate::tests_curated();
+        let detail = curated.last().expect("the curation was audited");
+        assert_eq!(detail["status"], "deprecated");
+        assert_eq!(detail["pinned"], true);
+        assert_eq!(detail["version"], out["version"]);
+        let reason = detail["reason"].as_str().unwrap();
+        assert!(reason.chars().count() <= 257, "the reason is bounded");
     }
 
     /// Item 3: a request none of whose kinds the retention states a rule for is

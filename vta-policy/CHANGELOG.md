@@ -2,6 +2,115 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.70.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.69.0...vta-policy-v0.70.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
+## [0.69.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.68.0...vta-policy-v0.69.0) — 2026-12-27
+
+
+## [0.68.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.67.0...vta-policy-v0.68.0) — 2026-12-26
+
+
+### Fixed
+
+- **approvals**: Scoped approval rules, approver authority, witness-change caps (VTI-APV-001/006/009, KEY-182, KEY-199) ([#3502](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3502))
+
+* fix(key-assurance)!: cap level 3 on an unauthorized witness change (VTI-KEY-199 items 3, 5)
+
+  VTI-KEY-199 item 3 caps a level-3 version at level 2 where the witness set was
+  altered or the witness threshold lowered from the previous version's, unless
+  the previous recovery key (t members, for a threshold custodian) authorized it
+  or it carries verifiable evidence of the VTI-KEY-181 quorum. Item 5 keeps every
+  later version at most level 2, and disregards approvals from witnesses that
+  change admitted, until a version the recovery key authorizes restores the set.
+  Neither was implemented: a compromised VTA could swap in its own witness and
+  stay at level 3.
+
+  - `VersionFacts` gains `witness_set`, `witness_approvals` and
+    `quorum_evidence`; `Cap` gains `WitnessChangeUnauthorized` and
+    `WitnessChangeUnrestored`.
+  - `establish_levels` applies the condition between consecutive versions that
+    both declare level 3, carries the cap forward, and judges "witnessed" (item 3
+    `NotWitnessed` and the commitment-change condition) without the admitted
+    witnesses while it holds. Only the recovery key in force before the change
+    restores, so a commitment the admitted witness let through cannot.
+  - The did:webvh adapter reports the configured witness set and each governing
+    witness whose proof on the entry, or a later one, verifies; it reports no
+    quorum evidence, which a did:webvh log does not carry.
+
+  VTI-KEY-201 is unchanged: an artefact still takes the lowest level among the
+  versions binding its key, which now reflects the new caps.
+
+
+
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.66.0...vta-policy-v0.67.0) — 2026-12-23
+
+
+## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.65.0...vta-policy-v0.66.0) — 2026-12-20
+
+
+## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.63.0...vta-policy-v0.65.0) — 2026-12-18
+
+
+## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.62.0...vta-policy-v0.63.0) — 2026-12-17
+
+
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.60.0...vta-policy-v0.62.0) — 2026-12-16
+
+
+## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.59.0...vta-policy-v0.60.0) — 2026-12-15
+
+
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.58.0...vta-policy-v0.59.0) — 2026-12-14
+
+
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.57.0...vta-policy-v0.58.0) — 2026-12-13
+
+
+## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.56.0...vta-policy-v0.57.0) — 2026-12-12
+
+
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.55.0...vta-policy-v0.56.0) — 2026-12-08
+
+
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.54.0...vta-policy-v0.55.0) — 2026-12-06
+
+
+## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.53.0...vta-policy-v0.54.0) — 2026-12-06
+
+
+### Added
+
+- **vta-keyspaces**: Declare every VTA keyspace's key layout and attach it at store open ([#3068](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3068))
+
+* feat(vti-common): attach declared key layouts by keyspace name
+
+
+
+## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.52.0...vta-policy-v0.53.0) — 2026-12-05
+
+
+## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.51.0...vta-policy-v0.52.0) — 2026-12-04
+
+
+## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.50.0...vta-policy-v0.51.0) — 2026-12-03
+
+
+## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.49.0...vta-policy-v0.50.0) — 2026-12-02
+
+
+## [0.49.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.48.0...vta-policy-v0.49.0) — 2026-12-02
+
+
+## [0.48.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.47.0...vta-policy-v0.48.0) — 2026-12-01
+
+
+## [0.47.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.46.0...vta-policy-v0.47.0) — 2026-12-01
+
+
 ## [0.46.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.45.0...vta-policy-v0.46.0) — 2026-11-28
 
 

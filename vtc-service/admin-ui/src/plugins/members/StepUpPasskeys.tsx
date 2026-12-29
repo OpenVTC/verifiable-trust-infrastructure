@@ -19,6 +19,8 @@ import { Fingerprint } from "lucide-react";
 import { useConfirm } from "@/components/ConfirmDialog";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
+import { PasskeyDevice } from "@/components/PasskeyDevice";
+import { attestationFromExt, requirementFromExt } from "@/lib/passkey-attestation";
 import { SigningUnavailableError } from "@/lib/api";
 import { answerStepUp, operationOf, stepUpRequestOf } from "@/lib/bound-step-up";
 import type { SignedTrustTaskDocument } from "@/lib/console-key";
@@ -116,6 +118,11 @@ export function StepUpPasskeysCard({ did }: { did: string }) {
             <DataTable
               columns={[
                 { key: "label", label: "Label" },
+                {
+                  key: "device",
+                  label: "Device",
+                  tip: "What the passkey's registration recorded about the authenticator that made it.",
+                },
                 { key: "enrolled", label: "Enrolled" },
                 { key: "used", label: "Last used" },
                 {
@@ -130,6 +137,13 @@ export function StepUpPasskeysCard({ did }: { did: string }) {
                 <tr key={c.credentialId}>
                   <td title={c.credentialId}>
                     {c.deviceLabel ?? <span className="muted">unlabelled</span>}
+                  </td>
+                  <td>
+                    <PasskeyDevice
+                      attestation={attestationFromExt(list.data?.ext, c.credentialId)}
+                      requirement={requirementFromExt(list.data?.ext, c.credentialId)}
+                      name={c.deviceLabel}
+                    />
                   </td>
                   <td>{formatDay(c.registeredAt)}</td>
                   <td>{c.lastUsedAt ? formatDay(c.lastUsedAt) : <span className="muted">never</span>}</td>

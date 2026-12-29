@@ -76,6 +76,17 @@ pub enum SealedPayloadV1 {
     /// this until someone deliberately provisions from a template asking for
     /// keys that opener cannot install.
     TemplateBootstrapV2(Box<super::template_bootstrap::TemplateBootstrapPayloadV2>),
+    /// An integration minted from a key-role template (`schemaVersion` 3) at
+    /// key assurance level 2: its keys by role, and only its `operational`
+    /// and `messaging` keys (VTI-VTA-033) — its `attestation` and `update`
+    /// keys stay in the VTA (VTI-KEY-110 – 113).
+    ///
+    /// Additive variant — no existing variant changes. **A producer emits it
+    /// only for a key-role template**; every other template keeps producing
+    /// [`Self::TemplateBootstrap`] or [`Self::TemplateBootstrapV2`]
+    /// byte-identically, and an opener that predates it is refused it by name.
+    /// See [`super::template_bootstrap::TemplateBootstrapKeyRolesPayload`].
+    TemplateBootstrapKeyRoles(Box<super::template_bootstrap::TemplateBootstrapKeyRolesPayload>),
     /// Admin-DID rotation only — no integration DID. Carries the
     /// VTA-issued admin authorization VC + freshly-minted admin DID
     /// key material + VTA trust anchor. Produced by the
@@ -128,6 +139,34 @@ pub enum SealedPayloadV1 {
     /// community reads it as received. Write-only: no task ever returns it. Additive
     /// variant — no existing variant changes.
     StorageCredential(Box<super::storage::StorageCredentialPayload>),
+    /// A calendar connector's CalDAV app-specific password, sealed in the principal's
+    /// client to a single-use wrapping key for `vta/calendar/connectors/create/0.1` or
+    /// `update/0.1` (VTI-CAL-106). Write-only: no task ever returns it. Additive variant —
+    /// no existing variant changes.
+    CalendarCredential(Box<super::calendar::CalendarCredentialPayload>),
+    /// A connector's private iCalendar address, sealed in the principal's client to a
+    /// single-use wrapping key for `vta/calendar/connectors/create/0.2` (`ics.sealedAddress`)
+    /// or `update/0.2` (`icsAddress`). The address is a credential (VTI-CAL-124): write-only,
+    /// no task ever returns it. Additive variant — no existing variant changes.
+    CalendarIcsAddress(Box<super::calendar::CalendarIcsAddressPayload>),
+    /// An existing context handed over to the recipient's **own** key: the
+    /// producer enrolled the request's `client_did` as an admin of the
+    /// context in a bootstrap entry (`claimBy`), and this carries what the
+    /// recipient needs to take it up — and no admin private key
+    /// (VTI-CLT-001/002). Produced by `pnm contexts reprovision` /
+    /// `vta contexts reprovision` by default. Additive variant —
+    /// [`Self::ContextProvision`] is unchanged, because every existing opener
+    /// requires its `credential`. See
+    /// [`crate::context_provision::ContextAdminGrantBundle`].
+    ContextAdminGrant(Box<crate::context_provision::ContextAdminGrantBundle>),
+    /// A context DID's released keys, sealed v3 to the `sealingKey` of a
+    /// `vta/contexts/secrets/2.0` request: the specification's
+    /// `ContextSecretsPayload`, carried whole. Additive variant — no existing
+    /// variant changes. See [`super::context_secrets::ContextSecretsSealed`].
+    /// Present only with the `specs-vta` feature, whose generated type it
+    /// carries; without it such a bundle does not decode.
+    #[cfg(feature = "specs-vta")]
+    ContextSecrets(Box<super::context_secrets::ContextSecretsSealed>),
 }
 
 /// The payload of [`SealedPayloadV1::SeedMnemonic`].
@@ -290,6 +329,9 @@ pub struct ProducerAssertion {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct SealedBundle {
+    /// Wire-format version, the armor's `Version` header: [`super::chunk::VERSION`]
+    /// (X25519) or [`super::chunk::VERSION_V2`] (X-Wing).
+    pub version: u8,
     pub bundle_id: [u8; 16],
     pub digest_algo: String,
     pub chunks: Vec<ArmoredChunk>,

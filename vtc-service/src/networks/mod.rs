@@ -30,9 +30,10 @@
 //! it. Until it does, these tasks are gated by the ACL alone (`vtc.config.admin`, plus the
 //! requester's bound step-up for every write).
 
+use crate::clock;
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use trust_tasks_rs::RequestPayload;
@@ -51,7 +52,7 @@ use vti_vtn::verify::verify_signed_by;
 use vti_vtn::vocab::{GROUP_REGISTERED_V1, LISTS_V1};
 use vti_vtn::{ClientError, VtnClient, VtnError};
 
-use crate::credentials::LocalSigner;
+use crate::credentials::Issuer;
 use crate::credentials::delivery::{Thread, push_document};
 use crate::server::AppState;
 
@@ -83,7 +84,8 @@ pub struct RegisteredGroup {
     pub endpoint: String,
     pub registration: Value,
     pub acceptance: Value,
-    pub registered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub registered_at: SystemTime,
 }
 
 /// The community's membership of one network. Serialises as the shared
@@ -106,8 +108,10 @@ pub struct Membership {
     #[serde(default)]
     pub groups: Vec<RegisteredGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub joined_at: Option<DateTime<Utc>>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub joined_at: Option<SystemTime>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 /// Why a network operation was refused.
@@ -183,16 +187,17 @@ where
 }
 
 /// Allow for clock skew between the community and the network on what we sign.
-fn signing_time() -> DateTime<Utc> {
-    Utc::now() - Duration::seconds(30)
+fn signing_time() -> SystemTime {
+    SystemTime::now() - clock::seconds(30)
 }
 
 // ------------------------------------------------------------- the community
 
-/// The community, signing as its DID through [`LocalSigner`].
+/// The community, signing as its DID: credentials through its [`Issuer`]
+/// (VTI-KEY-080), requests with its operational key (VTI-KEY-081).
 pub(crate) struct Community {
     did: String,
-    signer: Arc<LocalSigner>,
+    issuer: Issuer,
 }
 
 impl Party for Community {
@@ -203,15 +208,25 @@ impl Party for Community {
     /// The scope the community declares for itself everywhere: `[credentials]
     /// issuer_scope`.
     fn issuer_scope(&self) -> dtg_credentials::IssuerScope {
-        self.signer.issuer_scope()
+        self.issuer.issuer_scope()
     }
 
     fn sign_for<'a>(&'a self, mut document: Value, purpose: &'a str) -> SignFuture<'a> {
         Box::pin(async move {
+            // `vti_vtn` signs for `assertionMethod` only a DTG credential
+            // (`sign_credential_as`), an attestation artefact.
             let signed = if purpose == "authentication" {
-                self.signer.sign_authentication_doc(&mut document).await
+                self.issuer
+                    .signer()
+                    .sign_authentication_doc(&mut document)
+                    .await
             } else {
-                self.signer.sign_doc(&mut document).await
+                self.issuer
+                    .attest(
+                        crate::credentials::issuer::ArtefactKind::Credential,
+                        &mut document,
+                    )
+                    .await
             };
             signed.map_err(|e| VtnError::Internal(format!("sign as the community: {e}")))?;
             Ok(document)
@@ -228,11 +243,15 @@ async fn community(state: &AppState) -> Result<Community, NetError> {
         .clone()
         .filter(|d| !d.is_empty())
         .ok_or_else(|| NetError::Unavailable("this community has no DID yet".into()))?;
-    let signer = state
-        .credential_signer
-        .clone()
-        .ok_or_else(|| NetError::Unavailable("this community has no signing key".into()))?;
-    Ok(Community { did, signer })
+    if state.credential_signer.is_none() {
+        return Err(NetError::Unavailable(
+            "this community has no signing key".into(),
+        ));
+    }
+    let issuer = crate::credentials::Issuer::of(state)
+        .await
+        .map_err(|e| NetError::Unavailable(e.to_string()))?;
+    Ok(Community { did, issuer })
 }
 
 /// Parties' keys, through the community's DID resolver, checked for the proof's purpose.
@@ -502,7 +521,7 @@ async fn check_own_entry(
         }
     };
     let listing = answer["entry"]["listing"].clone();
-    let vsc = verify_signed_by(&listing, network, resolver, Utc::now())
+    let vsc = verify_signed_by(&listing, network, resolver, std::time::SystemTime::now())
         .await
         .map_err(|e| {
             EntryCheck::Unconfirmed(InvalidListing, format!("the listing does not verify: {e}"))
@@ -599,7 +618,8 @@ async fn register_with(
         .await
         .map_err(refused)?;
     let acceptance = accepted["group"]["acceptance"].clone();
-    let vsc = verify_signed_by(&acceptance, network, resolver, Utc::now()).await?;
+    let vsc =
+        verify_signed_by(&acceptance, network, resolver, std::time::SystemTime::now()).await?;
     if vsc.predicate() != Some(GROUP_REGISTERED_V1) || vsc.subject() != group.group_did {
         return Err(NetError::Refused(
             "the network's acceptance does not name the group".into(),
@@ -612,7 +632,7 @@ async fn register_with(
         endpoint,
         registration,
         acceptance,
-        registered_at: Utc::now(),
+        registered_at: SystemTime::now(),
     })
 }
 
@@ -738,7 +758,8 @@ pub async fn join(
     )
     .await?;
     let grant = answer["entry"]["grant"].clone();
-    let grant_vc = verify_signed_by(&grant, network, &resolver, Utc::now()).await?;
+    let grant_vc =
+        verify_signed_by(&grant, network, &resolver, std::time::SystemTime::now()).await?;
     let mut claims = ack.clone();
     if let Some(o) = claims.as_object_mut() {
         o.remove("proof");
@@ -755,7 +776,7 @@ pub async fn join(
         ));
     }
 
-    let now = Utc::now();
+    let now = SystemTime::now();
     let membership = Membership {
         network: network.to_string(),
         url: url.to_string(),
@@ -811,7 +832,7 @@ pub async fn repudiate(
         repudiation: Some(repudiation),
         groups: Vec::new(),
         joined_at: None,
-        updated_at: Utc::now(),
+        updated_at: SystemTime::now(),
     };
     save(state, &membership).await?;
     let mut data = audit_data(network, "repudiated");
@@ -843,7 +864,7 @@ pub async fn leave(
     .await?;
     membership.state = State::Departed;
     membership.repudiation = Some(repudiation);
-    membership.updated_at = Utc::now();
+    membership.updated_at = SystemTime::now();
     save(state, &membership).await?;
     let mut data = audit_data(network, "left");
     data.reason = reason;
@@ -879,7 +900,7 @@ pub async fn register_group(
     membership.groups.retain(|r| r.role != role);
     membership.groups.push(registered);
     membership.groups.sort_by(|a, b| a.role.cmp(&b.role));
-    membership.updated_at = Utc::now();
+    membership.updated_at = SystemTime::now();
     save(state, &membership).await?;
     let mut data = audit_data(network, "groupRegistered");
     data.role = Some(role.to_string());
@@ -917,7 +938,7 @@ pub async fn deliver(
     let verified = relay::verify(
         &envelope,
         &resolver(state),
-        Utc::now(),
+        std::time::SystemTime::now(),
         relay::DEFAULT_MAX_HOPS,
     )
     .await
@@ -936,7 +957,7 @@ pub async fn deliver(
     }
     let first = state
         .community_ks
-        .insert_if_absent(format!("{SEEN_PREFIX}{}", verified.id), &Utc::now())
+        .insert_if_absent(format!("{SEEN_PREFIX}{}", verified.id), &SystemTime::now())
         .await?;
     if !first {
         return Ok(json!({ "status": "duplicate" }));

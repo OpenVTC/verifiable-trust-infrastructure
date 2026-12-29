@@ -1,9 +1,7 @@
 pub mod backend;
 
 pub use backend::VtaAuthBackend;
-pub use vti_common::auth::extractor::{
-    AdminAuth, AuthClaims, AuthState, ManageAuth, SuperAdminAuth,
-};
+pub use vti_common::auth::extractor::{AdminAuth, AuthClaims, AuthState};
 pub use vti_common::auth::jwt;
 pub use vti_common::auth::session;
 /// The shared Trust-Task DI-proof verifier. Owned by `vta-sdk` since a *client*

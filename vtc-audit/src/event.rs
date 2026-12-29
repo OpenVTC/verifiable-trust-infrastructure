@@ -25,9 +25,9 @@
 //! handlers, M0.8) calls this **before** persisting the event so
 //! sensitive values never reach the audit keyspace in cleartext.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 
 use vti_common::audit::key_store::RotationReason;
 
@@ -221,7 +221,10 @@ pub enum AuditEvent {
     /// started by the console's login page with the `admin` session audience
     /// (`ext["org.openvtc.session"]`). It ends in a console session only for
     /// a DID the ACL holds as an administrator; any other identity is
-    /// declined (`reason: notAnAdmin`). Its own variant so console access
+    /// declined. Refused at `respond` after approving, the step is
+    /// `proofFailed` with the operator's reason ("not an administrator");
+    /// refused at `redeem`'s re-check, it is `declined` with `reason:
+    /// notAdministrator`. Its own variant so console access
     /// reads beside the other console sign-ins rather than the portal's.
     AdminWalletSignIn(MemberWalletSignInData),
 
@@ -857,7 +860,7 @@ pub enum AuditEvent {
     /// right and the reason is the granter's, not the community's.
     GitNsOperation(GitNsOperationData),
 
-    /// A **break-glass** on a git right (`git-ns/right/break-glass/0.2`): a
+    /// A **break-glass** on a git right (`git-ns/right/break-glass/0.3`): a
     /// member recorded an elevated right for themselves, bypassing separation
     /// of duties — or another administrator ratified or revoked such a record.
     ///
@@ -941,6 +944,14 @@ pub enum AuditEvent {
     /// exactly as it was. Written **before** the move commits; a node that
     /// cannot write it does not move the entry (VTI-CLT-032).
     AclKeyRotated(AclKeyRotatedData),
+
+    /// What became of one **dependant** of a departed ACL entry — an entry it
+    /// wrote, an appointment or grant it delegated, a group binding it made —
+    /// when the entry was revoked, removed, lapsed or withdrawn: transferred to
+    /// an adopting administrator, suspended, re-established, or withdrawn
+    /// (**VTI-ACL-074 – 079**, **VTI-VTC-055**). Written in the same store
+    /// batch as the change and moved here after it.
+    AclDependant(AclDependantData),
 
     /// A community turned a **capability module** on or off
     /// (`governance/capability/enable/0.1`, `governance/capability/disable/0.1`),
@@ -1073,8 +1084,14 @@ pub struct CommunityRoomChangedData {
     /// `created`, `detailsUpdated`, `memberOffered`, `memberAdmitted`,
     /// `memberRemoved`, `offerWithdrawn`, `authorityRenewed`,
     /// `authorityRenewalFailed`, or — a room's owner lifecycle — `archived`,
-    /// `unarchived`, `removalScheduled`, `removedNow`, `removalCancelled`,
-    /// `purgeStarted`, `removed` or `memberRestored`.
+    /// `unarchived`, `removalScheduled`, `removedNow`, `removalExpedited` (a
+    /// removal brought forward before the community's minimum, VTI-APV-025),
+    /// `removalCancelled`, `purgeStarted`, `removed`, `memberRestored`, or — the
+    /// community's room-removal settings, under the room `*` —
+    /// `removalSettingsChanged` / `removalSettingsRequested`, or `roomRetired` (the room retired
+    /// at the VTA through `rooms/owner/retire`, its note naming the deactivating
+    /// entry's `versionId`) or — written before room retirement, still read —
+    /// `didRetired` (the room's DID deleted at the VTA by a retry after the purge).
     pub event: String,
     /// The room: its DID.
     pub room_id: String,
@@ -1202,6 +1219,60 @@ pub struct AdminRoleChangeData {
     /// The administrators whose approval the change executed under.
     #[serde(default)]
     pub approvers: Vec<String>,
+}
+
+/// Payload for [`AuditEvent::AclDependant`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct AclDependantData {
+    /// `transfer`, `suspend`, `reestablish` or `withdraw`.
+    pub event: String,
+    /// The subject the departed entry had when it departed.
+    pub departed: String,
+    /// The departed entry's id, where it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub departed_entry: Option<String>,
+    /// `entry`, `grant`, `appointment` or `groupBinding`.
+    pub kind: String,
+    /// The subject the dependant confers authority on, where it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// The grant, appointment or binding, where `subject` alone does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// The adopting entry's subject, for a transfer or re-establishment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopter: Option<String>,
+    /// Why it was suspended, for a suspension or withdrawal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+}
+
+impl AclDependantData {
+    /// One record (field docs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        event: impl Into<String>,
+        departed: impl Into<String>,
+        departed_entry: Option<String>,
+        kind: impl Into<String>,
+        subject: Option<String>,
+        resource: Option<String>,
+        adopter: Option<String>,
+        cause: Option<String>,
+    ) -> Self {
+        Self {
+            event: event.into(),
+            departed: departed.into(),
+            departed_entry,
+            kind: kind.into(),
+            subject,
+            resource,
+            adopter,
+            cause,
+        }
+    }
 }
 
 /// Payload for [`AuditEvent::AclKeyRotated`].
@@ -1376,6 +1447,7 @@ impl AuditEvent {
             Self::AdminRoleDefined(..) => "AdminRoleDefined",
             Self::AdminRoleDeleted(..) => "AdminRoleDeleted",
             Self::AclKeyRotated(..) => "AclKeyRotated",
+            Self::AclDependant(..) => "AclDependant",
             Self::CapabilityModuleChanged(..) => "CapabilityModuleChanged",
             Self::NetworkMembershipChanged(..) => "NetworkMembershipChanged",
             Self::NotificationRelayDecided(..) => "NotificationRelayDecided",
@@ -1630,7 +1702,7 @@ pub struct SingleAdminModeData {
     /// where another party's consent would otherwise be required;
     /// `selfGrantWaived` — a VTC recorded an elevated git right for the
     /// requester themselves (separation of duties, fixed rule 7 of
-    /// `git-ns/right/grant/0.4`) under the mode; `selfEditWaived` — a subject
+    /// `git-ns/right/grant/0.5`) under the mode; `selfEditWaived` — a subject
     /// with unrestricted act scope modified its own ACL entry under the mode
     /// (VTI-ACL-052 item 3); `reductionImmediate` — a VTC reduced another
     /// administrator now, or landed an open cooling-off now, under the mode
@@ -1638,7 +1710,7 @@ pub struct SingleAdminModeData {
     pub event: String,
     /// For `consentWaived`: the requirement whose consent was waived
     /// (`VTI-APV-018`, `VTI-APV-020`, `VTI-VTC-022`). For `selfGrantWaived`:
-    /// the rule waived (`git-ns/right/grant/0.4#rule-7`). For
+    /// the rule waived (`git-ns/right/grant/0.5#rule-7`). For
     /// `selfEditWaived`: `VTI-ACL-052`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requirement: Option<String>,
@@ -1694,16 +1766,21 @@ pub struct GitNsBreakGlassData {
     /// The elevated right (`git.repo.own`).
     pub right: String,
     /// The record's `breakGlass.at` — which break-glass this row is about.
-    pub break_glass_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub break_glass_at: SystemTime,
     /// The subject's justification, verbatim. Required by
-    /// `git-ns/right/break-glass/0.2` step 9 to be in the audit record.
+    /// `git-ns/right/break-glass/0.3` step 9 to be in the audit record.
     pub justification: String,
     /// The ratifier's statement or the revoker's reason, where given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement: Option<String>,
     /// When the right takes effect, where policy deferred it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub effective_at: Option<SystemTime>,
     /// Which entitlement the break-glass relied on: `grantAuthority` or
     /// `communityAdministratorHeadless`. Absent on ratify and revoke.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1718,7 +1795,7 @@ pub struct GitNsBreakGlassData {
     #[serde(default)]
     pub notified: u32,
     /// The administrators whose notice could not be queued
-    /// (`git-ns/right/break-glass-notice/0.2`, producer requirement 5). A
+    /// (`git-ns/right/break-glass-notice/0.3`, producer requirement 5). A
     /// break-glass nobody could be told about has `notified == 0`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undeliverable: Vec<String>,
@@ -1774,7 +1851,8 @@ pub struct EmergencyBootstrapData {
     /// envelope timestamp, which is when the daemon next started
     /// and emitted the event — the gap between the two is itself
     /// audit-worthy.
-    pub invoked_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub invoked_at: SystemTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2009,7 +2087,8 @@ pub struct AuthSteppedUpData {
     pub acr: String,
     /// When the elevation lapses. After this, the same session must re-run the
     /// ceremony before it can authorise anything else.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
 }
 
 /// Payload for [`AuditEvent::OperationStepUpRecorded`].
@@ -2025,7 +2104,8 @@ pub struct OperationStepUpData {
     /// Credential id (hex) of the passkey that asserted user verification.
     pub credential_id: String,
     /// When the unspent authorization lapses.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
 }
 
 /// Payload for [`AuditEvent::AclBreakGlassWritten`].
@@ -2044,7 +2124,8 @@ pub struct BreakGlassAclData {
     pub contexts: Vec<String>,
     /// The host the command ran on, and when.
     pub operator_hostname: String,
-    pub invoked_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub invoked_at: SystemTime,
 }
 
 /// Payload for [`AuditEvent::StepUpApproverChanged`].
@@ -2075,8 +2156,12 @@ pub struct StepUpApproverData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// When an issued invite lapses unredeemed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub expires_at: Option<SystemTime>,
 }
 
 /// Payload for [`AuditEvent::OperationStepUpApproved`].
@@ -2092,7 +2177,8 @@ pub struct OperationStepUpApprovedData {
     /// The step-up approver `did:key` whose statement answered.
     pub approver_did: String,
     /// When the unspent authorization lapses.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
 }
 
 /// Payload for [`AuditEvent::StepUpPasskeyChanged`].
@@ -2110,8 +2196,12 @@ pub struct StepUpPasskeyData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
     /// When an issued invite lapses unredeemed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub expires_at: Option<SystemTime>,
 }
 
 /// Payload for [`AuditEvent::MemberWalletSignIn`] and
@@ -2831,7 +2921,10 @@ pub struct ElectionChangedData {
     /// The election, by the identifier its manifest gives it.
     pub election_id: String,
     /// What happened: `created`, `parked`, `registered`, `registrationRefused`,
-    /// `closed`, `cancelled` or `certified`.
+    /// `closed`, `closedEarly`, `cancelled`, `certified` or `tombstoneRemoved`; and, when the
+    /// ballot box no longer holds a registered election, `registeringAgain` (the community sends
+    /// the registration again, before anything could be cast or kept) or
+    /// `ballotBoxLostElection` (it cannot, and an administrator is asked).
     pub change: String,
     /// The manifest's digest, multibase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3124,7 +3217,9 @@ pub struct EventChangedData {
     /// `calendarCreated`, `calendarUpdated`, `created`, `updated`, `published`,
     /// `cancelled`, `deleted`, `registered`, `registrationChanged`, `withdrawn`,
     /// `approved`, `declined`, `removed`, `promoted`, `hostAppointed`, `hostRemoved`,
-    /// `hostWithdrawn`, `reported`, `invited`, `linkCreated`, `linkRevoked` or `announced`.
+    /// `hostWithdrawn`, `reported`, `invited`, `linkCreated`, `linkRevoked`, `announced`,
+    /// `attachmentAdded`, `attachmentRemoved`, `optInRoomEntered` or `optInRoomLeft` (the last
+    /// two by attachment only, never naming who entered).
     pub change: String,
     /// The settings an update named, by name; a registration's new status.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3145,7 +3240,10 @@ pub struct BoardChangedData {
     /// `created`, `updated`, `closed`, `archived`, `ideaAccepted`, `ideaDeclined`,
     /// `ideaMerged`, `ideaReopened`, `ideaSelected`, `ideaNotSelected`, `noteHidden`,
     /// `noteShown`, `facilitatorAppointed`, `facilitatorRemoved` or `facilitatorWithdrawn` (each
-    /// with the facilitator's `entry:<entryId>` in `fields`, never a DID).
+    /// with the facilitator's `entry:<entryId>` in `fields`, never a DID); or, for a post on an
+    /// anonymous event's board, `anonymousIdeaProposed`, `anonymousNoteAdded`,
+    /// `anonymousIdeaWithdrawn` or `anonymousNoteWithdrawn` — by post alone, never a tag or a
+    /// member (VTI-EVT-252).
     pub change: String,
     /// The election an accepted idea was put to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3473,11 +3571,49 @@ mod tests {
         round_trip(&e);
     }
 
+    /// Every event that carries an instant, as chrono's serde wrote it (`Z`,
+    /// with none, 3, 6 or 9 fractional digits): it reads back as the instant
+    /// it names and re-serializes byte for byte, so a hash-chained row stored
+    /// before the move off chrono still verifies.
+    #[test]
+    fn instants_keep_the_form_chrono_stored() {
+        let rows = [
+            r#"{"type":"GitNsBreakGlass","data":{"event":"breakGlass","namespace":"ns_1","resource":"github.com/acme/widgets","right":"git.repo.own","breakGlassAt":"2026-05-12T00:00:00.123456Z","justification":"owners unreachable","effectiveAt":"2026-05-13T00:00:00Z","notified":2}}"#,
+            r#"{"type":"EmergencyBootstrapInvoked","data":{"operatorHostname":"ops-01","invokedAt":"2026-05-12T00:00:00Z"}}"#,
+            r#"{"type":"AuthSteppedUp","data":{"sessionId":"s","credentialId":"c","acr":"phr","expiresAt":"2026-05-12T00:05:00.250Z"}}"#,
+            r#"{"type":"OperationStepUpRecorded","data":{"task":"t","boundTo":"b","credentialId":"c","expiresAt":"2026-05-12T00:05:00.123456789Z"}}"#,
+            r#"{"type":"AclBreakGlassWritten","data":{"command":"acl","action":"grant","did":"did:key:z","operatorHostname":"ops-01","invokedAt":"2026-05-12T00:00:00Z"}}"#,
+            r#"{"type":"StepUpApproverChanged","data":{"stage":"invited","subject":"did:key:z","expiresAt":"2026-05-19T00:00:00Z"}}"#,
+            r#"{"type":"OperationStepUpApproved","data":{"task":"t","boundTo":"b","evidenceKind":"statement","approverDid":"did:key:z","expiresAt":"2026-05-12T00:05:00Z"}}"#,
+            r#"{"type":"StepUpPasskeyChanged","data":{"stage":"invited","subject":"did:key:z","expiresAt":"2026-05-19T00:00:00.500Z"}}"#,
+        ];
+        for row in rows {
+            let event: AuditEvent = serde_json::from_str(row).expect(row);
+            let again = serde_json::to_string(&event).unwrap();
+            assert_eq!(again, row, "{row}");
+        }
+
+        let AuditEvent::GitNsBreakGlass(d) = serde_json::from_str(rows[0]).unwrap() else {
+            panic!("row 0 is a break-glass");
+        };
+        assert_eq!(
+            d.break_glass_at,
+            std::time::UNIX_EPOCH + std::time::Duration::new(1_778_544_000, 123_456_000)
+        );
+        // A missing optional instant stays missing, never `null`.
+        let e = AuditEvent::StepUpPasskeyChanged(StepUpPasskeyData {
+            stage: "enrolled".into(),
+            subject: "did:key:z".into(),
+            invited_by: None,
+            credential_id: None,
+            expires_at: None,
+        });
+        assert!(!serde_json::to_string(&e).unwrap().contains("expiresAt"));
+    }
+
     #[test]
     fn emergency_bootstrap_tagged_wire_shape() {
-        let invoked_at = DateTime::parse_from_rfc3339("2026-05-12T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let invoked_at = affinidi_time::parse_rfc3339("2026-05-12T00:00:00Z").unwrap();
         let e = AuditEvent::EmergencyBootstrapInvoked(EmergencyBootstrapData {
             operator_hostname: "ops-01.example.com".into(),
             invoked_at,
@@ -3495,7 +3631,7 @@ mod tests {
             namespace: "ns_1".into(),
             resource: "github.com/acme/widgets".into(),
             right: "git.repo.own".into(),
-            break_glass_at: chrono::Utc::now(),
+            break_glass_at: affinidi_time::now(),
             justification: "owners unreachable".into(),
             statement: None,
             effective_at: None,
@@ -3555,8 +3691,8 @@ mod tests {
         assert_eq!(boot.severity(), AuditSeverity::Critical);
         let self_grant = AuditEvent::SingleAdminMode(SingleAdminModeData {
             event: "selfGrantWaived".into(),
-            requirement: Some("git-ns/right/grant/0.4#rule-7".into()),
-            task: Some("https://trusttasks.org/spec/git-ns/repo/adopt/0.3".into()),
+            requirement: Some("git-ns/right/grant/0.5#rule-7".into()),
+            task: Some("https://trusttasks.org/spec/git-ns/repo/adopt/0.4".into()),
             digest: Some("zQm".into()),
             kind: Some("repo.adopt".into()),
             right: Some("git.repo.own".into()),
@@ -4354,7 +4490,7 @@ mod tests {
             stage: "declined".into(),
             request_id: "r".into(),
             member: Some("did:webvh:x".into()),
-            reason: Some("notAnAdmin".into()),
+            reason: Some("notAdministrator".into()),
             location: Some("unknown".into()),
             grant: None,
         });
@@ -4370,7 +4506,7 @@ mod tests {
             member: "did:webvh:x".into(),
             start_key_did: "did:key:z6Mk".into(),
             grant_id: Some("urn:uuid:g".into()),
-            task_type: "https://trusttasks.org/spec/git-ns/view/0.6".into(),
+            task_type: "https://trusttasks.org/spec/git-ns/view/0.7".into(),
             document_id: "urn:uuid:d".into(),
         });
         let v = wire_value(&e);
@@ -4394,7 +4530,7 @@ mod tests {
             (
                 AuditEvent::EmergencyBootstrapInvoked(EmergencyBootstrapData {
                     operator_hostname: "h".into(),
-                    invoked_at: Utc::now(),
+                    invoked_at: affinidi_time::now(),
                 }),
                 "EmergencyBootstrapInvoked",
             ),

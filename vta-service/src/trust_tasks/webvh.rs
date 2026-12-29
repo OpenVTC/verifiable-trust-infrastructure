@@ -10,8 +10,8 @@
 //! isn't compiled.
 //!
 //! Auth requirements per URI (enforced by the operation function or
-//! by the typed `AdminAuth` / `SuperAdminAuth` extractors used in the
-//! REST handlers — replicated here at the slice boundary since
+//! by the admin / super-admin role checks the REST handlers made —
+//! replicated here at the slice boundary since
 //! trust-task handlers take `AuthClaims` directly):
 //!
 //! | URI                                         | Auth        |
@@ -26,8 +26,8 @@
 //! | `webvh/dids/create/1.2`                     | `key-mint`  |
 //! | `webvh/dids/get/1.0` (log via `includeLog`) | any authed  |
 //! | `webvh/dids/delete/1.0`                     | admin       |
-//! | `webvh/dids/update/1.0`, `1.1`              | admin       |
-//! | `webvh/dids/rotate-keys/1.0`                | admin       |
+//! | `webvh/dids/update/1.0`, `1.1`, `1.4`, `1.5`| admin       |
+//! | `webvh/dids/rotate-keys/1.0`, `1.1`         | admin       |
 //! | `webvh/dids/realign-keys/1.0`               | admin       |
 //! | `webvh/dids/register-with-server/1.0`       | super-admin |
 //! | `webvh/agent-name/*` (list 1.1, others 1.0) | the DID's context |
@@ -37,7 +37,8 @@
 use super::helpers::TrustTaskOutcome;
 use didwebvh_rs::witness::Witnesses;
 use serde_json::Value;
-use trust_tasks_rs::{RejectReason, TrustTask};
+use trust_tasks_rs::{RejectReason, TrustTask, TrustTaskCode};
+use vti_specs::vta::webvh::dids::update::v1_4 as update_v1_4;
 
 use vta_sdk::protocols::did_management::{
     agent_name::{
@@ -50,7 +51,7 @@ use vta_sdk::protocols::did_management::{
     servers::{
         ListWebvhServerDomainsBody, ListWebvhServersBody, ReconcileWebvhServerDidsBody,
         RegisterDidWithServerBody, RegisterDidWithServerResultBody, RegisterWebvhServerBody,
-        RemoveWebvhServerBody,
+        RemoveWebvhServerBody, WARNINGS_EXT,
     },
     update::{RotateDidWebvhKeysBody, UpdateDidWebvhBody},
 };
@@ -66,7 +67,7 @@ use crate::server::AppState;
 
 use super::helpers::{
     TRANSPORT_TRUST_TASK, app_error_to_reject, parse_payload, reject_declared, reject_with,
-    success_response,
+    reject_with_code, success_response,
 };
 
 // ─── Server CRUD ────────────────────────────────────────────────────────
@@ -105,12 +106,151 @@ async fn log_did_of(
     }
     match vta_webvh::webvh_store::log_did_for(&state.webvh_ks, did).await {
         Ok(Some(log_did)) => Ok(log_did),
+        // The same words as a DID held in a context the caller cannot reach
+        // (`DID_NOT_REACHABLE`), so this lookup is no cross-context
+        // existence oracle.
         Ok(None) => Err(app_error_to_reject(
             doc,
-            AppError::NotFound(format!("no did:webvh log here is known as {did}")),
+            AppError::NotFound(operations::did_webvh::DID_NOT_REACHABLE.into()),
         )),
         Err(e) => Err(app_error_to_reject(doc, e)),
     }
+}
+
+/// The level-1 line (vta/dids/_shared/0.1 CONVENTIONS §3.1): `update/1.x` and
+/// `rotate-keys/1.0` change one key without the others, so they are served
+/// for a level-1 identity only and answer `unsupportedVersion` for a key-role
+/// identity — or any document that claims roles, so that none is "repaired"
+/// back to a single key. `None` lets the request through.
+///
+/// Asked only of a caller that could change the DID: for any other the
+/// operation answers as it always has, not found, so this is no oracle for
+/// which DIDs in a context the caller cannot reach carry roles. A log that
+/// cannot be read is left to the operation, which reads the same log and
+/// refuses it.
+async fn refuse_key_role_identity(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    log_did: &str,
+) -> Option<TrustTaskOutcome> {
+    let record = vta_webvh::webvh_store::get_did(&state.webvh_ks, log_did)
+        .await
+        .ok()
+        .flatten()?;
+    if auth.require_admin().is_err() || !auth.has_context_access(&record.context_id) {
+        return None;
+    }
+    let log = vta_webvh::webvh_store::get_did_log(&state.webvh_ks, &record.did)
+        .await
+        .ok()
+        .flatten()?;
+    let document = current_document(&log)?;
+    if vta_key_roles::is_single_key_identity(&document) {
+        return None;
+    }
+    let type_uri = doc.type_uri.to_string();
+    Some(reject_with_code(
+        doc,
+        trust_tasks_rs::TrustTaskCode::Standard(trust_tasks_rs::StandardCode::UnsupportedVersion),
+        format!(
+            "unsupported version: {type_uri} changes a single-key (level-1) identity, and \
+             {} is a key-role identity; change its keys with the vta/dids/* tasks \
+             (vta/dids/_shared/0.1 CONVENTIONS §3.1)",
+            record.did
+        ),
+        Some(serde_json::json!({
+            vta_sdk::protocols::trust_task_reject_details::REQUESTED_TYPE: type_uri,
+        })),
+    ))
+}
+
+/// The held-key guard for the `vta/webvh/dids/*` key changes
+/// (VTI-KEY-231, VTI-KEY-233; `operations::did_webvh::holder_guard`).
+/// `what` reads the change against the DID's current document: `None` when
+/// it removes or replaces no key. Run only for a caller with standing over
+/// the DID — any other is refused by the operation itself, and must not
+/// learn from this refusal what holds the DID — and never for the VTA's own
+/// identity, which is its own holder. A store error refuses (fail closed).
+async fn refuse_held_key_change(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    log_did: &str,
+    what: impl FnOnce(&Value) -> Option<String>,
+    safe: String,
+) -> Option<TrustTaskOutcome> {
+    use operations::did_webvh::holder_guard::{self, Break, Family, GuardStores};
+    let record = match vta_webvh::webvh_store::get_did(&state.webvh_ks, log_did).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return None,
+        Err(e) => return Some(app_error_to_reject(doc, e)),
+    };
+    if auth.require_admin().is_err() || !auth.has_context_access(&record.context_id) {
+        return None;
+    }
+    let (vta_did, mediator_did) = {
+        let config = state.config.read().await;
+        (
+            config.vta_did.clone(),
+            holder_guard::mediator_did(&config).map(str::to_owned),
+        )
+    };
+    if vta_did
+        .as_deref()
+        .is_some_and(|own| holder_guard::same_identity(own, log_did))
+    {
+        return None;
+    }
+    // Before what holds it: an acknowledgement must not be asked for, or
+    // audited, for a change another party's ownership refuses anyway.
+    if let Err(e) =
+        operations::dids::holder_record::refuse_other_owner(&state.webvh_ks, &record.did).await
+    {
+        return Some(app_error_to_reject(doc, e));
+    }
+    let log = match vta_webvh::webvh_store::get_did_log(&state.webvh_ks, &record.did).await {
+        Ok(Some(log)) => log,
+        Ok(None) => return None,
+        Err(e) => return Some(app_error_to_reject(doc, e)),
+    };
+    let document = current_document(&log)?;
+    let what = what(&document)?;
+    holder_guard::check(
+        GuardStores::from_app_state(state, mediator_did.as_deref()),
+        Family::Webvh,
+        &auth.did,
+        &record.did,
+        log_did,
+        &doc.type_uri.to_string(),
+        &doc.payload,
+        Break::Planned { what, safe },
+    )
+    .await
+    .err()
+    .map(|e| match e {
+        // A §22 version (`update/1.5`, `rotate-keys/1.1`) declares the code.
+        holder_guard::CheckError::Refused(r) if r.declared => {
+            let (slug, local) = r.code.split_once(':').unwrap_or((r.code, ""));
+            reject_with_code(
+                doc,
+                TrustTaskCode::Extended {
+                    slug: slug.to_string(),
+                    local: local.to_string(),
+                },
+                r.message,
+                Some(r.details),
+            )
+        }
+        e => app_error_to_reject(doc, e.into()),
+    })
+}
+
+/// The document of a did:webvh log's last entry (`state`).
+fn current_document(log: &str) -> Option<Value> {
+    let last = log.lines().rev().find(|l| !l.trim().is_empty())?;
+    let mut entry: Value = serde_json::from_str(last).ok()?;
+    Some(entry.get_mut("state")?.take())
 }
 
 /// `webvh/servers/list/1.0` — list registered webvh hosts.
@@ -215,6 +355,13 @@ pub(super) async fn handle_dids_create(
         Err(resp) => return resp,
     };
     let config = state.config.read().await;
+    // VTI-B075: a caller's `additionalServices` may not claim the VTA's own
+    // `#tsp` / `#vta-didcomm` / `#vta-rest` entry with an endpoint of its own.
+    if let Some(services) = body.additional_services.as_deref()
+        && let Err(e) = operations::did_webvh::check_caller_services(services, &config)
+    {
+        return app_error_to_reject(&doc, e);
+    }
     let did_resolver = match state.did_resolver.as_ref() {
         Some(r) => r,
         None => {
@@ -274,6 +421,33 @@ pub(super) async fn handle_dids_get(
     }
 }
 
+/// `vta/webvh/dids/delete/1.0`'s refusal: a DID not held, or held in a context
+/// the caller cannot reach, is the declared `vta/webvh/dids/delete:notFound`
+/// (with `details.reason`, so a client reading only that still gets a typed
+/// not-found); everything else as any task's. A party retiring an identity
+/// reads `notFound` as "nothing left to delete" (#3179), so it must be the code
+/// the specification declares, not `taskFailed`.
+fn delete_reject(doc: &TrustTask<Value>, err: AppError) -> TrustTaskOutcome {
+    use vti_specs::vta::webvh::dids::delete::v1_0 as delete_v1_0;
+    match err {
+        AppError::NotFound(message) => {
+            let code = delete_v1_0::error_codes::NOT_FOUND;
+            vti_trust_task_server::reject::reject_with_code_because(
+                doc,
+                trust_tasks_rs::TrustTaskCode::Extended {
+                    slug: code.namespace().to_string(),
+                    local: code.local().to_string(),
+                },
+                message,
+                None,
+                vta_sdk::protocols::trust_task_reject_reasons::NOT_FOUND,
+            )
+            .into()
+        }
+        other => app_error_to_reject(doc, other),
+    }
+}
+
 /// `webvh/dids/delete/1.0` — delete a DID locally (+ remote cleanup
 /// when hosted). Admin role on the DID's context.
 pub(super) async fn handle_dids_delete(
@@ -285,9 +459,20 @@ pub(super) async fn handle_dids_delete(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let log_did = match log_did_of(state, &doc, &req.did).await {
-        Ok(did) => did,
-        Err(reject) => return reject,
+    // A DID this VTA holds no log for is the task's declared `notFound`, as a
+    // DID held in a context the caller cannot reach is (one answer, no oracle).
+    if let Some(reject) = reject_malformed_did(&doc, &req.did) {
+        return reject;
+    }
+    let log_did = match vta_webvh::webvh_store::log_did_for(&state.webvh_ks, &req.did).await {
+        Ok(Some(log_did)) => log_did,
+        Ok(None) => {
+            return delete_reject(
+                &doc,
+                AppError::NotFound(operations::did_webvh::DID_NOT_REACHABLE.into()),
+            );
+        }
+        Err(e) => return app_error_to_reject(&doc, e),
     };
     let did_resolver = match state.did_resolver.as_ref() {
         Some(r) => r,
@@ -310,15 +495,20 @@ pub(super) async fn handle_dids_delete(
     .await
     {
         Ok(body) => success_response(&doc, body),
-        Err(e) => app_error_to_reject(&doc, e),
+        Err(e) => delete_reject(&doc, e),
     }
 }
 
-/// `webvh/dids/update/1.0` and `1.1` — apply a generic DID-doc patch. Admin
-/// role on the DID's context. 1.1 adds `scidAlsoKnownAs` (list or remove the
-/// log's did:scid alias, VTI-KEY-164) and reports `scidAlsoKnownAs` /
-/// `scidDidUrl`; it extends 1.0, so one handler serves both and the two are
-/// gated alike (see `policy_gate`).
+/// `webvh/dids/update/1.0` – `1.3` — apply a generic DID-doc patch.
+/// Admin role on the DID's context. 1.1 adds `scidAlsoKnownAs` (list or remove
+/// the log's did:scid alias, VTI-KEY-164) and reports `scidAlsoKnownAs` /
+/// `scidDidUrl`; 1.2 adds `xwingKeyAgreement` (list or remove the X-Wing
+/// key-agreement key derived from the DID's X25519 key, keys/_shared/0.2
+/// CONVENTIONS §7) and reports it; 1.3 adds `mlKem1024KeyAgreement` (list or
+/// remove an ML-KEM-1024 key-agreement key this VTA mints and holds,
+/// keys/_shared/0.4 CONVENTIONS §8) and `pqHybridDidcomm` (the hybrid
+/// post-quantum DIDComm profile) and reports both. Each extends the one before,
+/// so one handler serves all four and they are gated alike (see `policy_gate`).
 ///
 /// The SDK wire body
 /// (`vta_sdk::protocols::did_management::update::UpdateDidWebvhBody`)
@@ -341,10 +531,38 @@ pub(super) async fn handle_dids_update(
         Err(resp) => return resp,
     };
     let UpdateDidWithDid { did, body } = req;
-    // 1.1 extends 1.0 and one handler serves both. The spine has already read
-    // the payload against the version's closed schema, so a 1.0 request cannot
-    // carry `scidAlsoKnownAs`; this restates it rather than rely on it.
-    let v1_1 = is_update_1_1(&doc);
+    // One handler serves 1.0, 1.1, 1.4 and 1.5 (1.2 and 1.3, whose X-Wing key was
+    // derived from the DID's X25519 secret, are not served). The spine has
+    // already read the payload against the version's closed schema, so a 1.0
+    // request cannot carry `scidAlsoKnownAs` nor a 1.1 one a post-quantum
+    // member; this restates it rather than rely on it.
+    let minor = update_minor(&doc);
+    let v1_1 = minor >= 1;
+    let v1_4 = minor >= 4;
+    if !v1_4
+        && (body.xwing_key_agreement.is_some()
+            || body.ml_kem_1024_key_agreement.is_some()
+            || body.pq_hybrid_didcomm.is_some())
+    {
+        return reject_with(
+            &doc,
+            RejectReason::MalformedRequest {
+                reason: "xwingKeyAgreement, mlKem1024KeyAgreement and pqHybridDidcomm are \
+                         vta/webvh/dids/update/1.4 members; send 1.4"
+                    .into(),
+            },
+        );
+    }
+    if minor < 5 && body.acknowledge_holder_break.is_some() {
+        return reject_with(
+            &doc,
+            RejectReason::MalformedRequest {
+                reason: "acknowledgeHolderBreak is a vta/webvh/dids/update/1.5 member; send 1.5 \
+                         (or, before it, ext[\"org.openvtc.holder-break\"])"
+                    .into(),
+            },
+        );
+    }
     if !v1_1 && body.scid_also_known_as.is_some() {
         return reject_with(
             &doc,
@@ -357,10 +575,49 @@ pub(super) async fn handle_dids_update(
         Ok(did) => did,
         Err(reject) => return reject,
     };
-    let options = match update_body_to_options(body) {
+    if let Some(reject) = refuse_key_role_identity(state, auth, &doc, &did).await {
+        return reject;
+    }
+    let mut options = match update_body_to_options(body) {
         Ok(o) => o,
         Err(resp) => return reject_with(&doc, resp),
     };
+    // A replacement document or a post-quantum removal that drops or
+    // replaces a key of a DID held outside this VTA strands its holder.
+    let (replacement, drop_ml_kem, drop_xwing) = (
+        options.document.clone(),
+        options.ml_kem_1024_key_agreement == Some(false),
+        options.xwing_key_agreement == Some(false),
+    );
+    if let Some(reject) = refuse_held_key_change(
+        state,
+        auth,
+        &doc,
+        &did,
+        |current| {
+            let mut dropped = match &replacement {
+                Some(next) => {
+                    operations::did_webvh::holder_guard::dropped_methods(current, next, &did)
+                }
+                None => Vec::new(),
+            };
+            if drop_ml_kem && operations::did_webvh::ml_kem_1024_report(current, &did).0 {
+                dropped.push("its ML-KEM-1024 key-agreement key".into());
+            }
+            if drop_xwing && operations::did_webvh::publishes_xwing_key_agreement(current) {
+                dropped.push("its X-Wing key-agreement key".into());
+            }
+            (!dropped.is_empty())
+                .then(|| format!("the update removes or replaces {}", dropped.join(", ")))
+        },
+        operations::did_webvh::holder_guard::redeliver_after("an update that drops a key"),
+    )
+    .await
+    {
+        return reject;
+    }
+    options.own_pq_hybrid = own_pq_hybrid(state).await;
+    options.refuse_unasked_xwing = v1_4;
     let did_resolver = match state.did_resolver.as_ref() {
         Some(r) => r,
         None => {
@@ -382,11 +639,31 @@ pub(super) async fn handle_dids_update(
     )
     .await
     {
-        Ok(body) if v1_1 => match with_scid_alias_report(body) {
+        Ok(body) if v1_1 => match with_scid_alias_report(body, v1_4) {
             Ok(body) => success_response(&doc, body),
             Err(e) => app_error_to_reject(&doc, e),
         },
         Ok(body) => success_response(&doc, body),
+        Err(operations::did_webvh::UpdateDidWebvhError::MlKemKeyNotHeld(msg)) if v1_4 => {
+            reject_declared(&doc, update_v1_4::error_codes::ML_KEM_KEY_NOT_HELD, msg)
+        }
+        Err(operations::did_webvh::UpdateDidWebvhError::PqHybridKeyUnavailable(msg)) if v1_4 => {
+            reject_declared(
+                &doc,
+                update_v1_4::error_codes::PQ_HYBRID_KEY_UNAVAILABLE,
+                msg,
+            )
+        }
+        Err(operations::did_webvh::UpdateDidWebvhError::DerivedXWingKey(msg)) if v1_4 => {
+            reject_declared(&doc, update_v1_4::error_codes::DERIVED_X_WING_KEY, msg)
+        }
+        Err(operations::did_webvh::UpdateDidWebvhError::SealingKeyNotHeld(msg)) if v1_4 => {
+            reject_declared(&doc, update_v1_4::error_codes::SEALING_KEY_NOT_HELD, msg)
+        }
+        // Update 1.4, "An agent may offer version 3 alone" (trust-tasks-tf #1577).
+        Err(operations::did_webvh::UpdateDidWebvhError::XwingKeyNotOffered(msg)) if v1_4 => {
+            reject_declared(&doc, update_v1_4::error_codes::XWING_KEY_NOT_OFFERED, msg)
+        }
         Err(operations::did_webvh::UpdateDidWebvhError::ScidAliasRequired(msg)) if v1_1 => {
             reject_declared(
                 &doc,
@@ -453,7 +730,7 @@ pub(super) async fn handle_agent_name_list(
                     serde_json::json!({
                         "name": e.name,
                         "enabled": e.enabled,
-                        "createdAt": e.created_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        "createdAt": crate::clock::rfc3339_secs(e.created_at.system_time()),
                     })
                 })
                 .collect();
@@ -626,10 +903,39 @@ pub(super) async fn handle_dids_rotate_keys(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    if req.body.acknowledge_holder_break.is_some()
+        && doc.type_uri.to_string() != vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1
+    {
+        return reject_with(
+            &doc,
+            RejectReason::MalformedRequest {
+                reason: "acknowledgeHolderBreak is a vta/webvh/dids/rotate-keys/1.1 member; send \
+                         1.1 (or, before it, ext[\"org.openvtc.holder-break\"])"
+                    .into(),
+            },
+        );
+    }
     let log_did = match log_did_of(state, &doc, &req.did).await {
         Ok(did) => did,
         Err(reject) => return reject,
     };
+    if let Some(reject) = refuse_key_role_identity(state, auth, &doc, &log_did).await {
+        return reject;
+    }
+    // A rotation replaces the DID's keys under the same ids in one entry
+    // (VTI-KEY-233, VTI-KEY-231).
+    if let Some(reject) = refuse_held_key_change(
+        state,
+        auth,
+        &doc,
+        &log_did,
+        |_| Some("a rotation replaces every key under the same ids in one entry".into()),
+        operations::did_webvh::holder_guard::redeliver_after("a rotation"),
+    )
+    .await
+    {
+        return reject;
+    }
     let did_resolver = match state.did_resolver.as_ref() {
         Some(r) => r,
         None => {
@@ -643,21 +949,46 @@ pub(super) async fn handle_dids_rotate_keys(
     let options = RotateDidWebvhKeysOptions {
         pre_rotation_count: req.body.pre_rotation_count,
         label: req.body.label,
+        // Read by the held-key guard above, from the payload as received.
+        acknowledge_holder_break: None,
     };
-    let deps = operations::did_webvh::WebvhDeps::from_app_state(state, did_resolver);
-    match operations::did_webvh::rotate_did_webvh_keys(
-        &deps,
-        auth,
-        &log_did,
-        options,
-        vta_did.as_deref(),
-        state.secrets_resolver.as_deref(),
-        TRANSPORT_TRUST_TASK,
-    )
-    .await
-    {
-        Ok(body) => success_response(&doc, body),
-        Err(e) => app_error_to_reject(&doc, AppError::from(e)),
+    let _ = did_resolver;
+    // In a task of its own, so a request dropped mid-way (a client that hangs
+    // up, a transport timeout) cannot stop a rotation of this VTA's own DID
+    // between its publish and the swap that must follow it: the publish
+    // retires the replaced keys, and the swap is what stops their use
+    // (#3284 re-review, M1).
+    let rotation = {
+        let state = state.clone();
+        let auth = auth.clone();
+        tokio::spawn(async move {
+            let Some(resolver) = state.did_resolver.as_ref() else {
+                return Err(AppError::Internal("DID resolver not available".into()));
+            };
+            let deps = operations::did_webvh::WebvhDeps::from_app_state(&state, resolver);
+            operations::did_webvh::rotate_did_webvh_keys(
+                &deps,
+                &auth,
+                &log_did,
+                options,
+                vta_did.as_deref(),
+                // Every holder of the VTA's own secrets, read when the
+                // rotation installs its keys (the live messaging session
+                // among them).
+                Some(std::sync::Arc::new(state.clone())
+                    as std::sync::Arc<
+                        dyn operations::own_identity::OwnSecretHolders,
+                    >),
+                TRANSPORT_TRUST_TASK,
+            )
+            .await
+            .map_err(AppError::from)
+        })
+    };
+    match rotation.await {
+        Ok(Ok(body)) => success_response(&doc, body),
+        Ok(Err(e)) => app_error_to_reject(&doc, e),
+        Err(e) => app_error_to_reject(&doc, AppError::Internal(format!("rotation task: {e}"))),
     }
 }
 
@@ -755,6 +1086,8 @@ pub(super) async fn handle_dids_register_with_server(
                 did: result.did,
                 server_id: result.server_id,
                 log_entry_count: result.log_entry_count,
+                ext: (!result.warnings.is_empty())
+                    .then(|| serde_json::json!({ WARNINGS_EXT: result.warnings })),
             },
         ),
         Err(e) => app_error_to_reject(&doc, map_register_err(e)),
@@ -774,7 +1107,9 @@ fn map_register_err(e: RegisterDidWithServerError) -> AppError {
         E::DidNotFound(msg) | E::ServerNotFound(msg) | E::LogMissing(msg) => {
             AppError::NotFound(msg)
         }
-        E::AlreadyServerManaged { .. } | E::Conflict(_) => AppError::Conflict(e.to_string()),
+        E::AlreadyServerManaged { .. } | E::Conflict(_) | E::NotOwner(_) => {
+            AppError::Conflict(e.to_string())
+        }
         E::Transport(msg) => AppError::Internal(format!("publish: {msg}")),
         // Pass the host's typed rejection through untouched — see
         // `RegisterDidWithServerError::Publish`.
@@ -819,20 +1154,50 @@ pub(crate) fn update_body_to_options(
         label: body.label,
         expected_version_id: body.expected_version_id,
         scid_also_known_as: body.scid_also_known_as,
+        xwing_key_agreement: body.xwing_key_agreement,
+        ml_kem_1024_key_agreement: body.ml_kem_1024_key_agreement,
+        pq_hybrid_didcomm: body.pq_hybrid_didcomm,
+        own_pq_hybrid: None,
+        refuse_unasked_xwing: false,
     })
 }
 
-/// Whether `doc` is a `vta/webvh/dids/update/1.1` request (rather than 1.0).
-fn is_update_1_1(doc: &TrustTask<Value>) -> bool {
+/// What `vta/webvh/dids/update` needs to tell this VTA's own DID from any
+/// other, and whether it advertises the hybrid post-quantum DIDComm profile
+/// (`[crypto] pq_hybrid_didcomm`; `did_webvh::pq_accept`). `None` with no DID
+/// configured: then no DID is this VTA's own, and an explicit
+/// `pqHybridDidcomm: true` is refused.
+pub(crate) async fn own_pq_hybrid(state: &AppState) -> Option<operations::did_webvh::OwnPqHybrid> {
+    let config = state.config.read().await;
+    config
+        .vta_did
+        .clone()
+        .map(|vta_did| operations::did_webvh::OwnPqHybrid {
+            vta_did,
+            enabled: config.crypto.own_pq_hybrid_didcomm(),
+        })
+}
+
+/// The minor version of a served `vta/webvh/dids/update/1.x` request: 0, 1,
+/// 4 or 5 (1.4 with `acknowledgeHolderBreak` and the declared held-key codes,
+/// `vta/dids/_shared/0.6` §22).
+fn update_minor(doc: &TrustTask<Value>) -> u8 {
     let uri = doc.type_uri.to_string();
-    uri.split('#').next() == Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1)
+    match uri.split('#').next() {
+        Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5) => 5,
+        Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4) => 4,
+        Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1) => 1,
+        _ => 0,
+    }
 }
 
 /// Add the `update/1.1` response members, read from the entry just published:
 /// `scidAlsoKnownAs` as that document has it, and `scidDidUrl` always (update
-/// 1.1 item 6).
+/// 1.1 item 6); and with `v1_4`, `xwingKeyAgreement`, `mlKem1024KeyAgreement`, `mlKem1024VerificationMethod` and
+/// `pqHybridDidcomm`, each as that document has it (update 1.4).
 fn with_scid_alias_report(
     mut body: vta_sdk::protocols::did_management::update::UpdateDidWebvhResultBody,
+    v1_4: bool,
 ) -> Result<vta_sdk::protocols::did_management::update::UpdateDidWebvhResultBody, AppError> {
     let entry: Value = serde_json::from_str(&body.new_log_entry)
         .map_err(|e| AppError::Internal(format!("read the published entry: {e}")))?;
@@ -845,6 +1210,17 @@ fn with_scid_alias_report(
         document,
     ));
     body.scid_did_url = Some(url);
+    if v1_4 {
+        // This VTA lists no X-Wing key, so a published entry never has one;
+        // reported as the document has it all the same.
+        body.xwing_key_agreement = Some(operations::did_webvh::publishes_xwing_key_agreement(
+            document,
+        ));
+        let (listed, method, pq) = operations::did_webvh::ml_kem_1024_report(document, &body.did);
+        body.ml_kem_1024_key_agreement = Some(listed);
+        body.ml_kem_1024_verification_method = method;
+        body.pq_hybrid_didcomm = Some(pq);
+    }
     Ok(body)
 }
 
@@ -906,7 +1282,25 @@ pub(super) async fn handle_servers_reconcile(
     .await
     {
         Ok(body) => success_response(&doc, body),
-        Err(e) => app_error_to_reject(&doc, e),
+        Err(e) => servers_reject(
+            &doc,
+            e,
+            vti_specs::vta::webvh::servers::reconcile::v0_1::error_codes::NOT_FOUND,
+        ),
+    }
+}
+
+/// [`app_error_to_reject`] for a `vta/webvh/servers/*` task whose specification
+/// declares `notFound` (trustoverip/dtgwg-trust-tasks-tf#1433): a server this VTA
+/// has no registration for answers that code, not a generic `taskFailed`.
+fn servers_reject(
+    doc: &TrustTask<Value>,
+    e: AppError,
+    not_found: trust_tasks_rs::DeclaredErrorCode,
+) -> TrustTaskOutcome {
+    match e {
+        AppError::NotFound(why) => reject_declared(doc, not_found, why),
+        other => app_error_to_reject(doc, other),
     }
 }
 
@@ -962,7 +1356,11 @@ pub(super) async fn handle_servers_retire_orphan(
                 },
             )
         }
-        Err(e) => app_error_to_reject(&doc, e),
+        Err(e) => servers_reject(
+            &doc,
+            e,
+            vti_specs::vta::webvh::servers::retire_orphan::v0_1::error_codes::NOT_FOUND,
+        ),
     }
 }
 
@@ -995,7 +1393,11 @@ pub(super) async fn handle_servers_domains(
     .await
     {
         Ok(body) => success_response(&doc, body),
-        Err(e) => app_error_to_reject(&doc, e),
+        Err(e) => servers_reject(
+            &doc,
+            e,
+            vti_specs::vta::webvh::servers::domains::v0_1::error_codes::NOT_FOUND,
+        ),
     }
 }
 
@@ -1039,6 +1441,32 @@ mod tests {
         );
     }
 
+    /// A DID this VTA does not hold is the declared
+    /// `vta/webvh/dids/delete:notFound`, with the `notFound` discriminator kept
+    /// in `details.reason`. A community retiring a room's DID reads that code as
+    /// "nothing left to delete" (#3179); `taskFailed` read as a refusal for ever.
+    #[test]
+    fn delete_of_a_did_not_held_is_the_declared_not_found() {
+        let did = "did:webvh:QmGone:example.com:room";
+        let outcome = delete_reject(
+            &doc(did),
+            AppError::NotFound(operations::did_webvh::DID_NOT_REACHABLE.into()),
+        );
+        let body: Value = serde_json::from_slice(&outcome.body).expect("JSON body");
+        let rendered = body.to_string();
+        assert!(
+            rendered.contains("vta/webvh/dids/delete:notFound"),
+            "must be the declared code: {rendered}"
+        );
+        assert!(
+            rendered.contains(vta_sdk::protocols::trust_task_reject_reasons::NOT_FOUND),
+            "must keep the reason discriminator: {rendered}"
+        );
+        // Anything else is answered as any task's refusal.
+        let other = delete_reject(&doc(did), AppError::Forbidden("no".into()));
+        assert!(String::from_utf8_lossy(&other.body).contains("permissionDenied"));
+    }
+
     /// Other ways an argument fails to be a DID, each refused here rather than
     /// deeper.
     #[test]
@@ -1054,6 +1482,70 @@ mod tests {
                 "`{bad}` must be refused"
             );
         }
+    }
+
+    /// Each `vta/webvh/servers/*` task whose specification declares `notFound`
+    /// (trustoverip/dtgwg-trust-tasks-tf#1433) answers that code for a server this
+    /// VTA has no registration for, not a generic `taskFailed`.
+    #[tokio::test]
+    async fn an_unknown_server_is_each_tasks_declared_not_found() {
+        let (mut state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        state.did_resolver = Some(
+            affinidi_did_resolver_cache_sdk::DIDCacheClient::new(
+                affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+            )
+            .await
+            .unwrap(),
+        );
+        let auth = crate::test_support::super_admin_claims();
+        let task = |uri: &str, payload: Value| -> TrustTask<Value> {
+            TrustTask::new(
+                format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                uri.parse().unwrap(),
+                payload,
+            )
+        };
+        let code = |out: &TrustTaskOutcome| -> String {
+            let body: Value = serde_json::from_slice(&out.body).expect("JSON");
+            body["payload"]["code"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        const SPEC: &str = "https://trusttasks.org/spec/vta/webvh/servers/";
+
+        let out = handle_servers_domains(
+            &state,
+            &auth,
+            task(
+                &format!("{SPEC}domains/0.1"),
+                serde_json::json!({ "serverId": "no-such-server" }),
+            ),
+        )
+        .await;
+        assert_eq!(code(&out), "vta/webvh/servers/domains:notFound");
+
+        let out = handle_servers_reconcile(
+            &state,
+            &auth,
+            task(
+                &format!("{SPEC}reconcile/0.1"),
+                serde_json::json!({ "serverId": "no-such-server" }),
+            ),
+        )
+        .await;
+        assert_eq!(code(&out), "vta/webvh/servers/reconcile:notFound");
+
+        let out = handle_servers_retire_orphan(
+            &state,
+            &auth,
+            task(
+                &format!("{SPEC}retire-orphan/0.1"),
+                serde_json::json!({ "serverId": "no-such-server", "slotId": "slot-1" }),
+            ),
+        )
+        .await;
+        assert_eq!(code(&out), "vta/webvh/servers/retire-orphan:notFound");
     }
 
     /// A real DID passes through untouched — the guard must not become a
@@ -1072,3 +1564,11 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "webvh_key_role_gate_tests.rs"]
+mod key_role_gate_tests;
+
+#[cfg(test)]
+#[path = "webvh_update_1_4_tests.rs"]
+mod update_1_4_tests;

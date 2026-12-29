@@ -1,9 +1,10 @@
 // Rooms the community itself owns — `vtc/rooms/community/*`
 // (docs/03-vtc/community-rooms.md, docs/05-design-notes/data-rooms-files.md §8.4).
-// The console is baked into the VTC it talks to, so it reads at `list`/`get` 0.4
-// only: the shape that carries each room's description, tags, who last changed
-// them, and its state in its owner's lifecycle (`CommunityRoomV3`) — active,
-// archived (read-only or no access), scheduled for removal, purging, removed.
+// The console is baked into the VTC it talks to, so it reads at `list` 0.5 and
+// `get` 0.7 only: the shape that carries each room's description, tags, who last
+// changed them, and its state in its owner's lifecycle (`CommunityRoomV4`) —
+// active, archived (read-only or no access), scheduled for removal, purging,
+// removed — with the removal it is under and its retirement.
 //
 // The community is the room's **owner** here, not only its host: its VTA mints
 // the room's DID and holds its keys, and the VTC keeps the owner's record of
@@ -28,6 +29,12 @@
 // `removal/cancel` takes none — stopping a mistaken removal is never harder than
 // making it. What each does, and does not, is said before it is signed.
 //
+// A removal is held to the community's stated minimum delay before a purge
+// (`removal/settings/show`, VTI-APV-025): sooner is an **expedited removal**,
+// scheduled at the minimum and parked for another holder of `vtc.rooms.manage`
+// to agree — or brought forward at once on the requester's gesture in
+// single-administrator mode. The parked act arrives as a `ParkedAction`.
+//
 // Admission is pull-shaped: `members/add` makes an **offer** the member collects
 // with their own VTA (`vtc/rooms/offers/*`, `pnm rooms offers accept`). Nothing
 // here returns a credential, a key or anything from a room's content.
@@ -42,8 +49,14 @@ import type {
   CommunityRoomArchiveResponse,
   CommunityRoomRemovalCancelPayload,
   CommunityRoomRemovalCancelResponse,
+  CommunityRoomRemovalSettings,
+  CommunityRoomRemovalSettingsShowResponse,
+  CommunityRoomRemovalSettingsUpdatePayload,
+  CommunityRoomRemovalSettingsUpdateResponse,
   CommunityRoomRemovePayload,
   CommunityRoomRemoveResponse,
+  CommunityRoomRemoval,
+  CommunityRoomRetirement,
   CommunityRoomState,
   CommunityRoomStatus,
   CommunityRoomUnarchivePayload,
@@ -69,8 +82,8 @@ import type {
 import { messageOf } from "@/lib/messages";
 
 export const COMMUNITY_ROOMS_CREATE_TASK = "https://trusttasks.org/spec/vtc/rooms/community/create/0.6";
-export const COMMUNITY_ROOMS_LIST_TASK = "https://trusttasks.org/spec/vtc/rooms/community/list/0.4";
-export const COMMUNITY_ROOMS_GET_TASK = "https://trusttasks.org/spec/vtc/rooms/community/get/0.6";
+export const COMMUNITY_ROOMS_LIST_TASK = "https://trusttasks.org/spec/vtc/rooms/community/list/0.5";
+export const COMMUNITY_ROOMS_GET_TASK = "https://trusttasks.org/spec/vtc/rooms/community/get/0.7";
 export const COMMUNITY_ROOMS_UPDATE_TASK = "https://trusttasks.org/spec/vtc/rooms/community/update/0.5";
 export const COMMUNITY_ROOMS_MEMBERS_ADD_TASK =
   "https://trusttasks.org/spec/vtc/rooms/community/members/add/0.2";
@@ -83,9 +96,13 @@ export const COMMUNITY_ROOMS_ARCHIVE_TASK =
 export const COMMUNITY_ROOMS_UNARCHIVE_TASK =
   "https://trusttasks.org/spec/vtc/rooms/community/unarchive/0.1";
 export const COMMUNITY_ROOMS_REMOVE_TASK =
-  "https://trusttasks.org/spec/vtc/rooms/community/remove/0.1";
+  "https://trusttasks.org/spec/vtc/rooms/community/remove/0.2";
 export const COMMUNITY_ROOMS_REMOVAL_CANCEL_TASK =
-  "https://trusttasks.org/spec/vtc/rooms/community/removal/cancel/0.1";
+  "https://trusttasks.org/spec/vtc/rooms/community/removal/cancel/0.2";
+export const COMMUNITY_ROOMS_REMOVAL_SETTINGS_SHOW_TASK =
+  "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/show/0.1";
+export const COMMUNITY_ROOMS_REMOVAL_SETTINGS_UPDATE_TASK =
+  "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/update/0.1";
 
 /** The owner's authority over the rooms the community owns. */
 export const ROOMS_MANAGE = "vtc.rooms.manage";
@@ -611,8 +628,10 @@ export function unarchiveCommunityRoom(
   );
 }
 
-/** `vtc/rooms/community/remove/0.1`, after the requester's bound gesture. `graceDays`
- *  absent: the community's default; `0`: at once, irreversibly. */
+/** `vtc/rooms/community/remove/0.2`, after the requester's bound gesture. `graceDays`
+ *  absent: the community's default; `0`: at once, irreversibly. Fewer days than the
+ *  community's minimum is an expedited removal: it throws a `ParkedAction` while it
+ *  waits for another administrator, or `graceBelowMinimum` when nobody else could agree. */
 export function removeCommunityRoom(
   payload: CommunityRoomRemovePayload,
   confirmGesture: ConfirmGesture,
@@ -620,8 +639,8 @@ export function removeCommunityRoom(
   return postSignedWithStepUp<CommunityRoomRemoveResponse>(COMMUNITY_ROOMS_REMOVE_TASK, payload, confirmGesture);
 }
 
-/** `vtc/rooms/community/removal/cancel/0.1`. The VTC asks no gesture for it; one is
- *  given only if the community's policy asks all the same. */
+/** `vtc/rooms/community/removal/cancel/0.2` — any holder of `vtc.rooms.manage`. The VTC
+ *  asks no gesture for it; one is given only if the community's policy asks all the same. */
 export function cancelCommunityRoomRemoval(
   payload: CommunityRoomRemovalCancelPayload,
   confirmGesture: ConfirmGesture,
@@ -631,6 +650,87 @@ export function cancelCommunityRoomRemoval(
     payload,
     confirmGesture,
   );
+}
+
+// ── Removal under the community's stated minimum (VTI-APV-025) ───────────
+
+/** `vtc/rooms/community/removal/settings/show/0.1`. */
+export function fetchRemovalSettings(): Promise<CommunityRoomRemovalSettingsShowResponse> {
+  return postSignedRead<CommunityRoomRemovalSettingsShowResponse>(COMMUNITY_ROOMS_REMOVAL_SETTINGS_SHOW_TASK, {});
+}
+
+/** `vtc/rooms/community/removal/settings/update/0.1`, after the requester's bound gesture.
+ *  A lowered minimum throws a `ParkedAction` while another administrator is asked, or comes
+ *  back as `pendingMinimum` when nobody else could agree. */
+export function updateRemovalSettings(
+  payload: CommunityRoomRemovalSettingsUpdatePayload,
+  confirmGesture: ConfirmGesture,
+): Promise<CommunityRoomRemovalSettingsUpdateResponse> {
+  return postSignedWithStepUp<CommunityRoomRemovalSettingsUpdateResponse>(
+    COMMUNITY_ROOMS_REMOVAL_SETTINGS_UPDATE_TASK,
+    payload,
+    confirmGesture,
+  );
+}
+
+/** Whether `graceDays` asks for a purge before the community's minimum: an expedited
+ *  removal. `removal` is the room's own, when one is already scheduled — its minimum is
+ *  counted from its first request, not from now. No `graceDays` is the default the
+ *  community gives — never below the minimum in force, which a pending lowering's stored
+ *  default may be (the server's `effective_default`). */
+export function isExpedited(
+  graceDays: number | null,
+  settings: Pick<CommunityRoomRemovalSettings, "minimumGraceDays" | "defaultGraceDays"> | undefined,
+  removal?: { minimumPurgeAt: string } | null,
+  now: number = Date.now(),
+): boolean {
+  if (!settings) return false;
+  const days = graceDays ?? Math.max(settings.defaultGraceDays, settings.minimumGraceDays);
+  if (removal) return now + days * 86_400_000 < Date.parse(removal.minimumPurgeAt);
+  return days < settings.minimumGraceDays;
+}
+
+/** The words for a room's removal: who asked, the minimum, and an expedited request's state. */
+export function removalFacts(removal: CommunityRoomRemoval): string {
+  const parts = [
+    `Requested ${removal.requestedAt.slice(0, 10)}; the community's minimum then was ${removal.minimumGraceDays} day${
+      removal.minimumGraceDays === 1 ? "" : "s"
+    }, so not before ${removal.minimumPurgeAt.slice(0, 16).replace("T", " ")}.`,
+  ];
+  if (removal.expedited) {
+    parts.push(
+      removal.expeditedUnder === "singleAdministratorMode"
+        ? "Brought forward in single-administrator mode."
+        : "Brought forward with another administrator's agreement.",
+    );
+  } else if (removal.expediteActionId) {
+    parts.push(
+      `An expedited removal${
+        removal.requestedPurgeAt ? ` (purge ${removal.requestedPurgeAt.slice(0, 10)})` : ""
+      } waits for another administrator's agreement on the Actions list.`,
+    );
+  }
+  return parts.join(" ");
+}
+
+/** The words for a removed room's retirement at the community's VTA. */
+export function retirementFacts(r: CommunityRoomRetirement): string {
+  switch (r.state) {
+    case "retired":
+      return `Retired${r.retiredAt ? ` ${r.retiredAt.slice(0, 10)}` : ""}${
+        r.deactivated ? ", its DID deactivated" : ""
+      }${
+        // A serverless room retired with no log kept, or a hosted one whose host has not
+        // republished it: either way the deactivation is not (yet) served.
+        r.published === false ? " (its deactivation is not published)" : ""
+      }.`;
+    case "refused":
+      return `Refused by the community's VTA${r.refusal ? `: ${r.refusal.code}` : ""} — see the Actions list.`;
+    default:
+      return `Pending${r.attempts ? ` after ${r.attempts} attempt${r.attempts === 1 ? "" : "s"}` : ""}${
+        r.nextAttemptAt ? `; next ${r.nextAttemptAt.slice(0, 16).replace("T", " ")}` : ""
+      }.`;
+  }
 }
 
 // ── A room's details ────────────────────────────────────────────────────
@@ -668,6 +768,9 @@ export interface RoomDetailsForm {
   /** Whether the room's members may reply and react (`REPLIES_AND_REACTIONS` in its
    *  profile's record members). Absent: the form does not change it. */
   repliesAndReactions?: boolean;
+  /** Whether members' names may show in the room (`MEMBER_NAMES` in its profile's
+   *  record members). Absent: the form does not change it. */
+  memberNames?: boolean;
   reason: string;
 }
 
@@ -680,16 +783,43 @@ export function recordMembersOfGet(body: { recordMembers?: readonly string[] }):
   return [...(body.recordMembers ?? [])];
 }
 
+/** The record members a room needs for its members' names: a name record is of kind
+ *  `memberProfile` (`rooms/_shared/0.3` `MemberProfileRecord`), so it needs `kind` too. */
+export const MEMBER_NAMES: readonly string[] = ["kind", "memberProfile"];
+
 /** Whether `members` let a room's members reply and react: all of `REPLIES_AND_REACTIONS`. */
 export function repliesOn(members: readonly string[]): boolean {
   return REPLIES_AND_REACTIONS.every((m) => members.includes(m));
 }
 
+/** Whether `members` let a room's members' names show: all of `MEMBER_NAMES`. */
+export function namesOn(members: readonly string[]): boolean {
+  return MEMBER_NAMES.every((m) => members.includes(m));
+}
+
+/** `members` with `on` added, or with `on` taken away, keeping any of them `keep` still
+ *  needs (`kind`, which both choices use) and every other member a curator listed. */
+function withSet(members: readonly string[], set: readonly string[], on: boolean, keep: readonly string[]): string[] {
+  if (on) return [...members, ...set.filter((m) => !members.includes(m))];
+  return members.filter((m) => !set.includes(m) || keep.includes(m));
+}
+
 /** `members` with replies and reactions turned on or off, keeping every other member a
- *  curator listed (`editedAt`, `width`, …). */
+ *  curator listed (`editedAt`, `width`, …) and `kind` while names are on. */
 export function withReplies(members: readonly string[], on: boolean): string[] {
-  const rest = members.filter((m) => !REPLIES_AND_REACTIONS.includes(m));
-  return on ? [...rest, ...REPLIES_AND_REACTIONS] : rest;
+  return withSet(members, REPLIES_AND_REACTIONS, on, members.includes("memberProfile") ? ["kind"] : []);
+}
+
+/** `members` with members' names turned on or off, keeping every other member a curator
+ *  listed and `kind` while replies and reactions are on. */
+export function withNames(members: readonly string[], on: boolean): string[] {
+  return withSet(members, MEMBER_NAMES, on, repliesOn(members) ? ["kind"] : []);
+}
+
+/** The record members a new room's profile lists for the two choices, or none. */
+export function createRecordMembers(replies: boolean, names: boolean): string[] | undefined {
+  const members = withNames(withReplies([], replies), names);
+  return members.length > 0 ? members : undefined;
 }
 
 /** The signal delay a `get/0.5` answers — `randomised` from an answer without one. */
@@ -720,8 +850,14 @@ export function detailsUpdate(
   if (form.signalDelay && form.signalDelay !== currentDelay) payload.signalDelay = form.signalDelay;
   // Sent only when the choice changed, so an edit made for another reason never
   // overwrites a set a curator wrote in the room (`update/0.5`).
+  let next = [...currentMembers];
   if (form.repliesAndReactions !== undefined && form.repliesAndReactions !== repliesOn(currentMembers)) {
-    const next = withReplies(currentMembers, form.repliesAndReactions);
+    next = withReplies(next, form.repliesAndReactions);
+  }
+  if (form.memberNames !== undefined && form.memberNames !== namesOn(currentMembers)) {
+    next = withNames(next, form.memberNames);
+  }
+  if (!sameSet(next, currentMembers)) {
     if (next.length > 0) payload.recordMembers = next;
     else payload.removeRecordMembers = true;
   }
@@ -888,6 +1024,17 @@ export function refusalFix(err: unknown): string | null {
         "already created, check too that the community's own authority over it has not lapsed."
       );
     }
+    case "graceBelowMinimum": {
+      const d = e?.details as { minimumGraceDays?: unknown; minimumPurgeAt?: unknown } | undefined;
+      return (
+        `The community's minimum delay before a purge is ${String(d?.minimumGraceDays ?? "?")} day(s)` +
+        (typeof d?.minimumPurgeAt === "string" ? `, so not before ${d.minimumPurgeAt}` : "") +
+        ", and no other administrator holds vtc.rooms.manage to agree to bringing it forward. " +
+        "Schedule it at or after the minimum, or grant vtc.rooms.manage to another administrator."
+      );
+    }
+    case "defaultBelowMinimum":
+      return "The default grace period must be at least the minimum.";
     case "notAMember":
       return "Only an active member of this community can be admitted. Use the DID the member is listed under on the Members page.";
     case "alreadyMember":

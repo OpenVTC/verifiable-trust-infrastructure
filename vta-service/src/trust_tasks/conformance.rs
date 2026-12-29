@@ -94,6 +94,7 @@
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::LazyLock;
 
 use trust_tasks_rs::validate::ValidatedPayload;
 use vta_sdk::trust_tasks as uris;
@@ -136,7 +137,8 @@ use vta_sdk::protocols::device_management::{
     WakeHandle,
 };
 use vta_sdk::protocols::did_management::servers::{
-    AgentOnlyDid, HostOnlyDid, ListWebvhServerDomainsBody, ListWebvhServerDomainsResultBody,
+    AgentOnlyDid, HELD_HERE_EXT, HeldHereSlot, HostOnlyDid, ListWebvhServerDomainsBody,
+    ListWebvhServerDomainsResultBody, OTHER_OWNER_EXT, OtherOwnerSlot,
     ReconcileWebvhServerDidsBody, ReconcileWebvhServerDidsResultBody, RetireOrphanSlotBody,
     RetireOrphanSlotResultBody, WebvhServerDomainEntry,
 };
@@ -259,8 +261,8 @@ enum Conformance {
     ///
     /// **There are currently none, and that is the goal state rather than
     /// evidence the variant is surplus.** It is constructed only while a defect
-    /// is outstanding — the last entry was `persona/attribute/list`, whose
-    /// schema contradiction is fixed in trust-tasks-rs 0.17.10 — and the point
+    /// is outstanding — the last entry was `provision/integration/0.5`, whose
+    /// `not.required` pair trust-tasks-build 0.4.1 no longer drops — and the point
     /// of keeping it is that recording drift stays as easy as papering over it.
     /// A table with nowhere to say "this one does not round-trip, here is why"
     /// invites a fixture edited until it passes, which reports a
@@ -306,10 +308,22 @@ const SUBJECT: &str = "did:key:z6MkSubject";
 const DIGEST_MULTIBASE: &str = "zQmSK9pGKFnmc77pqyNAPJyPKt8rMqctngfg3vwuMArwGYZ";
 const TS: &str = "2026-07-29T00:00:00Z";
 
-fn dt() -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339(TS)
-        .expect("valid ts")
-        .with_timezone(&chrono::Utc)
+/// A `kemKey` of the shape the schemas pin: 1216 bytes, base64url without
+/// padding (1622 characters). Shape only — no witness opens anything.
+#[allow(dead_code)] // feature-gated witnesses read it
+fn kem_key() -> String {
+    "A".repeat(1622)
+}
+
+/// An `mlKem1024Key` of the shape the schemas pin: 1568 bytes, base64url
+/// without padding (2091 characters). Shape only.
+#[allow(dead_code)] // feature-gated witnesses read it
+fn ml_kem_1024_key() -> String {
+    "A".repeat(2091)
+}
+
+fn dt() -> std::time::SystemTime {
+    affinidi_time::parse_rfc3339(TS).expect("valid ts")
 }
 
 /// A live application-state record, with a version deliberately not 1: versions
@@ -386,6 +400,8 @@ fn policy_module_view() -> PolicyModuleView {
 /// A fully-populated canonical `KeyRecord` (the keys family's shared component).
 fn key_record() -> KeyRecord {
     KeyRecord {
+        owner: None,
+        owner_handle: None,
         exportable: None,
         key_id: "app-signing-key".into(),
         derivation_path: "m/26'/2'/0'/1'".into(),
@@ -396,8 +412,20 @@ fn key_record() -> KeyRecord {
         context_id: Some("app".into()),
         seed_id: Some(1),
         origin: KeyOrigin::Derived,
+        purpose: None,
         created_at: dt(),
         updated_at: dt(),
+    }
+}
+
+/// The owner a `keys/*` 0.2 witness names (CONVENTIONS §6).
+const OWNER_DID: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+
+/// [`key_record`] as a 0.2 response carries it: with its owner.
+fn owned_key_record() -> KeyRecord {
+    KeyRecord {
+        owner: Some(OWNER_DID.into()),
+        ..key_record()
     }
 }
 
@@ -405,6 +433,7 @@ fn key_record() -> KeyRecord {
 fn key_result() -> CreateKeyResultBody {
     CreateKeyResultBody {
         key_id: "app-signing-key".into(),
+        owner: None,
         key_type: KeyType::Ed25519,
         derivation_path: "m/26'/2'/0'/1'".into(),
         public_key: "z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH".into(),
@@ -722,6 +751,35 @@ fn credential_roll(mut manifest: Value) -> Value {
     below_ten(manifest)
 }
 
+/// `manifest`'s projection without text (voting/_shared/0.5, VTI-VOT-012), which only the versions
+/// made with it admit.
+fn projected(mut manifest: Value) -> Value {
+    manifest["title"] = json!("Annual meeting");
+    vti_voting::rule_set::project(&manifest).expect("a manifest")
+}
+
+/// `manifest` as a small group vote's (VTI-VOT-067), which only the versions made with
+/// voting/_shared/0.5 admit.
+fn small_group(mut manifest: Value) -> Value {
+    manifest["smallGroup"] = json!(true);
+    manifest
+}
+
+/// 32 bytes, multibase base58btc: what a cast is committed with.
+const VOTING_NONCE: &str = "z4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi";
+
+/// The community's signed count of the tickets it issued.
+fn ticket_count() -> Value {
+    json!({ "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f76",
+        "type": "https://trusttasks.org/spec/voting/election/ticket-count/0.1#request",
+        "issuer": PCS_COMMUNITY, "recipient": VOTING_BOX, "issuedAt": TS,
+        "payload": { "community": PCS_COMMUNITY, "electionId": "agm-2027",
+            "manifestDigest": VOTING_DIGEST, "ticketsIssued": 214 },
+        "proof": { "type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022",
+            "verificationMethod": "did:key:z6MkpVoteCastKey2222222222222222222222222222222#z6MkpVoteCastKey2222222222222222222222222222222",
+            "proofPurpose": "authentication", "created": TS, "proofValue": PCS_B58 } })
+}
+
 const MEMBER_DID: &str = "did:key:z6MkpVoteCastKey2222222222222222222222222222222";
 
 /// A DI presentation of one membership credential, as the engine builds one, bound to `nonce`.
@@ -846,13 +904,66 @@ fn external_account() -> Value {
     rec.to_wire(&egress)
 }
 
+/// A dependant's outcome as `acl/revoke/0.4` renders it.
+fn departed_outcome(transferred: bool) -> vti_common::acl::DependantOutcome {
+    let entry = suspended_entry();
+    let dependant = vti_common::acl::Dependant::entry(entry.did.clone());
+    let outcome = if transferred {
+        vti_common::acl::Outcome::Transferred
+    } else {
+        vti_common::acl::Outcome::Suspended(entry.suspension.clone().expect("suspended"))
+    };
+    vti_common::acl::DependantOutcome::new(dependant, outcome)
+}
+
+/// A stored entry suspended by its writer's departure.
+fn suspended_entry() -> crate::acl::AclEntry {
+    let mut e = crate::acl::AclEntry::new(
+        "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        crate::acl::Role::Admin,
+        "did:key:z6MkDeparted",
+    )
+    .with_contexts(vec!["ctx-a".into()]);
+    e.suspension = Some(
+        serde_json::from_value(json!({
+            "departed": "did:key:z6MkDeparted",
+            "cause": "adopterIneligible",
+            "suspended_at": 1_780_000_000u64,
+            "withdraw_after": 1_782_592_000u64,
+        }))
+        .expect("a suspension"),
+    );
+    e
+}
+
+/// [`suspended_entry`] as AclEntry 0.5.
+fn suspended_entry_v0_5() -> serde_json::Value {
+    crate::operations::acl_departure::render_v0_5(&suspended_entry(), &Default::default())
+}
+
+/// A stored entry suspended because its writer was removed other than by a
+/// revocation (`removed`, AclEntry 0.6), as AclEntry 0.6.
+fn removed_entry_v0_6() -> serde_json::Value {
+    let mut e = suspended_entry();
+    e.suspension = Some(
+        serde_json::from_value(json!({
+            "departed": "did:key:z6MkDeparted",
+            "cause": "removed",
+            "suspended_at": 1_780_000_000u64,
+            "withdraw_after": 1_782_592_000u64,
+        }))
+        .expect("a suspension"),
+    );
+    crate::operations::acl_departure::render_v0_5(&e, &Default::default())
+}
+
 /// One entry per URI in [`resolved_uris`] — the coverage assertion below
 /// holds the two in lockstep, in both directions.
 ///
 /// `#[allow(deprecated)]`: the table witnesses every version this VTA still
-/// serves, and some are superseded — `vta/webvh/dids/update/1.0` and
-/// `rotate-keys/1.0` (whether to move is a pending decision), and
-/// `trust-task-discovery/0.3`.
+/// serves, and some are superseded — `vta/webvh/dids/update/1.0` (by 1.1,
+/// both served) and `trust-task-discovery/0.3`. `rotate-keys/1.0` is live in
+/// the registry again (2.x is retired), so it needs no exemption.
 #[allow(deprecated)]
 fn table() -> Vec<(&'static str, Conformance)> {
     let mut t: Vec<(&'static str, Conformance)> = vec![
@@ -910,6 +1021,31 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_AUTH_REVOKE_SESSION_0_3,
+            checked!(
+                specs::auth::revoke_session::v0_3::Payload,
+                specs::auth::revoke_session::v0_3::Response,
+                json!({
+                    "subject": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "reason": "access-withdrawn"
+                }),
+                json!({ "revokedCount": 3 })
+            ),
+        ),
+        (
+            uris::TASK_AUTH_REVOKE_SESSION_0_4,
+            checked!(
+                specs::auth::revoke_session::v0_4::Payload,
+                specs::auth::revoke_session::v0_4::Response,
+                // 0.4's one change: a `subject` over 0.3's 4,096 characters.
+                json!({
+                    "subject": pq_client_peer(),
+                    "reason": "access-withdrawn"
+                }),
+                json!({ "revokedCount": 3 })
+            ),
+        ),
+        (
             uris::TASK_AUTH_WHOAMI_0_1,
             checked!(
                 specs::auth::whoami::v0_1::Payload,
@@ -932,6 +1068,22 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::auth::step_up::approve_response::v0_7::Payload,
                 specs::auth::step_up::approve_response::v0_7::Response,
+                json!({
+                    "subject": SUBJECT,
+                    "sessionId": "sess-1",
+                    "challenge": "chal-0123456789abcdef",
+                    "decision": "approved",
+                    "grantedAcr": "aal2",
+                    "evidence": { "kind": "didSigned" },
+                }),
+                json!({ "status": "elevated", "session": session_json() })
+            ),
+        ),
+        (
+            uris::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8,
+            checked!(
+                specs::auth::step_up::approve_response::v0_8::Payload,
+                specs::auth::step_up::approve_response::v0_8::Response,
                 json!({
                     "subject": SUBJECT,
                     "sessionId": "sess-1",
@@ -1067,6 +1219,25 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 })
             ),
         ),
+        (
+            uris::TASK_TASK_CONSENT_DECISION_0_3,
+            checked!(
+                specs::task_consent::decision::v0_3::Payload,
+                specs::task_consent::decision::v0_3::Response,
+                json!({
+                    "challenge": "chal-0123456789abcdef",
+                    "payloadDigest": DIGEST_MULTIBASE,
+                    "decision": "approve",
+                    "reason": "looks right",
+                }),
+                json!({
+                    "status": "pending",
+                    "payloadDigest": DIGEST_MULTIBASE,
+                    "approvals": 1,
+                    "needed": 2,
+                })
+            ),
+        ),
         // ─── acl ─────────────────────────────────────────────────
         (
             uris::TASK_ACL_LIST_0_4,
@@ -1093,7 +1264,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::acl::grant::v0_2::Payload,
                 specs::acl::grant::v0_2::Response,
-                v0_2::grant_payload(&acl_entry_v0_2(), Some("onboarding"), false),
+                v0_2::grant_payload(&acl_entry_v0_2(), Some("onboarding")),
                 json!({ "entry": acl_entry_v0_2() })
             ),
         ),
@@ -1130,7 +1301,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         keys: vec!["tenant-key-a".into()],
                     },
                     "label": "renamed",
-                    "expiresAt": dt(),
+                    "expiresAt": TS,
                     "stepUp": v0_2::StepUpReplacement {
                         approver: Some(Some("did:key:z6MkApprover".into())),
                         require: Some(None),
@@ -1167,6 +1338,135 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     Some("offboarding"),
                 ),
                 json!({ "entry": acl_entry_v0_2() })
+            ),
+        ),
+        // ─── when a writer departs (VTI-ACL-074 – 079) ─────────────
+        //
+        // The responses are the ones the handlers render, from a stored
+        // entry suspended by its writer's departure.
+        (
+            uris::TASK_ACL_REVOKE_0_4,
+            checked!(
+                specs::acl::revoke::v0_4::Payload,
+                specs::acl::revoke::v0_4::Response,
+                json!({
+                    "subject": SUBJECT,
+                    "revocation": {
+                        "kind": "entry",
+                        "disposition": {"kind": "adopt", "adopter": "did:key:z6MkAdopter"},
+                    },
+                    "reason": "offboarding",
+                }),
+                json!({
+                    "entry": null,
+                    "adopter": "did:key:z6MkAdopter",
+                    "dependants": [
+                        crate::operations::acl_departure::outcome_json(&departed_outcome(true)),
+                        crate::operations::acl_departure::outcome_json(&departed_outcome(false)),
+                    ],
+                })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SHOW_0_5,
+            checked!(
+                specs::acl::show::v0_5::Payload,
+                specs::acl::show::v0_5::Response,
+                json!({ "subject": SUBJECT }),
+                json!({ "entry": suspended_entry_v0_5() })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SUSPENDED_LIST_0_1,
+            checked!(
+                specs::acl::suspended::list::v0_1::Payload,
+                specs::acl::suspended::list::v0_1::Response,
+                json!({ "departed": "did:key:z6MkDeparted", "kind": "entry", "limit": 10 }),
+                json!({
+                    "dependants": [{
+                        "dependant": {"kind": "entry", "subject": SUBJECT},
+                        "suspension": suspended_entry_v0_5()["suspension"].clone(),
+                        "entry": suspended_entry_v0_5(),
+                    }],
+                    "nextCursor": "abc:10",
+                })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SUSPENDED_REESTABLISH_0_1,
+            checked!(
+                specs::acl::suspended::re_establish::v0_1::Payload,
+                specs::acl::suspended::re_establish::v0_1::Response,
+                json!({
+                    "dependant": {"kind": "entry", "subject": SUBJECT},
+                    "departed": "did:key:z6MkDeparted",
+                    "expectedVersion": 2,
+                    "reason": "re-adopted",
+                }),
+                json!({
+                    "dependant": {"kind": "entry", "subject": SUBJECT},
+                    "adopter": "did:key:z6MkAdopter",
+                    "entry": crate::operations::acl_departure::render_v0_5(
+                        &crate::acl::AclEntry::new(SUBJECT, crate::acl::Role::Admin, "did:key:z6MkAdopter")
+                            .with_contexts(vec!["ctx-a".into()]),
+                        &Default::default(),
+                    ),
+                })
+            ),
+        ),
+        // ─── AclEntry 0.6: a suspension may be `removed` (VTI-ACL-078) ──
+        (
+            uris::TASK_ACL_REVOKE_0_5,
+            checked!(
+                specs::acl::revoke::v0_5::Payload,
+                specs::acl::revoke::v0_5::Response,
+                json!({
+                    "subject": SUBJECT,
+                    "revocation": {"kind": "act", "act": {"scope": "contexts", "contexts": ["ctx-a"]}},
+                    "reason": "narrowed",
+                }),
+                json!({ "entry": removed_entry_v0_6() })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SHOW_0_6,
+            checked!(
+                specs::acl::show::v0_6::Payload,
+                specs::acl::show::v0_6::Response,
+                json!({ "subject": SUBJECT }),
+                json!({ "entry": removed_entry_v0_6() })
+            ),
+        ),
+        (
+            uris::TASK_ACL_LIST_0_7,
+            checked!(
+                specs::acl::list::v0_7::Payload,
+                specs::acl::list::v0_7::Response,
+                json!({
+                    "role": "admin",
+                    "context": "ctx-a",
+                    "direction": "subtree",
+                    "limit": 50,
+                }),
+                json!({
+                    "entries": [removed_entry_v0_6(), suspended_entry_v0_5()],
+                    "nextCursor": "cur-2",
+                })
+            ),
+        ),
+        (
+            uris::TASK_ACL_SUSPENDED_LIST_0_2,
+            checked!(
+                specs::acl::suspended::list::v0_2::Payload,
+                specs::acl::suspended::list::v0_2::Response,
+                json!({ "departed": "did:key:z6MkDeparted", "kind": "entry", "limit": 10 }),
+                json!({
+                    "dependants": [{
+                        "dependant": {"kind": "entry", "subject": SUBJECT},
+                        "suspension": removed_entry_v0_6()["suspension"].clone(),
+                        "entry": removed_entry_v0_6(),
+                    }],
+                })
             ),
         ),
         (
@@ -1252,6 +1552,19 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         context_id: "production".into(),
                     }],
                     in_both: 14,
+                    ext: Some(serde_json::json!({
+                        OTHER_OWNER_EXT: [OtherOwnerSlot::new(
+                            "attract-case",
+                            "did:webvh:QmZ4rT9xK2mN8vB5cD1sA7wE3fH6jL0pQ:did.example.com:attract-case",
+                            "the VTA did:web:vta.example",
+                            true,
+                        )],
+                        HELD_HERE_EXT: [HeldHereSlot::new(
+                            "quiet-harbour",
+                            "did:webvh:QmZ4rT9xK2mN8vB5cD1sA7wE3fH6jL0pQ:did.example.com:quiet-harbour",
+                            None,
+                        )],
+                    })),
                 })
             ),
         ),
@@ -1262,6 +1575,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::list::v0_2::Payload,
                 specs::keys::list::v0_2::Response,
                 to_v(ListKeysBody {
+                    owner: None,
                     cursor: Some("k1.0011223344556677.a2V5LTE".into()),
                     limit: Some(50),
                     status: Some(KeyStatus::Active),
@@ -1319,6 +1633,37 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 })
             ),
         ),
+        // 0.2: plus the X-Wing key generated with the wrapping key.
+        (
+            uris::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
+            checked!(
+                specs::keys::import_wrapping_key::v0_2::Payload,
+                specs::keys::import_wrapping_key::v0_2::Response,
+                json!({}),
+                json!({
+                    "wrappingKey": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+                    "kemKey": kem_key(),
+                    "keyId": "5f2c0a9e-1b7d-4c3e-8f6a-2d9b0e4c7a18",
+                    "expiresAt": "2026-09-27T09:11:00Z"
+                })
+            ),
+        ),
+        // 0.3: plus the ML-KEM-1024 key generated with the wrapping key.
+        (
+            uris::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3,
+            checked!(
+                specs::keys::import_wrapping_key::v0_3::Payload,
+                specs::keys::import_wrapping_key::v0_3::Response,
+                json!({}),
+                json!({
+                    "wrappingKey": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+                    "kemKey": kem_key(),
+                    "mlKem1024Key": ml_kem_1024_key(),
+                    "keyId": "5f2c0a9e-1b7d-4c3e-8f6a-2d9b0e4c7a18",
+                    "expiresAt": "2026-09-27T09:11:00Z"
+                })
+            ),
+        ),
         // ─── health + restore ────────────────────────────────────
         (
             uris::TASK_VTA_HEALTH_DETAILS_0_1,
@@ -1365,6 +1710,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::show::v0_1::Response,
                 to_v(GetKeyBody {
                     key_id: "app-signing-key".into(),
+                    key_owner: None,
                 }),
                 to_v(GetKeyResponseBody {
                     key: Some(key_record()),
@@ -1378,6 +1724,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::rename::v0_1::Response,
                 to_v(RenameKeyBody {
                     key_id: "app-signing-key".into(),
+                    key_owner: None,
                     new_key_id: "app-signing-key-2026".into(),
                 }),
                 to_v(RenameKeyResultBody {
@@ -1393,6 +1740,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::revoke::v0_1::Response,
                 to_v(RevokeKeyBody {
                     key_id: "app-signing-key".into(),
+                    key_owner: None,
                     reason: Some("superseded".into()),
                 }),
                 to_v(RevokeKeyResultBody {
@@ -1409,6 +1757,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::export_secret::v0_1::Response,
                 to_v(GetKeySecretBody {
                     key_id: "app-signing-key".into(),
+                    key_owner: None,
                 }),
                 // Serialised from the type the service answers with. The
                 // response is a private key, so what this pins is that the
@@ -1430,6 +1779,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::set_exportability::v0_1::Response,
                 to_v(SetKeyExportabilityBody {
                     key_id: "app-signing-key".into(),
+                    key_owner: None,
                     exportable: false,
                 }),
                 // Serialised from the type the service actually answers with.
@@ -1440,6 +1790,8 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 // drifted.
                 to_v(SetKeyExportabilityResultBody {
                     key: vta_sdk::keys::KeyRecord {
+                        owner: None,
+                        owner_handle: None,
                         key_id: "app-signing-key".into(),
                         derivation_path: "m/0".into(),
                         key_type: vta_sdk::keys::KeyType::Ed25519,
@@ -1450,6 +1802,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         seed_id: None,
                         exportable: Some(false),
                         origin: vta_sdk::keys::KeyOrigin::Derived,
+                        purpose: None,
                         created_at: dt(),
                         updated_at: dt(),
                     },
@@ -1463,6 +1816,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::sign::v0_1::Response,
                 to_v(SignRequestBody {
                     key_id: "app-signing-key".into(),
+                    key_owner: None,
                     payload: "aGVsbG8".into(),
                     algorithm: SignAlgorithm::EdDSA,
                 }),
@@ -1591,6 +1945,769 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     "publicKey": "zDnaeTZCJom8WYgWfqp7ubMUwHK9ayrv31SSBJACRDDFiazq7"
                 })
             ),
+        ),
+        // The specification's worked example (RFC 9421 B.2.6's key and message).
+        (
+            uris::TASK_KEYS_SIGN_HTTP_MESSAGE_0_1,
+            checked!(
+                specs::keys::sign_http_message::v0_1::Payload,
+                specs::keys::sign_http_message::v0_1::Response,
+                serde_json::json!({
+                    "keyId": "agent-http",
+                    "keyOwner": OWNER_DID,
+                    "messageType": "request",
+                    "components": [
+                        { "component": "@method", "value": "POST" },
+                        { "component": "@authority", "value": "example.com" },
+                        { "component": "@path", "value": "/foo" },
+                        { "component": "content-digest", "value": "sha-512=:WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==:" }
+                    ],
+                    "lifetime": 300,
+                    "tag": "web-bot-auth"
+                }),
+                serde_json::json!({
+                    "keyId": "agent-http",
+                    "algorithm": "ed25519",
+                    "label": "sig1",
+                    "signatureInput": "sig1=(\"@method\" \"@authority\" \"@path\" \"content-digest\");created=1618884473;expires=1618884773;alg=\"ed25519\";keyid=\"test-key\";tag=\"web-bot-auth\"",
+                    "signature": "sig1=:98p0K1J7WYdawr7CsBD16MKb+QgPGpGBDzxDT79IVoBBVp6H22E2d8pBwXQkwFBuz2wU+4ml8ZiNxfBB7n8TAA==:",
+                    "signatureBase": "\"@method\": POST\n\"@signature-params\": ()",
+                    "createdAt": "2021-04-20T02:07:53Z",
+                    "expiresAt": "2021-04-20T02:12:53Z"
+                })
+            ),
+        ),
+        // ─── keys under owner namespaces (keys/_shared/0.2, VTI-B084) ────
+        // Each names another owner's key with `keyOwner` and answers records
+        // carrying `owner`, the members 0.1 forbids.
+        (
+            uris::TASK_KEYS_LIST_0_3,
+            checked!(
+                specs::keys::list::v0_3::Payload,
+                specs::keys::list::v0_3::Response,
+                to_v(ListKeysBody {
+                    owner: Some(OWNER_DID.into()),
+                    cursor: None,
+                    limit: Some(50),
+                    status: Some(KeyStatus::Active),
+                    context_id: Some("app".into()),
+                }),
+                to_v(ListKeysResultBody {
+                    keys: vec![owned_key_record()],
+                    next_cursor: None,
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_CREATE_0_2,
+            checked!(
+                specs::keys::create::v0_2::Payload,
+                specs::keys::create::v0_2::Response,
+                to_v(CreateKeyBody {
+                    key_id: Some("app-signing-key".into()),
+                    internal: None,
+                    key_type: KeyType::Ed25519,
+                    derivation_path: None,
+                    mnemonic: None,
+                    label: Some("app signing key".into()),
+                    context_id: Some("app".into()),
+                }),
+                to_v(CreateKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_IMPORT_0_2,
+            checked!(
+                specs::keys::import::v0_2::Payload,
+                specs::keys::import::v0_2::Response,
+                serde_json::json!({
+                    "keyType": "ed25519",
+                    "privateKeySealed": "eyJhbGciOiJFQ0RILUVTIn0..x.y.z",
+                    "label": "imported-signing-key",
+                    "contextId": "app"
+                }),
+                to_v(vta_sdk::protocols::key_management::import::ImportKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        // 0.3: 0.2 without `privateKeyJwe`.
+        (
+            uris::TASK_KEYS_IMPORT_0_3,
+            checked!(
+                specs::keys::import::v0_3::Payload,
+                specs::keys::import::v0_3::Response,
+                serde_json::json!({
+                    "keyType": "ed25519",
+                    "privateKeySealed": "-----BEGIN VTA SEALED BUNDLE-----",
+                    "label": "imported-signing-key",
+                    "contextId": "app"
+                }),
+                to_v(vta_sdk::protocols::key_management::import::ImportKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SHOW_0_2,
+            checked!(
+                specs::keys::show::v0_2::Payload,
+                specs::keys::show::v0_2::Response,
+                to_v(GetKeyBody {
+                    key_id: "app-signing-key".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                }),
+                to_v(GetKeyResponseBody {
+                    key: Some(owned_key_record()),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_RENAME_0_2,
+            checked!(
+                specs::keys::rename::v0_2::Payload,
+                specs::keys::rename::v0_2::Response,
+                to_v(RenameKeyBody {
+                    key_id: "app-signing-key".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    new_key_id: "app-signing-key-2026".into(),
+                }),
+                to_v(RenameKeyResultBody {
+                    key_id: "app-signing-key-2026".into(),
+                    updated_at: dt(),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_REVOKE_0_2,
+            checked!(
+                specs::keys::revoke::v0_2::Payload,
+                specs::keys::revoke::v0_2::Response,
+                to_v(RevokeKeyBody {
+                    key_id: "app-signing-key".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    reason: Some("superseded".into()),
+                }),
+                to_v(RevokeKeyResultBody {
+                    key_id: "app-signing-key".into(),
+                    status: KeyStatus::Revoked,
+                    updated_at: dt(),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_EXPORT_SECRET_0_2,
+            checked!(
+                specs::keys::export_secret::v0_2::Payload,
+                specs::keys::export_secret::v0_2::Response,
+                to_v(GetKeySecretBody {
+                    key_id: "app-signing-key".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                }),
+                to_v(GetKeySecretResultBody {
+                    key_id: "app-signing-key".into(),
+                    key_type: vta_sdk::keys::KeyType::Ed25519,
+                    public_key_multibase: "zPub".into(),
+                    private_key_multibase: "zPriv".into(),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SET_EXPORTABILITY_0_2,
+            checked!(
+                specs::keys::set_exportability::v0_2::Payload,
+                specs::keys::set_exportability::v0_2::Response,
+                to_v(SetKeyExportabilityBody {
+                    key_id: "app-signing-key".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    exportable: false,
+                }),
+                to_v(SetKeyExportabilityResultBody {
+                    key: KeyRecord {
+                        exportable: Some(false),
+                        ..owned_key_record()
+                    },
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_0_2,
+            checked!(
+                specs::keys::sign::v0_2::Payload,
+                specs::keys::sign::v0_2::Response,
+                to_v(SignRequestBody {
+                    key_id: "app-signing-key".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    payload: "aGVsbG8".into(),
+                    algorithm: SignAlgorithm::EdDSA,
+                }),
+                to_v(SignResultBody {
+                    key_id: "app-signing-key".into(),
+                    signature: "3q2-7w".into(),
+                    algorithm: SignAlgorithm::EdDSA,
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_SSHSIG_0_2,
+            checked!(
+                specs::keys::sign_sshsig::v0_2::Payload,
+                specs::keys::sign_sshsig::v0_2::Response,
+                serde_json::json!({
+                    "keyId": "git-signing-key",
+                    "keyOwner": OWNER_DID,
+                    "algorithm": "EdDSA",
+                    "namespace": "git",
+                    "hashAlgorithm": "sha512",
+                    "messageHash": "ZNK6UR4HwIpHXYznMreGQrxQYoYkXyEqA9lXghSB8x0qCebX7kzmrrWkvpd-TTFuFZ7HD5DBVT80O19QxSt8FA"
+                }),
+                serde_json::json!({
+                    "keyId": "git-signing-key",
+                    "algorithm": "EdDSA",
+                    "signature": "qQkWdYdoux5DnKSW0G1nIGQMrGC2L1RJkfuq9nrNuuAlU8hFazUPwKWlS3A68WWHs0DQxVbPl2GXjPUJdSIPBQ"
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_JWS_0_2,
+            checked!(
+                specs::keys::sign_jws::v0_2::Payload,
+                specs::keys::sign_jws::v0_2::Response,
+                serde_json::json!({
+                    "keyId": "verifier-p256",
+                    "keyOwner": OWNER_DID,
+                    "header": { "typ": "oauth-authz-req+jwt" },
+                    "payload": { "aud": "https://self-issued.me/v2", "nonce": "q8vTt3yN5mQ0aW2f" }
+                }),
+                serde_json::json!({
+                    "keyId": "verifier-p256",
+                    "alg": "ES256",
+                    "jws": "eyJhbGciOiJFUzI1NiJ9.eyJub25jZSI6InE4dlR0M3lONW1RMGFXMmYifQ.9w2it71b0W3qKXW-vPPTvwCxJo7tGZgH5Fqn9oSFJMgaaYKlt3GS1GQAbXKfOYl51eZ3a8FJzoRwXctc4oiUvg"
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_CSR_0_2,
+            checked!(
+                specs::keys::sign_csr::v0_2::Payload,
+                specs::keys::sign_csr::v0_2::Response,
+                serde_json::json!({
+                    "keyId": "eudi-access-p256",
+                    "keyOwner": OWNER_DID,
+                    "subject": [{ "type": "CN", "value": "Example Community Verifier" }]
+                }),
+                serde_json::json!({
+                    "keyId": "eudi-access-p256",
+                    "csr": "-----BEGIN CERTIFICATE REQUEST-----\nMIIBAA==\n-----END CERTIFICATE REQUEST-----\n",
+                    "publicKey": "zDnaeTZCJom8WYgWfqp7ubMUwHK9ayrv31SSBJACRDDFiazq7"
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_DOCUMENT_0_2,
+            {
+                let document = serde_json::json!({
+                    "@context": ["https://www.w3.org/ns/credentials/v2"],
+                    "type": ["VerifiableCredential"],
+                    "issuer": "did:example:community",
+                    "credentialSubject": { "id": "did:example:member" }
+                });
+                let mut proof = crate::operations::sign_formats::document_proof_config(
+                    &document,
+                    "did:example:community#key-1",
+                    "assertionMethod",
+                    "2026-10-18T09:00:01Z",
+                    None,
+                    None,
+                );
+                proof["proofValue"] = "z5e9cErCFXraDE8Cs3a46rSRaReyv68UtZz7JmzDUCcnCbFbEfXaUWW1RkAomKidanRrLDWhQqraAEq5XtuwK9zQo".into();
+                let mut secured = document.clone();
+                secured["proof"] = proof.clone();
+                checked!(
+                    specs::keys::sign_document::v0_2::Payload,
+                    specs::keys::sign_document::v0_2::Response,
+                    serde_json::json!({
+                        "keyId": "community-ed25519",
+                        "keyOwner": OWNER_DID,
+                        "document": document
+                    }),
+                    serde_json::json!({
+                        "keyId": "community-ed25519",
+                        "signerDid": "did:example:community",
+                        "document": secured,
+                        "proof": proof
+                    })
+                )
+            },
+        ),
+        // ─── keys over keys/_shared/0.3: ML-DSA-87 (tt-tf #1531) ─────────
+        // `mldsa87` is a key type and `ML-DSA-87` a signing algorithm; the
+        // records, requests and signatures below name them where 0.2 cannot.
+        (
+            uris::TASK_KEYS_LIST_0_4,
+            checked!(
+                specs::keys::list::v0_4::Payload,
+                specs::keys::list::v0_4::Response,
+                to_v(ListKeysBody {
+                    owner: Some(OWNER_DID.into()),
+                    cursor: None,
+                    limit: Some(50),
+                    status: Some(KeyStatus::Active),
+                    context_id: Some("app".into()),
+                }),
+                to_v(ListKeysResultBody {
+                    keys: vec![
+                        owned_key_record(),
+                        KeyRecord {
+                            key_type: KeyType::MlDsa87,
+                            ..owned_key_record()
+                        },
+                    ],
+                    next_cursor: None,
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_LIST_0_5,
+            checked!(
+                specs::keys::list::v0_5::Payload,
+                specs::keys::list::v0_5::Response,
+                to_v(ListKeysBody {
+                    owner: Some(OWNER_DID.into()),
+                    cursor: None,
+                    limit: Some(50),
+                    status: Some(KeyStatus::Active),
+                    context_id: Some("app".into()),
+                }),
+                to_v(ListKeysResultBody {
+                    keys: vec![
+                        owned_key_record(),
+                        KeyRecord {
+                            key_type: KeyType::MlKem1024,
+                            ..owned_key_record()
+                        },
+                    ],
+                    next_cursor: None,
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_CREATE_0_3,
+            checked!(
+                specs::keys::create::v0_3::Payload,
+                specs::keys::create::v0_3::Response,
+                to_v(CreateKeyBody {
+                    key_id: Some("attestation-mldsa87".into()),
+                    internal: None,
+                    key_type: KeyType::MlDsa87,
+                    derivation_path: None,
+                    mnemonic: None,
+                    label: Some("attestation key".into()),
+                    context_id: Some("app".into()),
+                }),
+                to_v(CreateKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        key_type: KeyType::MlDsa87,
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_CREATE_0_4,
+            checked!(
+                specs::keys::create::v0_4::Payload,
+                specs::keys::create::v0_4::Response,
+                to_v(CreateKeyBody {
+                    key_id: Some("messaging-mlkem1024".into()),
+                    internal: None,
+                    key_type: KeyType::MlKem1024,
+                    derivation_path: None,
+                    mnemonic: None,
+                    label: Some("attestation key".into()),
+                    context_id: Some("app".into()),
+                }),
+                to_v(CreateKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        key_type: KeyType::MlKem1024,
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_IMPORT_0_4,
+            checked!(
+                specs::keys::import::v0_4::Payload,
+                specs::keys::import::v0_4::Response,
+                serde_json::json!({
+                    "keyType": "mldsa87",
+                    "privateKeySealed": "-----BEGIN VTA SEALED BUNDLE-----",
+                    "label": "imported-attestation-key",
+                    "contextId": "app"
+                }),
+                to_v(vta_sdk::protocols::key_management::import::ImportKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        key_type: KeyType::MlDsa87,
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_IMPORT_0_5,
+            checked!(
+                specs::keys::import::v0_5::Payload,
+                specs::keys::import::v0_5::Response,
+                serde_json::json!({
+                    "keyType": "mldsa87",
+                    "privateKeySealed": "-----BEGIN VTA SEALED BUNDLE-----",
+                    "label": "imported-attestation-key",
+                    "contextId": "app"
+                }),
+                to_v(vta_sdk::protocols::key_management::import::ImportKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        key_type: KeyType::MlDsa87,
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SHOW_0_3,
+            checked!(
+                specs::keys::show::v0_3::Payload,
+                specs::keys::show::v0_3::Response,
+                to_v(GetKeyBody {
+                    key_id: "attestation-mldsa87".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                }),
+                to_v(GetKeyResponseBody {
+                    key: Some(KeyRecord {
+                        key_type: KeyType::MlDsa87,
+                        ..owned_key_record()
+                    }),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SHOW_0_4,
+            checked!(
+                specs::keys::show::v0_4::Payload,
+                specs::keys::show::v0_4::Response,
+                to_v(GetKeyBody {
+                    key_id: "messaging-mlkem1024".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                }),
+                to_v(GetKeyResponseBody {
+                    key: Some(KeyRecord {
+                        key_type: KeyType::MlKem1024,
+                        ..owned_key_record()
+                    }),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_EXPORT_SECRET_0_3,
+            checked!(
+                specs::keys::export_secret::v0_3::Payload,
+                specs::keys::export_secret::v0_3::Response,
+                to_v(GetKeySecretBody {
+                    key_id: "attestation-mldsa87".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                }),
+                to_v(GetKeySecretResultBody {
+                    key_id: "attestation-mldsa87".into(),
+                    key_type: vta_sdk::keys::KeyType::MlDsa87,
+                    public_key_multibase: "zPub".into(),
+                    private_key_multibase: "zPriv".into(),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_EXPORT_SECRET_0_4,
+            checked!(
+                specs::keys::export_secret::v0_4::Payload,
+                specs::keys::export_secret::v0_4::Response,
+                to_v(GetKeySecretBody {
+                    key_id: "messaging-mlkem1024".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                }),
+                to_v(GetKeySecretResultBody {
+                    key_id: "messaging-mlkem1024".into(),
+                    key_type: vta_sdk::keys::KeyType::MlKem1024,
+                    public_key_multibase: "zPub".into(),
+                    private_key_multibase: "zPriv".into(),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SET_EXPORTABILITY_0_3,
+            checked!(
+                specs::keys::set_exportability::v0_3::Payload,
+                specs::keys::set_exportability::v0_3::Response,
+                to_v(SetKeyExportabilityBody {
+                    key_id: "attestation-mldsa87".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    exportable: false,
+                }),
+                to_v(SetKeyExportabilityResultBody {
+                    key: KeyRecord {
+                        exportable: Some(false),
+                        key_type: KeyType::MlDsa87,
+                        ..owned_key_record()
+                    },
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SET_EXPORTABILITY_0_4,
+            checked!(
+                specs::keys::set_exportability::v0_4::Payload,
+                specs::keys::set_exportability::v0_4::Response,
+                to_v(SetKeyExportabilityBody {
+                    key_id: "messaging-mlkem1024".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    exportable: false,
+                }),
+                to_v(SetKeyExportabilityResultBody {
+                    key: KeyRecord {
+                        exportable: Some(false),
+                        key_type: KeyType::MlKem1024,
+                        ..owned_key_record()
+                    },
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_0_3,
+            checked!(
+                specs::keys::sign::v0_3::Payload,
+                specs::keys::sign::v0_3::Response,
+                to_v(SignRequestBody {
+                    key_id: "attestation-mldsa87".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    payload: "aGVsbG8".into(),
+                    algorithm: SignAlgorithm::MlDsa87,
+                }),
+                to_v(SignResultBody {
+                    key_id: "attestation-mldsa87".into(),
+                    signature: "3q2-7w".into(),
+                    algorithm: SignAlgorithm::MlDsa87,
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_JWS_0_3,
+            checked!(
+                specs::keys::sign_jws::v0_3::Payload,
+                specs::keys::sign_jws::v0_3::Response,
+                serde_json::json!({
+                    "keyId": "attestation-mldsa87",
+                    "keyOwner": OWNER_DID,
+                    "header": { "typ": "JWT" },
+                    "payload": { "sub": "did:example:member" }
+                }),
+                serde_json::json!({
+                    "keyId": "attestation-mldsa87",
+                    "alg": "ML-DSA-87",
+                    "jws": "eyJhbGciOiJNTC1EU0EtODcifQ.eyJzdWIiOiJkaWQ6ZXhhbXBsZTptZW1iZXIifQ.3q2-7w"
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_DOCUMENT_0_3,
+            {
+                let document = serde_json::json!({
+                    "@context": ["https://www.w3.org/ns/credentials/v2"],
+                    "type": ["VerifiableCredential"],
+                    "issuer": "did:example:community",
+                    "credentialSubject": { "id": "did:example:member" }
+                });
+                let mut proof = vta_signing::di::proof_config(
+                    vta_signing::di::Cryptosuite::MlDsa87Jcs2024,
+                    &document,
+                    "did:example:community#attestation",
+                    "assertionMethod",
+                    "2026-10-18T09:00:01Z",
+                    None,
+                    None,
+                );
+                proof["proofValue"] = "z3q2".into();
+                let mut secured = document.clone();
+                secured["proof"] = proof.clone();
+                checked!(
+                    specs::keys::sign_document::v0_3::Payload,
+                    specs::keys::sign_document::v0_3::Response,
+                    serde_json::json!({
+                        "keyId": "attestation-mldsa87",
+                        "keyOwner": OWNER_DID,
+                        "document": document
+                    }),
+                    serde_json::json!({
+                        "keyId": "attestation-mldsa87",
+                        "signerDid": "did:example:community",
+                        "document": secured,
+                        "proof": proof
+                    })
+                )
+            },
+        ),
+        (
+            uris::TASK_KEYS_SIGN_DOCUMENT_0_4,
+            {
+                let document = serde_json::json!({
+                    "@context": ["https://www.w3.org/ns/credentials/v2"],
+                    "type": ["VerifiableCredential"],
+                    "issuer": "did:example:community",
+                    "credentialSubject": { "id": "did:example:member" }
+                });
+                // An `mldsa44-jcs-2024` proof, `proofValue` base64url (`u`)
+                // as the suite fixes.
+                let proof = vta_signing::di::finish_proof_in(
+                    vta_signing::di::Cryptosuite::MlDsa44Jcs2024,
+                    vta_signing::di::proof_config(
+                        vta_signing::di::Cryptosuite::MlDsa44Jcs2024,
+                        &document,
+                        "did:example:community#issuer-mldsa44",
+                        "assertionMethod",
+                        "2026-12-11T09:00:01Z",
+                        None,
+                        None,
+                    ),
+                    &[0xde, 0xad, 0xbe, 0xef],
+                );
+                let mut secured = document.clone();
+                secured["proof"] = proof.clone();
+                checked!(
+                    specs::keys::sign_document::v0_4::Payload,
+                    specs::keys::sign_document::v0_4::Response,
+                    serde_json::json!({
+                        "keyId": "issuer-mldsa44",
+                        "keyOwner": OWNER_DID,
+                        "document": document
+                    }),
+                    serde_json::json!({
+                        "keyId": "issuer-mldsa44",
+                        "signerDid": "did:example:community",
+                        "document": secured,
+                        "proof": proof
+                    })
+                )
+            },
+        ),
+        (
+            uris::TASK_KEYS_SIGN_DOCUMENT_0_5,
+            {
+                // 0.5's one change: an ML-DSA-65 key's own `did:key`, over the
+                // 2,048 characters 0.4 admits, is the signer.
+                use vta_signing::Signer as _;
+                let did = vta_signing::SigningSecret::ml_dsa_from_seed(
+                    vta_signing::Algorithm::MlDsa65,
+                    &[5; 32],
+                )
+                .expect("an ML-DSA-65 key")
+                .public_key()
+                .to_did_key();
+                assert!((2049..=4096).contains(&did.len()), "{}", did.len());
+                let document = serde_json::json!({
+                    "@context": ["https://www.w3.org/ns/credentials/v2"],
+                    "type": ["VerifiableCredential"],
+                    "issuer": did,
+                    "credentialSubject": { "id": "did:example:member" }
+                });
+                let fragment = did.trim_start_matches("did:key:").to_string();
+                let proof = vta_signing::di::finish_proof_in(
+                    vta_signing::di::Cryptosuite::MlDsa65Jcs2024,
+                    vta_signing::di::proof_config(
+                        vta_signing::di::Cryptosuite::MlDsa65Jcs2024,
+                        &document,
+                        &format!("{did}#{fragment}"),
+                        "assertionMethod",
+                        "2026-12-12T09:00:01Z",
+                        None,
+                        None,
+                    ),
+                    &[0xde, 0xad, 0xbe, 0xef],
+                );
+                let mut secured = document.clone();
+                secured["proof"] = proof.clone();
+                checked!(
+                    specs::keys::sign_document::v0_5::Payload,
+                    specs::keys::sign_document::v0_5::Response,
+                    serde_json::json!({
+                        "keyId": "issuer-mldsa65",
+                        "keyOwner": OWNER_DID,
+                        "document": document
+                    }),
+                    serde_json::json!({
+                        "keyId": "issuer-mldsa65",
+                        "signerDid": did,
+                        "document": secured,
+                        "proof": proof
+                    })
+                )
+            },
+        ),
+        (
+            uris::TASK_KEYS_SIGN_DOCUMENT_0_6,
+            {
+                // 0.6's one change: a signer DID over the 4,096 characters 0.5
+                // admits — a post-quantum `did:peer:2`, its ML-DSA-65 key the
+                // signer.
+                let did = pq_client_peer();
+                let document = serde_json::json!({
+                    "@context": ["https://www.w3.org/ns/credentials/v2"],
+                    "type": ["VerifiableCredential"],
+                    "issuer": did,
+                    "credentialSubject": { "id": "did:example:member" }
+                });
+                let proof = vta_signing::di::finish_proof_in(
+                    vta_signing::di::Cryptosuite::MlDsa65Jcs2024,
+                    vta_signing::di::proof_config(
+                        vta_signing::di::Cryptosuite::MlDsa65Jcs2024,
+                        &document,
+                        &format!("{did}#key-2"),
+                        "assertionMethod",
+                        "2026-12-20T09:00:01Z",
+                        None,
+                        None,
+                    ),
+                    &[0xde, 0xad, 0xbe, 0xef],
+                );
+                let mut secured = document.clone();
+                secured["proof"] = proof.clone();
+                checked!(
+                    specs::keys::sign_document::v0_6::Payload,
+                    specs::keys::sign_document::v0_6::Response,
+                    serde_json::json!({
+                        "keyId": "issuer-mldsa65",
+                        "keyOwner": OWNER_DID,
+                        "document": document
+                    }),
+                    serde_json::json!({
+                        "keyId": "issuer-mldsa65",
+                        "signerDid": did,
+                        "document": secured,
+                        "proof": proof
+                    })
+                )
+            },
         ),
         (
             uris::TASK_KEYS_DERIVE_AND_SIGN_0_1,
@@ -1784,6 +2901,14 @@ fn table() -> Vec<(&'static str, Conformance)> {
                             unchained_after_open: 1,
                             resumed_from_prune: true,
                             pruned_entries: 4,
+                            checkpoints: Some({
+                                let mut c = vta_sdk::protocols::audit_management::verify::CheckpointReport::with_status("consistent");
+                                c.verified_checkpoints = 2;
+                                c.attested_entries = Some(40);
+                                c.unattested_entries = Some(3);
+                                c.newest_checkpoint_at = Some("2026-12-02T10:00:00+00:00".into());
+                                c
+                            }),
                         }
                     })),
                 })
@@ -2030,6 +3155,34 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 }),
                 json!({ "signedEnvelope": {
                     "id": "urn:uuid:7c11",
+                    "type": "https://trusttasks.org/spec/messaging/ping/0.2",
+                    "issuer": SUBJECT,
+                    "recipient": "did:web:vta.example",
+                    "issuedAt": TS,
+                    "payload": { "nonce": "n-1" },
+                    "proof": { "type": "DataIntegrityProof" },
+                } })
+            ),
+        ),
+        (
+            uris::TASK_VAULT_SIGN_TRUST_TASK_0_4,
+            checked!(
+                specs::vault::sign_trust_task::v0_4::Payload,
+                specs::vault::sign_trust_task::v0_4::Response,
+                json!({
+                    "entryId": "01HVAULTENTRY",
+                    "unsignedEnvelope": {
+                        "id": "urn:uuid:7c12",
+                        "type": "https://trusttasks.org/spec/messaging/ping/0.2",
+                        "issuer": SUBJECT,
+                        "recipient": "did:web:vta.example",
+                        "issuedAt": TS,
+                        "payload": { "nonce": "n-1" },
+                    },
+                    "userVerification": { "remote": true },
+                }),
+                json!({ "signedEnvelope": {
+                    "id": "urn:uuid:7c12",
                     "type": "https://trusttasks.org/spec/messaging/ping/0.2",
                     "issuer": SUBJECT,
                     "recipient": "did:web:vta.example",
@@ -2452,6 +3605,24 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 json!({ "sealedCredential": SEALED_ARMOR, "expiresAt": TS, "presign": { "prefix": "rooms/3f9a/", "objectKey": "blob", "requests": [{ "operation": "create-multipart" }] } })
             ),
         ),
+        (
+            uris::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4,
+            checked!(
+                specs::external::credentials::issue::v0_4::Payload,
+                specs::external::credentials::issue::v0_4::Response,
+                json!({ "context": "community", "account": "r2-main", "presign": { "prefix": "rooms/3f9a/", "objectKey": "blob", "requests": [{ "operation": "create-multipart" }] }, "ttlSeconds": 300 }),
+                json!({ "sealedCredential": SEALED_ARMOR, "expiresAt": TS, "presign": { "prefix": "rooms/3f9a/", "objectKey": "blob", "requests": [{ "operation": "create-multipart" }] } })
+            ),
+        ),
+        (
+            uris::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_5,
+            checked!(
+                specs::external::credentials::issue::v0_5::Payload,
+                specs::external::credentials::issue::v0_5::Response,
+                json!({ "context": "community", "account": "r2-main", "presign": { "prefix": "rooms/3f9a/", "objectKey": "blob", "requests": [{ "operation": "create-multipart" }] }, "ttlSeconds": 300, "sealingKey": vta_sdk::sealed_transfer::generate_mlkem1024_keypair().1.to_multibase() }),
+                json!({ "sealedCredential": SEALED_ARMOR, "expiresAt": TS, "presign": { "prefix": "rooms/3f9a/", "objectKey": "blob", "requests": [{ "operation": "create-multipart" }] } })
+            ),
+        ),
         // ─── vta/pcs — the hidden-vetting engine ─────────────────
         (
             uris::TASK_VTA_PCS_APPLICATIONS_CREATE_0_1,
@@ -2617,6 +3788,27 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         "proofPurpose": "authentication", "created": TS, "proofValue": PCS_B58 } } })
             ),
         ),
+        (
+            uris::TASK_VTA_PCS_VOTER_REGISTER_0_6,
+            checked!(
+                specs::vta::pcs::voter::register::v0_6::Payload,
+                specs::vta::pcs::voter::register::v0_6::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "parameters": voting_params(),
+                    "manifest": small_group(credential_roll(voting_manifest())), "manifestDigest": VOTING_DIGEST, "smallGroupConfirmed": true, "member": MEMBER_DID, "membershipCredential": "vmc-eng" }),
+                json!({ "electionId": "agm-2027", "manifestDigest": VOTING_DIGEST,
+                    "request": { "label": "voter/agm-2027", "id": PCS_B58, "request": { "encoding": PCS_B58, "t0": PCS_B58, "proof": PCS_B58 } },
+                    "ticketDocument": {
+                        "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f73",
+                        "type": "https://trusttasks.org/spec/vtc/elections/tickets/issue/0.3",
+                        "issuer": MEMBER_DID, "recipient": PCS_COMMUNITY, "issuedAt": TS,
+                        "payload": { "electionId": "agm-2027", "manifestDigest": VOTING_DIGEST,
+                            "request": { "label": "voter/agm-2027", "id": PCS_B58, "request": { "encoding": PCS_B58, "t0": PCS_B58, "proof": PCS_B58 } },
+                            "presentation": membership_presentation("urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f73") },
+                        "proof": { "type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022",
+                        "verificationMethod": "did:key:z6MkpVoteCastKey2222222222222222222222222222222#z6MkpVoteCastKey2222222222222222222222222222222",
+                        "proofPurpose": "authentication", "created": TS, "proofValue": PCS_B58 } } })
+            ),
+        ),
         // The member's events engine (`vta/pcs/member/*`, VTI-EVT-212 – 215, 230).
         (
             uris::TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1,
@@ -2646,6 +3838,39 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            // VTI-EVT-295: enrolment for an anonymous feedback form's class.
+            uris::TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_2,
+            checked!(
+                specs::vta::pcs::member::enrol_request::v0_2::Payload,
+                specs::vta::pcs::member::enrol_request::v0_2::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "memberDid": MEMBER_DID,
+                    "parameters": { "suite": "ps-ddh-bls12381", "pcsIdentity": PCS_B58,
+                        "classLabel": "feedback/fbk_QuietMeetingForm01", "floor": 10 },
+                    "form": { "formId": "fbk_QuietMeetingForm01", "eventId": "evt_QuietMeetingNov2026",
+                        "questions": [{ "questionId": "overall", "label": "How was it?", "kind": "rating", "scale": 5 }],
+                        "mode": "anonymous", "state": "open", "closesAt": "2026-12-30T18:30:00Z",
+                        "anonymity": { "suite": "ps-ddh-bls12381", "pcsIdentity": PCS_B58,
+                            "classLabel": "feedback/fbk_QuietMeetingForm01", "floor": 10 } } }),
+                json!({ "document": {
+                    "id": "urn:uuid:5a1e7c3d-2b9f-4e6a-8d01-7c4b2e9f6a14",
+                    "type": "https://trusttasks.org/spec/vtc/events/feedback/enrol/0.1",
+                    "issuer": MEMBER_DID, "recipient": PCS_COMMUNITY, "issuedAt": TS,
+                    "payload": { "formId": "fbk_QuietMeetingForm01", "pcsIdentity": PCS_B58,
+                        "request": PCS_B58 } } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_2,
+            checked!(
+                specs::vta::pcs::member::enrol_accept::v0_2::Payload,
+                specs::vta::pcs::member::enrol_accept::v0_2::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY,
+                    "response": { "formId": "fbk_QuietMeetingForm01",
+                        "classLabel": "feedback/fbk_QuietMeetingForm01", "preCredential": PCS_B58 } }),
+                json!({ "classes": ["feedback/fbk_QuietMeetingForm01"] })
+            ),
+        ),
+        (
             uris::TASK_VTA_PCS_MEMBER_ATTEST_0_1,
             checked!(
                 specs::vta::pcs::member::attest::v0_1::Payload,
@@ -2665,6 +3890,30 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     "type": "https://trusttasks.org/spec/vtc/events/anonymous/register/0.1",
                     "issuer": "did:key:z6MkpVoteCastKey2222222222222222222222222222222", "recipient": PCS_COMMUNITY, "issuedAt": TS,
                     "payload": { "eventId": "evt_QuietMeetingNov2026", "status": "going",
+                        "attestation": { "suite": "ps-ddh-bls12381", "attestation": PCS_B58, "tag": PCS_B58, "classLabel": "member/2026-11" } } } })
+            ),
+        ),
+        (
+            // VTI-EVT-253: a post to an anonymous event's board.
+            uris::TASK_VTA_PCS_MEMBER_ATTEST_0_2,
+            checked!(
+                specs::vta::pcs::member::attest::v0_2::Payload,
+                specs::vta::pcs::member::attest::v0_2::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "operation": "boardPropose",
+                    "event": { "eventId": "evt_QuietMeetingNov2026", "calendarId": "cal_CommunityCalendar01", "kind": "event",
+                        "status": "published", "title": "Quiet meeting",
+                        "when": { "start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H" },
+                        "audience": { "scope": "members" }, "registration": { "mode": "open" }, "roster": "anonymous",
+                        "listed": true, "goingCount": { "exact": 0 }, "full": false, "sequence": 0,
+                        "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-20T09:00:01Z",
+                        "anonymity": { "suite": "ps-ddh-bls12381", "pcsIdentity": PCS_B58, "classes": ["member/2026-11"],
+                            "period": "2026-11", "periodEndsAt": "2026-12-01T00:00:00Z", "holderCount": 12 } },
+                    "payload": { "boardId": "brd_QuietBoard01", "title": "Start at seven" } }),
+                json!({ "tag": PCS_B58, "document": {
+                    "id": "urn:uuid:7c2e4a91-3d5b-4f8e-a6c0-1b9d8e2f4a57",
+                    "type": "https://trusttasks.org/spec/vtc/boards/anonymous/propose/0.1",
+                    "issuer": "did:key:z6MkpVoteCastKey2222222222222222222222222222222", "recipient": PCS_COMMUNITY, "issuedAt": TS,
+                    "payload": { "boardId": "brd_QuietBoard01", "title": "Start at seven",
                         "attestation": { "suite": "ps-ddh-bls12381", "attestation": PCS_B58, "tag": PCS_B58, "classLabel": "member/2026-11" } } } })
             ),
         ),
@@ -2743,6 +3992,23 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_VTA_PCS_VOTER_READ_0_8,
+            checked!(
+                specs::vta::pcs::voter::read::v0_8::Payload,
+                specs::vta::pcs::voter::read::v0_8::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "member": MEMBER_DID,
+                    "read": "show", "payload": { "electionId": "agm-2027" } }),
+                json!({ "document": {
+                    "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f75",
+                    "type": "https://trusttasks.org/spec/vtc/elections/show/0.8",
+                    "issuer": MEMBER_DID, "recipient": PCS_COMMUNITY, "issuedAt": TS,
+                    "payload": { "electionId": "agm-2027" },
+                    "proof": { "type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022",
+                        "verificationMethod": "did:key:z6MkpVoteCastKey2222222222222222222222222222222#z6MkpVoteCastKey2222222222222222222222222222222",
+                        "proofPurpose": "authentication", "created": TS, "proofValue": PCS_B58 } } })
+            ),
+        ),
+        (
             uris::TASK_VTA_PCS_VOTER_ACCEPT_0_1,
             checked!(
                 specs::vta::pcs::voter::accept::v0_1::Payload,
@@ -2807,6 +4073,24 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_VTA_PCS_VOTE_0_6,
+            checked!(
+                specs::vta::pcs::vote::v0_6::Payload,
+                specs::vta::pcs::vote::v0_6::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "parameters": voting_params(), "manifest": projected(credential_roll(voting_manifest())), "ballot": voting_ballot() }),
+                json!({ "tag": PCS_B58, "castDocument": {
+                    "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f70",
+                    "type": "https://trusttasks.org/spec/voting/ballot/cast/0.2#request",
+                    "issuer": "did:key:z6MkpVoteCastKey2222222222222222222222222222222",
+                    "recipient": VOTING_BOX, "issuedAt": TS, "expiresAt": "2026-11-07T18:00:00Z",
+                    "payload": { "community": PCS_COMMUNITY, "electionId": "agm-2027",
+                        "cast": { "ballot": voting_ballot(), "tag": PCS_B58, "attestation": PCS_B58 } },
+                    "proof": { "type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022",
+                        "verificationMethod": "did:key:z6MkpVoteCastKey2222222222222222222222222222222#z6MkpVoteCastKey2222222222222222222222222222222",
+                        "proofPurpose": "assertionMethod", "created": TS, "proofValue": PCS_B58 } } })
+            ),
+        ),
+        (
             uris::TASK_VTA_PCS_VOTER_RECEIPT_0_1,
             checked!(
                 specs::vta::pcs::voter::receipt::v0_1::Payload,
@@ -2816,6 +4100,22 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     "checkpoint": { "type": "https://trusttasks.org/spec/voting/board/head/0.1#response", "issuer": VOTING_BOX },
                     "inclusion": { "leafIndex": 41, "treeSize": 213, "entryHash": VOTING_DIGEST, "path": [VOTING_DIGEST] } }),
                 json!({ "electionId": "agm-2027", "status": "included", "leafIndex": 41 })
+            ),
+        ),
+        (
+            uris::TASK_VTA_PCS_VOTER_RECEIPT_0_2,
+            checked!(
+                specs::vta::pcs::voter::receipt::v0_2::Payload,
+                specs::vta::pcs::voter::receipt::v0_2::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "electionId": "agm-2027",
+                    "receipt": { "type": "https://trusttasks.org/spec/voting/ballot/cast/0.2#response", "issuer": VOTING_BOX },
+                    "checkpoint": { "type": "https://trusttasks.org/spec/voting/board/head/0.2#response", "issuer": VOTING_BOX },
+                    "inclusion": { "leafIndex": 41, "treeSize": 213, "entryHash": VOTING_DIGEST, "path": [VOTING_DIGEST] },
+                    "entry": { "kind": "committedCast", "tag": PCS_B58, "commitment": VOTING_DIGEST },
+                    "reveal": { "kind": "revealedCast", "leafIndex": 41, "nonce": VOTING_NONCE,
+                        "cast": { "ballot": voting_ballot(), "tag": PCS_B58, "attestation": PCS_B58 } },
+                    "revealInclusion": { "leafIndex": 77, "treeSize": 213, "entryHash": VOTING_DIGEST, "path": [VOTING_DIGEST] } }),
+                json!({ "electionId": "agm-2027", "status": "revealed", "leafIndex": 41 })
             ),
         ),
         (
@@ -2887,6 +4187,25 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_VTA_PCS_VOTE_ENCRYPTED_0_6,
+            checked!(
+                specs::vta::pcs::vote_encrypted::v0_6::Payload,
+                specs::vta::pcs::vote_encrypted::v0_6::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "parameters": voting_params(),
+                    "manifest": projected(credential_roll(sealed_manifest())), "ceremony": ceremony(), "ballot": voting_ballot() }),
+                json!({ "tag": PCS_B58, "castDocument": {
+                    "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f72",
+                    "type": "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1",
+                    "issuer": "did:key:z6MkpVoteCastKey2222222222222222222222222222222",
+                    "recipient": VOTING_BOX, "issuedAt": TS, "expiresAt": "2026-11-07T18:00:00Z",
+                    "payload": { "community": PCS_COMMUNITY, "electionId": "agm-2027",
+                        "cast": { "sealed": { "kem": ciphertext(), "body": PCS_B58 }, "tag": PCS_B58, "attestation": PCS_B58 } },
+                    "proof": { "type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022",
+                        "verificationMethod": "did:key:z6MkpVoteCastKey2222222222222222222222222222222#z6MkpVoteCastKey2222222222222222222222222222222",
+                        "proofPurpose": "assertionMethod", "created": TS, "proofValue": PCS_B58 } } })
+            ),
+        ),
+        (
             uris::TASK_VTA_PCS_TRUSTEE_ENROL_0_2,
             checked!(
                 specs::vta::pcs::trustee::enrol::v0_2::Payload,
@@ -2912,6 +4231,17 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::pcs::trustee::enrol::v0_4::Payload,
                 specs::vta::pcs::trustee::enrol::v0_4::Response,
                 trustee_payload(json!({ "manifest": credential_roll(sealed_manifest()) })),
+                trustee_document("enrol", json!({ "community": PCS_COMMUNITY, "electionId": "agm-2027",
+                    "transportKey": { "trustee": 1, "key": PCS_B58, "pok": sigma() } }))
+            ),
+        ),
+        (
+            uris::TASK_VTA_PCS_TRUSTEE_ENROL_0_5,
+            checked!(
+                specs::vta::pcs::trustee::enrol::v0_5::Payload,
+                specs::vta::pcs::trustee::enrol::v0_5::Response,
+                trustee_payload(json!({ "manifest": projected(credential_roll(sealed_manifest())),
+                    "manifestDigest": VOTING_DIGEST, "crowdFloor": 10 })),
                 trustee_document("enrol", json!({ "community": PCS_COMMUNITY, "electionId": "agm-2027",
                     "transportKey": { "trustee": 1, "key": PCS_B58, "pok": sigma() } }))
             ),
@@ -2950,6 +4280,17 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_VTA_PCS_TRUSTEE_DEAL_0_6,
+            checked!(
+                specs::vta::pcs::trustee::deal::v0_6::Payload,
+                specs::vta::pcs::trustee::deal::v0_6::Response,
+                trustee_payload(json!({ "manifest": projected(credential_roll(sealed_manifest())), "ceremony": ceremony() })),
+                trustee_document("deal", json!({ "community": PCS_COMMUNITY, "electionId": "agm-2027",
+                    "dealing": { "dealer": 1, "commitments": [PCS_B58, PCS_B58], "pok": sigma(),
+                        "shares": [{ "recipient": 1, "share": { "kem": ciphertext(), "body": PCS_B58 } }, { "recipient": 2, "share": { "kem": ciphertext(), "body": PCS_B58 } }] } }))
+            ),
+        ),
+        (
             uris::TASK_VTA_PCS_TRUSTEE_KEYS_0_3,
             checked!(
                 specs::vta::pcs::trustee::keys::v0_3::Payload,
@@ -2973,6 +4314,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::pcs::trustee::keys::v0_5::Payload,
                 specs::vta::pcs::trustee::keys::v0_5::Response,
                 trustee_payload(json!({ "manifest": credential_roll(sealed_manifest()), "ceremony": ceremony() })),
+                json!({ "complaints": [], "keyHeld": true })
+            ),
+        ),
+        (
+            uris::TASK_VTA_PCS_TRUSTEE_KEYS_0_6,
+            checked!(
+                specs::vta::pcs::trustee::keys::v0_6::Payload,
+                specs::vta::pcs::trustee::keys::v0_6::Response,
+                trustee_payload(json!({ "manifest": projected(credential_roll(sealed_manifest())), "ceremony": ceremony() })),
                 json!({ "complaints": [], "keyHeld": true })
             ),
         ),
@@ -3007,6 +4357,16 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_6,
+            checked!(
+                specs::vta::pcs::trustee::justify::v0_6::Payload,
+                specs::vta::pcs::trustee::justify::v0_6::Response,
+                trustee_payload(json!({ "manifest": projected(credential_roll(sealed_manifest())), "ceremony": ceremony(), "recipient": 2 })),
+                trustee_document("justify", json!({ "community": PCS_COMMUNITY, "electionId": "agm-2027",
+                    "dealer": 1, "recipient": 2, "share": PCS_B58 }))
+            ),
+        ),
+        (
             uris::TASK_VTA_PCS_TRUSTEE_DECRYPT_0_2,
             checked!(
                 specs::vta::pcs::trustee::decrypt::v0_2::Payload,
@@ -3014,6 +4374,20 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 trustee_payload(json!({ "targets": [{ "leafIndex": 7, "ciphertext": ciphertext() }],
                     "authorization": trustee_document("authorize", json!({ "community": PCS_COMMUNITY,
                         "electionId": "agm-2027", "targetsDigest": PCS_B58 }))["document"] })),
+                trustee_document("decrypt", json!({ "community": PCS_COMMUNITY, "electionId": "agm-2027",
+                    "trustee": 1, "partials": [{ "target": { "leafIndex": 7, "ciphertext": ciphertext() },
+                        "d": PCS_B58, "proof": sigma() }] }))
+            ),
+        ),
+        (
+            uris::TASK_VTA_PCS_TRUSTEE_DECRYPT_0_3,
+            checked!(
+                specs::vta::pcs::trustee::decrypt::v0_3::Payload,
+                specs::vta::pcs::trustee::decrypt::v0_3::Response,
+                trustee_payload(json!({ "targets": [{ "leafIndex": 7, "ciphertext": ciphertext() }],
+                    "authorization": trustee_document("authorize", json!({ "community": PCS_COMMUNITY,
+                        "electionId": "agm-2027", "targetsDigest": PCS_B58 }))["document"],
+                    "ticketCount": ticket_count() })),
                 trustee_document("decrypt", json!({ "community": PCS_COMMUNITY, "electionId": "agm-2027",
                     "trustee": 1, "partials": [{ "target": { "leafIndex": 7, "ciphertext": ciphertext() },
                         "d": PCS_B58, "proof": sigma() }] }))
@@ -3044,6 +4418,19 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::pcs::trustee::read::v0_4::Response,
                 trustee_payload(json!({ "ballotBox": VOTING_BOX, "read": "status" })),
                 trustee_document("status", json!({ "community": PCS_COMMUNITY, "electionId": "agm-2027" }))
+            ),
+        ),
+        (
+            uris::TASK_VTA_PCS_TRUSTEE_READ_0_5,
+            checked!(
+                specs::vta::pcs::trustee::read::v0_5::Payload,
+                specs::vta::pcs::trustee::read::v0_5::Response,
+                trustee_payload(json!({ "ballotBox": VOTING_BOX, "read": "status" })),
+                {
+                    let mut d = trustee_document("status", json!({ "community": PCS_COMMUNITY, "electionId": "agm-2027" }));
+                    d["document"]["type"] = json!("https://trusttasks.org/spec/voting/trustees/status/0.2");
+                    d
+                }
             ),
         ),
         // ─── vta/witness — the witnessed party ───────────────────
@@ -3140,6 +4527,41 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::rooms::keys::watch::v0_2::Payload,
                 specs::rooms::keys::watch::v0_2::Response,
+                json!({
+                    "member": "did:webvh:example.com:people:alice",
+                    "host": "did:web:rooms.example.com",
+                    "rooms": [
+                        { "roomId": "did:webvh:example.com:rooms:standup", "sinceVersion": 2071 },
+                        { "roomId": "did:webvh:example.com:rooms:deal" }
+                    ],
+                    "leaseSeconds": 120,
+                    "live": true
+                }),
+                json!({
+                    "member": "did:webvh:example.com:people:alice",
+                    "host": "did:web:rooms.example.com",
+                    "watches": [
+                        {
+                            "roomId": "did:webvh:example.com:rooms:standup",
+                            "armed": true,
+                            "live": true,
+                            "expiresAt": "2026-01-01T00:02:00Z"
+                        },
+                        {
+                            "roomId": "did:webvh:example.com:rooms:deal",
+                            "armed": false,
+                            "refused": "hostRefused",
+                            "hostCode": "rooms/watch:liveNotPermitted"
+                        }
+                    ]
+                })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_KEYS_WATCH_0_3,
+            checked!(
+                specs::rooms::keys::watch::v0_3::Payload,
+                specs::rooms::keys::watch::v0_3::Response,
                 json!({
                     "member": "did:webvh:example.com:people:alice",
                     "host": "did:web:rooms.example.com",
@@ -3306,6 +4728,28 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_VTA_CALENDAR_LIST_0_3,
+            checked!(
+                specs::vta::calendar::list::v0_3::Payload,
+                specs::vta::calendar::list::v0_3::Response,
+                json!({ "contextIds": ["personal"], "from": TS, "tiers": ["mine"], "limit": 50 }),
+                json!({ "items": [
+                    cal_entry(),
+                    { "contextId": "personal", "host": PEV_HOST, "hosting": true,
+                      "eventId": PEV_EVENT, "tier": "mine",
+                      "period": { "startsAt": TS, "endsAt": TS }, "identifier": PEV_HOST,
+                      "event": pev_ref(), "reminders": [1440], "reminderSource": "event" },
+                    { "contextId": "personal", "community": CAL_COMMUNITY, "eventId": CAL_EVENT,
+                      "tier": "mine", "period": { "startsAt": TS, "endsAt": TS },
+                      "identifier": "did:webvh:QmMember:member.example",
+                      "actionItem": { "actionId": "act_TheMinutes0000000",
+                                      "title": "Circulate the minutes", "dueAt": TS,
+                                      "status": "open" },
+                      "reminderSource": "none", "readAt": TS }
+                ], "nextCursor": "c1" })
+            ),
+        ),
+        (
             uris::TASK_VTA_CALENDAR_SYNC_0_1,
             checked!(
                 specs::vta::calendar::sync::v0_1::Payload,
@@ -3427,6 +4871,546 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 json!({ "share": { "contextId": "personal",
                                    "target": { "holder": CAL_COMMUNITY, "pageId": "office-hours" },
                                    "enabled": true } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_AGENDA_ADD_0_1,
+            checked!(
+                specs::vta::calendar::agenda::add::v0_1::Payload,
+                specs::vta::calendar::agenda::add::v0_1::Response,
+                serde_json::from_str::<Value>(r##"{"contextId": "ctx-riverside", "community": "did:example:community", "eventId": "evt_SummitDecember2026Day1", "sessionId": "ses_RustWorkshopRoomB001", "reserveSeat": true}"##).unwrap(),
+                serde_json::from_str::<Value>(r##"{"item": {"contextId": "ctx-riverside", "community": "did:example:community", "eventId": "evt_SummitDecember2026Day1", "session": {"sessionId": "ses_RustWorkshopRoomB001", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "seat": "held"}, "period": {"startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z"}, "addedAt": "2026-12-05T18:05:00Z", "readAt": "2026-12-05T18:05:00Z"}}"##).unwrap()
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_AGENDA_REMOVE_0_1,
+            checked!(
+                specs::vta::calendar::agenda::remove::v0_1::Payload,
+                specs::vta::calendar::agenda::remove::v0_1::Response,
+                serde_json::from_str::<Value>(r##"{"contextId": "ctx-riverside", "community": "did:example:community", "eventId": "evt_SummitDecember2026Day1", "sessionId": "ses_RustWorkshopRoomB001"}"##).unwrap(),
+                serde_json::from_str::<Value>(r##"{"removed": true, "seatReleased": true}"##).unwrap()
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_AGENDA_LIST_0_1,
+            checked!(
+                specs::vta::calendar::agenda::list::v0_1::Payload,
+                specs::vta::calendar::agenda::list::v0_1::Response,
+                serde_json::from_str::<Value>(r##"{"contextId": "ctx-riverside"}"##).unwrap(),
+                serde_json::from_str::<Value>(r##"{"items": [{"contextId": "ctx-riverside", "community": "did:example:community", "eventId": "evt_SummitDecember2026Day1", "session": {"sessionId": "ses_RustWorkshopRoomB001", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "seat": "held"}, "period": {"startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z"}, "addedAt": "2026-12-05T18:05:00Z", "readAt": "2026-12-05T18:05:00Z"}]}"##).unwrap()
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_1,
+            checked!(
+                specs::vta::calendar::connectors::create::v0_1::Payload,
+                specs::vta::calendar::connectors::create::v0_1::Response,
+                json!({ "contextId": "personal", "provider": "google", "label": "Work calendar",
+                        "coverage": [{ "contextId": "personal", "write": "busy",
+                                       "communities": [{ "community": CAL_COMMUNITY, "write": "titles" }] }],
+                        "busy": { "enabled": true },
+                        "redirectUri": "http://127.0.0.1:53124/callback" }),
+                json!({ "connector": CONNECTOR_AUTHORIZING.clone(),
+                        "authorization": { "url": "https://accounts.google.com/o/oauth2/v2/auth?response_type=code",
+                                           "state": "S7q2Lw9Ks6Pm1Tq8Zr2Lw9Ks6Pm1Tq8Zr2Lw9Ks6Pm1",
+                                           "expiresAt": "2026-11-30T09:10:00Z" } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_AUTHORIZE_COMPLETE_0_1,
+            checked!(
+                specs::vta::calendar::connectors::authorize::complete::v0_1::Payload,
+                specs::vta::calendar::connectors::authorize::complete::v0_1::Response,
+                json!({ "connectorId": CONNECTOR_ID,
+                        "state": "S7q2Lw9Ks6Pm1Tq8Zr2Lw9Ks6Pm1Tq8Zr2Lw9Ks6Pm1",
+                        "code": "4/0AeanS0aExampleAuthorizationCode" }),
+                json!({ "connector": CONNECTOR_ACTIVE.clone() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_1,
+            checked!(
+                specs::vta::calendar::connectors::list::v0_1::Payload,
+                specs::vta::calendar::connectors::list::v0_1::Response,
+                json!({ "contextId": "personal" }),
+                json!({ "connectors": [CONNECTOR_ACTIVE.clone()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1,
+            checked!(
+                specs::vta::calendar::connectors::show::v0_1::Payload,
+                specs::vta::calendar::connectors::show::v0_1::Response,
+                json!({ "connectorId": CONNECTOR_ID }),
+                json!({ "connector": CONNECTOR_ACTIVE.clone() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1,
+            checked!(
+                specs::vta::calendar::connectors::update::v0_1::Payload,
+                specs::vta::calendar::connectors::update::v0_1::Response,
+                json!({ "connectorId": CONNECTOR_ID, "label": "Work",
+                        "busy": { "enabled": true, "contextIds": ["personal", "work"] } }),
+                json!({ "connector": CONNECTOR_ACTIVE.clone() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1,
+            checked!(
+                specs::vta::calendar::connectors::remove::v0_1::Payload,
+                specs::vta::calendar::connectors::remove::v0_1::Response,
+                json!({ "connectorId": CONNECTOR_ID }),
+                json!({ "connector": CONNECTOR_REMOVING.clone() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2,
+            checked!(
+                specs::vta::calendar::connectors::create::v0_2::Payload,
+                specs::vta::calendar::connectors::create::v0_2::Response,
+                json!({ "contextId": "personal", "provider": "microsoft", "label": "Work calendar",
+                        "coverage": [{ "contextId": "personal", "write": "busy" }],
+                        "busy": { "enabled": true }, "flow": "deviceCode" }),
+                json!({ "connector": CONNECTOR_AWAITING.clone(),
+                        "deviceAuthorization": { "userCode": "FJ3K8PLMN",
+                                                 "verificationUri": "https://microsoft.com/devicelogin",
+                                                 "expiresAt": "2026-11-30T09:15:00Z",
+                                                 "checkAfterSeconds": 5 } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2,
+            checked!(
+                specs::vta::calendar::connectors::list::v0_2::Payload,
+                specs::vta::calendar::connectors::list::v0_2::Response,
+                json!({ "contextId": "personal" }),
+                json!({ "connectors": [CONNECTOR_AWAITING.clone(), CONNECTOR_ICS.clone()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2,
+            checked!(
+                specs::vta::calendar::connectors::show::v0_2::Payload,
+                specs::vta::calendar::connectors::show::v0_2::Response,
+                json!({ "connectorId": CONNECTOR_ID }),
+                json!({ "connector": CONNECTOR_ICS.clone() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2,
+            checked!(
+                specs::vta::calendar::connectors::update::v0_2::Payload,
+                specs::vta::calendar::connectors::update::v0_2::Response,
+                json!({ "connectorId": CONNECTOR_ID, "reauthorize": { "flow": "deviceCode" } }),
+                json!({ "connector": CONNECTOR_AWAITING.clone(),
+                        "deviceAuthorization": { "userCode": "FJ3K8PLMN",
+                                                 "verificationUri": "https://microsoft.com/devicelogin",
+                                                 "expiresAt": "2026-11-30T09:15:00Z",
+                                                 "checkAfterSeconds": 5 } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2,
+            checked!(
+                specs::vta::calendar::connectors::remove::v0_2::Payload,
+                specs::vta::calendar::connectors::remove::v0_2::Response,
+                json!({ "connectorId": "cconn_Ics7xk2Lw9Ks6Pm1Tq" }),
+                json!({ "connector": connector_in(
+                    "removing",
+                    json!({ "provider": "icsBusy", "coverage": [],
+                            "connectorId": "cconn_Ics7xk2Lw9Ks6Pm1Tq" }),
+                ) })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_3,
+            checked!(
+                specs::vta::calendar::connectors::create::v0_3::Payload,
+                specs::vta::calendar::connectors::create::v0_3::Response,
+                json!({ "contextId": "personal", "provider": "google", "label": "Work calendar",
+                        "coverage": [{ "contextId": "personal", "write": "busy" },
+                                     { "contextId": "work", "write": "titles",
+                                       "calendarName": "Work (VTI)" }],
+                        "busy": { "enabled": true }, "redirectUri": "http://127.0.0.1:53124/callback" }),
+                json!({ "connector": connector_in("authorizing", json!({
+                            "coverage": [{ "contextId": "personal", "write": "busy" },
+                                         { "contextId": "work", "write": "titles",
+                                           "calendarName": "Work (VTI)" }],
+                            "calendars": [
+                                { "contextId": "personal", "name": "VTI \u{2014} Personal", "state": "creating" },
+                                { "contextId": "work", "name": "Work (VTI)", "state": "creating" }],
+                            "flow": "authorizationCode" })),
+                        "authorization": { "url": "https://accounts.google.com/o/oauth2/v2/auth?response_type=code",
+                                           "state": "S7q2Lw9Ks6Pm1Tq8Zr2Lw9Ks6Pm1Tq8Zr2Lw9Ks6Pm1",
+                                           "expiresAt": "2026-11-30T09:10:00Z" } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_3,
+            checked!(
+                specs::vta::calendar::connectors::list::v0_3::Payload,
+                specs::vta::calendar::connectors::list::v0_3::Response,
+                json!({}),
+                json!({ "connectors": [CONNECTOR_SHARED.clone(), CONNECTOR_ICS.clone()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_3,
+            checked!(
+                specs::vta::calendar::connectors::show::v0_3::Payload,
+                specs::vta::calendar::connectors::show::v0_3::Response,
+                json!({ "connectorId": CONNECTOR_ID }),
+                json!({ "connector": CONNECTOR_SHARED.clone() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_3,
+            checked!(
+                specs::vta::calendar::connectors::update::v0_3::Payload,
+                specs::vta::calendar::connectors::update::v0_3::Response,
+                json!({ "connectorId": CONNECTOR_ID,
+                        "coverage": [{ "contextId": "work", "write": "titles",
+                                       "calendarName": "Work (VTI)" }] }),
+                json!({ "connector": connector_in("active", json!({
+                            "coverage": [{ "contextId": "work", "write": "titles",
+                                           "calendarName": "Work (VTI)" }],
+                            "calendars": [
+                                { "contextId": "personal", "name": "VTI \u{2014} Personal", "state": "removing" },
+                                { "contextId": "work", "name": "Work (VTI)", "state": "active" }] })) })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_3,
+            checked!(
+                specs::vta::calendar::connectors::remove::v0_3::Payload,
+                specs::vta::calendar::connectors::remove::v0_3::Response,
+                json!({ "connectorId": CONNECTOR_ID }),
+                json!({ "connector": connector_in("removing", json!({
+                            "calendars": [{ "contextId": "personal", "name": "VTI \u{2014} Personal",
+                                            "state": "active" }] })) })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_2,
+            checked!(
+                specs::vta::calendar::connectors::providers::list::v0_2::Payload,
+                specs::vta::calendar::connectors::providers::list::v0_2::Response,
+                json!({}),
+                json!({ "providers": [
+                    { "provider": "google", "available": true, "writes": true, "readsBusy": true,
+                      "flows": [{ "flow": "authorizationCode", "redirectKinds": ["loopback"], "builtIn": false }],
+                      "notOffered": [
+                        { "flow": "authorizationCode", "redirectKind": "extension", "reason": "redirectNotRegistered" },
+                        { "flow": "deviceCode", "reason": "deviceCodeUnsupported" }] },
+                    { "provider": "microsoft", "available": false, "unavailableBecause": "builtinOff",
+                      "reason": "builtinOff", "writes": true, "readsBusy": true, "flows": [] },
+                    { "provider": "caldav", "available": true, "writes": true, "readsBusy": true, "flows": [] },
+                    { "provider": "icsBusy", "available": false, "unavailableBecause": "disabledByOperator",
+                      "reason": "disabledByOperator", "writes": false, "readsBusy": true, "flows": [] }
+                  ],
+                  "connectorsHeld": 1, "connectorLimit": 8 })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1,
+            checked!(
+                specs::vta::calendar::connectors::providers::list::v0_1::Payload,
+                specs::vta::calendar::connectors::providers::list::v0_1::Response,
+                json!({ "contextId": "personal" }),
+                json!({ "providers": [
+                    { "provider": "google", "available": true, "writes": true, "readsBusy": true,
+                      "flows": [{ "flow": "authorizationCode", "redirectKinds": ["loopback"], "builtIn": true }] },
+                    { "provider": "microsoft", "available": true, "writes": true, "readsBusy": true,
+                      "flows": [{ "flow": "deviceCode", "builtIn": true },
+                                { "flow": "authorizationCode", "redirectKinds": ["loopback", "extension"], "builtIn": true }] },
+                    { "provider": "caldav", "available": true, "writes": true, "readsBusy": true, "flows": [] },
+                    { "provider": "icsBusy", "available": false, "unavailableBecause": "disabledByOperator",
+                      "writes": false, "readsBusy": true, "flows": [] }
+                  ],
+                  "connectorsHeld": 1, "connectorLimit": 8 })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_LIST_0_4,
+            checked!(
+                specs::vta::calendar::list::v0_4::Payload,
+                specs::vta::calendar::list::v0_4::Response,
+                serde_json::from_str::<Value>(r##"{"from": "2026-11-30T00:00:00Z", "to": "2026-12-07T00:00:00Z"}"##).unwrap(),
+                serde_json::from_str::<Value>(r##"{"items": [{"contextId": "personal", "community": "did:webvh:QmRiverside:riverside-makers.example", "eventId": "evt_Kq7N2qLm4Rt8Vx1ZsP0a", "tier": "mine", "period": {"startsAt": "2026-11-30T18:30:00Z", "endsAt": "2026-11-30T20:00:00Z"}, "identifier": "did:webvh:QmMember:riverside-makers.example:members:ada", "event": {"eventId": "evt_Kq7N2qLm4Rt8Vx1ZsP0a", "title": "Intro to Soldering", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "status": "published", "sequence": 2}, "placeSummary": "The Makerspace", "registrationStatus": "going", "reminders": [1440, 60], "reminderSource": "event", "readAt": "2026-11-27T09:00:00Z"}, {"contextId": "personal", "community": "did:web:openledger.example", "eventId": "evt_Op3nL3dg3rGu1ld0001", "tier": "notified", "period": {"startsAt": "2026-12-02T19:00:00Z", "endsAt": "2026-12-02T21:00:00Z"}, "identifier": "did:key:z6MkLedgerMember", "notificationRecordId": "hn-4Tq8Zr2Lw9Ks6Pm1", "reminders": [], "reminderSource": "none"}, {"contextId": "personal", "host": "did:webvh:QmAda:ada.example", "hosting": true, "eventId": "evt_D1nn3rFr1day000001", "tier": "mine", "period": {"startsAt": "2026-12-04T19:00:00Z", "endsAt": "2026-12-04T22:00:00Z"}, "identifier": "did:webvh:QmAda:ada.example", "event": {"eventId": "evt_D1nn3rFr1day000001", "title": "Friday dinner", "when": {"start": "2026-12-04T19:00:00", "timeZone": "Europe/London", "duration": "PT3H"}, "status": "published", "sequence": 1}, "reminders": [120], "reminderSource": "alert"}, {"contextId": "personal", "community": "did:webvh:QmRiverside:riverside-makers.example", "eventId": "evt_B0ardM33t1ngN0v0001", "tier": "mine", "period": {"startsAt": "2026-12-05T17:00:00Z", "endsAt": "2026-12-05T17:00:00Z"}, "identifier": "did:webvh:QmMember:riverside-makers.example:members:ada", "actionItem": {"actionId": "act_Dr4ftTh3Budg3tN0t3s", "title": "Draft the workshop budget", "dueAt": "2026-12-05T17:00:00Z", "status": "open"}, "reminders": [], "reminderSource": "none", "readAt": "2026-11-27T09:00:00Z"}]}"##).unwrap()
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1,
+            checked!(
+                specs::vta::calendar::polls::settings::set::v0_1::Payload,
+                specs::vta::calendar::polls::settings::set::v0_1::Response,
+                json!({ "contextId": "personal", "community": CAL_COMMUNITY,
+                        "enabled": true, "alsoCount": ["work"] }),
+                json!({ "choice": { "contextId": "personal", "community": CAL_COMMUNITY,
+                                    "enabled": true, "alsoCount": ["work"],
+                                    "updatedAt": "2026-11-29T09:00:01Z" } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_POLLS_SETTINGS_SHOW_0_1,
+            checked!(
+                specs::vta::calendar::polls::settings::show::v0_1::Payload,
+                specs::vta::calendar::polls::settings::show::v0_1::Response,
+                json!({ "contextId": "personal" }),
+                json!({ "choices": [{ "contextId": "personal", "community": CAL_COMMUNITY,
+                                      "enabled": false, "updatedAt": "2026-11-29T09:00:01Z" }] })
+            ),
+        ),
+        // ─── vta/events/* (events hosted by a person) ────────────
+        (
+            uris::TASK_VTA_EVENTS_CREATE_0_1,
+            checked!(
+                specs::vta::events::create::v0_1::Payload,
+                specs::vta::events::create::v0_1::Response,
+                json!({ "contextId": "friends", "host": PEV_HOST, "title": "Friday dinner",
+                        "when": pev_when(), "registration": { "mode": "open", "capacity": 6 },
+                        "roster": "visible", "access": { "notes": "Ring the top bell." } }),
+                json!({ "event": pev_event("draft") })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_UPDATE_0_1,
+            checked!(
+                specs::vta::events::update::v0_1::Payload,
+                specs::vta::events::update::v0_1::Response,
+                json!({ "eventId": PEV_EVENT, "title": "Dinner, moved", "when": pev_when() }),
+                json!({ "event": pev_event("published") })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_PUBLISH_0_1,
+            checked!(
+                specs::vta::events::publish::v0_1::Payload,
+                specs::vta::events::publish::v0_1::Response,
+                json!({ "eventId": PEV_EVENT }),
+                json!({ "event": pev_event("published") })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_CANCEL_0_1,
+            checked!(
+                specs::vta::events::cancel::v0_1::Payload,
+                specs::vta::events::cancel::v0_1::Response,
+                json!({ "eventId": PEV_EVENT, "reason": "Snowed in." }),
+                json!({ "event": pev_event("cancelled") })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_DELETE_0_1,
+            checked!(
+                specs::vta::events::delete::v0_1::Payload,
+                specs::vta::events::delete::v0_1::Response,
+                json!({ "eventId": PEV_EVENT }),
+                json!({ "eventId": PEV_EVENT, "deleted": true })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_LIST_0_1,
+            checked!(
+                specs::vta::events::list::v0_1::Payload,
+                specs::vta::events::list::v0_1::Response,
+                json!({ "contextIds": ["friends"], "statuses": ["published"], "limit": 20 }),
+                json!({ "items": [pev_event("published")] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_SHOW_0_1,
+            checked!(
+                specs::vta::events::show::v0_1::Payload,
+                specs::vta::events::show::v0_1::Response,
+                json!({ "eventId": PEV_EVENT }),
+                json!({ "event": pev_event("published"), "invitations": [pev_invitation()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_INVITATIONS_SEND_0_1,
+            checked!(
+                specs::vta::events::invitations::send::v0_1::Payload,
+                specs::vta::events::invitations::send::v0_1::Response,
+                json!({ "eventId": PEV_EVENT, "invitees": [PEV_INVITEE] }),
+                json!({ "invitations": [pev_invitation()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_INVITATIONS_REVOKE_0_1,
+            checked!(
+                specs::vta::events::invitations::revoke::v0_1::Payload,
+                specs::vta::events::invitations::revoke::v0_1::Response,
+                json!({ "eventId": PEV_EVENT, "invitationId": "inv_Gr4ceDinner000001" }),
+                json!({ "invitation": pev_invitation() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_REGISTRATIONS_LIST_0_1,
+            checked!(
+                specs::vta::events::registrations::list::v0_1::Payload,
+                specs::vta::events::registrations::list::v0_1::Response,
+                json!({ "eventId": PEV_EVENT, "statuses": ["going"], "limit": 20 }),
+                json!({ "items": [pev_registration()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_REGISTRATIONS_DECIDE_0_1,
+            checked!(
+                specs::vta::events::registrations::decide::v0_1::Payload,
+                specs::vta::events::registrations::decide::v0_1::Response,
+                json!({ "eventId": PEV_EVENT, "registrationId": "reg_Gr4ceDinner000001",
+                        "decision": "accept" }),
+                json!({ "registration": pev_registration(), "event": pev_ref() })
+            ),
+        ),
+        // ─── vta/events/invited/* (VTI-PEV-032 – 036) ────────────
+        (
+            uris::TASK_VTA_EVENTS_INVITED_LIST_0_1,
+            checked!(
+                specs::vta::events::invited::list::v0_1::Payload,
+                specs::vta::events::invited::list::v0_1::Response,
+                json!({ "contextId": "friends", "states": ["inForce", "withdrawn"], "limit": 20 }),
+                json!({ "items": [crate::operations::invited_events::Invited {
+                    context_id: "friends".into(),
+                    host: PEV_HOST.into(),
+                    event_id: PEV_EVENT.into(),
+                    invitee: PEV_INVITEE.into(),
+                    revision: 2,
+                    state: crate::operations::invited_events::InvitedState::InForce,
+                    received_at: crate::clock::now(),
+                    opened: true,
+                    registration: Some("going".into()),
+                }.to_wire()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_INVITED_SHOW_0_1,
+            checked!(
+                specs::vta::events::invited::show::v0_1::Payload,
+                specs::vta::events::invited::show::v0_1::Response,
+                json!({ "contextId": "friends", "host": PEV_HOST, "eventId": PEV_EVENT }),
+                json!({ "event": pev_invitee_view(), "registration": pev_registration() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_INVITED_RESPOND_0_1,
+            checked!(
+                specs::vta::events::invited::respond::v0_1::Payload,
+                specs::vta::events::invited::respond::v0_1::Response,
+                json!({ "contextId": "friends", "host": PEV_HOST, "eventId": PEV_EVENT,
+                        "answer": "going", "guests": 1, "displayName": "Grace" }),
+                json!({ "registration": pev_registration(), "event": pev_invitee_view(),
+                        "receipt": { "id": "urn:uuid:7c2e4a91-3d5b-4f8e-a6c0-1b9d8e2f4a57",
+                                     "type": "https://trusttasks.org/spec/vta/events/invitee/register/0.1#response",
+                                     "issuer": PEV_HOST, "recipient": PEV_INVITEE, "issuedAt": TS,
+                                     "payload": { "registration": pev_registration(), "event": pev_ref() } } })
+            ),
+        ),
+        // ─── vta/findtime/* (VTI-PEV-050 – 063) ─────────────────
+        (
+            uris::TASK_VTA_FINDTIME_CREATE_0_1,
+            checked!(
+                specs::vta::findtime::create::v0_1::Payload,
+                specs::vta::findtime::create::v0_1::Response,
+                ft_create_payload(),
+                json!({ "request": ft_sample().host_view() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_SHOW_0_1,
+            checked!(
+                specs::vta::findtime::show::v0_1::Payload,
+                specs::vta::findtime::show::v0_1::Response,
+                json!({ "contextId": "friends", "requestId": ft_sample().request_id }),
+                json!({ "request": ft_sample().host_view() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_LIST_0_1,
+            checked!(
+                specs::vta::findtime::list::v0_1::Payload,
+                specs::vta::findtime::list::v0_1::Response,
+                json!({ "contextId": "friends", "state": "open" }),
+                json!({ "requests": [ft_sample().host_view()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_CLOSE_0_1,
+            checked!(
+                specs::vta::findtime::close::v0_1::Payload,
+                specs::vta::findtime::close::v0_1::Response,
+                json!({ "contextId": "friends", "requestId": ft_sample().request_id,
+                        "chosenSlotId": "sat-am" }),
+                json!({ "request": ft_closed().host_view() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_DELETE_0_1,
+            checked!(
+                specs::vta::findtime::delete::v0_1::Payload,
+                specs::vta::findtime::delete::v0_1::Response,
+                json!({ "contextId": "friends", "requestId": ft_sample().request_id }),
+                json!({ "deleted": true })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_INVITED_LIST_0_1,
+            checked!(
+                specs::vta::findtime::invited::list::v0_1::Payload,
+                specs::vta::findtime::invited::list::v0_1::Response,
+                json!({ "contextId": "friends", "status": "open" }),
+                json!({ "requests": [crate::operations::findtime::Held {
+                    context_id: "friends".into(),
+                    host: PEV_HOST.into(),
+                    request_id: ft_sample().request_id,
+                    invited: PEV_INVITEE.into(),
+                    status: "open",
+                    received_at: crate::clock::now(),
+                    answered_by: "agent".into(),
+                }.to_wire()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_INVITED_SHOW_0_1,
+            checked!(
+                specs::vta::findtime::invited::show::v0_1::Payload,
+                specs::vta::findtime::invited::show::v0_1::Response,
+                json!({ "contextId": "friends", "host": PEV_HOST,
+                        "requestId": ft_sample().request_id }),
+                json!({ "request": ft_sample().invitee_view(PEV_INVITEE) })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_INVITED_ANSWER_0_1,
+            checked!(
+                specs::vta::findtime::invited::answer::v0_1::Payload,
+                specs::vta::findtime::invited::answer::v0_1::Response,
+                json!({ "contextId": "friends", "host": PEV_HOST,
+                        "requestId": ft_sample().request_id, "displayName": "Grace",
+                        "answers": [{ "slotId": "sat-am", "choice": "yes" },
+                                    { "slotId": "sun-pm", "choice": "ifNeedBe" }] }),
+                json!({ "request": ft_sample().invitee_view(PEV_INVITEE) })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_SETTINGS_SET_0_1,
+            checked!(
+                specs::vta::findtime::settings::set::v0_1::Payload,
+                specs::vta::findtime::settings::set::v0_1::Response,
+                json!({ "contextId": "friends", "host": PEV_HOST, "enabled": true,
+                        "alsoCount": ["work"] }),
+                json!({ "choice": ft_setting().to_wire() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_SETTINGS_SHOW_0_1,
+            checked!(
+                specs::vta::findtime::settings::show::v0_1::Payload,
+                specs::vta::findtime::settings::show::v0_1::Response,
+                json!({ "contextId": "friends" }),
+                json!({ "choices": [ft_setting().to_wire()] })
             ),
         ),
         // ─── vta/collection/* ────────────────────────────────────
@@ -3736,6 +5720,60 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         "valueBytes": 3,
                         "deleted": false,
                         "updatedAt": "2026-11-09T13:30:00+00:00"
+                    }],
+                    "missing": ["contact/billing"]
+                })
+            ),
+        ),
+        (
+            uris::TASK_VTA_MEMORY_LIST_0_4,
+            checked!(
+                specs::vta::memory::list::v0_4::Payload,
+                specs::vta::memory::list::v0_4::Response,
+                json!({ "contextId": "ctx-a", "sinceVersion": 52, "limit": 2, "purpose": "personalisation" }),
+                json!({
+                    "items": [
+                        {
+                            "contextId": "ctx-a",
+                            "key": "contact/billing",
+                            "version": 54,
+                            "deleted": true,
+                            "updatedAt": "2026-11-09T13:00:01+00:00",
+                            "deletedAt": "2026-11-09T13:00:01+00:00",
+                            "writer": null
+                        },
+                        {
+                            "contextId": "ctx-a",
+                            "key": "preference/format",
+                            "version": 55,
+                            "value": "PDF",
+                            "valueBytes": 3,
+                            "deleted": false,
+                            "createdAt": "2026-11-09T13:30:00+00:00",
+                            "updatedAt": "2026-11-09T13:30:00+00:00",
+                            "writer": "did:key:z6MkAgent"
+                        }
+                    ],
+                    "highWatermark": 57
+                })
+            ),
+        ),
+        (
+            uris::TASK_VTA_MEMORY_GET_0_3,
+            checked!(
+                specs::vta::memory::get::v0_3::Payload,
+                specs::vta::memory::get::v0_3::Response,
+                json!({ "contextId": "ctx-a", "keys": ["preference/format", "contact/billing"], "purpose": "personalisation" }),
+                json!({
+                    "items": [{
+                        "contextId": "ctx-a",
+                        "key": "preference/format",
+                        "version": 55,
+                        "value": "PDF",
+                        "valueBytes": 3,
+                        "deleted": false,
+                        "updatedAt": "2026-11-09T13:30:00+00:00",
+                        "writer": "did:key:z6MkPerson"
                     }],
                     "missing": ["contact/billing"]
                 })
@@ -4096,6 +6134,65 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_KEYS_CHAIN_0_3,
+            checked!(
+                specs::rooms::keys::chain::v0_3::Payload,
+                specs::rooms::keys::chain::v0_3::Response,
+                // A floor relayed on its own, with its authority — the spec's own example.
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "epochFloor": 3,
+                    "epochFloorAuthority": {
+                        "id": "urn:uuid:00000000-0000-4000-8000-0000000000a1",
+                        "type": "https://trusttasks.org/spec/rooms/epoch/prune/0.2#request",
+                        "issuer": "did:example:owner",
+                        "recipient": "did:example:host",
+                        "issuedAt": "2026-01-01T12:00:00Z",
+                        "payload": {
+                            "roomId": "did:webvh:example.com:rooms:northwind",
+                            "beforeEpoch": 4,
+                            "presentation": {
+                                "membership": "eyJhbGciOiJFZERTQSJ9.owner-vmc",
+                                "authority": ["eyJhbGciOiJFZERTQSJ9.admin-vac"]
+                            }
+                        },
+                        "proof": {
+                            "type": "DataIntegrityProof",
+                            "cryptosuite": "eddsa-jcs-2022",
+                            "created": "2026-01-01T12:00:00Z",
+                            "verificationMethod": "did:example:owner#key-1",
+                            "proofPurpose": "authentication",
+                            "proofValue": "z3FXQjecWufY46yg5abdVZsXqLhxhueuSoZgNSARiKBk"
+                        }
+                    }
+                }),
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "earliestReadableEpoch": 3,
+                    "stored": 0,
+                    "epochFloor": 3
+                })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_KEYS_BACKFILL_0_3,
+            checked!(
+                specs::rooms::keys::backfill::v0_3::Payload,
+                specs::rooms::keys::backfill::v0_3::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:northwind-community"
+                }),
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "earliestReadableEpoch": 3,
+                    "fetched": 3,
+                    "stored": 0,
+                    "epochFloor": 3
+                })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_KEYS_BACKFILL_0_2,
             checked!(
                 specs::rooms::keys::backfill::v0_2::Payload,
@@ -4327,6 +6424,47 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_KEYS_BROWSE_0_7,
+            checked!(
+                specs::rooms::keys::browse::v0_7::Payload,
+                specs::rooms::keys::browse::v0_7::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:northwind-community",
+                    "order": "newestFirst",
+                    "beforeVersion": 30412,
+                    "limit": 50,
+                    "maxPages": 1
+                }),
+                // "Load older" from the lowest version held: bounded above, so never
+                // comparable against the room's count, and the host's cursor for the page
+                // before it — bound to the same `beforeVersion`.
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "records": [{
+                        "key": "q4bZ0sYw9LkVnT2xHcRe1A",
+                        "version": 30411,
+                        "epoch": 7,
+                        "status": "active",
+                        "updatedAt": "2026-01-01T00:00:00Z",
+                        "createdAt": "2026-01-01T00:00:00Z"
+                    }],
+                    "complete": false,
+                    "nextCursor": "n30411b30412",
+                    "verification": {
+                        "priorRoots": "noneHeld",
+                        "anchor": "notChecked",
+                        "count": "notComparable",
+                        "head": {
+                            "dataCommitment": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR",
+                            "recordCount": 30120,
+                            "headVersion": 30412
+                        }
+                    }
+                })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_KEYS_READ_0_2,
             checked!(
                 specs::rooms::keys::read::v0_2::Payload,
@@ -4383,6 +6521,59 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::rooms::keys::read::v0_3::Payload,
                 specs::rooms::keys::read::v0_3::Response,
+                json!({
+                    "purpose": "personalisation",
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:northwind-community",
+                    "keys": ["giXFLTGBdnnQJRoIsktuIg", "Hc7pY2wQe9tLmB4sVn1KxA", "q1Zr8mVbT0yWl3nK5xHc2A"]
+                }),
+                // The batch form: a record, a key the host does not hold, and one not come to.
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "results": [
+                        {
+                            "key": "giXFLTGBdnnQJRoIsktuIg",
+                            "version": 412,
+                            "status": "active",
+                            "updatedAt": "2026-01-01T00:00:00Z",
+                            "createdAt": "2025-12-31T09:14:02Z",
+                            "createdBy": "did:webvh:example.com:people:alice",
+                            "bodyStoredAt": "2025-12-31T09:14:02Z",
+                            "author": "did:webvh:example.com:people:alice",
+                            "plaintext": "eyJ0aXRsZSI6IlByaWNpbmcgaG9sZHMifQ",
+                            "verification": {
+                                "trace": "verified",
+                                "priorRoots": "agree",
+                                "anchor": "notChecked",
+                                "head": {
+                                    "dataCommitment": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR",
+                                    "recordCount": 118,
+                                    "headVersion": 412
+                                }
+                            }
+                        },
+                        {
+                            "key": "Hc7pY2wQe9tLmB4sVn1KxA",
+                            "error": {
+                                "code": "rooms/keys/read:hostRefused",
+                                "message": "room host refused: notFound",
+                                "retryable": false,
+                                "details": { "code": "notFound", "reason": "no such record" }
+                            }
+                        },
+                        {
+                            "key": "q1Zr8mVbT0yWl3nK5xHc2A",
+                            "error": { "code": "rooms/keys/read:notAttempted", "retryable": true }
+                        }
+                    ]
+                })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_KEYS_READ_0_4,
+            checked!(
+                specs::rooms::keys::read::v0_4::Payload,
+                specs::rooms::keys::read::v0_4::Response,
                 json!({
                     "purpose": "personalisation",
                     "roomId": "did:webvh:example.com:rooms:northwind",
@@ -4627,6 +6818,43 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_KEYS_ACT_0_13,
+            checked!(
+                specs::rooms::keys::act::v0_13::Payload,
+                specs::rooms::keys::act::v0_13::Response,
+                json!({
+                    "document": {
+                        "id": "urn:uuid:00000000-0000-4000-8000-0000000000a9",
+                        "type": "https://trusttasks.org/spec/rooms/watch/0.1#request",
+                        "issuer": "did:webvh:example.com:people:alice",
+                        "recipient": "did:web:rooms.example.com",
+                        "issuedAt": "2026-01-01T00:14:00Z",
+                        "payload": {
+                            "roomId": "did:webvh:example.com:rooms:northwind",
+                            "address": "did:webvh:example.com:people:alice-watches",
+                            "sinceVersion": 41
+                        }
+                    }
+                }),
+                json!({
+                    "principal": "did:webvh:example.com:people:alice",
+                    "document": {
+                        "id": "urn:uuid:00000000-0000-4000-8000-0000000000a9",
+                        "type": "https://trusttasks.org/spec/rooms/watch/0.1#request",
+                        "issuer": "did:webvh:example.com:people:alice",
+                        "recipient": "did:web:rooms.example.com",
+                        "issuedAt": "2026-01-01T00:14:00Z",
+                        "payload": {
+                            "roomId": "did:webvh:example.com:rooms:northwind",
+                            "address": "did:webvh:example.com:people:alice-watches",
+                            "sinceVersion": 41
+                        },
+                        "proof": { "type": "DataIntegrityProof" }
+                    }
+                })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_KEYS_LIST_0_2,
             checked!(
                 specs::rooms::keys::list::v0_2::Payload,
@@ -4676,6 +6904,32 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_KEYS_LIST_0_4,
+            checked!(
+                specs::rooms::keys::list::v0_4::Payload,
+                specs::rooms::keys::list::v0_4::Response,
+                json!({ "includePersonal": true }),
+                json!({
+                    "rooms": [
+                        {
+                            "roomId": "did:webvh:example.com:rooms:northwind",
+                            "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                            "epoch": 4,
+                            "earliestReadableEpoch": 1,
+                            "personal": {
+                                "label": "Northwind tender",
+                                "updatedAt": "2026-01-01T00:00:00Z"
+                            },
+                            "readMarker": {
+                                "version": 415,
+                                "createdAt": "2026-01-01T10:14:02Z"
+                            }
+                        }
+                    ]
+                })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1,
             checked!(
                 specs::rooms::keys::read_marker::set::v0_1::Payload,
@@ -4695,10 +6949,51 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2,
+            checked!(
+                specs::rooms::keys::read_marker::set::v0_2::Payload,
+                specs::rooms::keys::read_marker::set::v0_2::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "readMarker": { "version": 408, "createdAt": "2026-01-01T09:58:41Z" },
+                    "rewind": true
+                }),
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "readMarker": { "version": 408, "createdAt": "2026-01-01T09:58:41Z" },
+                    "moved": true
+                })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_KEYS_LABEL_0_1,
             checked!(
                 specs::rooms::keys::label::v0_1::Payload,
                 specs::rooms::keys::label::v0_1::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "label": "Northwind tender",
+                    "removeNotes": true
+                }),
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "personal": {
+                        "label": "Northwind tender",
+                        "updatedAt": "2026-01-01T00:00:00Z"
+                    },
+                    "changed": true
+                })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_KEYS_LABEL_0_2,
+            checked!(
+                specs::rooms::keys::label::v0_2::Payload,
+                specs::rooms::keys::label::v0_2::Response,
                 json!({
                     "roomId": "did:webvh:example.com:rooms:northwind",
                     "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
@@ -4745,10 +7040,62 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_KEYS_PROFILE_READ_0_2,
+            checked!(
+                specs::rooms::keys::profile::read::v0_2::Payload,
+                specs::rooms::keys::profile::read::v0_2::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:board",
+                    "host": "did:webvh:example.com:community"
+                }),
+                // Found one epoch down, below a rename by a member holding only `write`
+                // — what `resolve` answers when somebody tried.
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:board",
+                    "status": "found",
+                    "profile": { "name": "Board pack — 2027", "tags": ["board"], "emoji": "📋" },
+                    "author": "did:example:community",
+                    "issuedAt": "2026-10-15T09:30:02Z",
+                    "epoch": 4,
+                    "version": 87,
+                    "stale": true,
+                    "searched": { "fromEpoch": 5, "toEpoch": 4 },
+                    "rejected": [
+                        { "epoch": 5, "version": 93, "reason": "noAuthority", "author": "did:example:mallory" }
+                    ],
+                    "verification": { "trace": "verified", "priorRoots": "agree", "anchor": "notChecked" }
+                })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_KEYS_PROFILE_WRITE_0_1,
             checked!(
                 specs::rooms::keys::profile::write::v0_1::Payload,
                 specs::rooms::keys::profile::write::v0_1::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:community",
+                    "profile": {
+                        "name": "Northwind renewal",
+                        "description": "Everything for the 2027 Northwind contract renewal.",
+                        "tags": ["deal", "renewal"],
+                        "emoji": "🤝"
+                    }
+                }),
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "outcome": "written",
+                    "key": "Qm4c8XkR2pVt7sLw0aJbYg",
+                    "version": 214,
+                    "epoch": 6
+                })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_KEYS_PROFILE_WRITE_0_2,
+            checked!(
+                specs::rooms::keys::profile::write::v0_2::Payload,
+                specs::rooms::keys::profile::write::v0_2::Response,
                 json!({
                     "roomId": "did:webvh:example.com:rooms:northwind",
                     "host": "did:webvh:example.com:community",
@@ -4839,6 +7186,16 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_OWNER_GROUP_CREATE_0_2,
+            checked!(
+                specs::rooms::owner::group::create::v0_2::Payload,
+                specs::rooms::owner::group::create::v0_2::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "signingKeyId": "room-northwind-signing" }),
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind", "epoch": 1 })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_OWNER_GROUP_ADD_0_3,
             checked!(
                 specs::rooms::owner::group::add::v0_3::Payload,
@@ -4854,10 +7211,45 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_OWNER_GROUP_ADD_0_4,
+            checked!(
+                specs::rooms::owner::group::add::v0_4::Payload,
+                specs::rooms::owner::group::add::v0_4::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:northwind-community",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "keyPackage": "AAEAAgADAAQ" }),
+                // The response is 0.2's; what 0.3 adds is how an earlier removal is refused.
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "epoch": 2, "welcome": "AAEAAgADAAQ", "ratchetTree": "AAEAAgADAAQ" })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_OWNER_GROUP_REMOVE_0_4,
             checked!(
                 specs::rooms::owner::group::remove::v0_4::Payload,
                 specs::rooms::owner::group::remove::v0_4::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:northwind-community",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "signingKeyId": "room-northwind-signing",
+                    "until": "2027-01-01T00:00:00Z",
+                    "reason": "Left the deal team" }),
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "withdrawn": true,
+                    "revocation": { "sequence": 2,
+                        "digest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR" },
+                    "revokedAt": "2026-10-16T09:29:58Z",
+                    "epoch": 4 })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_OWNER_GROUP_REMOVE_0_5,
+            checked!(
+                specs::rooms::owner::group::remove::v0_5::Payload,
+                specs::rooms::owner::group::remove::v0_5::Response,
                 json!({ "roomId": "did:webvh:example.com:rooms:northwind",
                     "host": "did:webvh:example.com:northwind-community",
                     "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
@@ -4901,10 +7293,72 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_OWNER_REVOKE_0_2,
+            checked!(
+                specs::rooms::owner::revoke::v0_2::Payload,
+                specs::rooms::owner::revoke::v0_2::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "signingKeyId": "room-northwind-signing",
+                    "hosts": ["did:webvh:example.com:northwind-community"],
+                    "withdraw": [{ "kind": "subject",
+                        "subject": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK" }],
+                    "reason": "Left the deal team" }),
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "list": { "roomId": "did:webvh:example.com:rooms:northwind",
+                        "sequence": 1, "issuedAt": "2026-10-16T09:29:58Z",
+                        "entries": [{ "kind": "subject",
+                            "subject": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                            "revokedAt": "2026-10-16T09:29:58Z" }],
+                        "proof": { "type": "DataIntegrityProof" } },
+                    "head": { "sequence": 1,
+                        "digest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR" },
+                    "deliveries": [{ "host": "did:webvh:example.com:northwind-community",
+                        "outcome": "accepted",
+                        "head": { "sequence": 1,
+                            "digest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR" },
+                        "inForceAt": "2026-10-16T09:30:00Z" }] })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_OWNER_RETIRE_0_1,
+            checked!(
+                specs::rooms::owner::retire::v0_1::Payload,
+                specs::rooms::owner::retire::v0_1::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "signingKeyId": "room-northwind-signing",
+                    "hosts": ["did:webvh:example.com:northwind-community"],
+                    "reason": "The deal closed" }),
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "retiredAt": "2026-10-16T09:29:58Z",
+                    "list": { "roomId": "did:webvh:example.com:rooms:northwind",
+                        "sequence": 2, "issuedAt": "2026-10-16T09:29:58Z",
+                        "entries": [{ "kind": "room", "revokedAt": "2026-10-16T09:29:58Z" }],
+                        "proof": { "type": "DataIntegrityProof" } },
+                    "head": { "sequence": 2,
+                        "digest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR" },
+                    "deliveries": [{ "host": "did:webvh:example.com:northwind-community",
+                        "outcome": "unreachable" }],
+                    "deactivation": { "method": "webvh",
+                        "logEntry": "{\"versionId\":\"3-Qm\"}",
+                        "serverless": true, "published": false } })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_OWNER_GROUP_RENEW_0_2,
             checked!(
                 specs::rooms::owner::group::renew::v0_2::Payload,
                 specs::rooms::owner::group::renew::v0_2::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:northwind-community",
+                    "reason": "Quarterly renewal" }),
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind", "epoch": 5 })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_OWNER_GROUP_RENEW_0_3,
+            checked!(
+                specs::rooms::owner::group::renew::v0_3::Payload,
+                specs::rooms::owner::group::renew::v0_3::Response,
                 json!({ "roomId": "did:webvh:example.com:rooms:northwind",
                     "host": "did:webvh:example.com:northwind-community",
                     "reason": "Quarterly renewal" }),
@@ -5068,6 +7522,31 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 })
             ),
         ),
+        // 0.3: 0.2's request plus an earlier end and an opaque grant identifier; the
+        // response is 0.2's shape.
+        (
+            uris::TASK_ROOMS_KEYS_PRESENT_0_3,
+            checked!(
+                specs::rooms::keys::present::v0_3::Payload,
+                specs::rooms::keys::present::v0_3::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "action": "read",
+                    "validUntil": TS,
+                    "grantId": "6f1c2a9e-4b7d-4c1e-9a53-2f8d0b7e1c44"
+                }),
+                json!({
+                    "presentation": {
+                        "membership": "{\"id\":\"urn:uuid:vmc-1\"}",
+                        "authority": [
+                            "{\"id\":\"urn:uuid:vac-agent\"}",
+                            "{\"id\":\"urn:uuid:vac-member\"}"
+                        ]
+                    },
+                    "expiresAt": TS
+                })
+            ),
+        ),
     ];
 
     // ─── vta/did-templates ────────────────────────────────────────
@@ -5107,6 +7586,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 // v1: the keys are the implicit Ed25519/X25519 pair. See
                 // `DidTemplate::key_slots`, which is what reads this.
                 keys: None,
+                key_roles: None,
                 document: json!({
                     "id": "{DID}",
                     "service": [{
@@ -5166,6 +7646,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         },
                     ),
                 ])),
+                key_roles: None,
                 document: json!({
                     "id": "{DID}",
                     "verificationMethod": [
@@ -5372,6 +7853,1540 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 ),
             ),
         ]);
+
+        // ── 3.2: a key-role template (`schemaVersion` 3) ──
+        //
+        // The witnesses carry the built-in `vtc-key-roles`: a `keyRoles`
+        // layout, no `keys`, no key member in the document. A 3.1 witness
+        // cannot carry it (3.1 caps `schemaVersion` at 2), which is the point.
+        fn record_v3() -> DidTemplateRecord {
+            DidTemplateRecord {
+                template: vta_sdk::did_templates::load_embedded("vtc-key-roles").unwrap(),
+                scope: Scope::Context {
+                    context_id: CTX.into(),
+                },
+                created_at: EPOCH,
+                updated_at: EPOCH,
+                created_by: "did:key:z6MkAdmin".into(),
+            }
+        }
+        t.extend([
+            (
+                uris::TASK_DID_TEMPLATES_LIST_3_2,
+                checked!(
+                    specs::vta::did_templates::list::v3_2::Payload,
+                    specs::vta::did_templates::list::v3_2::Response,
+                    to_v(tpl::list::ListDidTemplatesBody {
+                        context_id: Some(CTX.into()),
+                    }),
+                    to_v(tpl::list::ListDidTemplatesResultBody {
+                        templates: vec![record_v2(), record_v3()],
+                    })
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_CREATE_3_2,
+                checked!(
+                    specs::vta::did_templates::create::v3_2::Payload,
+                    specs::vta::did_templates::create::v3_2::Response,
+                    to_v(tpl::create::CreateDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        template: record_v3().template,
+                    }),
+                    to_v(record_v3())
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_GET_3_2,
+                checked!(
+                    specs::vta::did_templates::get::v3_2::Payload,
+                    specs::vta::did_templates::get::v3_2::Response,
+                    to_v(tpl::get::GetDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        name: "vtc-key-roles".into(),
+                    }),
+                    to_v(record_v3())
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_UPDATE_3_2,
+                checked!(
+                    specs::vta::did_templates::update::v3_2::Payload,
+                    specs::vta::did_templates::update::v3_2::Response,
+                    to_v(tpl::update::UpdateDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        name: "vtc-key-roles".into(),
+                        template: record_v3().template,
+                    }),
+                    to_v(record_v3())
+                ),
+            ),
+        ]);
+
+        // ── 3.3: `vta/_shared/0.11`, whose template algorithms list `mldsa87` ──
+        fn record_v3_pq() -> DidTemplateRecord {
+            let mut record = record_v3();
+            record.template.name = "vtc-pq-key-roles".into();
+            let layouts = record.template.key_roles.as_mut().unwrap();
+            layouts[0] =
+                serde_json::from_value(json!({ "role": "attestation", "algorithms": ["mldsa87"] }))
+                    .unwrap();
+            record
+        }
+        t.extend([
+            (
+                uris::TASK_DID_TEMPLATES_LIST_3_3,
+                checked!(
+                    specs::vta::did_templates::list::v3_3::Payload,
+                    specs::vta::did_templates::list::v3_3::Response,
+                    to_v(tpl::list::ListDidTemplatesBody {
+                        context_id: Some(CTX.into()),
+                    }),
+                    to_v(tpl::list::ListDidTemplatesResultBody {
+                        templates: vec![record_v2(), record_v3(), record_v3_pq()],
+                    })
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_CREATE_3_3,
+                checked!(
+                    specs::vta::did_templates::create::v3_3::Payload,
+                    specs::vta::did_templates::create::v3_3::Response,
+                    to_v(tpl::create::CreateDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        template: record_v3_pq().template,
+                    }),
+                    to_v(record_v3_pq())
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_GET_3_3,
+                checked!(
+                    specs::vta::did_templates::get::v3_3::Payload,
+                    specs::vta::did_templates::get::v3_3::Response,
+                    to_v(tpl::get::GetDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        name: "vtc-pq-key-roles".into(),
+                    }),
+                    to_v(record_v3_pq())
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_UPDATE_3_3,
+                checked!(
+                    specs::vta::did_templates::update::v3_3::Payload,
+                    specs::vta::did_templates::update::v3_3::Response,
+                    to_v(tpl::update::UpdateDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        name: "vtc-pq-key-roles".into(),
+                        template: record_v3_pq().template,
+                    }),
+                    to_v(record_v3_pq())
+                ),
+            ),
+        ]);
+
+        // ── 3.4: `vta/_shared/0.12`, whose template algorithms list `mlkem1024` ──
+        fn record_v3_pq_kem() -> DidTemplateRecord {
+            let mut record = record_v3_pq();
+            record.template.name = "vtc-pq-kem-key-roles".into();
+            let layouts = record.template.key_roles.as_mut().unwrap();
+            layouts[2] = serde_json::from_value(
+                json!({ "role": "messaging", "algorithms": ["x25519", "mlkem1024"] }),
+            )
+            .unwrap();
+            record
+        }
+        t.extend([
+            (
+                uris::TASK_DID_TEMPLATES_LIST_3_4,
+                checked!(
+                    specs::vta::did_templates::list::v3_4::Payload,
+                    specs::vta::did_templates::list::v3_4::Response,
+                    to_v(tpl::list::ListDidTemplatesBody {
+                        context_id: Some(CTX.into()),
+                    }),
+                    to_v(tpl::list::ListDidTemplatesResultBody {
+                        templates: vec![record_v2(), record_v3(), record_v3_pq_kem()],
+                    })
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_CREATE_3_4,
+                checked!(
+                    specs::vta::did_templates::create::v3_4::Payload,
+                    specs::vta::did_templates::create::v3_4::Response,
+                    to_v(tpl::create::CreateDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        template: record_v3_pq_kem().template,
+                    }),
+                    to_v(record_v3_pq_kem())
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_GET_3_4,
+                checked!(
+                    specs::vta::did_templates::get::v3_4::Payload,
+                    specs::vta::did_templates::get::v3_4::Response,
+                    to_v(tpl::get::GetDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        name: "vtc-pq-kem-key-roles".into(),
+                    }),
+                    to_v(record_v3_pq_kem())
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_UPDATE_3_4,
+                checked!(
+                    specs::vta::did_templates::update::v3_4::Payload,
+                    specs::vta::did_templates::update::v3_4::Response,
+                    to_v(tpl::update::UpdateDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        name: "vtc-pq-kem-key-roles".into(),
+                        template: record_v3_pq_kem().template,
+                    }),
+                    to_v(record_v3_pq_kem())
+                ),
+            ),
+        ]);
+    }
+
+    // ─── vta/dids/create/1.2: a key-role identity (key-roles step 7) ─
+    //
+    // The applied response, in the shape `operations::did_webvh::key_roles`
+    // builds it; `trust_tasks::dids_create` tests parse the live preview and
+    // applied responses into the same generated type.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        fn custody(never_exportable: bool, key_id: &str) -> Value {
+            json!({
+                "exportable": false,
+                "neverExportable": never_exportable,
+                "inBackups": true,
+                "protection": "software",
+                "origin": "derived",
+                "keyId": key_id,
+            })
+        }
+        t.push((
+            uris::TASK_VTA_DIDS_CREATE_1_2,
+            checked!(
+                specs::vta::dids::create::v1_2::Payload,
+                specs::vta::dids::create::v1_2::Response,
+                json!({
+                    "contextId": "vtc-example",
+                    "method": "webvh",
+                    "template": "vtc-key-roles",
+                    "templateVars": { "URL": "https://vtc.example" },
+                    "assuranceLevel": 2,
+                    "methodParameters": { "serverId": "host-1" },
+                    "previewId": "pv_0123456789abcdef0123456789abcdef",
+                }),
+                json!({
+                    "did": DID,
+                    "outcome": "applied",
+                    "method": "webvh",
+                    "contextId": "vtc-example",
+                    "assuranceLevel": 2,
+                    "newVersionId": "1-QmEntry",
+                    "publication": { "selfPublish": false },
+                    "keys": [
+                        {
+                            "role": "attestation",
+                            "keyType": "ed25519",
+                            "state": "active",
+                            "publicKeyMultibase": "z6MkAttestation",
+                            "verificationMethod": format!("{DID}#z6MkAttestation"),
+                            "relationships": ["assertionMethod"],
+                            "custody": custody(true, &format!("{DID}#z6MkAttestation")),
+                        },
+                        {
+                            "role": "messaging",
+                            "keyType": "x25519",
+                            "state": "active",
+                            "publicKeyMultibase": "z6LSMessaging",
+                            "verificationMethod": format!("{DID}#z6LSMessaging"),
+                            "relationships": ["keyAgreement"],
+                            "custody": custody(false, &format!("{DID}#z6LSMessaging")),
+                        },
+                        {
+                            "role": "update",
+                            "keyType": "ed25519",
+                            "state": "active",
+                            "updateKeyClass": "routine",
+                            "publicKeyMultibase": "z6MkUpdate",
+                            "custody": custody(true, &format!("{DID}#z6MkUpdate")),
+                        },
+                        {
+                            "role": "update",
+                            "keyType": "ed25519",
+                            "state": "committed",
+                            "updateKeyClass": "routine",
+                            "commitment": "QmSuccessorHash",
+                            "custody": custody(true, &format!("{DID}#z6MkSuccessor")),
+                        },
+                    ],
+                })
+            ),
+        ));
+        // 1.3 (`vta/dids/_shared/0.3`, CONVENTIONS §2.2): the attestation key
+        // may be ML-DSA-87; 1.4 (`_shared/0.4`): messaging may add ML-KEM-1024.
+        t.push((
+            uris::TASK_VTA_DIDS_CREATE_1_3,
+            checked!(
+                specs::vta::dids::create::v1_3::Payload,
+                specs::vta::dids::create::v1_3::Response,
+                json!({
+                    "contextId": "vtc-example",
+                    "method": "webvh",
+                    "template": "vtc-pq-key-roles",
+                    "templateVars": { "URL": "https://vtc.example" },
+                    "assuranceLevel": 2,
+                    "methodParameters": { "serverId": "host-1" },
+                    "previewId": "pv_0123456789abcdef0123456789abcdef",
+                }),
+                json!({
+                    "did": DID,
+                    "outcome": "applied",
+                    "method": "webvh",
+                    "contextId": "vtc-example",
+                    "assuranceLevel": 2,
+                    "newVersionId": "1-QmEntry",
+                    "publication": { "selfPublish": false },
+                    "keys": [
+                        {
+                            "role": "attestation",
+                            "keyType": "mldsa87",
+                            "state": "active",
+                            "publicKeyMultibase": "z6MkAttestation",
+                            "verificationMethod": format!("{DID}#z6MkAttestation"),
+                            "relationships": ["assertionMethod"],
+                            "custody": custody(true, &format!("{DID}#z6MkAttestation")),
+                        },
+                        {
+                            "role": "messaging",
+                            "keyType": "x25519",
+                            "state": "active",
+                            "publicKeyMultibase": "z6LSMessaging",
+                            "verificationMethod": format!("{DID}#z6LSMessaging"),
+                            "relationships": ["keyAgreement"],
+                            "custody": custody(false, &format!("{DID}#z6LSMessaging")),
+                        },
+                        {
+                            "role": "update",
+                            "keyType": "ed25519",
+                            "state": "active",
+                            "updateKeyClass": "routine",
+                            "publicKeyMultibase": "z6MkUpdate",
+                            "custody": custody(true, &format!("{DID}#z6MkUpdate")),
+                        },
+                        {
+                            "role": "update",
+                            "keyType": "ed25519",
+                            "state": "committed",
+                            "updateKeyClass": "routine",
+                            "commitment": "QmSuccessorHash",
+                            "custody": custody(true, &format!("{DID}#z6MkSuccessor")),
+                        },
+                    ],
+                })
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_CREATE_1_4,
+            checked!(
+                specs::vta::dids::create::v1_4::Payload,
+                specs::vta::dids::create::v1_4::Response,
+                json!({
+                    "contextId": "vtc-example",
+                    "method": "webvh",
+                    "template": "vtc-pq-kem-key-roles",
+                    "templateVars": { "URL": "https://vtc.example" },
+                    "assuranceLevel": 2,
+                    "methodParameters": { "serverId": "host-1" },
+                    "previewId": "pv_0123456789abcdef0123456789abcdef",
+                }),
+                json!({
+                    "did": DID,
+                    "outcome": "applied",
+                    "method": "webvh",
+                    "contextId": "vtc-example",
+                    "assuranceLevel": 2,
+                    "newVersionId": "1-QmEntry",
+                    "publication": { "selfPublish": false },
+                    "keys": [
+                        {
+                            "role": "attestation",
+                            "keyType": "mldsa87",
+                            "state": "active",
+                            "publicKeyMultibase": "z6MkAttestation",
+                            "verificationMethod": format!("{DID}#z6MkAttestation"),
+                            "relationships": ["assertionMethod"],
+                            "custody": custody(true, &format!("{DID}#z6MkAttestation")),
+                        },
+                        {
+                            "role": "messaging",
+                            "keyType": "x25519",
+                            "state": "active",
+                            "publicKeyMultibase": "z6LSMessaging",
+                            "verificationMethod": format!("{DID}#z6LSMessaging"),
+                            "relationships": ["keyAgreement"],
+                            "custody": custody(false, &format!("{DID}#z6LSMessaging")),
+                        },
+                        {
+                            "role": "messaging",
+                            "keyType": "mlkem1024",
+                            "state": "active",
+                            "publicKeyMultibase": "z2FkMessaging",
+                            "verificationMethod": format!("{DID}#z2FkMessaging"),
+                            "relationships": ["keyAgreement"],
+                            "custody": custody(false, &format!("{DID}#z2FkMessaging")),
+                        },
+                        {
+                            "role": "update",
+                            "keyType": "ed25519",
+                            "state": "active",
+                            "updateKeyClass": "routine",
+                            "publicKeyMultibase": "z6MkUpdate",
+                            "custody": custody(true, &format!("{DID}#z6MkUpdate")),
+                        },
+                        {
+                            "role": "update",
+                            "keyType": "ed25519",
+                            "state": "committed",
+                            "updateKeyClass": "routine",
+                            "commitment": "QmSuccessorHash",
+                            "custody": custody(true, &format!("{DID}#z6MkSuccessor")),
+                        },
+                    ],
+                })
+            ),
+        ));
+    }
+
+    // ─── vta/dids/keys/list/1.1: a key-role identity's keys (step 8) ─
+    //
+    // The custody projection, in the shape
+    // `operations::did_webvh::key_roles_list` builds it; the
+    // `trust_tasks::dids_keys` tests parse the live public and custody
+    // projections into the same generated type.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        let custody = |key_id: &str, never: bool| {
+            json!({
+                "keyId": key_id,
+                "origin": "derived",
+                "exportable": false,
+                "neverExportable": never,
+                "inBackups": true,
+                "protection": "software",
+            })
+        };
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_LIST_1_1,
+            checked!(
+                specs::vta::dids::keys::list::v1_1::Payload,
+                specs::vta::dids::keys::list::v1_1::Response,
+                json!({ "did": DID, "roles": ["attestation", "update"], "includeHistory": true }),
+                json!({
+                    "did": DID,
+                    "method": "webvh",
+                    "versionId": "1-QmEntry",
+                    "projection": "custody",
+                    "assuranceLevel": 2,
+                    "roles": [
+                        {
+                            "role": "attestation",
+                            "relationships": ["assertionMethod"],
+                            "keys": [{
+                                "verificationMethod": format!("{DID}#z6MkAttestation"),
+                                "role": "attestation",
+                                "relationships": ["assertionMethod"],
+                                "keyType": "mldsa87",
+                                "publicKeyMultibase": "z6MkAttestation",
+                                "state": "active",
+                                "publishedInVersionId": "1-QmEntry",
+                                "label": "attestation",
+                                "custody": custody(&format!("{DID}#z6MkAttestation"), true),
+                            }],
+                        },
+                        {
+                            "role": "update",
+                            "relationships": [],
+                            "recoveryCommitted": false,
+                            "keys": [
+                                {
+                                    "role": "update",
+                                    "relationships": [],
+                                    "keyType": "ed25519",
+                                    "publicKeyMultibase": "z6MkUpdate",
+                                    "state": "active",
+                                    "publishedInVersionId": "1-QmEntry",
+                                    "updateKeyClass": "routine",
+                                    "custody": custody(&format!("{DID}#z6MkUpdate"), true),
+                                },
+                                {
+                                    "role": "update",
+                                    "relationships": [],
+                                    "keyType": "ed25519",
+                                    "commitment": "QmSuccessorHash",
+                                    "state": "committed",
+                                    "publishedInVersionId": "1-QmEntry",
+                                    "updateKeyClass": "routine",
+                                    "custody": custody(&format!("{DID}#z6MkSuccessor"), true),
+                                },
+                            ],
+                        },
+                    ],
+                    "rotations": [],
+                })
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_ATTEST_0_1,
+            checked!(
+                specs::vta::dids::attest::v0_1::Payload,
+                specs::vta::dids::attest::v0_1::Response,
+                json!({
+                    "did": DID,
+                    "kind": "credential",
+                    "document": {
+                        "@context": ["https://www.w3.org/ns/credentials/v2"],
+                        "type": ["VerifiableCredential"],
+                        "issuer": DID,
+                        "credentialSubject": { "id": "did:key:z6MkHolder" },
+                    },
+                }),
+                json!({
+                    "did": DID,
+                    "kind": "credential",
+                    "document": {
+                        "@context": ["https://www.w3.org/ns/credentials/v2"],
+                        "type": ["VerifiableCredential"],
+                        "issuer": DID,
+                        "credentialSubject": { "id": "did:key:z6MkHolder" },
+                        "proof": {
+                            "type": "DataIntegrityProof",
+                            "cryptosuite": "eddsa-jcs-2022",
+                            "proofPurpose": "assertionMethod",
+                            "verificationMethod": format!("{DID}#attest-0"),
+                            "created": "2026-12-15T09:00:00Z",
+                            "proofValue": "z3xyz",
+                        },
+                    },
+                    "proofs": [{
+                        "verificationMethod": format!("{DID}#attest-0"),
+                        "cryptosuite": "eddsa-jcs-2022",
+                    }],
+                    "created": "2026-12-15T09:00:00Z",
+                })
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_LIST_1_2,
+            checked!(
+                specs::vta::dids::keys::list::v1_2::Payload,
+                specs::vta::dids::keys::list::v1_2::Response,
+                json!({ "did": DID, "roles": ["attestation", "update"], "includeHistory": true }),
+                json!({
+                    "did": DID,
+                    "method": "webvh",
+                    "versionId": "1-QmEntry",
+                    "projection": "custody",
+                    "assuranceLevel": 2,
+                    "roles": [
+                        {
+                            "role": "attestation",
+                            "relationships": ["assertionMethod"],
+                            "keys": [{
+                                "verificationMethod": format!("{DID}#z6MkAttestation"),
+                                "role": "attestation",
+                                "relationships": ["assertionMethod"],
+                                "keyType": "mldsa87",
+                                "publicKeyMultibase": "z6MkAttestation",
+                                "state": "active",
+                                "publishedInVersionId": "1-QmEntry",
+                                "label": "attestation",
+                                "custody": custody(&format!("{DID}#z6MkAttestation"), true),
+                            }],
+                        },
+                        {
+                            "role": "update",
+                            "relationships": [],
+                            "recoveryCommitted": false,
+                            "keys": [
+                                {
+                                    "role": "update",
+                                    "relationships": [],
+                                    "keyType": "ed25519",
+                                    "publicKeyMultibase": "z6MkUpdate",
+                                    "state": "active",
+                                    "publishedInVersionId": "1-QmEntry",
+                                    "updateKeyClass": "routine",
+                                    "custody": custody(&format!("{DID}#z6MkUpdate"), true),
+                                },
+                                {
+                                    "role": "update",
+                                    "relationships": [],
+                                    "keyType": "ed25519",
+                                    "commitment": "QmSuccessorHash",
+                                    "state": "committed",
+                                    "publishedInVersionId": "1-QmEntry",
+                                    "updateKeyClass": "routine",
+                                    "custody": custody(&format!("{DID}#z6MkSuccessor"), true),
+                                },
+                            ],
+                        },
+                    ],
+                    "rotations": [],
+                })
+            ),
+        ));
+    }
+
+    // ─── vta/dids/update/1.1 and 1.2: a key-role identity's non-key
+    // members (step 8b) ─
+    //
+    // The preview and the applied response, in the shapes
+    // `operations::did_webvh::key_roles_update` builds them; the
+    // `trust_tasks::dids_update` tests parse the live ones into the same
+    // generated types on the way out.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        let request = json!({
+            "did": DID,
+            "document": {
+                "@context": ["https://www.w3.org/ns/did/v1"],
+                "id": DID,
+                "service": [{
+                    "id": format!("{DID}#site"),
+                    "type": "LinkedDomains",
+                    "serviceEndpoint": "https://vtc.example/",
+                }],
+            },
+            "methodParameters": { "ttlSeconds": 300 },
+            "expectedVersionId": "1-QmEntry",
+            "reason": "add the community site",
+        });
+        let preview = json!({
+            "did": DID,
+            "outcome": "preview",
+            "preview": {
+                "previewId": "pv_0123456789abcdef0123456789abcdef",
+                "method": "webvh",
+                "expiresAt": "2026-12-11T12:15:00Z",
+                "baseVersionId": "1-QmEntry",
+                "assuranceLevel": 2,
+                "changes": [
+                    {
+                        "op": "rotateUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkCommitted",
+                    },
+                    {
+                        "op": "commitUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "commitment": "QmSuccessorHash",
+                    },
+                ],
+                "document": { "id": DID },
+                "updateKeyRotates": true,
+                "warnings": ["noWitnesses", "roleKeysInBackups"],
+            },
+        });
+        let applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "2-QmEntry",
+            "publication": { "selfPublish": false },
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_UPDATE_1_1,
+            checked!(
+                specs::vta::dids::update::v1_1::Payload,
+                specs::vta::dids::update::v1_1::Response,
+                request.clone(),
+                preview.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_UPDATE_1_2,
+            checked!(
+                specs::vta::dids::update::v1_2::Payload,
+                specs::vta::dids::update::v1_2::Response,
+                request.clone(),
+                applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_UPDATE_1_3,
+            checked!(
+                specs::vta::dids::update::v1_3::Payload,
+                specs::vta::dids::update::v1_3::Response,
+                request,
+                applied
+            ),
+        ));
+    }
+
+    // ─── vta/dids/keys/add/1.1 – 1.3: a key joins a role (step 8c) ─
+    //
+    // The preview and the applied response, in the shapes
+    // `operations::did_webvh::key_roles_add` builds them; the
+    // `trust_tasks::dids_keys_add` tests parse the live ones into the same
+    // generated types on the way out.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        let request = json!({
+            "did": DID,
+            "role": "attestation",
+            "keyType": "mldsa44",
+            "label": "post-quantum seal",
+            "expectedVersionId": "1-QmEntry",
+            "reason": "post-quantum attestation proofs beside Ed25519",
+        });
+        let custody = json!({
+            "exportable": false,
+            "neverExportable": true,
+            "inBackups": true,
+            "protection": "software",
+            "origin": "derived",
+        });
+        let preview = json!({
+            "did": DID,
+            "outcome": "preview",
+            "preview": {
+                "previewId": "pv_0123456789abcdef0123456789abcdef",
+                "method": "webvh",
+                "expiresAt": "2026-12-11T12:15:00Z",
+                "baseVersionId": "1-QmEntry",
+                "assuranceLevel": 2,
+                "changes": [
+                    {
+                        "op": "addKey",
+                        "role": "attestation",
+                        "keyType": "mldsa44",
+                        "publicKeyMultibase": "z2SyPq",
+                        "verificationMethod": format!("{DID}#zQmPq"),
+                        "relationships": ["assertionMethod"],
+                    },
+                    {
+                        "op": "rotateUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkCommitted",
+                    },
+                    {
+                        "op": "commitUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "commitment": "QmSuccessorHash",
+                    },
+                ],
+                "document": { "id": DID },
+                "updateKeyRotates": true,
+                "warnings": ["noWitnesses", "roleKeysInBackups"],
+            },
+            "keys": [
+                {
+                    "role": "attestation",
+                    "keyType": "mldsa44",
+                    "state": "pending",
+                    "publicKeyMultibase": "z2SyPq",
+                    "verificationMethod": format!("{DID}#zQmPq"),
+                    "relationships": ["assertionMethod"],
+                    "custody": custody.clone(),
+                },
+                {
+                    "role": "update",
+                    "keyType": "ed25519",
+                    "state": "committed",
+                    "commitment": "QmSuccessorHash",
+                    "updateKeyClass": "routine",
+                    "custody": custody,
+                },
+            ],
+        });
+        let applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "2-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "attestation",
+                "keyType": "mldsa44",
+                "state": "active",
+                "publicKeyMultibase": "z2SyPq",
+                "verificationMethod": format!("{DID}#zQmPq"),
+                "relationships": ["assertionMethod"],
+                "publishedInVersionId": "2-QmEntry",
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ADD_1_1,
+            checked!(
+                specs::vta::dids::keys::add::v1_1::Payload,
+                specs::vta::dids::keys::add::v1_1::Response,
+                request.clone(),
+                preview
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ADD_1_2,
+            checked!(
+                specs::vta::dids::keys::add::v1_2::Payload,
+                specs::vta::dids::keys::add::v1_2::Response,
+                request.clone(),
+                applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ADD_1_3,
+            checked!(
+                specs::vta::dids::keys::add::v1_3::Payload,
+                specs::vta::dids::keys::add::v1_3::Response,
+                request.clone(),
+                applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ADD_1_4,
+            checked!(
+                specs::vta::dids::keys::add::v1_4::Payload,
+                specs::vta::dids::keys::add::v1_4::Response,
+                request,
+                applied
+            ),
+        ));
+    }
+
+    // ─── vta/dids over vta/dids/_shared/0.5: cryptographic posture ──
+    //
+    // `vta/dids/create/1.5` (1.4 with `posture`) and `vta/dids/posture/set/1.0`,
+    // in the shapes `operations::did_webvh::key_roles` and `key_roles_posture`
+    // build them (CONVENTIONS §21).
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        t.push((
+            uris::TASK_VTA_DIDS_CREATE_1_5,
+            checked!(
+                specs::vta::dids::create::v1_5::Payload,
+                specs::vta::dids::create::v1_5::Response,
+                json!({
+                    "contextId": "vtc-example",
+                    "method": "webvh",
+                    "template": "vta-key-roles",
+                    "templateVars": { "URL": "https://vtc.example" },
+                    "assuranceLevel": 2,
+                    "posture": "hybrid",
+                    "methodParameters": { "serverId": "host-1" },
+                    "previewId": "pv_0123456789abcdef0123456789abcdef",
+                }),
+                json!({
+                    "did": DID,
+                    "outcome": "applied",
+                    "method": "webvh",
+                    "contextId": "vtc-example",
+                    "assuranceLevel": 2,
+                    "newVersionId": "1-QmEntry",
+                    "publication": { "selfPublish": false },
+                    "keys": [{
+                        "role": "messaging",
+                        "keyType": "mlkem1024",
+                        "state": "active",
+                        "publicKeyMultibase": "z2SyKem",
+                        "verificationMethod": format!("{DID}#zQmKem"),
+                        "relationships": ["keyAgreement"],
+                        "publishedInVersionId": "1-QmEntry",
+                    }],
+                })
+            ),
+        ));
+        let request = json!({
+            "did": DID,
+            "posture": "hybrid",
+            "attestationKeyType": "mldsa44",
+            "expectedVersionId": "2-QmEntry",
+            "previewId": "pv_0123456789abcdef0123456789abcdef",
+        });
+        let preview = json!({
+            "did": DID,
+            "posture": "classical",
+            "outcome": "preview",
+            "preview": {
+                "previewId": "pv_0123456789abcdef0123456789abcdef",
+                "method": "webvh",
+                "expiresAt": "2026-12-16T12:00:00Z",
+                "baseVersionId": "2-QmEntry",
+                "assuranceLevel": 2,
+                "changes": [
+                    {
+                        "op": "addKey",
+                        "role": "messaging",
+                        "keyType": "mlkem1024",
+                        "publicKeyMultibase": "z2SyKem",
+                        "verificationMethod": format!("{DID}#zQmKem"),
+                        "relationships": ["keyAgreement"],
+                    },
+                    {
+                        "op": "setServiceAccept",
+                        "role": "messaging",
+                        "service": "#didcomm",
+                        "accept": ["didcomm/v2", "didcomm/v2;env=pq-hybrid"],
+                    },
+                    {
+                        "op": "rotateUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkCommitted",
+                    },
+                    {
+                        "op": "commitUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "commitment": "QmSuccessorHash",
+                    },
+                ],
+                "document": { "id": DID },
+                "updateKeyRotates": true,
+                "warnings": ["noWitnesses", "roleKeysInBackups", "cachedDocumentsSendClassical"],
+            },
+            "keys": [{
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "pending",
+                "publicKeyMultibase": "z2SyKem",
+                "verificationMethod": format!("{DID}#zQmKem"),
+                "relationships": ["keyAgreement"],
+            }],
+        });
+        // The applied answer is parsed into the same generated type by the
+        // handler on the way out (`dids_posture_tests`).
+        t.push((
+            uris::TASK_VTA_DIDS_POSTURE_SET_1_0,
+            checked!(
+                specs::vta::dids::posture::set::v1_0::Payload,
+                specs::vta::dids::posture::set::v1_0::Response,
+                request.clone(),
+                preview.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_POSTURE_SET_1_1,
+            checked!(
+                specs::vta::dids::posture::set::v1_1::Payload,
+                specs::vta::dids::posture::set::v1_1::Response,
+                request,
+                preview
+            ),
+        ));
+    }
+
+    // ─── vta/dids/keys/rotate/1.1 and 1.2: a role rotated (step 9) ─
+    //
+    // The applied responses — the `update` authority moved (1.1) and an
+    // `operational` successor staged (1.2) — in the shapes
+    // `operations::did_webvh::key_roles_rotate` builds them; the
+    // `trust_tasks::dids_keys_rotate` tests parse the live previews and
+    // responses into the same generated types on the way out.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        let request = json!({
+            "did": DID,
+            "role": "operational",
+            "replace": [format!("{DID}#z6MkOld")],
+            "activatesAt": "2026-12-14T12:00:00Z",
+            "overlapUntil": "2026-12-15T12:00:00Z",
+            "label": "operational, December",
+            "expectedVersionId": "2-QmEntry",
+            "reason": "routine rotation",
+        });
+        let custody = json!({
+            "exportable": false,
+            "neverExportable": false,
+            "inBackups": true,
+            "protection": "software",
+            "origin": "derived",
+            "keyId": format!("{DID}#z6MkNew"),
+        });
+        let applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "3-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "operational",
+                "keyType": "ed25519",
+                "state": "staged",
+                "activatesAt": "2026-12-14T12:00:00Z",
+                "publicKeyMultibase": "z6MkNew",
+                "verificationMethod": format!("{DID}#z6MkNew"),
+                "relationships": ["authentication"],
+                "publishedInVersionId": "3-QmEntry",
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "custody": custody,
+            }],
+            "rotation": {
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "role": "operational",
+                "kind": "planned",
+                "state": "staged",
+                "startedInVersionId": "3-QmEntry",
+                "cacheHorizonAt": "2026-12-13T12:00:00Z",
+                "activatesAt": "2026-12-14T12:00:00Z",
+                "overlapUntil": "2026-12-15T12:00:00Z",
+                "autoRetire": true,
+                "predecessors": [format!("{DID}#z6MkOld")],
+                "successors": [format!("{DID}#z6MkNew")],
+                "initiatedBy": "did:key:z6MkAdmin",
+                "reason": "routine rotation",
+            },
+        });
+        let update_request =
+            json!({ "did": DID, "role": "update", "expectedVersionId": "2-QmEntry" });
+        let update_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "3-QmEntry",
+            "publication": { "selfPublish": true, "artifacts": [] },
+            "keys": [{
+                "role": "update",
+                "keyType": "ed25519",
+                "state": "active",
+                "updateKeyClass": "routine",
+                "publicKeyMultibase": "z6MkCommitted",
+                "publishedInVersionId": "3-QmEntry",
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+            }],
+            "rotation": {
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "role": "update",
+                "kind": "planned",
+                "state": "completed",
+                "startedInVersionId": "3-QmEntry",
+                "endedInVersionId": "3-QmEntry",
+                "predecessors": ["z6MkPrevious"],
+                "successors": ["z6MkCommitted"],
+                "initiatedBy": "did:key:z6MkAdmin",
+            },
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ROTATE_1_1,
+            checked!(
+                specs::vta::dids::keys::rotate::v1_1::Payload,
+                specs::vta::dids::keys::rotate::v1_1::Response,
+                update_request,
+                update_applied
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ROTATE_1_2,
+            checked!(
+                specs::vta::dids::keys::rotate::v1_2::Payload,
+                specs::vta::dids::keys::rotate::v1_2::Response,
+                request.clone(),
+                applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ROTATE_1_3,
+            checked!(
+                specs::vta::dids::keys::rotate::v1_3::Payload,
+                specs::vta::dids::keys::rotate::v1_3::Response,
+                request,
+                applied
+            ),
+        ));
+    }
+
+    // ─── vta/dids/keys/retire/1.1 and 1.2: a key retired (step 10) ─
+    //
+    // The applied responses — a plain retirement (1.1) and a rotation completed
+    // by retiring its predecessor (1.2) — in the shapes
+    // `operations::did_webvh::key_roles_retire` builds them; the
+    // `trust_tasks::dids_keys_retire` tests parse the live previews and
+    // responses into the same generated types on the way out.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        let custody = |key: &str| {
+            json!({
+                "exportable": false,
+                "neverExportable": true,
+                "inBackups": true,
+                "protection": "software",
+                "origin": "derived",
+                "keyId": format!("{DID}#{key}"),
+            })
+        };
+        // No `destroyed`: a level-2 key is derived and is not destroyed.
+        let retired = custody("z6MkOld");
+        let request = json!({
+            "did": DID,
+            "verificationMethod": format!("{DID}#z6MkOld"),
+            "role": "attestation",
+            "rotationId": "pv_0123456789abcdef0123456789abcdef",
+            "expectedVersionId": "3-QmEntry",
+            "reason": "rotation complete",
+        });
+        let applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "attestation",
+                "keyType": "ed25519",
+                "state": "retired",
+                "publicKeyMultibase": "z6MkOld",
+                "verificationMethod": format!("{DID}#z6MkOld"),
+                "relationships": [],
+                "removedInVersionId": "4-QmEntry",
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "custody": retired,
+            }, {
+                "role": "attestation",
+                "keyType": "ed25519",
+                "state": "active",
+                "publicKeyMultibase": "z6MkNew",
+                "verificationMethod": format!("{DID}#z6MkNew"),
+                "relationships": ["assertionMethod"],
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "custody": custody("z6MkNew"),
+            }],
+            "rotation": {
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "role": "attestation",
+                "kind": "planned",
+                "state": "completed",
+                "startedInVersionId": "3-QmEntry",
+                "endedInVersionId": "4-QmEntry",
+                "endedAt": "2026-12-16T12:00:00Z",
+                "cacheHorizonAt": "2026-12-14T12:00:00Z",
+                "activatesAt": "2026-12-14T12:00:00Z",
+                "overlapUntil": "2026-12-15T12:00:00Z",
+                "autoRetire": true,
+                "predecessors": [format!("{DID}#z6MkOld")],
+                "successors": [format!("{DID}#z6MkNew")],
+                "initiatedBy": "did:key:z6MkAdmin",
+                "reason": "rotation complete",
+            },
+        });
+        let plain_request = json!({
+            "did": DID,
+            "verificationMethod": format!("{DID}#z6MkAdded"),
+        });
+        let plain_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": true, "artifacts": [] },
+            "keys": [{
+                "role": "operational",
+                "keyType": "ed25519",
+                "state": "retired",
+                "publicKeyMultibase": "z6MkAdded",
+                "verificationMethod": format!("{DID}#z6MkAdded"),
+                "relationships": [],
+                "removedInVersionId": "4-QmEntry",
+                "custody": {
+                    "exportable": false,
+                    "neverExportable": false,
+                    "inBackups": true,
+                    "protection": "software",
+                    "origin": "derived",
+                    "keyId": format!("{DID}#z6MkAdded"),
+                },
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_RETIRE_1_1,
+            checked!(
+                specs::vta::dids::keys::retire::v1_1::Payload,
+                specs::vta::dids::keys::retire::v1_1::Response,
+                plain_request,
+                plain_applied
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_RETIRE_1_2,
+            checked!(
+                specs::vta::dids::keys::retire::v1_2::Payload,
+                specs::vta::dids::keys::retire::v1_2::Response,
+                request,
+                applied
+            ),
+        ));
+        // 1.3 speaks `_shared/0.4`: an ML-KEM-1024 messaging key retired.
+        let mlkem_request = json!({
+            "did": DID,
+            "verificationMethod": format!("{DID}#zMlkemOld"),
+            "role": "messaging",
+            "expectedVersionId": "3-QmEntry",
+        });
+        let mlkem_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "retired",
+                "publicKeyMultibase": "zMlkemOld",
+                "verificationMethod": format!("{DID}#zMlkemOld"),
+                "relationships": [],
+                "removedInVersionId": "4-QmEntry",
+                "custody": custody("zMlkemOld"),
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_RETIRE_1_3,
+            checked!(
+                specs::vta::dids::keys::retire::v1_3::Payload,
+                specs::vta::dids::keys::retire::v1_3::Response,
+                mlkem_request.clone(),
+                mlkem_applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_RETIRE_1_5,
+            checked!(
+                specs::vta::dids::keys::retire::v1_5::Payload,
+                specs::vta::dids::keys::retire::v1_5::Response,
+                mlkem_request,
+                mlkem_applied
+            ),
+        ));
+    }
+
+    // ─── vta/dids/keys/revoke/1.1 and 1.2: a key revoked (step 10c) ─
+    //
+    // The applied responses — an operational key revoked with an emergency
+    // replacement, aborting the rotation it was on (1.2), and the update
+    // authority moved past an exposed routine key (1.1) — in the shapes
+    // `operations::did_webvh::key_roles_revoke` builds them; the
+    // `trust_tasks::dids_keys_revoke` tests parse the live previews and
+    // responses into the same generated types on the way out.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        let custody = |never: bool| {
+            json!({
+                "exportable": false,
+                "neverExportable": never,
+                "inBackups": true,
+                "protection": "software",
+                "origin": "derived",
+            })
+        };
+        let request = json!({
+            "did": DID,
+            "role": "operational",
+            "verificationMethod": format!("{DID}#z6MkOld"),
+            "compromisedSince": "2026-11-19T00:00:00Z",
+            "previewId": "pv_5566778899aabbccddee",
+            "reason": "Service host intrusion detected",
+        });
+        let mut active = custody(false);
+        active["keyId"] = json!(format!("{DID}#z6MkNew"));
+        let applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "operational",
+                "keyType": "ed25519",
+                "state": "revoked",
+                "publicKeyMultibase": "z6MkOld",
+                "verificationMethod": format!("{DID}#z6MkOld"),
+                "compromisedSince": "2026-11-19T00:00:00Z",
+                "relationships": [],
+                "custody": custody(false),
+            }, {
+                "role": "operational",
+                "keyType": "ed25519",
+                "state": "active",
+                "publicKeyMultibase": "z6MkNew",
+                "verificationMethod": format!("{DID}#z6MkNew"),
+                "relationships": ["assertionMethod"],
+                "publishedInVersionId": "4-QmEntry",
+                "custody": active,
+            }],
+            "rotation": {
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "role": "operational",
+                "kind": "planned",
+                "state": "aborted",
+                "startedInVersionId": "3-QmEntry",
+                "endedInVersionId": "4-QmEntry",
+                "endedAt": "2026-12-16T12:00:00Z",
+                "cacheHorizonAt": "2026-12-14T12:00:00Z",
+                "activatesAt": "2026-12-14T12:00:00Z",
+                "overlapUntil": "2026-12-15T12:00:00Z",
+                "autoRetire": false,
+                "predecessors": [format!("{DID}#z6MkOld")],
+                "successors": [format!("{DID}#z6MkStaged")],
+                "initiatedBy": "did:key:z6MkAdmin",
+            },
+        });
+        let update_request = json!({
+            "did": DID,
+            "role": "update",
+            "scope": "key",
+            "compromisedSince": "2026-11-19T00:00:00Z",
+        });
+        let update_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": true, "artifacts": [] },
+            "keys": [{
+                "role": "update",
+                "keyType": "ed25519",
+                "state": "revoked",
+                "publicKeyMultibase": "z6MkExposed",
+                "compromisedSince": "2026-11-19T00:00:00Z",
+                "relationships": [],
+                "updateKeyClass": "routine",
+                "custody": custody(true),
+            }, {
+                "role": "update",
+                "keyType": "ed25519",
+                "state": "committed",
+                "commitment": "QmNextHash",
+                "updateKeyClass": "routine",
+                "custody": custody(true),
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_REVOKE_1_1,
+            checked!(
+                specs::vta::dids::keys::revoke::v1_1::Payload,
+                specs::vta::dids::keys::revoke::v1_1::Response,
+                update_request,
+                update_applied
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_REVOKE_1_2,
+            checked!(
+                specs::vta::dids::keys::revoke::v1_2::Payload,
+                specs::vta::dids::keys::revoke::v1_2::Response,
+                request,
+                applied
+            ),
+        ));
+        // 1.3 speaks `_shared/0.4`: an ML-KEM-1024 messaging key revoked and
+        // replaced by another (CONVENTIONS §14 item 7).
+        let mlkem_request = json!({
+            "did": DID,
+            "role": "messaging",
+            "verificationMethod": format!("{DID}#zMlkemOld"),
+            "compromisedSince": "2026-12-13T00:00:00Z",
+            "replacement": { "keyType": "mlkem1024" },
+        });
+        let mut mlkem_active = custody(false);
+        mlkem_active["keyId"] = json!(format!("{DID}#zMlkemNew"));
+        let mlkem_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "revoked",
+                "publicKeyMultibase": "zMlkemOld",
+                "verificationMethod": format!("{DID}#zMlkemOld"),
+                "compromisedSince": "2026-12-13T00:00:00Z",
+                "relationships": [],
+                "custody": custody(false),
+            }, {
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "active",
+                "publicKeyMultibase": "zMlkemNew",
+                "verificationMethod": format!("{DID}#zMlkemNew"),
+                "relationships": ["keyAgreement"],
+                "publishedInVersionId": "4-QmEntry",
+                "custody": mlkem_active,
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_REVOKE_1_3,
+            checked!(
+                specs::vta::dids::keys::revoke::v1_3::Payload,
+                specs::vta::dids::keys::revoke::v1_3::Response,
+                mlkem_request.clone(),
+                mlkem_applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_REVOKE_1_5,
+            checked!(
+                specs::vta::dids::keys::revoke::v1_5::Payload,
+                specs::vta::dids::keys::revoke::v1_5::Response,
+                mlkem_request,
+                mlkem_applied
+            ),
+        ));
+    }
+
+    // ─── vta/dids/upgrade/1.1 and 1.2: a raise from level 1 (step 8c-iii) ─
+    //
+    // The preview and the applied response, in the shapes
+    // `operations::did_webvh::key_roles_upgrade` builds them; the
+    // `trust_tasks::dids_upgrade` tests parse the live ones into the same
+    // generated types on the way out.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:legacy.example";
+        let request = json!({
+            "did": DID,
+            "toLevel": 2,
+            "previousKeys": "retire",
+            "expectedVersionId": "1-QmEntry",
+            "reason": "split the single key into roles",
+        });
+        let custody = json!({
+            "exportable": false,
+            "neverExportable": true,
+            "inBackups": true,
+            "protection": "software",
+            "origin": "derived",
+        });
+        let preview = json!({
+            "did": DID,
+            "outcome": "preview",
+            "fromLevel": 1,
+            "assuranceLevel": 2,
+            "preview": {
+                "previewId": "pv_0123456789abcdef0123456789abcdef",
+                "method": "webvh",
+                "expiresAt": "2026-12-11T12:15:00Z",
+                "baseVersionId": "1-QmEntry",
+                "assuranceLevel": 2,
+                "changes": [
+                    {
+                        "op": "retireKey",
+                        "role": "operational",
+                        "verificationMethod": format!("{DID}#key-0"),
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkSingle",
+                    },
+                    {
+                        "op": "addKey",
+                        "role": "attestation",
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkSeal",
+                        "verificationMethod": format!("{DID}#z6MkSeal"),
+                        "relationships": ["assertionMethod"],
+                    },
+                    {
+                        "op": "rotateUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkLevelOne",
+                    },
+                    {
+                        "op": "commitUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "commitment": "QmSuccessorHash",
+                    },
+                    {
+                        "op": "declareAssuranceLevel",
+                        "role": "update",
+                        "assuranceLevel": 2,
+                    },
+                ],
+                "document": { "id": DID },
+                "updateKeyRotates": true,
+                "warnings": ["roleKeysInBackups", "noWitnesses", "singleKeyRole"],
+            },
+            "keys": [
+                {
+                    "role": "attestation",
+                    "keyType": "ed25519",
+                    "state": "pending",
+                    "publicKeyMultibase": "z6MkSeal",
+                    "verificationMethod": format!("{DID}#z6MkSeal"),
+                    "relationships": ["assertionMethod"],
+                    "custody": custody.clone(),
+                },
+                {
+                    "role": "update",
+                    "keyType": "ed25519",
+                    "state": "committed",
+                    "commitment": "QmSuccessorHash",
+                    "updateKeyClass": "routine",
+                    "custody": custody,
+                },
+            ],
+        });
+        let applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "fromLevel": 1,
+            "assuranceLevel": 2,
+            "newVersionId": "2-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "attestation",
+                "keyType": "ed25519",
+                "state": "active",
+                "publicKeyMultibase": "z6MkSeal",
+                "verificationMethod": format!("{DID}#z6MkSeal"),
+                "relationships": ["assertionMethod"],
+                "publishedInVersionId": "2-QmEntry",
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_UPGRADE_1_1,
+            checked!(
+                specs::vta::dids::upgrade::v1_1::Payload,
+                specs::vta::dids::upgrade::v1_1::Response,
+                request.clone(),
+                preview
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_UPGRADE_1_2,
+            checked!(
+                specs::vta::dids::upgrade::v1_2::Payload,
+                specs::vta::dids::upgrade::v1_2::Response,
+                request.clone(),
+                applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_UPGRADE_1_3,
+            checked!(
+                specs::vta::dids::upgrade::v1_3::Payload,
+                specs::vta::dids::upgrade::v1_3::Response,
+                request.clone(),
+                applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_UPGRADE_1_5,
+            checked!(
+                specs::vta::dids::upgrade::v1_5::Payload,
+                specs::vta::dids::upgrade::v1_5::Response,
+                request,
+                applied
+            ),
+        ));
     }
 
     // ─── passkey-vms (feature-gated like their dispatch arms) ─────
@@ -5389,8 +9404,36 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 label: Some("YubiKey".into()),
             }
         }
+        fn challenge(
+            attestation: Option<pk::AttestationConveyancePreference>,
+        ) -> pk::EnrollPasskeyChallengeResponse {
+            pk::EnrollPasskeyChallengeResponse {
+                ceremony_id: "cer-1".into(),
+                challenge: "b64u-challenge".into(),
+                rp_id: "vta.example".into(),
+                rp_name: "VTA".into(),
+                user_handle: "b64u-handle".into(),
+                user_name: "operator".into(),
+                user_display_name: "Operator".into(),
+                timeout_ms: Some(60_000),
+                attestation,
+            }
+        }
         t.extend([
             (
+                uris::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2,
+                checked!(
+                    specs::vta::passkey_vms::enroll_challenge::v0_2::Payload,
+                    specs::vta::passkey_vms::enroll_challenge::v0_2::Response,
+                    to_v(pk::EnrollPasskeyChallengeBody {
+                        did: "did:webvh:scid:vta.example".into(),
+                        label: Some("YubiKey".into()),
+                    }),
+                    to_v(challenge(Some(pk::AttestationConveyancePreference::Direct)))
+                ),
+            ),
+            (
+                // The 0.1 handler clears `attestation`: 0.1 has no member for it.
                 uris::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1,
                 checked!(
                     specs::vta::passkey_vms::enroll_challenge::v0_1::Payload,
@@ -5399,16 +9442,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         did: "did:webvh:scid:vta.example".into(),
                         label: Some("YubiKey".into()),
                     }),
-                    to_v(pk::EnrollPasskeyChallengeResponse {
-                        ceremony_id: "cer-1".into(),
-                        challenge: "b64u-challenge".into(),
-                        rp_id: "vta.example".into(),
-                        rp_name: "VTA".into(),
-                        user_handle: "b64u-handle".into(),
-                        user_name: "operator".into(),
-                        user_display_name: "Operator".into(),
-                        timeout_ms: Some(60_000),
-                    })
+                    to_v(challenge(None))
                 ),
             ),
             (
@@ -5444,6 +9478,14 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     }),
                     to_v(pk::ListPasskeyVmsResponse {
                         verification_methods: vec![vm()],
+                        ext: Some(serde_json::json!({
+                            "org.openvtc.webauthn": { "attestation": {
+                                "did:webvh:scid:vta.example#passkey-x": {
+                                    "trust": "verified", "format": "packed",
+                                    "type": "basicOrAttCa", "evaluatedAt": 1
+                                }
+                            } }
+                        })),
                     })
                 ),
             ),
@@ -5530,6 +9572,42 @@ fn table() -> Vec<(&'static str, Conformance)> {
         // dual-accept means the fixture must satisfy both sides.
         serde_json::from_value::<prov::ProvisionIntegrationRequest>(request.clone())
             .expect("canonical provision request parses into ProvisionIntegrationRequest");
+        // 0.4 is 0.3 with the holder's `kemKey` in the VP; the response is
+        // the same.
+        let mut request_0_4 = request.clone();
+        request_0_4["request"]["kemKey"] = json!(kem_key());
+        serde_json::from_value::<prov::ProvisionIntegrationRequest>(request_0_4.clone())
+            .expect("a 0.4 request parses into ProvisionIntegrationRequest");
+        t.push((
+            uris::TASK_PROVISION_INTEGRATION_0_4,
+            checked!(
+                specs::provision::integration::v0_4::Payload,
+                specs::provision::integration::v0_4::Response,
+                request_0_4.clone(),
+                response.clone()
+            ),
+        ));
+        // 0.5 is 0.4 with `mlKem1024Key` in the VP in place of `kemKey`.
+        let mut request_0_5 = request.clone();
+        request_0_5["request"]["mlKem1024Key"] = json!(
+            vta_sdk::sealed_transfer::derive_mlkem1024_keypair(&[9u8; 32])
+                .1
+                .to_wire()
+        );
+        serde_json::from_value::<prov::ProvisionIntegrationRequest>(request_0_5.clone())
+            .expect("a 0.5 request parses into ProvisionIntegrationRequest");
+        // What the spine checks on arrival — the schema itself — accepts it.
+        validates::<specs::provision::integration::v0_5::Payload>(&request_0_5)
+            .expect("a 0.5 request satisfies its schema");
+        t.push((
+            uris::TASK_PROVISION_INTEGRATION_0_5,
+            checked!(
+                specs::provision::integration::v0_5::Payload,
+                specs::provision::integration::v0_5::Response,
+                request_0_5,
+                response.clone()
+            ),
+        ));
         t.push((
             uris::TASK_PROVISION_INTEGRATION_0_3,
             checked!(
@@ -5555,6 +9633,44 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::attestation::mnemonic_export::v1_1::Response,
                 json!({
                     "clientDid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "nonce": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "label": "first boot",
+                }),
+                to_v(MnemonicExportResultBody {
+                    bundle: "-----BEGIN VTA SEALED BUNDLE-----".into(),
+                    digest: "0".repeat(64),
+                    window_remaining_seconds: 42,
+                })
+            ),
+        ));
+        // 1.2: 1.1 plus the requester's `kemKey`, sealed v2 to.
+        t.push((
+            uris::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2,
+            checked!(
+                specs::vta::attestation::mnemonic_export::v1_2::Payload,
+                specs::vta::attestation::mnemonic_export::v1_2::Response,
+                json!({
+                    "clientDid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "kemKey": kem_key(),
+                    "nonce": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "label": "first boot",
+                }),
+                to_v(MnemonicExportResultBody {
+                    bundle: "-----BEGIN VTA SEALED BUNDLE-----".into(),
+                    digest: "0".repeat(64),
+                    window_remaining_seconds: 42,
+                })
+            ),
+        ));
+        // 1.3: 1.2 plus the requester's `mlKem1024Key`, sealed v3 to.
+        t.push((
+            uris::TASK_ATTESTATION_MNEMONIC_EXPORT_1_3,
+            checked!(
+                specs::vta::attestation::mnemonic_export::v1_3::Payload,
+                specs::vta::attestation::mnemonic_export::v1_3::Response,
+                json!({
+                    "clientDid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "mlKem1024Key": ml_kem_1024_key(),
                     "nonce": "AAAAAAAAAAAAAAAAAAAAAA",
                     "label": "first boot",
                 }),
@@ -5686,6 +9802,11 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     serverless: false,
                     scid_also_known_as: None,
                     scid_did_url: None,
+                    xwing_key_agreement: None,
+                    xwing_verification_method: None,
+                    ml_kem_1024_key_agreement: None,
+                    ml_kem_1024_verification_method: None,
+                    pq_hybrid_didcomm: None,
                 })
             ),
         ));
@@ -5715,6 +9836,86 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     serverless: false,
                     scid_also_known_as: Some(true),
                     scid_did_url: Some("did:scid:vh:1:scid?src=vta.example".into()),
+                    xwing_key_agreement: None,
+                    xwing_verification_method: None,
+                    ml_kem_1024_key_agreement: None,
+                    ml_kem_1024_verification_method: None,
+                    pq_hybrid_didcomm: None,
+                })
+            ),
+        ));
+        // 1.4: every post-quantum member asked for by name — X-Wing removed,
+        // the ML-KEM key listed, the hybrid profile — and
+        // the members a 1.4 response always reports beside 1.1's.
+        t.push((
+            uris::TASK_WEBVH_DIDS_UPDATE_1_4,
+            checked!(
+                specs::vta::webvh::dids::update::v1_4::Payload,
+                specs::vta::webvh::dids::update::v1_4::Response,
+                vta_sdk::client::flatten_with_did(
+                    "did:webvh:scid:vta.example",
+                    &UpdateDidWebvhBody {
+                        xwing_key_agreement: Some(false),
+                        ml_kem_1024_key_agreement: Some(true),
+                        pq_hybrid_didcomm: Some(true),
+                        expected_version_id: Some("1-zPrior".into()),
+                        ..Default::default()
+                    },
+                )
+                .expect("the producer's own shaping succeeds"),
+                to_v(UpdateDidWebvhResultBody {
+                    did: "did:webvh:scid:vta.example".into(),
+                    new_version_id: "2-zVer".into(),
+                    new_scid: "scid".into(),
+                    new_log_entry: "{}".into(),
+                    update_keys_count: 1,
+                    pre_rotation_key_count: 2,
+                    serverless: false,
+                    scid_also_known_as: Some(true),
+                    scid_did_url: Some("did:scid:vh:1:scid?src=vta.example".into()),
+                    xwing_key_agreement: Some(false),
+                    xwing_verification_method: None,
+                    ml_kem_1024_key_agreement: Some(true),
+                    ml_kem_1024_verification_method: Some(
+                        "did:webvh:scid:vta.example#mlkem1024-0".into()
+                    ),
+                    pq_hybrid_didcomm: Some(true),
+                })
+            ),
+        ));
+        t.push((
+            uris::TASK_WEBVH_DIDS_UPDATE_1_5,
+            checked!(
+                specs::vta::webvh::dids::update::v1_5::Payload,
+                specs::vta::webvh::dids::update::v1_5::Response,
+                vta_sdk::client::flatten_with_did(
+                    "did:webvh:scid:vta.example",
+                    &UpdateDidWebvhBody {
+                        xwing_key_agreement: Some(false),
+                        ml_kem_1024_key_agreement: Some(true),
+                        pq_hybrid_didcomm: Some(true),
+                        expected_version_id: Some("1-zPrior".into()),
+                        ..Default::default()
+                    },
+                )
+                .expect("the producer's own shaping succeeds"),
+                to_v(UpdateDidWebvhResultBody {
+                    did: "did:webvh:scid:vta.example".into(),
+                    new_version_id: "2-zVer".into(),
+                    new_scid: "scid".into(),
+                    new_log_entry: "{}".into(),
+                    update_keys_count: 1,
+                    pre_rotation_key_count: 2,
+                    serverless: false,
+                    scid_also_known_as: Some(true),
+                    scid_did_url: Some("did:scid:vh:1:scid?src=vta.example".into()),
+                    xwing_key_agreement: Some(false),
+                    xwing_verification_method: None,
+                    ml_kem_1024_key_agreement: Some(true),
+                    ml_kem_1024_verification_method: Some(
+                        "did:webvh:scid:vta.example#mlkem1024-0".into()
+                    ),
+                    pq_hybrid_didcomm: Some(true),
                 })
             ),
         ));
@@ -5823,13 +10024,46 @@ fn table() -> Vec<(&'static str, Conformance)> {
 /// responses are the provider's own (`vta_hcp::stub::fixtures`, what the
 /// handlers answer with until A3–A6), the grant response a raw grant with the
 /// token the handler copies out.
+/// An ML-DSA-87 `did:key` (3,552 characters): past the 2,048 every `hcp/*`
+/// 0.1 DID allows, within 0.2's 4,096 (trust-tasks-tf #1543).
 #[cfg(feature = "hcp")]
+fn hcp_pq_did() -> String {
+    use vta_signing::Signer as _;
+    vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[0x43; 32])
+        .expect("ML-DSA-87 key")
+        .public_key()
+        .to_did_key()
+}
+
+#[cfg(feature = "hcp")]
+#[allow(deprecated)] // entries/{get,revise,withdraw}/0.1 and 0.2, create/0.1, import/0.1, management-client/{get,set}/0.1 and grants/fetch-request/0.1: superseded, still served
 fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     use specs::hcp;
     use vta_hcp::stub::fixtures;
 
     const PURPOSE: &str = "https://registry.trustoverip.org/dtg/purpose/task-execution/1";
     const TOKEN: &str = "u6Lq0n9yR3bN8h1sQ2pV4wX7zA5cD0eF3gH6jK9mP2s";
+    const BUNDLE: &str = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+    const CHUNKED_SHA256: &str = "20111c1d10631a5d6b2e9e06f558cd5c84e841d2bc5758bfda0d3b76bb4927f0";
+    const CHUNK_2_DIGEST: &str = "zQmTcWLvAPe4Txz32vVqZe5jgX4nBPiaBsTTCp4bLXDMzTT";
+    let chunk_descriptor = || {
+        json!({
+            "bundleId": BUNDLE,
+            "algorithm": "chunkedTrustTask",
+            "chunks": {
+                "chunkSize": 262_144,
+                "chunkCount": 3,
+                "chunkDigests": [
+                    "zQmehatQCtXyeV6kFkRVXjhDifqT3qARJ24248K2GJp7iWx",
+                    "zQmaFd25Uf6hJJ8xHX349DLzp4sryKmTGuyaSZWVtwsK5rM",
+                    CHUNK_2_DIGEST
+                ]
+            },
+            "expectedSha256": CHUNKED_SHA256,
+            "expectedSizeBytes": 524_300,
+            "expiresAt": TS,
+        })
+    };
     let now = dt();
     let policy = vta_hcp::HcpPolicy::default();
     let access = json!([{
@@ -5848,6 +10082,30 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     });
     let cats = vec!["preferences".to_string()];
     let until = fixtures::use_until(now, None);
+    let grant = json!({
+        "grantId": fixtures::GRANT_ID,
+        "subject": { "id": "urn:vti:hcp:subject:00" },
+        "authorizingPrincipal": { "id": "urn:vti:hcp:subject:00" },
+        "client": {
+            "id": "did:example:agent",
+            "name": fixtures::CLIENT_NAME,
+            "operator": { "id": fixtures::OPERATOR_ID, "name": fixtures::OPERATOR_NAME },
+        },
+        "access": access,
+        "grantType": "temporary",
+        "issuedAt": TS,
+        "expiresAt": "2026-07-29T04:00:00Z",
+        "status": "active",
+    });
+    let disclosure = json!({
+        "ref": "ref-1",
+        "version": 1,
+        "content": { "profile": fixtures::TEXT_PROFILE, "value": "Vegetarian" },
+        "assertion": { "declarationType": "person-declared" },
+        "classification": { "categories": ["preferences"] },
+        "standing": { "assurance": "authenticated", "confirmed": false },
+        "useUntil": "2026-07-29T04:00:00Z",
+    });
     vec![
         (
             uris::TASK_HCP_GRANTS_REQUEST_0_1,
@@ -5860,23 +10118,258 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 json!({
                     "accessToken": TOKEN,
                     "tokenExpiresAt": "2026-07-29T04:00:00Z",
-                    "grant": {
-                        "grantId": fixtures::GRANT_ID,
-                        "subject": { "id": "urn:vti:hcp:subject:00" },
-                        "authorizingPrincipal": { "id": "urn:vti:hcp:subject:00" },
-                        "client": {
-                            "id": "did:example:agent",
-                            "name": fixtures::CLIENT_NAME,
-                            "operator": { "id": fixtures::OPERATOR_ID, "name": fixtures::OPERATOR_NAME },
-                        },
-                        "access": access,
-                        "grantType": "temporary",
-                        "issuedAt": TS,
-                        "expiresAt": "2026-07-29T04:00:00Z",
-                        "status": "active",
-                    },
+                    "grant": grant,
                 }),
                 parses::<hcp::grants::request::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_REQUEST_0_2,
+            (
+                json!({ "access": access, "grantType": "persistent" }),
+                parses::<hcp::grants::request::v0_2::Payload>,
+                validates::<hcp::grants::request::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "accessToken": TOKEN,
+                    "tokenExpiresAt": "2026-07-29T04:00:00Z",
+                    "grant": grant,
+                    "election": "none",
+                }),
+                parses::<hcp::grants::request::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_REQUEST_0_3,
+            (
+                json!({ "access": access, "grantType": "persistent" }),
+                parses::<hcp::grants::request::v0_3::Payload>,
+                validates::<hcp::grants::request::v0_3::Payload>,
+            ),
+            (
+                json!({
+                    "accessToken": TOKEN,
+                    "tokenExpiresAt": "2026-07-29T04:00:00Z",
+                    "grant": grant,
+                    "election": "none",
+                }),
+                parses::<hcp::grants::request::v0_3::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+            (
+                json!({}),
+                parses::<hcp::management_client::get::v0_1::Payload>,
+                validates::<hcp::management_client::get::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "managementClient": "did:example:keyring",
+                    "keys": [
+                        {
+                            "did": "did:example:keyring",
+                            "addedAt": "2026-07-01T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                        {
+                            "did": "did:example:phone",
+                            "addedAt": "2026-07-02T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                    ],
+                    "maxKeys": 8,
+                    "removalDelaySeconds": 86400,
+                    "maxPendingRemovals": 8,
+                    "pendingRemovals": [{
+                        "did": "did:example:phone",
+                        "requestedBy": "did:example:keyring",
+                        "requestedAt": "2026-07-29T03:00:00Z",
+                        "effectiveAt": "2026-07-30T03:00:00Z",
+                        "compromised": false,
+                    }],
+                    "formerKeys": [{
+                        "did": "did:example:laptop",
+                        "from": "2026-06-01T09:00:00Z",
+                        "until": "2026-07-01T09:00:00Z",
+                        "removedBy": "did:example:keyring",
+                        "compromised": true,
+                        "compromisedSince": "2026-06-20T00:00:00Z",
+                    }],
+                    "source": "store",
+                    "hcpServed": true,
+                    "reachable": [
+                        { "transport": "tsp", "lastSeenAt": "2026-07-29T03:59:00Z" },
+                        { "transport": "didcomm", "lastSeenAt": "2026-07-28T10:00:00Z" },
+                    ],
+                    "readiness": { "ready": true, "reason": "ready" },
+                }),
+                parses::<hcp::management_client::get::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+            (
+                json!({
+                    "action": "remove",
+                    "did": "did:example:laptop",
+                    "compromised": true,
+                    "compromisedSince": "2026-06-20T00:00:00Z",
+                }),
+                parses::<hcp::management_client::set::v0_1::Payload>,
+                validates::<hcp::management_client::set::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "managementClient": "did:example:keyring",
+                    "keys": [{
+                        "did": "did:example:keyring",
+                        "addedAt": "2026-07-01T09:00:00Z",
+                        "addedBy": "did:example:keyring",
+                    }],
+                    "source": "store",
+                    "changed": true,
+                    "pendingRemovals": [{
+                        "did": "did:example:laptop",
+                        "requestedBy": "did:example:keyring",
+                        "requestedAt": "2026-07-29T03:00:00Z",
+                        "effectiveAt": "2026-07-30T03:00:00Z",
+                        "compromised": true,
+                        "compromisedSince": "2026-06-20T00:00:00Z",
+                    }],
+                }),
+                parses::<hcp::management_client::set::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_ELECT_0_1,
+            (
+                json!({
+                    "requestThreadId": "urn:uuid:7f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f",
+                    "grantType": "persistent",
+                    "modality": "graphical",
+                }),
+                parses::<hcp::grants::elect::v0_1::Payload>,
+                validates::<hcp::grants::elect::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "grantId": fixtures::GRANT_ID,
+                    "grantType": "persistent",
+                    "expiresAt": null,
+                }),
+                parses::<hcp::grants::elect::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
+            (
+                json!({
+                    "sitePeerDid": "did:example:site",
+                    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3cE",
+                }),
+                parses::<hcp::grants::fetch_request::v0_1::Payload>,
+                validates::<hcp::grants::fetch_request::v0_1::Payload>,
+            ),
+            (
+                json!({ "requestThreadId": "urn:uuid:4b8e2d6a-1c3f-4e7a-9d5b-2a0f6c8e1d47" }),
+                parses::<hcp::grants::fetch_request::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_FETCH_REQUEST_0_2,
+            (
+                json!({
+                    "sitePeerDid": hcp_pq_did(),
+                    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3cE",
+                }),
+                parses::<hcp::grants::fetch_request::v0_2::Payload>,
+                validates::<hcp::grants::fetch_request::v0_2::Payload>,
+            ),
+            (
+                json!({ "requestThreadId": "urn:uuid:4b8e2d6a-1c3f-4e7a-9d5b-2a0f6c8e1d47" }),
+                parses::<hcp::grants::fetch_request::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
+            (
+                json!({}),
+                parses::<hcp::management_client::get::v0_2::Payload>,
+                validates::<hcp::management_client::get::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "managementClient": "did:example:keyring",
+                    "keys": [
+                        {
+                            "did": "did:example:keyring",
+                            "addedAt": "2026-07-01T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                        {
+                            "did": hcp_pq_did(),
+                            "addedAt": "2026-07-02T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                    ],
+                    "maxKeys": 8,
+                    "removalDelaySeconds": 86400,
+                    "maxPendingRemovals": 8,
+                    "pendingRemovals": [],
+                    "formerKeys": [],
+                    "source": "store",
+                    "hcpServed": true,
+                    "reachable": [],
+                    "readiness": { "ready": true, "reason": "notSeen" },
+                }),
+                parses::<hcp::management_client::get::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
+            (
+                json!({ "action": "add", "did": hcp_pq_did() }),
+                parses::<hcp::management_client::set::v0_2::Payload>,
+                validates::<hcp::management_client::set::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "managementClient": "did:example:keyring",
+                    "keys": [
+                        {
+                            "did": "did:example:keyring",
+                            "addedAt": "2026-07-01T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                        {
+                            "did": hcp_pq_did(),
+                            "addedAt": "2026-07-02T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                    ],
+                    "source": "store",
+                    "changed": true,
+                    "pendingRemovals": [],
+                }),
+                parses::<hcp::management_client::set::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_RENEW_0_1,
+            (
+                json!({ "grantId": fixtures::GRANT_ID }),
+                parses::<hcp::grants::renew::v0_1::Payload>,
+                validates::<hcp::grants::renew::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "accessToken": TOKEN,
+                    "tokenExpiresAt": "2026-07-29T04:00:00Z",
+                    "renewableUntil": "2026-08-28T04:00:00Z",
+                }),
+                parses::<hcp::grants::renew::v0_1::Response>,
             ),
         ),
         (
@@ -5894,13 +10387,31 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
         (
             uris::TASK_HCP_ENTRIES_CREATE_0_1,
             (
-                entry,
+                entry.clone(),
                 parses::<hcp::entries::create::v0_1::Payload>,
                 validates::<hcp::entries::create::v0_1::Payload>,
             ),
             (
                 to_v(fixtures::create_response("ref-1", &cats, until).expect("create fixture")),
                 parses::<hcp::entries::create::v0_1::Response>,
+            ),
+        ),
+        // 0.2 (HCP 324c4ee): `purpose` required; the answer may be the
+        // completion-only result (HCP 5.6).
+        (
+            uris::TASK_HCP_ENTRIES_CREATE_0_2,
+            (
+                {
+                    let mut e = entry;
+                    e["purpose"] = json!(PURPOSE);
+                    e
+                },
+                parses::<hcp::entries::create::v0_2::Payload>,
+                validates::<hcp::entries::create::v0_2::Payload>,
+            ),
+            (
+                to_v(fixtures::create_response("ref-1", &cats, until).expect("create fixture")),
+                parses::<hcp::entries::create::v0_2::Response>,
             ),
         ),
         (
@@ -5936,7 +10447,644 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 parses::<hcp::disclosures::summary::v0_1::Response>,
             ),
         ),
+        (
+            uris::TASK_HCP_DISCLOSURES_SUMMARY_0_2,
+            (
+                json!({}),
+                parses::<hcp::disclosures::summary::v0_2::Payload>,
+                validates::<hcp::disclosures::summary::v0_2::Payload>,
+            ),
+            (
+                {
+                    let mut v =
+                        to_v(fixtures::summary_response(&policy, now).expect("summary fixture"));
+                    v["clients"][0]["grants"][0] = json!({
+                        "grantId": v["clients"][0]["grants"][0]["grantId"].clone(),
+                        "status": "revoked",
+                        "notice": {
+                            "status": "pending",
+                            "attempts": 2,
+                            "lastAttemptAt": "2026-07-29T03:58:00Z",
+                            "lastOutcome": "collected",
+                        },
+                    });
+                    v
+                },
+                parses::<hcp::disclosures::summary::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_DIRECTIVES_SET_0_1,
+            (
+                json!({
+                    "action": "share",
+                    "effect": "deny",
+                    "text": "Never pass my health context to another agent.",
+                    "categories": ["health_context"],
+                }),
+                parses::<hcp::directives::set::v0_1::Payload>,
+                validates::<hcp::directives::set::v0_1::Payload>,
+            ),
+            (
+                json!({ "directive": {
+                    "directiveId": "urn:uuid:d5f7b9c1-3e2a-4d6f-8b0e-2c4a6e8f0b19",
+                    "action": "share",
+                    "effect": "deny",
+                    "text": "Never pass my health context to another agent.",
+                    "categories": ["health_context"],
+                    "setBy": "context-subject",
+                    "createdAt": "2026-11-25T12:00:01Z",
+                }}),
+                parses::<hcp::directives::set::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_RULES_SET_0_1,
+            (
+                json!({ "operators": ["ads.example"], "categories": ["health_context"] }),
+                parses::<hcp::rules::set::v0_1::Payload>,
+                validates::<hcp::rules::set::v0_1::Payload>,
+            ),
+            (
+                json!({ "rule": json!({
+                    "ruleId": "urn:uuid:3e9b1c7d-5a2f-4d8e-9b6c-0f1a2e3d4c5b",
+                    "effect": "deny",
+                    "operators": ["ads.example"],
+                    "categories": ["health_context"],
+                    "setBy": "context-subject",
+                    "createdAt": "2026-11-25T10:00:01Z",
+                }) }),
+                parses::<hcp::rules::set::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_RULES_LIST_0_1,
+            (
+                json!({}),
+                parses::<hcp::rules::list::v0_1::Payload>,
+                validates::<hcp::rules::list::v0_1::Payload>,
+            ),
+            (
+                json!({ "rules": [json!({
+                    "ruleId": "urn:uuid:3e9b1c7d-5a2f-4d8e-9b6c-0f1a2e3d4c5b",
+                    "effect": "deny",
+                    "operators": ["ads.example"],
+                    "categories": ["health_context"],
+                    "setBy": "context-subject",
+                    "createdAt": "2026-11-25T10:00:01Z",
+                })] }),
+                parses::<hcp::rules::list::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_RULES_REMOVE_0_1,
+            (
+                json!({ "ruleId": "urn:uuid:3e9b1c7d-5a2f-4d8e-9b6c-0f1a2e3d4c5b" }),
+                parses::<hcp::rules::remove::v0_1::Payload>,
+                validates::<hcp::rules::remove::v0_1::Payload>,
+            ),
+            (json!({}), parses::<hcp::rules::remove::v0_1::Response>),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_GET_0_1,
+            (
+                json!({ "ref": "ref-1", "purpose": PURPOSE, "accessToken": TOKEN }),
+                parses::<hcp::entries::get::v0_1::Payload>,
+                validates::<hcp::entries::get::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "entry": disclosure,
+                    "retrievalId": "urn:uuid:0e7d4c2b-9a1f-4e3d-8b6c-2a5f1e0d9c83",
+                    "minimization": { "method": "none" },
+                    "directives": [],
+                    "respondedAt": TS,
+                }),
+                parses::<hcp::entries::get::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_REVISE_0_1,
+            (
+                json!({
+                    "ref": "ref-1",
+                    "expectedVersion": 1,
+                    "content": { "profile": fixtures::TEXT_PROFILE, "value": "Vegan" },
+                    "reason": "The person corrected it.",
+                    "accessToken": TOKEN,
+                }),
+                parses::<hcp::entries::revise::v0_1::Payload>,
+                validates::<hcp::entries::revise::v0_1::Payload>,
+            ),
+            (
+                json!({ "entry": disclosure }),
+                parses::<hcp::entries::revise::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_WITHDRAW_0_1,
+            (
+                json!({ "ref": "ref-1", "reason": "Forget it.", "accessToken": TOKEN }),
+                parses::<hcp::entries::withdraw::v0_1::Payload>,
+                validates::<hcp::entries::withdraw::v0_1::Payload>,
+            ),
+            (
+                json!({ "ref": "ref-1", "status": "deleted", "hardDeleted": false, "respondedAt": TS }),
+                parses::<hcp::entries::withdraw::v0_1::Response>,
+            ),
+        ),
+        // 0.2: the Management Client's tokenless request, by `entryId`
+        // (question 56). A token-carrying 0.2 request is 0.1's shape.
+        (
+            uris::TASK_HCP_ENTRIES_GET_0_2,
+            (
+                json!({ "entryId": fixtures::ENTRY_ID, "purpose": PURPOSE }),
+                parses::<hcp::entries::get::v0_2::Payload>,
+                validates::<hcp::entries::get::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "entry": disclosure,
+                    "retrievalId": "urn:uuid:0e7d4c2b-9a1f-4e3d-8b6c-2a5f1e0d9c83",
+                    "minimization": { "method": "none" },
+                    "directives": null,
+                    "respondedAt": TS,
+                }),
+                parses::<hcp::entries::get::v0_2::Response>,
+            ),
+        ),
+        // 0.3: as 0.2, and the Management Client's read names no purpose
+        // (question 60).
+        (
+            uris::TASK_HCP_ENTRIES_GET_0_3,
+            (
+                json!({ "entryId": fixtures::ENTRY_ID }),
+                parses::<hcp::entries::get::v0_3::Payload>,
+                validates::<hcp::entries::get::v0_3::Payload>,
+            ),
+            (
+                json!({
+                    "entry": disclosure,
+                    "retrievalId": "urn:uuid:0e7d4c2b-9a1f-4e3d-8b6c-2a5f1e0d9c83",
+                    "minimization": { "method": "none" },
+                    "directives": null,
+                    "respondedAt": TS,
+                }),
+                parses::<hcp::entries::get::v0_3::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_REVISE_0_2,
+            (
+                json!({
+                    "entryId": fixtures::ENTRY_ID,
+                    "expectedVersion": 1,
+                    "content": { "profile": fixtures::TEXT_PROFILE, "value": "Vegan" },
+                    "reason": "The person corrected it.",
+                }),
+                parses::<hcp::entries::revise::v0_2::Payload>,
+                validates::<hcp::entries::revise::v0_2::Payload>,
+            ),
+            (
+                json!({ "entry": disclosure }),
+                parses::<hcp::entries::revise::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_WITHDRAW_0_2,
+            (
+                json!({ "entryId": fixtures::ENTRY_ID, "reason": "Forget it." }),
+                parses::<hcp::entries::withdraw::v0_2::Payload>,
+                validates::<hcp::entries::withdraw::v0_2::Payload>,
+            ),
+            (
+                json!({ "entryId": fixtures::ENTRY_ID, "status": "deleted", "hardDeleted": false, "respondedAt": TS }),
+                parses::<hcp::entries::withdraw::v0_2::Response>,
+            ),
+        ),
+        // 0.3 (HCP 324c4ee): `purpose` required, recorded for the Management
+        // Client and not checked (question 70); the answer may be the
+        // completion-only result (HCP 5.6).
+        (
+            uris::TASK_HCP_ENTRIES_REVISE_0_3,
+            (
+                json!({
+                    "entryId": fixtures::ENTRY_ID,
+                    "expectedVersion": 1,
+                    "content": { "profile": fixtures::TEXT_PROFILE, "value": "Vegan" },
+                    "reason": "The person corrected it.",
+                    "purpose": PURPOSE,
+                }),
+                parses::<hcp::entries::revise::v0_3::Payload>,
+                validates::<hcp::entries::revise::v0_3::Payload>,
+            ),
+            (
+                json!({ "entry": disclosure }),
+                parses::<hcp::entries::revise::v0_3::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_WITHDRAW_0_3,
+            (
+                json!({ "entryId": fixtures::ENTRY_ID, "reason": "Forget it.", "purpose": PURPOSE }),
+                parses::<hcp::entries::withdraw::v0_3::Payload>,
+                validates::<hcp::entries::withdraw::v0_3::Payload>,
+            ),
+            (
+                json!({ "completion": { "outcome": "committed", "representation": "not-included" } }),
+                parses::<hcp::entries::withdraw::v0_3::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_READ_OWN_0_1,
+            (
+                json!({ "accessToken": TOKEN }),
+                parses::<hcp::grants::read_own::v0_1::Payload>,
+                validates::<hcp::grants::read_own::v0_1::Payload>,
+            ),
+            (
+                json!({ "grant": grant, "directives": [] }),
+                parses::<hcp::grants::read_own::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_LIST_0_1,
+            (
+                json!({ "status": "active", "limit": 50 }),
+                parses::<hcp::grants::list::v0_1::Payload>,
+                validates::<hcp::grants::list::v0_1::Payload>,
+            ),
+            (
+                json!({ "grants": [grant.clone()] }),
+                parses::<hcp::grants::list::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_DIRECTIVES_LIST_0_1,
+            (
+                json!({}),
+                parses::<hcp::directives::list::v0_1::Payload>,
+                validates::<hcp::directives::list::v0_1::Payload>,
+            ),
+            (
+                json!({ "directives": [{
+                    "directiveId": "urn:uuid:d5f7b9c1-3e2a-4d6f-8b0e-2c4a6e8f0b19",
+                    "action": "share",
+                    "effect": "deny",
+                    "text": "Never pass my health context to another agent.",
+                    "categories": ["health_context"],
+                    "setBy": "context-subject",
+                    "createdAt": "2026-11-25T12:00:01Z",
+                }]}),
+                parses::<hcp::directives::list::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_DIRECTIVES_REMOVE_0_1,
+            (
+                json!({ "directiveId": "urn:uuid:d5f7b9c1-3e2a-4d6f-8b0e-2c4a6e8f0b19" }),
+                parses::<hcp::directives::remove::v0_1::Payload>,
+                validates::<hcp::directives::remove::v0_1::Payload>,
+            ),
+            (json!({}), parses::<hcp::directives::remove::v0_1::Response>),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
+            (
+                json!({ "grantId": fixtures::GRANT_ID, "accessToken": TOKEN }),
+                parses::<hcp::grants::relinquish::v0_1::Payload>,
+                validates::<hcp::grants::relinquish::v0_1::Payload>,
+            ),
+            (json!({}), parses::<hcp::grants::relinquish::v0_1::Response>),
+        ),
+        (
+            uris::TASK_HCP_SHARES_REPORT_0_1,
+            (
+                json!({
+                    "recipient": { "domain": "restaurants.example", "name": "Example Bistro" },
+                    "refs": ["ref-1"],
+                    "purpose": PURPOSE,
+                    "sharedAt": TS,
+                    "accessToken": TOKEN,
+                }),
+                parses::<hcp::shares::report::v0_1::Payload>,
+                validates::<hcp::shares::report::v0_1::Payload>,
+            ),
+            (json!({}), parses::<hcp::shares::report::v0_1::Response>),
+        ),
+        (
+            uris::TASK_HCP_EXPORT_0_1,
+            (
+                json!({ "excludeDeleted": true, "includeVersions": true }),
+                parses::<hcp::export::v0_1::Payload>,
+                validates::<hcp::export::v0_1::Payload>,
+            ),
+            (
+                json!({ "export": {
+                    "@context": ["https://hcp.example/contexts/v2"],
+                    "type": "ContextExport",
+                    "schema": "https://hcp.example/spec/export/2.0",
+                    "subject": { "id": "urn:x:subject" },
+                    "exportedBy": "did:key:z6MkProvider",
+                    "exportedAt": TS,
+                    "options": { "excludeDeleted": true, "includeVersions": true, "includeAudit": false },
+                    "entries": [],
+                    "rules": [],
+                    "directives": [],
+                    "delegations": [],
+                    "versions": [],
+                }}),
+                parses::<hcp::export::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_IMPORT_0_1,
+            (
+                json!({ "dryRun": true, "export": {
+                    "@context": ["https://hcp.example/contexts/v2"],
+                    "type": "ContextExport",
+                    "schema": "https://hcp.example/spec/export/2.0",
+                    "subject": { "id": "urn:x:subject" },
+                    "exportedBy": "did:key:z6MkProvider",
+                    "exportedAt": TS,
+                    "entries": [],
+                    "rules": [],
+                }}),
+                parses::<hcp::import::v0_1::Payload>,
+                validates::<hcp::import::v0_1::Payload>,
+            ),
+            (
+                json!({ "outcomes": [
+                    { "id": fixtures::ENTRY_ID, "outcome": "rejected", "reason": "id held with different content" },
+                ], "dryRun": true }),
+                parses::<hcp::import::v0_1::Response>,
+            ),
+        ),
+        // 0.2 (HCP 324c4ee): 0.1's request; a non-dry-run result may be the
+        // completion-only one (HCP 5.6).
+        (
+            uris::TASK_HCP_IMPORT_0_2,
+            (
+                json!({ "dryRun": true, "export": {
+                    "@context": ["https://hcp.example/contexts/v2"],
+                    "type": "ContextExport",
+                    "schema": "https://hcp.example/spec/export/2.0",
+                    "subject": { "id": "urn:x:subject" },
+                    "exportedBy": "did:key:z6MkProvider",
+                    "exportedAt": TS,
+                    "entries": [],
+                    "rules": [],
+                }}),
+                parses::<hcp::import::v0_2::Payload>,
+                validates::<hcp::import::v0_2::Payload>,
+            ),
+            (
+                json!({ "outcomes": [
+                    { "id": fixtures::ENTRY_ID, "outcome": "rejected", "reason": "id held with different content" },
+                ], "dryRun": true }),
+                parses::<hcp::import::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+            (
+                json!({ "entryId": fixtures::ENTRY_ID }),
+                parses::<hcp::entries::hard_delete::v0_1::Payload>,
+                validates::<hcp::entries::hard_delete::v0_1::Payload>,
+            ),
+            (
+                json!({ "entryId": fixtures::ENTRY_ID, "hardDeleted": true, "respondedAt": TS }),
+                parses::<hcp::entries::hard_delete::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_CONFIRM_0_1,
+            (
+                json!({ "entryId": fixtures::ENTRY_ID, "disposition": "confirmed", "expectedVersion": 1 }),
+                parses::<hcp::entries::confirm::v0_1::Payload>,
+                validates::<hcp::entries::confirm::v0_1::Payload>,
+            ),
+            (
+                json!({ "entry": whole_entry(&json!({
+                    "categories": ["preferences"],
+                }), Some(json!([{
+                    "disposition": "confirmed",
+                    "confirmedBy": { "id": "urn:x:subject" },
+                    "confirmedAt": TS,
+                }]))) }),
+                parses::<hcp::entries::confirm::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
+            (
+                json!({
+                    "entryId": fixtures::ENTRY_ID,
+                    "categories": ["preferences", "health"],
+                    "expectedVersion": 1,
+                }),
+                parses::<hcp::entries::set_categories::v0_1::Payload>,
+                validates::<hcp::entries::set_categories::v0_1::Payload>,
+            ),
+            (
+                json!({ "entry": whole_entry(&json!({
+                    "categories": ["preferences", "health"],
+                }), None) }),
+                parses::<hcp::entries::set_categories::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
+            (
+                json!({
+                    "entryId": fixtures::ENTRY_ID,
+                    "permittedPurposes": [PURPOSE],
+                    "expectedVersion": 1,
+                }),
+                parses::<hcp::entries::restrict_purposes::v0_1::Payload>,
+                validates::<hcp::entries::restrict_purposes::v0_1::Payload>,
+            ),
+            (
+                json!({ "entry": whole_entry(&json!({
+                    "categories": ["preferences"],
+                    "permittedPurposes": [PURPOSE],
+                }), None) }),
+                parses::<hcp::entries::restrict_purposes::v0_1::Response>,
+            ),
+        ),
+        // Chunked export and import (trust-tasks-tf #1486): the backup
+        // family's `chunkedTrustTask` descriptor and chunks.
+        (
+            uris::TASK_HCP_EXPORT_INITIATE_0_1,
+            (
+                json!({ "includeVersions": true, "maxChunkSize": 262_144 }),
+                parses::<hcp::export::initiate::v0_1::Payload>,
+                validates::<hcp::export::initiate::v0_1::Payload>,
+            ),
+            (
+                json!({ "descriptor": chunk_descriptor() }),
+                parses::<hcp::export::initiate::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_IMPORT_INITIATE_0_1,
+            (
+                json!({
+                    "expectedSha256": CHUNKED_SHA256,
+                    "expectedSizeBytes": 524_300,
+                    "chunks": chunk_descriptor()["chunks"].clone(),
+                    "dryRun": true,
+                }),
+                parses::<hcp::import::initiate::v0_1::Payload>,
+                validates::<hcp::import::initiate::v0_1::Payload>,
+            ),
+            (
+                json!({ "bundleId": BUNDLE, "expiresAt": TS }),
+                parses::<hcp::import::initiate::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_TRANSFER_PUT_CHUNK_0_1,
+            (
+                json!({
+                    "bundleId": BUNDLE,
+                    "index": 2,
+                    "digestMultibase": CHUNK_2_DIGEST,
+                    "data": "YmFja3VwLXRhaWwh",
+                }),
+                parses::<hcp::transfer::put_chunk::v0_1::Payload>,
+                validates::<hcp::transfer::put_chunk::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "bundleId": BUNDLE,
+                    "index": 2,
+                    "stored": true,
+                    "remainingCount": 0,
+                    "expiresAt": TS,
+                }),
+                parses::<hcp::transfer::put_chunk::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_TRANSFER_GET_CHUNK_0_1,
+            (
+                json!({ "bundleId": BUNDLE, "index": 2 }),
+                parses::<hcp::transfer::get_chunk::v0_1::Payload>,
+                validates::<hcp::transfer::get_chunk::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "bundleId": BUNDLE,
+                    "index": 2,
+                    "digestMultibase": CHUNK_2_DIGEST,
+                    "data": "YmFja3VwLXRhaWwh",
+                    "expiresAt": TS,
+                }),
+                parses::<hcp::transfer::get_chunk::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_IMPORT_FINALIZE_0_1,
+            (
+                json!({ "bundleId": BUNDLE }),
+                parses::<hcp::import::finalize::v0_1::Payload>,
+                validates::<hcp::import::finalize::v0_1::Payload>,
+            ),
+            (
+                json!({ "result": chunk_descriptor() }),
+                parses::<hcp::import::finalize::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_TRANSFER_END_0_1,
+            (
+                json!({ "bundleId": BUNDLE }),
+                parses::<hcp::transfer::end::v0_1::Payload>,
+                validates::<hcp::transfer::end::v0_1::Payload>,
+            ),
+            (
+                json!({ "bundleId": BUNDLE, "ended": true }),
+                parses::<hcp::transfer::end::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_CONTEXT_SOURCES_SET_0_1,
+            (
+                json!({ "sources": [context_source()] }),
+                parses::<hcp::context_sources::set::v0_1::Payload>,
+                validates::<hcp::context_sources::set::v0_1::Payload>,
+            ),
+            (
+                json!({ "sources": [context_source()], "changed": true, "previous": ["work"] }),
+                parses::<hcp::context_sources::set::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_CONTEXT_SOURCES_GET_0_1,
+            (
+                json!({}),
+                parses::<hcp::context_sources::get::v0_1::Payload>,
+                validates::<hcp::context_sources::get::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "sources": [context_source()],
+                    "maxSources": 1,
+                    "providerExcludedPrefixes": ["credential/"],
+                }),
+                parses::<hcp::context_sources::get::v0_1::Response>,
+            ),
+        ),
     ]
+}
+
+/// A context source as `hcp/_shared/0.2/context-source` shapes it: a mapped
+/// prefix covered by a longer one, an exclusion and a default.
+#[cfg(feature = "hcp")]
+fn context_source() -> Value {
+    json!({
+        "contextId": "general",
+        "prefixes": [
+            { "prefix": "user/", "category": "general_preferences" },
+            { "prefix": "user/health/", "category": "health_context" },
+        ],
+        "excludedPrefixes": ["archive/"],
+        "defaultCategory": "general_preferences",
+    })
+}
+
+/// A whole HCP `Entry` (HCP 4.2) as the Management Client receives it, with
+/// `classification` and, where given, the current version's confirmations.
+#[cfg(feature = "hcp")]
+fn whole_entry(classification: &Value, confirmations: Option<Value>) -> Value {
+    use vta_hcp::stub::fixtures;
+    let mut provenance = json!({
+        "assertedBy": { "id": "urn:x:subject", "assurance": "authenticated" },
+        "assertedAt": TS,
+        "source": "person-input",
+        "submittedByClient": {
+            "id": "did:example:keyring",
+            "name": "Management Client",
+            "operator": { "id": "urn:x:subject", "name": "Authorizing Principal" },
+        },
+        "authorizedUnder": "did:example:keyring",
+        "recordedByProvider": "did:key:z6MkProvider",
+        "recordedAt": TS,
+    });
+    if let Some(c) = confirmations {
+        provenance["confirmations"] = c;
+    }
+    json!({
+        "schema": "https://hcp.example/spec/entry/2.0",
+        "id": fixtures::ENTRY_ID,
+        "type": ["ContextEntry"],
+        "subject": { "id": "urn:x:subject" },
+        "content": { "profile": fixtures::TEXT_PROFILE, "value": "Vegetarian" },
+        "assertion": { "declarationType": "person-declared" },
+        "classification": classification,
+        "record": { "status": "active", "version": 1, "provenance": provenance },
+    })
 }
 
 /// `vta/webs/dids/*/0.1` and `create/0.2` — the did:webs lifecycle.
@@ -6108,6 +11256,7 @@ type RespParts = (Value, ParseFn);
 /// so a fixture here is the last place a specimen phone number or address
 /// belongs — anything an implementer might copy is shaped to be obviously
 /// fictional.
+#[allow(deprecated)] // the predecessors of #1552's widened persona tasks: superseded, still served
 fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     use vta_sdk::trust_tasks as u;
 
@@ -6244,6 +11393,37 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "correlation": { "severity": "high", "sharedAttributeCount": 1 }
                 }),
                 parses::<specs::persona::profile::compose::v1_1::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_PROFILE_COMPOSE_1_2,
+            (
+                // One claim of each form, so the witness exercises the
+                // untagged discrimination between a typed and a held claim.
+                json!({
+                    "contextId": CTX,
+                    "name": "Co-op",
+                    "claims": [
+                        { "type": "name.display", "valueType": "string", "value": "Fixture",
+                          "slot": "displayName" },
+                        { "type": "email.personal", "valueType": "string",
+                          "value": "fixture@example.test", "share": "pool" },
+                        { "attributeId": ATTR }
+                    ],
+                    "personaDid": PERSONA_DID,
+                    "label": "Fixture at the co-op"
+                }),
+                parses::<specs::persona::profile::compose::v1_2::Payload>,
+                validates::<specs::persona::profile::compose::v1_2::Payload>,
+            ),
+            (
+                json!({
+                    "profileId": PROFILE, "scope": "pool", "version": 3,
+                    "pooled": [{ "attributeId": ATTR, "wasCreated": false }],
+                    "binding": { "personaDid": PERSONA_DID, "version": 4, "alsoBoundPersonaCount": 0 },
+                    "correlation": { "severity": "high", "sharedAttributeCount": 1 }
+                }),
+                parses::<specs::persona::profile::compose::v1_2::Response>,
             ),
         ),
         (
@@ -6475,6 +11655,22 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            u::TASK_PERSONA_BINDING_SET_1_1,
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID, "profileId": PROFILE }),
+                parses::<specs::persona::binding::set::v1_1::Payload>,
+                validates::<specs::persona::binding::set::v1_1::Payload>,
+            ),
+            (
+                json!({
+                    "contextId": CTX, "personaDid": PERSONA_DID, "profileId": PROFILE,
+                    "version": 3, "materialisedClaimCount": 1, "boundAt": NOW,
+                    "correlation": { "severity": "none", "alsoBoundPersonaCount": 0 }
+                }),
+                parses::<specs::persona::binding::set::v1_1::Response>,
+            ),
+        ),
+        (
             u::TASK_PERSONA_BINDING_GET_1_0,
             (
                 json!({ "contextId": CTX, "personaDid": PERSONA_DID }),
@@ -6489,6 +11685,23 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "profileId": PROFILE, "profileName": "Work", "claimCount": 1, "boundAt": NOW
                 }),
                 parses::<specs::persona::binding::get::v1_0::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_BINDING_GET_1_1,
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID }),
+                parses::<specs::persona::binding::get::v1_1::Payload>,
+                validates::<specs::persona::binding::get::v1_1::Payload>,
+            ),
+            (
+                // Thin by construction: bound, a label, a count. There is
+                // nowhere in this shape to put a claim value.
+                json!({
+                    "contextId": CTX, "personaDid": PERSONA_DID, "bound": true,
+                    "profileId": PROFILE, "profileName": "Work", "claimCount": 1, "boundAt": NOW
+                }),
+                parses::<specs::persona::binding::get::v1_1::Response>,
             ),
         ),
         (
@@ -6533,6 +11746,21 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 json!({ "contactId": CONTACT, "rev": 2, "wasCreated": false,
                         "annotationsChanged": true }),
                 parses::<specs::persona::contact::put::v1_2::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_CONTACT_PUT_1_3,
+            (
+                // The annotating form: a star and a list, no revision.
+                json!({ "contextId": CTX, "contactId": CONTACT, "starred": true,
+                        "lists": [LIST_ID] }),
+                parses::<specs::persona::contact::put::v1_3::Payload>,
+                validates::<specs::persona::contact::put::v1_3::Payload>,
+            ),
+            (
+                json!({ "contactId": CONTACT, "rev": 2, "wasCreated": false,
+                        "annotationsChanged": true }),
+                parses::<specs::persona::contact::put::v1_3::Response>,
             ),
         ),
         (
@@ -6658,6 +11886,37 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            u::TASK_PERSONA_DISCLOSURE_PREVIEW_1_1,
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID, "verifierDid": VERIFIER,
+                        "purpose": "age check at entry" }),
+                parses::<specs::persona::disclosure::preview::v1_1::Payload>,
+                validates::<specs::persona::disclosure::preview::v1_1::Payload>,
+            ),
+            (
+                json!({
+                    "previewId": PREVIEW,
+                    // Pairwise, not the persona DID: the account is not the face.
+                    "subject": SUBJECT,
+                    "claims": [
+                        { "type": "name.display", "value": "Fixture Name",
+                          "provenance": "selfAsserted", "rung": "whole",
+                          "newToThisVerifier": true },
+                        // A predicate claim carries NO value. That absence is
+                        // the point, and the witness shows it.
+                        { "type": "person.birthDate",
+                          "predicate": { "op": "gte", "arg": 18 },
+                          "provenance": "credentialBacked", "rung": "predicate",
+                          "newToThisVerifier": true }
+                    ],
+                    "renderer": { "id": "rcard", "drops": [] },
+                    "correlation": { "severity": "low" },
+                    "expiresAt": "2026-01-01T00:05:00Z"
+                }),
+                parses::<specs::persona::disclosure::preview::v1_1::Response>,
+            ),
+        ),
+        (
             u::TASK_PERSONA_DISCLOSURE_PRESENT_1_0,
             (
                 json!({ "contextId": CTX, "previewId": PREVIEW, "challenge": "fixture-nonce" }),
@@ -6686,6 +11945,24 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "rungs": ["whole"], "disclosedAt": NOW
                 }]}),
                 parses::<specs::persona::disclosure::history::v1_0::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_DISCLOSURE_HISTORY_1_1,
+            (
+                // The question the agent-scoped pool owes the holder: where has
+                // this fact reached.
+                json!({ "attributeType": "address.postal" }),
+                parses::<specs::persona::disclosure::history::v1_1::Payload>,
+                validates::<specs::persona::disclosure::history::v1_1::Payload>,
+            ),
+            (
+                json!({ "disclosures": [{
+                    "disclosureId": DISCLOSURE, "contextId": CTX, "verifierDid": VERIFIER,
+                    "personaDid": PERSONA_DID, "claimTypes": ["address.postal"],
+                    "rungs": ["whole"], "disclosedAt": NOW
+                }]}),
+                parses::<specs::persona::disclosure::history::v1_1::Response>,
             ),
         ),
         (
@@ -6829,6 +12106,19 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 json!({ "contextId": CTX, "personaDid": PERSONA_DID,
                         "profileId": PROFILE, "version": 5 }),
                 parses::<specs::persona::local::binding::set::v1_0::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_LOCAL_BINDING_SET_1_1,
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID, "profileId": PROFILE }),
+                parses::<specs::persona::local::binding::set::v1_1::Payload>,
+                validates::<specs::persona::local::binding::set::v1_1::Payload>,
+            ),
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID,
+                        "profileId": PROFILE, "version": 5 }),
+                parses::<specs::persona::local::binding::set::v1_1::Response>,
             ),
         ),
     ]
@@ -7003,15 +12293,13 @@ fn backup_and_management_witnesses() -> Vec<(&'static str, ReqParts, RespParts)>
 /// with neither.
 fn did_summaries() -> Vec<Value> {
     use crate::operations::dids::DidSummary;
-    let at = chrono::DateTime::parse_from_rfc3339("2026-11-17T10:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let at = affinidi_time::parse_rfc3339("2026-11-17T10:00:00Z").unwrap();
     let base = |did: &str, method: &'static str| DidSummary {
         did: did.into(),
         method,
         context_id: Some("personal".into()),
         class: None,
-        level: 1,
+        level: Ok(1),
         primary: false,
         deactivated: false,
         server_id: None,
@@ -7043,10 +12331,35 @@ fn did_summaries() -> Vec<Value> {
     let mut key = base("did:key:z6Mkhold", "key");
     key.label = Some("holder".into());
     key.signing_key_id = Some("did:key:z6Mkhold#z6Mkhold".into());
-    vec![webvh.to_value(), webs.to_value(), key.to_value()]
+    vec![
+        webvh.to_value().unwrap(),
+        webs.to_value().unwrap(),
+        key.to_value().unwrap(),
+    ]
 }
 
-#[allow(deprecated)] // vta/webvh/dids/rotate-keys/1.0: still served; whether to move is a pending decision
+/// An ML-DSA-87 key's own `did:key`, the longest any key type has (3,552
+/// characters at most): over the 2,048 that `vta/dids/{get,resolve}/0.1` admit,
+/// within 0.2's 4,096.
+fn ml_dsa_87_did_key() -> String {
+    use vta_signing::Signer as _;
+    let did =
+        vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[7; 32])
+            .expect("an ML-DSA-87 key")
+            .public_key()
+            .to_did_key();
+    assert!((2049..=4096).contains(&did.len()), "{}", did.len());
+    did
+}
+
+/// A `did:peer:2` over the 4,096 characters the versions before
+/// trust-tasks-tf #1648 admit, within the 8,192 after.
+fn pq_client_peer() -> String {
+    crate::test_support::did_over_4096()
+}
+
+// `vta/dids/{get,resolve}/0.1` are superseded by 0.2 and still served.
+#[allow(deprecated)]
 fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     use specs::vta::{contexts as ctx, services as svc, webvh as wv};
 
@@ -7164,6 +12477,56 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            // 2.0: the keys leave only sealed v3 to the request's single-use
+            // ML-KEM-1024 `sealingKey`.
+            uris::TASK_CONTEXTS_SECRETS_2_0,
+            (
+                json!({
+                    "id": "rooms/host-1",
+                    "sealingKey": vta_sdk::sealed_transfer::generate_mlkem1024_keypair()
+                        .1
+                        .to_multibase(),
+                }),
+                parses::<ctx::secrets::v2_0::Payload>,
+                validates::<ctx::secrets::v2_0::Payload>,
+            ),
+            (
+                json!({
+                    "did": "did:webvh:QmExample:example.com:rooms:host-1",
+                    "bundleVersion": 1,
+                    "bundleDigest": "0".repeat(64),
+                    "sealedSecrets": "-----BEGIN VTA SEALED BUNDLE-----\nAAAA\n-----END VTA SEALED BUNDLE-----\n",
+                }),
+                parses::<ctx::secrets::v2_0::Response>,
+            ),
+        ),
+        (
+            uris::TASK_CONTEXTS_SECRETS_ADOPTED_0_2,
+            (
+                json!({
+                    "changeId": "urn:uuid:5f0e7d21-6c3b-4a9e-9d10-2b3c4d5e6f70",
+                    "did": "did:webvh:QmExample:example.com:rooms:host-1",
+                    "phase": "loaded",
+                    "bundleDigest": "0".repeat(64),
+                    "proofs": [{
+                        "keyId": "did:webvh:QmExample:example.com:rooms:host-1#key-2",
+                        "value": "hR3vN8kQ1mT6wY0zA4cE7gJ2lO5qS9uX3bD6fH8iK1n",
+                    }],
+                }),
+                parses::<ctx::secrets::adopted::v0_2::Payload>,
+                validates::<ctx::secrets::adopted::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "changeId": "urn:uuid:5f0e7d21-6c3b-4a9e-9d10-2b3c4d5e6f70",
+                    "phase": "loaded",
+                    "recordedAt": "2027-01-10T09:00:21Z",
+                    "nextNoticeAfter": "2027-01-11T09:05:00Z",
+                }),
+                parses::<ctx::secrets::adopted::v0_2::Response>,
+            ),
+        ),
+        (
             uris::TASK_CONTEXTS_PREVIEW_DELETE_2_0,
             (
                 json!({ "id": "personal" }),
@@ -7231,6 +12594,32 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_VTA_DIDS_GET_0_2,
+            (
+                // 0.2's one change: a `did` over 0.1's 2,048 characters.
+                json!({ "did": ml_dsa_87_did_key() }),
+                parses::<vti_specs::vta::dids::get::v0_2::Payload>,
+                validates::<vti_specs::vta::dids::get::v0_2::Payload>,
+            ),
+            (
+                json!({ "did": did_summaries()[0] }),
+                parses::<vti_specs::vta::dids::get::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_VTA_DIDS_GET_0_3,
+            (
+                // 0.3's one change: a `did` over 0.2's 4,096 characters.
+                json!({ "did": pq_client_peer() }),
+                parses::<vti_specs::vta::dids::get::v0_3::Payload>,
+                validates::<vti_specs::vta::dids::get::v0_3::Payload>,
+            ),
+            (
+                json!({ "did": did_summaries()[0] }),
+                parses::<vti_specs::vta::dids::get::v0_3::Response>,
+            ),
+        ),
+        (
             uris::TASK_VTA_DIDS_METHODS_LIST_0_1,
             (
                 json!({}),
@@ -7257,6 +12646,71 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     .to_value(),
                 ] }),
                 parses::<vti_specs::vta::dids::methods::list::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_VTA_DIDS_RESOLVE_0_1,
+            (
+                json!({
+                    "did": "did:webvh:QmBobScid:bob.example",
+                    "versionTime": "2026-11-01T00:00:00Z",
+                }),
+                parses::<vti_specs::vta::dids::resolve::v0_1::Payload>,
+                validates::<vti_specs::vta::dids::resolve::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "didDocument": {
+                        "id": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    },
+                    "didDocumentMetadata": {
+                        "created": "2026-10-02T09:12:00Z",
+                        "versionId": "2-QmBobEntryHash",
+                        "deactivated": false,
+                    },
+                    "didResolutionMetadata": { "contentType": "application/did+json" },
+                }),
+                parses::<vti_specs::vta::dids::resolve::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_VTA_DIDS_RESOLVE_0_2,
+            (
+                // 0.2's one change: a `did` over 0.1's 2,048 characters.
+                json!({ "did": ml_dsa_87_did_key() }),
+                parses::<vti_specs::vta::dids::resolve::v0_2::Payload>,
+                validates::<vti_specs::vta::dids::resolve::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "didDocument": {
+                        "id": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    },
+                    "didDocumentMetadata": {
+                        "created": "2026-10-02T09:12:00Z",
+                        "versionId": "2-QmBobEntryHash",
+                        "deactivated": false,
+                    },
+                    "didResolutionMetadata": { "contentType": "application/did+json" },
+                }),
+                parses::<vti_specs::vta::dids::resolve::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_VTA_DIDS_RESOLVE_0_3,
+            (
+                // 0.3's one change: a `did` over 0.2's 4,096 characters.
+                json!({ "did": pq_client_peer() }),
+                parses::<vti_specs::vta::dids::resolve::v0_3::Payload>,
+                validates::<vti_specs::vta::dids::resolve::v0_3::Payload>,
+            ),
+            (
+                json!({
+                    "didDocument": { "id": pq_client_peer() },
+                    "didDocumentMetadata": {},
+                    "didResolutionMetadata": { "contentType": "application/did+json" },
+                }),
+                parses::<vti_specs::vta::dids::resolve::v0_3::Response>,
             ),
         ),
         (
@@ -7314,6 +12768,19 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
+            (
+                json!({ "did": did }),
+                parses::<wv::dids::rotate_keys::v1_1::Payload>,
+                validates::<wv::dids::rotate_keys::v1_1::Payload>,
+            ),
+            (
+                json!({ "did": did, "newVersionId": "2-zVer", "newScid": "QmScid", "newLogEntry": "{}",
+                  "updateKeysCount": 1, "preRotationKeyCount": 2, "serverless": false }),
+                parses::<wv::dids::rotate_keys::v1_1::Response>,
+            ),
+        ),
+        (
             uris::TASK_WEBVH_DIDS_REALIGN_KEYS_1_0,
             (
                 json!({ "did": did }),
@@ -7342,7 +12809,8 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<wv::dids::register_with_server::v1_0::Payload>,
             ),
             (
-                json!({ "did": did, "serverId": "prod", "logEntryCount": 4 }),
+                json!({ "did": did, "serverId": "prod", "logEntryCount": 4,
+                  "ext": { vta_sdk::protocols::did_management::servers::WARNINGS_EXT: ["a sentence"] } }),
                 parses::<wv::dids::register_with_server::v1_0::Response>,
             ),
         ),
@@ -7651,9 +13119,247 @@ pub(super) fn request_payload_for(uri: &str) -> Option<Value> {
 
 // ─── The sweep ───────────────────────────────────────────────────────────
 
+// ─── vta/events/* fixtures ──────────────────────────────────────────────
+
+const PEV_HOST: &str = "did:webvh:QmAda:ada.example:dinner";
+const PEV_EVENT: &str = "evt_FridayDinner2611000";
+
+fn pev_when() -> Value {
+    json!({ "start": "2026-12-04T19:00:00", "timeZone": "Europe/London", "duration": "PT3H" })
+}
+
+/// A `VtaEvent` as this VTA answers it.
+fn pev_event(status: &str) -> Value {
+    let mut e = crate::operations::hosted_events::draft_from(
+        &json!({ "contextId": "friends", "host": PEV_HOST, "title": "Friday dinner",
+                 "when": pev_when(), "placeSummary": "Leeds",
+                 "registration": { "mode": "open", "capacity": 6 }, "roster": "visible",
+                 "access": { "notes": "Ring the top bell." }, "suggestedReminderMinutes": [1440] }),
+        crate::clock::now(),
+    );
+    e.event_id = PEV_EVENT.into();
+    e.status = status.into();
+    if status != "draft" {
+        e.published_at = Some(crate::clock::now());
+    }
+    if status == "cancelled" {
+        e.sequence = 1;
+        e.cancelled_at = Some(crate::clock::now());
+        e.cancel_reason = Some("Snowed in.".into());
+    }
+    e.to_wire(true)
+}
+
+const PEV_INVITEE: &str = "did:key:z6MkGraceHopperPairwise";
+
+/// A `VtaEventInvitation` as this VTA answers it.
+fn pev_invitation() -> Value {
+    let mut i = crate::operations::hosted_invitations::new_invitation(
+        &serde_json::from_value(pev_record()).expect("a hosted event"),
+        PEV_INVITEE,
+        crate::clock::now(),
+    );
+    i.invitation_id = "inv_Gr4ceDinner000001".into();
+    i.to_wire()
+}
+
+fn pev_record() -> Value {
+    let mut e = crate::operations::hosted_events::draft_from(
+        &json!({ "contextId": "friends", "host": PEV_HOST, "title": "Friday dinner",
+                 "when": pev_when(), "registration": { "mode": "open", "capacity": 6 },
+                 "roster": "visible" }),
+        crate::clock::now(),
+    );
+    e.event_id = PEV_EVENT.into();
+    e.status = "published".into();
+    serde_json::to_value(e).expect("serialise")
+}
+
+/// A `VtaEventRegistration` as this VTA answers it.
+fn pev_registration() -> Value {
+    let now = crate::clock::now();
+    crate::operations::hosted_invitations::Registration {
+        registration_id: "reg_Gr4ceDinner000001".into(),
+        event_id: PEV_EVENT.into(),
+        context_id: "friends".into(),
+        registrant_did: PEV_INVITEE.into(),
+        display_name: Some("Grace".into()),
+        status: "going".into(),
+        guests: 1,
+        answers: Some(json!({ "dietary": "No shellfish" })),
+        code_of_conduct_acknowledged: None,
+        waitlisted_at: None,
+        roster: "visible".into(),
+        event_sequence: 1,
+        note: None,
+        created_at: now,
+        updated_at: now,
+    }
+    .to_wire(None)
+}
+
+/// A find-a-time create payload (VTI-PEV-050).
+fn ft_create_payload() -> Value {
+    json!({
+        "contextId": "friends",
+        "host": PEV_HOST,
+        "title": "Coffee to plan the garden",
+        "voters": "visible",
+        "slots": [
+            { "slotId": "sat-am", "when": { "start": "2026-12-05T10:00:00",
+              "timeZone": "Europe/London", "duration": "PT1H" } },
+            { "slotId": "sun-pm", "when": { "start": "2026-12-06T15:00:00",
+              "timeZone": "Europe/London", "duration": "PT1H" } },
+        ],
+        "invitees": [PEV_INVITEE, "did:key:z6MkAlanTuringPairwiseAlanTuringPairwise0000"],
+    })
+}
+
+/// A request with answers given, by the module's own projections.
+fn ft_sample() -> crate::operations::findtime::FindTime {
+    use crate::operations::findtime as ft;
+    let mut r = ft::new_request(&ft_create_payload(), crate::clock::now());
+    let ans = |a: &[(&str, &str)]| {
+        Some(
+            a.iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        )
+    };
+    ft::take_answer(
+        &mut r,
+        PEV_INVITEE,
+        ans(&[("sat-am", "yes"), ("sun-pm", "no")]),
+        "agent",
+        None,
+        crate::clock::now(),
+    )
+    .unwrap();
+    ft::take_answer(
+        &mut r,
+        "did:key:z6MkAlanTuringPairwiseAlanTuringPairwise0000",
+        ans(&[("sat-am", "ifNeedBe")]),
+        "invitee",
+        Some("Alan".into()),
+        crate::clock::now(),
+    )
+    .unwrap();
+    r
+}
+
+/// [`ft_sample`], closed on a chosen time with its draft named.
+fn ft_closed() -> crate::operations::findtime::FindTime {
+    let mut r = ft_sample();
+    crate::operations::findtime::close(&mut r, Some("sat-am"), crate::clock::now());
+    r.event_id = Some(PEV_EVENT.into());
+    r
+}
+
+fn ft_setting() -> crate::operations::findtime::Setting {
+    crate::operations::findtime::Setting {
+        context_id: "friends".into(),
+        host: PEV_HOST.into(),
+        enabled: true,
+        also_count: vec!["work".into()],
+        updated_by: "did:key:z6MkPrincipalClient".into(),
+        updated_at: crate::clock::now(),
+    }
+}
+
+/// A `VtaEventInviteeView`: the event as its host shows it to an invitee.
+fn pev_invitee_view() -> Value {
+    let e = pev_event("published");
+    let mut v = json!({ "full": false });
+    for k in [
+        "eventId",
+        "host",
+        "kind",
+        "status",
+        "title",
+        "when",
+        "registration",
+        "roster",
+        "sequence",
+    ] {
+        v[k] = e[k].clone();
+    }
+    v
+}
+
+/// The `EventRef` a registration's answer carries.
+fn pev_ref() -> Value {
+    crate::operations::hosted_invitations::event_ref(
+        &serde_json::from_value(pev_record()).expect("a hosted event"),
+    )
+}
+
 // ─── vta/calendar/* fixtures ────────────────────────────────────────────
 
 const CAL_COMMUNITY: &str = "did:webvh:QmCommunity:vtc.example.org";
+
+const CONNECTOR_ID: &str = "cconn_Q7xk2Lw9Ks6Pm1Tq8Zr2";
+
+fn connector_in(state: &str, extra: Value) -> Value {
+    let mut c = json!({
+        "connectorId": CONNECTOR_ID, "contextId": "personal", "provider": "google",
+        "label": "Work calendar", "state": state,
+        "coverage": [{ "contextId": "personal", "write": "busy" }],
+        "busy": { "enabled": true }, "pendingWrites": 0,
+        "createdAt": "2026-11-30T09:00:00Z", "updatedAt": "2026-11-30T09:01:00Z",
+    });
+    for (k, v) in extra.as_object().expect("object") {
+        c[k] = v.clone();
+    }
+    c
+}
+
+static CONNECTOR_AUTHORIZING: LazyLock<Value> =
+    LazyLock::new(|| connector_in("authorizing", json!({})));
+static CONNECTOR_ACTIVE: LazyLock<Value> = LazyLock::new(|| {
+    connector_in(
+        "active",
+        json!({ "lastWriteAt": "2026-11-30T09:02:00Z", "lastReadAt": "2026-11-30T09:02:00Z" }),
+    )
+});
+static CONNECTOR_REMOVING: LazyLock<Value> = LazyLock::new(|| {
+    connector_in(
+        "removing",
+        json!({ "lastFault": { "code": "rateLimited", "occurredAt": "2026-11-30T09:03:00Z" } }),
+    )
+});
+/// 0.2: a Microsoft connector with a device authorization open (VTI-CAL-120).
+static CONNECTOR_AWAITING: LazyLock<Value> = LazyLock::new(|| {
+    connector_in(
+        "awaitingUser",
+        json!({ "provider": "microsoft", "flow": "deviceCode" }),
+    )
+});
+/// 0.3: one Google connector serving two contexts, each with its own calendar — the work
+/// one written, the personal one being made (VTI-CAL-127).
+static CONNECTOR_SHARED: LazyLock<Value> = LazyLock::new(|| {
+    connector_in(
+        "active",
+        json!({
+            "coverage": [
+                { "contextId": "personal", "write": "busy" },
+                { "contextId": "work", "write": "titles", "calendarName": "Work (VTI)" }
+            ],
+            "calendars": [
+                { "contextId": "personal", "name": "VTI \u{2014} Personal", "state": "creating" },
+                { "contextId": "work", "name": "Work (VTI)", "state": "active" }
+            ],
+            "flow": "authorizationCode",
+        }),
+    )
+});
+/// 0.2: busy time from a private iCalendar address — no coverage, no flow (VTI-CAL-123).
+static CONNECTOR_ICS: LazyLock<Value> = LazyLock::new(|| {
+    connector_in(
+        "reauthorizationRequired",
+        json!({ "provider": "icsBusy", "coverage": [], "connectorId": "cconn_Ics7xk2Lw9Ks6Pm1Tq",
+                "lastFault": { "code": "addressRejected", "occurredAt": "2026-11-30T09:03:00Z" } }),
+    )
+});
 const CAL_EVENT: &str = "evt_AAAAAAAAAAAAAAAA";
 
 fn cal_entry() -> Value {
@@ -7718,6 +13424,16 @@ fn cal_receipt() -> Value {
 /// Coverage: the witness table and the derived census agree exactly, in both
 /// directions. A sibling stream rebinding a URI onto a published spec lands
 /// here first — that is the point.
+#[test]
+#[allow(deprecated)]
+fn a_removed_suspension_is_not_an_acl_entry_0_5() {
+    // Why the 0.5-era answers omit it rather than render it (CONVENTIONS
+    // §17): their schemas refuse the cause, and no other may stand in.
+    let removed = json!({ "entry": removed_entry_v0_6() });
+    assert!(serde_json::from_value::<specs::acl::show::v0_5::Response>(removed.clone()).is_err());
+    assert!(serde_json::from_value::<specs::acl::show::v0_6::Response>(removed).is_ok());
+}
+
 #[test]
 fn every_published_dispatched_uri_has_a_witness() {
     let expected = resolved_uris();
@@ -7864,9 +13580,12 @@ mod pqc_key_type_conformance {
     /// this asserts the post-quantum one separately rather than changing what
     /// the rest of the suite is about.
     #[test]
+    #[allow(deprecated)] // keys/show/0.1 is still served beside 0.2
     fn a_post_quantum_key_record_validates_against_the_published_schema() {
         for key_type in [KeyType::MlDsa44, KeyType::MlDsa65] {
             let record = KeyRecord {
+                owner: None,
+                owner_handle: None,
                 key_type: key_type.clone(),
                 ..key_record()
             };

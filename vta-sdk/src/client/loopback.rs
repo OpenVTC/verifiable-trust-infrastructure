@@ -118,6 +118,7 @@ impl super::VtaClient {
             reply_resolver: Arc::new(tokio::sync::OnceCell::new()),
             require_signed_replies: false,
             receive_leg: Default::default(),
+            #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             transport: super::Transport::Rest {
                 client: crate::http::rest_client(),

@@ -106,6 +106,14 @@ pub async fn handle_trust_task(
         )),
     };
 
+    // Learn-from-inbound: authcrypt proved this sender is speaking DIDComm
+    // now, so a push that repeats until answered plans by it
+    // (`vti_common::tsp_reach`).
+    #[cfg(feature = "tsp")]
+    if let Ok(sender) = authenticated {
+        app_state.tsp_reach.record_didcomm(sender);
+    }
+
     let response = match authenticated {
         // Whether this is a request to authorize, a response to deliver or an
         // error to stop at is the spine's to read. Authcrypt sealed this

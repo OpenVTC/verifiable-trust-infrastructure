@@ -43,11 +43,13 @@ A running `vtc` binary on port 8200 with:
 - An ephemeral admin DID authorised on the VTA for the context that
   will host this VTC. The PNM CLI prints one during the VTC setup
   wizard; you'll paste it into `pnm acl create --did ... --role
-  admin --contexts <ctx> --expires 1h`.
+  admin --contexts <ctx> --claim-by 1h`.
 - Rust 1.95.0+ + `cargo` on your local box.
-- OS keyring support (default — see the alternatives in the
-  [secret backends doc](../02-vta/secret-backends.md), which apply
-  equally to the VTC).
+- Somewhere to keep the VTC's key bundle: the OS keyring on macOS /
+  Windows, or on a Linux server an encrypted file (the wizard can create
+  its passphrase file). See [Secret storage](#secret-storage) below and the
+  [secret backends doc](../02-vta/secret-backends.md), which applies equally
+  to the VTC.
 
 ## Setup flow
 
@@ -64,7 +66,7 @@ sequenceDiagram
     CLI->>Op: DIDComm messaging choice
     CLI->>CLI: Mint ephemeral did:key<br/>(round-trip identity)
     CLI->>Op: Print ephemeral DID
-    Op->>VTA: pnm contexts create / acl create<br/>--admin-did <eph> --admin-expires 1h --admin-handoff
+    Op->>VTA: pnm contexts create / acl create<br/>--admin-did <eph> --admin-claim-by 1h
     Op->>CLI: Confirm ACL grant
     CLI->>VTA: Authenticate ephemeral key<br/>List did-hosting servers + domains
     CLI->>Op: Pick did-hosting server / domain / path<br/>then secrets backend
@@ -92,7 +94,7 @@ The wizard prompts:
 | 2 | VTC base URL | The URL the daemon will publish (e.g. `https://community.example.com`) |
 | 3 | VTA DID | The VTA's `did:webvh:...` identifier. Transport endpoints are resolved from the DID document — no separate VTA URL prompt |
 | 4 | Context name | The context inside the VTA that will own this VTC (created via `cnm contexts create` if it doesn't already exist) |
-| 5 | DIDComm messaging | Use the VTA's mediator, supply a different one, or skip |
+| 5 | DIDComm messaging | Use the VTA's mediator, supply a different one, or skip. A community at key assurance level 2 (the default, below) needs one |
 
 The wizard prints an ephemeral `did:key` and pauses. **Authorise it
 on the VTA** (this is the operator's choice — it's how you prove
@@ -104,8 +106,7 @@ pnm acl create \
     --did "did:key:z6Mk..." \
     --role admin \
     --contexts mycommunity \
-    --expires 1h \
-    --handoff
+    --claim-by 1h
 ```
 
 Press Enter in the VTC setup wizard. Now that the ephemeral key is
@@ -136,6 +137,78 @@ then runs over the auto-selected transport (DIDComm-first when both are
 advertised). If the VTA DID can't be resolved or reached, the wizard
 falls back to the VTA's own 0-or-1-server auto-selection (no path
 prompt — the VTA picks a server or self-hosts).
+
+### Key assurance level
+
+Next the wizard asks the **key assurance level** of the community's DID
+(VTI-KEY-070 onward), offering level 2 first, as the default:
+
+- **Level 2** — separated key roles, minted from `vtc-key-roles`. The VTA keeps
+  the keys that sign the community's credentials (Ed25519 and ML-DSA-44) and
+  update its DID; this VTC holds only its operational and messaging keys. Every
+  credential, invitation and status list is signed by the VTA as the community
+  (`vta/dids/attest/0.1`); if the VTA is unreachable, issuing fails rather than
+  falling back to a key of the VTC's own.
+- **Level 1** — one signing key, held by this VTC (`vtc-host`), as before.
+
+`vtc setup --key-assurance 1` (or `2`) answers in advance. Only a new community
+chooses: the level is part of the DID minted now.
+
+A did:webs community is level 1, and the wizard says so without asking. If
+level 2 is not possible — no mediator was chosen, the VTA shares neither TSP
+nor DIDComm with the transports chosen (the community's link to its VTA has no
+REST arm), or the VTA does not serve
+`vta/dids/attest/0.1` (asked with the setup key; `pnm vta tasks --check
+vta/dids/attest/0.1` shows the same) — the wizard says why and asks whether to
+go on at level 1, defaulting to no, which stops setup before anything is
+minted.
+
+`--key-assurance 2` is checked against the mediator and transports before the
+ACL step, so nothing is granted at the VTA for a setup that would be refused.
+
+At level 2, once the DID is minted and saved, setup writes the community's entry at the
+VTA, as the admin DID the setup DID handed off to: `initiator` in the context,
+with the capabilities its [rooms](community-rooms.md) use and its **seal**, a
+`sign-attestation` grant for its own DID (VTI-ACL-111). If that write fails, the
+summary prints the `pnm acl create … --attestation-grant <vtc-did>` command to
+run instead; until it runs, the community can issue nothing. The grant lasts
+only while the admin DID that wrote it stays an administrator (VTI-ACL-112):
+before retiring that DID, have another administrator write it again. The key bundle
+also stores a derivation root generated for it, so the at-rest storage key, the
+install-token signer, the audit key and the hidden-vetting and voting keys
+never derive from the operational key (VTI-KEY-079, VTI-KEY-114). See
+[non-interactive setup](non-interactive-setup.md#key-assurance-level).
+
+### Secret storage
+
+The wizard then asks where to keep the VTC's key bundle. It offers only
+backends this build has and this host can use, with the same choices and
+defaults as `vta setup`:
+
+- **macOS / Windows**: **OS keyring** is the default (Keychain, Credential
+  Manager).
+- **Linux**: **Encrypted file** → **Passphrase in a file** is the default. The
+  Linux keyring is the login session's Secret Service, which a VTC run as a
+  system service does not have; on a host with no session bus (a VPS over
+  SSH, a container) it is not offered at all. The wizard suggests
+  `seed.passphrase` beside `config.toml` and offers to create it with a random
+  passphrase at mode 0600; one that exists must be a non-empty file readable
+  by its owner only. Keep a copy of it apart from the data directory. The
+  bundle goes to `<data_dir>/secret.enc` unless you give a path. On a host
+  with a TPM 2.0 (feature `tpm`) the TPM is the default key source instead.
+- Cloud backends (AWS, GCP, Azure, Kubernetes) are offered when compiled in.
+  A systemd credential can key the encrypted file only when setup itself runs
+  with that credential delivered (`$CREDENTIALS_DIRECTORY`); the wizard
+  refuses it at once otherwise.
+
+A key bundle kept in the clear — inline in `config.toml` or in a plaintext
+file — is **not offered**. The VTC's at-rest storage key is derived from the
+bundle, so anyone who can read that file can decrypt the whole store. For
+local development only, ask for one explicitly with `backend = "plaintext"`
+under `[secrets]` in a [`setup --from`](non-interactive-setup.md) file. A VTC
+already set up on one keeps starting, with a `SECURITY:` warning at every
+boot; [moving it](non-interactive-setup.md#choosing-a-secret-store-backend)
+clears the warning.
 
 It then drives the provision-integration round trip against the VTA,
 opens the sealed bundle, and writes:
@@ -180,8 +253,8 @@ same shape the mediator and did-hosting services use:
    vtc setup --setup-key-out /srv/vtc/setup-key.json --context mycommunity
    # prints the exact command to run next:
    pnm contexts create --id mycommunity --name "VTC" \
-       --admin-did "did:key:z6Mk..." --admin-expires 1h --admin-handoff
-   # (or `pnm acl create ... --expires 1h --handoff` if the context already exists)
+       --admin-did "did:key:z6Mk..." --admin-claim-by 1h
+   # (or `pnm acl create ... --claim-by 1h` if the context already exists)
    ```
 
 2. Point `setup_key_file` in the TOML at that persisted key and run

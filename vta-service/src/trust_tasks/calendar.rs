@@ -8,8 +8,9 @@
 //! context the caller has no standing in is `permissionDenied`, before anything is read.
 //! The domain logic is [`crate::operations::calendar`].
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::{RejectReason, TrustTask};
 use vti_specs::vta::calendar as spec;
 
@@ -46,10 +47,8 @@ fn minutes(v: &Value, key: &str) -> Option<Vec<u32>> {
     })
 }
 
-fn instant(v: &Value, key: &str) -> Option<DateTime<Utc>> {
-    str_of(v, key)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+fn instant(v: &Value, key: &str) -> Option<SystemTime> {
+    str_of(v, key).and_then(clock::parse)
 }
 
 fn denied(doc: &Doc, why: &str) -> TrustTaskOutcome {
@@ -157,42 +156,114 @@ fn one_context<'a>(doc: &'a Doc, auth: &AuthClaims) -> Result<&'a str, TrustTask
 
 // ─── list, sync, settings ────────────────────────────────────────────────
 
+#[allow(deprecated)] // 0.1 is still served beside 0.3, for clients that send it
 pub(super) async fn handle_list(state: &AppState, auth: &AuthClaims, doc: Doc) -> TrustTaskOutcome {
     use spec::list::v0_1 as t;
     if let Err(r) = parse_payload::<t::Payload>(&doc) {
         return r;
     }
+    match list_body(
+        state,
+        auth,
+        &doc,
+        false,
+        false,
+        t::error_codes::RANGE_INVALID,
+    )
+    .await
+    {
+        Ok(body) => respond::<t::Response>(&doc, body),
+        Err(r) => r,
+    }
+}
+
+/// `vta/calendar/list/0.3`: 0.1's entries, and the ones 0.1 cannot state — events the principal
+/// hosts (VTI-CAL-025), events a person invited them to, named by `host` (VTI-PEV-030), and
+/// action items (VTI-CAL-024).
+#[allow(deprecated)] // 0.3 is still served beside 0.4, for clients that send it
+pub(super) async fn handle_list_0_3(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: Doc,
+) -> TrustTaskOutcome {
+    use spec::list::v0_3 as t;
+    if let Err(r) = parse_payload::<t::Payload>(&doc) {
+        return r;
+    }
+    match list_body(
+        state,
+        auth,
+        &doc,
+        true,
+        false,
+        t::error_codes::RANGE_INVALID,
+    )
+    .await
+    {
+        Ok(body) => respond::<t::Response>(&doc, body),
+        Err(r) => r,
+    }
+}
+
+/// `vta/calendar/list/0.4`: 0.3's entries, and the sessions on the principal's personal agenda
+/// (VTI-CAL-082).
+pub(super) async fn handle_list_0_4(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: Doc,
+) -> TrustTaskOutcome {
+    use spec::list::v0_4 as t;
+    if let Err(r) = parse_payload::<t::Payload>(&doc) {
+        return r;
+    }
+    match list_body(state, auth, &doc, true, true, t::error_codes::RANGE_INVALID).await {
+        Ok(body) => respond::<t::Response>(&doc, body),
+        Err(r) => r,
+    }
+}
+
+async fn list_body(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &Doc,
+    with_0_3: bool,
+    with_0_4: bool,
+    range_invalid: trust_tasks_rs::DeclaredErrorCode,
+) -> Result<Value, TrustTaskOutcome> {
     let p = doc.payload.clone();
-    let now = Utc::now();
+    let now = clock::now();
     let from = instant(&p, "from").unwrap_or(now);
-    let to = instant(&p, "to").unwrap_or(from + Duration::days(60));
-    if to <= from || to - from > Duration::days(400) {
-        return reject_declared(
-            &doc,
-            t::error_codes::RANGE_INVALID,
+    let to = instant(&p, "to").unwrap_or_else(|| clock::add(from, clock::days(60)));
+    if to <= from || clock::since(to, from) > clock::days(400) {
+        return Err(reject_declared(
+            doc,
+            range_invalid,
             "`to` comes after `from`, at most 400 days later",
-        );
+        ));
     }
     let named = strings(&p, "contextIds");
-    let contexts = match cal::contexts_for(state, auth, named.as_deref()).await {
-        Ok(c) => c,
-        Err(e) => return app_error_to_reject(&doc, e),
-    };
+    let contexts = cal::contexts_for(state, auth, named.as_deref())
+        .await
+        .map_err(|e| app_error_to_reject(doc, e))?;
     let tiers = strings(&p, "tiers").unwrap_or_default();
-    let all = match cal::list(state, &contexts, from, to, &tiers).await {
-        Ok(a) => a,
-        Err(e) => return app_error_to_reject(&doc, e),
-    };
-    let binding = format!("list|{contexts:?}|{from}|{to}|{tiers:?}");
+    let all = cal::list(state, &contexts, from, to, &tiers, with_0_3, with_0_4)
+        .await
+        .map_err(|e| app_error_to_reject(doc, e))?;
+    // chrono's `Display` for the instants, which earlier cursors were bound to.
+    let binding = format!(
+        "list|{with_0_3}|{with_0_4}|{contexts:?}|{}|{}|{tiers:?}",
+        clock::display(from),
+        clock::display(to)
+    );
     let Ok(offset) = offset_of(auth, &binding, str_of(&p, "cursor")) else {
-        return foreign_cursor(&doc);
+        return Err(foreign_cursor(doc));
     };
     let (items, next) = page(&all, offset, limit_of(&p, 200));
     let mut body = json!({ "items": items.iter().map(|l| l.wire.clone()).collect::<Vec<_>>() });
     if let Some(n) = next {
         body["nextCursor"] = json!(cursor_for(auth, &binding, n));
     }
-    respond::<t::Response>(&doc, body)
+    Ok(body)
 }
 
 pub(super) async fn handle_sync(state: &AppState, auth: &AuthClaims, doc: Doc) -> TrustTaskOutcome {
@@ -212,7 +283,7 @@ pub(super) async fn handle_sync(state: &AppState, auth: &AuthClaims, doc: Doc) -
     };
     let mut results = Vec::new();
     for ctx in contexts {
-        match cal::sync_context(state, &ctx, Utc::now()).await {
+        match cal::sync_context(state, &ctx, clock::now()).await {
             Ok(r) => results.extend(r),
             Err(e) => return app_error_to_reject(&doc, e),
         }
@@ -288,7 +359,7 @@ pub(super) async fn handle_settings_update(
         p.get("sync").and_then(Value::as_bool),
         minutes(&p, "defaultReminderMinutes"),
         quiet,
-        Utc::now(),
+        clock::now(),
     )
     .await
     {
@@ -423,9 +494,9 @@ pub(super) async fn handle_feeds_create(
             "a feed covers only contexts the caller has standing in",
         );
     }
-    let now = Utc::now();
+    let now = clock::now();
     let Some(expires) =
-        instant(&p, "expiresAt").filter(|e| *e > now && *e <= now + Duration::days(365))
+        instant(&p, "expiresAt").filter(|e| *e > now && *e <= clock::add(now, clock::days(365)))
     else {
         return reject_declared(
             &doc,
@@ -485,7 +556,7 @@ pub(super) async fn handle_feeds_list(
         return r;
     }
     let p = doc.payload.clone();
-    let now = Utc::now();
+    let now = clock::now();
     let include_revoked = p
         .get("includeRevoked")
         .and_then(Value::as_bool)
@@ -538,7 +609,7 @@ pub(super) async fn handle_feeds_revoke(
             "this feed was already revoked",
         );
     }
-    feed.revoked_at = Some(Utc::now());
+    feed.revoked_at = Some(clock::now());
     if let Err(e) = cal::put_feed(state, &feed).await {
         return app_error_to_reject(&doc, e);
     }
@@ -581,13 +652,13 @@ pub(super) async fn handle_export(
         Ok(c) => c,
         Err(e) => return app_error_to_reject(&doc, e),
     };
-    let lo = from.unwrap_or(DateTime::<Utc>::MIN_UTC);
-    let hi = to.unwrap_or(DateTime::<Utc>::MAX_UTC);
-    let listed = match cal::list(state, &contexts, lo, hi, &["mine".into()]).await {
+    let lo = from.unwrap_or_else(clock::earliest);
+    let hi = to.unwrap_or_else(clock::latest);
+    let listed = match cal::list(state, &contexts, lo, hi, &["mine".into()], false, false).await {
         Ok(l) => l,
         Err(e) => return app_error_to_reject(&doc, e),
     };
-    let now = Utc::now();
+    let now = clock::now();
     let ics = cal::to_ics(&listed, "titles", &auth.did, now);
     let mut body = json!({ "ics": ics });
     if p.get("includeReceipts")
@@ -602,7 +673,8 @@ pub(super) async fn handle_export(
             }
         }
         all.retain(|r| {
-            from.is_none_or(|f| r.received_at >= f) && to.is_none_or(|t| r.received_at < t)
+            let at = r.received_at;
+            from.is_none_or(|f| at >= f) && to.is_none_or(|t| at < t)
         });
         all.sort_by(|a, b| (b.received_at, &b.receipt_id).cmp(&(a.received_at, &a.receipt_id)));
         let binding = format!("export|{contexts:?}|{from:?}|{to:?}");
@@ -675,7 +747,7 @@ pub(super) async fn handle_receipts_deposit(
         .and_then(|p| p.get("document"))
         .cloned()
         .unwrap_or(Value::Null);
-    match cal::deposit_receipt(state, &ctx, &document, Utc::now()).await {
+    match cal::deposit_receipt(state, &ctx, &document, clock::now()).await {
         Ok((receipt, already)) => respond::<t::Response>(
             &doc,
             json!({ "receipt": receipt.to_wire(), "alreadyKept": already }),
@@ -746,7 +818,7 @@ pub(super) async fn handle_busy_share(
         enabled,
         last_shared_at: prior.and_then(|s| s.last_shared_at),
         updated_by: auth.did.clone(),
-        updated_at: Utc::now(),
+        updated_at: clock::now(),
     };
     if let Err(e) = cal::set_busy_share(state, &share).await {
         return app_error_to_reject(&doc, e);
@@ -759,8 +831,136 @@ pub(super) async fn handle_busy_share(
         &format!("enabled {enabled}"),
     )
     .await;
+    // The page is supplied now — or, once withdrawn, told to discard what it held — rather than
+    // at the next sync pass, which remains the retry owner (VTI-CAL-060).
+    let background = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = cal::supply_busy(&background, &ctx, clock::now()).await {
+            tracing::warn!(context = %ctx, error = %e, "busy times could not be supplied; the next sync pass tries again");
+        }
+    });
     respond::<t::Response>(&doc, json!({ "share": share.to_wire() }))
 }
+
+// ─── find-a-time ─────────────────────────────────────────────────────────
+
+/// `vta/calendar/polls/settings/set/0.1` (items 1 – 6, VTI-CAL-062).
+pub(super) async fn handle_polls_settings_set(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: Doc,
+) -> TrustTaskOutcome {
+    use crate::operations::poll_answering::{self as pa, PollChoice};
+    use spec::polls::settings::set::v0_1 as t;
+    if let Err(r) = parse_payload::<t::Payload>(&doc) {
+        return r;
+    }
+    // Item 2.
+    let ctx = match one_context(&doc, auth) {
+        Ok(c) => c.to_string(),
+        Err(r) => return r,
+    };
+    let p = doc.payload.clone();
+    let community = str_of(&p, "community").unwrap_or_default().to_string();
+    let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let mut also_count = strings(&p, "alsoCount").unwrap_or_default();
+    also_count.retain(|c| c != &ctx);
+    also_count.sort();
+    also_count.dedup();
+    // Item 2: every context counted is one the VTA holds and the caller has standing in.
+    if !also_count.is_empty() {
+        let held = match vta_support::contexts::list_contexts(&state.contexts_ks).await {
+            Ok(cs) => cs.into_iter().map(|c| c.id).collect::<Vec<_>>(),
+            Err(e) => return app_error_to_reject(&doc, e),
+        };
+        if also_count
+            .iter()
+            .any(|c| !held.contains(c) || !auth.has_context_access(c))
+        {
+            return reject_declared(
+                &doc,
+                t::error_codes::CONTEXT_UNKNOWN,
+                "`alsoCount` names a context this VTA does not hold, or one you have no standing in",
+            );
+        }
+    }
+    // Item 3: the answers come from the synced calendar (VTI-CAL-010).
+    if enabled {
+        match cal::settings(&state.calendar_ks, &ctx).await {
+            Ok(s) if s.sync => {}
+            Ok(_) => {
+                return reject_declared(
+                    &doc,
+                    t::error_codes::SYNC_OFF,
+                    "polls are answered from the synced calendar; turn sync on for this context first",
+                );
+            }
+            Err(e) => return app_error_to_reject(&doc, e),
+        }
+    }
+    // Item 4.
+    let choice = PollChoice {
+        context_id: ctx.clone(),
+        community,
+        enabled,
+        also_count,
+        updated_by: auth.did.clone(),
+        updated_at: clock::now(),
+    };
+    if let Err(e) = pa::set_choice(&state.calendar_ks, &choice).await {
+        return app_error_to_reject(&doc, e);
+    }
+    audit(
+        state,
+        "calendar.polls.settings.set",
+        &auth.did,
+        Some(&ctx),
+        &format!(
+            "enabled {enabled}, counting {} other context(s)",
+            choice.also_count.len()
+        ),
+    )
+    .await;
+    // Item 5: polls already notified are answered now, rather than at the next sync pass,
+    // which stays the retry owner. Item 6 needs nothing: a disabled choice answers nothing.
+    if enabled {
+        let background = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = pa::settle(&background, &ctx, clock::now()).await {
+                tracing::warn!(context = %ctx, error = %e, "scheduling polls could not be answered; the next sync pass tries again");
+            }
+        });
+    }
+    respond::<t::Response>(&doc, json!({ "choice": choice.to_wire() }))
+}
+
+/// `vta/calendar/polls/settings/show/0.1` (items 1 – 3).
+pub(super) async fn handle_polls_settings_show(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: Doc,
+) -> TrustTaskOutcome {
+    use spec::polls::settings::show::v0_1 as t;
+    if let Err(r) = parse_payload::<t::Payload>(&doc) {
+        return r;
+    }
+    let ctx = match one_context(&doc, auth) {
+        Ok(c) => c.to_string(),
+        Err(r) => return r,
+    };
+    match crate::operations::poll_answering::choices(&state.calendar_ks, &ctx).await {
+        Ok(cs) => respond::<t::Response>(
+            &doc,
+            json!({ "choices": cs.iter().map(|c| c.to_wire()).collect::<Vec<_>>() }),
+        ),
+        Err(e) => app_error_to_reject(&doc, e),
+    }
+}
+
+/// The principal's personal agenda (`vta/calendar/agenda/*`, VTI-CAL-080 – 084).
+#[path = "calendar_agenda.rs"]
+mod agenda;
+pub(super) use agenda::{handle_agenda_add, handle_agenda_list, handle_agenda_remove};
 
 #[cfg(test)]
 #[path = "calendar_tests.rs"]

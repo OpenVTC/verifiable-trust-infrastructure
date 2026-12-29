@@ -20,10 +20,11 @@
 //! member — the community knows who its members are — but nothing links them to a tag: the
 //! credential they lead to is blind.
 
+use crate::clock;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::SystemTime;
 
-use chrono::{DateTime, Datelike, TimeZone, Utc};
 use hkdf::Hkdf;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -108,17 +109,16 @@ pub async fn issuer(state: &AppState) -> Result<Arc<ClassIssuer>, AppError> {
 
 /// The current period (a calendar month, UTC) and when it ends (VTI-EVT-212, 218).
 #[must_use]
-pub fn period(now: DateTime<Utc>) -> (String, DateTime<Utc>) {
-    let label = format!("{:04}-{:02}", now.year(), now.month());
-    let (y, m) = if now.month() == 12 {
-        (now.year() + 1, 1)
+pub fn period(now: SystemTime) -> (String, SystemTime) {
+    let day = crate::clock::utc_day(now);
+    let (year, month) = (i32::from(day.year()), day.month().unsigned_abs());
+    let label = format!("{year:04}-{month:02}");
+    let (y, m) = if month == 12 {
+        (year + 1, 1)
     } else {
-        (now.year(), now.month() + 1)
+        (year, u32::from(month) + 1)
     };
-    let ends = Utc
-        .with_ymd_and_hms(y, m, 1, 0, 0, 0)
-        .single()
-        .unwrap_or(now);
+    let ends = crate::clock::utc(y, m, 1, 0, 0, 0).unwrap_or(now);
     (label, ends)
 }
 
@@ -171,7 +171,7 @@ fn class_key(label: &str, entry: &str) -> String {
 /// # Errors
 /// A store failure.
 pub async fn holders(state: &AppState, audience: &Value) -> Result<u64, AppError> {
-    let (p, _) = period(Utc::now());
+    let (p, _) = period(SystemTime::now());
     let mut entries = BTreeSet::new();
     for label in live_classes(audience, &p) {
         let prefix = format!("pcs-class:{label}:");
@@ -261,9 +261,9 @@ pub async fn record_issued(
     ks: &KeyspaceHandle,
     label: &str,
     entry: &str,
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<bool, AppError> {
-    ks.insert_if_absent(class_key(label, entry), &at.to_rfc3339())
+    ks.insert_if_absent(class_key(label, entry), &clock::rfc3339_offset(at))
         .await
 }
 
@@ -274,10 +274,13 @@ pub async fn record_issued(
 pub async fn record_carried(
     ks: &KeyspaceHandle,
     att: &VerifiedEventAttestation,
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<bool, AppError> {
-    ks.insert_if_absent(format!("pcs-att:{}", att.digest()), &at.to_rfc3339())
-        .await
+    ks.insert_if_absent(
+        format!("pcs-att:{}", att.digest()),
+        &clock::rfc3339_offset(at),
+    )
+    .await
 }
 
 fn tag_key(event_id: &str, tag: &str, occurrence: Option<&str>) -> String {
@@ -354,7 +357,7 @@ pub async fn wire(state: &AppState, ev: &EventRecord) -> Result<Option<Value>, A
     {
         return Ok(None);
     }
-    let (p, ends) = period(Utc::now());
+    let (p, ends) = period(SystemTime::now());
     let classes = live_classes(&ev.audience, &p);
     if classes.is_empty() {
         return Ok(None);
@@ -364,7 +367,7 @@ pub async fn wire(state: &AppState, ev: &EventRecord) -> Result<Option<Value>, A
         "pcsIdentity": event_identity(state, ev).await?,
         "classes": classes,
         "period": p,
-        "periodEndsAt": ends.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "periodEndsAt": clock::secs(ends),
         "holderCount": holders(state, &ev.audience).await?,
     })))
 }
@@ -381,10 +384,10 @@ mod tests {
 
     #[test]
     fn vti_evt_218_the_period_is_a_month_and_states_its_end() {
-        let t = Utc.with_ymd_and_hms(2026, 12, 15, 10, 0, 0).unwrap();
+        let t = crate::clock::utc(2026, 12, 15, 10, 0, 0).unwrap();
         let (p, ends) = period(t);
         assert_eq!(p, "2026-12");
-        assert_eq!(ends, Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap());
+        assert_eq!(ends, crate::clock::utc(2027, 1, 1, 0, 0, 0).unwrap());
     }
 
     #[test]

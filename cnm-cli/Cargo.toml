@@ -1,7 +1,7 @@
 [package]
 name = "cnm-cli"
 description = "CLI Tool for Verified Trust Agents operating in Verified Trust Communities"
-version = "0.63.0"
+version = "0.88.0"
 edition.workspace = true
 publish.workspace = true
 authors.workspace = true
@@ -17,14 +17,18 @@ path = "src/main.rs"
 [features]
 default = ["keyring"]
 keyring = ["vta-sdk/keyring"]
+# Plaintext at rest: sessions, including each community's admin private key,
+# are stored as JSON in ~/.config/cnm/sessions.json (mode 0600 in a 0700
+# directory, re-checked on every read). For hosts with no OS credential store
+# where the filesystem is the trust boundary; never the default.
 config-session = ["vta-sdk/config-session"]
 azure-secrets = ["vta-sdk/azure-secrets"]
 
 [dependencies]
-vta-sdk = { path = "../vta-sdk", version = "0.97", features = ["session", "crypto-provider", "acl-setup", "sealed-transfer"] }
+vta-sdk = { path = "../vta-sdk", version = "0.121", features = ["session", "crypto-provider", "acl-setup", "sealed-transfer"] }
 # `agent-names` powers the global `--resolve-agent-names` flag; without it
 # the flag parses but can never resolve anything.
-vta-cli-common = { path = "../vta-cli-common", version = "0.70", features = [
+vta-cli-common = { path = "../vta-cli-common", version = "0.94", features = [
   "agent-names",
 ] }
 affinidi-did-resolver-cache-sdk = { workspace = true }
@@ -34,19 +38,19 @@ affinidi-did-resolver-cache-sdk = { workspace = true }
 # Trust-Task headers, finite HTTP timeouts and typed errors the commands turn
 # into guidance.
 # `tsp` (which includes `didcomm`): `cnm backup` reaches the VTC only end to end.
-vtc-client = { path = "../vtc-client", version = "0.52", features = ["tsp"] }
+vtc-client = { path = "../vtc-client", version = "0.76", features = ["tsp"] }
 # `cnm rooms`: a request's type URI is read off its generated payload type.
 trust-tasks-rs = { workspace = true }
 # The generated Trust Task wire types, at the versions VTI pins (CLAUDE.md,
 # "Pinning a task version").
-vti-specs = { path = "../vti-specs", version = "0.20" }
+vti-specs = { path = "../vti-specs", version = "0.39" }
 # `cnm elections manifest check`: the manifest rules the community itself runs on create
 # (`rules::check_new_manifest`), offline, rather than a copy that could drift from them.
-vti-voting = { path = "../vti-voting", version = "0.26" }
+vti-voting = { path = "../vti-voting", version = "0.51" }
 # `cnm vetting bootstrap-pgp`: parse an OpenPGP keyring, verify third-party
 # certifications and cleartext-signed link statements.
 pgp = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 # A fresh identifier for each sealed storage credential (`storage.rs`).
 uuid = { workspace = true }
 # `storage.rs`: a did:webs community publishes its key as a JWK (`x`, base64url).
@@ -67,6 +71,8 @@ reqwest = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+# Signs the mock community's replies; a client refuses an unsigned one.
+vtc-client = { path = "../vtc-client", features = ["test-support"] }
 # The bootstrap tests generate a small web of trust with rPGP, whose key
 # generation takes a rand 0.8 RNG (the workspace is on 0.10). A seeded StdRng
 # keeps the keys, and so the fingerprints, the same on every run.

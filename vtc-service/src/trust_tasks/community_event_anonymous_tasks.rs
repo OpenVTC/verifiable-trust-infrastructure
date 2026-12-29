@@ -18,8 +18,9 @@
 //! registration changes; a refusal after that point still spends it, and the member's agent
 //! makes a fresh one for every document.
 
-use chrono::Utc;
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_audit::EventChangedData;
 use vti_common::error::AppError;
 use vti_specs::vtc::events::{
@@ -121,10 +122,10 @@ const PERSONA_CODES: RegCodes = RegCodes {
 };
 
 /// The attestation codes of one task.
-struct AttCodes {
-    invalid: &'static str,
-    class_not_in_audience: &'static str,
-    replayed: &'static str,
+pub(crate) struct AttCodes {
+    pub(crate) invalid: &'static str,
+    pub(crate) class_not_in_audience: &'static str,
+    pub(crate) replayed: &'static str,
 }
 
 const REGISTER_ATT: AttCodes = AttCodes {
@@ -152,7 +153,7 @@ macro_rules! tri {
     ($doc:expr, $e:expr) => {
         match $e {
             Ok(v) => v,
-            Err(e) => return super::super::helpers::app_error_to_reject($doc, &e),
+            Err(e) => return super::event_reject($doc, &e),
         }
     };
 }
@@ -199,16 +200,17 @@ async fn handle_classes_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> T
     }
     let entry = tri!(&doc, own_entry(state, &who).await);
     let issuer = tri!(&doc, anon::issuer(state).await);
-    let key = tri!(
-        &doc,
-        issuer
-            .verification_key()
-            .map_err(|e| AppError::Internal(format!("encode the class key: {e}")))
-    );
-    let (period, ends) = anon::period(Utc::now());
+    let (period, ends) = anon::period(SystemTime::now());
     let classes = tri!(
         &doc,
         anon::classes_of(state, &entry, who.active_member, &period).await
+    );
+    // One key per class, published as a list naming each key's class.
+    let key = tri!(
+        &doc,
+        issuer
+            .verification_key(&classes)
+            .map_err(|e| AppError::Internal(format!("encode the class keys: {e}")))
     );
     let floor = state.config.read().await.events.floor();
     success_response(
@@ -218,7 +220,7 @@ async fn handle_classes_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> T
             "verificationKey": key,
             "deployment": anon::deployment(issuer.community()),
             "period": period,
-            "periodEndsAt": ends.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "periodEndsAt": crate::clock::secs(ends),
             "classes": classes,
             "floor": floor,
         }),
@@ -246,7 +248,7 @@ async fn handle_classes_enrol(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
     }
     let who = tri!(&doc, Viewer::read(state, &did).await);
     let p = &doc.payload;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let (current, _) = anon::period(now);
     let period = str_of(p, "period").unwrap_or_default();
     if period != current {
@@ -365,7 +367,7 @@ async fn handle_classes_enrol(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
 /// The signer of a document on the sessionless door (VTI-EVT-214): a key made for this document
 /// alone. A key the community knows — an access-control entry — or the portal's delegated key
 /// would name the member, so both are refused.
-async fn door_signer(
+pub(crate) async fn door_signer(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: &Doc,
@@ -422,7 +424,7 @@ async fn door_event(state: &AppState, doc: &Doc) -> Result<Seen, TrustTaskOutcom
 
 /// Check the attestation `doc` carries against `ev` (VTI-EVT-213 – 215) and record it as
 /// carried. `challenge` is the door's, for a check-in.
-async fn checked_attestation(
+pub(crate) async fn checked_attestation(
     state: &AppState,
     doc: &Doc,
     signer: &str,
@@ -453,7 +455,7 @@ async fn checked_attestation(
         signer: signer.to_string(),
         challenge: challenge.map(str::to_string),
     };
-    let (period, _) = anon::period(Utc::now());
+    let (period, _) = anon::period(SystemTime::now());
     let live = anon::live_classes(&ev.audience, &period);
     let verified = match issuer.verify(&binding, &att, &live) {
         Ok(v) => v,
@@ -473,7 +475,7 @@ async fn checked_attestation(
             ));
         }
     };
-    if !anon::record_carried(&state.events_ks, &verified, Utc::now())
+    if !anon::record_carried(&state.events_ks, &verified, SystemTime::now())
         .await
         .map_err(fail)?
     {
@@ -582,7 +584,7 @@ async fn handle_anon_register(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
             "This event takes no registrations.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if settings.opens_at.is_some_and(|o| now < o)
         || ev
             .closes_at_for(occurrence.as_ref())
@@ -642,8 +644,10 @@ async fn handle_anon_register(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
         entry_id: key,
         registrant_did: None,
         guest: false,
+        persona: false,
         checked_in: prior.as_ref().and_then(|r| r.checked_in.clone()),
         ticket: None,
+        ticket_slot: None,
         occurrence: original.map(str::to_string),
         occurrence_check_ins: prior
             .as_ref()
@@ -736,7 +740,7 @@ async fn handle_anon_withdraw(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
             "No registration at this event carries this tag.",
         );
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let changed = reg.status.is_live() && !occurrence.as_ref().is_some_and(|o| o.cancelled);
     if changed {
         reg.status = RegStatus::Withdrawn;
@@ -795,7 +799,7 @@ async fn handle_anon_checkin(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> T
             Err(r) => return r,
         };
     let tag = att.tag().to_string();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let occurrence = match named_occurrence(ev, &doc.payload) {
         Ok(Some(o)) => Some(o),
         Ok(None) => super::current_occurrence(ev, now),
@@ -872,7 +876,7 @@ async fn handle_anon_checkin(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> T
     );
     let mut body = json!({
         "tag": tag,
-        "checkedInAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "checkedInAt": clock::secs(now),
     });
     if let Some(o) = original {
         body["occurrence"] = json!(o);

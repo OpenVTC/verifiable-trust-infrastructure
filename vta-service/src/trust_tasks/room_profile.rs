@@ -578,19 +578,19 @@ struct Codes {
 }
 
 const READ_CODES: Codes = Codes {
-    not_a_member: spec_read::v0_1::error_codes::NOT_A_MEMBER,
-    host_unreachable: spec_read::v0_1::error_codes::HOST_UNREACHABLE,
-    host_refused: spec_read::v0_1::error_codes::HOST_REFUSED,
+    not_a_member: spec_read::v0_2::error_codes::NOT_A_MEMBER,
+    host_unreachable: spec_read::v0_2::error_codes::HOST_UNREACHABLE,
+    host_refused: spec_read::v0_2::error_codes::HOST_REFUSED,
     no_authority: None,
     contended: None,
 };
 
 const WRITE_CODES: Codes = Codes {
-    not_a_member: spec_write::v0_1::error_codes::NOT_A_MEMBER,
-    host_unreachable: spec_write::v0_1::error_codes::HOST_UNREACHABLE,
-    host_refused: spec_write::v0_1::error_codes::HOST_REFUSED,
-    no_authority: Some(spec_write::v0_1::error_codes::NO_AUTHORITY),
-    contended: Some(spec_write::v0_1::error_codes::CONTENDED),
+    not_a_member: spec_write::v0_2::error_codes::NOT_A_MEMBER,
+    host_unreachable: spec_write::v0_2::error_codes::HOST_UNREACHABLE,
+    host_refused: spec_write::v0_2::error_codes::HOST_REFUSED,
+    no_authority: Some(spec_write::v0_2::error_codes::NO_AUTHORITY),
+    contended: Some(spec_write::v0_2::error_codes::CONTENDED),
 };
 
 fn refuse(doc: &TrustTask<Value>, codes: &Codes, e: ProfileError) -> TrustTaskOutcome {
@@ -646,7 +646,7 @@ pub(super) async fn handle_read(
     {
         return r;
     }
-    let req: spec_read::v0_1::Payload = match parse_payload(&doc) {
+    let req: spec_read::v0_2::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -737,7 +737,7 @@ pub(super) async fn write(
             intended,
             &sp.principal.did,
             profile_value,
-            chrono::Utc::now(),
+            crate::clock::now(),
             authority.clone(),
         );
         let signed = profile::sign_padded(body, |b| {
@@ -877,14 +877,9 @@ pub(super) async fn handle_write(
     {
         return r;
     }
-    // Signs as the principal: a delegate holding narrower standing writes, if at all, as
-    // its own author with its own key holder (*Authorization*).
-    if let Err(r) = super::room_act::require_not_delegate(state, auth, &doc).await {
-        return r;
-    }
     // Parsed through the generated type, which holds the schema's bounds on the profile and
     // its one-of `profile` / `clear`.
-    if let Err(resp) = parse_payload::<spec_write::v0_1::Payload>(&doc) {
+    if let Err(resp) = parse_payload::<spec_write::v0_2::Payload>(&doc) {
         return resp;
     }
     // The bounds the generated type does not carry (`recordMembers` a non-empty set): a
@@ -926,10 +921,33 @@ pub(super) async fn handle_write(
         Ok(n) => n,
         Err(resp) => return resp,
     };
+    // A delegate naming a member is decided before resolving it, so it learns nothing
+    // about which personas this VTA holds; the unnamed case is decided below.
+    if let Some(n) = named.as_deref()
+        && let Err(r) = super::room_act::require_not_delegate_as(state, auth, &doc, n).await
+    {
+        return r;
+    }
+
+    let sp = match Speaker::for_caller(state, auth, &resolver, &room_id, &host, named.as_deref())
+        .await
+    {
+        Ok(sp) => sp,
+        Err(e) => return refuse(&doc, &WRITE_CODES, e),
+    };
+    // *Authorization*: signs as the member resolved above, so the gate is decided for that
+    // member, before the host is contacted. A delegate holding narrower standing writes, if
+    // at all, "as its own author with its own key holder, never as the principal": it is
+    // admitted only when the member it writes as is its own authenticated DID — a persona
+    // this VTA holds for the caller itself, whom nobody has delegated anything to. Writing
+    // as the principal, or as any other member, is refused to a delegate as before.
+    if let Err(r) =
+        super::room_act::require_not_delegate_as(state, auth, &doc, &sp.principal.did).await
+    {
+        return r;
+    }
 
     let outcome = async {
-        let sp =
-            Speaker::for_caller(state, auth, &resolver, &room_id, &host, named.as_deref()).await?;
         // Item 2, before the host is contacted: a profile readers would refuse is worse
         // than none.
         sp.may(clearing)?;

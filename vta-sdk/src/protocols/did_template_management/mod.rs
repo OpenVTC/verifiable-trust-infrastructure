@@ -1,5 +1,4 @@
-//! Wire-format protocol bodies and DIDComm message-type constants
-//! for DID-template management.
+//! Wire-format protocol bodies for DID-template management.
 //!
 //! Each operation lives in its own submodule (`list`, `create`,
 //! `get`, `update`, `delete`, `render`) and defines one body type
@@ -26,10 +25,7 @@
 //! `VtaClient` dispatches the
 //! `trusttasks.org/spec/vta/(contexts/)did-templates/*` tasks through
 //! the binding envelope, and the VTA serves them via its trust-task
-//! dispatcher. The `firstperson.network/protocols/did-template-management/1.0`
-//! message-type constants below are **deprecated** — they were the
-//! never-routed raw-protocol scheme and are retained only for
-//! backward compatibility; no current code path emits them.
+//! dispatcher.
 
 pub mod create;
 pub mod delete;
@@ -37,35 +33,3 @@ pub mod get;
 pub mod list;
 pub mod render;
 pub mod update;
-
-pub const PROTOCOL_BASE: &str = "https://firstperson.network/protocols/did-template-management/1.0";
-
-pub const LIST_TEMPLATES: &str =
-    "https://firstperson.network/protocols/did-template-management/1.0/list-templates";
-pub const LIST_TEMPLATES_RESULT: &str =
-    "https://firstperson.network/protocols/did-template-management/1.0/list-templates-result";
-
-pub const GET_TEMPLATE: &str =
-    "https://firstperson.network/protocols/did-template-management/1.0/get-template";
-pub const GET_TEMPLATE_RESULT: &str =
-    "https://firstperson.network/protocols/did-template-management/1.0/get-template-result";
-
-pub const CREATE_TEMPLATE: &str =
-    "https://firstperson.network/protocols/did-template-management/1.0/create-template";
-pub const CREATE_TEMPLATE_RESULT: &str =
-    "https://firstperson.network/protocols/did-template-management/1.0/create-template-result";
-
-pub const UPDATE_TEMPLATE: &str =
-    "https://firstperson.network/protocols/did-template-management/1.0/update-template";
-pub const UPDATE_TEMPLATE_RESULT: &str =
-    "https://firstperson.network/protocols/did-template-management/1.0/update-template-result";
-
-pub const DELETE_TEMPLATE: &str =
-    "https://firstperson.network/protocols/did-template-management/1.0/delete-template";
-pub const DELETE_TEMPLATE_RESULT: &str =
-    "https://firstperson.network/protocols/did-template-management/1.0/delete-template-result";
-
-pub const RENDER_TEMPLATE: &str =
-    "https://firstperson.network/protocols/did-template-management/1.0/render-template";
-pub const RENDER_TEMPLATE_RESULT: &str =
-    "https://firstperson.network/protocols/did-template-management/1.0/render-template-result";

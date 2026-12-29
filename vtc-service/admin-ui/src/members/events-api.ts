@@ -38,13 +38,13 @@ import type {
 import { send } from "./directory-api";
 
 export const EVENTS_CALENDARS_TASK = "https://trusttasks.org/spec/vtc/events/calendars/list/0.2";
-export const EVENTS_LIST_TASK = "https://trusttasks.org/spec/vtc/events/list/0.4";
-export const EVENTS_SHOW_TASK = "https://trusttasks.org/spec/vtc/events/show/0.4";
+export const EVENTS_LIST_TASK = "https://trusttasks.org/spec/vtc/events/list/0.5";
+export const EVENTS_SHOW_TASK = "https://trusttasks.org/spec/vtc/events/show/0.5";
 export const EVENTS_MINE_TASK = "https://trusttasks.org/spec/vtc/events/mine/list/0.3";
 export const EVENTS_ACCESS_TASK = "https://trusttasks.org/spec/vtc/events/access/show/0.2";
 export const EVENTS_REGISTER_TASK = "https://trusttasks.org/spec/vtc/events/registrations/register/0.3";
 export const EVENTS_WITHDRAW_TASK = "https://trusttasks.org/spec/vtc/events/registrations/withdraw/0.3";
-export const EVENTS_ROSTER_TASK = "https://trusttasks.org/spec/vtc/events/registrations/list/0.3";
+export const EVENTS_ROSTER_TASK = "https://trusttasks.org/spec/vtc/events/registrations/list/0.4";
 export const EVENTS_REPORT_TASK = "https://trusttasks.org/spec/vtc/events/report/0.1";
 export const EVENTS_INVITATIONS_TASK = "https://trusttasks.org/spec/vtc/events/invitations/list/0.1";
 export const EVENTS_RESPOND_TASK = "https://trusttasks.org/spec/vtc/events/invitations/respond/0.1";

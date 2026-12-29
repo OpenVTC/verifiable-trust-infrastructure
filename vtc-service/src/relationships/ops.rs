@@ -14,7 +14,7 @@
 //!    (see [`verify_publish_authorization`]), or — deprecated —
 //!    an `issuer` equal to the session DID. It then runs
 //!    `relationships.rego` against an enriched input
-//!    (`{ vrc, authenticated_member: { did, is_current },
+//!    (`{ vrc, authenticated_member: { did, is_current, membership_complete },
 //!        identifier_form, issuer: { did, is_current },
 //!        subject: { did, is_current },
 //!        action }`), persists the row + secondary-index
@@ -41,12 +41,13 @@
 //!    D7, VRCs carry no `credentialStatus`; revocation is row
 //!    deletion, not a status-list bit flip.
 
+use crate::clock;
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+use std::time::SystemTime;
 
-use crate::credentials::vm_resolver::{DidVmResolver, check_issuer_binding};
+use crate::credentials::vm_resolver::DidVmResolver;
 use crate::routing::rate_limit::{RELATIONSHIPS_LIMITER, RateLimited};
 use axum::http::StatusCode;
-use chrono::Utc;
 use dtg_credentials::IssuerScope;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
@@ -178,7 +179,7 @@ pub(crate) async fn publish_inner(
     state: &AppState,
     doc: &TrustTaskDoc<JsonValue>,
     signer_did: &str,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(StatusCode, PublishResponse), PublishError> {
     let signer_did = signer_did.to_string();
 
@@ -377,6 +378,34 @@ pub(crate) async fn publish_inner(
     let issuer_current = is_current_member(state, &issuer_did).await?;
     let subject_current = is_current_member(state, &subject_did).await?;
 
+    //    The publishing member's membership must be *complete*, not merely
+    //    current. DTG Credentials §Edge Verifiability: a credential is a DTG
+    //    edge for a verifier only when its issuer's membership in a VTC the
+    //    verifier accepts is complete per §Membership Edge Completion — the
+    //    community's grant and the member's bound acknowledgement, both in
+    //    force. That holds on every route: by disclosure (attributed, the VRC
+    //    names the membership DID) and by linkage to the verifier (pairwise,
+    //    the session and `pop` show the community both identifiers' controllers
+    //    took part). Everything this community stores here is counted as a DTG
+    //    edge — the graph's `complete`, personhood's witnessed edges — and a
+    //    verifier MUST NOT count a verifier-local edge toward such a policy, so
+    //    the check is the host's, before the policy, which cannot widen it.
+    //
+    //    Only the publisher's own half is asked: each half of an edge is
+    //    evaluated independently, so the subject's membership is the
+    //    reciprocal half's question, not this one's.
+    let member_complete = is_complete_member(state, &signer_did).await?;
+    if member_current && !member_complete {
+        return Err(AppError::Forbidden(
+            "MembershipIncomplete: your membership is not complete — this community holds no \
+             bound acknowledgement (member-issued VMC) of the membership it granted you, or one \
+             of the pair is outside its validity window. A VRC you publish would not be a DTG \
+             edge. Send your member VMC (`vtc/members/vmc/0.1`) and publish again"
+                .into(),
+        )
+        .into());
+    }
+
     // The subject membership check only asks an answerable
     // question on the deprecated form, where the subject is named
     // by a membership DID. Under pairwise identifiers it is not
@@ -402,7 +431,11 @@ pub(crate) async fn publish_inner(
 
     let policy_input = json!({
         "vrc": vrc,
-        "authenticated_member": { "did": signer_did, "is_current": member_current },
+        "authenticated_member": {
+            "did": signer_did,
+            "is_current": member_current,
+            "membership_complete": member_complete,
+        },
         "identifier_form": identifier_form.as_str(),
         "issuer_scope": issuer_scope.as_str(),
         // `is_current` on the credential'"'"'s own parties is meaningful only for
@@ -441,7 +474,7 @@ pub(crate) async fn publish_inner(
         subject_did: subject_did.clone(),
         vrc_jsonld: vrc.clone(),
         vrc_digest_multibase: vrc_digest_multibase.clone(),
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
         // A persona would be asserted separately, against an edge that
         // already exists; nothing does yet (vpc-persona-annotation.md).
         persona: None,
@@ -740,7 +773,7 @@ pub(crate) async fn record_lifecycle_as(
     verb: EdgeLifecycleVerb,
     reason: Option<String>,
 ) -> Result<LifecycleResponse, crate::relationships::LifecycleRecordError> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let id = rel.id;
     let updated = crate::relationships::record_lifecycle_event(
         &state.relationships_ks,
@@ -820,7 +853,7 @@ fn extract_subject_id(vrc: &JsonValue) -> Result<String, AppError> {
 /// graph is read without re-checking dates, and because per D7 a VRC has no
 /// `credentialStatus` to retract it with. The only removal is the issuer (or an
 /// admin) calling `DELETE /v1/relationships/{id}`.
-fn check_vrc_shape(vrc: &JsonValue, now: chrono::DateTime<Utc>) -> Result<(), AppError> {
+fn check_vrc_shape(vrc: &JsonValue, now: SystemTime) -> Result<(), AppError> {
     crate::credentials::ingress::require_dtg_type(
         vrc,
         dtg_credentials::DTGCredentialType::Relationship,
@@ -849,7 +882,7 @@ fn vrc_issuer_scope(vrc: &JsonValue) -> Result<IssuerScope, AppError> {
 async fn enforce_publish_rate_limit(state: &AppState, did: &str) -> Result<(), RateLimited> {
     state
         .publish_rate_limiter
-        .check_and_record(did, Utc::now())
+        .check_and_record(did, SystemTime::now())
         .await
         .map_err(|retry_after_secs| {
             RateLimited::new(
@@ -984,42 +1017,21 @@ async fn verify_di_proof(
     controller_did: &str,
     resolver: &DIDCacheClient,
 ) -> Result<(), String> {
-    let vrc = doc;
-    let proof_value = vrc
-        .get("proof")
-        .ok_or_else(|| "document missing proof".to_string())?;
-    // A proof SET. As elsewhere, `verificationMethod` was read off the raw
-    // JSON, which is `None` for an array — so the binding check was
-    // unreachable for a hybrid document rather than merely unperformed.
-    let proofs = crate::credentials::proof_set::proof_set(proof_value)
-        .map_err(|e| format!("parse proof: {e}"))?;
-
-    for proof in &proofs {
-        check_issuer_binding(&proof.verification_method, controller_did)
-            .map_err(|e| e.to_string())?;
+    if doc.get("proof").is_none() {
+        return Err("document missing proof".to_string());
     }
-
-    let mut vrc_without_proof = vrc.clone();
-    if let Some(obj) = vrc_without_proof.as_object_mut() {
-        obj.remove("proof");
-    }
-
+    // The VTC's one `assertionMethod` chokepoint: every proof bound to the
+    // controller, every evaluated proof valid, and none stripped from a hybrid
+    // controller's set (VTI-KEY-222).
+    use crate::credentials::proof_set::IssuedRefusal;
     let vm_resolver = DidVmResolver::new(Some(resolver.clone()));
-    let mut outcomes: Vec<(String, Result<(), String>)> = Vec::with_capacity(proofs.len());
-    for proof in &proofs {
-        let did = crate::credentials::proof_set::proof_signer_did(proof).to_string();
-        let r = crate::credentials::proof_set::verify_one(
-            proof,
-            &vrc_without_proof,
-            &vm_resolver,
-            vti_common::auth::ProofPurpose::AssertionMethod,
-        )
-        .await;
-        outcomes.push((did, r));
-    }
-
-    crate::credentials::proof_set::accept_all(&outcomes).map_err(|e| format!("verify: {e}"))?;
-    Ok(())
+    crate::credentials::proof_set::verify_issued_set(doc, controller_did, &vm_resolver)
+        .await
+        .map_err(|e| match e {
+            IssuedRefusal::Unreadable(e) => format!("parse proof: {e}"),
+            IssuedRefusal::WrongIssuer(e) => e.to_string(),
+            IssuedRefusal::NotVerified(e) => format!("verify: {e}"),
+        })
 }
 
 /// A member is `is_current` iff they have a live ACL row +
@@ -1032,6 +1044,28 @@ async fn is_current_member(state: &AppState, did: &str) -> Result<bool, AppError
     }
     let member = get_member(&state.members_ks, did).await?;
     Ok(member.is_some_and(|m| !m.is_removed()))
+}
+
+/// Is `did` a member whose membership edge is complete *now*: both VMCs of the
+/// pair present, the member's half bound to the grant
+/// ([`crate::members::Member::membership_edge_complete`]), and each half inside
+/// its validity window ([`membership_halves`]'s `in_force`). A removed member,
+/// or a DID with no member record, is not.
+async fn is_complete_member(state: &AppState, did: &str) -> Result<bool, AppError> {
+    let Some(member) = get_member(&state.members_ks, did).await? else {
+        return Ok(false);
+    };
+    Ok(member_complete_at(&member, SystemTime::now()))
+}
+
+/// The pure part of [`is_complete_member`].
+fn member_complete_at(member: &crate::members::Member, now: SystemTime) -> bool {
+    // The community DID only labels the halves; completeness does not read it.
+    !member.is_removed()
+        && member.membership_edge_complete()
+        && membership_halves("", member, now)
+            .iter()
+            .all(|h| h.in_force)
 }
 
 /// Evaluate `relationships.rego.allow`. Fail-closed.
@@ -1167,7 +1201,7 @@ pub struct MembershipHalf {
     pub id: String,
     pub issuer_did: String,
     pub subject_did: String,
-    pub created_at: chrono::DateTime<Utc>,
+    pub created_at: SystemTime,
     /// Whether this half currently stands. For the community's grant that is
     /// its validity window; for the member's acknowledgement it is the window
     /// **and** that its digest was verified against the grant — an unbound
@@ -1193,12 +1227,12 @@ pub struct MembershipHalf {
 pub fn membership_halves(
     community_did: &str,
     member: &crate::members::Member,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> Vec<MembershipHalf> {
     /// Is a stored credential body inside its validity window? Absent body →
     /// `true`, per the doc comment above. Unreadable body → `false`: a document
     /// we cannot parse is not evidence of anything.
-    fn window_stands(body: Option<&JsonValue>, now: chrono::DateTime<Utc>) -> bool {
+    fn window_stands(body: Option<&JsonValue>, now: SystemTime) -> bool {
         let Some(body) = body else {
             return true;
         };
@@ -1253,7 +1287,7 @@ pub fn membership_halves(
 fn build_graph(
     mut rels: Vec<Relationship>,
     memberships: Vec<MembershipHalf>,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> RelationshipsGraph {
     // Oldest first, id-tiebroken, so `halves` ordering is stable across calls
     // rather than inheriting whatever order the keyspace scan produced.
@@ -1286,7 +1320,7 @@ fn build_graph(
                 id: r.id.to_string(),
                 issuer_did: r.issuer_did,
                 subject_did: r.subject_did,
-                created_at: r.created_at.to_rfc3339(),
+                created_at: clock::rfc3339_offset(r.created_at),
                 persona_did,
             },
             in_force,
@@ -1312,7 +1346,7 @@ fn build_graph(
                 id: half.id,
                 issuer_did: half.issuer_did,
                 subject_did: half.subject_did,
-                created_at: half.created_at.to_rfc3339(),
+                created_at: clock::rfc3339_offset(half.created_at),
                 // A VPC annotates a relationship edge; membership is not
                 // pseudonymous, so there is nothing to correlate here.
                 persona_did: None,
@@ -1368,7 +1402,7 @@ fn build_graph(
 /// between its two endpoints and a `complete` flag saying whether both
 /// directions are present. See the module comment above for why.
 pub(crate) async fn graph(state: &AppState) -> Result<RelationshipsGraph, AppError> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let rels = crate::relationships::list_all(&state.relationships_ks).await?;
 
     // Membership halves come from the member rows, where they already sit
@@ -1435,7 +1469,7 @@ mod tests {
 
         use crate::test_support::dtg_json as body;
 
-        let now = Utc::now();
+        let now = SystemTime::now();
         let vrc = DTGCredential::new_vrc(
             "did:peer:2.zR1".into(),
             IssuerScope::Pairwise,
@@ -1472,18 +1506,17 @@ mod tests {
     /// the check, not the check being wrong.
     #[test]
     fn refuses_a_vrc_whose_validity_window_has_passed() {
-        use chrono::Duration;
         use dtg_credentials::DTGCredential;
 
         use crate::test_support::dtg_json as body;
 
-        let now = Utc::now();
+        let now = SystemTime::now();
         let expired = DTGCredential::new_vrc(
             "did:peer:2.zR1".into(),
             IssuerScope::Pairwise,
             "did:peer:2.zR2".into(),
-            now - Duration::days(30),
-            Some(now - Duration::days(1)),
+            now - clock::days(30),
+            Some(now - clock::days(1)),
         );
         let err = check_vrc_shape(&body(&expired), now)
             .expect_err("an expired VRC must not enter the graph");
@@ -1495,7 +1528,7 @@ mod tests {
         // Same credential, evaluated while it was still in date: publishable.
         // Without this, a check that rejected everything would pass the test
         // above.
-        check_vrc_shape(&body(&expired), now - Duration::days(2))
+        check_vrc_shape(&body(&expired), now - clock::days(2))
             .expect("the same VRC inside its window is publishable");
     }
 
@@ -1514,8 +1547,7 @@ mod tests {
     /// hand-rolled JSON — a hand-rolled fixture agrees with the test that wrote
     /// it and with nothing that ships.
     fn row(issuer: &str, subject: &str, minute: u32) -> Relationship {
-        use chrono::TimeZone;
-        let valid_from = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let valid_from = crate::clock::utc(2026, 1, 1, 0, 0, 0).unwrap();
         let vrc = dtg_credentials::DTGCredential::new_vrc(
             issuer.to_string(),
             IssuerScope::Public,
@@ -1532,7 +1564,7 @@ mod tests {
             subject_did: subject.into(),
             vrc_jsonld,
             vrc_digest_multibase,
-            created_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, minute, 0).unwrap(),
+            created_at: crate::clock::utc(2026, 1, 1, 0, minute, 0).unwrap(),
             // These fixtures exercise the half/complete grouping, which is
             // independent of whether a persona was asserted. The persona
             // rendering has its own tests.
@@ -1542,19 +1574,17 @@ mod tests {
     }
 
     /// The instant the grouping tests resolve at: inside every `row`'s window
-    /// and after every event they record. Fixed rather than `Utc::now()` so a
+    /// and after every event they record. Fixed rather than `SystemTime::now()` so a
     /// test about grouping cannot start failing on a clock, and so the
     /// lifecycle tests below can name an instant on either side of an event.
-    fn at(day: u32) -> chrono::DateTime<Utc> {
-        use chrono::TimeZone;
-        Utc.with_ymd_and_hms(2026, 2, day, 0, 0, 0).unwrap()
+    fn at(day: u32) -> SystemTime {
+        crate::clock::utc(2026, 2, day, 0, 0, 0).unwrap()
     }
 
     /// A member row with both halves of its membership pair, digest verified.
     fn member_row(did: &str, ack: Option<bool>) -> crate::members::Member {
-        use chrono::TimeZone;
         let mut m = crate::members::Member::fresh(did);
-        m.joined_at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        m.joined_at = crate::clock::utc(2026, 1, 1, 0, 0, 0).unwrap();
 
         let grant = dtg_credentials::DTGCredential::new_vmc(
             COMMUNITY.to_string(),
@@ -1586,13 +1616,34 @@ mod tests {
             .with_id("urn:uuid:ack-1");
             let ack_json = serde_json::to_value(ack.credential()).expect("ack serialises");
             m.record_member_vmc("urn:uuid:ack-1", ack_json, bound);
-            m.member_vmc_received_at = Some(Utc.with_ymd_and_hms(2026, 1, 1, 0, 5, 0).unwrap());
+            m.member_vmc_received_at = Some(crate::clock::utc(2026, 1, 1, 0, 5, 0).unwrap());
         }
 
         m
     }
 
     const COMMUNITY: &str = "did:web:community.example";
+
+    /// Publishing asks for a *complete* membership (DTG Credentials §Edge
+    /// Verifiability): the grant and a bound acknowledgement, both in force.
+    /// Current is not enough, and neither is an acknowledgement whose digest
+    /// was not verified against the grant.
+    #[test]
+    fn only_a_bound_acknowledged_membership_is_complete_for_publishing() {
+        assert!(member_complete_at(&member_row(A, Some(true)), at(1)));
+        assert!(
+            !member_complete_at(&member_row(A, Some(false)), at(1)),
+            "an unbound acknowledgement completes nothing"
+        );
+        assert!(
+            !member_complete_at(&member_row(A, None), at(1)),
+            "a grant the member never answered is a half-edge"
+        );
+        assert!(
+            !member_complete_at(&crate::members::Member::fresh(A), at(1)),
+            "a member never issued a grant has no membership edge at all"
+        );
+    }
 
     /// The membership pair is a DTG edge in exactly the way a VRC pair is —
     /// "in both cases, a bi-directional pair of credentials forms a complete
@@ -1684,16 +1735,13 @@ mod tests {
     /// expired VRC stops completing a relationship edge (#1079).
     #[test]
     fn an_expired_grant_does_not_complete_the_edge() {
-        use chrono::TimeZone;
         let mut member = member_row(A, Some(true));
 
         // Re-issue the stored grant with a window that has already closed.
         if let Some(grant) = member.current_vmc.as_mut() {
-            grant["validUntil"] = serde_json::Value::String(
-                Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0)
-                    .unwrap()
-                    .to_rfc3339(),
-            );
+            grant["validUntil"] = serde_json::Value::String(clock::rfc3339_offset(
+                crate::clock::utc(2026, 1, 2, 0, 0, 0).unwrap(),
+            ));
         }
 
         let g = build_graph(vec![], membership_halves(COMMUNITY, &member, at(9)), at(9));
@@ -1803,10 +1851,9 @@ mod tests {
     /// A row whose VRC states an upper bound, so the window can be crossed
     /// inside a test.
     fn row_expiring(issuer: &str, subject: &str, minute: u32, until_day: u32) -> Relationship {
-        use chrono::TimeZone;
         let mut rel = row(issuer, subject, minute);
-        let until = Utc.with_ymd_and_hms(2026, 2, until_day, 0, 0, 0).unwrap();
-        rel.vrc_jsonld["validUntil"] = json!(until.to_rfc3339());
+        let until = crate::clock::utc(2026, 2, until_day, 0, 0, 0).unwrap();
+        rel.vrc_jsonld["validUntil"] = json!(clock::rfc3339_offset(until));
         rel
     }
 

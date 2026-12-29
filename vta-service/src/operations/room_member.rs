@@ -107,8 +107,42 @@ pub async fn member_as(
     room_id: &str,
     persona: &str,
 ) -> Result<Member, AppError> {
+    require_room_in_scope(state, auth, room_id).await?;
     migrate_for(state, auth, room_id).await?;
     Member::new(room_id, persona)
+}
+
+/// Whether the caller's ACL entry lets it present or act in `room_id` as the person
+/// (`AclEntry::presentation_rooms`, carried as `ext["org.openvtc.rooms"]`). Read from the
+/// stored entry on every call, never from the caller's token, so a narrowing binds the next
+/// request. An entry naming rooms admits only those; one naming none admits no room; one
+/// with no list admits every room, as before. A caller with no entry (a counterparty on a
+/// zero-authority claim) has no list. A store error refuses.
+pub async fn require_room_in_scope(
+    state: &AppState,
+    auth: &AuthClaims,
+    room_id: &str,
+) -> Result<(), AppError> {
+    if in_room_scope(state, auth, room_id).await? {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden(format!(
+            "this entry is not scoped to room `{room_id}`"
+        )))
+    }
+}
+
+/// [`require_room_in_scope`] as a yes or no, for the background passes (watch standing,
+/// read-marker fan-out) where a room outside the scope means "no longer stands", not an
+/// error that would abort the pass or keep a watch alive.
+pub async fn in_room_scope(
+    state: &AppState,
+    auth: &AuthClaims,
+    room_id: &str,
+) -> Result<bool, AppError> {
+    Ok(crate::acl::get_acl_entry(&state.acl_ks, &auth.did)
+        .await?
+        .is_none_or(|entry| entry.may_present_in(room_id)))
 }
 
 /// The one member the caller acts as with group state for `room_id`, `None` if there is
@@ -118,6 +152,7 @@ pub async fn acting(
     auth: &AuthClaims,
     room_id: &str,
 ) -> Result<Option<Member>, AppError> {
+    require_room_in_scope(state, auth, room_id).await?;
     migrate_for(state, auth, room_id).await?;
     let mut mine = Vec::new();
     for m in room_groups::holders(&state.room_groups_ks, room_id).await? {
@@ -192,6 +227,7 @@ pub async fn acting_as(
     let Some(named) = named else {
         return acting(state, auth, room_id).await;
     };
+    require_room_in_scope(state, auth, room_id).await?;
     migrate_for(state, auth, room_id).await?;
     for m in room_groups::holders(&state.room_groups_ks, room_id).await? {
         if m.persona() == named && may_act_as(state, auth, named).await? {
@@ -226,8 +262,16 @@ pub async fn held_by_caller(state: &AppState, auth: &AuthClaims) -> Result<Vec<M
     for room_id in room_groups::legacy_rooms(groups).await? {
         migrate_for(state, auth, &room_id).await?;
     }
+    let entry = crate::acl::get_acl_entry(&state.acl_ks, &auth.did).await?;
     let mut mine = Vec::new();
     for m in room_groups::held_members(groups).await? {
+        // A room outside the entry's room scope is not listed, as it is not acted in.
+        if entry
+            .as_ref()
+            .is_some_and(|e| !e.may_present_in(m.room_id()))
+        {
+            continue;
+        }
         if may_act_as(state, auth, m.persona()).await? {
             mine.push(m);
         }

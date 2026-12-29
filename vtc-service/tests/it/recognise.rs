@@ -14,8 +14,9 @@
 //! Phase 3 M3.10.
 
 use axum::Json;
-use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use vtc_service::policy::{Policy, PolicyPurpose, set_active_policy_id, store_policy};
 use vtc_service::recognition::VerifiedForeignCredential;
@@ -46,9 +47,9 @@ async fn install_cross_community_policy(state: &AppState, source: &str) {
         purpose: PolicyPurpose::CrossCommunityRoles,
         rego_source: source.into(),
         sha256: sha,
-        activated_at: Some(Utc::now()),
+        activated_at: Some(SystemTime::now()),
         author_did: "did:key:test".into(),
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
         version: 1,
         name: None,
         description: None,
@@ -73,7 +74,7 @@ fn verified(
         foreign_issuer_did: issuer.into(),
         subject_did: subject.into(),
         foreign_role: foreign_role.into(),
-        earliest_valid_until: Utc::now() + Duration::minutes(valid_minutes),
+        earliest_valid_until: SystemTime::now() + clock::minutes(valid_minutes),
     }
 }
 
@@ -140,8 +141,8 @@ mapped_role := "monitor"
     let v = verified("did:webvh:peer.example", "did:key:zSub", "moderator", 5);
     let resp = mint_recognised_session(&fix.state, v).await.expect("mint");
     let resp = body_value(resp).await;
-    let now_secs = chrono::Utc::now().timestamp() as u64;
-    let ttl = resp.data.access_expires_at.timestamp() as u64 - now_secs;
+    let now_secs = clock::unix_secs(SystemTime::now()) as u64;
+    let ttl = clock::unix_secs(resp.data.access_expires_at) as u64 - now_secs;
     assert!(
         (260..=305).contains(&ttl),
         "TTL ({ttl}s) should be ~300s (clamped to 5-min credential window)"
@@ -164,8 +165,8 @@ mapped_role := "monitor"
     let v = verified("did:webvh:peer.example", "did:key:zSub", "moderator", 60);
     let resp = mint_recognised_session(&fix.state, v).await.expect("mint");
     let resp = body_value(resp).await;
-    let now_secs = chrono::Utc::now().timestamp() as u64;
-    let ttl = resp.data.access_expires_at.timestamp() as u64 - now_secs;
+    let now_secs = clock::unix_secs(SystemTime::now()) as u64;
+    let ttl = clock::unix_secs(resp.data.access_expires_at) as u64 - now_secs;
     assert!(
         (880..=905).contains(&ttl),
         "TTL ({ttl}s) should be ~900s (default access_token_expiry)"
@@ -188,7 +189,7 @@ mapped_role := "monitor"
         foreign_issuer_did: "did:webvh:peer.example".into(),
         subject_did: "did:key:zSub".into(),
         foreign_role: "moderator".into(),
-        earliest_valid_until: Utc::now() - Duration::seconds(1),
+        earliest_valid_until: SystemTime::now() - clock::seconds(1),
     };
     let err = mint_recognised_session(&fix.state, v)
         .await
@@ -424,7 +425,7 @@ mod holder_binding {
         let doc = json!({
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": type_uri,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vtc_service::clock::secs(std::time::SystemTime::now()),
             "recipient": VTC_DID,
             "issuer": "did:key:z6MkAnonymousRecogniseCaller",
             "payload": payload,

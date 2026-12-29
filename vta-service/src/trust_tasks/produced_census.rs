@@ -115,6 +115,14 @@ const NOT_PRODUCED: &[(&str, &str)] = &[
         "https://trusttasks.org/spec/provision/integration/0.2",
         "listed in `spec_pin_census::NOT_PINNED`: a historical wire form, never sent",
     ),
+    (
+        "https://trusttasks.org/spec/vta/webvh/dids/update/1.2",
+        "listed in `spec_pin_census::NOT_PINNED`: retired, named only so its approval rules gate 1.4",
+    ),
+    (
+        "https://trusttasks.org/spec/vta/webvh/dids/update/1.3",
+        "listed in `spec_pin_census::NOT_PINNED`: retired, named only so its approval rules gate 1.4",
+    ),
 ];
 
 /// Repo root, from this test binary's manifest directory.
@@ -281,7 +289,15 @@ const RENDERED_TO_A_HUMAN: &[(&str, &str)] = &[(
 /// transport identity, so a proof over a document naming neither party can be
 /// lifted and replayed at a different approver. A signature over an unaddressed
 /// document is a weaker thing than it looks.
-const SIGNING_MARKERS: &[&str] = &["DataIntegrityProof::sign", "\"issuer\"", "\"recipient\""];
+///
+/// The signature is `trust_tasks::sign_prompt_with`'s, one proof or the proof
+/// set the approver needs. The marker includes the test of its answer: `false`
+/// means the document carries no proof and must not be sent.
+const SIGNING_MARKERS: &[&str] = &[
+    "if !super::sign_prompt_with(",
+    "\"issuer\"",
+    "\"recipient\"",
+];
 
 /// A prompt a person is asked to approve must be signed, and addressed.
 ///

@@ -25,7 +25,7 @@ fn document(n: usize) -> Vec<u8> {
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("urn:uuid:operation-budget-{n}"),
         "type": "https://trusttasks.org/spec/auth/sessions/list/0.1",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": {},
@@ -81,6 +81,7 @@ async fn post(
     body: Vec<u8>,
 ) -> (StatusCode, axum::http::HeaderMap, Value) {
     let did = vta_service::test_support::did_for_seed(CALLER_SEED).0;
+    ctx.ensure_acl_entry(&did, "admin", vec![]).await;
     let claims = ctx.jwt_keys.new_claims(
         did,
         "sess-budget".into(),

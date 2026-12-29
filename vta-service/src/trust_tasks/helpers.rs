@@ -14,7 +14,6 @@
 //!   `success_response`, `error_response`).
 //! - Wire-shape error helpers used by the dispatcher itself
 //!   (`body_parse_error_response`, `method_not_found`).
-//! - `not_implemented_yet` placeholder for Phase 3 slice stubs.
 //!
 //! The answer-building helpers are thin wrappers over
 //! `vti_trust_task_server::reject` (#2571), shared with the VTC: only the
@@ -328,31 +327,73 @@ pub(super) fn reject_declared_as_declared(
     error_response(routed)
 }
 
+/// [`reject_declared_as_declared`] with the `details` the code declares (the
+/// suite's `hcp/grants/elect` errors carry the grant concerned).
+#[cfg_attr(not(feature = "hcp"), allow(dead_code))]
+pub(super) fn reject_declared_with_details(
+    doc: &TrustTask<Value>,
+    code: trust_tasks_rs::DeclaredErrorCode,
+    message: impl Into<String>,
+    details: Value,
+) -> TrustTaskOutcome {
+    let payload = trust_tasks_rs::ErrorPayload::new(TrustTaskCode::Extended {
+        slug: code.namespace().to_string(),
+        local: code.local().to_string(),
+    })
+    .with_message(message)
+    .with_retryable(code.retryable)
+    .with_details(details);
+    let routed = doc.reject_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
+    error_response(routed)
+}
+
 /// No reply at all. Every transport reads an empty body as "nothing goes back"
 /// (`accept_from_proven_sender`). For a fire-and-forget task that was accepted
 /// but not yet performed, where an acknowledgement would claim too much — the
 /// absence of a reply carries no information (SPEC §4.4.2 item 3).
+/// A routed `trust-task-next-step/0.1` answering `doc` with `payload` (SPEC
+/// §8.6), answered `202`: not a decision, and no authority. Addressed to the
+/// request's `issuer`, on its thread, signed by the spine like any answer.
+#[cfg_attr(not(feature = "hcp"), allow(dead_code))]
+pub(super) fn next_step_response(
+    doc: &TrustTask<Value>,
+    payload: &trust_tasks_rs::specs::trust_task_next_step::v0_1::Payload,
+) -> TrustTaskOutcome {
+    use trust_tasks_rs::Payload as _;
+    let mut next = doc.respond_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
+    next.type_uri =
+        match <trust_tasks_rs::specs::trust_task_next_step::v0_1::Payload>::TYPE_URI.parse() {
+            Ok(t) => t,
+            Err(e) => {
+                return reject_with(
+                    doc,
+                    RejectReason::InternalError {
+                        reason: format!("next-step type: {e}"),
+                    },
+                );
+            }
+        };
+    match serde_json::to_vec(&next) {
+        Ok(body) => TrustTaskOutcome {
+            status: StatusCode::ACCEPTED,
+            body,
+            restart: false,
+        },
+        Err(e) => reject_with(
+            doc,
+            RejectReason::InternalError {
+                reason: format!("next-step serialisation: {e}"),
+            },
+        ),
+    }
+}
+
 pub(super) fn silence() -> TrustTaskOutcome {
     TrustTaskOutcome {
         status: StatusCode::NO_CONTENT,
         body: Vec::new(),
         restart: false,
     }
-}
-
-/// Build a routed `task_failed` rejection for a URI we know about but
-/// haven't implemented yet. Kept available for Phase 3+ slices that
-/// land their match arms before the handler body — each new slice can
-/// stub via this helper, then replace with a real handler.
-#[allow(dead_code)]
-pub(super) fn not_implemented_yet(doc: TrustTask<Value>, reason: &str) -> TrustTaskOutcome {
-    reject_with(
-        &doc,
-        RejectReason::TaskFailed {
-            reason: reason.to_string(),
-            details: None,
-        },
-    )
 }
 
 /// Build an `unsupported_type` rejection for a type URI this VTA has never

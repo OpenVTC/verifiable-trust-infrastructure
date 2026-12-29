@@ -112,13 +112,14 @@ fn job_wire(job: &SyncJob, retention_days: u32) -> Result<list_spec::v0_2::Job, 
         .member_did(job.member_did.clone())
         .state(state)
         .attempts(u64::from(job.attempts))
-        .created_at(job.created_at)
-        .last_attempted_at(job.last_attempted_at)
-        .purge_due_at(Some(
-            gave_up + chrono::Duration::days(i64::from(retention_days)),
-        ));
+        .created_at(vta_sdk::tt_time::stamp(job.created_at))
+        .last_attempted_at(job.last_attempted_at.map(vta_sdk::tt_time::stamp))
+        .purge_due_at(Some(vta_sdk::tt_time::stamp(vti_rooms::clock::add(
+            gave_up,
+            std::time::Duration::from_secs(u64::from(retention_days) * 86_400),
+        ))));
     if job.state != SyncJobState::Failed {
-        builder = builder.next_attempt_at(Some(job.next_attempt_at));
+        builder = builder.next_attempt_at(Some(vta_sdk::tt_time::stamp(job.next_attempt_at)));
     }
     if let Some(err) = &job.last_error {
         builder = builder.last_error(Some(last_error_wire(err)?));
@@ -228,7 +229,7 @@ pub(crate) async fn sync_jobs_retry(
         // Every pending job not already due, held ones included so the answer
         // says they were held rather than leaving them out silently.
         (None, None, Some(true)) => {
-            let now = chrono::Utc::now();
+            let now = vti_rooms::clock::now();
             list_sync_jobs(&state.sync_queue_ks)
                 .await?
                 .into_iter()
@@ -250,7 +251,7 @@ pub(crate) async fn sync_jobs_retry(
             .map_err(|e| AppError::Internal(format!("skip does not fit its schema: {e}")))
     };
 
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let mut requeued = Vec::new();
     let mut skipped = Vec::new();
 
@@ -465,13 +466,6 @@ pub(crate) async fn records_list(
     // the authoritative view, not the community's own belief about it.
     let source = q.source.unwrap_or(records_list::v0_2::Source::Registry);
 
-    let client = state
-        .registry_client
-        .as_deref()
-        .ok_or_else(|| AppError::ServiceError {
-            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            message: "no trust registry is configured for this community".into(),
-        })?;
     let authority = state
         .config
         .read()
@@ -484,7 +478,21 @@ pub(crate) async fn records_list(
         // Never served from the mirrors. A stale local answer presented as
         // the registry's is the exact fault this surface exists to detect, so
         // an unreachable registry is an error rather than a substitution.
-        records_list::v0_2::Source::Registry => client
+        //
+        // A community with no registry configured has no registry view: that
+        // is a request this community cannot serve, not a server fault, so it
+        // is refused as such (never an `internalError`). The local view
+        // needs no registry and is still answered.
+        records_list::v0_2::Source::Registry => state
+            .registry_client
+            .as_deref()
+            .ok_or_else(|| {
+                AppError::Validation(
+                    "no trust registry is configured for this community, so it has no \
+                     `registry` view; source `local` lists what it recorded publishing"
+                        .into(),
+                )
+            })?
             .list_all_trust_records()
             .await?
             .iter()
@@ -567,8 +575,8 @@ pub(crate) async fn records_list(
 mod tests {
     use std::sync::Arc;
 
-    use chrono::Utc;
     use serde_json::json;
+    use vti_rooms::clock;
 
     use super::*;
     use crate::git_ns::projection::{Published, Tuple, mirror_put};
@@ -607,9 +615,9 @@ mod tests {
             &RegistryRecord {
                 member_did: MEMBER.into(),
                 status: RegistryStatus::Active,
-                active_from: Utc::now(),
+                active_from: clock::now(),
                 active_to: None,
-                last_synced_at: Utc::now(),
+                last_synced_at: clock::now(),
                 directory_card: None,
             },
         )
@@ -627,7 +635,7 @@ mod tests {
                 &vtc.state,
                 &Published {
                     tuple: t,
-                    published_at: Utc::now(),
+                    published_at: clock::now(),
                 },
             )
             .await
@@ -692,6 +700,24 @@ mod tests {
                 |i| i.action.as_str() == "git.repo.own" && i.authorized.flatten() == Some(true)
             )
         );
+    }
+
+    /// With no registry configured the local view is still answered, and the
+    /// registry view is refused as a request this community cannot serve —
+    /// never an internal error.
+    #[tokio::test]
+    async fn without_a_registry_local_answers_and_registry_is_refused_as_a_request() {
+        let vtc = TestVtc::builder().build().await;
+        assert!(vtc.state.registry_client.is_none());
+        let r = records_list(&vtc.state, payload(json!({ "source": "local" })))
+            .await
+            .expect("the local view needs no registry");
+        assert!(r.items.is_empty(), "{r:?}");
+
+        let err = records_list(&vtc.state, payload(json!({ "source": "registry" })))
+            .await
+            .expect_err("no registry, no registry view");
+        assert!(matches!(err, AppError::Validation(_)), "{err:?}");
     }
 
     #[tokio::test]

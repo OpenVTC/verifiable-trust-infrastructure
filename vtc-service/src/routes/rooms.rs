@@ -15,6 +15,7 @@
 //! So this returns the row and nothing derived from the room's contents. There is no
 //! endpoint here that returns records, and there is no member list to return.
 
+use crate::clock;
 use serde::Serialize;
 use vti_common::error::AppError;
 
@@ -50,20 +51,13 @@ pub struct HostedRoom {
     pub updated_at: String,
 }
 
-/// `GET /v1/rooms` — every room this community hosts.
-pub(crate) async fn hosted_rooms(state: &AppState) -> Result<Vec<HostedRoom>, AppError> {
-    let now = now_secs();
-    let rooms = vti_rooms::storage::list_rooms(&state.rooms_ks).await?;
-    Ok(rooms.into_iter().map(|r| hosted(r, now)).collect())
-}
-
 /// One room this community hosts (`notFound` when it hosts no such room).
 pub(crate) async fn hosted_room(state: &AppState, room_id: &str) -> Result<HostedRoom, AppError> {
     let room = vti_rooms::storage::get_room(&state.rooms_ks, room_id).await?;
     Ok(hosted(room, now_secs()))
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -98,7 +92,5 @@ pub(crate) fn hosted(r: vti_rooms::Room, now: u64) -> HostedRoom {
 /// Unix seconds as an RFC 3339 instant, to the second.
 fn rfc3339(secs: u64) -> String {
     let secs = i64::try_from(secs).unwrap_or(i64::MAX);
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    clock::secs(clock::from_unix_secs(secs).unwrap_or_else(clock::latest))
 }

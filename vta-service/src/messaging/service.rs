@@ -13,7 +13,9 @@
 //! The service is built [`MessagingService::with_receipts`]: a message that
 //! asks for a delivery receipt (a DIDComm `delivery_id` header, a TSP
 //! envelope's `deliveryId`) is receipted to its authenticated sender once it
-//! has been handed off, over the binding it arrived on (VTI-TRN-061). The
+//! has been handed off, over the binding it arrived on — only when
+//! [`super::receipt_policy::VtaReceiptPolicy`] gives that sender standing and
+//! its bound accepts the charge (VTI-TRN-061, VTI-TRN-029). The
 //! consume half is always active, so a receipt settles the VTA's own sends —
 //! only from the party each was addressed to (VTI-TRN-062).
 
@@ -66,12 +68,59 @@ pub struct VtaMessaging {
     #[cfg(feature = "tsp")]
     pub tsp: crate::messaging::tsp_transport::TspTransport,
     /// Whether this session is collecting its mediator inbox (written by the
-    /// inbox watch [`run_inbound_loop`] runs alongside the dispatcher).
+    /// inbox watch [`run_inbound_loop`] runs alongside the dispatcher, and the
+    /// unprocessable-frame reporter [`build_messaging`] starts before the
+    /// socket opens).
     pub inbox: vti_common::inbox::InboxWatch,
     /// Recipients the mediator refused `limits.queue.peer` for: reported once
     /// each rather than once per reply, and not sent relationship accepts while
     /// they stay refused.
     pub uncollected: Arc<vti_common::inbox::UncollectedPeers>,
+    /// This session's outbox loops (drain, outbox poll, confirmation sweep,
+    /// reaper, and the Trust Task push drains), stopped when the session is
+    /// torn down (#3284 third review, S4).
+    pub background: SessionTasks,
+}
+
+/// The background loops of one messaging session.
+///
+/// `affinidi-messaging-delivery`'s loops run until their task is aborted —
+/// they hold no stop signal — so the session keeps their handles and stops
+/// them at teardown ([`SessionTasks::stop`]), and when its last handle is
+/// dropped. Left running, each ended session's loops went on draining the
+/// shared outbox over that session's dead transport: every send failed
+/// (`TaskUnavailable` once its authentication was terminated), and each
+/// failure counted as an attempt — `attempts` bumped and the entry backed off
+/// exponentially (delivery 0.3.5, `drain_once`) — so stale loops pushed the
+/// live session's sends back, and raced it to settle them. Nothing durable
+/// is lost by the abort: an entry stays in the outbox until a transition
+/// settles it, and the next session's loops send it (a send in flight when
+/// aborted may be sent again, which the outbox's at-least-once contract
+/// already allows).
+#[derive(Default)]
+pub struct SessionTasks(std::sync::Mutex<Vec<tokio::task::AbortHandle>>);
+
+impl SessionTasks {
+    /// Keep `handle` to stop with the session.
+    pub fn push(&self, handle: tokio::task::AbortHandle) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(handle);
+    }
+
+    /// Stop every loop. Idempotent.
+    pub fn stop(&self) {
+        for handle in self.0.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for SessionTasks {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Capacity of the SDK's unprocessable-frame channel. Reports only — the SDK
@@ -99,6 +148,7 @@ pub async fn build_messaging(
     relationship_drop_counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
     did_resolver: Option<&DIDCacheClient>,
     resolver_url: Option<&str>,
+    receipt_policy: Arc<dyn affinidi_messaging_delivery::ReceiptPolicy>,
 ) -> Result<VtaMessaging, String> {
     // Reuse the app's initialized resolver when available so the listener sees
     // the same seeded self-DID cache entry; else fall back to resolver-url mode.
@@ -140,9 +190,14 @@ pub async fn build_messaging(
     // never when the frame was sent to a key the VTA has not loaded. Stated
     // here rather than left to the default because the VTA relies on it. The
     // channel only feeds the inbox health count.
+    //
+    // The unpack policy adds `anoncrypt(sign(plaintext))` to the SDK default,
+    // the one way a sender authenticates against a quantum adversary
+    // (VTI-KEY-152, `vta_sdk::didcomm_policy`).
     let atm_config_builder = ATMConfig::builder()
         .with_delete_unprocessable(true)
-        .with_unprocessable_message_channel(UNPROCESSABLE_CHANNEL_CAPACITY);
+        .with_unprocessable_message_channel(UNPROCESSABLE_CHANNEL_CAPACITY)
+        .with_unpack_policy(vta_sdk::didcomm_policy::unpack_policy());
     #[cfg(feature = "tsp")]
     let atm_config_builder = atm_config_builder
         .with_relationship_store(Arc::new(
@@ -168,6 +223,22 @@ pub async fn build_messaging(
         .await
         .map_err(|e| format!("create ATM: {e}"))?,
     );
+
+    // The session's inbox health, and the count of frames the SDK could not
+    // unpack, started before the websocket can deliver anything. The SDK
+    // reports such a frame on a broadcast channel, which reaches only the
+    // receivers that exist when it is sent: subscribed after the connect (in
+    // `run_inbound_loop`, as it was), every frame reported in between went
+    // uncounted. The reporter ends when the channel closes, with the last
+    // handle on this ATM — `graceful_shutdown` on every path that gives the
+    // session up.
+    let inbox = vti_common::inbox::InboxWatch::new();
+    if let Some(rx) = atm.get_unprocessable_message_channel() {
+        tokio::spawn(vti_common::inbox::run_unprocessable_report(
+            rx,
+            inbox.clone(),
+        ));
+    }
 
     let profile = ATMProfile::new(
         &atm,
@@ -231,49 +302,66 @@ pub async fn build_messaging(
     };
 
     let outbox: Arc<dyn OutboxStore> = Arc::new(VtiOutboxStore::new(outbox_ks));
-    // Receipts are emitted for every message that asks for one, as this VTA's
-    // own DID (VTI-TRN-061); consumed ones settle the VTA's sends (VTI-TRN-062).
-    // Clone transport + outbox before the constructor consumes them: the
-    // background loops need their own handles.
-    let service = Arc::new(MessagingService::with_receipts(
-        transport.clone(),
-        outbox.clone(),
-        Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
-            (*atm).clone(),
-            profile.clone(),
-        )),
-    ));
+    // Receipts go, as this VTA's own DID, only to a sender with standing that
+    // asks for one, charged to its bound (VTI-TRN-061, `receipt_policy`);
+    // consumed ones settle the VTA's sends (VTI-TRN-062). Clone transport +
+    // outbox before the constructor consumes them: the background loops need
+    // their own handles.
+    let service = Arc::new(
+        MessagingService::with_receipts(
+            transport.clone(),
+            outbox.clone(),
+            Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
+                (*atm).clone(),
+                profile.clone(),
+            )),
+        )
+        .with_receipt_policy(receipt_policy),
+    );
     // Durable outbox: drain sends due entries + retries; outbox-drain confirms
     // Delivered on recipient pickup; confirmation sweep settles expired entries.
     // Dormant in P2a (no Guaranteed sends yet) but wired for P2b + restart
     // resilience.
-    tokio::spawn(affinidi_messaging_delivery::drain_loop(
-        outbox.clone(),
-        service.primary_handle(),
-        Duration::from_secs(2),
-    ));
-    tokio::spawn(affinidi_messaging_delivery::outbox_drain_loop(
-        service.primary_handle(),
-        outbox.clone(),
-        Duration::from_secs(10),
-    ));
+    let background = SessionTasks::default();
+    background.push(
+        tokio::spawn(affinidi_messaging_delivery::drain_loop(
+            outbox.clone(),
+            service.primary_handle(),
+            Duration::from_secs(2),
+        ))
+        .abort_handle(),
+    );
+    background.push(
+        tokio::spawn(affinidi_messaging_delivery::outbox_drain_loop(
+            service.primary_handle(),
+            outbox.clone(),
+            Duration::from_secs(10),
+        ))
+        .abort_handle(),
+    );
     // With the service's receipt reach: a relayed entry to a recipient not
     // known to send receipts settles unconfirmable, not lost (VTI-TRN-064).
-    tokio::spawn(vti_common::outbox_store::confirmation_loop(
-        outbox.clone(),
-        Duration::from_secs(30),
-        service.receipt_reach(),
-    ));
+    background.push(
+        tokio::spawn(vti_common::outbox_store::confirmation_loop(
+            outbox.clone(),
+            Duration::from_secs(30),
+            service.receipt_reach(),
+        ))
+        .abort_handle(),
+    );
     // Settled entries are removed a week after their delivery window closed
     // (`VtiOutboxStore::terminal_before`), so the outbox holds what is in
     // flight and a recent history, not every send ever made (#2550). Hourly:
     // nothing waits on it. The first pass clears a backlog from before reaping
     // existed.
-    tokio::spawn(affinidi_messaging_delivery::reap::reap_loop(
-        outbox.clone(),
-        Duration::from_secs(60 * 60),
-        affinidi_messaging_delivery::reap::TERMINAL_RETENTION,
-    ));
+    background.push(
+        tokio::spawn(affinidi_messaging_delivery::reap::reap_loop(
+            outbox.clone(),
+            Duration::from_secs(60 * 60),
+            affinidi_messaging_delivery::reap::TERMINAL_RETENTION,
+        ))
+        .abort_handle(),
+    );
     // Trust Task pushes over TSP and REST (`crate::messaging::push`), each a
     // named transport with its own drain on the same durable outbox. The
     // outbox poll above already confirms TSP collection, because the mediator
@@ -285,6 +373,8 @@ pub async fn build_messaging(
         &atm,
         &profile,
         mediator_did,
+        vta_did,
+        &background,
     );
 
     Ok(VtaMessaging {
@@ -293,8 +383,9 @@ pub async fn build_messaging(
         profile,
         #[cfg(feature = "tsp")]
         tsp,
-        inbox: vti_common::inbox::InboxWatch::new(),
+        inbox,
         uncollected: Arc::new(vti_common::inbox::UncollectedPeers::new()),
+        background,
     })
 }
 
@@ -356,6 +447,29 @@ pub async fn run_inbound_loop(
     vta_did: String,
     shutdown: CancellationToken,
     reconnects: Arc<vti_common::inbox::ReconnectGovernor>,
+) {
+    run_inbound_loop_until(
+        messaging,
+        app_state,
+        vta_did,
+        shutdown,
+        reconnects,
+        CancellationToken::new(),
+    )
+    .await;
+}
+
+/// [`run_inbound_loop`], also ending when `end` is cancelled: the session's
+/// own end signal (`DIDCommBridge::begin_session`), which a rotation of this
+/// VTA's own keys cancels so the supervisor rebuilds the session with the
+/// keys held then (key-roles step 10d).
+pub async fn run_inbound_loop_until(
+    messaging: Arc<VtaMessaging>,
+    app_state: AppState,
+    vta_did: String,
+    shutdown: CancellationToken,
+    reconnects: Arc<vti_common::inbox::ReconnectGovernor>,
+    end: CancellationToken,
 ) {
     // Handler state for the DIDComm dispatcher only — TSP's spine entry
     // (`tsp_inbound::dispatch_one`) takes `AppState` directly, so a TSP-only
@@ -419,13 +533,6 @@ pub async fn run_inbound_loop(
         messaging.inbox.clone(),
         reconnects,
     ));
-    let unprocessable = messaging.atm.get_unprocessable_message_channel().map(|rx| {
-        tokio::spawn(vti_common::inbox::run_unprocessable_report(
-            rx,
-            messaging.inbox.clone(),
-        ))
-    });
-
     loop {
         tokio::select! {
             exit = &mut watch => {
@@ -463,6 +570,7 @@ pub async fn run_inbound_loop(
                 #[cfg(feature = "didcomm")]
                 let vta_state = Arc::clone(&vta_state);
                 let vta_did = vta_did.clone();
+                let end = end.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     // Held to the end of the handler: dropping a barrier's
@@ -474,21 +582,26 @@ pub async fn run_inbound_loop(
                     // attributes on the parameter (below) and on a statement
                     // are.
                     #[cfg(feature = "didcomm")]
-                    handle_inbound(inbound, &messaging, &app_state, &vta_state, &vta_did).await;
+                    handle_inbound(inbound, &messaging, &app_state, &vta_state, &vta_did, &end)
+                        .await;
                     #[cfg(not(feature = "didcomm"))]
-                    handle_inbound(inbound, &messaging, &app_state, &vta_did).await;
+                    handle_inbound(inbound, &messaging, &app_state, &vta_did, &end).await;
                 });
             }
             _ = shutdown.cancelled() => {
                 info!("VTA messaging stopping (shutdown signalled)");
                 break;
             }
+            _ = end.cancelled() => {
+                info!(
+                    "ending the mediator session: this VTA's own keys were replaced, and the \
+                     session was authenticated by a replaced key"
+                );
+                break;
+            }
         }
     }
     watch.abort();
-    if let Some(unprocessable) = unprocessable {
-        unprocessable.abort();
-    }
     info!("VTA messaging stopped");
 }
 
@@ -508,31 +621,38 @@ fn frame_order(inbound: &Inbound) -> FrameOrder {
 }
 
 /// Route one inbound frame by protocol.
+///
+/// `end` is the session's end signal: a handler still running when a rotation
+/// of this VTA's own keys ends the session sends nothing on it — not its
+/// reply, not a relationship accept (#3284 review, S2; VTI-KEY-125). The
+/// frame's sender re-sends to the new session, which the retired key never
+/// authenticated.
 async fn handle_inbound(
     inbound: Inbound,
     messaging: &Arc<VtaMessaging>,
     app_state: &AppState,
     #[cfg(feature = "didcomm")] vta_state: &Arc<VtaState>,
     vta_did: &str,
+    end: &CancellationToken,
 ) {
     match inbound.message.protocol {
         #[cfg(feature = "didcomm")]
         Protocol::DIDComm => {
-            handle_didcomm(inbound, messaging, app_state, vta_state, vta_did).await;
+            handle_didcomm(inbound, messaging, app_state, vta_state, vta_did, end).await;
         }
         // Mirror of the TSP arm below: a mediator that routes both protocols
         // can hand a TSP-only VTA a DIDComm frame, and dropping it with a
         // named reason beats a panic or a silent discard.
         #[cfg(not(feature = "didcomm"))]
         Protocol::DIDComm => {
-            let _ = (messaging, app_state, vta_did);
+            let _ = (messaging, app_state, vta_did, end);
             warn!(
                 "received an inbound DIDComm frame but the `didcomm` feature is disabled — dropping"
             );
         }
         #[cfg(feature = "tsp")]
         Protocol::TSP => {
-            handle_tsp(inbound, messaging, app_state).await;
+            handle_tsp(inbound, messaging, app_state, end).await;
         }
         #[cfg(not(feature = "tsp"))]
         Protocol::TSP => {
@@ -705,6 +825,7 @@ async fn handle_didcomm(
     app_state: &AppState,
     vta_state: &Arc<VtaState>,
     vta_did: &str,
+    end: &CancellationToken,
 ) {
     let mut msg: Message = match serde_json::from_slice(&inbound.message.payload) {
         Ok(m) => m,
@@ -740,6 +861,19 @@ async fn handle_didcomm(
             gate_refusal(&gate, &msg, app_state).await
         }
         InboundGate::Authenticated(_) => {
+            // The mediator's resync signal: a live push it could not queue is
+            // waiting in the inbox. Handed to the inbox watch, which asks for
+            // redelivery now instead of at its next check; the router still
+            // treats the status as the silent no-op it is to everything else.
+            if message_type == router::MESSAGE_PICKUP_STATUS_TYPE {
+                messaging.inbox.note_mediator_status(
+                    &msg.typ,
+                    msg.thid.as_deref(),
+                    &msg.body,
+                    auth_sender.as_deref(),
+                    &messaging.profile,
+                );
+            }
             let ctx = crate::messaging::shim::HandlerContext {
                 sender_did: auth_sender.clone(),
             };
@@ -777,12 +911,21 @@ async fn handle_didcomm(
         .to(to.clone())
         .thid(thid)
         .finalize();
-    match messaging
-        .atm
-        .pack_encrypted(&reply_msg, &to, Some(vta_did), Some(vta_did))
-        .await
-    {
-        Ok((packed, _)) => {
+    // An ended session — a request that replaced this VTA's own keys ends
+    // the one it arrived on — packs and sends nothing: the key that
+    // authenticated it was retired (VTI-KEY-125). The reply is held, unpacked,
+    // for the next session to pack with the keys it holds
+    // (`deliver_held_replies`), so the caller still learns the outcome.
+    if end.is_cancelled() {
+        hold_didcomm_reply(app_state, to, reply_msg);
+        return;
+    }
+    match pack_reply(app_state, &messaging.atm, &reply_msg, &to, vta_did).await {
+        Ok(packed) if end.is_cancelled() => {
+            drop(packed);
+            hold_didcomm_reply(app_state, to, reply_msg);
+        }
+        Ok(packed) => {
             match messaging
                 .service
                 .send(&to, packed.into_bytes(), Delivery::BestEffort)
@@ -815,7 +958,12 @@ async fn handle_didcomm(
 /// down through `run_inbound_loop` and `handle_inbound`, past a DIDComm arm that
 /// discards it.
 #[cfg(feature = "tsp")]
-async fn handle_tsp(inbound: Inbound, messaging: &Arc<VtaMessaging>, app_state: &AppState) {
+async fn handle_tsp(
+    inbound: Inbound,
+    messaging: &Arc<VtaMessaging>,
+    app_state: &AppState,
+    end: &CancellationToken,
+) {
     let Some(sender_vid) = inbound.message.sender.clone() else {
         warn!("inbound TSP frame has no authenticated sender VID — dropping");
         return;
@@ -842,6 +990,7 @@ async fn handle_tsp(inbound: Inbound, messaging: &Arc<VtaMessaging>, app_state: 
             *reply_expected,
             introduces.as_deref(),
             messaging,
+            end,
         )
         .await;
         return;
@@ -862,8 +1011,19 @@ async fn handle_tsp(inbound: Inbound, messaging: &Arc<VtaMessaging>, app_state: 
     // Routed through the sender's mediator when it is not ours — see
     // `vti_common::tsp_route::send_reply`. `send_to` routes `[ours, sender]`,
     // which a sender on another mediator never receives.
-    match messaging.tsp.send_reply(&sender_vid, &reply.body).await {
-        Ok(()) => messaging.uncollected.observe_delivered(&sender_vid),
+    // Gated by the session's end signal: refused once it is ended, and then
+    // held for the next session rather than dropped (VTI-KEY-125).
+    let tsp = messaging.tsp.clone().ending_with(Some(end.clone()));
+    match send_tsp_reply_or_hold(
+        &tsp,
+        app_state.didcomm_bridge.held_replies(),
+        &sender_vid,
+        &reply.body,
+    )
+    .await
+    {
+        Ok(TspReplySent::Sent) => messaging.uncollected.observe_delivered(&sender_vid),
+        Ok(TspReplySent::Held) => {}
         Err(e) => {
             // A per-peer refusal is the client not collecting its own inbox —
             // its replies queue at the mediator until the cap refuses more.
@@ -877,6 +1037,187 @@ async fn handle_tsp(inbound: Inbound, messaging: &Arc<VtaMessaging>, app_state: 
                 warn!(recipient = %sender_vid, error = %e, "failed to send TSP reply");
             }
         }
+    }
+}
+
+/// Hold a DIDComm reply its session could not send: the session ended — a
+/// request that replaced this VTA's own keys ends the one it arrived on
+/// (VTI-KEY-125) — so the next session packs and sends it
+/// ([`deliver_held_replies`]).
+#[cfg(feature = "didcomm")]
+fn hold_didcomm_reply(app_state: &AppState, to: String, message: Message) {
+    warn!(
+        recipient = %to,
+        "not replying on an ended mediator session: the key that authenticated it was retired \
+         (VTI-KEY-125); the reply is held for the next session"
+    );
+    app_state
+        .didcomm_bridge
+        .held_replies()
+        .hold(crate::held_replies::HeldReply::DIDComm {
+            to,
+            message: Box::new(message),
+        });
+}
+
+/// What [`send_tsp_reply_or_hold`] did with a reply.
+#[cfg(feature = "tsp")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TspReplySent {
+    /// Sent on the session it was answered on.
+    Sent,
+    /// Held for the next session: this one has ended.
+    Held,
+}
+
+/// Send a TSP reply on `tsp`'s session, or — when that session has ended,
+/// before or during the send — hold it in `held` for the next session
+/// ([`deliver_held_replies`]) rather than drop it.
+///
+/// A request that replaces this VTA's own keys (a raise of its own identity,
+/// a posture change, a rotation or retirement of its own keys) ends the
+/// session it arrived on before its answer is sent, because a retired key is
+/// used for nothing, a session it opened included (VTI-KEY-125). Sending the
+/// answer there first would be such a use; dropping it left the caller
+/// waiting for the outcome of a change already published. The body is the
+/// Trust Task reply as dispatched, signed by the keys in force after the
+/// change; the next session seals it with them too.
+#[cfg(feature = "tsp")]
+pub(crate) async fn send_tsp_reply_or_hold(
+    tsp: &crate::messaging::tsp_transport::TspTransport,
+    held: &crate::held_replies::HeldReplies,
+    recipient: &str,
+    body: &[u8],
+) -> Result<TspReplySent, affinidi_messaging_sdk::errors::ATMError> {
+    let hold = || {
+        warn!(
+            recipient = %recipient,
+            "not replying on an ended mediator session: the key that authenticated it was \
+             retired (VTI-KEY-125); the reply is held for the next session"
+        );
+        held.hold(crate::held_replies::HeldReply::Tsp {
+            recipient: recipient.to_string(),
+            body: body.to_vec(),
+        });
+        Ok(TspReplySent::Held)
+    };
+    if !tsp.is_live() {
+        return hold();
+    }
+    match tsp.send_reply(recipient, body).await {
+        Ok(()) => Ok(TspReplySent::Sent),
+        Err(_) if !tsp.is_live() => hold(),
+        Err(e) => Err(e),
+    }
+}
+
+/// Pack a DIDComm reply from this VTA: authcrypt, or — under `[crypto]
+/// pq_signed_didcomm` — signed with the VTA's own ML-DSA-65 `authentication`
+/// key and anoncrypted (VTI-KEY-152), for a deployment whose sender
+/// authentication has to resist a quantum adversary.
+///
+/// Under the setting a reply is never authcrypted instead: authcrypt is what
+/// the operator chose not to rely on. With no such key listed, or one the
+/// SDK cannot sign with, the reply is not packed and the error says why.
+#[cfg(feature = "didcomm")]
+async fn pack_reply(
+    app_state: &AppState,
+    atm: &affinidi_tdk::messaging::ATM,
+    message: &Message,
+    to: &str,
+    vta_did: &str,
+) -> Result<String, String> {
+    let pq_signed = app_state.config.read().await.crypto.pq_signed_didcomm;
+    if !pq_signed {
+        return vti_common::didcomm_pack::pack_authcrypt(atm, message, to, vta_did)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    #[cfg(feature = "webvh")]
+    let webvh_ks = Some(&app_state.webvh_ks);
+    #[cfg(not(feature = "webvh"))]
+    let webvh_ks = None;
+    let Some(signer) =
+        crate::self_keys::pq_authentication_key(vta_did, webvh_ks, Some(&app_state.webs_ks)).await
+    else {
+        warn!(
+            security_alert = true,
+            recipient = %to,
+            "[crypto] pq_signed_didcomm is on but this VTA's DID lists no ML-DSA-65 \
+             authentication key: the reply is not sent (set the own DID's posture to hybrid, \
+             or turn the setting off)"
+        );
+        return Err("no post-quantum authentication key to sign the reply with".into());
+    };
+    vti_common::didcomm_pack::pack_anoncrypt_signed(atm, message, to, &signer.vm_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Send the replies held for this session ([`crate::held_replies`]): those
+/// an earlier session could not send because it ended — a request that
+/// replaced this VTA's own keys ends the session it arrived on
+/// (VTI-KEY-125). Each is sealed or packed and signed here, by the keys this
+/// session holds: those of the version the caller resolves. Called by the
+/// mediator supervisor once a session is up; a reply this session cannot send
+/// because it ends too is held again for the next.
+pub(crate) async fn deliver_held_replies(
+    messaging: &Arc<VtaMessaging>,
+    app_state: &AppState,
+    vta_did: &str,
+    end: &CancellationToken,
+) {
+    let held = app_state.didcomm_bridge.held_replies();
+    if held.is_empty() {
+        return;
+    }
+    #[cfg(feature = "tsp")]
+    let tsp = messaging.tsp.clone().ending_with(Some(end.clone()));
+    let sent = crate::held_replies::deliver(
+        held,
+        || !end.is_cancelled(),
+        |recipient, body| {
+            #[cfg(feature = "tsp")]
+            let tsp = tsp.clone();
+            async move {
+                #[cfg(feature = "tsp")]
+                {
+                    tsp.send_reply(&recipient, &body)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+                #[cfg(not(feature = "tsp"))]
+                {
+                    let _ = (recipient, body);
+                    Err("this build has no TSP".to_string())
+                }
+            }
+        },
+        |to, message| async move {
+            #[cfg(feature = "didcomm")]
+            {
+                let packed = pack_reply(app_state, &messaging.atm, &message, &to, vta_did).await?;
+                messaging
+                    .service
+                    .send(&to, packed.into_bytes(), Delivery::BestEffort)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            #[cfg(not(feature = "didcomm"))]
+            {
+                let _ = (to, message, vta_did);
+                Err("this build has no DIDComm".to_string())
+            }
+        },
+    )
+    .await;
+    if sent > 0 {
+        info!(
+            sent,
+            "sent the replies held for this mediator session: their requests replaced this \
+             VTA's own keys and ended the session they arrived on"
+        );
     }
 }
 
@@ -900,8 +1241,18 @@ async fn handle_tsp_control(
     reply_expected: bool,
     introduces: Option<&str>,
     messaging: &Arc<VtaMessaging>,
+    end: &CancellationToken,
 ) {
     use crate::messaging::tsp_inbound::{ControlDecision, decide_control};
+
+    if end.is_cancelled() {
+        warn!(
+            sender = %sender_vid,
+            "not answering a TSP relationship request on an ended mediator session: the key that \
+             authenticated it was retired (VTI-KEY-125)"
+        );
+        return;
+    }
 
     let atm = messaging.atm.clone();
     let profile = messaging.profile.clone();
@@ -1003,6 +1354,27 @@ mod tests {
     use affinidi_messaging_core::{Protocol, ReceivedMessage};
 
     const SENDER: &str = "did:key:z6MkSenderUnderTest";
+
+    /// #3284 third review, S4: a session's loops stop at its teardown — the
+    /// delivery crate's loops never end on their own — and a second stop,
+    /// or the drop after it, is harmless.
+    #[tokio::test]
+    async fn a_torn_down_session_stops_its_loops() {
+        let tasks = super::SessionTasks::default();
+        let looping = tokio::spawn(std::future::pending::<()>());
+        tasks.push(looping.abort_handle());
+        tasks.stop();
+        let ended = looping.await.expect_err("the loop was stopped");
+        assert!(ended.is_cancelled());
+        tasks.stop();
+
+        let dropped = tokio::spawn(std::future::pending::<()>());
+        {
+            let tasks = super::SessionTasks::default();
+            tasks.push(dropped.abort_handle());
+        }
+        assert!(dropped.await.expect_err("stopped on drop").is_cancelled());
+    }
 
     /// A minimal inbound [`ReceivedMessage`] carrying the three flags the gate
     /// reads; the rest are fixed filler (the gate ignores them).

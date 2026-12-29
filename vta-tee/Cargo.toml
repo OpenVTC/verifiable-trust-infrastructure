@@ -2,7 +2,7 @@
 name = "vta-tee"
 description = "VTA TEE bootstrap — Nitro/SEV-SNP attestation providers, KMS attest/decrypt + storage-key derivation, the anchor MAC, and first-boot DID autogen"
 readme = "README.md"
-version = "0.50.0"
+version = "0.74.0"
 edition.workspace = true
 # Published, because `vta-service` is — and a crate cannot go to crates.io
 # without its whole dependency closure there too. Not published for its own
@@ -27,11 +27,14 @@ repository.workspace = true
 tenant-overlay = ["dep:tokio-vsock"]
 
 [dependencies]
-vti-common = { path = "../vti-common", version = "0.73", features = ["encryption", "openapi"] }
-vta-keyspaces = { path = "../vta-keyspaces", version = "0.47" }
-vta-config = { path = "../vta-config", version = "0.50", features = ["tee"] }
-vta-keys = { path = "../vta-keys", version = "0.51" }
-vta-support = { path = "../vta-support", version = "0.48" }
+vti-common = { path = "../vti-common", version = "0.97", features = ["encryption", "openapi"] }
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.71" }
+vta-config = { path = "../vta-config", version = "0.74", features = ["tee"] }
+vta-keys = { path = "../vta-keys", version = "0.75" }
+vta-support = { path = "../vta-support", version = "0.72" }
+# `webvh_store::own_raised`: whether the `vta` context's DID was minted at key
+# assurance level 2, which decides an interrupted first boot (`did_autogen`).
+vta-webvh = { path = "../vta-webvh", version = "0.71" }
 aes-gcm = { workspace = true }
 utoipa = { workspace = true }
 rand = { workspace = true }
@@ -58,21 +61,24 @@ aws-lc-rs = { workspace = true }
 aes = "0.9"
 cbc = "0.2"
 libc = { workspace = true }
+ciborium = { workspace = true }
 didwebvh-rs = { workspace = true }
 hex = { workspace = true }
 base64 = { workspace = true }
 sha2 = { workspace = true }
 zeroize = { workspace = true, features = ["derive"] }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+metrics = { workspace = true }
 tokio = { workspace = true, features = ["io-util"] }
 # Only pulled in by the `tenant-overlay` feature (fleet builds) for the vsock
 # config-envelope fetch.
 tokio-vsock = { workspace = true, optional = true }
 
 [dev-dependencies]
+metrics-util = { version = "0.21", features = ["debugging"] }
 # `authorized_reinit_leaves_no_state_sealed_against_the_old_seed` opens a real
 # fjall store to assert what the reinit clear leaves behind.
 tempfile = { workspace = true }

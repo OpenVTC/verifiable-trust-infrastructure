@@ -31,10 +31,10 @@
 //! `dedup:<digest>` → `<ctx>\0<recordId>`; `orig:<digest>:<ctx>\0<recordId>` and
 //! `dlv:<digest>:<ctx>\0<recordId>` count the bounds. Written in one batch.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use vta_sdk::notifications::{VerifiedDelivery, identity};
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
@@ -80,16 +80,29 @@ pub struct HeldRecord {
     pub kind: String,
     pub held_by: String,
     pub withdrawn: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub valid_until: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub valid_until: Option<SystemTime>,
     pub state: HeldState,
-    pub received_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dismissed_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub received_at: SystemTime,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub dismissed_at: Option<SystemTime>,
     /// When the record lapsed — withdrawn, or its `validUntil` — and so when the retention
     /// period before discarding it starts (VTI-NTF-052).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lapsed_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub lapsed_at: Option<SystemTime>,
     /// The delivering document, exactly as received.
     pub document: Value,
 }
@@ -97,7 +110,7 @@ pub struct HeldRecord {
 impl HeldRecord {
     /// Whether the thing can no longer be acted on: withdrawn, or past its `validUntil`.
     #[must_use]
-    pub fn is_lapsed(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_lapsed(&self, now: SystemTime) -> bool {
         self.withdrawn || self.valid_until.is_some_and(|until| until <= now)
     }
 
@@ -112,10 +125,10 @@ impl HeldRecord {
             "relayedBy": self.relayed_by,
             "notification": self.notification,
             "state": match self.state { HeldState::Active => "active", HeldState::Dismissed => "dismissed" },
-            "receivedAt": self.received_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "receivedAt": crate::clock::rfc3339_secs(self.received_at),
         });
         if let Some(at) = self.dismissed_at {
-            v["dismissedAt"] = Value::String(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            v["dismissedAt"] = Value::String(crate::clock::rfc3339_secs(at));
         }
         v
     }
@@ -226,19 +239,42 @@ pub async fn standing_of(
     if let Some(entry) = vti_common::acl::get_acl_entry(&state.acl_ks, &party).await? {
         let live = entry
             .expires_at
-            .is_none_or(|at| at > u64::try_from(Utc::now().timestamp()).unwrap_or(0));
+            .is_none_or(|at| at > u64::try_from(crate::clock::now_secs()).unwrap_or(0));
         if live {
             return Ok(Some(Standing::AclEntry));
         }
     }
+    credential_standing(state, &party, Some(context)).await
+}
+
+/// Whether `party` holds an access control entry here that would sign in now: live,
+/// unexpired, its device neither disabled nor wiped (`auth::backend::current_authority`, the
+/// rule every transport authenticates by). A receipt's first test (VTI-TRN-061); a store
+/// failure is `false`.
+pub async fn holds_live_acl_entry(state: &AppState, party: &str) -> bool {
+    crate::auth::backend::current_authority(&state.acl_ks, &identity(party))
+        .await
+        .is_ok()
+}
+
+/// The credential half of the stated policy (VTI-NTF-030): a membership or relationship
+/// credential in force that `party` issued to the principal, or a relationship credential
+/// naming `party` as its subject — counted in `context`, or in any context when `None`
+/// (a receipt's standing, VTI-TRN-061, which belongs to no one context).
+pub async fn credential_standing(
+    state: &AppState,
+    party: &str,
+    context: Option<&str>,
+) -> Result<Option<Standing>, AppError> {
+    let party = identity(party);
     use crate::vault::model::{CredentialPurpose, CredentialStatus, IndexField};
     let usable = |c: &crate::vault::model::StoredCredential| {
         c.is_active()
             && !matches!(
-                c.status,
+                c.effective_status(std::time::SystemTime::now()),
                 CredentialStatus::Revoked | CredentialStatus::Expired
             )
-            && c.context_id.as_deref().is_none_or(|ctx| ctx == context)
+            && context.is_none_or(|want| c.context_id.as_deref().is_none_or(|ctx| ctx == want))
     };
     let is_relationship = |c: &crate::vault::model::StoredCredential| {
         c.types
@@ -279,6 +315,49 @@ pub async fn standing_of(
     Ok(None)
 }
 
+/// Whether the principal holds a usable relationship credential with `party` in `context`
+/// alone: one `party` issued, or one naming `party` as its subject (VTI-PEV-010). Unlike
+/// [`standing_of`], a credential in no context does not count: a contact of a host is one in
+/// the host's own trust context.
+pub async fn relationship_in(
+    state: &AppState,
+    party: &str,
+    context: &str,
+) -> Result<bool, AppError> {
+    use crate::vault::model::{CredentialStatus, IndexField};
+    let party = identity(party);
+    let usable = |c: &crate::vault::model::StoredCredential| {
+        c.is_active()
+            && !matches!(
+                c.effective_status(std::time::SystemTime::now()),
+                CredentialStatus::Revoked | CredentialStatus::Expired
+            )
+            && c.context_id.as_deref() == Some(context)
+            && c.types
+                .iter()
+                .any(|t| t.ends_with("RelationshipCredential"))
+    };
+    for c in
+        crate::vault::storage::find_by_index(&state.vault_ks, IndexField::IssuerDid, &party).await?
+    {
+        if usable(&c) {
+            return Ok(true);
+        }
+    }
+    for c in crate::vault::storage::find_by_index(
+        &state.vault_ks,
+        IndexField::Type,
+        "RelationshipCredential",
+    )
+    .await?
+    {
+        if usable(&c) && c.subject_did.as_deref().map(identity).as_deref() == Some(party.as_str()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// What [`receive`] did — for logs and tests only. The handler answers the same receipt
 /// whatever this says (VTI-NTF-023), and must never branch on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,10 +383,11 @@ pub enum Disposition {
 pub async fn receive(
     state: &AppState,
     delivery: &VerifiedDelivery,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Disposition, AppError> {
     let n = delivery.notification();
-    let valid_until = n.valid_until;
+    // As an instant, whatever offset the notification wrote it in.
+    let valid_until = n.valid_until.as_ref().map(|t| t.system_time());
     // VTI-NTF-032: a notification whose period has ended is discarded, never held.
     if valid_until.is_some_and(|until| until <= now) {
         return Ok(Disposition::Lapsed);
@@ -457,7 +537,7 @@ impl ListFilter {
             .to_string()
     }
 
-    fn admits(&self, rec: &HeldRecord, now: DateTime<Utc>) -> bool {
+    fn admits(&self, rec: &HeldRecord, now: SystemTime) -> bool {
         self.kind.as_deref().is_none_or(|k| rec.kind == k)
             && self
                 .held_by
@@ -497,7 +577,8 @@ pub struct Page {
 #[derive(Serialize, Deserialize)]
 struct Cursor {
     f: String,
-    t: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    t: SystemTime,
     r: String,
 }
 
@@ -515,7 +596,7 @@ pub async fn list(
     filter: &ListFilter,
     cursor: Option<&str>,
     limit: Option<usize>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Page, ReadError> {
     if !auth.has_context_access(context) {
         return Err(ReadError::PermissionDenied);
@@ -596,7 +677,7 @@ pub async fn dismiss(
     auth: &AuthClaims,
     context: &str,
     record_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, ReadError> {
     if !auth.has_context_access(context) {
         return Err(ReadError::PermissionDenied);
@@ -622,9 +703,12 @@ pub async fn dismiss(
 pub async fn sweep_lapsed(
     ks: &KeyspaceHandle,
     retain_days: u32,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, AppError> {
-    let horizon = now - chrono::Duration::days(i64::from(retain_days));
+    let horizon = crate::clock::sub(
+        now,
+        std::time::Duration::from_secs(u64::from(retain_days) * 86_400),
+    );
     let _guard = WRITE_LOCK.lock().await;
     let mut removed = 0;
     for rec in records_in(ks.prefix_iter_raw("held:").await?) {
@@ -670,4 +754,14 @@ async fn discard(ks: &KeyspaceHandle, rec: &HeldRecord) -> Result<(), AppError> 
         .remove(format!("{}{location}", deliverer_prefix(&rec.delivered_by)));
     ks.apply_batch(batch).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod chrono_form_tests {
+    #[test]
+    fn list_cursors_keep_their_chrono_form() {
+        crate::clock::assert_chrono_forms_round_trip::<super::Cursor>(
+            r#"{"f":"did:o","t":"{T}","r":"r"}"#,
+        );
+    }
 }

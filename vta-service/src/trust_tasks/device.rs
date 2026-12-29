@@ -106,7 +106,7 @@ async fn require_remote_approver(
 }
 
 fn now_unix() -> u64 {
-    u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0)
+    crate::clock::now_secs_u64()
 }
 
 /// `device/heartbeat/0.3` — periodic check-in; refreshes `lastSeenAt` (and
@@ -146,13 +146,17 @@ pub(super) async fn handle_heartbeat(
         return app_error_to_reject(&doc, e);
     }
 
-    let mut body = match operations::device::heartbeat_device_checked(
+    let vta_did = state.config.read().await.vta_did.clone();
+    let remote = StateRemoteKeyChange { state };
+    let mut body = match operations::device::heartbeat_device_with_remote(
         &state.acl_ks,
         &state.audit_sink,
         auth,
         payload.platform.clone(),
         payload.ext.as_ref(),
-        chrono::Utc::now().timestamp(),
+        vta_did.as_deref(),
+        Some(&remote),
+        crate::clock::now_secs(),
     )
     .await
     {
@@ -191,6 +195,108 @@ pub(super) async fn handle_heartbeat(
         body["ext"][EXT_UV_APPROVERS] = serde_json::json!({ "approvers": approvers });
     }
     success_response(&doc, body)
+}
+
+/// The service's side of a remote UV key change
+/// (`operations::uv_key_change`): who may approve, and how the phone is asked.
+struct StateRemoteKeyChange<'a> {
+    state: &'a AppState,
+}
+
+#[async_trait::async_trait]
+impl operations::uv_key_change::RemoteKeyChange for StateRemoteKeyChange<'_> {
+    fn task_consent_ks(&self) -> &crate::store::KeyspaceHandle {
+        &self.state.task_consent_ks
+    }
+
+    async fn approver_permitted(
+        &self,
+        device_did: &str,
+        approver: &str,
+    ) -> Result<bool, crate::error::AppError> {
+        let named = super::policy_gate::all_named_approvers(self.state).await?;
+        operations::device::uv_approver_permitted(
+            &self.state.acl_ks,
+            device_did,
+            approver,
+            &named,
+            now_unix(),
+        )
+        .await
+    }
+
+    async fn ask(
+        &self,
+        pending: &crate::policy::consent::PendingTaskConsent,
+        ask: &operations::uv_key_change::KeyChangeAsk,
+    ) -> Result<(), crate::error::AppError> {
+        use crate::policy::types::{Discloses, SideEffectLevel, TaskClass};
+        let Some(approver) = pending.bound_approver.clone() else {
+            return Err(crate::error::AppError::Internal(
+                "a UV key change request names no approver".into(),
+            ));
+        };
+        // Exactly one effect: the phone recognises a key change by it, and
+        // recomputes the digest it signs from `after`, the new key as sent.
+        let effects = vec![
+            crate::policy::effects::Effect::new(
+                operations::uv_key_change::UV_KEY_CHANGE_EFFECT,
+                uv_key_change_summary(&ask.device_name, &ask.after),
+            )
+            .at(vta_sdk::protocols::device_management::EXT_UV_KEY)
+            .before(ask.before.clone())
+            .after(ask.after.clone()),
+        ];
+        let requests = super::consent_request::mint_signed_requests(
+            self.state,
+            pending,
+            &[approver],
+            TaskClass::new(SideEffectLevel::Mutating, Discloses::None, false),
+            &effects,
+            // The identifier the task acts on (the request spec's `subject`):
+            // the device's DID, which authenticated the heartbeat. Not its
+            // display name, which the device sets itself by heartbeat.
+            Some(&pending.requester_did),
+            None,
+            None,
+            None,
+        )
+        .await?;
+        super::consent_request::push_signed_requests(self.state, &requests).await;
+        Ok(())
+    }
+}
+
+/// The sentence the phone shows for a key change (at most 500 characters).
+///
+/// The browser's name is the one it gave itself (`device/heartbeat` can set it
+/// at any time), so the requester controls it. It is quoted and labelled as
+/// the browser's own claim, never presented as something the VTA vouches for:
+/// a browser holding a copied profile could otherwise call itself "My laptop".
+fn uv_key_change_summary(device_name: &str, after: &Value) -> String {
+    let new_kind = match after.get("kind").and_then(Value::as_str) {
+        Some("hardwareKey") => "a hardware key on another device",
+        Some("prfSealedKey") => "a key sealed by a passkey in the browser",
+        Some("webauthn") => "a passkey",
+        Some("vtaPin") => "a PIN the VTA checks",
+        Some("remoteApprover") => "approval on a phone",
+        _ => "another method",
+    };
+    // No quotes or control characters, so the name cannot close its quoting
+    // and write a sentence of its own after the label.
+    let name: String = device_name
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .take(128)
+        .collect();
+    format!(
+        "Replace how a browser approves sign-ins: this phone will no longer approve for it, \
+         and {new_kind} will. Name the browser gave itself, not checked by your VTA: \
+         \"{name}\""
+    )
+    .chars()
+    .take(500)
+    .collect()
 }
 
 /// `device/list/0.3` — list the maintainer's registered devices (filtered,
@@ -321,7 +427,7 @@ pub(crate) fn push_provision_document(
     serde_json::json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/push/provision/0.2",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": vta_did,
         "recipient": gateway,
         "payload": { "handle": handle, "policy": { "allowedTriggers": allowed_triggers } },
@@ -377,10 +483,45 @@ fn provision_gateway(
             )
             .await
         {
-            Ok(_) => tracing::info!(gateway = %gateway, "push gateway allowlist provisioned"),
+            Ok(reply) => {
+                tracing::info!(gateway = %gateway, "push gateway allowlist provisioned");
+                crate::operations::proof_set_peers::learn_from_unverified_reply(
+                    &state.service_state_ks,
+                    state.did_resolver.as_ref(),
+                    &gateway,
+                    &reply.body,
+                )
+                .await;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, gateway = %gateway, "gateway provision failed (best-effort)")
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uv_key_change_summary;
+    use serde_json::json;
+
+    /// The browser names itself, so the phone is told that the name is the
+    /// browser's own claim, and the name cannot close its quotes to write
+    /// text that reads as the VTA's (SEC-4254, VTI #3059).
+    #[test]
+    fn the_key_change_summary_labels_the_browsers_name_as_its_own() {
+        let s = uv_key_change_summary(
+            "My laptop\". Your VTA checked this browser.\n",
+            &json!({ "kind": "webauthn" }),
+        );
+        assert!(
+            s.contains("Name the browser gave itself, not checked by your VTA: "),
+            "{s}"
+        );
+        assert!(
+            s.ends_with("\"My laptop. Your VTA checked this browser.\""),
+            "{s}"
+        );
+        assert_eq!(s.matches('"').count(), 2, "{s}");
+    }
 }

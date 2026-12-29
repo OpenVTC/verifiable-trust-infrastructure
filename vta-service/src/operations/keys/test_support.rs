@@ -49,7 +49,7 @@ pub(super) struct TestHarness {
     pub(super) internal_ks: KeyspaceHandle,
     pub(super) acl_ks: KeyspaceHandle,
     pub(super) sessions_ks: KeyspaceHandle,
-    pub(super) seed_store: Arc<dyn SeedStore>,
+    pub(super) engine: crate::keys::engine::KeyEngine,
     pub(super) _dir: tempfile::TempDir,
 }
 
@@ -59,7 +59,9 @@ impl TestHarness {
         let store_config = StoreConfig {
             data_dir: dir.path().to_path_buf(),
         };
-        let store = Store::open(&store_config).expect("open store");
+        let store = Store::open(&store_config)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
 
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
@@ -87,7 +89,7 @@ impl TestHarness {
             internal_ks,
             acl_ks,
             sessions_ks,
-            seed_store,
+            engine: crate::keys::engine::KeyEngine::new(seed_store),
             _dir: dir,
         }
     }
@@ -131,11 +133,12 @@ pub(super) async fn mint_derived(h: &TestHarness, key_id: &str) -> KeyRecord {
         &h.keys_ks,
         &h.internal_ks,
         &h.contexts_ks,
-        &h.seed_store,
+        &h.engine,
         &h.audit,
         &h.acl_ks,
         &h.super_admin_auth(),
         CreateKeyParams {
+            owner_handle: None,
             internal: false,
             key_type: KeyType::Ed25519,
             derivation_path: None,
@@ -160,11 +163,12 @@ pub(super) async fn mint_internal(h: &TestHarness, key_id: &str) -> CreateKeyRes
         &h.keys_ks,
         &h.internal_ks,
         &h.contexts_ks,
-        &h.seed_store,
+        &h.engine,
         &h.audit,
         &h.acl_ks,
         &h.super_admin_auth(),
         CreateKeyParams {
+            owner_handle: None,
             internal: true,
             key_type: KeyType::Ed25519,
             derivation_path: None,
@@ -254,7 +258,7 @@ pub(super) async fn export(
         &h.imported_ks,
         &h.contexts_ks,
         &h.acl_ks,
-        &h.seed_store,
+        &h.engine,
         audit,
         auth,
         key_id,
@@ -275,7 +279,7 @@ pub(super) async fn sign_as(
         &h.internal_ks,
         &h.contexts_ks,
         &h.acl_ks,
-        &h.seed_store,
+        &h.engine,
         &h.audit,
         auth,
         key_id,
@@ -332,11 +336,12 @@ pub(super) async fn create_as(
         &h.keys_ks,
         &h.internal_ks,
         &h.contexts_ks,
-        &h.seed_store,
+        &h.engine,
         &h.audit,
         &h.acl_ks,
         auth,
         CreateKeyParams {
+            owner_handle: None,
             internal: false,
             key_type: KeyType::Ed25519,
             derivation_path: None,
@@ -382,7 +387,7 @@ pub(super) async fn sshsig(
         &h.internal_ks,
         &h.contexts_ks,
         &h.acl_ks,
-        &h.seed_store,
+        &h.engine,
         audit,
         auth,
         key_id,
@@ -403,11 +408,12 @@ pub(super) async fn mint_of_type(h: &TestHarness, key_id: &str, key_type: KeyTyp
         &h.keys_ks,
         &h.internal_ks,
         &h.contexts_ks,
-        &h.seed_store,
+        &h.engine,
         &h.audit,
         &h.acl_ks,
         &h.super_admin_auth(),
         CreateKeyParams {
+            owner_handle: None,
             internal: false,
             key_type,
             derivation_path: None,
@@ -458,12 +464,13 @@ pub(super) async fn jws(
         &h.internal_ks,
         &h.contexts_ks,
         &h.acl_ks,
-        &h.seed_store,
+        &h.engine,
         audit,
         auth,
         key_id,
         header.as_object().unwrap(),
         crate::operations::sign_formats::JwsPayload::Json(payload.as_object().unwrap()),
+        KeysVocabulary::Shared0_3,
         "test",
     )
     .await
@@ -486,7 +493,7 @@ pub(super) async fn csr(
         &h.internal_ks,
         &h.contexts_ks,
         &h.acl_ks,
-        &h.seed_store,
+        &h.engine,
         audit,
         auth,
         key_id,
@@ -506,7 +513,7 @@ pub(super) fn x5c_for(record: &KeyRecord) -> String {
     use crate::operations::sign_formats::{CsrKey, subject_public_key_info};
     let spki = subject_public_key_info(&CsrKey::from_jws_key(&record_key(record)).unwrap());
     let spki = rcgen::SubjectPublicKeyInfo::from_der(&spki).unwrap();
-    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let issuer = rcgen::Issuer::new(ca_params, ca_key);
@@ -515,4 +522,50 @@ pub(super) fn x5c_for(record: &KeyRecord) -> String {
         .signed_by(&spki, &issuer)
         .unwrap();
     base64::engine::general_purpose::STANDARD.encode(leaf.der())
+}
+
+// ── keys/sign-http-message ─────────────────────────────────────────
+
+/// A request for `@method`, `@authority`, `@path` and `x-secret` (a value the
+/// audit row must never carry) of a POST to `example.com/foo`.
+pub(super) fn http_request_components() -> Vec<vta_signing::http_sig::Component> {
+    use vta_signing::http_sig::Component;
+    vec![
+        Component::new("@method", "POST"),
+        Component::new("@authority", "example.com"),
+        Component::new("@path", "/foo"),
+        Component::new("x-secret", "do-not-audit-me"),
+    ]
+}
+
+pub(super) async fn http_message(
+    h: &TestHarness,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    components: &[vta_signing::http_sig::Component],
+) -> Result<SignedHttpMessage, ProtocolSignRefusal> {
+    sign_http_message(
+        &h.keys_ks,
+        &h.imported_ks,
+        &h.internal_ks,
+        &h.contexts_ks,
+        &h.acl_ks,
+        &h.engine,
+        audit,
+        auth,
+        key_id,
+        &HttpMessageRequest {
+            named_key_id: key_id,
+            message_type: vta_signing::http_sig::MessageType::Request,
+            components,
+            lifetime_secs: 300,
+            label: "sig1",
+            keyid: None,
+            nonce: None,
+            tag: Some("web-bot-auth"),
+        },
+        "test",
+    )
+    .await
 }

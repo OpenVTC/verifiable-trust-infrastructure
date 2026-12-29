@@ -29,8 +29,9 @@ set -euo pipefail
 ui="$(cd "$(dirname "$0")/../vtc-service/admin-ui" && pwd)"
 cd "$ui"
 
-# `npm ci`: exactly the lockfile, or fail — never a quiet re-resolve.
-npm ci --no-audit --no-fund
+# `npm ci`: exactly the lockfile, or fail — never a quiet re-resolve. No
+# dependency install scripts: nothing the bundle needs has one (VTI-B122).
+npm ci --ignore-scripts --no-audit --no-fund
 # Absolute paths: the member build's vite root is `members/`, so a relative
 # --outDir would land under it.
 npm run build -- --outDir "$ui/dist" --emptyOutDir

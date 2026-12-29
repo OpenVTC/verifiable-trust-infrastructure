@@ -76,10 +76,9 @@ context = "mediator"
 url     = "https://mediator.example.com"
 
 [vta_did]
-kind               = "create_webvh"
-url                = "https://trust.example.com/dids/vta"
-portable           = true
-pre_rotation_count = 2
+kind = "create_webvh"
+url  = "https://trust.example.com/dids/vta"
+# key assurance level 1 by default; see "Key assurance level" below
 ```
 
 A complete annotated reference is at
@@ -182,8 +181,9 @@ summary.
 - **`[secrets]`** — required; tagged enum on `backend`. See below.
 - **`[messaging]`** — optional; tagged enum on `kind`. Default `"skip"`.
 - **`[vta_did]`** — optional; tagged enum on `kind`. Default `"skip"`.
-- **`[hardened]`** — optional; disabled by default. Enables storage encryption
-  and managed JWT key material for non-TEE deployments. See below.
+- **`[hardened]`** — optional; always on. Storage encryption and managed JWT
+  key material are no longer optional, and `enabled = false` is refused in a
+  setup inputs file. See below.
 
 ### Seed-store backends
 
@@ -241,7 +241,7 @@ secret_key  = "seed"       # optional; default "seed"
 |---|---|---|
 | `"skip"` | — | No VTA DID — the VTA has no signing identity. **The daemon refuses to boot in this state** (see note below). |
 | `"existing"` | `did` | You already have a VTA DID. |
-| `"create_webvh"` | `url`, `portable` (default `true`), `pre_rotation_count` (default `1`) | Mint a new did:webvh in "simple mode". |
+| `"create_webvh"` | `url`, `key_assurance_level` (default `1`), `portable` (default `true`, level 1 only), `pre_rotation_count` (default `1`) | Mint a new did:webvh in "simple mode". |
 | `"create_webs"` | `server_did`, `domain`, `path` (optional), `server_id` (default `vta-host`) | Mint a new **did:webs** (alpha): a key-role identity on a did-hosting server, published at first boot. Needs `[dids] webs_enabled = true`. |
 
 `create_webs` mints the VTA's did:webs offline and registers the hosting
@@ -254,6 +254,65 @@ peer; see [did:webs DIDs](did-webs.md).
 
 `create_webvh` writes the DID's `did.jsonl` to
 `<data_dir>/did-logs/<label>-did.jsonl` for re-publishing or audit.
+
+### Key assurance level
+
+A new VTA's own did:webvh is minted at key assurance level 1 by default
+(VTI-KEY-196): one key (`#key-0`) signs and updates the log and `#key-1`
+agrees keys, the layout every SDK verifies. `portable`,
+`pre_rotation_count` and the advanced modes (`did_document_file`,
+`did_log_file`, `signing_key_id`, `ka_key_id`) apply to it as they always
+have. Level 1 is the default again since 2026-12-17, reversing the level-2
+default of 2026-12-16, until peers ship vta-sdk 0.112.0 or later and the VTC
+can run against a level-2 VTA.
+
+`key_assurance_level = 2` opts in to the `vta-key-roles` layout (attestation
+Ed25519 + ML-DSA-44, operational Ed25519, messaging X25519 — plus ML-KEM-1024
+when DIDComm is enabled — and a pre-rotated update key), `keyAssurance`
+declared in the document, the did:scid:vh alias, and the services this file
+enables (TSP > DIDComm > REST). Choose it only when everything around the VTA
+can take it; setup warns, and does not refuse:
+
+- **Peers need vta-sdk 0.112.0 or later** (#3328). The VTA's credentials and
+  attestations carry an ML-DSA-44 + Ed25519 proof set (`mldsa44-jcs-2024` +
+  `eddsa-jcs-2022`); an older SDK refuses them. The VTA's mediator must run
+  such an SDK too.
+- **Provisioning needs a super-admin.** The authorization credential in a
+  provisioning bundle is signed through the VTA's attestation door
+  (`vta/dids/attest`) as the VTA's own identity (VTI-VTA-009), which needs
+  `sign-attestation` for that identity. A grant scoped to one context can
+  never pass; the integration's setup DID needs the super-admin form,
+  `pnm acl create --did <did> --role admin --claim-by 1h`, with no
+  `--contexts`.
+- **The VTC does not support a level-2 VTA yet.**
+
+A level-2 identity is not portable and commits exactly one successor update
+key, and it takes its keys and document from the template, so beside an
+explicit `key_assurance_level = 2` setup refuses `portable = true`, a
+`pre_rotation_count` other than 1 and every advanced mode, naming both fixes
+(remove `key_assurance_level = 2` to keep the setting, or remove the setting
+to get level 2). Setup says which level it minted and why.
+
+```toml
+[vta_did]
+kind                = "create_webvh"
+url                 = "https://trust.example.com/dids/vta"
+key_assurance_level = 2   # opt in: role-separated keys; peers need vta-sdk 0.112.0+
+```
+
+The enclave's first boot (`[tee.kms]` DID autogeneration) mints level 1 by
+default too; `[tee.kms] key_assurance_level = 2` opts in there. A level-1
+VTA can be raised later with `vta/dids/upgrade/1.3`.
+
+A `did:key` VTA (`create_did_key`) is always level 1: setup refuses
+`key_assurance_level`, or any other field, beside `kind = "create_did_key"`
+rather than ignore it.
+
+If setup fails after it has minted the VTA's identity (registering it with a
+hosting service, or writing the configuration), re-run it with
+`data_dir_exists = "delete"`. The fresh run mints a new identifier, and the
+path the failed run reserved or registered at the hosting service stays there
+until you remove it — the same as for a level-1 identity.
 Operators who need advanced DID options (template-from-file, pre-signed
 log import, user-specified key IDs) should use interactive setup.
 
@@ -386,6 +445,17 @@ roughly `block_cache + write_buffer` for the store, plus headroom for a burst
 between two flusher checks and for the rest of the process (connections,
 in-flight requests, the DID cache) — a common starting point is to keep the
 store's share at 40–60% of the container's memory `limit`.
+
+**What the flusher logs.** Two lines help when a volume fills or memory
+climbs. At start and every hour, `store disk use by keyspace` names each
+keyspace with fjall's numeric id (the number in fjall's own log lines and in
+`keyspaces/<id>/` on disk), its disk use and table count, largest first, plus
+the journal's size and file count. And if unflushed writes stay at or over
+`write_buffer` for a minute, `flusher: flushes are not finishing` is logged at
+`error` with the queued flushes and journal files (and a `warn` when they
+finish again): the backlog is then held in memory and in the journal, which
+grows on disk, usually because the disk has stalled or a failed flush has
+poisoned the store (see [Health probes](../04-reference/health-probes.md)).
 
 **What a restart costs.** On startup fjall replays the journal, but since
 3.1.13 (fjall-rs/fjall#332) only the writes no keyspace had flushed yet: the
@@ -520,8 +590,12 @@ original from the ACL, same as the classic flow.
 Enables **storage encryption** (all fjall keyspaces AES-256-GCM encrypted,
 identical VAE1 format to TEE) and **managed JWT key material** (a random key
 generated at first boot and stored in the encrypted `KEYS` keyspace at
-`hardened:jwt_key` — never written to `config.toml`). Disabled by default; no
-changes to existing behaviour unless `enabled = true` is set.
+`hardened:jwt_key` — never written to `config.toml`). **Always on**: a VTA's
+store is always encrypted. `enabled` defaults to `true`. `enabled = false` is
+refused at setup. In an existing VTA's `config.toml` it is a
+[retired setting](retired-settings.md#hardened-enabled--false): ignored,
+commented out by the VTA where it can write the file, and never a way to turn
+encryption off.
 
 The JWT key gets no special-case crypto: it is a `VAE1` row like every other
 secret this VTA stores. That is one encryption layer instead of two, and it is
@@ -538,11 +612,12 @@ This is the non-TEE equivalent of TEE layer 3 (encrypted storage). The trust anc
 
 | Field | Default | Description |
 |---|---|---|
-| `enabled` | `false` | Enable hardened configuration. All fjall keyspaces are encrypted with AES-256-GCM (same VAE1 format as TEE). JWT signing key is randomly generated, AES-GCM sealed, and stored in the `bootstrap` keyspace — absent from `config.toml`. |
+| `enabled` | `true` | Always `true`; `false` is retired and ignored ([retired settings](retired-settings.md)). All fjall keyspaces are encrypted with AES-256-GCM, and their keys hidden. JWT signing key is randomly generated and stored encrypted in the `KEYS` keyspace — absent from `config.toml`. |
 | `storage_key_salt` | random per-VTA (generated by `vta setup`) | HKDF salt for the storage-encryption key. **Treat it as permanent** — changing it after first boot makes all encrypted data unreadable. Omitted from an existing `config.toml`, it falls back to the legacy constant `"vta-storage-v1"` so already-written stores keep working. |
 
 Requires a real `[secrets]` backend (OS keyring, AWS SM, GCP SM, …). Two
-backends defeat the feature entirely, and both now log a startup warning:
+backends defeat the feature entirely, and both are refused at setup and at
+every boot:
 
 - the **`plaintext` seed file** fallback, and
 - **`[secrets] seed`** (the config-seed backend), which inlines the hex master
@@ -554,18 +629,38 @@ store and forge any token. That is the exact capability hardened configuration
 exists to remove, so at-rest encryption provides no protection in these two
 configurations.
 
-Both log a `SECURITY:` warning at every boot. They are warnings rather than a
-hard refusal because `config.toml` can legitimately be mounted from a
-Kubernetes Secret, where the seed is not sitting on a disk an attacker reaches.
-If that is not your situation, treat the warning as a misconfiguration to fix
-before the VTA carries anything real.
+Setup refuses both. A VTA **upgraded** over one of them has its seed moved
+automatically on its first boot, to the first protected backend that is
+present and unlocks without a person:
 
-#### Enabling on a VTA that already has data
+1. an `encrypted_file` sealed to the **TPM 2.0** (the `tpm` feature, Linux,
+   `/dev/tpmrm0` present);
+2. an `encrypted_file` keyed by the **systemd credential** `vta-seed-kek`, when
+   the unit delivers one (`LoadCredentialEncrypted=vta-seed-kek:…`);
+3. the **platform keyring**, when it accepts a write without a login prompt.
 
-Supported, and handled for you. The first boot after setting `enabled = true`
-converts the existing plaintext rows to the encrypted format before anything
-reads them, logging a `hardened: migrated a pre-existing plaintext store` warning
-with the row count. The pass is idempotent and crash-safe — later boots do one
+The move is crash-safe: the seed is written to the new backend, read back and
+compared; `config.toml` is then rewritten atomically to name it (the old file
+kept as `config.toml.bak`, unless it held the seed itself); only then is the
+plaintext seed file overwritten and deleted. A process killed at any step boots
+from the old backend or the new one, and a plaintext file left by an
+interrupted move is removed on the next boot once the new backend is shown to
+hold the same seed. A backend that already holds a *different* seed is never
+overwritten. The boot logs a `SECURITY: moved the master seed` line.
+
+Where none of these is available — typically a container with no TPM and no
+systemd — the VTA refuses to start and names the backends to configure (for a
+container, a cloud secret manager or Kubernetes).
+`VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1` keeps a development VTA on its
+cleartext seed, with a `SECURITY:` warning at every boot.
+
+#### Upgrading a VTA that already has plaintext data
+
+Supported, and handled for you. The first boot of this version on a VTA that
+was set up with `enabled = false` (or with no `[hardened]` table) converts the existing plaintext rows to the encrypted format before anything
+reads them, logging a `store: converted this VTA's store to hidden keys` warning
+with the row count. An `enabled = false` line left in `config.toml` no longer
+stops the boot: see [Retired configuration settings](retired-settings.md). The pass is idempotent and crash-safe — later boots do one
 prefix scan per keyspace and no writes, and an interrupted run is completed by
 the next boot.
 
@@ -574,9 +669,10 @@ deliberately fail-closed with no plaintext fallback, so a VTA started against an
 unconverted store would fail to read every pre-existing row — including its own
 ACL entries, locking you out.
 
-**Take a backup before the first hardened boot** — `pnm backup export`
+**Take a backup before upgrading**: a volume snapshot, or `pnm backup export`
 against the still-unhardened, running VTA as a super-admin (there is no
-offline `vta backup` command). The
+offline `vta backup` command). The VTA does not copy the store itself, because
+a plaintext copy would defeat the encryption. The
 conversion rewrites every row in place, and the salt plus the seed are jointly
 required to read the result afterwards.
 
@@ -604,4 +700,4 @@ and [Security model](../01-concepts/security-model.md#layer-3-encrypted-storage)
 
 > The `vta-enclave` binary derives its storage-encryption key and JWT signing key
 > from the TEE KMS bootstrap — the hardened configuration code path is never
-> reached. The enclave logs a warning and ignores the field if it is set.
+> reached. The enclave ignores the table.

@@ -62,7 +62,7 @@ fn ping_document(issuer: &str, recipient: &str, id: &str) -> Vec<u8> {
         "type": "https://trusttasks.org/spec/messaging/ping/0.2",
         "issuer": issuer,
         "recipient": recipient,
-        "issuedAt": chrono::Utc::now().to_rfc3339(),
+        "issuedAt": vta_sdk::tt_time::rfc3339_offset(std::time::SystemTime::now()).unwrap(),
         "payload": { "nonce": id },
     }))
     .expect("serialize ping document")

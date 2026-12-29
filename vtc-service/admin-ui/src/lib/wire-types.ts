@@ -220,12 +220,12 @@ export type GitNsRightRow = Schemas["GitNsRightRow"];
 export type GitNsRightList = Schemas["GitNsRightList"];
 export type GitNsDepartedGrants = Schemas["GitNsDepartedGrants"];
 export type GitNsDepartedGranter = Schemas["GitNsDepartedGranter"];
-export type GitNsDriftItem = Schemas["GitNsViewV0_6DriftItem"];
+export type GitNsDriftItem = Schemas["GitNsViewV0_7DriftItem"];
 export type GitNsJobList = Schemas["GitNsJobList"];
 export type GitNsJobRow = Schemas["GitNsJobRow"];
 export type GitNsProjection = Schemas["GitNsProjection"];
 export type GitNsPublishedRow = Schemas["GitNsPublishedRow"];
-export type GitNsRight = Schemas["GitNsViewV0_6Right"];
+export type GitNsRight = Schemas["GitNsViewV0_7Right"];
 export type GitNsForgeStatus = Schemas["GitNsForgeStatus"];
 export type GitNsStepOutcome = Schemas["GitNsStepOutcome"];
 export type GitNsLastCheck = Schemas["GitNsLastCheck"];
@@ -235,10 +235,10 @@ export type GitNsActivity = Schemas["GitNsActivity"];
 export type GitNsActivityItem = Schemas["GitNsActivityItem"];
 export type GitNsBreakGlassMark = Schemas["GitNsBreakGlassMark"];
 // The member's own view (`git-ns/view`), as the portal's Repos page reads it.
-export type GitNsViewNamespace = Schemas["GitNsViewV0_6GitNamespace"];
-export type GitNsRepoSummary = Schemas["GitNsViewV0_6RepoSummary"];
-export type GitNsRightRecord = Schemas["GitNsViewV0_6RightRecord"];
-export type GitNsForgeAccount = Schemas["GitNsViewV0_6ForgeAccount"];
+export type GitNsViewNamespace = Schemas["GitNsViewV0_7GitNamespace"];
+export type GitNsRepoSummary = Schemas["GitNsViewV0_7RepoSummary"];
+export type GitNsRightRecord = Schemas["GitNsViewV0_7RightRecord"];
+export type GitNsForgeAccount = Schemas["GitNsViewV0_7ForgeAccount"];
 
 // ── Data rooms: the room-hosting administrator's reads ──────────────────
 //
@@ -284,7 +284,7 @@ export type RoomStorageMigrateResponse = Schemas["VtcRoomsStorageMigrateV0_3Resp
 // sealed; it is never a payload member and never leaves the page unsealed.
 export type StorageCredentialsSetPayload = Schemas["VtcStorageCredentialsSetV0_3Payload"];
 export type StorageCredentialsSetResponse = Schemas["VtcStorageCredentialsSetV0_3Response"];
-export type StorageCredentialsRecipientResponse = Schemas["VtcStorageCredentialsRecipientV0_1Response"];
+export type StorageCredentialsRecipientResponse = Schemas["VtcStorageCredentialsRecipientV0_4Response"];
 export type SealedStorageCredential = Schemas["VtcStorageCredentialsSetV0_3SealedCredentialCleartext"];
 
 // ── Data rooms the community itself owns ────────────────────────────────
@@ -292,19 +292,24 @@ export type SealedStorageCredential = Schemas["VtcStorageCredentialsSetV0_3Seale
 // The published `vtc/rooms/community/*` shapes (`lib/community-rooms-api.ts`),
 // answered from `vtc.rooms.manage` — the owner's authority, not the host's.
 // Signed documents only; no REST route.
-// The console reads at `list`/`get` 0.4 — `CommunityRoomV3`, each room's details
-// and its `status` in its owner's lifecycle; `get` at 0.6 for the room's signal delay and
-// record members — creates at `create/0.6`, changes details, the signal delay and the record
-// members with `update/0.5`, admits and lists members at 0.2 (the `suspended`
-// state), and archives and removes rooms with `archive`, `unarchive`, `remove`
-// and `removal/cancel` 0.1.
-export type CommunityRoom = Schemas["VtcRoomsCommunityListV0_4CommunityRoomV3"];
-export type CommunityRoomStatus = Schemas["VtcRoomsCommunityListV0_4RoomStatus"];
-export type CommunityRoomState = Schemas["VtcRoomsCommunityListV0_4RoomState"];
-export type CommunityRoomArchiveAccess = Schemas["VtcRoomsCommunityListV0_4ArchiveAccess"];
-export type CommunityRoomsListPayload = Schemas["VtcRoomsCommunityListV0_4Payload"];
-export type CommunityRoomsListResponse = Schemas["VtcRoomsCommunityListV0_4Response"];
-export type CommunityRoomGetResponse = Schemas["VtcRoomsCommunityGetV0_6Response"];
+// The console reads at `list` 0.5 and `get` 0.7 — `CommunityRoomV4`, each room's details
+// and its `status` in its owner's lifecycle (`RoomStatusV2`: with the removal it is under and
+// its retirement); `get` also the room's signal delay and record members — creates at
+// `create/0.6`, changes details, the signal delay and the record members with `update/0.5`,
+// admits and lists members at 0.2 (the `suspended` state), archives with `archive` and
+// `unarchive` 0.1, removes with `remove/0.2` and `removal/cancel/0.2` (VTI-APV-025), and
+// reads and changes the community's removal settings with `removal/settings/{show,update}/0.1`.
+export type CommunityRoom = Schemas["VtcRoomsCommunityListV0_5CommunityRoomV4"];
+export type CommunityRoomStatus = Schemas["VtcRoomsCommunityListV0_5RoomStatusV2"];
+export type CommunityRoomState = Schemas["VtcRoomsCommunityListV0_5RoomState"];
+export type CommunityRoomArchiveAccess = Schemas["VtcRoomsCommunityListV0_5ArchiveAccess"];
+/** The removal a room is under (`vtc/_shared/0.9` `RemovalSchedule`). */
+export type CommunityRoomRemoval = Schemas["VtcRoomsCommunityListV0_5RemovalSchedule"];
+/** A removed room's retirement at the community's VTA (`vtc/_shared/0.9` `RoomRetirement`). */
+export type CommunityRoomRetirement = Schemas["VtcRoomsCommunityListV0_5RoomRetirement"];
+export type CommunityRoomsListPayload = Schemas["VtcRoomsCommunityListV0_5Payload"];
+export type CommunityRoomsListResponse = Schemas["VtcRoomsCommunityListV0_5Response"];
+export type CommunityRoomGetResponse = Schemas["VtcRoomsCommunityGetV0_7Response"];
 export type CommunityRoomCreatePayload = Schemas["VtcRoomsCommunityCreateV0_6Payload"];
 export type CommunityRoomCreateResponse = Schemas["VtcRoomsCommunityCreateV0_6Response"];
 export type CommunityRoomUpdatePayload = Schemas["VtcRoomsCommunityUpdateV0_5Payload"];
@@ -326,10 +331,17 @@ export type CommunityRoomArchivePayload = Schemas["VtcRoomsCommunityArchiveV0_1P
 export type CommunityRoomArchiveResponse = Schemas["VtcRoomsCommunityArchiveV0_1Response"];
 export type CommunityRoomUnarchivePayload = Schemas["VtcRoomsCommunityUnarchiveV0_1Payload"];
 export type CommunityRoomUnarchiveResponse = Schemas["VtcRoomsCommunityUnarchiveV0_1Response"];
-export type CommunityRoomRemovePayload = Schemas["VtcRoomsCommunityRemoveV0_1Payload"];
-export type CommunityRoomRemoveResponse = Schemas["VtcRoomsCommunityRemoveV0_1Response"];
-export type CommunityRoomRemovalCancelPayload = Schemas["VtcRoomsCommunityRemovalCancelV0_1Payload"];
-export type CommunityRoomRemovalCancelResponse = Schemas["VtcRoomsCommunityRemovalCancelV0_1Response"];
+export type CommunityRoomRemovePayload = Schemas["VtcRoomsCommunityRemoveV0_2Payload"];
+export type CommunityRoomRemoveResponse = Schemas["VtcRoomsCommunityRemoveV0_2Response"];
+export type CommunityRoomRemovalCancelPayload = Schemas["VtcRoomsCommunityRemovalCancelV0_2Payload"];
+export type CommunityRoomRemovalCancelResponse = Schemas["VtcRoomsCommunityRemovalCancelV0_2Response"];
+/** The community's room-removal settings (`vtc/_shared/0.9` `RemovalSettings`). */
+export type CommunityRoomRemovalSettings = Schemas["VtcRoomsCommunityRemovalSettingsShowV0_1RemovalSettings"];
+export type CommunityRoomRemovalSettingsShowResponse = Schemas["VtcRoomsCommunityRemovalSettingsShowV0_1Response"];
+export type CommunityRoomRemovalSettingsUpdatePayload =
+  Schemas["VtcRoomsCommunityRemovalSettingsUpdateV0_1Payload"];
+export type CommunityRoomRemovalSettingsUpdateResponse =
+  Schemas["VtcRoomsCommunityRemovalSettingsUpdateV0_1Response"];
 
 // ── Member directory (`vtc/directory/*`) ─────────────────────────────────
 export type DirectoryFieldDefinition = Schemas["VtcDirectoryFieldsListV0_1FieldDefinition"];
@@ -475,10 +487,10 @@ export type EventCancelPayload = Schemas["VtcEventsCancelV0_4Payload"];
 export type EventCancelResponse = Schemas["VtcEventsCancelV0_4Response"];
 export type EventDeletePayload = Schemas["VtcEventsDeleteV0_1Payload"];
 export type EventDeleteResponse = Schemas["VtcEventsDeleteV0_1Response"];
-export type EventShowPayload = Schemas["VtcEventsShowV0_4Payload"];
-export type EventShowResponse = Schemas["VtcEventsShowV0_4Response"];
-export type EventListPayload = Schemas["VtcEventsListV0_4Payload"];
-export type EventListResponse = Schemas["VtcEventsListV0_4Response"];
+export type EventShowPayload = Schemas["VtcEventsShowV0_5Payload"];
+export type EventShowResponse = Schemas["VtcEventsShowV0_5Response"];
+export type EventListPayload = Schemas["VtcEventsListV0_5Payload"];
+export type EventListResponse = Schemas["VtcEventsListV0_5Response"];
 export type EventMineListPayload = Schemas["VtcEventsMineListV0_3Payload"];
 export type EventMineListResponse = Schemas["VtcEventsMineListV0_3Response"];
 export type EventAccessShowPayload = Schemas["VtcEventsAccessShowV0_2Payload"];
@@ -487,8 +499,8 @@ export type EventRegistrationsRegisterPayload = Schemas["VtcEventsRegistrationsR
 export type EventRegistrationsRegisterResponse = Schemas["VtcEventsRegistrationsRegisterV0_3Response"];
 export type EventRegistrationsWithdrawPayload = Schemas["VtcEventsRegistrationsWithdrawV0_3Payload"];
 export type EventRegistrationsWithdrawResponse = Schemas["VtcEventsRegistrationsWithdrawV0_3Response"];
-export type EventRegistrationsListPayload = Schemas["VtcEventsRegistrationsListV0_3Payload"];
-export type EventRegistrationsListResponse = Schemas["VtcEventsRegistrationsListV0_3Response"];
+export type EventRegistrationsListPayload = Schemas["VtcEventsRegistrationsListV0_4Payload"];
+export type EventRegistrationsListResponse = Schemas["VtcEventsRegistrationsListV0_4Response"];
 export type EventRegistrationsDecidePayload = Schemas["VtcEventsRegistrationsDecideV0_3Payload"];
 export type EventRegistrationsDecideResponse = Schemas["VtcEventsRegistrationsDecideV0_3Response"];
 export type EventRegistrationsRemovePayload = Schemas["VtcEventsRegistrationsRemoveV0_3Payload"];
@@ -544,3 +556,123 @@ export type EventAttendanceShowPayload = Schemas["VtcEventsAttendanceShowV0_1Pay
 export type EventAttendanceShowResponse = Schemas["VtcEventsAttendanceShowV0_1Response"];
 export type EventAttendanceTally = Schemas["VtcEventsAttendanceShowV0_1EventAttendanceTally"];
 export type EventSelfCheckIn = Schemas["VtcEventsCalendarsCreateV0_2EventSelfCheckIn"];
+
+// ── Booking pages, meetings, polls, attachments, public pages (VTI-BKG-*, VTI-EVT-240 – 282)
+export type BookingBookPayload = Schemas["VtcBookingBookingsBookV0_1Payload"];
+export type BookingBookResponse = Schemas["VtcBookingBookingsBookV0_1Response"];
+export type BookingCancelPayload = Schemas["VtcBookingBookingsCancelV0_1Payload"];
+export type BookingCancelResponse = Schemas["VtcBookingBookingsCancelV0_1Response"];
+export type BookingListPayload = Schemas["VtcBookingBookingsListV0_1Payload"];
+export type BookingListResponse = Schemas["VtcBookingBookingsListV0_1Response"];
+export type BookingReschedulePayload = Schemas["VtcBookingBookingsRescheduleV0_1Payload"];
+export type BookingRescheduleResponse = Schemas["VtcBookingBookingsRescheduleV0_1Response"];
+export type BookingPagesCreatePayload = Schemas["VtcBookingPagesCreateV0_2Payload"];
+export type BookingPagesCreateResponse = Schemas["VtcBookingPagesCreateV0_2Response"];
+export type BookingPagesDeletePayload = Schemas["VtcBookingPagesDeleteV0_1Payload"];
+export type BookingPagesDeleteResponse = Schemas["VtcBookingPagesDeleteV0_1Response"];
+export type BookingPagesHostsAcceptPayload = Schemas["VtcBookingPagesHostsAcceptV0_1Payload"];
+export type BookingPagesHostsAcceptResponse = Schemas["VtcBookingPagesHostsAcceptV0_1Response"];
+export type BookingPagesHostsLeavePayload = Schemas["VtcBookingPagesHostsLeaveV0_1Payload"];
+export type BookingPagesHostsLeaveResponse = Schemas["VtcBookingPagesHostsLeaveV0_1Response"];
+export type BookingPagesListPayload = Schemas["VtcBookingPagesListV0_2Payload"];
+export type BookingPagesListResponse = Schemas["VtcBookingPagesListV0_2Response"];
+export type BookingPagesShowPayload = Schemas["VtcBookingPagesShowV0_2Payload"];
+export type BookingPagesShowResponse = Schemas["VtcBookingPagesShowV0_2Response"];
+export type BookingPagesUpdatePayload = Schemas["VtcBookingPagesUpdateV0_2Payload"];
+export type BookingPagesUpdateResponse = Schemas["VtcBookingPagesUpdateV0_2Response"];
+export type BookingSlotsListPayload = Schemas["VtcBookingSlotsListV0_1Payload"];
+export type BookingSlotsListResponse = Schemas["VtcBookingSlotsListV0_1Response"];
+export type EventAttachmentsAddPayload = Schemas["VtcEventsAttachmentsAddV0_1Payload"];
+export type EventAttachmentsAddResponse = Schemas["VtcEventsAttachmentsAddV0_1Response"];
+export type EventAttachmentsEnterPayload = Schemas["VtcEventsAttachmentsEnterV0_1Payload"];
+export type EventAttachmentsEnterResponse = Schemas["VtcEventsAttachmentsEnterV0_1Response"];
+export type EventAttachmentsLeavePayload = Schemas["VtcEventsAttachmentsLeaveV0_1Payload"];
+export type EventAttachmentsLeaveResponse = Schemas["VtcEventsAttachmentsLeaveV0_1Response"];
+export type EventAttachmentsListPayload = Schemas["VtcEventsAttachmentsListV0_1Payload"];
+export type EventAttachmentsListResponse = Schemas["VtcEventsAttachmentsListV0_1Response"];
+export type EventAttachmentsRemovePayload = Schemas["VtcEventsAttachmentsRemoveV0_1Payload"];
+export type EventAttachmentsRemoveResponse = Schemas["VtcEventsAttachmentsRemoveV0_1Response"];
+export type MeetingActionsAddPayload = Schemas["VtcEventsMeetingActionsAddV0_1Payload"];
+export type MeetingActionsAddResponse = Schemas["VtcEventsMeetingActionsAddV0_1Response"];
+export type MeetingActionsListPayload = Schemas["VtcEventsMeetingActionsListV0_1Payload"];
+export type MeetingActionsListResponse = Schemas["VtcEventsMeetingActionsListV0_1Response"];
+export type MeetingActionsUpdatePayload = Schemas["VtcEventsMeetingActionsUpdateV0_1Payload"];
+export type MeetingActionsUpdateResponse = Schemas["VtcEventsMeetingActionsUpdateV0_1Response"];
+export type MeetingAgendaUpdatePayload = Schemas["VtcEventsMeetingAgendaUpdateV0_1Payload"];
+export type MeetingAgendaUpdateResponse = Schemas["VtcEventsMeetingAgendaUpdateV0_1Response"];
+export type MeetingMinutesApprovePayload = Schemas["VtcEventsMeetingMinutesApproveV0_1Payload"];
+export type MeetingMinutesApproveResponse = Schemas["VtcEventsMeetingMinutesApproveV0_1Response"];
+export type MeetingMinutesRecordPayload = Schemas["VtcEventsMeetingMinutesRecordV0_1Payload"];
+export type MeetingMinutesRecordResponse = Schemas["VtcEventsMeetingMinutesRecordV0_1Response"];
+export type MeetingMotionsOpenPayload = Schemas["VtcEventsMeetingMotionsOpenV0_1Payload"];
+export type MeetingMotionsOpenResponse = Schemas["VtcEventsMeetingMotionsOpenV0_1Response"];
+export type MeetingQuorumSetPayload = Schemas["VtcEventsMeetingQuorumSetV0_1Payload"];
+export type MeetingQuorumSetResponse = Schemas["VtcEventsMeetingQuorumSetV0_1Response"];
+export type MeetingQuorumShowPayload = Schemas["VtcEventsMeetingQuorumShowV0_1Payload"];
+export type MeetingQuorumShowResponse = Schemas["VtcEventsMeetingQuorumShowV0_1Response"];
+export type MeetingRolesAppointPayload = Schemas["VtcEventsMeetingRolesAppointV0_1Payload"];
+export type MeetingRolesAppointResponse = Schemas["VtcEventsMeetingRolesAppointV0_1Response"];
+export type MeetingRolesRemovePayload = Schemas["VtcEventsMeetingRolesRemoveV0_1Payload"];
+export type MeetingRolesRemoveResponse = Schemas["VtcEventsMeetingRolesRemoveV0_1Response"];
+export type MeetingShowPayload = Schemas["VtcEventsMeetingShowV0_1Payload"];
+export type MeetingShowResponse = Schemas["VtcEventsMeetingShowV0_1Response"];
+export type FeedbackAnswerPayload = Schemas["VtcEventsFeedbackAnswerV0_1Payload"];
+export type FeedbackAnswerResponse = Schemas["VtcEventsFeedbackAnswerV0_1Response"];
+export type FeedbackClosePayload = Schemas["VtcEventsFeedbackCloseV0_1Payload"];
+export type FeedbackCloseResponse = Schemas["VtcEventsFeedbackCloseV0_1Response"];
+export type FeedbackCreatePayload = Schemas["VtcEventsFeedbackCreateV0_1Payload"];
+export type FeedbackCreateResponse = Schemas["VtcEventsFeedbackCreateV0_1Response"];
+export type FeedbackResultsPayload = Schemas["VtcEventsFeedbackResultsV0_1Payload"];
+export type FeedbackResultsResponse = Schemas["VtcEventsFeedbackResultsV0_1Response"];
+export type FeedbackShowPayload = Schemas["VtcEventsFeedbackShowV0_1Payload"];
+export type FeedbackShowResponse = Schemas["VtcEventsFeedbackShowV0_1Response"];
+export type SessionsCreatePayload = Schemas["VtcEventsSessionsCreateV0_1Payload"];
+export type SessionsCreateResponse = Schemas["VtcEventsSessionsCreateV0_1Response"];
+export type SessionsListPayload = Schemas["VtcEventsSessionsListV0_1Payload"];
+export type SessionsListResponse = Schemas["VtcEventsSessionsListV0_1Response"];
+export type SessionsRemovePayload = Schemas["VtcEventsSessionsRemoveV0_1Payload"];
+export type SessionsRemoveResponse = Schemas["VtcEventsSessionsRemoveV0_1Response"];
+export type SessionsSeatsReleasePayload = Schemas["VtcEventsSessionsSeatsReleaseV0_1Payload"];
+export type SessionsSeatsReleaseResponse = Schemas["VtcEventsSessionsSeatsReleaseV0_1Response"];
+export type SessionsSeatsReservePayload = Schemas["VtcEventsSessionsSeatsReserveV0_1Payload"];
+export type SessionsSeatsReserveResponse = Schemas["VtcEventsSessionsSeatsReserveV0_1Response"];
+export type SessionsShowPayload = Schemas["VtcEventsSessionsShowV0_1Payload"];
+export type SessionsShowResponse = Schemas["VtcEventsSessionsShowV0_1Response"];
+export type SessionsUpdatePayload = Schemas["VtcEventsSessionsUpdateV0_1Payload"];
+export type SessionsUpdateResponse = Schemas["VtcEventsSessionsUpdateV0_1Response"];
+export type SpeakersAcceptPayload = Schemas["VtcEventsSpeakersAcceptV0_1Payload"];
+export type SpeakersAcceptResponse = Schemas["VtcEventsSpeakersAcceptV0_1Response"];
+export type SpeakersAppointPayload = Schemas["VtcEventsSpeakersAppointV0_1Payload"];
+export type SpeakersAppointResponse = Schemas["VtcEventsSpeakersAppointV0_1Response"];
+export type SpeakersDeclinePayload = Schemas["VtcEventsSpeakersDeclineV0_1Payload"];
+export type SpeakersDeclineResponse = Schemas["VtcEventsSpeakersDeclineV0_1Response"];
+export type SpeakersListPayload = Schemas["VtcEventsSpeakersListV0_1Payload"];
+export type SpeakersListResponse = Schemas["VtcEventsSpeakersListV0_1Response"];
+export type SpeakersRemovePayload = Schemas["VtcEventsSpeakersRemoveV0_1Payload"];
+export type SpeakersRemoveResponse = Schemas["VtcEventsSpeakersRemoveV0_1Response"];
+export type EventPollsAnswerPayload = Schemas["VtcEventsPollsAnswerV0_2Payload"];
+export type EventPollsAnswerResponse = Schemas["VtcEventsPollsAnswerV0_2Response"];
+export type EventPollsClosePayload = Schemas["VtcEventsPollsCloseV0_1Payload"];
+export type EventPollsCloseResponse = Schemas["VtcEventsPollsCloseV0_1Response"];
+export type EventPollsCreatePayload = Schemas["VtcEventsPollsCreateV0_1Payload"];
+export type EventPollsCreateResponse = Schemas["VtcEventsPollsCreateV0_1Response"];
+export type EventPollsShowPayload = Schemas["VtcEventsPollsShowV0_2Payload"];
+export type EventPollsShowResponse = Schemas["VtcEventsPollsShowV0_2Response"];
+export type EventPublicationSetPayload = Schemas["VtcEventsPublicationSetV0_1Payload"];
+export type EventPublicationSetResponse = Schemas["VtcEventsPublicationSetV0_1Response"];
+
+// ── Bookable resources (VTI-RES-001 – 063) ───────────────────────────────
+export type ResourcesCreatePayload = Schemas["VtcResourcesCreateV0_2Payload"];
+export type ResourcesCreateResponse = Schemas["VtcResourcesCreateV0_2Response"];
+export type ResourcesUpdatePayload = Schemas["VtcResourcesUpdateV0_2Payload"];
+export type ResourcesUpdateResponse = Schemas["VtcResourcesUpdateV0_2Response"];
+export type ResourcesRetireResponse = Schemas["VtcResourcesRetireV0_1Response"];
+export type ResourcesShowResponse = Schemas["VtcResourcesShowV0_2Response"];
+export type ResourcesListResponse = Schemas["VtcResourcesListV0_2Response"];
+export type ResourcesSlotsListResponse = Schemas["VtcResourcesSlotsListV0_1Response"];
+export type ResourcesBookPayload = Schemas["VtcResourcesBookingsBookV0_1Payload"];
+export type ResourcesBookResponse = Schemas["VtcResourcesBookingsBookV0_1Response"];
+export type ResourcesDecideResponse = Schemas["VtcResourcesBookingsDecideV0_1Response"];
+export type ResourcesCancelResponse = Schemas["VtcResourcesBookingsCancelV0_1Response"];
+export type ResourcesBookingsListPayload = Schemas["VtcResourcesBookingsListV0_1Payload"];
+export type ResourcesBookingsListResponse = Schemas["VtcResourcesBookingsListV0_1Response"];

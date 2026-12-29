@@ -68,19 +68,6 @@ pub async fn generate(
             "internal key id must be non-empty".into(),
         ));
     }
-    if internal_ks
-        .get_raw(format!("{SECRET_PREFIX}{key_id}"))
-        .await?
-        .is_some()
-    {
-        // Overwriting would destroy the only copy of the previous key with no
-        // way to get it back, so refuse rather than silently replace.
-        return Err(AppError::Conflict(format!(
-            "internal key `{key_id}` already exists; internal keys are never \
-             overwritten because the previous key would be unrecoverable"
-        )));
-    }
-
     let (mut secret, public) = match key_type {
         KeyType::Ed25519 => {
             let mut seed = [0u8; 32];
@@ -139,9 +126,21 @@ pub async fn generate(
 
     let bytes = serde_json::to_vec(&record)
         .map_err(|e| AppError::Internal(format!("serialize internal secret: {e}")))?;
-    internal_ks
-        .insert_raw(format!("{SECRET_PREFIX}{key_id}"), bytes)
-        .await?;
+    // Overwriting would destroy the only copy of the previous key with no way
+    // to get it back, so refuse rather than silently replace. One conditional
+    // insert, not a read and then a write: two concurrent mints of one id both
+    // passed a separate existence check, and the second overwrote the first
+    // caller's secret after that caller had been handed its public key
+    // (VTI-B083).
+    if !internal_ks
+        .insert_raw_if_absent(format!("{SECRET_PREFIX}{key_id}"), bytes)
+        .await?
+    {
+        return Err(AppError::Conflict(format!(
+            "internal key `{key_id}` already exists; internal keys are never \
+             overwritten because the previous key would be unrecoverable"
+        )));
+    }
 
     Ok(public)
 }
@@ -265,7 +264,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(vta_keyspaces::INTERNAL_KEYS).unwrap();
         (dir, store, ks)
     }
@@ -298,6 +298,41 @@ mod tests {
             matches!(&err, AppError::Conflict(m) if m.contains("unrecoverable")),
             "{err:?}"
         );
+    }
+
+    /// VTI-B083: concurrent mints of one id. Exactly one may win, and the
+    /// secret that stays stored must be the counterpart of the public key the
+    /// winner was handed. A separate existence check let every racer pass it,
+    /// and the last write replaced the winner's secret.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn vti_b083_concurrent_mints_of_one_id_leave_one_key_and_its_secret() {
+        let (_d, _s, ks) = fresh();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let racers: Vec<_> = (0..8)
+            .map(|_| {
+                let ks = ks.clone();
+                let barrier = barrier.clone();
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    generate(&ks, "raced", KeyType::Ed25519).await
+                })
+            })
+            .collect();
+        let mut won = Vec::new();
+        for r in racers {
+            match r.await.unwrap() {
+                Ok(public) => won.push(public),
+                Err(AppError::Conflict(_)) => {}
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert_eq!(won.len(), 1, "exactly one concurrent mint wins");
+
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let sig = sign(&ks, "raced", b"payload").await.unwrap();
+        let vk = VerifyingKey::from_bytes(&won[0].clone().try_into().unwrap()).unwrap();
+        vk.verify(b"payload", &Signature::from_slice(&sig).unwrap())
+            .expect("the stored secret belongs to the public key the winner was given");
     }
 
     /// Every internal key must be independent. If two keys minted in the same

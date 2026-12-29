@@ -82,6 +82,11 @@ pub(super) async fn handle_list(
             ) {
                 return reject;
             }
+            if let Some(reject) =
+                check_record_algorithms(&doc, templates.iter().map(|t| &t.template))
+            {
+                return reject;
+            }
             success_response(&doc, ListDidTemplatesResultBody { templates })
         }
         Err(e) => app_error_to_reject(&doc, e),
@@ -106,18 +111,85 @@ pub(super) async fn handle_list(
 /// conformance fixtures check payload shapes, not which URI dispatched them.
 ///
 /// So the handler reads its own dispatching URI and holds the template to what
-/// that version can say. Only 3.1 is served now, and it carries the wider
-/// schema; a version this does not recognise gets the narrow one.
+/// that version can say. 3.1 carries `schemaVersion` 2 and 3.2 the key-role
+/// `schemaVersion` 3 (CONVENTIONS §4); a version this does not recognise gets
+/// the narrow one.
 fn max_template_schema_version(type_uri: &str) -> u32 {
-    if type_uri.ends_with("/3.1") { 2 } else { 1 }
+    if type_uri.ends_with("/3.2") || type_uri.ends_with("/3.3") || type_uri.ends_with("/3.4") {
+        vta_sdk::did_templates::SCHEMA_VERSION_KEY_ROLES
+    } else if type_uri.ends_with("/3.1") {
+        2
+    } else {
+        1
+    }
+}
+
+/// The lowest served task version that can carry a template of
+/// `schema_version`.
+fn version_for(schema_version: u32) -> &'static str {
+    if schema_version >= vta_sdk::did_templates::SCHEMA_VERSION_KEY_ROLES {
+        "3.2"
+    } else {
+        "3.1"
+    }
+}
+
+/// Template algorithms a task version's vocabulary may not list, each with
+/// the first version that does: `mldsa87` arrived with 3.3
+/// (`vta/_shared/0.11`), `mlkem1024` with 3.4 (`vta/_shared/0.12`). A template
+/// naming one is neither accepted nor returned below that version — the same
+/// two-way rule as `schemaVersion`.
+const GATED_ALGORITHMS: [(&str, &[&str], &str); 2] = [
+    ("mldsa87", &["/3.3", "/3.4"], "3.3"),
+    ("mlkem1024", &["/3.4"], "3.4"),
+];
+
+/// The first algorithm `template` names that the dispatching version cannot
+/// express, and the version that can.
+fn unlisted_algorithm(
+    type_uri: &str,
+    template: &vta_sdk::did_templates::DidTemplate,
+) -> Option<(&'static str, &'static str)> {
+    GATED_ALGORITHMS
+        .iter()
+        .find(|(alg, listed_in, _)| {
+            !listed_in.iter().any(|v| type_uri.ends_with(v)) && names_algorithm(template, alg)
+        })
+        .map(|(alg, _, version)| (*alg, *version))
+}
+
+/// Whether `template` names `alg` in a key slot or a key-role layout.
+fn names_algorithm(template: &vta_sdk::did_templates::DidTemplate, alg: &str) -> bool {
+    let in_slots = template
+        .keys
+        .iter()
+        .flat_map(|slots| slots.values())
+        .any(|slot| slot.algorithms.iter().any(|a| a == alg));
+    let in_layouts = template
+        .key_roles
+        .iter()
+        .flatten()
+        .any(|layout| layout.algorithms.iter().any(|a| a.to_string() == alg));
+    in_slots || in_layouts
 }
 
 /// Refuse a template whose `schemaVersion` the dispatching spec version cannot
-/// express.
+/// express, or one naming an algorithm its vocabulary does not list.
 fn check_template_schema_version(
     doc: &TrustTask<Value>,
     template: &vta_sdk::did_templates::DidTemplate,
 ) -> Option<TrustTaskOutcome> {
+    if let Some((alg, version)) = unlisted_algorithm(&doc.type_uri.to_string(), template) {
+        return Some(reject_with(
+            doc,
+            RejectReason::MalformedRequest {
+                reason: format!(
+                    "the template names {alg}, which this task version cannot express — send \
+                     it to the {version} task URI"
+                ),
+            },
+        ));
+    }
     let ceiling = max_template_schema_version(&doc.type_uri.to_string());
     if template.schema_version <= ceiling {
         return None;
@@ -127,8 +199,10 @@ fn check_template_schema_version(
         RejectReason::MalformedRequest {
             reason: format!(
                 "template declares schemaVersion {} but this task version accepts at most {} \
-                 — send it to the 3.1 task URI, which is the version that can express it",
-                template.schema_version, ceiling,
+                 — send it to the {} task URI, which is the version that can express it",
+                template.schema_version,
+                ceiling,
+                version_for(template.schema_version),
             ),
         },
     ))
@@ -162,9 +236,34 @@ fn check_record_schema_version(
         RejectReason::TaskFailed {
             reason: format!(
                 "a stored template declares schemaVersion {highest}, which this task version \
-                 cannot return — read it through the 3.1 task URI, which can"
+                 cannot return — read it through the {} task URI, which can",
+                version_for(highest)
             ),
             details: Some(serde_json::json!({ "reason": "schemaVersionTooHigh" })),
+        },
+    ))
+}
+
+/// Refuse to return a template naming a gated algorithm through a version
+/// whose schema cannot carry it — refused, not filtered, for the reason
+/// [`check_record_schema_version`] gives.
+fn check_record_algorithms<'a>(
+    doc: &TrustTask<Value>,
+    templates: impl IntoIterator<Item = &'a vta_sdk::did_templates::DidTemplate>,
+) -> Option<TrustTaskOutcome> {
+    let type_uri = doc.type_uri.to_string();
+    let (named, (alg, version)) = templates
+        .into_iter()
+        .find_map(|t| unlisted_algorithm(&type_uri, t).map(|hit| (t, hit)))?;
+    Some(reject_with(
+        doc,
+        RejectReason::TaskFailed {
+            reason: format!(
+                "template `{}` names {alg}, which this task version cannot return — read it \
+                 through the {version} task URI, which can",
+                named.name
+            ),
+            details: Some(serde_json::json!({ "reason": "algorithmNotExpressible" })),
         },
     ))
 }
@@ -248,6 +347,9 @@ pub(super) async fn handle_get(
             if let Some(reject) =
                 check_record_schema_version(&doc, [record.template.schema_version])
             {
+                return reject;
+            }
+            if let Some(reject) = check_record_algorithms(&doc, [&record.template]) {
                 return reject;
             }
             success_response(&doc, record)
@@ -437,6 +539,24 @@ mod schema_ceiling_tests {
     /// future task version silently accepted templates it had never promised
     /// to, and the failure would be invisible; defaulting narrow produces a
     /// clear rejection naming the version instead.
+    /// 3.2 is the version that carries a key-role template (`schemaVersion` 3,
+    /// CONVENTIONS §4); 3.1 still refuses one.
+    #[test]
+    fn did_templates_3_2_carries_a_key_role_template_and_3_1_does_not() {
+        assert_eq!(
+            max_template_schema_version(vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_2),
+            3
+        );
+        assert_eq!(
+            max_template_schema_version(vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_2),
+            3
+        );
+        assert_eq!(
+            max_template_schema_version(vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_1),
+            2
+        );
+    }
+
     #[test]
     fn an_unrecognised_version_defaults_to_the_narrow_ceiling() {
         // Derived from a real constant rather than written as a literal. The

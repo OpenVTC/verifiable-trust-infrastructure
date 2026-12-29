@@ -74,8 +74,9 @@
 //! burned key can never be re-enrolled by mistake and the list can say why a
 //! browser stopped working.
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use tokio::sync::Mutex;
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
@@ -141,22 +142,26 @@ pub struct ConsoleKeyDelegation {
     /// rule `auth/passkey/list/0.1` states for `deviceLabel`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     /// When the delegation stops authorizing documents — always set, and at
     /// most [`MAX_LIFETIME_DAYS`] after enrolment. An expired delegation
     /// refuses on the verification path; it is not swept, because a row nobody
     /// can use costs a few hundred bytes and it keeps the key burned.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
     /// Stamped by [`touch_last_used`] when the delegation authorizes a
     /// document. Best-effort: a failed write never fails the request, because
     /// this is a usability signal ("which of these browsers is still in use")
     /// and not a security one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_used_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub last_used_at: Option<SystemTime>,
     /// The tombstone. `Some` means revoked, and a revoked row authorizes
     /// nothing and cannot be re-enrolled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub revoked_at: Option<SystemTime>,
     /// Who revoked it — the owner, or a super-admin doing incident response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_by: Option<String>,
@@ -178,13 +183,17 @@ struct StoredDelegation {
     scope: DelegationScope,
     #[serde(default)]
     label: Option<String>,
-    created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    created_at: SystemTime,
     #[serde(default)]
-    expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    expires_at: Option<SystemTime>,
     #[serde(default)]
-    last_used_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    last_used_at: Option<SystemTime>,
     #[serde(default)]
-    revoked_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    revoked_at: Option<SystemTime>,
     #[serde(default)]
     revoked_by: Option<String>,
 }
@@ -194,7 +203,7 @@ impl From<StoredDelegation> for ConsoleKeyDelegation {
         Self {
             expires_at: s
                 .expires_at
-                .unwrap_or(s.created_at + Duration::days(MAX_LIFETIME_DAYS)),
+                .unwrap_or(s.created_at + clock::days(MAX_LIFETIME_DAYS)),
             console_did: s.console_did,
             admin_did: s.admin_did,
             scope: s.scope,
@@ -212,7 +221,7 @@ impl ConsoleKeyDelegation {
     ///
     /// Takes the instant rather than reading the clock so a test can pin it.
     #[must_use]
-    pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_active_at(&self, now: SystemTime) -> bool {
         self.revoked_at.is_none() && self.expires_at > now
     }
 }
@@ -353,8 +362,8 @@ pub async fn key_refusal(
 /// The expiry a delegation gets: the earlier of the requested one and
 /// [`MAX_LIFETIME_DAYS`] from `now`, or that maximum when none was requested.
 #[must_use]
-pub fn capped_expiry(requested: Option<DateTime<Utc>>, now: DateTime<Utc>) -> DateTime<Utc> {
-    let ceiling = now + Duration::days(MAX_LIFETIME_DAYS);
+pub fn capped_expiry(requested: Option<SystemTime>, now: SystemTime) -> SystemTime {
+    let ceiling = now + clock::days(MAX_LIFETIME_DAYS);
     requested.map_or(ceiling, |r| r.min(ceiling))
 }
 
@@ -369,12 +378,12 @@ pub async fn enrol_delegation(
     console_did: &str,
     admin_did: &str,
     label: Option<String>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<SystemTime>,
 ) -> Result<ConsoleKeyDelegation, AppError> {
     if let Some(refusal) = key_refusal(console_keys_ks, acl_ks, console_did, admin_did).await? {
         return Err(refusal.into_app_error(console_did));
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let delegation = ConsoleKeyDelegation {
         console_did: console_did.to_string(),
         admin_did: admin_did.to_string(),
@@ -394,7 +403,7 @@ pub async fn enrol_delegation(
 pub async fn active_count(
     ks: &KeyspaceHandle,
     admin_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, AppError> {
     Ok(list_delegations_for_admin(ks, admin_did)
         .await?
@@ -426,7 +435,7 @@ pub async fn revoke_delegation(
         if delegation.revoked_at.is_some() {
             return Ok(Some(delegation));
         }
-        delegation.revoked_at = Some(Utc::now());
+        delegation.revoked_at = Some(SystemTime::now());
         delegation.revoked_by = Some(revoked_by.to_string());
         let mut batch = Batch::new();
         batch
@@ -453,7 +462,7 @@ pub async fn resolve_delegated_admin(
 ) -> Result<Option<ConsoleKeyDelegation>, AppError> {
     Ok(get_delegation(ks, signer_did)
         .await?
-        .filter(|d| d.is_active_at(Utc::now())))
+        .filter(|d| d.is_active_at(SystemTime::now())))
 }
 
 /// Stamp `last_used_at`. Best-effort by contract: errors are logged, never
@@ -481,7 +490,7 @@ async fn stamp_last_used(ks: &KeyspaceHandle, console_did: &str) -> Result<(), A
         return Ok(());
     };
     let mut current: ConsoleKeyDelegation = serde_json::from_slice(&raw)?;
-    let now = Utc::now();
+    let now = SystemTime::now();
     if !current.is_active_at(now) {
         return Ok(());
     }
@@ -499,7 +508,6 @@ mod tests {
     use super::*;
     use crate::acl::VtcRole;
     use crate::test_support::seed_acl;
-    use chrono::Duration;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
 
@@ -514,10 +522,7 @@ mod tests {
         let row = r#"{"consoleDid":"did:key:z6MkOld","adminDid":"did:key:z6MkAdmin","createdAt":"2026-09-01T00:00:00Z"}"#;
         let d: ConsoleKeyDelegation = serde_json::from_str(row).expect("legacy row reads");
         assert_eq!(d.scope, DelegationScope::Console);
-        assert_eq!(
-            d.expires_at,
-            d.created_at + Duration::days(MAX_LIFETIME_DAYS)
-        );
+        assert_eq!(d.expires_at, d.created_at + clock::days(MAX_LIFETIME_DAYS));
     }
 
     fn temp_store() -> (KeyspaceHandle, KeyspaceHandle, tempfile::TempDir) {
@@ -633,7 +638,7 @@ mod tests {
             CONSOLE,
             ADMIN,
             None,
-            Some(Utc::now() - Duration::seconds(1)),
+            Some(SystemTime::now() - clock::seconds(1)),
         )
         .await
         .expect("enrol");

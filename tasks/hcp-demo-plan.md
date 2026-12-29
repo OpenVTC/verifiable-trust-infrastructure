@@ -138,7 +138,8 @@ through the mediator to the VTA.
 9. **The agent is told.** The CLI prints the notice, purges what it held and
    stops; its next query, with the old token, is refused `hcp:invalidToken`.
 
-The suite's own demos (dtgwg-trust-tasks-tf `examples/hcp-demo*/SCENARIO.md`)
+The suite's own demos (dtgwg-trust-tasks-tf `examples/hcp-demo{,-ts,-go,-dart}`,
+whose scenario is `examples/hcp-demo-ts/SCENARIO.md`)
 also show a decline and an expired hold, each answered `permissionDenied` on
 the next resubmission. They are not on stage here; A9 covers both.
 

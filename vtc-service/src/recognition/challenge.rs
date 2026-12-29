@@ -20,8 +20,10 @@
 //! `recognise-challenge:` prefix — never collides with `present-challenge:`,
 //! `join_requests:`, or `credx-pending:`.
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use std::time::SystemTime;
 use uuid::Uuid;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -32,7 +34,7 @@ const PREFIX: &str = "recognise-challenge:";
 
 /// Default lifetime of a recognise challenge. Short — the holder fetches a
 /// nonce and presents in one round-trip.
-pub const DEFAULT_CHALLENGE_TTL: Duration = Duration::minutes(5);
+pub const DEFAULT_CHALLENGE_TTL: Duration = clock::minutes(5);
 
 fn key(nonce: &str) -> Vec<u8> {
     format!("{PREFIX}{nonce}").into_bytes()
@@ -44,7 +46,8 @@ struct RecogniseChallenge {
     /// name. Recovered on [`consume`] and fed to the VP verifier as the
     /// expected audience.
     aud: String,
-    expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    expires_at: SystemTime,
 }
 
 /// The audience binding recovered by [`consume`] — the verifier identity the
@@ -61,7 +64,7 @@ pub async fn issue(
     ks: &KeyspaceHandle,
     aud: &str,
     ttl: Duration,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, AppError> {
     let nonce = Uuid::new_v4().to_string();
     let rec = RecogniseChallenge {
@@ -78,7 +81,7 @@ pub async fn issue(
 pub async fn consume(
     ks: &KeyspaceHandle,
     nonce: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<ConsumedChallenge, AppError> {
     // Read and remove as one atomic take — single-use, even on the expired
     // path, and of two presentations racing on one nonce exactly one finds it.
@@ -115,7 +118,7 @@ mod tests {
     #[tokio::test]
     async fn issue_then_consume_round_trips() {
         let (_dir, ks) = fresh_ks();
-        let now = Utc::now();
+        let now = SystemTime::now();
         let nonce = issue(&ks, "did:web:vtc.example", DEFAULT_CHALLENGE_TTL, now)
             .await
             .unwrap();
@@ -127,7 +130,7 @@ mod tests {
     #[tokio::test]
     async fn consume_is_single_use() {
         let (_dir, ks) = fresh_ks();
-        let now = Utc::now();
+        let now = SystemTime::now();
         let nonce = issue(&ks, "did:web:vtc.example", DEFAULT_CHALLENGE_TTL, now)
             .await
             .unwrap();
@@ -144,25 +147,27 @@ mod tests {
     #[tokio::test]
     async fn consume_rejects_an_expired_challenge() {
         let (_dir, ks) = fresh_ks();
-        let issued_at = Utc::now() - Duration::minutes(10);
+        let issued_at = SystemTime::now() - clock::minutes(10);
         let nonce = issue(&ks, "did:web:vtc.example", DEFAULT_CHALLENGE_TTL, issued_at)
             .await
             .unwrap();
 
-        let err = consume(&ks, &nonce, Utc::now()).await.unwrap_err();
+        let err = consume(&ks, &nonce, SystemTime::now()).await.unwrap_err();
         assert!(
             matches!(&err, AppError::Validation(m) if m.contains("expired")),
             "{err:?}"
         );
         // Even expired, it was consumed (single-use cleanup).
-        let again = consume(&ks, &nonce, Utc::now()).await.unwrap_err();
+        let again = consume(&ks, &nonce, SystemTime::now()).await.unwrap_err();
         assert!(matches!(&again, AppError::Validation(m) if m.contains("already consumed")));
     }
 
     #[tokio::test]
     async fn consume_rejects_an_unknown_nonce() {
         let (_dir, ks) = fresh_ks();
-        let err = consume(&ks, "never-issued", Utc::now()).await.unwrap_err();
+        let err = consume(&ks, "never-issued", SystemTime::now())
+            .await
+            .unwrap_err();
         assert!(
             matches!(&err, AppError::Validation(m) if m.contains("unknown")),
             "{err:?}"
@@ -173,7 +178,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn concurrent_consumes_succeed_exactly_once() {
         let (_dir, ks) = fresh_ks();
-        let now = Utc::now();
+        let now = SystemTime::now();
         for _ in 0..40 {
             let nonce = issue(&ks, "did:web:vtc.example", DEFAULT_CHALLENGE_TTL, now)
                 .await

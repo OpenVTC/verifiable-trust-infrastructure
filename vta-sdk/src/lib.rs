@@ -82,14 +82,24 @@
 //! * [`specs`] — the generated Trust Task wire types, at the versions VTI pins
 
 pub mod error;
+pub mod tt_time;
 /// The Trust Task wire types, generated at build time from the specification
 /// versions VTI pins (`trust-tasks-build`), at the module paths the deprecated
 /// prebuilt `trust_tasks_rs::specs` gave them: `trust_tasks_rs::specs::vtc::…`
 /// is `vta_sdk::specs::vtc::…`. [`specs::schema_index`] is the drop-in for
 /// `trust_tasks_rs::schema_index` over exactly those versions.
+///
+/// Each family is a feature — `specs-core`, `specs-vta`, `specs-vtc`,
+/// `specs-vtn`, `specs-hcp`, `specs-rooms` — and the default (`specs-all`)
+/// turns all of them on. A family that is off is absent here and from
+/// `schema_index`. The README's "Spec families" section lists what each
+/// feature brings and which features turn one on.
 pub use vti_specs as specs;
 pub mod hex;
 pub mod rate_limit;
+// Escapes control/format characters and bounds length before untrusted text
+// is printed or logged. Pure, so unconditional.
+pub mod untrusted_text;
 // Pure, dependency-light validators shared with clients so they apply the
 // VTA's canonical context-path / identifier rules without mirroring them.
 pub mod acl;
@@ -124,24 +134,43 @@ pub mod context_policy;
 pub mod context_provision;
 pub mod contexts;
 pub mod credentials;
+/// The Data Integrity cryptosuites a VTI verifier accepts.
+#[cfg(any(
+    feature = "proof-verify",
+    feature = "client",
+    feature = "provision-integration",
+    feature = "vp"
+))]
+pub mod data_integrity_suites;
 pub mod did_key;
+/// A throwaway `did:peer:2` reachable over TSP — see the module docs.
+#[cfg(feature = "session")]
+pub mod did_peer;
 /// Forcing a fresh resolution of a DID a verification failed against — see
 /// the module docs.
 #[cfg(feature = "proof-verify")]
 pub mod did_refresh;
 pub mod did_scid;
 pub mod did_secrets;
+#[cfg(feature = "specs-vta")]
 pub mod did_templates;
+/// The caller's half of `vta/dids/attest/0.1`: the request, and the rules
+/// the VTA's answer is held to before an attested artefact is published.
+#[cfg(feature = "specs-vta")]
+pub mod dids_attest;
 /// Compact-JWS verification over a resolved key — EdDSA, ES256, ES256K.
 #[cfg(feature = "proof-verify")]
 pub mod jws;
+/// Key assurance levels, for verifiers (VTI-KEY-191, VTI-KEY-197 – VTI-KEY-201).
+pub mod key_assurance;
 pub mod node_keys;
 /// Notifications (`notifications/*`, VTI-NTF-001 – 063): verifying a delivered notification
 /// and every relay around it.
-#[cfg(feature = "proof-verify")]
+#[cfg(all(feature = "proof-verify", feature = "specs-core"))]
 pub mod notifications;
 /// Which identifier methods a party resolves (VTI-KEY-003, VTI-KEY-009).
 pub mod resolved_methods;
+pub mod secret_string;
 /// Reading an IETF Token Status List for a credential, signed by its issuer.
 #[cfg(feature = "proof-verify")]
 pub mod token_status_list;
@@ -159,9 +188,16 @@ pub mod x509_issuer;
 // needs the network (a verified agent name) is behind `agent-names`.
 #[cfg(feature = "client")]
 pub mod didcomm_light;
+/// The DIDComm wrappings a VTI node accepts, `anoncrypt(sign)` included
+/// (VTI-KEY-152).
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+pub mod didcomm_policy;
 #[cfg(feature = "session")]
 pub mod didcomm_session;
+// A `DIDCommSession`'s inbound pump: its one subscriber, read all the time.
 pub mod display_name;
+#[cfg(feature = "session")]
+mod session_inbound;
 // Pins rustls to the aws-lc-rs backend; every binary calls this at startup.
 #[cfg(feature = "crypto-provider")]
 pub mod crypto_init;
@@ -193,6 +229,9 @@ pub mod budget;
 // error — and what each permits. Always-on and dependency-free: a peer on the
 // other end of the wire needs the same answer, and two copies of it drift.
 pub mod inbound;
+// Reading a `trust-task-next-step` reply: a task left open, never a result.
+// Always-on and dependency-free for the same reason `inbound` is.
+pub mod next_step;
 // `resolver` wraps `affinidi-did-resolver-cache-sdk`. The cfg lists every
 // feature that adds that dependency, not just `didcomm`: this module now also
 // owns the loopback-host decision (`webvh_host_policy`), and each of these
@@ -235,12 +274,15 @@ pub mod tee_bootstrap;
 // One TDK + one ATM per process, with a session per identity on it. Every
 // session type in this SDK runs on a hub; the legacy constructors just build a
 // private one (#830).
+#[cfg(feature = "session")]
+pub(crate) mod connect_teardown;
 /// Trust Task payload schemas compiled once per process, not per call (#2622).
 pub mod schema_cache;
 #[cfg(feature = "session")]
 pub mod session_hub;
 /// The approver's side of task consent: the match code, request verification,
 /// and the decision payload.
+#[cfg(feature = "specs-core")]
 pub mod task_consent;
 /// Holder-signing for Trust Task documents — the shared `eddsa-jcs-2022`
 /// primitive both services' holder surfaces verify against.

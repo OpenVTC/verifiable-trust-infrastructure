@@ -44,11 +44,22 @@
 //! Transport is the [`crate::didcomm::DidcommSession`]; these functions only
 //! build/parse the JSON.
 
-use chrono::DateTime;
 use trust_tasks_rs::{Payload, TrustTask};
+// authenticate 0.4 and revoke-session 0.3 are superseded by 0.5 and 0.4
+// (trust-tasks-tf #1648), which only admit longer DIDs: a device's own
+// `did:key` fits these, and every VTA that serves the newer versions serves
+// these too, so the builders keep signing them.
+#[allow(deprecated)]
 use vti_specs::auth::{
-    authenticate::v0_3 as authenticate, challenge::v0_1 as challenge, refresh::v0_2 as refresh,
-    revoke_session::v0_2 as revoke_session, whoami::v0_1 as whoami,
+    authenticate::v0_4 as authenticate, challenge::v0_1 as challenge, refresh::v0_2 as refresh,
+    revoke_session::v0_3 as revoke_session, whoami::v0_1 as whoami,
+};
+// The versions the builders above supersede, for an auth service that predates
+// them: `build_authenticate_v0_3`, `build_revoke_session_v0_2` and
+// `build_revoke_all_sessions_v0_2` sign the same payload at the earlier type.
+#[allow(deprecated)]
+use vti_specs::auth::{
+    authenticate::v0_3 as authenticate_v3, revoke_session::v0_2 as revoke_session_v2,
 };
 use vti_specs::messaging::ping::v0_2 as ping;
 
@@ -169,13 +180,16 @@ pub fn parse_auth_challenge_response(json: String) -> Result<AuthChallenge, FfiE
     Ok(AuthChallenge {
         challenge: doc.payload.challenge.to_string(),
         session_id: doc.payload.session_id.to_string(),
-        expires_at: doc.payload.expires_at.to_rfc3339(),
+        expires_at: offset_text(doc.payload.expires_at.system_time())?,
     })
 }
 
-/// Build a signed `auth/authenticate/0.3`. The framework Data Integrity proof —
+/// Build a signed `auth/authenticate/0.4`. The framework Data Integrity proof —
 /// signed by the holder via `signer` — IS the authentication; `challenge` and
-/// `session_id` are echoed from the challenge response.
+/// `session_id` are echoed from the challenge response. `scope` holds at most
+/// 64 tags of at most 256 characters (0.4's bounds). A VTA that predates 0.4
+/// answers it `unsupportedType` (or, over REST, `401`): build the same request
+/// with [`build_authenticate_v0_3`] and send that.
 #[uniffi::export]
 pub fn build_authenticate(
     env: AuthEnvelope,
@@ -184,7 +198,47 @@ pub fn build_authenticate(
     scope: Vec<String>,
     signer: Box<dyn Signer>,
 ) -> Result<String, FfiError> {
-    let payload: authenticate::Payload = authenticate::Payload::builder()
+    let payload = authenticate_payload(challenge, session_id, scope)?;
+    let mut doc = envelope_doc(&env, payload)?;
+    attach_did_signed_proof(&mut doc, &*signer, &env.issued_at)?;
+    serialize(&doc)
+}
+
+/// [`build_authenticate`] as `auth/authenticate/0.3`, for a VTA that does not
+/// serve 0.4. The same request: 0.4 only bounds `scope` and widens the members
+/// this builder never sets.
+#[uniffi::export]
+pub fn build_authenticate_v0_3(
+    env: AuthEnvelope,
+    challenge: String,
+    session_id: String,
+    scope: Vec<String>,
+    signer: Box<dyn Signer>,
+) -> Result<String, FfiError> {
+    #[allow(deprecated)] // 0.3 for a VTA that predates 0.4.
+    let payload: authenticate_v3::Payload =
+        reread(&authenticate_payload(challenge, session_id, scope)?)?;
+    let mut doc = envelope_doc(&env, payload)?;
+    attach_did_signed_proof(&mut doc, &*signer, &env.issued_at)?;
+    serialize(&doc)
+}
+
+/// A payload read as the type of the version it is sent at. Every request
+/// these builders make is valid at both versions, so this only changes the
+/// type the document is named by.
+fn reread<T: serde::de::DeserializeOwned>(payload: &impl serde::Serialize) -> Result<T, FfiError> {
+    serde_json::to_value(payload)
+        .and_then(serde_json::from_value)
+        .map_err(conv)
+}
+
+#[allow(deprecated)] // authenticate 0.4 / revoke-session 0.3, still what a device signs
+fn authenticate_payload(
+    challenge: String,
+    session_id: String,
+    scope: Vec<String>,
+) -> Result<authenticate::Payload, FfiError> {
+    authenticate::Payload::builder()
         .challenge(authenticate::PayloadChallenge::try_from(challenge).map_err(conv)?)
         .session_id(authenticate::PayloadSessionId::try_from(session_id).map_err(conv)?)
         .scope({
@@ -197,14 +251,13 @@ pub fn build_authenticate(
             (!scope.is_empty()).then_some(scope)
         })
         .try_into()
-        .map_err(conv)?;
-    let mut doc = envelope_doc(&env, payload)?;
-    attach_did_signed_proof(&mut doc, &*signer, &env.issued_at)?;
-    serialize(&doc)
+        .map_err(conv)
 }
 
-/// Parse an `auth/authenticate/0.3#response` — the issued tokens + session.
+/// Parse an `auth/authenticate/0.4#response` (or `0.3#response`: the same
+/// shape) — the issued tokens + session.
 #[uniffi::export]
+#[allow(deprecated)] // authenticate 0.4 / revoke-session 0.3, still what a device signs
 pub fn parse_authenticate_response(json: String) -> Result<AuthTokens, FfiError> {
     let doc: TrustTask<authenticate::Response> = serde_json::from_str(&json).map_err(decode)?;
     let tokens = doc.payload.tokens;
@@ -296,8 +349,8 @@ pub fn parse_whoami_response(json: String) -> Result<SessionInfo, FfiError> {
     Ok(SessionInfo {
         session_id: session.id.to_string(),
         subject: session.subject.to_string(),
-        issued_at: session.issued_at.to_rfc3339(),
-        expires_at: session.expires_at.to_rfc3339(),
+        issued_at: offset_text(session.issued_at.system_time())?,
+        expires_at: offset_text(session.expires_at.system_time())?,
         acr: session.acr,
         amr: session
             .amr
@@ -331,7 +384,7 @@ pub fn build_messaging_ping(
     serialize(&doc)
 }
 
-/// Build a signed `auth/revoke-session/0.2` that invalidates one named session.
+/// Build a signed `auth/revoke-session/0.3` that invalidates one named session.
 /// `reason` is an optional audit-log rationale (e.g. `"logout"`, `"device-lost"`,
 /// `"key-rotation"`). `auth/revoke-session` is `IS_PROOF_REQUIRED == true`, so
 /// the holder-signed proof (via `signer`) authorizes the revocation.
@@ -342,6 +395,34 @@ pub fn build_revoke_session(
     reason: Option<String>,
     signer: Box<dyn Signer>,
 ) -> Result<String, FfiError> {
+    let payload = revoke_session_payload(session_id, reason)?;
+    let mut doc = envelope_doc(&env, payload)?;
+    attach_did_signed_proof(&mut doc, &*signer, &env.issued_at)?;
+    serialize(&doc)
+}
+
+/// [`build_revoke_session`] as `auth/revoke-session/0.2`, for a VTA that does
+/// not serve 0.3 (which only widens `subject`, a member this builder never
+/// sets).
+#[uniffi::export]
+pub fn build_revoke_session_v0_2(
+    env: AuthEnvelope,
+    session_id: String,
+    reason: Option<String>,
+    signer: Box<dyn Signer>,
+) -> Result<String, FfiError> {
+    #[allow(deprecated)] // 0.2 for a VTA that predates 0.3.
+    let payload: revoke_session_v2::Payload = reread(&revoke_session_payload(session_id, reason)?)?;
+    let mut doc = envelope_doc(&env, payload)?;
+    attach_did_signed_proof(&mut doc, &*signer, &env.issued_at)?;
+    serialize(&doc)
+}
+
+#[allow(deprecated)] // authenticate 0.4 / revoke-session 0.3, still what a device signs
+fn revoke_session_payload(
+    session_id: String,
+    reason: Option<String>,
+) -> Result<revoke_session::Payload, FfiError> {
     // 0.24's generated `revoke_session::v0_2::Payload` is a single flat,
     // `#[non_exhaustive]` permissive struct (every member `Option`) rather
     // than the old one-of-two-variants enum: the schema's "exactly one of
@@ -351,7 +432,7 @@ pub fn build_revoke_session(
     // literal, which `#[non_exhaustive]` refuses outside this crate) and
     // leaving the other members unset is what keeps this call one of the
     // schema's valid shapes.
-    let payload: revoke_session::Payload = revoke_session::Payload::builder()
+    revoke_session::Payload::builder()
         .session_id(Some(
             // `reason` and `sessionId` are bounded newtypes as of the 0.17
             // registry, not bare `String`s. Parsing them here fails on the
@@ -366,13 +447,10 @@ pub fn build_revoke_session(
                 .map_err(conv)?,
         )
         .try_into()
-        .map_err(conv)?;
-    let mut doc = envelope_doc(&env, payload)?;
-    attach_did_signed_proof(&mut doc, &*signer, &env.issued_at)?;
-    serialize(&doc)
+        .map_err(conv)
 }
 
-/// Build a signed `auth/revoke-session/0.2` that invalidates **every** session
+/// Build a signed `auth/revoke-session/0.3` that invalidates **every** session
 /// the auth service holds for the holder (e.g. "log out everywhere"). `reason`
 /// is an optional audit-log rationale. Holder-signed, as
 /// [`build_revoke_session`].
@@ -382,9 +460,32 @@ pub fn build_revoke_all_sessions(
     reason: Option<String>,
     signer: Box<dyn Signer>,
 ) -> Result<String, FfiError> {
-    // See the comment in `build_revoke_session`: 0.24's `Payload` is one flat,
-    // `#[non_exhaustive]` permissive struct now, not an enum of variants.
-    let payload: revoke_session::Payload = revoke_session::Payload::builder()
+    let payload = revoke_all_payload(reason)?;
+    let mut doc = envelope_doc(&env, payload)?;
+    attach_did_signed_proof(&mut doc, &*signer, &env.issued_at)?;
+    serialize(&doc)
+}
+
+/// [`build_revoke_all_sessions`] as `auth/revoke-session/0.2`, for a VTA that
+/// does not serve 0.3.
+#[uniffi::export]
+pub fn build_revoke_all_sessions_v0_2(
+    env: AuthEnvelope,
+    reason: Option<String>,
+    signer: Box<dyn Signer>,
+) -> Result<String, FfiError> {
+    #[allow(deprecated)] // 0.2 for a VTA that predates 0.3.
+    let payload: revoke_session_v2::Payload = reread(&revoke_all_payload(reason)?)?;
+    let mut doc = envelope_doc(&env, payload)?;
+    attach_did_signed_proof(&mut doc, &*signer, &env.issued_at)?;
+    serialize(&doc)
+}
+
+#[allow(deprecated)] // authenticate 0.4 / revoke-session 0.3, still what a device signs
+fn revoke_all_payload(reason: Option<String>) -> Result<revoke_session::Payload, FfiError> {
+    // See the comment in `revoke_session_payload`: 0.24's `Payload` is one
+    // flat, `#[non_exhaustive]` permissive struct now, not an enum of variants.
+    revoke_session::Payload::builder()
         .all(Some(true))
         .reason(
             reason
@@ -393,31 +494,43 @@ pub fn build_revoke_all_sessions(
                 .map_err(conv)?,
         )
         .try_into()
-        .map_err(conv)?;
-    let mut doc = envelope_doc(&env, payload)?;
-    attach_did_signed_proof(&mut doc, &*signer, &env.issued_at)?;
-    serialize(&doc)
+        .map_err(conv)
 }
 
-/// Parse an `auth/revoke-session/0.2#response` — the number of sessions
-/// invalidated. Zero is a valid outcome (e.g. the session was already revoked).
+/// Parse an `auth/revoke-session/0.3#response` (or `0.2#response`: the same
+/// shape) — the number of sessions invalidated. Zero is a valid outcome (e.g.
+/// the session was already revoked).
 #[uniffi::export]
+#[allow(deprecated)] // authenticate 0.4 / revoke-session 0.3, still what a device signs
 pub fn parse_revoke_session_response(json: String) -> Result<u64, FfiError> {
     let doc: TrustTask<revoke_session::Response> = serde_json::from_str(&json).map_err(decode)?;
     Ok(doc.payload.revoked_count)
 }
 
+/// An instant handed to the app as chrono's `to_rfc3339()` wrote it: `+00:00`,
+/// as many fractional digits as it needs. The apps read this string; its form
+/// is part of the FFI surface.
+fn offset_text(at: std::time::SystemTime) -> Result<String, FfiError> {
+    vta_sdk::tt_time::rfc3339_offset(at).map_err(|e| FfiError::InvalidInput {
+        reason: format!("an instant in the answer cannot be written as RFC 3339: {e}"),
+    })
+}
+
 /// Build the request envelope (issuer/recipient/issuedAt) for an auth payload.
 fn envelope_doc<P: Payload>(env: &AuthEnvelope, payload: P) -> Result<TrustTask<P>, FfiError> {
-    let issued_at = DateTime::parse_from_rfc3339(&env.issued_at)
-        .map_err(|e| FfiError::InvalidInput {
+    let issued_at =
+        affinidi_time::parse_rfc3339(&env.issued_at).map_err(|e| FfiError::InvalidInput {
             reason: format!("issued_at is not an RFC 3339 timestamp: {e}"),
-        })?
-        .with_timezone(&chrono::Utc);
+        })?;
     let mut doc = TrustTask::for_payload(env.id.clone(), payload);
     doc.issuer = Some(env.holder_did.clone());
     doc.recipient = Some(env.vta_did.clone());
-    doc.issued_at = Some(issued_at);
+    doc.issued_at =
+        Some(
+            vta_sdk::tt_time::to_timestamp(issued_at).map_err(|e| FfiError::InvalidInput {
+                reason: format!("issued_at cannot be written as RFC 3339: {e}"),
+            })?,
+        );
     Ok(doc)
 }
 
@@ -440,6 +553,7 @@ fn decode<E: ::std::fmt::Display>(e: E) -> FfiError {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // reads what the builders sign: authenticate 0.4, revoke-session 0.3
 mod tests {
     use super::*;
 
@@ -658,7 +772,7 @@ mod tests {
               "id": "sess-1",
               "subject": "did:key:zHolder",
               "issuedAt": "2026-05-30T10:00:01Z",
-              "expiresAt": "2026-05-30T10:30:01Z",
+              "expiresAt": "2026-05-30T12:30:01+02:00",
               "amr": ["did", "passkey"],
               "acr": "aal2"
             },
@@ -786,6 +900,13 @@ mod tests {
         let s = parse_whoami_response(json.to_string()).unwrap();
         assert_eq!(s.session_id, "sess-1");
         assert_eq!(s.subject, "did:key:zHolder");
+        // The app reads these strings: chrono's `to_rfc3339()` form, `+00:00`,
+        // the instant in UTC, as many fractional digits as it needs.
+        assert_eq!(s.issued_at, "2026-05-30T10:00:01+00:00");
+        assert_eq!(s.expires_at, "2026-05-30T10:30:01+00:00");
+        // A fraction of a second keeps the digits it needs, as chrono did.
+        let at = affinidi_time::parse_rfc3339("2026-05-30T10:30:01.5Z").unwrap();
+        assert_eq!(offset_text(at).unwrap(), "2026-05-30T10:30:01.500+00:00");
         assert_eq!(s.acr.as_deref(), Some("aal2"));
         assert_eq!(s.amr, vec!["did".to_string(), "passkey".to_string()]);
         assert_eq!(s.roles, vec!["admin".to_string(), "operator".to_string()]);
@@ -872,7 +993,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(
             v["type"],
-            "https://trusttasks.org/spec/auth/revoke-session/0.2"
+            "https://trusttasks.org/spec/auth/revoke-session/0.3"
         );
         assert_eq!(v["payload"]["sessionId"], "sess-1");
         assert_eq!(v["payload"]["reason"], "logout");

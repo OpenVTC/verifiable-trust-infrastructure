@@ -24,10 +24,9 @@
 //! 8. Emit `ServicesDidcommDisable` telemetry.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use chrono::Utc;
 use serde_json::Value as JsonValue;
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -73,7 +72,7 @@ pub struct DisableDidcommResult {
     pub prior_mediator_did: String,
     /// `Some(deadline)` if the prior listener entered drain state;
     /// `None` if the listener was torn down immediately (TTL = 0).
-    pub drains_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub drains_until: Option<SystemTime>,
     /// The VTA's own DID. See [`super::enable_rest::EnableRestResult`].
     pub vta_did: String,
     /// True when the VTA's DID is self-hosted.
@@ -213,9 +212,13 @@ pub async fn disable_didcomm(
         // the subsequent drain insert isn't refused with
         // `ActiveMediatorMustBeReplaced`.
         deps.registry.record_deactivate().await;
-        let deadline = Utc::now()
-            + chrono::Duration::from_std(params.drain_ttl).map_err(|e| {
-                DisableDidcommError::ConfigPersistence(format!("drain TTL out of range: {e}"))
+        let deadline = crate::clock::now()
+            .checked_add(params.drain_ttl)
+            .ok_or_else(|| {
+                DisableDidcommError::ConfigPersistence(format!(
+                    "drain TTL out of range: {:?}",
+                    params.drain_ttl
+                ))
             })?;
         // Resolve a best-effort endpoint string for the drain
         // entry. Re-resolving the prior mediator here is bounded
@@ -389,7 +392,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(name).unwrap();
         (dir, ks)
     }
@@ -433,13 +437,14 @@ mod tests {
         imported_ks: KeyspaceHandle,
         contexts_ks: KeyspaceHandle,
         webvh_ks: KeyspaceHandle,
+        plans_ks: KeyspaceHandle,
         webs_ks: KeyspaceHandle,
         audit: vta_audit::SharedAuditSink,
         snapshot_ks: KeyspaceHandle,
         service_state_ks: KeyspaceHandle,
         drains_ks: KeyspaceHandle,
         config: Arc<RwLock<AppConfig>>,
-        seed: Arc<dyn SeedStore>,
+        engine: crate::keys::engine::KeyEngine,
         resolver: DIDCacheClient,
         bridge: Arc<DIDCommBridge>,
         sink: SharedTelemetrySink,
@@ -455,6 +460,7 @@ mod tests {
             let (d3, contexts_ks) = empty_keyspace("contexts").await;
             let (d4, webvh_ks) = empty_keyspace("webvh").await;
             let (d_webs, webs_ks) = empty_keyspace("webs").await;
+            let (d_plans, plans_ks) = empty_keyspace("dids_plans").await;
             let (d5, audit_ks) = empty_keyspace("audit").await;
             let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks);
             let (d6, snapshot_ks) = empty_keyspace(snapshot::KEYSPACE_NAME).await;
@@ -462,18 +468,19 @@ mod tests {
             let (d8, drains_ks) = empty_keyspace("drains").await;
             let sweeper = sweeper_for(Arc::clone(&registry), drains_ks.clone());
             Self {
-                _dirs: vec![d1, d2, d3, d4, d_webs, d5, d6, d7, d8],
+                _dirs: vec![d1, d2, d3, d4, d_webs, d_plans, d5, d6, d7, d8],
                 keys_ks,
                 imported_ks,
                 contexts_ks,
                 webvh_ks,
+                plans_ks,
                 webs_ks,
                 audit,
                 snapshot_ks,
                 service_state_ks,
                 drains_ks,
                 config,
-                seed: dummy_seed(seed_dir),
+                engine: crate::keys::engine::KeyEngine::new(dummy_seed(seed_dir)),
                 resolver: resolver().await,
                 bridge,
                 sink,
@@ -489,13 +496,14 @@ mod tests {
                 imported_ks: &self.imported_ks,
                 contexts_ks: &self.contexts_ks,
                 webvh_ks: &self.webvh_ks,
+                plans_ks: &self.plans_ks,
                 webs_ks: &self.webs_ks,
                 webs_host: None,
                 audit: &self.audit,
                 snapshot_ks: &self.snapshot_ks,
                 service_state_ks: &self.service_state_ks,
                 drains_ks: &self.drains_ks,
-                seed_store: &*self.seed,
+                key_engine: &self.engine,
                 did_resolver: &self.resolver,
                 didcomm_bridge: &self.bridge,
                 telemetry: &self.sink,

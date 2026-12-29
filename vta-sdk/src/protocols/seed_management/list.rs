@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Empty request body for the list-seeds operation. Exists so the
@@ -36,9 +35,13 @@ pub struct SeedInfo {
     pub id: u32,
     pub status: String,
     #[serde(alias = "created_at")]
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub created_at: std::time::SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "retired_at")]
-    pub retired_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+    pub retired_at: Option<std::time::SystemTime>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

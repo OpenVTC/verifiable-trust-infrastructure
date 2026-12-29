@@ -10,9 +10,12 @@
 //! | `show`, `list/0.1`, `access/show/0.1`, `hosts/list/0.1` | the event's audience, a registrant, or a host |
 //! | `mine/list/0.1` | the caller, as themselves |
 //! | `registrations/{register,withdraw}/0.1` | the registrant |
-//! | `registrations/list/0.1` | hosts (every registration), or a registrant on a `visible` roster |
+//! | `registrations/list/0.4` | hosts (every registration), or a registrant on a `visible` roster |
 //! | `registrations/{decide,remove}/0.1`, `hosts/{appoint,remove}/0.1` | the event's hosts — never a portal key |
 //! | `report/0.1` | a member of the event's audience |
+//! | `attachments/{add,remove,list}/0.1` | hosts (a room also `vtc.rooms.manage`); `list` the event's audience, a material only hosts and registrants going ([`attachments`]) |
+//! | `sessions/*`, `speakers/*`, `sessions/seats/*/0.1` | the programme's tasks ([`sessions`]) |
+//! | `checkin/ticket-session/{start,status}/0.1` | the event's door staff and hosts — never a portal key (VTI-EVT-173, [`ce::ticket_door`]) |
 //!
 //! Member acts accept a document signed by the portal's sign-in key for the member's live
 //! session (`member_portal::delegation`, VTI-EVT-095); host acts take the signer's own key only.
@@ -20,8 +23,9 @@
 //! (VTI-EVT-023). None has a REST route.
 
 use super::routing::{Routes, on};
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde_json::{Map, Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::{RejectReason, TrustTask};
 use vtc_audit::{AuditEvent, EventChangedData};
 use vti_common::error::AppError;
@@ -32,7 +36,10 @@ use vti_specs::vtc::events::{
     calendars::{create::v0_2 as cal_create, list::v0_2 as cal_list, update::v0_2 as cal_update},
     cancel::v0_4 as ev_cancel,
     checkin::{
-        challenge::v0_2 as chk_challenge, list::v0_2 as chk_list, record::v0_2 as chk_record,
+        challenge::v0_2 as chk_challenge,
+        list::v0_2 as chk_list,
+        record::v0_2 as chk_record,
+        ticket_session::{start::v0_1 as door_start, status::v0_1 as door_status},
     },
     create::v0_4 as ev_create,
     delete::v0_1 as ev_delete,
@@ -50,18 +57,18 @@ use vti_specs::vtc::events::{
         revoke::v0_1 as inv_revoke,
         send::v0_1 as inv_send,
     },
-    list::v0_4 as ev_list,
+    list::v0_5 as ev_list,
     mine::list::v0_3 as mine_list,
     occurrences::update::v0_1 as occ_update,
     optouts::{list::v0_1 as opt_list, set::v0_1 as opt_set},
     publish::v0_4 as ev_publish,
     registrations::{
-        decide::v0_3 as reg_decide, list::v0_3 as reg_list, register::v0_3 as reg_register,
+        decide::v0_3 as reg_decide, list::v0_4 as reg_list, register::v0_3 as reg_register,
         remove::v0_3 as reg_remove, withdraw::v0_3 as reg_withdraw,
     },
     report::v0_1 as ev_report,
     series::split::v0_1 as series_split,
-    show::v0_4 as ev_show,
+    show::v0_5 as ev_show,
     tickets::show::v0_1 as tkt_show,
     update::v0_4 as ev_update,
 };
@@ -74,7 +81,7 @@ use super::helpers::{
 use super::{JoinAuthCtx, parse_spec_payload};
 use crate::community_events::{
     self as ce, Calendar, CalendarState, EventRecord, Lifecycle, Mode, RegStatus, Registration,
-    Report, Roster, Viewer, When, WhenError, hosts,
+    Report, Roster, Viewer, When, WhenError, check_in_wire_for, hosts,
 };
 use crate::server::AppState;
 
@@ -109,6 +116,8 @@ codes! {
     CREATE_ERR_AUDIENCE_NOT_PROVABLE = ev_create::AUDIENCE_NOT_PROVABLE;
     UPDATE_ERR_EVENTS_OFF = ev_update::EVENTS_OFF;
     UPDATE_ERR_EVENT_CANCELLED = ev_update::EVENT_CANCELLED;
+    UPDATE_ERR_RESOURCE_TAKEN = ev_update::RESOURCE_TAKEN;
+    UPDATE_ERR_RESOURCE_CAPACITY_EXCEEDED = ev_update::RESOURCE_CAPACITY_EXCEEDED;
     UPDATE_ERR_ROSTER_LOCKED = ev_update::ROSTER_LOCKED;
     UPDATE_ERR_TIME_ZONE_UNKNOWN = ev_update::TIME_ZONE_UNKNOWN;
     UPDATE_ERR_WHEN_INVALID = ev_update::WHEN_INVALID;
@@ -119,12 +128,14 @@ codes! {
     UPDATE_ERR_BADGE_NOT_FOUND = ev_update::BADGE_NOT_FOUND;
     UPDATE_ERR_RECURRENCE_INVALID = ev_update::RECURRENCE_INVALID;
     UPDATE_ERR_RECURRENCE_LOCKED = ev_update::RECURRENCE_LOCKED;
+    UPDATE_ERR_SESSION_OUTSIDE_EVENT = ev_update::SESSION_OUTSIDE_EVENT;
     UPDATE_ERR_REGISTRATION_SCOPE_LOCKED = ev_update::REGISTRATION_SCOPE_LOCKED;
     UPDATE_ERR_IDENTIFIED_LOCKED = ev_update::IDENTIFIED_LOCKED;
     UPDATE_ERR_ANONYMITY_UNAVAILABLE = ev_update::ANONYMITY_UNAVAILABLE;
     UPDATE_ERR_AUDIENCE_NOT_PROVABLE = ev_update::AUDIENCE_NOT_PROVABLE;
     PUBLISH_ERR_EVENTS_OFF = ev_publish::EVENTS_OFF;
     PUBLISH_ERR_NOT_DRAFT = ev_publish::NOT_DRAFT;
+    PUBLISH_ERR_RESOURCE_CAPACITY_EXCEEDED = ev_publish::RESOURCE_CAPACITY_EXCEEDED;
     PUBLISH_ERR_CALENDAR_ARCHIVED = ev_publish::CALENDAR_ARCHIVED;
     PUBLISH_ERR_EVENT_ENDED = ev_publish::EVENT_ENDED;
     PUBLISH_ERR_POLICY_REFUSED = ev_publish::POLICY_REFUSED;
@@ -137,6 +148,7 @@ codes! {
     DELETE_ERR_NOT_DRAFT = ev_delete::NOT_DRAFT;
     LIST_ERR_RANGE_INVALID = ev_list::RANGE_INVALID;
     SHOW_ERR_RANGE_INVALID = ev_show::RANGE_INVALID;
+    SHOW_ERR_NOT_FOUND = ev_show::NOT_FOUND;
     ACCESS_ERR_NOT_GOING = access_show::NOT_GOING;
     ACCESS_ERR_NOT_YET = access_show::NOT_YET;
     ACCESS_ERR_EVENT_CANCELLED = access_show::EVENT_CANCELLED;
@@ -213,12 +225,14 @@ codes! {
     CHALLENGE_ERR_OCCURRENCE_CANCELLED = chk_challenge::OCCURRENCE_CANCELLED;
     OCC_ERR_EVENTS_OFF = occ_update::EVENTS_OFF;
     OCC_ERR_NOT_SERIES = occ_update::NOT_SERIES;
+    OCC_ERR_RESOURCE_TAKEN = occ_update::RESOURCE_TAKEN;
     OCC_ERR_OCCURRENCE_UNKNOWN = occ_update::OCCURRENCE_UNKNOWN;
     OCC_ERR_EVENT_CANCELLED = occ_update::EVENT_CANCELLED;
     OCC_ERR_OCCURRENCE_ENDED = occ_update::OCCURRENCE_ENDED;
     OCC_ERR_WHEN_INVALID = occ_update::WHEN_INVALID;
     SPLIT_ERR_EVENTS_OFF = series_split::EVENTS_OFF;
     SPLIT_ERR_NOT_SERIES = series_split::NOT_SERIES;
+    SPLIT_ERR_RESOURCE_TAKEN = series_split::RESOURCE_TAKEN;
     SPLIT_ERR_OCCURRENCE_UNKNOWN = series_split::OCCURRENCE_UNKNOWN;
     SPLIT_ERR_FIRST_OCCURRENCE = series_split::FIRST_OCCURRENCE;
     SPLIT_ERR_OCCURRENCE_ENDED = series_split::OCCURRENCE_ENDED;
@@ -226,6 +240,15 @@ codes! {
     SPLIT_ERR_RECURRENCE_INVALID = series_split::RECURRENCE_INVALID;
     SPLIT_ERR_WHEN_INVALID = series_split::WHEN_INVALID;
     TICKETS_ERR_NO_TICKETS = tkt_show::NO_TICKETS;
+    DOOR_START_ERR_NOT_PUBLISHED = door_start::NOT_PUBLISHED;
+    DOOR_START_ERR_EVENT_CANCELLED = door_start::EVENT_CANCELLED;
+    DOOR_START_ERR_EVENT_ENDED = door_start::EVENT_ENDED;
+    DOOR_START_ERR_TICKETS_NOT_ISSUED = door_start::TICKETS_NOT_ISSUED;
+    DOOR_START_ERR_OCCURRENCE_REQUIRED = door_start::OCCURRENCE_REQUIRED;
+    DOOR_START_ERR_OCCURRENCE_UNKNOWN = door_start::OCCURRENCE_UNKNOWN;
+    DOOR_START_ERR_OCCURRENCE_CANCELLED = door_start::OCCURRENCE_CANCELLED;
+    DOOR_START_ERR_VERIFIER_NOT_CONFIGURED = door_start::VERIFIER_NOT_CONFIGURED;
+    DOOR_STATUS_ERR_SESSION_NOT_FOUND = door_status::SESSION_NOT_FOUND;
     TICKETS_ERR_NOT_GOING = tkt_show::NOT_GOING;
     ATTENDANCE_ERR_RANGE_INVALID = att_show::RANGE_INVALID;
     GUEST_ERR_GUESTS_NOT_ADMITTED = guest_register::GUESTS_NOT_ADMITTED;
@@ -304,10 +327,43 @@ const RESPOND_CODES: RegCodes = RegCodes {
 #[path = "community_event_anonymous_tasks.rs"]
 pub(crate) mod anonymous;
 
+/// What an event's hosts attach to it (VTI-EVT-240 – 245, 250).
+#[path = "community_event_attachment_tasks.rs"]
+pub(crate) mod attachments;
+
+/// Booking pages (`vtc/booking/*`, VTI-BKG-001 – 053): a booking is an event of this family.
+#[path = "booking_tasks.rs"]
+pub(crate) mod booking;
+/// Feedback forms after an event (VTI-EVT-290 – 299).
+#[path = "community_event_feedback_tasks.rs"]
+pub(crate) mod feedback;
+/// A meeting's governance (VTI-EVT-255 – 268).
+#[path = "community_event_meeting_tasks.rs"]
+pub(crate) mod meetings;
+
+/// Scheduling polls and public pages (VTI-EVT-270 – 273, 280 – 282).
+#[path = "community_event_poll_tasks.rs"]
+pub(crate) mod polls;
+
+/// An event's programme: sessions, speakers and seats (VTI-EVT-300 – 312).
+#[path = "community_event_session_tasks.rs"]
+pub(crate) mod sessions;
+
+/// Bookable resources (`vtc/resources/*`, VTI-RES-001 – 063): a booking for an event follows it.
+#[path = "resource_tasks.rs"]
+pub(crate) mod resources;
+
 /// Register every task this family serves.
 pub(super) fn register(routes: Routes) -> Routes {
     #[cfg(feature = "vetting-pcs")]
     let routes = anonymous::register(routes);
+    let routes = attachments::register(routes);
+    let routes = meetings::register(routes);
+    let routes = feedback::register(routes);
+    let routes = polls::register(routes);
+    let routes = sessions::register(routes);
+    let routes = booking::register(routes);
+    let routes = resources::register(routes);
     let routes = on!(routes, cal_create::Payload => |state, ctx, doc| handle_calendar_create(state, ctx, doc));
     let routes = on!(routes, cal_update::Payload => |state, ctx, doc| handle_calendar_update(state, ctx, doc));
     let routes =
@@ -361,6 +417,10 @@ pub(super) fn register(routes: Routes) -> Routes {
         on!(routes, chk_list::Payload => |state, ctx, doc| handle_check_ins(state, ctx, doc));
     let routes = on!(routes, tkt_show::Payload => |state, ctx, doc| handle_ticket(state, ctx, doc));
     let routes =
+        on!(routes, door_start::Payload => |state, ctx, doc| handle_door_start(state, ctx, doc));
+    let routes =
+        on!(routes, door_status::Payload => |state, ctx, doc| handle_door_status(state, ctx, doc));
+    let routes =
         on!(routes, att_show::Payload => |state, ctx, doc| handle_attendance(state, ctx, doc));
     let routes = on!(routes, guest_register::Payload => |state, ctx, doc| handle_guest_register(state, ctx, doc));
     let routes = on!(routes, guest_withdraw::Payload => |state, ctx, doc| handle_guest_withdraw(state, ctx, doc));
@@ -413,11 +473,20 @@ fn denied(doc: &Doc, why: &str) -> TrustTaskOutcome {
     )
 }
 
+/// Nothing the signer may see has this identifier, or events are turned off: the
+/// task's declared `notFound`, so an event the signer may not see and one that does
+/// not exist answer alike. A task that declares none answers the generic not-found.
 fn not_found(doc: &Doc, what: &str) -> TrustTaskOutcome {
-    app_error_to_reject(
+    event_reject(
         doc,
         &AppError::NotFound(format!("no {what} you may see has this identifier")),
     )
+}
+
+/// [`app_error_to_reject`], except that a not-found answers the task's declared
+/// `notFound` where its specification declares one.
+pub(super) fn event_reject(doc: &Doc, e: &AppError) -> TrustTaskOutcome {
+    super::helpers::reject_declaring_not_found(doc, e)
 }
 
 fn malformed(doc: &Doc, why: &str) -> TrustTaskOutcome {
@@ -428,15 +497,15 @@ fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 macro_rules! tri {
     ($doc:expr, $e:expr) => {
         match $e {
             Ok(v) => v,
-            Err(e) => return app_error_to_reject($doc, &e),
+            Err(e) => return event_reject($doc, &e),
         }
     };
 }
@@ -687,8 +756,8 @@ async fn visible_event(state: &AppState, who: &Viewer, id: &str) -> Result<Optio
             .into_iter()
             .filter(|r| r.entry_id == k && (r.guest || !guest_only))
             .collect();
-        let now = Utc::now();
-        let ends: std::collections::HashMap<String, DateTime<Utc>> = ce::series::all(&ev)
+        let now = SystemTime::now();
+        let ends: std::collections::HashMap<String, std::time::SystemTime> = ce::series::all(&ev)
             .unwrap_or_default()
             .into_iter()
             .map(|o| (o.original, o.end))
@@ -733,8 +802,7 @@ async fn visible_event(state: &AppState, who: &Viewer, id: &str) -> Result<Optio
             .is_some_and(|i| i.widens()),
         None => false,
     };
-    let sees =
-        own.is_some() || (who.active_member && invited) || who.in_audience(&ev.audience, &schema);
+    let sees = own.is_some() || (who.active_member && invited) || who.in_audience_of(&ev, &schema);
     Ok(sees.then_some(Seen { ev, cal, host, own }))
 }
 
@@ -776,7 +844,7 @@ fn named_occurrence(
 /// The occurrence a request concerns where the series is registered as a whole and names
 /// none: the one running at `now`, else the next (VTI-EVT-195). `None` on an event that is no
 /// series, or a series with nothing left.
-fn current_occurrence(ev: &EventRecord, now: DateTime<Utc>) -> Option<ce::series::Occurrence> {
+fn current_occurrence(ev: &EventRecord, now: SystemTime) -> Option<ce::series::Occurrence> {
     ev.recurrence.as_ref()?;
     ce::series::all(ev)
         .ok()?
@@ -831,7 +899,7 @@ async fn partner_presentation(
         &doc.id.to_string(),
         &community,
         &who.did,
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
     {
@@ -1084,7 +1152,7 @@ async fn policy_refusal(
         state,
         &ce::policy::Facts {
             operation,
-            now: Utc::now(),
+            now: SystemTime::now(),
             actor_did: &who.did,
             actor_role: role.as_deref(),
             actor_runs_all: who.runs_all(),
@@ -1159,7 +1227,7 @@ async fn handle_calendar_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -
             .unwrap_or_default(),
         counts_attendance: p.get("countsAttendance").and_then(Value::as_bool),
         state: CalendarState::Active,
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
     };
     // VTI-EVT-013: who runs it.
     if !who.runs_calendar(&draft) {
@@ -1463,9 +1531,136 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             "This calendar is archived.",
         );
     }
+    let seen = match make_draft(state, &who, cal, p).await {
+        Ok(seen) => seen,
+        Err(refusal) => return refuse_draft(&doc, refusal),
+    };
+    event_answer(state, &doc, &seen).await
+}
+
+/// Why a draft is refused once the caller's standing in its calendar is settled: every check
+/// `vtc/events/create` makes of the event itself (VTI-EVT-005, 020, 031 – 036, 080, 130, 141,
+/// 186, 210 – 216). Closing a poll makes its draft through the same checks (VTI-EVT-272).
+enum DraftRefusal {
+    Malformed(String),
+    Invalid(Invalid),
+    Recurrence(String),
+    NotProvable(&'static str),
+    AnonymityUnavailable,
+    Partner(String),
+    Policy(String),
+    Badge,
+    NoKeyHolder(String),
+    KeyHolderUnavailable(String, Option<String>),
+    App(AppError),
+}
+
+impl From<AppError> for DraftRefusal {
+    fn from(e: AppError) -> Self {
+        Self::App(e)
+    }
+}
+
+impl DraftRefusal {
+    /// The refusal in words, for a task that declares no code of its own for it.
+    fn message(&self) -> String {
+        match self {
+            Self::Malformed(m) | Self::Recurrence(m) | Self::Policy(m) | Self::NoKeyHolder(m) => {
+                m.clone()
+            }
+            Self::Invalid(Invalid::TimeZone(z)) => {
+                format!("{z} is not a time zone this community knows")
+            }
+            Self::Invalid(Invalid::When(m)) => m.clone(),
+            Self::Invalid(Invalid::Audience(m)) => format!("the audience is not usable: {m}"),
+            Self::Invalid(Invalid::Registration(_, m)) => {
+                format!("the registration settings are not usable: {m}")
+            }
+            Self::NotProvable(why) => {
+                format!("an anonymous event's audience must be provable anonymously: {why}")
+            }
+            Self::AnonymityUnavailable => {
+                "this community does not run anonymous registration".into()
+            }
+            Self::Partner(p) => format!("{p} is not a partner this community may name"),
+            Self::Badge => "no active community badge has this identifier".into(),
+            Self::KeyHolderUnavailable(m, _) => m.clone(),
+            Self::App(e) => e.to_string(),
+        }
+    }
+}
+
+/// `vtc/events/create`'s answer to a refused draft, under its own codes.
+fn refuse_draft(doc: &Doc, refusal: DraftRefusal) -> TrustTaskOutcome {
+    match refusal {
+        DraftRefusal::Malformed(m) => malformed(doc, &m),
+        DraftRefusal::Invalid(inv) => refuse_invalid(
+            doc,
+            inv,
+            CREATE_ERR_TIME_ZONE_UNKNOWN,
+            CREATE_ERR_WHEN_INVALID,
+            CREATE_ERR_AUDIENCE_INVALID,
+            CREATE_ERR_REGISTRATION_INVALID,
+        ),
+        DraftRefusal::Recurrence(why) => declared_with(
+            doc,
+            CREATE_ERR_RECURRENCE_INVALID,
+            format!("The recurrence is not usable: {why}."),
+            json!({ "member": "recurrence", "reason": why }),
+        ),
+        DraftRefusal::NotProvable(why) => declared_with(
+            doc,
+            CREATE_ERR_AUDIENCE_NOT_PROVABLE,
+            format!("An anonymous event's audience must be provable anonymously: {why}."),
+            json!({ "reason": why }),
+        ),
+        DraftRefusal::AnonymityUnavailable => declared(
+            doc,
+            CREATE_ERR_ANONYMITY_UNAVAILABLE,
+            "This community does not run anonymous registration.",
+        ),
+        DraftRefusal::Partner(bad) => declared_with(
+            doc,
+            CREATE_ERR_PARTNER_INVALID,
+            "A partner is a community that is a member of this one, or with which it holds a \
+             relationship in force.",
+            json!({ "partner": bad }),
+        ),
+        DraftRefusal::Policy(why) => declared(doc, CREATE_ERR_POLICY_REFUSED, why),
+        DraftRefusal::Badge => declared(
+            doc,
+            CREATE_ERR_BADGE_NOT_FOUND,
+            "No active community badge has this identifier.",
+        ),
+        DraftRefusal::NoKeyHolder(why) => declared(doc, CREATE_ERR_NO_KEY_HOLDER, why),
+        DraftRefusal::KeyHolderUnavailable(why, did) => {
+            let details = match &did {
+                Some(d) => json!({ "eventDid": d }),
+                None => json!({}),
+            };
+            declared_with(
+                doc,
+                CREATE_ERR_KEY_HOLDER_UNAVAILABLE,
+                format!("The community's VTA did not complete the event's identity: {why}"),
+                details,
+            )
+        }
+        DraftRefusal::App(e) => app_error_to_reject(doc, &e),
+    }
+}
+
+/// Make the draft `p` describes in `cal`, which `who` runs and which is not archived: every
+/// check `vtc/events/create` makes of the event, then the event stored, its creator its first
+/// host, and the creation audited (VTI-EVT-070, 091). Nothing is stored if a check refuses.
+async fn make_draft(
+    state: &AppState,
+    who: &Viewer,
+    cal: Calendar,
+    p: &Value,
+) -> Result<Seen, DraftRefusal> {
     let when: When = match p.get("when").cloned().map(serde_json::from_value) {
         Some(Ok(w)) => w,
-        _ => return malformed(&doc, "`when` is required"),
+        _ => return Err(DraftRefusal::Malformed("`when` is required".into())),
     };
     let audience = p
         .get("audience")
@@ -1478,30 +1673,14 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         .get("registration")
         .cloned()
         .unwrap_or_else(|| json!({ "mode": "open" }));
-    let schema = tri!(&doc, schema(state).await);
-    let checked = check_when(&when)
+    let schema = schema(state).await?;
+    check_when(&when)
         .and(check_registration(&registration))
-        .and(tri!(&doc, check_audience(state, &audience, &schema).await));
-    if let Err(inv) = checked {
-        return refuse_invalid(
-            &doc,
-            inv,
-            CREATE_ERR_TIME_ZONE_UNKNOWN,
-            CREATE_ERR_WHEN_INVALID,
-            CREATE_ERR_AUDIENCE_INVALID,
-            CREATE_ERR_REGISTRATION_INVALID,
-        );
-    }
-    if let Err(why) = check_recurrence(p.get("recurrence"), &when) {
-        return declared_with(
-            &doc,
-            CREATE_ERR_RECURRENCE_INVALID,
-            format!("The recurrence is not usable: {why}."),
-            json!({ "member": "recurrence", "reason": why }),
-        );
-    }
-    let entry = tri!(&doc, own_entry(state, &who).await);
-    let now = Utc::now();
+        .and(check_audience(state, &audience, &schema).await?)
+        .map_err(DraftRefusal::Invalid)?;
+    check_recurrence(p.get("recurrence"), &when).map_err(DraftRefusal::Recurrence)?;
+    let entry = own_entry(state, who).await?;
+    let now = SystemTime::now();
     let ev = EventRecord {
         event_id: ce::new_event_id(),
         calendar_id: cal.calendar_id.clone(),
@@ -1553,6 +1732,8 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             .unwrap_or(false),
         related_to: Vec::new(),
         anonymity: None,
+        booking: None,
+        booking_hosts: Vec::new(),
         sequence: 0,
         cancel_reason: None,
         published_at: None,
@@ -1564,45 +1745,23 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     // VTI-EVT-211, 216, then VTI-EVT-210: what cannot be proven anonymously is refused
     // whether or not this community could run it.
     if let Some(why) = anonymity_problem(&ev) {
-        return declared_with(
-            &doc,
-            CREATE_ERR_AUDIENCE_NOT_PROVABLE,
-            format!("An anonymous event's audience must be provable anonymously: {why}."),
-            json!({ "reason": why }),
-        );
+        return Err(DraftRefusal::NotProvable(why));
     }
     if ev.roster == Roster::Anonymous && !anonymity_available(state).await {
-        return declared(
-            &doc,
-            CREATE_ERR_ANONYMITY_UNAVAILABLE,
-            "This community does not run anonymous registration.",
-        );
+        return Err(DraftRefusal::AnonymityUnavailable);
     }
     // VTI-EVT-080, asked last.
-    if let Some(bad) = tri!(&doc, partner_problem(state, &ev.audience).await) {
-        return declared_with(
-            &doc,
-            CREATE_ERR_PARTNER_INVALID,
-            "A partner is a community that is a member of this one, or with which it holds a \
-             relationship in force.",
-            json!({ "partner": bad }),
-        );
+    if let Some(bad) = partner_problem(state, &ev.audience).await? {
+        return Err(DraftRefusal::Partner(bad));
     }
-    if let Some(why) = tri!(
-        &doc,
-        policy_refusal(state, &who, "create", &cal, &ev, "").await
-    ) {
-        return declared(&doc, CREATE_ERR_POLICY_REFUSED, why);
+    if let Some(why) = policy_refusal(state, who, "create", &cal, &ev, "").await? {
+        return Err(DraftRefusal::Policy(why));
     }
     // VTI-EVT-186: the attendance badge is an active community badge.
     if let Some(b) = &ev.attendance_badge
-        && !tri!(&doc, attendance_badge_usable(state, b).await)
+        && !attendance_badge_usable(state, b).await?
     {
-        return declared(
-            &doc,
-            CREATE_ERR_BADGE_NOT_FOUND,
-            "No active community badge has this identifier.",
-        );
+        return Err(DraftRefusal::Badge);
     }
     let mut ev = ev;
     // VTI-EVT-141: an identity of its own, minted and authorised before the event is stored —
@@ -1611,53 +1770,46 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         match ce::identity::mint(state).await {
             Ok(id) => ev.identity = Some(id),
             Err(ce::identity::MintFailure::NoKeyHolder(why)) => {
-                return declared(&doc, CREATE_ERR_NO_KEY_HOLDER, why);
+                return Err(DraftRefusal::NoKeyHolder(why));
             }
             Err(ce::identity::MintFailure::Unavailable(why, did)) => {
-                let details = match &did {
-                    Some(d) => json!({ "eventDid": d }),
-                    None => json!({}),
-                };
-                return declared_with(
-                    &doc,
-                    CREATE_ERR_KEY_HOLDER_UNAVAILABLE,
-                    format!("The community's VTA did not complete the event's identity: {why}"),
-                    details,
-                );
+                return Err(DraftRefusal::KeyHolderUnavailable(why, did));
             }
-            Err(ce::identity::MintFailure::Local(e)) => return app_error_to_reject(&doc, &e),
+            Err(ce::identity::MintFailure::Local(e)) => return Err(DraftRefusal::App(e)),
         }
     }
-    tri!(&doc, ce::put_event(&state.events_ks, &ev).await);
+    if let Err(e) = ce::put_event(&state.events_ks, &ev).await {
+        crate::groups::identity::abandon_authority(
+            state,
+            ev.identity.as_ref().map(|i| &i.authority),
+        )
+        .await;
+        return Err(e.into());
+    }
+    crate::groups::identity::confirm_authority(state, ev.identity.as_ref().map(|i| &i.authority))
+        .await;
     // VTI-EVT-070: the creator is the first host. A member is appointed, so they keep hosting
     // whatever happens to their calendar authority; a creator who is no member (an
     // administrator) hosts through that authority alone, since an appointment granted by
     // someone who is not an active member goes straight to review (VTI-ACL-071).
     if who.active_member {
-        tri!(
-            &doc,
-            hosts::appoint(state, &who.did, &who.did, &ev.event_id).await
-        );
+        hosts::appoint(state, &who.did, &who.did, &ev.event_id).await?;
     }
-    tri!(
-        &doc,
-        audit(
-            state,
-            &who.did,
-            EventChangedData {
-                calendar_id: Some(cal.calendar_id.clone()),
-                ..event_change(&ev.event_id, "created")
-            }
-        )
-        .await
-    );
-    let seen = Seen {
+    audit(
+        state,
+        &who.did,
+        EventChangedData {
+            calendar_id: Some(cal.calendar_id.clone()),
+            ..event_change(&ev.event_id, "created")
+        },
+    )
+    .await?;
+    Ok(Seen {
         ev,
         cal: Some(cal),
         host: true,
         own: None,
-    };
-    event_answer(state, &doc, &seen).await
+    })
 }
 
 /// Whether `badge_id` names an active community badge, as an attendance badge must
@@ -1673,7 +1825,7 @@ async fn attendance_badge_usable(state: &AppState, badge_id: &str) -> Result<boo
 /// and archiving end what it issued.
 async fn revoke_identity(state: &AppState, ev: &mut EventRecord) -> Result<bool, AppError> {
     match ev.identity.as_mut() {
-        Some(id) => ce::identity::revoke(state, id, Utc::now()).await,
+        Some(id) => ce::identity::revoke(state, id, SystemTime::now()).await,
         None => Ok(false),
     }
 }
@@ -1687,6 +1839,26 @@ async fn hosted(state: &AppState, who: &Viewer, doc: &Doc) -> Result<Seen, Trust
         Ok(None) => Err(not_found(doc, "event")),
         Err(e) => Err(app_error_to_reject(doc, &e)),
     }
+}
+
+/// [`hosted`], for a task that answers the event under an `Event` older than
+/// `vtc/events/_shared/0.5`. A booking's audience is answered as `parties` (VTI-BKG-050), which
+/// those versions cannot carry, and answering it as every member would be untrue: so a booking
+/// is changed and cancelled through its page (`vtc/booking/bookings/reschedule`, `cancel`).
+async fn hosted_not_booking(
+    state: &AppState,
+    who: &Viewer,
+    doc: &Doc,
+) -> Result<Seen, TrustTaskOutcome> {
+    let seen = hosted(state, who, doc).await?;
+    if seen.ev.is_booking() {
+        return Err(denied(
+            doc,
+            "a booking is changed and cancelled through its booking page \
+             (vtc/booking/bookings/reschedule, vtc/booking/bookings/cancel)",
+        ));
+    }
+    Ok(seen)
 }
 
 async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
@@ -1705,7 +1877,7 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         );
     }
     let _guard = ce::WRITE_LOCK.lock().await;
-    let seen = match hosted(state, &who, &doc).await {
+    let seen = match hosted_not_booking(state, &who, &doc).await {
         Ok(s) => s,
         Err(r) => return r,
     };
@@ -1921,6 +2093,30 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             json!({ "member": "recurrence", "reason": why }),
         );
     }
+    // VTI-EVT-300, 301: an event with sessions is no series, and its time holds every scheduled
+    // session; the sessions move with it, kept as offsets from its start.
+    let scheduled = tri!(
+        &doc,
+        ce::sessions::scheduled_of(&state.events_ks, &ev.event_id).await
+    );
+    if !scheduled.is_empty() {
+        if ev.recurrence.is_some() {
+            return declared_with(
+                &doc,
+                UPDATE_ERR_RECURRENCE_INVALID,
+                "An event with sessions is not made a series: remove its sessions first.",
+                json!({ "member": "recurrence", "reason": "the event has sessions" }),
+            );
+        }
+        if ce::sessions::when_leaves_session_outside(&ev.when, &scheduled) {
+            return declared(
+                &doc,
+                UPDATE_ERR_SESSION_OUTSIDE_EVENT,
+                "A session of this event would run past its end; move or shorten the session \
+                 first. Nothing was changed.",
+            );
+        }
+    }
     if let Some(why) = anonymity_problem(&ev) {
         return declared_with(
             &doc,
@@ -1945,12 +2141,54 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     ) {
         return declared(&doc, UPDATE_ERR_POLICY_REFUSED, why);
     }
+    // VTI-RES-040: a resource booked for this event moves with it, or the change is refused,
+    // leaving the event and the booking as they were. A series' occurrences move by
+    // occurrences/update and series/split.
+    let res_now = SystemTime::now();
+    let moves = if ev.recurrence.is_none() {
+        tri!(
+            &doc,
+            crate::resources::moves_for(&state.events_ks, &ev, None, res_now).await
+        )
+    } else {
+        Vec::new()
+    };
+    if !tri!(
+        &doc,
+        crate::resources::moves_fit(&state.events_ks, &moves).await
+    ) {
+        return declared(
+            &doc,
+            UPDATE_ERR_RESOURCE_TAKEN,
+            "A resource booked for this event is taken at the new time; nothing was changed.",
+        );
+    }
+    // VTI-RES-030: a published event's places never grow past a room it holds.
+    if published
+        && ev.settings().capacity != capacity_before
+        && let Some((_, cap)) = tri!(
+            &doc,
+            crate::resources::capacity_problem(&state.events_ks, &ev).await
+        )
+    {
+        return declared(
+            &doc,
+            UPDATE_ERR_RESOURCE_CAPACITY_EXCEEDED,
+            format!(
+                "A room booked for this event holds {cap}; its places may be no more than that."
+            ),
+        );
+    }
     // VTI-EVT-006.
     if published && significant {
         ev.sequence += 1;
     }
-    ev.updated_at = Utc::now();
+    ev.updated_at = SystemTime::now();
     tri!(&doc, ce::put_event(&state.events_ks, &ev).await);
+    tri!(
+        &doc,
+        crate::resources::apply_moves(&state.events_ks, &moves, res_now).await
+    );
     ce::kick();
     // A larger capacity moves the waitlist (VTI-EVT-033).
     if ev.settings().capacity != capacity_before {
@@ -2004,7 +2242,7 @@ async fn handle_publish(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
         );
     }
     let _guard = ce::WRITE_LOCK.lock().await;
-    let Seen { mut ev, cal, .. } = match hosted(state, &who, &doc).await {
+    let Seen { mut ev, cal, .. } = match hosted_not_booking(state, &who, &doc).await {
         Ok(s) => s,
         Err(r) => return r,
     };
@@ -2026,7 +2264,7 @@ async fn handle_publish(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
             "This event's calendar is archived.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if ev.ended(now) {
         return declared(
             &doc,
@@ -2066,6 +2304,20 @@ async fn handle_publish(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
         policy_refusal(state, &who, "publish", &cal, &ev, &ev.event_id).await
     ) {
         return declared(&doc, PUBLISH_ERR_POLICY_REFUSED, why);
+    }
+    // VTI-RES-030: an event holding a room with a capacity states places no greater.
+    if let Some((_, cap)) = tri!(
+        &doc,
+        crate::resources::capacity_problem(&state.events_ks, &ev).await
+    ) {
+        return declared(
+            &doc,
+            PUBLISH_ERR_RESOURCE_CAPACITY_EXCEEDED,
+            format!(
+                "A room booked for this event holds {cap}; state a capacity no greater before \
+                 publishing it."
+            ),
+        );
     }
     // VTI-EVT-213: an anonymous event is made an identity of its own when it is published.
     #[cfg(feature = "vetting-pcs")]
@@ -2115,7 +2367,7 @@ async fn handle_cancel(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         );
     }
     let _guard = ce::WRITE_LOCK.lock().await;
-    let Seen { mut ev, cal, .. } = match hosted(state, &who, &doc).await {
+    let Seen { mut ev, cal, .. } = match hosted_not_booking(state, &who, &doc).await {
         Ok(s) => s,
         Err(r) => return r,
     };
@@ -2127,7 +2379,7 @@ async fn handle_cancel(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             json!({ "status": ev.status.as_str() }),
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if ev.ended(now) {
         return declared(
             &doc,
@@ -2144,8 +2396,24 @@ async fn handle_cancel(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     // by the events sweeper (VTI-EVT-172).
     tri!(&doc, revoke_identity(state, &mut ev).await);
     tri!(&doc, ce::put_event(&state.events_ks, &ev).await);
+    // VTI-RES-041: every resource booked for it is released.
+    let released = tri!(
+        &doc,
+        crate::resources::release_for_event(
+            &state.events_ks,
+            &ev.event_id,
+            None,
+            crate::resources::ReleaseReason::EventCancelled,
+            now,
+        )
+        .await
+    );
     ce::kick();
     drop(_guard);
+    tri!(
+        &doc,
+        resources::audit_released(state, &who.did, &released).await
+    );
     // Invitations go out, or their notifications are withdrawn (VTI-EVT-101, VTI-NTF-065).
     ce::kick();
     tri!(
@@ -2194,8 +2462,28 @@ async fn handle_delete(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     let mut ev = ev;
     tri!(&doc, revoke_identity(state, &mut ev).await);
     tri!(&doc, ce::delete_event(&state.events_ks, &ev.event_id).await);
+    // VTI-RES-041: every resource booked for it is released.
+    let released = tri!(
+        &doc,
+        crate::resources::release_for_event(
+            &state.events_ks,
+            &ev.event_id,
+            None,
+            crate::resources::ReleaseReason::EventDeleted,
+            SystemTime::now(),
+        )
+        .await
+    );
     drop(_guard);
+    tri!(
+        &doc,
+        resources::audit_released(state, &who.did, &released).await
+    );
     tri!(&doc, hosts::withdraw_all(state, &ev.event_id).await);
+    tri!(
+        &doc,
+        ce::meetings::on_event_deleted(state, &ev.event_id).await
+    );
     tri!(
         &doc,
         audit(state, &who.did, event_change(&ev.event_id, "deleted")).await
@@ -2223,8 +2511,14 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         }
     };
     let id = str_of(&doc.payload, "eventId").unwrap_or_default();
+    // Declared from 0.5 on: an event the signer may not see is answered as one that does not
+    // exist — a booking to anyone but its parties among them (VTI-BKG-050).
     let Some(seen) = tri!(&doc, visible_event(state, &who, id).await) else {
-        return not_found(&doc, "event");
+        return declared(
+            &doc,
+            SHOW_ERR_NOT_FOUND,
+            "No event you may see has this identifier.",
+        );
     };
     let regs = tri!(&doc, ce::registrations_of(&state.events_ks, id).await);
     let hosts = tri!(&doc, hosts::entries(state, id).await);
@@ -2245,15 +2539,13 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
 }
 
 /// `from` and `to` (VTI-EVT-192): both or neither, `to` after `from`, at most 400 days later.
-fn range_of(p: &Value) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, ()> {
-    let at = |k: &str| {
-        str_of(p, k)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc))
-    };
+fn range_of(p: &Value) -> Result<Option<(SystemTime, SystemTime)>, ()> {
+    let at = |k: &str| str_of(p, k).and_then(|s| affinidi_time::parse_rfc3339(s).ok());
     match (at("from"), at("to")) {
         (None, None) => Ok(None),
-        (Some(f), Some(t)) if t > f && t - f <= Duration::days(ce::series::MAX_WINDOW_DAYS) => {
+        (Some(f), Some(t))
+            if t > f && clock::since(t, f) <= clock::days(ce::series::MAX_WINDOW_DAYS) =>
+        {
             Ok(Some((f, t)))
         }
         _ => Err(()),
@@ -2277,14 +2569,10 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         return denied(&doc, "events are read by this community's active members");
     }
     let p = &doc.payload;
-    let at = |k: &str| {
-        str_of(p, k)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc))
-    };
+    let at = |k: &str| str_of(p, k).and_then(|s| affinidi_time::parse_rfc3339(s).ok());
     let (from, to) = (at("from"), at("to"));
     if let (Some(f), Some(t)) = (from, to)
-        && (t <= f || t - f > Duration::days(400))
+        && (t <= f || clock::since(t, f) > clock::days(400))
     {
         return declared(
             &doc,
@@ -2324,7 +2612,7 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
             .find(|r| occurrence.is_none_or(|o| r.occurrence.as_deref().is_none_or(|ro| ro == o)))
     };
     let mut rows: Vec<(
-        DateTime<Utc>,
+        SystemTime,
         EventRecord,
         bool,
         Option<ce::series::Occurrence>,
@@ -2335,7 +2623,7 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         }
         // A series listed within a range is one item per occurrence in it (VTI-EVT-192);
         // otherwise one item spanning its first start to its last end.
-        let windows: Vec<(DateTime<Utc>, DateTime<Utc>, Option<ce::series::Occurrence>)> =
+        let windows: Vec<(SystemTime, SystemTime, Option<ce::series::Occurrence>)> =
             match (&ev.recurrence, from, to) {
                 (Some(_), Some(f), Some(t)) => match ce::series::within(&ev, f, t) {
                     Ok(occ) => occ.into_iter().map(|o| (o.start, o.end, Some(o))).collect(),
@@ -2343,8 +2631,16 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
                 },
                 (Some(_), _, _) => match ce::series::all(&ev) {
                     Ok(all) if !all.is_empty() => {
-                        let s = all.iter().map(|o| o.start).min().unwrap_or_default();
-                        let e = all.iter().map(|o| o.end).max().unwrap_or_default();
+                        let s = all
+                            .iter()
+                            .map(|o| o.start)
+                            .min()
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        let e = all
+                            .iter()
+                            .map(|o| o.end)
+                            .max()
+                            .unwrap_or(std::time::UNIX_EPOCH);
                         vec![(s, e, None)]
                     }
                     _ => continue,
@@ -2368,11 +2664,10 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
                 Lifecycle::Draft => drafts && host,
                 Lifecycle::Cancelled => {
                     (cancelled || mine_reg.is_some())
-                        && (host || mine_reg.is_some() || who.in_audience(&ev.audience, &schema))
+                        && (host || mine_reg.is_some() || who.in_audience_of(&ev, &schema))
                 }
                 Lifecycle::Published => {
-                    host || mine_reg.is_some()
-                        || (ev.listed && who.in_audience(&ev.audience, &schema))
+                    host || mine_reg.is_some() || (ev.listed && who.in_audience_of(&ev, &schema))
                 }
             };
             if shown {
@@ -2416,30 +2711,87 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     success_response(&doc, body)
 }
 
+/// Who `mine/list` answers for: a member by their entry, or — VTI-EVT-233 — a persona
+/// identifier by itself, answered its own persona registrations and nothing of the member
+/// behind it.
+enum MineCaller {
+    Member(Box<Viewer>),
+    Persona(String),
+}
+
+/// A `mine/list` caller who is not a member: a persona identifier holding a persona
+/// registration (VTI-EVT-233). Any other signer is refused as a member's act is refused — a
+/// persona with none looks to the community like any stranger. Never the portal's key, never
+/// an identifier the community knows (it is charged to the budget for signers without
+/// standing by the spine).
+async fn persona_mine_caller(
+    state: &AppState,
+    ctx: &JoinAuthCtx,
+    doc: &Doc,
+    refusal: TrustTaskOutcome,
+) -> Result<String, TrustTaskOutcome> {
+    let Some(signer) = ctx.verified_signer.clone() else {
+        return Err(refusal);
+    };
+    let portal = crate::member_portal::delegation::member_for(
+        &state.member_sessions_ks,
+        &signer,
+        &doc.type_uri.to_string(),
+    )
+    .await
+    .map_err(|e| app_error_to_reject(doc, &e))?;
+    let known = crate::acl::get_acl_entry(&state.acl_ks, &signer)
+        .await
+        .map_err(|e| app_error_to_reject(doc, &e))?;
+    if portal.is_some() || known.is_some() {
+        return Err(refusal);
+    }
+    let held = ce::registrations_by(&state.events_ks, &signer)
+        .await
+        .map_err(|e| app_error_to_reject(doc, &e))?;
+    if held
+        .iter()
+        .any(|r| r.persona && r.registrant_did.as_deref() == Some(signer.as_str()))
+    {
+        Ok(signer)
+    } else {
+        Err(refusal)
+    }
+}
+
 async fn handle_mine(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
-    let who = match member(state, ctx, &doc).await {
-        Ok(w) => w,
-        Err(r) => return r,
+    let caller = match member(state, ctx, &doc).await {
+        Ok(w) => MineCaller::Member(Box::new(w)),
+        Err(refusal) => match persona_mine_caller(state, ctx, &doc, refusal).await {
+            Ok(did) => MineCaller::Persona(did),
+            Err(r) => return r,
+        },
     };
     if let Err(r) = parse_spec_payload::<mine_list::Payload>(&doc) {
         return r;
     }
+    let (entry, binding_did, persona_only) = match &caller {
+        MineCaller::Member(who) => (who.entry_id.clone(), who.did.clone(), false),
+        MineCaller::Persona(did) => (Some(did.clone()), did.clone(), true),
+    };
     let p = &doc.payload;
-    let since = str_of(p, "updatedSince")
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc));
+    let since = str_of(p, "updatedSince").and_then(|s| affinidi_time::parse_rfc3339(s).ok());
     let statuses: Option<Vec<String>> = p.get("statuses").and_then(Value::as_array).map(|a| {
         a.iter()
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect()
     });
-    let (Some(entry), true) = (&who.entry_id, events_on(state).await) else {
+    let (Some(entry), true) = (&entry, events_on(state).await) else {
         return success_response(&doc, json!({ "items": [] }));
     };
     let ks = &state.events_ks;
     let mut rows = Vec::new();
     for reg in tri!(&doc, ce::registrations_by(ks, entry).await) {
+        // VTI-EVT-233: a persona is answered its persona registrations alone.
+        if persona_only && !reg.persona {
+            continue;
+        }
         if statuses
             .as_ref()
             .is_some_and(|s| !s.iter().any(|x| x == reg.status.as_str()))
@@ -2456,7 +2808,7 @@ async fn handle_mine(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         rows.push((changed, reg, ev));
     }
     rows.sort_by(|a, b| (a.0, &a.1.registration_id).cmp(&(b.0, &b.1.registration_id)));
-    let binding = format!("mine|{}|{since:?}|{statuses:?}", who.did);
+    let binding = format!("mine|{binding_did}|{since:?}|{statuses:?}");
     let (rows, next) = match page(state, &doc, &binding, &rows, 100).await {
         Ok(x) => x,
         Err(r) => return r,
@@ -2491,7 +2843,7 @@ async fn handle_access(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     // VTI-EVT-195: an occurrence's access details are its own, released to those going to it.
     let occ = match named_occurrence(&seen.ev, &doc.payload) {
         Ok(Some(o)) => Some(o),
-        Ok(None) => current_occurrence(&seen.ev, Utc::now()),
+        Ok(None) => current_occurrence(&seen.ev, SystemTime::now()),
         Err(problem) => {
             return refuse_occurrence(
                 &doc,
@@ -2543,14 +2895,14 @@ async fn handle_access(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         if let Some(at) = access
             .get("revealAt")
             .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            && at.with_timezone(&Utc) > Utc::now()
+            .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
+            && at > SystemTime::now()
         {
             return declared_with(
                 &doc,
                 ACCESS_ERR_NOT_YET,
                 "Where it happens is released closer to the time.",
-                json!({ "revealAt": stamp(at.with_timezone(&Utc)) }),
+                json!({ "revealAt": stamp(at) }),
             );
         }
     }
@@ -2689,7 +3041,7 @@ async fn may_register(state: &AppState, who: &Viewer, seen: &Seen) -> Result<boo
             || who.persona_admitted);
     }
     let schema = schema(state).await?;
-    if who.in_audience(&seen.ev.audience, &schema) {
+    if who.in_audience_of(&seen.ev, &schema) {
         return Ok(true);
     }
     Ok(match &who.entry_id {
@@ -2752,7 +3104,7 @@ async fn register_as(
             "This event takes no registrations.",
         ));
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     // VTI-EVT-038.
     if settings.opens_at.is_some_and(|o| now < o)
         || ev.closes_at_for(occurrence).is_some_and(|c| now >= c)
@@ -2853,8 +3205,11 @@ async fn register_as(
         entry_id: entry.clone(),
         registrant_did: partner.then(|| who.did.clone()),
         guest: partner && who.guest,
+        // VTI-EVT-230: a member under a persona — not a partner's member, not a guest.
+        persona: partner && who.persona && !who.guest && who.partner.is_none(),
         checked_in: prior.as_ref().and_then(|r| r.checked_in.clone()),
         ticket: prior.as_ref().and_then(|r| r.ticket.clone()),
+        ticket_slot: prior.as_ref().and_then(|r| r.ticket_slot),
         occurrence: original.map(str::to_string),
         occurrence_check_ins: prior
             .as_ref()
@@ -2989,7 +3344,7 @@ async fn withdraw_as(
     // VTI-EVT-037: always allowed; a repeat, or a registration a host closed, changes nothing —
     // nor does withdrawing from a cancelled occurrence (VTI-EVT-196).
     let changed = reg.status.is_live() && !occurrence.as_ref().is_some_and(|o| o.cancelled);
-    let now = Utc::now();
+    let now = SystemTime::now();
     if changed {
         reg.status = RegStatus::Withdrawn;
         reg.waitlisted_at = None;
@@ -3123,20 +3478,29 @@ async fn handle_registrations(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
             "The roster is shown to registrants who are going or maybe.",
         );
     }
-    // VTI-EVT-134: a partner's member is counted, never named, on the roster.
+    // VTI-EVT-134, 153: a partner's member or a guest is counted, never named, on the roster;
+    // VTI-EVT-230: a persona is named by its persona identifier; VTI-EVT-213: an anonymous
+    // registration is never shown.
     let live = |r: &&Registration| matches!(r.status, RegStatus::Going | RegStatus::Maybe);
     let others_going = regs
         .iter()
         .filter(live)
-        .filter(|r| r.registrant_did.is_some())
+        .filter(|r| ce::roster_counts_only(r))
         .count();
     let mut all: Vec<Registration> = regs
         .iter()
         .filter(live)
-        .filter(|r| r.registrant_did.is_none())
+        .filter(|r| ce::roster_names(r))
         .cloned()
         .collect();
-    all.sort_by(|a, b| a.entry_id.cmp(&b.entry_id));
+    // Those named by `entryId` first, in its order, then personas by `registrantDid`.
+    all.sort_by(|a, b| {
+        let key = |r: &Registration| match (&r.registrant_did, r.persona) {
+            (Some(did), true) => (1u8, did.clone()),
+            _ => (0u8, r.entry_id.clone()),
+        };
+        key(a).cmp(&key(b))
+    });
     let binding = format!("registrations|roster|{}|{id}|{occ_key:?}", who.did);
     let (page_items, next) = match page(state, &doc, &binding, &all, 100).await {
         Ok(x) => x,
@@ -3206,7 +3570,7 @@ async fn handle_decide(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         .to_string();
     let ks = &state.events_ks;
     let regs = tri!(&doc, ce::registrations_of(ks, &reg.event_id).await);
-    let now = Utc::now();
+    let now = SystemTime::now();
     let settings = seen.ev.settings();
     reg.status = if decision == "approve" {
         let others: Vec<Registration> = regs
@@ -3259,7 +3623,7 @@ async fn handle_remove(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         Ok(x) => x,
         Err(r) => return r,
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     if seen.ev.ended(now) {
         return declared(
             &doc,
@@ -3326,6 +3690,14 @@ async fn handle_hosts_appoint(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
             &doc,
             APPOINT_ERR_EVENT_CANCELLED,
             "This event was cancelled.",
+        );
+    }
+    // VTI-BKG-050: a booking is hosted by its page's host alone.
+    if seen.ev.is_booking() {
+        return declared(
+            &doc,
+            APPOINT_ERR_NOT_ELIGIBLE,
+            "A booking is hosted by its booking page's host alone.",
         );
     }
     let entry = str_of(&doc.payload, "entryId").unwrap_or_default();
@@ -3469,11 +3841,11 @@ async fn handle_report(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             json!({ "reportId": open.report_id }),
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let limit = state.config.read().await.events.reports_per_day;
     let today = tri!(&doc, ce::reports(ks).await)
         .iter()
-        .filter(|r| r.entry_id == entry && now - r.created_at < Duration::days(1))
+        .filter(|r| r.entry_id == entry && clock::since(now, r.created_at) < clock::days(1))
         .count();
     if today >= limit as usize {
         return declared(
@@ -3539,6 +3911,13 @@ async fn handle_invite(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         return not_found(&doc, "event");
     };
     let ev = &seen.ev;
+    // VTI-BKG-050: a booking's audience is its host and its booker; nobody is invited to it.
+    if ev.is_booking() {
+        return denied(
+            &doc,
+            "a booking's audience is its host and its booker alone",
+        );
+    }
     match ev.status {
         Lifecycle::Draft => {
             return declared(
@@ -3564,7 +3943,7 @@ async fn handle_invite(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
                 "This event's hosts invite; its members do not.",
             );
         }
-        if !who.in_audience(&ev.audience, &schema) {
+        if !who.in_audience_of(ev, &schema) {
             return denied(&doc, "members of this event's audience invite others to it");
         }
         Inviter::Member
@@ -3580,7 +3959,7 @@ async fn handle_invite(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         })
         .unwrap_or_default();
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let inviter = tri!(&doc, own_entry(state, &who).await);
     if by == Inviter::Member {
         let limit = state.config.read().await.events.invitations_per_day;
@@ -3783,7 +4162,7 @@ async fn handle_respond(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
             "This event was cancelled.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut body = match str_of(&p, "answer") {
         // VTI-EVT-104: recorded on the invitation, registering nothing.
         Some("decline") => {
@@ -3840,13 +4219,18 @@ async fn handle_link_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
             "This event was cancelled.",
         );
     }
+    // VTI-BKG-050: a booking's audience is its host and its booker; no link widens it.
+    if seen.ev.is_booking() {
+        return denied(
+            &doc,
+            "a booking's audience is its host and its booker alone",
+        );
+    }
     let p = &doc.payload;
-    let now = Utc::now();
-    let expires = str_of(p, "expiresAt")
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc));
+    let now = SystemTime::now();
+    let expires = str_of(p, "expiresAt").and_then(|s| affinidi_time::parse_rfc3339(s).ok());
     let end = seen.ev.interval().ok().map(|(_, e)| e);
-    let Some(expires) = expires.filter(|t| *t > now && end.is_none_or(|e| *t <= e)) else {
+    let Some(expires) = expires.filter(|t| *t > now && end.is_none_or(|e| (*t) <= e)) else {
         return declared(
             &doc,
             LINKS_CREATE_ERR_EXPIRY_INVALID,
@@ -3914,7 +4298,7 @@ async fn handle_link_revoke(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
             "This link was revoked already.",
         );
     }
-    link.revoked_at = Some(Utc::now());
+    link.revoked_at = Some(SystemTime::now());
     tri!(&doc, inv::put_link(ks, &link).await);
     tri!(
         &doc,
@@ -3943,7 +4327,7 @@ async fn handle_link_redeem(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
         return invalid(&doc);
     }
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let code = str_of(&doc.payload, "code").unwrap_or_default();
     let _guard = ce::WRITE_LOCK.lock().await;
     let Some(mut link) = tri!(&doc, inv::link_for_code(ks, code).await) else {
@@ -4015,11 +4399,36 @@ async fn handle_optout_set(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
     let Some(target) = str_of(p, key) else {
         return malformed(&doc, &format!("`{key}` is required for this scope"));
     };
+    // VTI-EVT-023: an event or calendar the caller may not see answers as one that does not
+    // exist, and an opt-out names only what the caller can see.
+    if scope == "event" {
+        if tri!(&doc, visible_event(state, &who, target).await).is_none() {
+            return not_found(&doc, "event");
+        }
+    } else {
+        let seen = match tri!(&doc, ce::get_calendar(&state.events_ks, target).await) {
+            Some(cal) if events_on(state).await => {
+                tri!(&doc, calendar_visible(state, &who, &cal).await)
+            }
+            _ => false,
+        };
+        if !seen {
+            return not_found(&doc, "calendar");
+        }
+    }
     let out = p.get("optedOut").and_then(Value::as_bool).unwrap_or(true);
     let entry = tri!(&doc, own_entry(state, &who).await);
     let o = tri!(
         &doc,
-        inv::set_opt_out(&state.events_ks, &entry, scope, target, out, Utc::now()).await
+        inv::set_opt_out(
+            &state.events_ks,
+            &entry,
+            scope,
+            target,
+            out,
+            SystemTime::now()
+        )
+        .await
     );
     let mut body = json!({ "optedOut": o.is_some() });
     if let Some(o) = &o {
@@ -4076,7 +4485,7 @@ async fn handle_announce(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
         );
     }
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let limit = state.config.read().await.events.announcements_per_day;
     let today = tri!(&doc, inv::announcements_of(ks, &ev.event_id).await)
         .iter()
@@ -4255,7 +4664,7 @@ async fn handle_occurrence_update(
              start its rule gives it.",
         );
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     if before.end <= now {
         return declared(
             &doc,
@@ -4332,9 +4741,49 @@ async fn handle_occurrence_update(
     {
         ev.sequence += 1;
     }
+    // VTI-RES-040: a resource booked for this occurrence moves with it, or the change is refused.
+    let moves = tri!(
+        &doc,
+        crate::resources::moves_for(&state.events_ks, &ev, Some(&original), now).await
+    );
+    if !tri!(
+        &doc,
+        crate::resources::moves_fit(&state.events_ks, &moves).await
+    ) {
+        return declared(
+            &doc,
+            OCC_ERR_RESOURCE_TAKEN,
+            "A resource booked for this occurrence is taken at the new time; nothing was \
+             changed.",
+        );
+    }
     ev.updated_at = now;
     tri!(&doc, ce::put_event(&state.events_ks, &ev).await);
+    tri!(
+        &doc,
+        crate::resources::apply_moves(&state.events_ks, &moves, now).await
+    );
+    // VTI-RES-041: a cancelled occurrence releases what was booked for it.
+    let released = if after.cancelled && !before.cancelled {
+        tri!(
+            &doc,
+            crate::resources::release_for_event(
+                &state.events_ks,
+                &ev.event_id,
+                Some(&original),
+                crate::resources::ReleaseReason::OccurrenceCancelled,
+                now,
+            )
+            .await
+        )
+    } else {
+        Vec::new()
+    };
     drop(_guard);
+    tri!(
+        &doc,
+        resources::audit_released(state, &who.did, &released).await
+    );
     ce::kick();
     tri!(
         &doc,
@@ -4412,7 +4861,7 @@ async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
              vtc/events/update.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if all[idx].end <= now {
         return declared(
             &doc,
@@ -4492,7 +4941,41 @@ async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     }
     ev.updated_at = now;
     let ks = &state.events_ks;
+    // VTI-RES-040: each resource booked for an occurrence from `from` on is carried to the
+    // occurrence in the same place of the continuation, or the split is refused.
+    let mut carry = Vec::new();
+    for b in tri!(
+        &doc,
+        crate::resources::upcoming_for(ks, &ev.event_id, None, now).await
+    ) {
+        let Some(pos) = b
+            .occurrence
+            .as_deref()
+            .and_then(|o| all[idx..].iter().position(|a| a.original == o))
+        else {
+            continue;
+        };
+        let Some(to) = next_all.get(pos) else {
+            continue;
+        };
+        carry.push(crate::resources::Move {
+            booking: b,
+            start: to.start,
+            end: to.end,
+            event_id: Some(next.event_id.clone()),
+            occurrence: Some(to.original.clone()),
+        });
+    }
+    if !tri!(&doc, crate::resources::moves_fit(ks, &carry).await) {
+        return declared(
+            &doc,
+            SPLIT_ERR_RESOURCE_TAKEN,
+            "A resource booked for an occurrence from the split onward is taken at the \
+             continuation's time; nothing was changed.",
+        );
+    }
     tri!(&doc, ce::put_event(ks, &next).await);
+    tri!(&doc, crate::resources::apply_moves(ks, &carry, now).await);
     // Every registration concerning the continuation's occurrences is carried into it, with
     // its state, guests and answers (VTI-EVT-197): one for the whole series is copied — it
     // still holds the first series' earlier occurrences — and one for an occurrence from
@@ -4515,7 +4998,29 @@ async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         copy.registration_id = ce::new_registration_id();
         copy.event_id = next.event_id.clone();
         copy.occurrence = target;
+        // The copy holds no ticket and no recorded slot: it is issued one of its own.
+        // A ticket slot has one owner and never passes to another registration (a copied
+        // series-wide registration keeps its own on the original).
         copy.ticket = None;
+        copy.ticket_slot = None;
+        // A moved per-occurrence registration's original goes below, so before anything
+        // is written it gives up what it holds: its live ticket is revoked (else it would
+        // verify until the old event ends beside the copy's), and a recorded slot is set
+        // (the VTA may have signed a ticket naming it). Each bit lands before the record
+        // changes, so an in-flight issue stores nothing live and a failed removal leaves
+        // no second registration naming the slot.
+        if reg.occurrence.is_some()
+            && (reg.ticket_slot.is_some() || reg.ticket.as_ref().is_some_and(|t| !t.revoked))
+        {
+            let mut given_up = reg.clone();
+            if let Some(t) = given_up.ticket.as_mut() {
+                tri!(&doc, ce::tickets::revoke(state, t).await);
+            }
+            if let Some(slot) = given_up.ticket_slot.take() {
+                tri!(&doc, ce::tickets::keep_unowed_slot(state, slot).await);
+            }
+            tri!(&doc, ce::put_registration(ks, &given_up).await);
+        }
         copy.event_sequence = 0;
         copy.updated_at = now;
         copy.occurrence_check_ins = reg
@@ -4603,35 +5108,6 @@ async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
 
 // ─── the door (VTI-EVT-160 – 166) ────────────────────────────────────────
 
-/// `EventCheckIn` as door staff and the registrant see it.
-/// A registrant's check-in to `occurrence` (VTI-EVT-195), or to the event.
-fn check_in_wire_for(reg: &Registration, occurrence: Option<&str>) -> Value {
-    let Some(c) = reg.check_in_for(occurrence) else {
-        return Value::Null;
-    };
-    let kind = if reg.guest {
-        "guest"
-    } else if reg.registrant_did.is_some() {
-        "partner"
-    } else {
-        "member"
-    };
-    let mut o = Map::new();
-    o.insert("registrationId".into(), json!(reg.registration_id));
-    o.insert("registrantKind".into(), json!(kind));
-    match &reg.registrant_did {
-        Some(did) => o.insert("registrantDid".into(), json!(did)),
-        None => o.insert("entryId".into(), json!(reg.entry_id)),
-    };
-    o.insert("method".into(), json!(c.method.as_str()));
-    o.insert("checkedInAt".into(), json!(stamp(c.at)));
-    if let Some(by) = &c.by {
-        o.insert("checkedInBy".into(), json!(by));
-    }
-    o.insert("counts".into(), json!(c.counts));
-    Value::Object(o)
-}
-
 /// The event door staff act on: `notFound` unless the caller is its host or door staff
 /// (VTI-EVT-160).
 async fn staffed(state: &AppState, who: &Viewer, doc: &Doc) -> Result<Seen, TrustTaskOutcome> {
@@ -4672,7 +5148,7 @@ async fn handle_challenge(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trus
         Ok(s) => s,
         Err(r) => return r,
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     // VTI-EVT-195: a door is opened for one occurrence of a series.
     let occurrence = match named_occurrence(&seen.ev, &doc.payload) {
         Ok(Some(o)) => Some(o),
@@ -4758,7 +5234,7 @@ async fn handle_check_in(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
         return r;
     }
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let _guard = ce::WRITE_LOCK.lock().await;
     let (seen, mut reg, method, by, occurrence) = if staff {
         let seen = match staffed(state, &who, &doc).await {
@@ -4969,7 +5445,7 @@ async fn handle_check_ins(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trus
     };
     // VTI-EVT-195: one occurrence's check-ins; a series with none named, the current one.
     let occurrence = match str_of(&doc.payload, "occurrence") {
-        None => current_occurrence(&seen.ev, Utc::now()),
+        None => current_occurrence(&seen.ev, SystemTime::now()),
         Some(_) => match named_occurrence(&seen.ev, &doc.payload) {
             Ok(o) => o,
             Err(_) => {
@@ -5050,37 +5526,16 @@ async fn handle_ticket(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         None => {
             // Owed and not yet issued: issue it now rather than make the registrant wait for
             // the sweeper; the sweeper remains the retry owner.
-            let now = Utc::now();
+            let now = SystemTime::now();
             match ce::tickets::issue(state, &seen.ev, &reg, now).await {
-                Ok(t) => {
-                    let _guard = ce::WRITE_LOCK.lock().await;
-                    let ks = &state.events_ks;
-                    match tri!(&doc, ce::get_registration(ks, id, &reg.slot()).await) {
-                        Some(mut fresh)
-                            if fresh.status == RegStatus::Going && fresh.ticket.is_none() =>
-                        {
-                            fresh.ticket = Some(t.clone());
-                            fresh.updated_at = now;
-                            tri!(&doc, ce::put_registration(ks, &fresh).await);
-                            t
-                        }
-                        Some(fresh) if fresh.ticket.as_ref().is_some_and(|x| !x.revoked) => {
-                            let mut spare = t;
-                            tri!(&doc, ce::tickets::revoke(state, &mut spare).await);
-                            fresh.ticket.clone().expect("checked")
-                        }
-                        _ => {
-                            let mut spare = t;
-                            tri!(&doc, ce::tickets::revoke(state, &mut spare).await);
-                            return reject_with(
-                                &doc,
-                                RejectReason::Unavailable { retry_after: None },
-                            );
-                        }
+                Ok(t) => match tri!(&doc, ce::tickets::keep(state, &reg, t, now).await) {
+                    ce::tickets::Kept::Stored(t) | ce::tickets::Kept::Existing(t) => t,
+                    _ => {
+                        return reject_with(&doc, RejectReason::Unavailable { retry_after: None });
                     }
-                }
-                Err(why) => {
-                    tracing::warn!(event = %id, why, "a ticket could not be issued on request");
+                },
+                Err(e) => {
+                    tracing::warn!(event = %id, error = %e, "a ticket could not be issued on request");
                     return reject_with(&doc, RejectReason::Unavailable { retry_after: None });
                 }
             }
@@ -5094,6 +5549,161 @@ async fn handle_ticket(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             "validUntil": stamp(ticket.valid_until),
         }),
     )
+}
+
+// ─── the ticket door (VTI-EVT-173) ───────────────────────────────────────
+
+/// `checkin/ticket-session/start/0.1`: open an OpenID4VP door session asking for the event's
+/// ticket ([`ce::ticket_door`]). Door staff and hosts only, signing with their own key.
+async fn handle_door_start(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let who = match host_signer(state, ctx, &doc).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if let Err(r) = parse_spec_payload::<door_start::Payload>(&doc) {
+        return r;
+    }
+    let seen = match staffed(state, &who, &doc).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let now = SystemTime::now();
+    // Consumer rule 2, in its order: the event's state, its tickets, then the occurrence.
+    match seen.ev.status {
+        Lifecycle::Draft => {
+            return declared(
+                &doc,
+                DOOR_START_ERR_NOT_PUBLISHED,
+                "This event is not published.",
+            );
+        }
+        Lifecycle::Cancelled => {
+            return declared(
+                &doc,
+                DOOR_START_ERR_EVENT_CANCELLED,
+                "This event was cancelled.",
+            );
+        }
+        Lifecycle::Published if seen.ev.ended(now) => {
+            return declared(&doc, DOOR_START_ERR_EVENT_ENDED, "This event has ended.");
+        }
+        Lifecycle::Published => {}
+    }
+    if !seen.ev.tickets {
+        return declared(
+            &doc,
+            DOOR_START_ERR_TICKETS_NOT_ISSUED,
+            "This event issues no tickets; use a door challenge.",
+        );
+    }
+    // VTI-EVT-195: a door session is for one occurrence of a series.
+    let occurrence = match named_occurrence(&seen.ev, &doc.payload) {
+        Ok(Some(o)) => Some(o),
+        Ok(None) => current_occurrence(&seen.ev, now),
+        Err(problem) => {
+            return refuse_occurrence(
+                &doc,
+                problem,
+                DOOR_START_ERR_OCCURRENCE_REQUIRED,
+                DOOR_START_ERR_OCCURRENCE_UNKNOWN,
+            );
+        }
+    };
+    if let Some(o) = occurrence.as_ref().filter(|o| o.cancelled) {
+        return declared_with(
+            &doc,
+            DOOR_START_ERR_OCCURRENCE_CANCELLED,
+            "This occurrence was cancelled.",
+            json!({ "occurrence": o.original }),
+        );
+    }
+    let prefix = str_of(&doc.payload, "clientIdPrefix");
+    let (session, wallet_uri) =
+        match ce::ticket_door::open(state, &who.did, &seen.ev, occurrence.as_ref(), prefix, now)
+            .await
+        {
+            Ok(opened) => opened,
+            Err(crate::oid4vp::wallet::StartRefusal::VerifierNotConfigured(why)) => {
+                return declared(&doc, DOOR_START_ERR_VERIFIER_NOT_CONFIGURED, why);
+            }
+            Err(crate::oid4vp::wallet::StartRefusal::Other(e)) => {
+                return app_error_to_reject(&doc, &e);
+            }
+            Err(other) => {
+                return app_error_to_reject(&doc, &AppError::Internal(format!("{other:?}")));
+            }
+        };
+    let mut body = json!({
+        "sessionId": session.id,
+        "eventId": seen.ev.event_id,
+        "walletUri": wallet_uri,
+        "clientId": session.client_id,
+        "expiresAt": stamp(session.expires_at),
+    });
+    if let Some(o) = &occurrence {
+        body["occurrence"] = json!(o.original);
+    }
+    success_response(&doc, body)
+}
+
+/// `checkin/ticket-session/status/0.1`: where a door session stands. One refusal,
+/// `sessionNotFound`, for a session never opened, no longer kept, not a door session, or one
+/// for an event the caller is not door staff or a host of (consumer rule 1).
+async fn handle_door_status(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let who = match host_signer(state, ctx, &doc).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if let Err(r) = parse_spec_payload::<door_status::Payload>(&doc) {
+        return r;
+    }
+    let not_found = || {
+        declared(
+            &doc,
+            DOOR_STATUS_ERR_SESSION_NOT_FOUND,
+            "No door session you may read has this identifier.",
+        )
+    };
+    let id = str_of(&doc.payload, "sessionId").unwrap_or_default();
+    let Some(session) = tri!(
+        &doc,
+        crate::oid4vp::session::get(&state.oid4vp_sessions_ks, id).await
+    ) else {
+        return not_found();
+    };
+    let Some(door) = session.door.clone() else {
+        return not_found();
+    };
+    if !events_on(state).await {
+        return not_found();
+    }
+    let ks = &state.events_ks;
+    let Some(ev) = tri!(&doc, ce::get_event(ks, &door.event_id).await) else {
+        return not_found();
+    };
+    let cal = tri!(&doc, ce::get_calendar(ks, &ev.calendar_id).await);
+    if !who.door_staff(&ev, cal.as_ref()) {
+        return not_found();
+    }
+    let (state_name, outcome) = ce::ticket_door::state_of(&session, SystemTime::now());
+    let mut body = json!({
+        "sessionId": session.id,
+        "eventId": ev.event_id,
+        "state": state_name,
+    });
+    if let Some(o) = &door.occurrence {
+        body["occurrence"] = json!(o);
+    }
+    match outcome {
+        Some(crate::oid4vp::session::DoorOutcome::Admitted(check_in)) => {
+            body["checkIn"] = check_in.clone();
+        }
+        Some(crate::oid4vp::session::DoorOutcome::Refused(r)) => {
+            body["refusal"] = json!(r.as_str());
+        }
+        None => {}
+    }
+    success_response(&doc, body)
 }
 
 // ─── attendance (VTI-EVT-180 – 185) ──────────────────────────────────────
@@ -5167,7 +5777,7 @@ async fn handle_guest_register(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) ->
     let p = doc.payload.clone();
     let id = str_of(&p, "eventId").unwrap_or_default();
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let _guard = ce::WRITE_LOCK.lock().await;
     if !events_on(state).await {
         return not_found(&doc, "event");

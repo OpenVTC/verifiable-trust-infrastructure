@@ -44,7 +44,10 @@
 //! two cannot disagree about what is safe to serve.
 
 pub mod creation;
+pub mod limits;
 pub mod mirror;
+#[cfg(test)]
+mod test_signer;
 
 /// Room files: `rooms/blobs/*`, `rooms/records/put` 0.2 and `rooms/info`.
 mod files;
@@ -104,9 +107,11 @@ pub struct HostState {
     /// resolving over the network for an unauthenticated caller is not.
     resolver: vti_common::auth::TrustTaskVmResolver,
     /// This host's own DID, once it has one — the `recipient` a document addressed to it
-    /// must carry (framework SPEC §7.2 items 4–5). Set when the host becomes reachable by
-    /// DID ([`HostState::set_host_did`]); an HTTP-only host with no identity has nothing to
-    /// compare against, exactly as a VTC with no DID configured skips the check.
+    /// must carry (framework SPEC §7.2 items 4–5). Bound before any carrier serves, from
+    /// whatever source gives this host an identity (`--vta-did`, `--mediator-did`): see
+    /// [`serving_router`], which will not build an HTTP surface without binding it first.
+    /// A host with no identity at all has nothing to compare against, exactly as a VTC with
+    /// no DID configured skips the check.
     host_did: Arc<std::sync::OnceLock<String>>,
     /// Whether an `open` room's `message` or `reaction` takes a new version only from its
     /// original author (`rooms/records/put/0.5` Host item 15, a MAY). On unless the operator
@@ -203,8 +208,11 @@ impl HostState {
     /// many. Run on a timer: the record is read-through-expiry, so this only
     /// bounds the keyspace.
     pub async fn sweep_accepted_ids(&self) -> Result<usize, AppError> {
-        vti_trust_task_server::accepted_store::sweep_expired(&self.accepted_ids, chrono::Utc::now())
-            .await
+        vti_trust_task_server::accepted_store::sweep_expired(
+            &self.accepted_ids,
+            vti_rooms::clock::now(),
+        )
+        .await
     }
 
     /// Lend the watches this host's outbound transport (`rooms/changed/0.1`). Until a host
@@ -249,7 +257,7 @@ impl HostState {
     /// Forget the watches whose lease ran out, returning how many. Run on a timer beside
     /// [`Self::sweep_accepted_ids`]; a room's own watches are also swept when it moves.
     pub async fn sweep_watches(&self) -> Result<usize, AppError> {
-        self.watches.sweep(chrono::Utc::now()).await
+        self.watches.sweep(vti_rooms::clock::now()).await
     }
 
     /// A task may have moved `room_id`: fire the watches it put past their watermark.
@@ -404,6 +412,30 @@ impl vti_rooms_host::RoomHost for HostState {
                     "room operation"
                 );
             }
+            // A curation, with the state it left the record in — the record keeps only its
+            // latest, so without this the trail says a record was curated and never how.
+            RoomAudit::Curation {
+                record_key,
+                status,
+                pinned,
+                version,
+                reason,
+            } => {
+                let entry =
+                    rooms_audit::for_operation(room.visibility, authorized, Some(record_key));
+                let detail = curation_detail(status, pinned, version, reason);
+                #[cfg(test)]
+                CURATED.with(|c| c.borrow_mut().push(detail.clone()));
+                tracing::info!(
+                    action = operation.action_name(),
+                    room = %entry.room_id,
+                    actor = %entry.actor.as_str(),
+                    record = entry.record_key.as_deref().unwrap_or("-"),
+                    visibility = ?room.visibility,
+                    detail = %detail,
+                    "room operation"
+                );
+            }
             // A retention act or a signal-delay change, with what the specification asks a
             // host to keep — never anything a removed record said.
             other => {
@@ -426,6 +458,39 @@ impl vti_rooms_host::RoomHost for HostState {
     }
 }
 
+/// Longest member-written curation reason the trail keeps, in characters.
+const CURATION_REASON_MAX_CHARS: usize = 256;
+
+/// A curation's audit detail: the standing, pin and version it left, and the member's
+/// reason. The reason is member-authored, so it is bounded here and goes out as a JSON
+/// string, which escapes the control characters a forged log line would need.
+fn curation_detail(
+    status: vti_rooms::RecordStatus,
+    pinned: bool,
+    version: u64,
+    reason: Option<&str>,
+) -> Value {
+    let reason = reason.map(|r| {
+        let mut kept: String = r.chars().take(CURATION_REASON_MAX_CHARS).collect();
+        if kept.len() < r.len() {
+            kept.push('…');
+        }
+        kept
+    });
+    serde_json::json!({
+        "status": status,
+        "pinned": pinned,
+        "version": version,
+        "reason": reason,
+    })
+}
+
+// The curation details `audit` recorded on this thread (VTI-B022).
+#[cfg(test)]
+thread_local! {
+    static CURATED: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 // What `audit` recorded on this thread, so a test can assert on the trail without
 // capturing log output. A thread-local `tracing` subscriber is not reliable for that when
 // other tests share the process (`cargo test`): a callsite's cached interest can be settled
@@ -433,6 +498,12 @@ impl vti_rooms_host::RoomHost for HostState {
 #[cfg(test)]
 thread_local! {
     static AUDITED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The curation details `audit` recorded on this thread.
+#[cfg(test)]
+pub(crate) fn tests_curated() -> Vec<Value> {
+    CURATED.with(|c| c.borrow().clone())
 }
 
 /// What `audit` recorded on this thread, for a test in any
@@ -601,7 +672,7 @@ impl vti_trust_task_server::SpineHooks for Hooks<'_> {
             return None;
         }
         let own = doc.recipient.clone().unwrap_or_default();
-        doc.validate_basic(chrono::Utc::now(), &own)
+        doc.validate_basic(vti_rooms::clock::now(), &own)
             .err()
             .map(|reason| vti_trust_task_server::reject::reject_with(doc, reason))
     }
@@ -616,7 +687,7 @@ impl vti_trust_task_server::Dispatcher for RoomDispatcher {
         ctx: &'a ArrivalCtx,
         doc: TrustTask<Value>,
         type_uri: &'a str,
-        _received: Arc<Value>,
+        received: Arc<Value>,
     ) -> vti_trust_task_server::BoxFuture<'a, vti_trust_task_server::TrustTaskOutcome> {
         Box::pin(async move {
             if !vti_rooms_host::serves(type_uri) {
@@ -640,7 +711,9 @@ impl vti_trust_task_server::Dispatcher for RoomDispatcher {
                 );
             };
             let host: Arc<dyn vti_rooms_host::RoomHost> = self.0.clone();
-            vti_rooms_host::dispatch(host, doc, presenter).await
+            // The document as received: a prune keeps it as the authority for the floor it
+            // sets (`EpochFloorAuthority`), never a re-serialised copy.
+            vti_rooms_host::dispatch_received(host, doc, Some(received), presenter).await
         })
     }
 
@@ -837,12 +910,57 @@ fn refusal_reason(refusal: RegistrationRefused) -> vti_rooms_host::RegisterRefus
     }
 }
 
-/// Build the router. Separated from `main` so tests can drive it without a socket.
+/// Build the router, with no rate limit: for tests and in-process drivers that have no
+/// socket. A served host uses [`serving_router`], which holds the door to its
+/// [`limits::HttpLimits`].
 pub fn router(state: Arc<HostState>) -> Router {
+    routes(state, None)
+}
+
+/// `POST /trust-tasks` behind `limits` when given, and `/health`, which is never limited.
+fn routes(state: Arc<HostState>, limits: Option<limits::DoorLimiters>) -> Router {
+    let door = match limits {
+        Some(limiters) => post(trust_task).layer(axum::middleware::from_fn_with_state(
+            limiters,
+            limits::limit,
+        )),
+        None => post(trust_task),
+    };
     Router::new()
-        .route("/trust-tasks", post(trust_task))
+        .route("/trust-tasks", door)
         .route("/health", axum::routing::get(|| async { "ok" }))
         .with_state(state)
+}
+
+/// The HTTP surface a host actually serves: [`router`] with its CORS origins and its rate
+/// limits, built only once this host's DID — when it has one — is bound ([`HostState::set_host_did`]).
+///
+/// Binding here rather than leaving it to whichever carrier happens to start first is what
+/// closes the window in which a listener answered before the host knew who it was. A host
+/// that served while unbound accepted a document addressed to *any* `recipient` (framework
+/// SPEC §7.2 item 5 skipped), so a hostile host could forward a signed room task it had
+/// been sent to this one inside the freshness window and have it executed here. With the
+/// binding taken before the router exists, the first request this surface ever answers is
+/// already held to it.
+///
+/// `host_did` is `None` only for a host with no identity from any source — the plain HTTP
+/// mode, where there is no DID to compare against (see [`HostState::host_did`]). A DID that
+/// conflicts with one already bound is refused rather than served under.
+///
+/// `POST /trust-tasks` is held to `limits` ([`limits`]), charged per client address, so the
+/// router must be served with `into_make_service_with_connect_info`.
+pub fn serving_router(
+    state: Arc<HostState>,
+    allowed_origins: &[String],
+    host_did: Option<&str>,
+    limits: &limits::HttpLimits,
+) -> Result<Router, AppError> {
+    let limiters = limits::DoorLimiters::new(limits)
+        .map_err(|e| AppError::Validation(format!("trust_xff_cidrs: {e}")))?;
+    if let Some(did) = host_did {
+        state.set_host_did(did)?;
+    }
+    Ok(with_cors(routes(state, Some(limiters)), allowed_origins))
 }
 
 /// [`router`], reachable from a browser at the named origins.
@@ -862,8 +980,13 @@ pub fn router(state: Arc<HostState>) -> Router {
 /// Note this changes nothing about **authorization**. A browser reaching this host is still
 /// a request carrying a proof and a chain, refused exactly as any other would be. CORS
 /// decides who may ask, never what the answer is.
+///
+/// Unlimited, as [`router`] is: a served host uses [`serving_router`].
 pub fn router_with_origins(state: Arc<HostState>, allowed_origins: &[String]) -> Router {
-    let router = router(state);
+    with_cors(router(state), allowed_origins)
+}
+
+fn with_cors(router: Router, allowed_origins: &[String]) -> Router {
     match cors_layer(allowed_origins) {
         Some(layer) => router.layer(layer),
         None => router,
@@ -1102,7 +1225,11 @@ mod tests {
         .expect("build a validly-signed document");
         let mut bad_sig_doc: TrustTask<Value> =
             serde_json::from_str(&signed).expect("signed doc parses");
-        let proof = bad_sig_doc.proof.as_mut().expect("document is signed");
+        let proof = bad_sig_doc
+            .proof
+            .as_mut()
+            .and_then(|p| p.iter_mut().next())
+            .expect("document is signed");
         let last = proof.proof_value.pop().expect("non-empty proofValue");
         proof.proof_value.push(if last == '1' { '2' } else { '1' });
 
@@ -1190,6 +1317,10 @@ mod tests {
     async fn a_mirror_serves_what_its_primary_wrote() {
         let (_pd, primary_state) = state();
         let (_md, mirror_state) = state();
+        // The mirror believes only answers signed by the primary it was told of.
+        let primary = test_signer::DidKeySigner::from_seed(0x51);
+        let primary_did = primary.did().to_string();
+        primary_state.set_answer_signer(primary.shared());
         let f = RoomFixture::new(Visibility::Open).await;
 
         // The primary: an ordinary room with two records in it.
@@ -1234,7 +1365,7 @@ mod tests {
             &crate::mirror::MirroredRoom {
                 room_id: f.room.room_id.clone(),
                 primary_url,
-                primary_did: Some("did:key:zHost".into()),
+                primary_did: Some(primary_did.clone()),
                 membership: f.membership.clone(),
                 authority: f.owner_chain.clone(),
                 signer_did: f.owner.did.clone(),
@@ -1274,7 +1405,7 @@ mod tests {
                 // Deliberately unreachable: an unreachable primary must leave
                 // the mirror serving what it has rather than losing it.
                 primary_url: "http://127.0.0.1:1".to_string(),
-                primary_did: None,
+                primary_did: Some(primary_did),
                 membership: f.membership.clone(),
                 authority: f.owner_chain.clone(),
                 signer_did: f.owner.did.clone(),
@@ -1298,6 +1429,71 @@ mod tests {
             status,
             StatusCode::OK,
             "still serving the copy it has: {body}"
+        );
+    }
+
+    /// A mirror believes only what its primary signed: a primary that answers unsigned, or
+    /// a mirror told of no primary DID, copies nothing and says why.
+    #[tokio::test]
+    async fn a_mirror_copies_nothing_from_a_primary_it_cannot_verify() {
+        let (_pd, primary_state) = state();
+        let (_md, mirror_state) = state();
+        let f = RoomFixture::new(Visibility::Open).await;
+        let primary_app = router(primary_state.clone());
+        register(&primary_app, &f).await;
+        let (status, out) = call(
+            &primary_app,
+            vti_rooms::wire::ROOMS_RECORDS_PUT_V3_TYPE,
+            serde_json::json!({
+                "roomId": f.room.room_id,
+                "key": "decision/one",
+                "presentation": f.as_owner(),
+                "cleartext": { "body": "first" },
+            }),
+            &f.owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        // The primary has no answer signer: every answer it gives is unsigned.
+        let primary_url = serve(primary_app).await;
+        vti_rooms::storage::create_room(
+            mirror_state.rooms(),
+            &vti_rooms::Room {
+                mirror_of: Some(primary_url.clone()),
+                record_retention: None,
+                last_prune: None,
+                signal_delay: Default::default(),
+                epoch_floor: None,
+                frozen_at: None,
+                next_version: 1,
+                ..f.room.clone()
+            },
+        )
+        .await
+        .unwrap();
+        let config = |primary_did: Option<String>| crate::mirror::MirroredRoom {
+            room_id: f.room.room_id.clone(),
+            primary_url: primary_url.clone(),
+            primary_did,
+            membership: f.membership.clone(),
+            authority: f.owner_chain.clone(),
+            signer_did: f.owner.did.clone(),
+            signer_key_multibase: f.owner.secret_multibase.clone(),
+        };
+        let did = test_signer::DidKeySigner::from_seed(0x51).did().to_string();
+        let unsigned = crate::mirror::pull_once(&mirror_state, &config(Some(did)))
+            .await
+            .expect_err("an unsigned answer is not believed");
+        assert!(
+            format!("{unsigned:#}").contains("not believed"),
+            "the refusal says the answer was not believed: {unsigned:#}"
+        );
+        let nameless = crate::mirror::pull_once(&mirror_state, &config(None))
+            .await
+            .expect_err("no primary DID, no pull");
+        assert!(
+            format!("{nameless:#}").contains("primary_did"),
+            "the refusal names the missing setting: {nameless:#}"
         );
     }
 
@@ -2120,7 +2316,7 @@ mod tests {
         let app = router(st);
         let f = RoomFixture::new(Visibility::Open).await;
         register(&app, &f).await;
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
 
         // The control: in its window, addressed to this host.
         let ok = list_doc(&f, &f.owner, |_| {}).await;
@@ -2131,13 +2327,21 @@ mod tests {
         let cases: [(&str, Edit); 4] = [
             (
                 "stale: issued an hour ago",
-                Box::new(move |d| d.issued_at = Some(now - chrono::Duration::hours(1))),
+                Box::new(move |d| {
+                    d.issued_at = Some(vta_sdk::tt_time::stamp(
+                        now - std::time::Duration::from_secs(3600),
+                    ))
+                }),
             ),
             (
                 "expired",
                 Box::new(move |d| {
-                    d.issued_at = Some(now - chrono::Duration::minutes(1));
-                    d.expires_at = Some(now - chrono::Duration::seconds(10));
+                    d.issued_at = Some(vta_sdk::tt_time::stamp(
+                        now - std::time::Duration::from_secs(60),
+                    ));
+                    d.expires_at = Some(vta_sdk::tt_time::stamp(
+                        now - std::time::Duration::from_secs(10),
+                    ));
                 }),
             ),
             ("no issuedAt", Box::new(|d| d.issued_at = None)),
@@ -2158,6 +2362,263 @@ mod tests {
                 "{why}: a routed refusal: {body}"
             );
         }
+    }
+
+    /// [`serving_router`] with the default limits, as a socket serves it: every request
+    /// carries a peer address.
+    fn served(st: Arc<HostState>, host_did: Option<&str>) -> Result<Router, AppError> {
+        serving_router(st, &[], host_did, &limits::HttpLimits::default()).map(|router| {
+            router.layer(axum::middleware::from_fn(
+                vti_common::rate_limit::insert_default_connect_info_if_missing,
+            ))
+        })
+    }
+
+    /// Limits small enough to reach in a test: three requests per address, then one a
+    /// minute, under a door-wide burst of `total_burst`.
+    fn tight(total_burst: u32) -> limits::HttpLimits {
+        use std::num::{NonZeroU32, NonZeroU64};
+        limits::HttpLimits {
+            address_burst: NonZeroU32::new(3).unwrap(),
+            address_interval_ms: NonZeroU64::new(60_000).unwrap(),
+            total: vti_trust_task_server::http::RequestLimit {
+                per_sec: NonZeroU32::new(1).unwrap(),
+                burst: NonZeroU32::new(total_burst).unwrap(),
+            },
+            trust_xff_cidrs: Vec::new(),
+        }
+    }
+
+    /// `POST /trust-tasks` from `peer`, with a body the host refuses cheaply.
+    async fn knock(app: &Router, peer: Option<&str>) -> axum::response::Response {
+        let mut request = Request::post("/trust-tasks")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                peer.parse::<std::net::SocketAddr>().unwrap(),
+            ));
+        }
+        app.clone().oneshot(request).await.unwrap()
+    }
+
+    /// An address within its burst reaches the host; past it, `429` with `Retry-After` in
+    /// the workspace's rate-limit shape, before anything is dispatched. Another address
+    /// keeps its own budget, and an IPv6 client is charged as its `/64`.
+    #[tokio::test]
+    async fn the_served_door_limits_each_address_on_its_own() {
+        let (_d, st) = state();
+        let app = serving_router(st, &[], None, &tight(1_000)).expect("serve");
+        let passed = |status: StatusCode| {
+            status != StatusCode::TOO_MANY_REQUESTS && status != StatusCode::SERVICE_UNAVAILABLE
+        };
+
+        for _ in 0..3 {
+            let status = knock(&app, Some("192.0.2.1:4000")).await.status();
+            assert!(passed(status), "within the burst: {status}");
+        }
+        let refused = knock(&app, Some("192.0.2.1:4001")).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers()["x-rate-limit-source"], "room-host");
+        let retry_after: u64 = refused.headers()[axum::http::header::RETRY_AFTER]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=60).contains(&retry_after), "{retry_after}");
+        let bytes = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "rate_limited", "{body}");
+        assert_eq!(body["limiter"], "address", "{body}");
+
+        // Another client is untouched by the first one's flood.
+        for _ in 0..3 {
+            let status = knock(&app, Some("198.51.100.7:4000")).await.status();
+            assert!(passed(status), "another address: {status}");
+        }
+        assert_eq!(
+            knock(&app, Some("198.51.100.7:4000")).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Rotating through one IPv6 /64 buys no fresh budget.
+        for host in 1..=3 {
+            let peer = format!("[2001:db8:1:2::{host}]:4000");
+            assert!(passed(knock(&app, Some(&peer)).await.status()));
+        }
+        assert_eq!(
+            knock(&app, Some("[2001:db8:1:2::ffff]:4000"))
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // `/health` is never limited.
+        let health = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+    }
+
+    /// Across every client the door holds the backstop's burst, refused as the framework's
+    /// retryable `unavailable`.
+    #[tokio::test]
+    async fn the_served_door_holds_every_client_together_to_the_backstop() {
+        let (_d, st) = state();
+        let app = serving_router(st, &[], None, &tight(2)).expect("serve");
+        for peer in ["192.0.2.1:1", "192.0.2.2:1"] {
+            let status = knock(&app, Some(peer)).await.status();
+            assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE, "{peer}");
+            assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "{peer}");
+        }
+        let refused = knock(&app, Some("192.0.2.3:1")).await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            refused
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER)
+        );
+        let bytes = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["payload"]["code"], "unavailable", "{body}");
+    }
+
+    /// `POST /trust-tasks` from `peer`, naming `forwarded` in `X-Forwarded-For`.
+    async fn knock_via(app: &Router, peer: &str, forwarded: &str) -> StatusCode {
+        let mut request = Request::post("/trust-tasks")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", forwarded)
+            .body(Body::from("{}"))
+            .unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            peer.parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    /// `X-Forwarded-For` is read only from a peer inside `trust_xff_cidrs`: from a named
+    /// proxy each client it forwards has its own budget; from any other peer the header is
+    /// ignored and the peer is charged, whatever client it names.
+    #[tokio::test]
+    async fn the_served_door_reads_x_forwarded_for_only_from_a_trusted_proxy() {
+        let (_d, st) = state();
+        let limits = limits::HttpLimits {
+            trust_xff_cidrs: vec!["10.0.0.0/8".parse().unwrap()],
+            ..tight(1_000)
+        };
+        let app = serving_router(st, &[], None, &limits).expect("serve");
+        let passed = |status: StatusCode| {
+            status != StatusCode::TOO_MANY_REQUESTS && status != StatusCode::SERVICE_UNAVAILABLE
+        };
+
+        for _ in 0..3 {
+            assert!(passed(
+                knock_via(&app, "10.0.0.5:4000", "198.51.100.1").await
+            ));
+        }
+        assert_eq!(
+            knock_via(&app, "10.0.0.5:4000", "198.51.100.1").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert!(passed(
+            knock_via(&app, "10.0.0.5:4000", "198.51.100.2").await
+        ));
+
+        for n in 1..=3 {
+            let forwarded = format!("203.0.113.{n}");
+            assert!(passed(knock_via(&app, "192.0.2.9:4000", &forwarded).await));
+        }
+        assert_eq!(
+            knock_via(&app, "192.0.2.9:4000", "203.0.113.200").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    /// A trusted-proxy range covering every address would let any client pick its bucket:
+    /// no router is built over one, and the host's DID is not bound by the attempt.
+    #[tokio::test]
+    async fn the_served_door_refuses_a_catch_all_trusted_proxy() {
+        for catch_all in ["0.0.0.0/0", "::/0"] {
+            let (_d, st) = state();
+            let limits = limits::HttpLimits {
+                trust_xff_cidrs: vec![catch_all.parse().unwrap()],
+                ..limits::HttpLimits::default()
+            };
+            assert!(
+                serving_router(st.clone(), &[], Some("did:key:zHost"), &limits).is_err(),
+                "{catch_all}"
+            );
+            assert_eq!(st.host_did(), None);
+        }
+    }
+
+    /// A request with no peer address cannot be charged to anyone, so the served door
+    /// refuses it.
+    #[tokio::test]
+    async fn the_served_door_refuses_a_request_with_no_peer_address() {
+        let (_d, st) = state();
+        let app = serving_router(st, &[], None, &limits::HttpLimits::default()).expect("serve");
+        assert_eq!(knock(&app, None).await.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// An HTTP-only host that has an identity — from `--vta-did`, say, with no mediator —
+    /// holds a document to it (framework SPEC §7.2 item 5): one addressed to another DID is
+    /// refused `wrongRecipient`, which is the replay a hostile host forwarding a signed
+    /// room task it was sent would otherwise get executed here.
+    #[tokio::test]
+    async fn an_http_only_host_with_an_identity_refuses_a_document_for_another_did() {
+        let (_d, st) = state();
+        let app = served(st, Some("did:key:zHost")).expect("serve as zHost");
+        let f = RoomFixture::new(Visibility::Open).await;
+        register(&app, &f).await;
+
+        let ok = list_doc(&f, &f.owner, |_| {}).await;
+        let (status, body) = post_raw(&app, &ok).await;
+        assert_eq!(status, StatusCode::OK, "addressed to this host: {body}");
+
+        let forwarded = list_doc(&f, &f.owner, |d| {
+            d.recipient = Some("did:key:zSomeOtherHost".into());
+        })
+        .await;
+        let (status, body) = post_raw(&app, &forwarded).await;
+        assert!(status.is_client_error(), "got {status}: {body}");
+        assert_eq!(body["code"], "wrongRecipient", "{body}");
+    }
+
+    /// No pre-bind window: the HTTP surface does not exist until the DID is bound, so the
+    /// very first request it answers — before anything else has touched the state, and
+    /// before any mediator task could have bound it — is already held to the binding.
+    #[tokio::test]
+    async fn the_host_did_is_bound_before_the_http_surface_serves() {
+        let (_d, st) = state();
+        assert_eq!(st.host_did(), None);
+        let app = served(st.clone(), Some("did:key:zHost")).expect("serve");
+        assert_eq!(
+            st.host_did(),
+            Some("did:key:zHost"),
+            "bound by building the router, before any request is served"
+        );
+
+        // The first request this surface ever answers is a misaddressed one.
+        let f = RoomFixture::new(Visibility::Open).await;
+        let first = list_doc(&f, &f.owner, |d| {
+            d.recipient = Some("did:key:zSomeOtherHost".into());
+        })
+        .await;
+        let (status, body) = post_raw(&app, &first).await;
+        assert_eq!(body["code"], "wrongRecipient", "got {status}: {body}");
+
+        // And a carrier that later binds a different identity is refused, not swapped in.
+        assert!(st.set_host_did("did:key:zImpostor").is_err());
+        assert!(served(st.clone(), Some("did:key:zImpostor")).is_err());
+        assert_eq!(st.host_did(), Some("did:key:zHost"));
     }
 
     /// A document whose proof verifies under a key its `issuer` does not control is
@@ -2708,6 +3169,81 @@ mod tests {
         )
         .await;
         assert!(refused.is_err());
+    }
+
+    /// `rooms/epoch/chain/0.3` (trust-tasks-tf #1477): the host keeps the prune request that
+    /// set the floor exactly as it received it — proof included — and serves it as
+    /// `epochFloorAuthority` beside the floor; a lower prune leaves the authority for the
+    /// floor in force; before any prune, neither is served.
+    #[tokio::test]
+    async fn the_host_serves_the_prune_that_set_the_floor_as_its_authority() {
+        let (_d, st) = state();
+        let app = router(st.clone());
+        let f = RoomFixture::new(Visibility::Open).await;
+        register(&app, &f).await;
+        for epoch in 2..=5u32 {
+            let (status, out) = call(
+                &app,
+                ROOMS_EPOCH_MINT_TYPE,
+                serde_json::json!({
+                    "roomId": f.room.room_id, "epoch": epoch, "presentation": f.as_owner(),
+                    "link": { "epoch": epoch, "wrapped": format!("d3JhcHBlZA{epoch}"), "nonce": "bm9uY2U" },
+                }),
+                &f.owner,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{out}");
+        }
+        let chain_v3 =
+            serde_json::json!({ "roomId": f.room.room_id, "presentation": f.as_owner() });
+        let chain_uri = "https://trusttasks.org/spec/rooms/epoch/chain/0.3";
+        let (_, out) = call(&app, chain_uri, chain_v3.clone(), &f.owner).await;
+        assert!(out.get("epochFloor").is_none(), "{out}");
+        assert!(out.get("epochFloorAuthority").is_none(), "{out}");
+
+        let prune = |before: u32| {
+            serde_json::json!({
+                "roomId": f.room.room_id, "beforeEpoch": before,
+                "presentation": f.as_owner(), "reason": "the agreed window",
+            })
+        };
+        let prune_uri = "https://trusttasks.org/spec/rooms/epoch/prune/0.2";
+        let (status, out) = call(&app, prune_uri, prune(4), &f.owner).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+
+        let (_, out) = call(&app, chain_uri, chain_v3.clone(), &f.owner).await;
+        assert_eq!(out["epochFloor"], 3, "{out}");
+        let authority = &out["epochFloorAuthority"];
+        assert_eq!(authority["type"], prune_uri, "{out}");
+        assert_eq!(authority["issuer"], f.owner.did.as_str());
+        assert_eq!(authority["payload"]["beforeEpoch"], 4);
+        assert!(
+            authority.get("proof").is_some(),
+            "kept whole, proof included"
+        );
+        // What a key holder does with it: the floor it establishes is the room's.
+        let claim = vti_rooms_dtg::floor::read_prune(authority, &f.room.room_id).unwrap();
+        assert_eq!(claim.floor, 3);
+
+        // A lower prune changes neither the floor nor its authority.
+        let (_, out) = call(&app, prune_uri, prune(2), &f.owner).await;
+        assert_eq!(out["epochFloor"], 3, "{out}");
+        let (_, out) = call(&app, chain_uri, chain_v3, &f.owner).await;
+        assert_eq!(
+            out["epochFloorAuthority"]["payload"]["beforeEpoch"], 4,
+            "{out}"
+        );
+
+        // 0.2 still serves the floor, and no authority — it has no member for one.
+        let (_, out) = call(
+            &app,
+            "https://trusttasks.org/spec/rooms/epoch/chain/0.2",
+            serde_json::json!({ "roomId": f.room.room_id, "presentation": f.as_owner() }),
+            &f.owner,
+        )
+        .await;
+        assert_eq!(out["epochFloor"], 3, "{out}");
+        assert!(out.get("epochFloorAuthority").is_none(), "{out}");
     }
 
     /// A room that does not chain refuses a rung, rather than storing one it said it would

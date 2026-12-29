@@ -95,6 +95,18 @@ pub const GUIDES: &[Guide] = &[
         source: "docs/03-vtc/badges.md",
         text: include_str!("../../docs/03-vtc/badges.md"),
     },
+    Guide {
+        topic: "events",
+        title: "Community events, meetings and scheduling polls",
+        source: "docs/03-vtc/events.md",
+        text: include_str!("../../docs/03-vtc/events.md"),
+    },
+    Guide {
+        topic: "booking",
+        title: "Booking pages",
+        source: "docs/03-vtc/booking.md",
+        text: include_str!("../../docs/03-vtc/booking.md"),
+    },
 ];
 
 /// The resource URI prefix every guide sits under.
@@ -366,7 +378,8 @@ pub const WORKFLOWS: &[Workflow] = &[
             Step {
                 task: "vtc/elections/show",
                 what: "Follow it: whether the ballot box has registered it, the schedule, the \
-                       tickets issued, and later the result. `vtc/elections/list` lists them.",
+                       tickets issued, whether the ballot box is answering (`ballotBox`), and \
+                       later the result. `vtc/elections/list` lists them.",
                 parks: None,
             },
             Step {

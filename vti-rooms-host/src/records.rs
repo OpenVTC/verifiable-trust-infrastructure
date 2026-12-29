@@ -42,6 +42,10 @@ pub const DEFAULT_RETENTION_DAYS: u32 = 90;
 const EPOCH_LIFETIME_DAYS_SECS: u64 =
     vti_rooms::lifecycle::DEFAULT_EPOCH_LIFETIME_DAYS as u64 * 24 * 60 * 60;
 
+/// Most rungs one `rooms/epoch/chain` answer carries: the schema's `limit`
+/// maximum (0.1 – 0.3), and what an absent `limit` gets.
+const MAX_CHAIN_LINKS: usize = 500;
+
 /// Register a room: `rooms/create/0.2`, which also records the room's record retention as
 /// given and echoes it, and `rooms/create/0.3` (`signal_delay` given), which also records and
 /// always echoes the signal delay.
@@ -668,6 +672,25 @@ pub(crate) async fn epoch_prune<P>(
         return refused(doc, refusal);
     }
 
+    // The room's authority for the floor this prune sets: the request itself, exactly as
+    // received (`rooms/epoch/chain/0.3`: a host keeps it for every prune and serves the one
+    // that set its current floor). Kept before the floor moves, so a floor a member's key
+    // holder can act on is never served without it; a floor raised with no document to keep
+    // forgets the earlier one, which names a lower floor than the room now holds.
+    let held_floor = room.epoch_floor.unwrap_or(0);
+    let sets = req.before_epoch.saturating_sub(1);
+    if sets > held_floor {
+        let kept = match ctx.received.as_deref() {
+            Some(received) => {
+                storage::keep_floor_authority(host.epoch_links(), &req.room_id, received).await
+            }
+            None => storage::forget_floor_authority(host.epoch_links(), &req.room_id).await,
+        };
+        if let Err(e) = kept {
+            return app_error_to_reject(doc, &e);
+        }
+    }
+
     let (pruned, earliest_rung, floor) = match storage::prune_chain_to_floor(
         host.rooms(),
         host.epoch_links(),
@@ -774,6 +797,26 @@ pub(crate) async fn epoch_chain<P>(
     ctx: &RoomCtx,
     req: &ChainBody,
 ) -> TrustTaskOutcome {
+    epoch_chain_at(doc, ctx, req, false).await
+}
+
+/// [`epoch_chain`] as `rooms/epoch/chain/0.3`: with the floor, the room's authority for it
+/// (`EpochFloorAuthority`) — the prune request that set it, as this host received it. A
+/// floor raised before this host kept prune requests is served without one.
+pub(crate) async fn epoch_chain_with_authority<P>(
+    doc: &TrustTask<P>,
+    ctx: &RoomCtx,
+    req: &ChainBody,
+) -> TrustTaskOutcome {
+    epoch_chain_at(doc, ctx, req, true).await
+}
+
+async fn epoch_chain_at<P>(
+    doc: &TrustTask<P>,
+    ctx: &RoomCtx,
+    req: &ChainBody,
+    with_authority: bool,
+) -> TrustTaskOutcome {
     let host = &ctx.host;
     let room = match storage::get_room(host.rooms(), &req.room_id).await {
         Ok(r) => r,
@@ -797,19 +840,22 @@ pub(crate) async fn epoch_chain<P>(
         return o;
     }
 
-    let mut links = match storage::servable_epoch_links(host.epoch_links(), &room).await {
+    // Highest epoch first: the chain is walked downwards, so a member reads it in the order
+    // they will use it. `fromEpoch` and `limit` are applied in the scan, so a read costs
+    // what it returns, not the chain's length (VTI-B149). An absent `limit` is the
+    // schema's maximum: the host MAY return fewer.
+    let limit = vti_common::pagination::clamp_limit(req.limit, MAX_CHAIN_LINKS, MAX_CHAIN_LINKS);
+    let links = match storage::servable_epoch_links_descending(
+        host.epoch_links(),
+        &room,
+        req.from_epoch,
+        limit,
+    )
+    .await
+    {
         Ok(l) => l,
         Err(e) => return app_error_to_reject(doc, &e),
     };
-    // Highest epoch first: the chain is walked downwards, so a member reads it in the order
-    // they will use it.
-    links.reverse();
-    if let Some(from) = req.from_epoch {
-        links.retain(|l| l.epoch <= from);
-    }
-    if let Some(limit) = req.limit {
-        links.truncate(limit as usize);
-    }
 
     ctx.audit(&room, &authorized, RoomOperation::ListRecords, None)
         .await;
@@ -817,9 +863,19 @@ pub(crate) async fn epoch_chain<P>(
         room_id: req.room_id.clone(),
         links,
     };
+    if !with_authority {
+        return render(
+            doc,
+            vti_rooms::record_tasks::epoch_chain_v2_response(response, &room),
+        );
+    }
+    let authority = match storage::floor_authority(host.epoch_links(), &room).await {
+        Ok(a) => a,
+        Err(e) => return app_error_to_reject(doc, &e),
+    };
     render(
         doc,
-        vti_rooms::record_tasks::epoch_chain_v2_response(response, &room),
+        vti_rooms::record_tasks::epoch_chain_v3_response(response, &room, authority),
     )
 }
 
@@ -1054,11 +1110,16 @@ pub(crate) async fn handle_curate_record(
                 tracing::error!(error = %e, room = %req.room_id, record = %curated.key,
                     "record retracted but its blobs were not released");
             }
-            ctx.audit(
+            host.audit(
                 &room,
                 &authorized,
-                RoomOperation::CurateRecord,
-                Some(&curated.key),
+                RoomAudit::Curation {
+                    record_key: &curated.key,
+                    status: curated.status,
+                    pinned: curated.pinned,
+                    version: curated.version,
+                    reason: req.reason.as_deref(),
+                },
             )
             .await;
             success_response(

@@ -29,8 +29,6 @@ use serde_json::Value as JsonValue;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
-use vti_common::seed_store::SeedStore;
-
 use crate::auth::AuthClaims;
 use crate::config::AppConfig;
 use crate::didcomm_bridge::DIDCommBridge;
@@ -74,8 +72,9 @@ pub async fn strip_all_passkey_vms(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     webvh_ks: &KeyspaceHandle,
+    plans_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
-    seed_store: &dyn SeedStore,
+    key_engine: &crate::keys::engine::KeyEngine,
     did_resolver: &DIDCacheClient,
     didcomm_bridge: &Arc<DIDCommBridge>,
     auth: &AuthClaims,
@@ -127,12 +126,13 @@ pub async fn strip_all_passkey_vms(
             imported_ks,
             contexts_ks,
             webvh_ks,
+            plans_ks,
             // Publishes; never compares a host's listing.
             webs_ks: None,
             // Publishing a service change never deletes a DID.
             delete_cascade: None,
             audit,
-            seed_store,
+            key_engine,
             did_resolver,
             didcomm_bridge,
             // No `AppState` here — this cleanup runs from a passkey

@@ -42,7 +42,7 @@ ARG CARGO_CHEF_VERSION=0.1.78
 # -----------------------------------------------------------------------------
 # Stage 1: toolchain + cargo-chef (shared base for planner and builder)
 # -----------------------------------------------------------------------------
-FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS chef
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS chef
 ARG CARGO_CHEF_VERSION
 RUN cargo install cargo-chef --locked --version ${CARGO_CHEF_VERSION}
 WORKDIR /build
@@ -107,7 +107,7 @@ RUN cargo build --release --locked --package vta-service \
 # -----------------------------------------------------------------------------
 # Stage 4: runtime
 # -----------------------------------------------------------------------------
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 # libdbus-1-3 is the runtime half of the libdbus-1-dev link above; wget backs
 # the HEALTHCHECK.

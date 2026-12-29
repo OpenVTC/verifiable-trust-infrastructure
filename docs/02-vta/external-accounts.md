@@ -56,12 +56,35 @@ redirect. The endpoint must be `https://` in both modes.
 
 The consumer (here the VTC) holds `external-auth-use` in the context — every
 role that holds `sign` derives it — and calls `external/credentials/issue`
-(0.1, or 0.3 for a batch).
+(0.1, or 0.3 – 0.5 for a batch).
 The credential comes back sealed to its own key-agreement key (the X25519
 derivation of a `did:key`, otherwise the first X25519 `keyAgreement` method of
 its DID document — with neither, the VTA refuses with `noKeyAgreement` before
 signing anything), inside a signed response. The consumer verifies that
 response's proof before opening the bundle: it is what anchors it.
+
+**`0.5` seals post-quantum to a key named in the request.** Its request adds a
+required `sealingKey`: a raw 1568-byte ML-KEM-1024 encapsulation key, `z` +
+base58btc, no multicodec prefix. The VTA checks it first — before the binding,
+so an unbound caller with a bad key learns only `sealingKeyInvalid` — decoding
+it to exactly 1568 bytes and running the FIPS 203 §7.2 modulus check; either
+failure is `external/credentials/issue:sealingKeyInvalid`. A caller whose DID
+document lists ML-DSA methods under `authentication` must sign the request with
+one of them (else `permissionDenied`); a `did:key` caller is not checked, and a
+document that cannot be resolved refuses. The answer is sealed transfer **v3**
+(ML-KEM-1024, HKDF-SHA384, AES-256-GCM) to that key alone — never to a key the
+caller's DID publishes, and `0.5` has no `noKeyAgreement`. `responseTooLarge`
+is computed for the v3 answer, after the key is checked, so a malformed key
+never spends the rate. `0.4` is still served and seals v2 to a published X-Wing
+key, else v1; `0.3` seals v1. VTI itself publishes no X-Wing key, since one
+derived from the X25519 key-agreement secret gave no post-quantum protection.
+
+The SDK and the VTC send `0.5` with a fresh key made for that request
+(`vta_sdk::client::IssueSealingKey`), its secret kept in memory only, built
+once so a retry carries the same key, and open the answer only as v3 with that
+key; a presign batch split into parts gives each part's request a key of its
+own. Of a VTA that does not serve `0.5` they ask `0.4` and then `0.3`, without
+`sealingKey`, and open the answer with their key-agreement key as before.
 
 For an `s3-static-presign` account, `external/credentials/issue/0.3` takes a
 **presign batch** instead of a scope: up to 64 operations on one object (and at

@@ -110,6 +110,8 @@ pub fn device_name_ext(display_name: &str) -> Value {
 /// closed schemas (`additionalProperties: false`) and the registry has no UV
 /// key member yet. A replacement is accepted on heartbeat only, which the
 /// device's transport key authenticates: no other caller can reach that row.
+/// Replacing an existing key also needs the current key's approval
+/// ([`EXT_UV_KEY_CHANGE`]).
 // TODO: replace with generated trust-tasks types once device/* carries a UV key.
 pub const EXT_UV_KEY: &str = "org.openvtc.uv-key";
 
@@ -119,8 +121,8 @@ pub const EXT_UV_KEY: &str = "org.openvtc.uv-key";
 ///
 /// - `{ "decision": <signed task-consent/decision/0.2 document> }` for
 ///   `hardwareKey`, `prfSealedKey` and `webauthn`;
-/// - `{ "decision": …, "pinProof": "<base64url HMAC>" }` for `vtaPin` (see
-///   [`uv_pin_grant_message`]);
+/// - `{ "decision": …, "pinProof": "<base64url Ed25519 signature>" }` for
+///   `vtaPin` (see [`uv_pin_grant_message`]);
 /// - `{ "remote": true }` for `remoteApprover`: the VTA asks the approver's
 ///   phone and answers `oobUvPending` until it has.
 ///
@@ -129,11 +131,65 @@ pub const EXT_UV_KEY: &str = "org.openvtc.uv-key";
 // carries a consent member.
 pub const EXT_UV_CONSENT: &str = "org.openvtc.uv-consent";
 
-/// Extension member of a `device/heartbeat` payload that authorises replacing a
-/// [`UvKeyMaterial::VtaPin`] UV key: `{ "pinProof": "<base64url HMAC>" }` over
-/// [`uv_pin_change_message`] of the new enrolment, made with the **current**
-/// PIN. Counted against the same guess limit as a sign-in approval.
+/// Extension member of a `device/heartbeat` payload that authorises replacing
+/// the device's current UV key. Required to replace a key of **any** kind
+/// (enrolling where there is none needs nothing); its value depends on the
+/// **current** key's kind:
+///
+/// - [`UvKeyMaterial::VtaPin`]: `{ "pinProof": "<base64url signature>" }` over
+///   [`UV_PIN_CHANGE_PREFIX`] and the new enrolment's digest, made with the
+///   current PIN. Counted against the same guess limit as a sign-in approval.
+/// - any other kind: `{ "decision": <signed task-consent/decision/0.2> }`
+///   approving the new enrolment: `payloadDigest` and `challenge` are the
+///   `DigestMultibase` of SHA-256 over [`UV_KEY_CHANGE_DOMAIN`], the DID of
+///   the device whose key changes (the heartbeat's sender), `|`, and the
+///   RFC 8785 (JCS) form of the new enrolment exactly as sent under
+///   [`EXT_UV_KEY`]. The device DID binds the approval to one device: two
+///   devices sharing one hardware UV key cannot have one decision replace
+///   both. It is signed as the current key approves a grant — by the
+///   `hardwareKey` / `prfSealedKey` itself; by the transport key carrying a
+///   user-verified assertion from the enrolled passkey for `webauthn`; by the
+///   enrolled approver's `did:key` for `remoteApprover` — and addressed to the
+///   VTA, with `issuedAt` within five minutes.
+///
+/// Without it the transport key alone — which a copied profile carries — could
+/// replace the second factor it is meant to be checked against.
 pub const EXT_UV_KEY_CHANGE: &str = "org.openvtc.uv-key-change";
+
+/// Domain prefix of the digest a [`EXT_UV_KEY_CHANGE`] `decision` approves, so
+/// that a decision made for a UV key change can never match one made for a
+/// grant. The full input is this, the changing device's DID, `|`, and the JCS
+/// form of the new enrolment ([`uv_key_change_digest_input`]).
+///
+/// `v2` added the device DID: under `v1` (the enrolment alone) a decision used
+/// on one device also authorised the same change on any other device sharing
+/// that UV key (SEC-4254, VTI #3059). A `v1` decision no longer verifies.
+pub const UV_KEY_CHANGE_DOMAIN: &str = "org.openvtc.uv-key-change/v2|";
+
+/// The bytes SHA-256 is taken over for the digest a change decision approves:
+/// [`UV_KEY_CHANGE_DOMAIN`] ‖ `device_did` ‖ `|` ‖ `new_enrolment_jcs`. A DID
+/// never contains `|`, so the split is unambiguous.
+#[must_use]
+pub fn uv_key_change_digest_input(device_did: &str, new_enrolment_jcs: &str) -> Vec<u8> {
+    let mut input = Vec::with_capacity(
+        UV_KEY_CHANGE_DOMAIN.len() + device_did.len() + 1 + new_enrolment_jcs.len(),
+    );
+    input.extend_from_slice(UV_KEY_CHANGE_DOMAIN.as_bytes());
+    input.extend_from_slice(device_did.as_bytes());
+    input.push(b'|');
+    input.extend_from_slice(new_enrolment_jcs.as_bytes());
+    input
+}
+
+/// The `ext` members that replace the current UV key with `enrolment`, carrying
+/// `decision` — the current key's approval (see [`EXT_UV_KEY_CHANGE`]).
+#[must_use]
+pub fn uv_key_change_ext(enrolment: &UvKeyEnrolment, decision: Value) -> Value {
+    serde_json::json!({
+        EXT_UV_KEY: enrolment,
+        EXT_UV_KEY_CHANGE: { "decision": decision },
+    })
+}
 
 /// Extension member of a `device/heartbeat` payload asking which DIDs this
 /// device may name as a [`UvKeyMaterial::RemoteApprover`]. Its value is `{}`;
@@ -141,21 +197,25 @@ pub const EXT_UV_KEY_CHANGE: &str = "org.openvtc.uv-key-change";
 /// `{ "approvers": [{ "did", "displayName"?, "formFactor"? }] }`.
 pub const EXT_UV_APPROVERS: &str = "org.openvtc.uv-approvers";
 
-/// Domain prefix of every message a `vtaPin` proof is an HMAC over.
-pub const UV_PIN_DOMAIN: &str = "org.openvtc.uv-pin/v1|";
+/// Domain prefix of every message a `vtaPin` proof signs.
+pub const UV_PIN_DOMAIN: &str = "org.openvtc.uv-pin/v2|";
 
-/// The message a `vtaPin` approval of grant digest `digest` is an HMAC-SHA256
-/// over, keyed by the PIN-derived key: `org.openvtc.uv-pin/v1|<digest>`.
+/// HKDF-SHA256 `info` that turns the PIN-derived key `K` into the Ed25519 seed
+/// a `vtaPin` proof is signed with (salt empty, 32 bytes out).
+pub const UV_PIN_SEED_INFO: &str = "org.openvtc.uv-pin/v2/ed25519";
+
+/// The message a `vtaPin` approval of grant digest `digest` is an Ed25519
+/// signature over, by the PIN's seed: `org.openvtc.uv-pin/v2|<digest>`.
 #[must_use]
 pub fn uv_pin_grant_message(digest: &str) -> String {
     format!("{UV_PIN_DOMAIN}{digest}")
 }
 
-/// Prefix of the message a PIN change proof is an HMAC-SHA256 over, keyed by
-/// the **current** PIN-derived key. The full message is this followed by the
+/// Prefix of the message a PIN change proof is an Ed25519 signature over, by
+/// the **current** PIN's seed. The full message is this followed by the
 /// lowercase hex SHA-256 of the RFC 8785 (JCS) form of the new uv-key
 /// enrolment, exactly as sent under [`EXT_UV_KEY`].
-pub const UV_PIN_CHANGE_PREFIX: &str = "org.openvtc.uv-pin/v1|change|";
+pub const UV_PIN_CHANGE_PREFIX: &str = "org.openvtc.uv-pin/v2|change|";
 
 /// Lowest PBKDF2 iteration count a `vtaPin` enrolment may name (OWASP's
 /// PBKDF2-HMAC-SHA256 floor).
@@ -234,8 +294,13 @@ pub enum UvKeyMaterial {
     },
     /// A PIN the **VTA** checks (the browser plugin, where no PRF passkey is
     /// usable). The browser derives `K = PBKDF2-HMAC-SHA256(NFC(pin), salt,
-    /// iterations, 32)` and enrols `verifier = K`; an approval carries
-    /// `HMAC-SHA256(K, uv_pin_grant_message(D))`. The VTA enforces a persisted,
+    /// iterations, 32)`, then the Ed25519 seed `HKDF-SHA256(K,
+    /// UV_PIN_SEED_INFO)`, and enrols its public key as `verifier`; an
+    /// approval carries the seed's signature over `uv_pin_grant_message(D)`.
+    /// The VTA holds only the public key, so a copy of the stored verifier
+    /// cannot make a proof (v1 stored `K` and checked an HMAC keyed by it,
+    /// which anyone reading the row could also compute); what it still allows
+    /// is offline guessing against the PBKDF2 cost. The VTA enforces a persisted,
     /// escalating guess limit, which is what makes a short PIN safe against a
     /// copied browser profile. Malware in the browser can capture the PIN, so
     /// it is recorded as its own kind: policy and the audit trail can tell it
@@ -246,8 +311,10 @@ pub enum UvKeyMaterial {
         salt: String,
         /// PBKDF2 iteration count.
         iterations: u32,
-        /// `K` itself, base64url, exactly 32 bytes. Password-equivalent: never
-        /// returned, audited or logged ([`PinVerifier`]'s `Debug` redacts it).
+        /// The Ed25519 public key of the PIN's seed, base64url, exactly 32
+        /// bytes. Not password-equivalent, but a PIN can be guessed against it
+        /// offline, so it is still never returned, audited or logged
+        /// ([`PinVerifier`]'s `Debug` redacts it).
         verifier: PinVerifier,
     },
     /// Approval on another of the member's devices — their phone — through
@@ -261,8 +328,9 @@ pub enum UvKeyMaterial {
     },
 }
 
-/// The `vtaPin` verifier (`K`). A newtype so that no `Debug` of a binding, an
-/// ACL entry or an enrolment can print it.
+/// The `vtaPin` verifier: the Ed25519 public key a PIN proof is checked with.
+/// A newtype so that no `Debug` of a binding, an ACL entry or an enrolment can
+/// print it — it is what an offline PIN guess is tested against.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PinVerifier(pub String);
@@ -315,6 +383,35 @@ fn is_p256_multikey(multibase_value: &str) -> bool {
     }
 }
 
+/// The public keys (multicodec-prefixed bytes) a DID carries in itself: a
+/// `did:key`, a `did:peer:0` (the same encoding), or the verification and
+/// authentication keys (`V`, `A` purposes) of a `did:peer:2`. Empty for any
+/// other DID, whose keys come from resolution.
+fn embedded_keys(did: &str) -> Vec<Vec<u8>> {
+    let did = did.split('#').next().unwrap_or(did);
+    let decode = |mb: &str| match multibase::decode(mb) {
+        Ok((multibase::Base::Base58Btc, bytes)) if bytes.len() > 2 => Some(bytes),
+        _ => None,
+    };
+    if let Some(mb) = did
+        .strip_prefix("did:key:")
+        .or_else(|| did.strip_prefix("did:peer:0"))
+    {
+        return decode(mb).into_iter().collect();
+    }
+    if let Some(rest) = did.strip_prefix("did:peer:2") {
+        return rest
+            .split('.')
+            .filter_map(|part| {
+                part.strip_prefix('V')
+                    .or_else(|| part.strip_prefix('A'))
+                    .and_then(decode)
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
 fn is_ed25519_multikey(multibase_value: &str) -> bool {
     match multibase::decode(multibase_value) {
         Ok((multibase::Base::Base58Btc, bytes)) => {
@@ -347,6 +444,44 @@ impl UvKeyEnrolment {
         }
         enrolment.validate()?;
         Ok(enrolment)
+    }
+
+    /// [`Self::validate`], and the rule that needs the enrolling device: a
+    /// `hardwareKey` or `prfSealedKey` UV key is a key of its own, never the
+    /// device's transport key `device_did`. A decision by the UV key carries
+    /// no other evidence (`vault/sign-trust-task/0.4` item 7a), so a UV key
+    /// that is the transport key would let anything holding the device key
+    /// approve without the person.
+    pub fn validate_for_device(&self, device_did: &str) -> Result<(), UvKeyError> {
+        self.validate()?;
+        if self.is_device_key(device_did) {
+            return Err(UvKeyError(
+                "a UV key must not be the device's own transport key; enrol a separate key \
+                 the platform uses only after user verification",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this is a `hardwareKey` or `prfSealedKey` UV key whose public
+    /// key is one the device's own DID `device_did` carries: compared as key
+    /// bytes, not DID strings, so a device whose DID is a `did:peer` cannot
+    /// enrol its own key under a `did:key`. A DID that carries no key in
+    /// itself (one resolved over the network) is compared as a string.
+    #[must_use]
+    pub fn is_device_key(&self, device_did: &str) -> bool {
+        let (UvKeyMaterial::HardwareKey { did } | UvKeyMaterial::PrfSealedKey { did }) = &self.key
+        else {
+            return false;
+        };
+        let bare = |d: &str| d.split('#').next().unwrap_or(d).to_string();
+        if bare(did) == bare(device_did) {
+            return true;
+        }
+        let Some(uv) = embedded_keys(did).into_iter().next() else {
+            return false;
+        };
+        embedded_keys(device_did).contains(&uv)
     }
 
     /// The structural rules: a key the VTA can verify, and for a raw hardware
@@ -413,7 +548,7 @@ impl UvKeyEnrolment {
                 }
             }
             UvKeyMaterial::RemoteApprover { approver } => {
-                let well_formed = approver.len() <= 2048
+                let well_formed = approver.len() <= crate::identifier::MAX_DID_LEN
                     && approver
                         .strip_prefix("did:")
                         .and_then(|rest| rest.split_once(':'))
@@ -533,6 +668,42 @@ pub struct DeviceSetWakeBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn uv(kind: &str, did: &str) -> UvKeyEnrolment {
+        serde_json::from_value(serde_json::json!({
+            "kind": kind, "did": did, "hardwareBacked": kind == "hardwareKey",
+            "biometricGated": true,
+        }))
+        .unwrap()
+    }
+
+    /// A UV key is compared with the device's DID by key bytes: the device's
+    /// own key under another DID method is refused as its UV key too.
+    #[test]
+    fn a_uv_key_that_is_the_devices_own_key_is_recognised_across_methods() {
+        let a = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        let b = "z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+        let x = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
+        for kind in ["hardwareKey", "prfSealedKey"] {
+            let key = uv(kind, &format!("did:key:{a}"));
+            for device in [
+                format!("did:key:{a}"),
+                format!("did:key:{a}#{a}"),
+                format!("did:peer:0{a}"),
+                format!("did:peer:2.E{x}.V{a}"),
+            ] {
+                assert!(key.is_device_key(&device), "{kind} {device}");
+                assert!(key.validate_for_device(&device).is_err(), "{kind} {device}");
+            }
+            for device in [
+                format!("did:key:{b}"),
+                format!("did:peer:2.E{x}.V{b}"),
+                "did:webvh:Qm:example.com".to_string(),
+            ] {
+                assert!(!key.is_device_key(&device), "{kind} {device}");
+            }
+        }
+    }
 
     /// The property the fold exists to make enforceable: an unset optional is
     /// absent, so a bare heartbeat is `{}` rather than a map of nulls.
@@ -769,8 +940,13 @@ mod tests {
 
     #[test]
     fn the_pin_messages_are_the_contracts() {
-        assert_eq!(uv_pin_grant_message("zAbc"), "org.openvtc.uv-pin/v1|zAbc");
-        assert_eq!(UV_PIN_CHANGE_PREFIX, "org.openvtc.uv-pin/v1|change|");
+        assert_eq!(uv_pin_grant_message("zAbc"), "org.openvtc.uv-pin/v2|zAbc");
+        assert_eq!(UV_PIN_CHANGE_PREFIX, "org.openvtc.uv-pin/v2|change|");
+        assert_eq!(UV_KEY_CHANGE_DOMAIN, "org.openvtc.uv-key-change/v2|");
+        assert_eq!(
+            uv_key_change_digest_input("did:key:zDev", "{}"),
+            b"org.openvtc.uv-key-change/v2|did:key:zDev|{}".to_vec()
+        );
     }
 
     #[test]

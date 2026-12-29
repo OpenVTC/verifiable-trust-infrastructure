@@ -21,19 +21,31 @@ use vta_cli_common::render::{DIM, GREEN, RED, RESET, bin_name};
 use vta_cli_common::secret_input::backup_password;
 use vta_cli_common::secure_file;
 use vta_sdk::protocols::backup_management::{MIN_BACKUP_PASSWORD_LEN, validate_backup_password};
+use vta_sdk::untrusted_text::sanitize_display;
 
 use crate::vtc::{self, Connected, VtcTarget};
 
 /// An operator error for a failed backup call.
 fn backup_error(vtc: &Connected, err: vtc_client::VtcError) -> Box<dyn std::error::Error> {
+    if let Some((code, message)) = vtc_client::git_ns::task_error(&err) {
+        return format!(
+            "the VTC refused the backup request ({}): {}",
+            sanitize_display(&code),
+            sanitize_display(&message)
+        )
+        .into();
+    }
     vtc::super_admin_call_error("VTC backup request", err, &vtc.client_did, bin_name()).into()
 }
 
 /// The environment variable a scheduled backup reads its password from.
 const PASSWORD_ENV: &str = "CNM_BACKUP_PASSWORD";
 
-fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
-    v.get(key).and_then(Value::as_str).unwrap_or("(none)")
+/// A string field of a backup envelope, made safe to print: the file may have
+/// come from someone else, so its text is untrusted (control characters and
+/// bidi overrides escaped, length bounded).
+fn str_field(v: &Value, key: &str) -> String {
+    sanitize_display(v.get(key).and_then(Value::as_str).unwrap_or("(none)"))
 }
 
 pub(crate) async fn cmd_export(
@@ -71,7 +83,10 @@ pub(crate) async fn cmd_export(
     secure_file::write_secret_export(&path, json_str.as_bytes(), force)?;
 
     println!("{GREEN}✓{RESET} Backup saved to {}", path.display());
-    println!("  Source DID:     {}", source_did.unwrap_or("(none)"));
+    println!(
+        "  Source DID:     {}",
+        sanitize_display(source_did.unwrap_or("(none)"))
+    );
     println!(
         "  Includes audit: {}",
         envelope
@@ -117,16 +132,30 @@ pub(crate) async fn cmd_import(
     let password = backup_password(password_file, PASSWORD_ENV, false, MIN_BACKUP_PASSWORD_LEN)?;
     validate_backup_password(&password)?;
 
+    let (_, key) = crate::git::signing_key(keyring_key)?;
     let vtc = vtc::connect_end_to_end(keyring_key, target).await?;
     // The session is closed on every path out, success or not.
-    let outcome = import_over(&vtc, &envelope, &password, preview_only, yes).await;
+    let step_up = StepUp {
+        base: &target.base,
+        key: &key,
+    };
+    let outcome = import_over(&vtc, &step_up, &envelope, &password, preview_only, yes).await;
     vtc.client.shutdown().await;
     outcome
 }
 
-/// The preview, the confirmation and the import, over an open session.
+/// What a restore's step-up is answered with.
+struct StepUp<'a> {
+    /// The VTC's API base, whose origin serves the step-up page.
+    base: &'a str,
+    key: &'a vtc_client::HolderKey,
+}
+
+/// The preview, the confirmation and the import, over an open session: one
+/// upload, since the step-up the restore needs is bound to it.
 async fn import_over(
     vtc: &Connected,
+    step_up: &StepUp<'_>,
     envelope: &Value,
     password: &str,
     preview_only: bool,
@@ -134,9 +163,14 @@ async fn import_over(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Preview first (confirm=false) — no mutation, just row counts.
     println!("Validating backup...");
+    let bundle = vtc
+        .client
+        .upload_backup(envelope)
+        .await
+        .map_err(|e| backup_error(vtc, e))?;
     let preview = vtc
         .client
-        .import_backup(envelope, password, false)
+        .finalize_backup_import(&bundle, password, false)
         .await
         .map_err(|e| backup_error(vtc, e))?;
     print_counts(&preview);
@@ -159,17 +193,17 @@ async fn import_over(
     }
 
     println!("Importing...");
-    let result = vtc
-        .client
-        .import_backup(envelope, password, true)
-        .await
-        .map_err(|e| backup_error(vtc, e))?;
+    let Some(result) = commit(vtc, step_up, &bundle, password).await? else {
+        return Ok(());
+    };
     println!(
         "{GREEN}✓{RESET} {}",
-        result
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("Import complete")
+        sanitize_display(
+            result
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Import complete")
+        )
     );
     if result.get("status").and_then(Value::as_str) == Some("committed") {
         println!("  Restart the VTC daemon to serve the restored identity.");
@@ -178,19 +212,76 @@ async fn import_over(
     Ok(())
 }
 
+/// Restore the uploaded `bundle`, answering the step-up the VTC binds to it.
+/// `None` when the restore now waits for other administrators' approval.
+async fn commit(
+    vtc: &Connected,
+    step_up: &StepUp<'_>,
+    bundle: &str,
+    password: &str,
+) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+    use vtc_client::VtcError;
+    use vtc_client::git_ns::step_up_request;
+    for _ in 0..4 {
+        let err = match vtc
+            .client
+            .finalize_backup_import(bundle, password, true)
+            .await
+        {
+            Ok(result) => return Ok(Some(result)),
+            Err(e) => e,
+        };
+        if let VtcError::Parked { action_id, message } = &err {
+            println!(
+                "{}\n  Nothing more to send: the restore runs when the approvals land. Follow it \
+                 with `{bin} actions show {id}`, or withdraw it with `{bin} actions cancel {id}`.",
+                sanitize_display(message),
+                bin = bin_name(),
+                id = sanitize_display(action_id)
+            );
+            return Ok(None);
+        }
+        let Some(request) = step_up_request(&err) else {
+            return Err(backup_error(vtc, err));
+        };
+        crate::git::ask_step_up(&vtc.client, step_up.base, &request, step_up.key).await?;
+    }
+    Err("the step-up was not completed; nothing was changed".into())
+}
+
+/// The most keyspaces [`print_counts`] lists. The VTC has a few dozen; a reply
+/// naming more is not one to scroll through.
+const MAX_COUNT_LINES: usize = 64;
+
 /// Print the per-keyspace row counts from an import preview/result.
 fn print_counts(result: &Value) {
-    let Some(counts) = result.get("counts").and_then(Value::as_object) else {
-        return;
-    };
-    if counts.is_empty() {
+    let lines = count_lines(result);
+    if lines.is_empty() {
         return;
     }
     println!();
     println!("  Rows by keyspace:");
-    for (ks, n) in counts {
-        println!("    {ks}: {}", n.as_u64().unwrap_or(0));
+    for line in lines {
+        println!("{line}");
     }
+}
+
+/// The lines [`print_counts`] prints. The counts come from the VTC's reply, so
+/// keyspace names are sanitised and the list is capped at
+/// [`MAX_COUNT_LINES`].
+fn count_lines(result: &Value) -> Vec<String> {
+    let Some(counts) = result.get("counts").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut lines: Vec<String> = counts
+        .iter()
+        .take(MAX_COUNT_LINES)
+        .map(|(ks, n)| format!("    {}: {}", sanitize_display(ks), n.as_u64().unwrap_or(0)))
+        .collect();
+    if counts.len() > MAX_COUNT_LINES {
+        lines.push(format!("    … and {} more", counts.len() - MAX_COUNT_LINES));
+    }
+    lines
 }
 
 /// A filename-safe stamp derived from the envelope's `created_at` (the
@@ -233,5 +324,28 @@ mod tests {
         // Must not panic on a result without counts or with an empty map.
         print_counts(&json!({ "status": "imported" }));
         print_counts(&json!({ "counts": {} }));
+    }
+
+    /// VTI-B012: a backup file or a VTC reply cannot drive the terminal.
+    #[test]
+    fn envelope_fields_and_counts_are_sanitised_before_printing() {
+        let env = json!({ "sourceDid": "did:web:x\u{1b}]0;pwned\u{7}\u{202e}" });
+        let shown = str_field(&env, "sourceDid");
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(!shown.contains('\u{202e}'), "{shown:?}");
+
+        let lines = count_lines(&json!({ "counts": { "ks\u{1b}[2J": 3 } }));
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].chars().any(char::is_control), "{lines:?}");
+    }
+
+    #[test]
+    fn count_lines_are_capped() {
+        let counts: serde_json::Map<String, Value> = (0..MAX_COUNT_LINES + 5)
+            .map(|i| (format!("ks{i:03}"), json!(1)))
+            .collect();
+        let lines = count_lines(&json!({ "counts": counts }));
+        assert_eq!(lines.len(), MAX_COUNT_LINES + 1);
+        assert!(lines.last().unwrap().contains("5 more"), "{lines:?}");
     }
 }

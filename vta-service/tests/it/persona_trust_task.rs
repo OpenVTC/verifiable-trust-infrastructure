@@ -42,7 +42,7 @@ const FACET_PUT: &str = "https://trusttasks.org/spec/persona/facet/put/1.0";
 const ATTR_DELETE: &str = "https://trusttasks.org/spec/persona/attribute/delete/1.0";
 const ATTR_PURGE_VERSION: &str = "https://trusttasks.org/spec/persona/attribute/purge-version/1.0";
 const ATTR_PROMOTE: &str = "https://trusttasks.org/spec/persona/attribute/promote/1.1";
-const PROFILE_COMPOSE: &str = "https://trusttasks.org/spec/persona/profile/compose/1.1";
+const PROFILE_COMPOSE: &str = "https://trusttasks.org/spec/persona/profile/compose/1.2";
 const PROFILE_RETIRE: &str = "https://trusttasks.org/spec/persona/profile/retire/1.0";
 const PROFILE_REINSTATE: &str = "https://trusttasks.org/spec/persona/profile/reinstate/1.0";
 const PROFILE_USAGE: &str = "https://trusttasks.org/spec/persona/profile/usage/1.0";
@@ -51,24 +51,29 @@ const PROFILE_PUT: &str = "https://trusttasks.org/spec/persona/profile/put/1.1";
 const PROFILE_GET: &str = "https://trusttasks.org/spec/persona/profile/get/1.0";
 const PROFILE_LIST: &str = "https://trusttasks.org/spec/persona/profile/list/1.0";
 const PROFILE_DELETE: &str = "https://trusttasks.org/spec/persona/profile/delete/1.0";
-const BINDING_SET: &str = "https://trusttasks.org/spec/persona/binding/set/1.0";
-const BINDING_GET: &str = "https://trusttasks.org/spec/persona/binding/get/1.0";
+const BINDING_SET: &str = "https://trusttasks.org/spec/persona/binding/set/1.1";
+const BINDING_GET: &str = "https://trusttasks.org/spec/persona/binding/get/1.1";
 const BINDING_LIST: &str = "https://trusttasks.org/spec/persona/binding/list/1.0";
 const CORRELATION: &str = "https://trusttasks.org/spec/persona/correlation/analyze/1.2";
 const RENDERERS: &str = "https://trusttasks.org/spec/persona/renderers/list/1.0";
 const CLAIM_TYPES: &str = "https://trusttasks.org/spec/persona/claim-types/list/1.0";
-const DISCLOSURE_HISTORY: &str = "https://trusttasks.org/spec/persona/disclosure/history/1.0";
-const PREVIEW: &str = "https://trusttasks.org/spec/persona/disclosure/preview/1.0";
+const DISCLOSURE_HISTORY: &str = "https://trusttasks.org/spec/persona/disclosure/history/1.1";
+const PREVIEW: &str = "https://trusttasks.org/spec/persona/disclosure/preview/1.1";
 const PRESENT: &str = "https://trusttasks.org/spec/persona/disclosure/present/1.0";
 const LOCAL_PROFILE_PUT: &str = "https://trusttasks.org/spec/persona/local/profile/put/1.1";
 const LOCAL_PROFILE_GET: &str = "https://trusttasks.org/spec/persona/local/profile/get/1.0";
 const LOCAL_PROFILE_LIST: &str = "https://trusttasks.org/spec/persona/local/profile/list/1.0";
 const LOCAL_PROFILE_DELETE: &str = "https://trusttasks.org/spec/persona/local/profile/delete/1.0";
-const LOCAL_BINDING_SET: &str = "https://trusttasks.org/spec/persona/local/binding/set/1.0";
-const CONTACT_PUT: &str = "https://trusttasks.org/spec/persona/contact/put/1.2";
+const LOCAL_BINDING_SET: &str = "https://trusttasks.org/spec/persona/local/binding/set/1.1";
+const CONTACT_PUT: &str = "https://trusttasks.org/spec/persona/contact/put/1.3";
 const CONTACT_GET: &str = "https://trusttasks.org/spec/persona/contact/get/1.1";
 const CONTACT_LIST: &str = "https://trusttasks.org/spec/persona/contact/list/1.1";
 const CONTACT_DELETE: &str = "https://trusttasks.org/spec/persona/contact/delete/1.0";
+// The predecessors trust-tasks-tf #1552 widened, still served: a DID member
+// of at most 2,048 characters where the versions above admit 4,096.
+const BINDING_SET_1_0: &str = "https://trusttasks.org/spec/persona/binding/set/1.0";
+const BINDING_GET_1_0: &str = "https://trusttasks.org/spec/persona/binding/get/1.0";
+const CONTACT_PUT_1_2: &str = "https://trusttasks.org/spec/persona/contact/put/1.2";
 
 const CTX: &str = "ctx-persona-e2e";
 
@@ -111,6 +116,7 @@ async fn authed(ctx: &TestAppContext, tag: &str, role: &str, allowed_contexts: &
     store_session(&ctx.sessions_ks, &session).await.unwrap();
 
     let contexts: Vec<String> = allowed_contexts.iter().map(|s| s.to_string()).collect();
+    ctx.set_acl_authority(&did, role, contexts.clone()).await;
     let claims = ctx
         .jwt_keys
         .new_claims(did, session_id, role.to_string(), contexts, 900, false);
@@ -151,6 +157,7 @@ async fn authed_other(ctx: &TestAppContext, tag: &str, allowed_contexts: &[&str]
     };
     store_session(&ctx.sessions_ks, &session).await.unwrap();
     let contexts: Vec<String> = allowed_contexts.iter().map(|s| s.to_string()).collect();
+    ctx.set_acl_authority(&did, "admin", contexts.clone()).await;
     let claims =
         ctx.jwt_keys
             .new_claims(did, session_id, "admin".to_string(), contexts, 900, false);
@@ -167,7 +174,7 @@ async fn post_as_other(
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("tt-{}", uuid::Uuid::new_v4()),
         "type": uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": vta_service::test_support::did_for_seed(OTHER_SEED).0,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": payload,
@@ -239,16 +246,30 @@ async fn post_to(
     uri: &str,
     payload: Value,
 ) -> (StatusCode, Value) {
+    post_to_for(router, token, recipient, uri, "assertionMethod", payload).await
+}
+
+/// As [`post_to`], with the holder's proof made for `purpose` — what a
+/// document whose version fixes the relationship (approve-response/0.8:
+/// `authentication`, VTI-KEY-089) needs.
+async fn post_to_for(
+    router: &axum::Router,
+    token: &str,
+    recipient: &str,
+    uri: &str,
+    purpose: &str,
+    payload: Value,
+) -> (StatusCode, Value) {
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("tt-{}", uuid::Uuid::new_v4()),
         "type": uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": holder_did(),
         "recipient": recipient,
         "payload": payload,
     }))
     .expect("envelope deserialises");
-    vta_service::test_support::sign_as(7, &mut typed);
+    vta_service::test_support::sign_as_for(7, purpose, &mut typed);
     let doc = serde_json::to_value(&typed).expect("envelope serialises");
 
     let req = Request::builder()
@@ -1377,7 +1398,7 @@ fn audit_row(raw: &[u8]) -> Option<vta_sdk::protocols::audit_management::list::A
         };
         return Some(vta_sdk::protocols::audit_management::list::AuditLogEntry {
             id: env.event_id.to_string(),
-            timestamp: u64::try_from(env.timestamp.timestamp()).unwrap_or(0),
+            timestamp: u64::try_from(affinidi_time::unix_seconds(env.timestamp)).unwrap_or(0),
             action: op.action.clone(),
             actor: env.actor_did_plain.clone().unwrap_or_default(),
             resource: op.resource.clone().or_else(|| env.target_did_plain.clone()),
@@ -1892,6 +1913,23 @@ async fn a_correlation_finding_names_where_the_shared_value_went() {
 // ---------------------------------------------------------------------------
 
 const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
+const APPROVE_RESPONSE_0_8: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.8";
+
+/// The approve-response versions a `stepUpRequired` refusal names in its
+/// `details.expects`, in order.
+fn expected_versions(body: &Value) -> Vec<String> {
+    payload_of(body)["details"]["expects"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the refusal names no expects: {body}"))
+        .iter()
+        .map(|e| {
+            e["typeUri"]
+                .as_str()
+                .unwrap_or_else(|| panic!("an expects entry names no typeUri: {body}"))
+                .to_string()
+        })
+        .collect()
+}
 
 /// Build the face, bind it, preview it, and return `(scoped token, previewId)`.
 ///
@@ -2050,6 +2088,15 @@ async fn a_step_up_claim_needs_an_approval_bound_to_that_preview() {
         "the approve request carries the card number to a second device: {approve_request:#}"
     );
 
+    // The refusal names both answers it takes (approve-response/0.8 consumer
+    // item 6a, VTI-KEY-089): 0.8 so a wallet that signs only for
+    // `authentication` can answer, 0.7 beside it for one that speaks only 0.7.
+    assert_eq!(
+        expected_versions(&body),
+        [APPROVE_RESPONSE, APPROVE_RESPONSE_0_8],
+        "the refusal does not name both approve-response versions it accepts: {body}"
+    );
+
     // 3. The same preview, refused again the same way — it was not consumed.
     let (status, body) = post_to(
         &router,
@@ -2095,6 +2142,95 @@ async fn a_step_up_claim_needs_an_approval_bound_to_that_preview() {
     assert!(
         !refused(status, &body),
         "the approval did not authorise the disclosure it was taken for: {status} {body}"
+    );
+}
+
+/// A holder whose key signs only for `authentication` answers the disclosure
+/// step-up with approve-response/0.8, and the disclosure completes
+/// (VTI-KEY-089; approve-response/0.8 consumer item 6a).
+///
+/// The refusal names 0.8, so a wallet at key level 2 or 3 answers it; the
+/// answer is checked under `authentication`, so the same 0.8 document signed
+/// for `assertionMethod` is refused — and that refusal must not spend the
+/// challenge (consumer item 1a), or the holder's real answer would find nothing.
+#[tokio::test]
+async fn a_disclosure_step_up_is_answered_with_0_8_under_authentication() {
+    let (router, ctx) = build_provisionable_test_app().await;
+    let (scoped, preview_id) =
+        preview_a_face_holding(&router, &ctx, "gated08", "payment.card", "4242424242424242").await;
+
+    let (status, body) = post_to(
+        &router,
+        &scoped,
+        &ctx.vta_did,
+        PRESENT,
+        json!({ "contextId": CTX, "previewId": preview_id }),
+    )
+    .await;
+    assert!(refused(status, &body), "{status} {body}");
+    assert_eq!(
+        payload_of(&body)["code"],
+        "persona/disclosure/present:stepUpRequired",
+        "{body}"
+    );
+    assert!(
+        expected_versions(&body)
+            .iter()
+            .any(|v| v == APPROVE_RESPONSE_0_8),
+        "the refusal does not name approve-response/0.8, so a wallet that signs only \
+         for `authentication` has no answer it can make: {body}"
+    );
+    let approve_request = payload_of(&body)["details"]["approveRequest"].clone();
+    let answer = json!({
+        "subject": holder_did(),
+        "sessionId": approve_request["payload"]["sessionId"],
+        "challenge": approve_request["payload"]["challenge"],
+        "decision": "approved",
+        "grantedAcr": "aal2",
+    });
+
+    // 0.8 made for `assertionMethod` is 0.7's check, not 0.8's: refused.
+    let (status, body) = post_to_for(
+        &router,
+        &scoped,
+        &ctx.vta_did,
+        APPROVE_RESPONSE_0_8,
+        "assertionMethod",
+        answer.clone(),
+    )
+    .await;
+    assert!(
+        refused(status, &body),
+        "an approve-response/0.8 signed for assertionMethod was accepted: {status} {body}"
+    );
+
+    // 0.8 made for `authentication` is accepted, on the challenge the refused
+    // document did not spend.
+    let (status, body) = post_to_for(
+        &router,
+        &scoped,
+        &ctx.vta_did,
+        APPROVE_RESPONSE_0_8,
+        "authentication",
+        answer,
+    )
+    .await;
+    assert!(
+        !refused(status, &body),
+        "approve-response/0.8 under authentication: {status} {body}"
+    );
+
+    let (status, body) = post_to(
+        &router,
+        &scoped,
+        &ctx.vta_did,
+        PRESENT,
+        json!({ "contextId": CTX, "previewId": preview_id }),
+    )
+    .await;
+    assert!(
+        !refused(status, &body),
+        "a 0.8 approval did not authorise the disclosure it was taken for: {status} {body}"
     );
 }
 
@@ -2900,7 +3036,7 @@ async fn a_name_change_is_answerable_end_to_end() {
                 "disclosure/history: {status} {body}"
             );
             let payload = payload_of(&body).clone();
-            serde_json::from_value::<vti_specs::persona::disclosure::history::v1_0::Response>(
+            serde_json::from_value::<vti_specs::persona::disclosure::history::v1_1::Response>(
                 payload.clone(),
             )
             .unwrap_or_else(|e| panic!("does not match the published schema: {e}\n{payload:#}"));
@@ -3274,7 +3410,7 @@ async fn a_face_composed_in_a_context_stays_there_until_promoted() {
     .await;
     assert!(!refused(status, &body), "compose: {status} {body}");
     let out = payload_of(&body).clone();
-    serde_json::from_value::<compose::v1_1::Response>(out.clone())
+    serde_json::from_value::<compose::v1_2::Response>(out.clone())
         .unwrap_or_else(|e| panic!("does not match the published schema: {e}\n{out:#}"));
     assert_eq!(out["scope"], "local");
     assert!(out.get("pooled").is_none(), "{out}");
@@ -3447,7 +3583,9 @@ async fn a_face_is_retired_kept_and_reinstated_and_a_binding_can_end_on_its_own(
     let face = payload_of(&body)["profileId"].as_str().unwrap().to_string();
 
     // `until` in the past, or on a cleared binding, is refused with its code.
-    let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let past =
+        vta_sdk::tt_time::rfc3339_offset(affinidi_time::now() - std::time::Duration::from_hours(1))
+            .unwrap();
     let (status, body) = post(
         &router,
         &holder,
@@ -3462,8 +3600,9 @@ async fn a_face_is_retired_kept_and_reinstated_and_a_binding_can_end_on_its_own(
     );
 
     // A future `until` is kept and read back.
-    let later = (chrono::Utc::now() + chrono::Duration::days(2))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let later = vta_sdk::tt_time::stamp_secs(
+        affinidi_time::now() + std::time::Duration::from_secs(86_400 * 2),
+    );
     let (status, body) = post(
         &router,
         &holder,
@@ -3484,8 +3623,8 @@ async fn a_face_is_retired_kept_and_reinstated_and_a_binding_can_end_on_its_own(
         .unwrap_or_default()
         .to_string();
     assert_eq!(
-        chrono::DateTime::parse_from_rfc3339(&until).unwrap(),
-        chrono::DateTime::parse_from_rfc3339(&later).unwrap(),
+        affinidi_time::parse_rfc3339(&until).unwrap(),
+        affinidi_time::parse_rfc3339(&later).unwrap(),
         "{body}"
     );
 
@@ -3592,8 +3731,9 @@ async fn a_face_goes_only_where_its_reach_allows_and_its_timeline_says_what_it_d
     let holder = authed_holder(&ctx, "reach", &[]).await;
     let persona = "did:key:z6MkReachPersona";
 
-    let later = (chrono::Utc::now() + chrono::Duration::days(2))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let later = vta_sdk::tt_time::stamp_secs(
+        affinidi_time::now() + std::time::Duration::from_secs(86_400 * 2),
+    );
     let (status, body) = post(
         &router,
         &holder,
@@ -4683,4 +4823,138 @@ async fn the_contact_annotation_tasks_refuse_what_they_declare() {
         payload_of(&body)["details"]["limit"],
         vta_persona::MAX_LISTS
     );
+}
+
+// ---------------------------------------------------------------------------
+// Post-quantum persona DIDs (trust-tasks-tf #1552)
+// ---------------------------------------------------------------------------
+
+/// An ML-DSA-87 `did:key`: some 3,500 characters, over the 2,048 the first
+/// persona versions admit and within the 4,096 their successors do.
+fn ml_dsa_87_did_key() -> String {
+    use vta_signing::Signer as _;
+    let did =
+        vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[11; 32])
+            .expect("ML-DSA-87 key from seed")
+            .public_key()
+            .to_did_key();
+    assert!(
+        (2_049..=4_096).contains(&did.len()),
+        "the fixture must sit between the two bounds, it is {} characters",
+        did.len()
+    );
+    did
+}
+
+/// `binding/set/1.1` binds a post-quantum persona DID; `1.0` refuses the same
+/// request, binds nothing, and `binding/get/1.0` will not even ask about it.
+#[tokio::test]
+async fn an_ml_dsa_persona_did_binds_at_1_1_and_is_refused_at_1_0() {
+    let (router, ctx) = build_test_app().await;
+    let holder = authed_holder(&ctx, "pq-binding", &[]).await;
+    let persona = ml_dsa_87_did_key();
+
+    let attr = put_attribute(&router, &holder, "name.display", "Ada").await;
+    let (status, body) = post(
+        &router,
+        &holder,
+        PROFILE_PUT,
+        json!({ "name": "pq", "entries": [{ "ref": attr }] }),
+    )
+    .await;
+    assert!(!refused(status, &body), "profile/put: {status} {body}");
+    let profile = payload_of(&body)["profileId"]
+        .as_str()
+        .expect("profileId")
+        .to_string();
+    let set = json!({ "contextId": CTX, "personaDid": persona, "profileId": profile });
+
+    let (status, body) = post(&router, &holder, BINDING_SET_1_0, set.clone()).await;
+    assert!(
+        refused(status, &body),
+        "binding/set/1.0 must refuse a DID over 2,048 characters: {status} {body}"
+    );
+    let (status, body) = post(
+        &router,
+        &holder,
+        BINDING_GET,
+        json!({ "contextId": CTX, "personaDid": persona }),
+    )
+    .await;
+    assert!(!refused(status, &body), "binding/get/1.1: {status} {body}");
+    assert_eq!(
+        payload_of(&body)["bound"],
+        false,
+        "the refused 1.0 request bound something: {body}"
+    );
+
+    let (status, body) = post(&router, &holder, BINDING_SET, set).await;
+    assert!(!refused(status, &body), "binding/set/1.1: {status} {body}");
+    let (status, body) = post(
+        &router,
+        &holder,
+        BINDING_GET,
+        json!({ "contextId": CTX, "personaDid": persona }),
+    )
+    .await;
+    assert!(!refused(status, &body), "binding/get/1.1: {status} {body}");
+    assert_eq!(payload_of(&body)["bound"], true, "{body}");
+    assert_eq!(payload_of(&body)["personaDid"], persona.as_str());
+
+    // 1.0's answer could not carry this DID, so 1.0 is not asked about it.
+    let (status, body) = post(
+        &router,
+        &holder,
+        BINDING_GET_1_0,
+        json!({ "contextId": CTX, "personaDid": persona }),
+    )
+    .await;
+    assert!(
+        refused(status, &body),
+        "binding/get/1.0 must refuse a DID over 2,048 characters: {status} {body}"
+    );
+}
+
+/// `contact/put/1.3` records a peer whose DID is post-quantum; `1.2` refuses it.
+#[tokio::test]
+async fn an_ml_dsa_subject_did_is_a_contact_at_1_3_and_refused_at_1_2() {
+    let (router, ctx) = build_test_app().await;
+    let scoped = authed(&ctx, "pq-contact", "admin", &[CTX]).await;
+    let put = json!({
+        "contextId": CTX,
+        "subjectDid": ml_dsa_87_did_key(),
+        "knownByPersona": "did:key:z6MkPersonaKnows",
+        "document": {
+            "claims": [
+                { "type": "name.display", "value": "Grace", "valueType": "string" }
+            ]
+        },
+    });
+
+    let (status, body) = post(&router, &scoped, CONTACT_PUT_1_2, put.clone()).await;
+    assert!(
+        refused(status, &body),
+        "contact/put/1.2 must refuse a subjectDid over 2,048 characters: {status} {body}"
+    );
+
+    let (status, body) = post(&router, &scoped, CONTACT_PUT, put).await;
+    assert!(!refused(status, &body), "contact/put/1.3: {status} {body}");
+    let contact_id = payload_of(&body)["contactId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no contactId in {body}"))
+        .to_string();
+    assert_eq!(
+        payload_of(&body)["wasCreated"],
+        true,
+        "the refused 1.2 request created the contact: {body}"
+    );
+
+    let (status, body) = post(
+        &router,
+        &scoped,
+        CONTACT_GET,
+        json!({ "contextId": CTX, "contactId": contact_id }),
+    )
+    .await;
+    assert!(!refused(status, &body), "contact/get: {status} {body}");
 }

@@ -29,6 +29,8 @@ use vti_specs::rooms::records::prune::v0_2 as records_prune;
 use vti_specs::rooms::records::put::v0_3 as put_v3;
 #[allow(deprecated)] // asked of a host that predates put/0.5
 use vti_specs::rooms::records::put::v0_4 as put_v4;
+#[allow(deprecated)]
+// 0.6 changes no member, only the document size a host must accept; hosts serve 0.5
 use vti_specs::rooms::records::put::v0_5 as put_v5;
 use vti_specs::rooms::records::retention::set::v0_1 as retention_set;
 use vti_specs::rooms::signal_delay::set::v0_1 as signal_delay_set;
@@ -45,6 +47,7 @@ pub use get_v2::Response as GetRecordV2Response;
 #[allow(deprecated)]
 // the members every put version answers; kept as this client's return type
 pub use put_v3::Response as PutRecordV3Response;
+#[allow(deprecated)] // 0.6's response is 0.5's; hosts serve 0.5
 pub use put_v5::Response as PutRecordResponseV5;
 pub use records_prune::Response as PruneRecordsResponse;
 pub use retention_set::Response as RetentionSetResponse;
@@ -133,7 +136,7 @@ fn check_target(url: &str, got: &str, method: &str) -> Result<(), VtcError> {
 /// signature covers, so storage refuses any other bytes). The URL is never logged.
 pub async fn put_part(target: &WriteTarget, part: &[u8]) -> Result<(), VtcError> {
     check_target(&target.url, &target.method.to_string(), "PUT")?;
-    let mut req = storage_client()?.put(&target.url);
+    let mut req = storage_client()?.put(target.url.as_str());
     for (name, value) in target.headers.iter().flatten() {
         req = req.header(name.as_str(), value.as_str());
     }
@@ -162,7 +165,7 @@ pub async fn get_range(
     if range.end <= range.start {
         return Ok(Vec::new());
     }
-    let mut req = storage_client()?.get(&target.url);
+    let mut req = storage_client()?.get(target.url.as_str());
     for (name, value) in target.headers.iter().flatten() {
         req = req.header(name.as_str(), value.as_str());
     }

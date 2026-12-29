@@ -2,6 +2,509 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.74.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.73.0...vta-backup-v0.74.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
+## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.72.0...vta-backup-v0.73.0) — 2026-12-27
+
+
+### Added
+
+- **vta-service**: Services — service-owner, reach, sub-service delegations, context-messaging-release (VTI-CTX-039 – 042, 044, 045) ([#3509](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3509))
+
+* feat(vta-service): context-messaging-release releases a context DID's messaging keys alone (VTI-CTX-044)
+
+  Adds the additive capability `context-messaging-release` (spec #227,
+  VTI-CTX-044): through `vta/contexts/secrets` 2.0, the private keys the
+  key-role record gives the `messaging` role and whose only relationship is
+  `keyAgreement` — never a key that signs, never the update authority.
+
+  - Bound exactly as `context-secrets-release` (VTI-CTX-031 via VTI-CTX-044):
+    `RELEASE_CAPABILITIES` drives the one-context scope check, the change
+    authority, the hand-off exclusion, the holder-of-record lifecycle and the
+    backup restore check for both.
+  - Every other key is left out before any refusal reads it, so a DID with no
+    messaging key (a level-1 identity) is answered with an empty `secrets`
+    array, never `failedPrecondition` (VTI-CTX-044 item 2).
+  - Precedence `key-export`, then `context-secrets-release`, then this
+    (VTI-CTX-044 item 4); audit rows name the authority relied on.
+  - Reuses the release path, the decryption hold and the holder rows.
+
+  Service-owner reach (VTI-CTX-040) follows once writer departure
+  (VTI-ACL-074 - 079) lands.
+
+
+
+## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.71.0...vta-backup-v0.72.0) — 2026-12-26
+
+
+### Added
+
+- **vta-service**: Context-secrets-release, the authorization layer for vta/contexts/secrets 2.0 (VTI-CTX-030 – 037) ([#3476](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3476))
+
+Serves `vta/contexts/secrets/2.0` (trustoverip/dtgwg-trust-tasks-tf#1659, pinned here) and adds the additive capability `context-secrets-release` (trustoverip/dtgwg-vti-spec#211, VTI-CTX-030 – 037). With the capability, a provisioner can fetch the keys of one context's DID for the service that runs as that DID, without being an administrator and without `key-export`.
+
+  This replaces the original "creator = owner" design.
+
+  ## What 2.0 does
+
+  - **Sealed keys.** The keys are sealed with sealed transfer v3 (ML-KEM-1024, HKDF-SHA384, AES-256-GCM) to the fresh `sealingKey` the request names, under `PinnedOnly`. They never travel in the clear. The response carries `did`, `bundleVersion`, `bundleDigest` (SHA-256 of the RFC 8785 form of the sealed `secrets`) and `sealedSecrets`.
+  - **Recipient order (Conformance items 1 – 7).**
+    1. The signer is checked first: a caller whose DID document lists ML-DSA authentication methods must sign with one of them. Then the `sealingKey` (FIPS 203 §7.2 check, single use).
+    2. Entitlement and binding.
+    3. `notFound`, `failedPrecondition`, `notReleasable`.
+    4. The capability's own conditions.
+    5. `responseTooLarge`, bounded from the planned keys' types before any key is loaded. If a key can't be measured, that is an internal error, not `responseTooLarge`.
+  - **Single-use `sealingKey`.** Its SHA-256 is recorded (`sealing-key:` in `sealed_nonces`) against the first document `id` it arrives with. Any other document presenting the same key gets `sealingKeyInvalid`. The record also lists the bundle ids sealed to the key. The record and the matching `sealed-nonce:` rows are kept until the document can no longer be accepted (its `expiresAt`, or the freshness window, plus the skew), then the storage thread sweeps them.
+  - **Duplicates.** A duplicate is dispatched again (`reissued_on_redelivery`). It re-checks entitlement and answers from the DID's current keys, sealed to the same key. No response is kept (`Discloses::Secret`).
+  - **`bundleVersion`.**
+    - The decision proposes a version, read-only.
+    - It is raised only after the size check and the seal succeed.
+    - At that point the DID's key state is read again and must match the state the decision read. The raise is a compare-and-set against the row that was read, so an older state can never take a higher version.
+    - A release that loses the compare-and-set is discarded as an internal error, and the producer retries.
+  - **Cleartext handling.** The cleartext (`ContextSecretsSealed`) zeroizes every private key when dropped. Each key is copied into it exactly once and moved into the seal, never cloned. The canonical form the digest is computed over is held in `Zeroizing`.
+  - **Policy gate.** 2.0 goes through the policy gate, so an approval rule on its URI applies on top of the entry's `stepUp`.
+
+  ## Two authorities (VTI-CTX-030 item 3)
+
+  - **An entry `key-export` entitles for the context** gets a VTI-VTA-003 export over 2.0. This holds whether or not the entry also holds the capability.
+    - Its scope must cover the context, and the task's own refusals apply in order.
+    - Each key passes the export door, which checks `key-export` again. Each key's audit row and the summary row name `authority=key-export`.
+    - The DID is recorded as exported, as 1.0 records it. No holder of record is recorded by the entry.
+    - It gets the DID's `active` keys only.
+    - It is not refused over HTTPS: the seal protects the keys (2.0 *Security*).
+  - **An entry holding only `context-secrets-release`** is decided under the capability.
+
+  ## The capability
+
+  ### Granting and keeping it (VTI-CTX-031)
+  - Granting it needs unrestricted act authority. No role, no `context-create` and no creator record implies it.
+  - It is held only by an entry acting in exactly one context. A later change to that entry's act scope, expiry, `stepUp`, key narrowing or role also needs unrestricted authority, unless the change drops the capability.
+  - It follows a rotation of the entry. A hand-off never carries it, and a new entry for the same DID does not get it back.
+
+  ### Authorization (VTI-CTX-034 order)
+  1. **Entitlement, before the context is looked up.** The check reads the stored entry. It must be live and identified, hold the capability and name exactly the context asked for. The request must be 2.0, and the binding must be end to end (TSP or DIDComm). Then the entry's `stepUp` applies.
+  2. **The task's refusals.**
+     - `notFound`.
+     - `failedPrecondition`: no DID, the DID is deactivated, or every key is withdrawn.
+     - `notReleasable`: a never-exportable, internal or non-exportable key, or the log's update authority.
+  3. **The capability's conditions (VTI-CTX-033).** Each one is answered with the same `permissionDenied`, carrying the text of the caller's own `key-export` refusal.
+     - The DID is durable (`did:webvh` or `did:scid`), its log is held by this node, and it is not the node's own DID.
+     - Each key backs a method in this node's records, with the published public key.
+     - Each key is derived strictly under this context's own base (VTI-CTX-037).
+     - Each key is in force and within the entry's key narrowing.
+     - No identifier of the DID or of any key is an ACL subject.
+
+  The reason for every refusal goes only to the audit trail (`key.secret_export`, `denied`, `condition=…`) and the log.
+
+  ### Accepted residual risk
+  A released level-1 key is one of the head entry's `updateKeys`. It can't extend the log, but it could sign a replacement for the head. This is recorded in vti-spec, which recommends witnesses for a released DID.
+
+  ### Holder of record (VTI-CTX-032, VTI-CTX-035)
+  - Before any key is loaded, the entry is recorded as a holder of record by its `entryId`, beside any other holders. Staged keys go only to a holder of record, as `state: staged`.
+  - Every write that removes the entry or the capability (update, delete, revocation, expiry, context deletion, hand-off) removes these records in the same batch. It also records the removal, which reaches the audit trail as `acl.context_secrets_release.removed`, and raises an alert recommending rotation.
+  - The held-key guard counts these records. `prune_holders` is the backstop.
+
+  ### 1.x
+  1.x carries keys in the clear, so it is refused to an entry that holds the capability without `key-export`.
+
+  ## Not done
+
+  - **Decryption hold (VTI-KEY-236, VTI-CTX-033 item 4; trust-tasks-tf #1666, vti-spec #226).** A removed `messaging` key a holder of record holds stays `retiring` until the removing entry's cache horizon. The activation that retires its record records `role_hold:<key id>` (its `holdUntil` and the holders' entryIds at publication) in the same batch. Until `holdUntil` it goes to a holder of record named there, as `state: retiring`, for decryption only; never after, never to a later holder, never under `key-export`; a revoked key never. A rotation's `messaging` predecessor past its switch carries its planned hold (`overlapUntil` + horizon) until removal is published. Retiring signing keys and keys under a `retire_pending:` mark stay withheld. Custody admits the hold only under `InForce::DecryptionHoldToHolder`, pinned by `tests/it/decryption_hold_census.rs`. `vta/contexts/secrets/changed/0.2` is pinned but no notice is sent yet (phased change not implemented); `role_keys::decryption_hold` is the value its `retire` notice will state.
+  - **Restore.** A restore rolls back `bundleVersion`, the holder-of-record records and the sealing-key records. The module docs say so and recommend rotating the keys of every DID released since the backup was taken.
+  - **SHOULD items left out.** The SHOULD warning when a later ACL entry names a released key or DID identifier (VTI-CTX-033) is not implemented. Second-party consent on the grant is left to approval rules.
+
+  ## Tests
+
+  `vta-service/src/trust_tasks/context_secrets_release_tests.rs`, run against real identities:
+  - **Every condition above**, through the decision and delivery layers.
+  - **The 2.0 handler:**
+    - the seal and digest;
+    - the `sealingKey` checks and single use;
+    - the declared codes;
+    - HTTPS refused under the capability;
+    - `key-export`-only and both-authority answers;
+    - staged keys going to the holder of record only;
+    - `responseTooLarge` after entitlement, with nothing loaded and no version raised;
+    - the ML-DSA signer refused before the key is decoded;
+    - sealing-key and nonce rows swept after acceptance;
+    - a key state that changes before the commit raising nothing.
+  - **Through the dispatch spine:** a duplicate dispatched again and answered from the current keys, with nothing kept in the accepted-document record; a denying policy rule applied before the handler.
+
+  Results at b04f466cc:
+  - **Workspace nextest:** 11214 of 11216 pass. Two tests timed out under full-suite load, `restore_tests::every_backed_up_keyspace_survives_a_round_trip` and `audit_coverage::every_consequential_task_records_an_audit_entry`. Both pass when run alone (63 s and 80 s).
+  - **VTC:** 4353 of 4353 pass.
+  - **Also clean:** doctests, clippy `-D warnings`, fmt, `check-docs`, and `cargo check -p vta-service --no-default-features --features rest,didcomm`.
+
+  A held `messaging` key is not destroyed when its `holdUntil` passes; the divergence from `vta/dids/keys/retire` 1.5 Conformance item 4 is recorded in Appendix F (trustoverip/dtgwg-vti-spec#229).
+
+
+
+## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.70.0...vta-backup-v0.71.0) — 2026-12-23
+
+
+## [0.70.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.69.0...vta-backup-v0.70.0) — 2026-12-20
+
+
+## [0.69.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.67.0...vta-backup-v0.69.0) — 2026-12-18
+
+
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.66.0...vta-backup-v0.67.0) — 2026-12-17
+
+
+## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.64.0...vta-backup-v0.66.0) — 2026-12-16
+
+
+## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.63.0...vta-backup-v0.64.0) — 2026-12-15
+
+
+## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.62.0...vta-backup-v0.63.0) — 2026-12-14
+
+
+### Changed
+
+- Affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common ([#3282](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3282))
+
+* refactor!: affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common
+
+  Moves the did:webs stack to affinidi-did-webs 0.17 (affinidi-keri 0.11,
+  did-scid 0.8, affinidi-did-resolver-cache-sdk 0.11.1) and affinidi-vc 0.4,
+  and removes chrono from vta-sdk and vti-common, so a consumer of those two
+  (webvh-service, trust-registry) no longer needs the RUSTSEC-2026-0543 ignore
+  on VTI's account. Time is std `SystemTime` / `Duration` and the first-party
+  `affinidi-time` crate.
+
+  affinidi-tdk stays at 0.55: 0.56 changes only the optional did-webs / did-scid
+  dependencies VTI does not enable, and test-mediator 0.62 (a dev-dependency)
+  needs ^0.55, so 0.56 would put two affinidi-tdk copies in the graph. VTI takes
+  did-webs 0.17 directly; every crate above resolves to one copy, with no new
+  cargo-deny skip. deploy/nitro/enclave-proxy moves with it.
+
+  Wire formats are unchanged:
+  - Trust Task `issuedAt` / `expiresAt` and every `_secs` stamp keep whole
+    seconds with `Z`; serde timestamps keep chrono's form (`Z`, 0/3/6/9
+    fractional digits).
+  - Audit chain digests, checkpoint signatures, audit storage keys and the
+    audit-log `recordedAt` keep chrono's `to_rfc3339` form (`+00:00`), so
+    existing chains and checkpoints verify unchanged.
+  - Response bodies built with `json!` (chunked backup and HCP transfer,
+    room blob targets, website uploads, the MCP bridge's `retryAfter`) write
+    RFC 3339, never `SystemTime`'s own serde form.
+  - Expiry, freshness and window checks compare instants and refuse on
+    overflow (fail closed): card and statement windows, auth retry windows,
+    provisioning credential and request validity, the acceptance window,
+    presigned-URL reuse, idempotency grace.
+
+  Behaviour changes:
+  - Timestamps are parsed as strict RFC 3339: chrono's lenient forms (a space
+    for `T`) are refused. An HTTP-date `Retry-After` is read by a std parser
+    (IMF-fixdate and `+hhmm` offsets; RFC 850 and asctime forms are refused).
+  - A timestamp past year 9999 cannot be written: where a request states one,
+    it is refused (`BadIssuedAt`, `Validation`) instead of formatted as
+    `+10000-…`.
+  - `VtaError::Unavailable` / `RateLimited` and `TaskConsentError::Expired`
+    display their instant as RFC 3339 instead of chrono's `… UTC` form.
+  - provision/integration refuses a `vcValiditySeconds` that is not positive
+    rather than issuing an already-expired credential, and the VTA's
+    `--vc-validity-hours` refuses one that is not positive and finite.
+
+  Breaking API changes (vta-sdk, vti-common and the crates on them):
+  - Every `chrono::DateTime<Utc>` in a public type, field or signature is
+    `std::time::SystemTime`; every `chrono::Duration` is `std::time::Duration`.
+    This includes the SDK's wire and client types, `VtaError::Unavailable` /
+    `RateLimited` (`retry_after`), `TaskConsentError::Expired`,
+    `vetting::card::{MAX_CARD_VALIDITY, CLOCK_SKEW}`,
+    `vetting::max_statement_age` / `parse_iso8601_duration`,
+    `provision_integration::{DEFAULT_VALIDITY, VtaAuthorizationParams::with_validity}`,
+    `ProvisionRequestBuilder::validity`, `BootstrapRequest::sign`,
+    `verify_template_bootstrap`, vti-common's `trust_task::ACCEPTANCE_WINDOW`,
+    `AcceptanceWindow { max_age, clock_skew, expiry_horizon }`,
+    `acceptance::retain_until`, `IdempotencyStore::claim_retained`'s grace,
+    `blob_store` presigned requests, the telemetry filter and the backup
+    bundle records.
+  - `vta_sdk::tt_time`: `to_chrono`, `to_naive_date` and `to_rfc3339_date` are
+    gone; `to_timestamp` / `stamp` take `impl Into<SystemTime>`; new
+    `rfc3339_secs`, `stamp_secs`, `now_rfc3339_secs`, `rfc3339_offset`,
+    `now_rfc3339_offset`, `truncate_to_seconds` and `parse_http_date`.
+  - `vti_common::backup_transfer::sweeper::RETENTION_DURATION_HOURS` is `u64`.
+  - vta-sdk's `vetting` feature still pulls chrono through dtg-credentials 0.18,
+    whose API is chrono's; it is used only at that boundary. vti-common's
+    `policy` (regorus) and `blob-s3` / `blob-gcs` (object_store) features pull it
+    through those crates.
+  - vta-audit, vti-trust-task-server, vti-oob-server, vta-test-support and
+    vta-webvh drop chrono too. The other crates keep it internally and convert
+    at the SDK boundary.
+
+
+
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.61.0...vta-backup-v0.62.0) — 2026-12-13
+
+
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.60.0...vta-backup-v0.61.0) — 2026-12-12
+
+
+### Added
+
+- **vta-config**: Upgrades tolerate retired config settings ([#3216](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3216))
+
+An upgraded VTA no longer refuses to start over a config.toml line this
+  version only ignores. `vta_config::retired::RETIRED_SETTINGS` is the one
+  registry of retired settings. Each entry is either Ignore (no effect, or
+  dropping it is as safe or safer: warn and continue) or Refuse (dropping it
+  would weaken a control or change data silently: the load fails, naming the
+  fix). `AppConfig::load` applies it before deserializing. Retiring a setting
+  never turns a control off: `[hardened] enabled = false` loads as `true`.
+
+
+
+### Security
+
+- **vta-sdk**: Key records carry the purpose the VTA minted them for (VTI-KEY-021) ([#3205](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3205))
+
+A KeyRecord said how a key was made and where it lives, never what it is
+  for, so the VTA could not tell a DID's verification-method key from a
+  free-standing admin credential ([#3198](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3198)). VTI-KEY-021: "A key authorized for
+  one purpose MUST NOT be used for another."
+
+  KeyRecord gains `purpose: Option<KeyPurpose>` (didVerificationMethod,
+  didUpdate, adminCredential, didKeyIdentity, freeStanding), set by the VTA on
+  the path that creates the key and never taken from a caller:
+  `save_key_record` and `derive_and_store_did_key` / `KeyEngine::did_key` take
+  the purpose; keys/create and keys/import write freeStanding; DID mints and
+  updates write didVerificationMethod, pre-rotation and next keys didUpdate;
+  provision-integration's admin mint writes adminCredential and its
+  integration did:key didKeyIdentity; a committed did:webs next key becomes a
+  verification method.
+
+  Storage only: the keys/_shared KeyRecord has no such member
+  (additionalProperties: false), so wire_record strips it beside
+  owner_handle. It survives keys/rename, which a DID URL id does not.
+
+  Records written before this are backfilled at boot from the id the VTA
+  stored them under (a DID URL other than a did:key's own is that DID's key:
+  keys/create, import and rename refuse such ids); `effective_purpose` reads
+  the same inference until then. A did:key:<mb>#<mb> record stays unmarked.
+
+- **keys**: Free-standing key names are unique per owner (VTI-B084) ([#3173](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3173))
+
+* security(keys)!: free-standing key names are unique per owner (VTI-B084)
+
+  keys/_shared/0.2 CONVENTIONS §6, served as keys/{create,import,show,rename,
+  revoke,set-exportability,export-secret,sign,sign-sshsig,sign-jws,sign-csr,
+  sign-document}/0.2 and keys/list/0.3 beside the earlier versions.
+
+  - A key created or imported is stored in the authenticated caller's owner
+    namespace, so another owner's name no longer refuses it, and
+    keys:alreadyExists speaks only of the caller's own names.
+  - A bare keyId resolves in the caller's namespace and nowhere else; keyOwner
+    names another owner's; a DID URL names its key on its own (keyOwner beside
+    it is keys:invalidArgument).
+  - On every 0.2 door a key out of reach is answered exactly as an absent one
+    (keys:notFound; keys/show answers key: null).
+  - An owner's namespace moves with its ACL entry on acl/swap-key and on a
+    hand-off rollover.
+  - At boot, records written before owner namespaces are attributed to the
+    creator the audit log names, else to the VTA (idempotent, marked done).
+  - SDK: KeyRef (keyId + optional keyOwner), KeyRecord.owner, the 0.2 / 0.3
+    URIs, retry-safety rows, keys:alreadyExists read as Conflict. CLIs: --owner.
+
+  Pins are from the merged specification (trustoverip/dtgwg-trust-tasks-tf#1516).
+
+
+
+## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.59.0...vta-backup-v0.60.0) — 2026-12-08
+
+
+### Added
+
+- Retire a cryptosuite by configuration (VTI-KEY-013) ([#3099](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3099))
+
+
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.58.0...vta-backup-v0.59.0) — 2026-12-06
+
+
+### Added
+
+- **webauthn**: Verify and record FIDO passkey attestation ([#3075](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3075))
+
+* feat(webauthn)!: verify and record FIDO passkey attestation
+
+  Check attestation statements per WebAuthn L3 section 8 (packed, fido-u2f,
+  tpm, android-key, apple; android-safetynet recorded unverified as
+  deprecated), verify certificate chains against the FIDO Metadata Service
+  (MDS3 BLOB verified to the embedded GlobalSign Root CA - R3) and
+  operator-configured roots, and record the result beside each passkey.
+
+  An invalid statement refuses the registration. Missing provenance (no
+  trusted root, no metadata, MDS unavailable) registers the passkey and
+  records it unverified. MDS compromise statuses record it untrusted and log
+  a security alert.
+
+  The VTC and VTA fetch the BLOB in the background through the hardened
+  foreign-fetch client, cache it in the passkey keyspace, and fail open.
+  Conveyance is configurable per VTC ceremony (admin and step-up default to
+  direct, member to none). Results appear in the existing passkey listings.
+
+
+
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.57.0...vta-backup-v0.58.0) — 2026-12-06
+
+
+### Added
+
+- **vta**: Move a hardened VTA's store to hidden keys at boot ([#3076](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3076))
+
+* feat(vti-common): switch a store to hidden keys and migrate rows into the hidden form
+
+- **vta-keyspaces**: Declare every VTA keyspace's key layout and attach it at store open ([#3068](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3068))
+
+* feat(vti-common): attach declared key layouts by keyspace name
+
+
+
+### Changed
+
+- **vta**: Backup, restore and AppState stop carrying the storage key ([#3087](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3087))
+
+Second step of "only the store holds the storage key" (post-quantum-vta
+  design note §5.8.2).
+
+  - `vta_backup::BackupTarget` loses `storage_key`: a target's store is
+    sealed under the deployment's key, so its handles come out encrypted and
+    the key never passes through the crate. A restore applied at boot seals
+    the store first (`restore::apply_pending_restore`); the embedded VTA
+    seals right after its boot preparation, so an export cannot race the
+    server thread.
+  - `AppState.storage_encryption_key` and `VtaState.storage_encryption_key`
+    are removed; `BackupAccess` reads the environment off the store.
+  - Keys derived from the storage key come from the store for one named
+    purpose (`Store::derived_key(KeyPurpose::…)`): the persona correlation
+    key and the TEE integrity-manifest MAC key, each derived exactly as
+    before, so existing indexes and manifests verify unchanged.
+  - `Store::unsealed_keyspace` is the one way to reach rows whatever key wrote
+    them, for store maintenance only: a restore's wipe, and its reconcile of
+    `internal_keys` rows a previous key sealed.
+
+
+
+## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.56.0...vta-backup-v0.57.0) — 2026-12-05
+
+
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.55.0...vta-backup-v0.56.0) — 2026-12-04
+
+
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.54.0...vta-backup-v0.55.0) — 2026-12-03
+
+
+## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.53.0...vta-backup-v0.54.0) — 2026-12-02
+
+
+## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.52.0...vta-backup-v0.53.0) — 2026-12-02
+
+
+## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.51.0...vta-backup-v0.52.0) — 2026-12-01
+
+
+## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.50.0...vta-backup-v0.51.0) — 2026-12-01
+
+
+### Added
+
+- **vta**: Calendar connectors — Google and CalDAV (VTI-CAL-100 – 118) ([#2949](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2949))
+
+A principal's calendar at Google or a CalDAV server (iCloud, Fastmail,
+  Nextcloud) that the VTA writes events into and reads busy time back from,
+  over vta/calendar/connectors/{create,authorize/complete,list,show,update,remove}/0.1.
+  The connection lives in the VTA; a client only starts the grant and relays the code.
+
+  - Grant: PKCE S256, a 256-bit single-use state kept as its digest, 10 minutes;
+    the client's loopback or registered redirect (VTI-CAL-101, 102).
+  - Credentials wrapped under the imported-secret KEK in external_secrets,
+    excluded from backups; a restored connector reports reauthorizationRequired.
+    CalDAV passwords arrive only as the additive SealedPayloadV1::CalendarCredential
+    (VTI-CAL-106). Nothing answers, logs or audits a credential or the account.
+  - Writes only into a calendar the VTA created; off / busy / titles per context
+    and community; per-connector UIDs; a diff outbox driven by the calendar
+    sweeper with backoff (VTI-CAL-103, 104, 108, 109).
+  - Busy pull through Google freeBusy or CalDAV free-busy-query, falling back to
+    a calendar-query reading only times (VTI-CAL-110 - 113).
+  - Remove deletes the calendar, revokes the grant, forgets (VTI-CAL-116); limit 8
+    (VTI-CAL-115). Provider fetches use the foreign-fetch client only.
+  - pnm calendar connectors {create,complete,list,show,update,remove} with a
+    loopback redirect listener; MCP guard rows; docs with operator OAuth
+    registration and the egress allowlist.
+
+  Microsoft Graph is not yet implemented: create answers providerUnavailable
+  (VTI-CAL-105 stays open).
+
+- **vta**: Move a VTA — in-process export from an embedded VTA, and a move import ([#2901](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2901))
+
+* feat(vta): move a VTA — in-process export from an embedded VTA, and a move import
+
+  - EmbeddedVta::export_backup: the host application exports the running
+    embedded VTA in-process (no transport, so the hop-by-hop refusal does not
+    apply; the host is its operator, as the vta binary's offline commands).
+  - A move import: finalize-import ext["org.openvtc"].move (implies
+    replaceIdentity). The source is retired and this VTA holds the same keys,
+    so hosted-DID registrations stay attached instead of being detached as a
+    disaster-recovery copy's are. StageMeta and RestoreProvenance record
+    moved. vta-sdk IdentityChange {Keep, Replace, Move} with
+    backup_import_with_identity / backup_finalize_import_with_identity (the
+    bool methods delegate). pnm backup import --move.
+
+- **hcp**: Hold hcp/grants/request for the person's consent (A3) ([#2867](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2867))
+
+HCP V0 task A3 (docs/05-design-notes/hcp-tasks.md; hcp.md §4.1, §5;
+  decisions 3, 4, 10, 18, 19, 22; the suite's hcp/grants/request 0.1,
+  "Holding while the person decides" and "After approval").
+
+- **hcp**: Vta-hcp core, the per-request check and StubHcp (A2) ([#2862](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2862))
+
+* feat(hcp): vta-hcp provider trait, context, errors and VerifiedGrant (A2, surface)
+
+  The public surface of the vta-hcp core (docs/05-design-notes/hcp-tasks.md
+  A2) that A3-A6 and A8 build against, with bodies still to come:
+
+  - HcpProvider (object-safe, async-trait), one method per served hcp/* task
+    plus the consent decision and the notice answer; StubHcp and its fixtures.
+  - HcpCtx, RequestOrigin (what the spine proved, never authority),
+    ManagementAuthority (sender == proven issuer == enrolled admin DID, hcp.md
+    4.4) and HcpKeys, the key-custody port for the subject.id and ref secrets.
+  - HcpError (non_exhaustive) and HcpError::refusal: hcp:invalidToken only as
+    the answered task declares it, permissionDenied with one fixed message
+    (HCP 5.5, SPEC 8.2.1), malformedRequest for HCP invalid request; never
+    scope-denied or invalid-token on this wire.
+  - VerifiedGrant, a typestate with private fields that only
+    check::verify_grant builds; Demand.
+  - AccessToken (256-bit, Zeroizing, redacting Debug) and TokenHash (SHA-256,
+    the only stored form).
+  - The stored records and HcpStores over the hcp_* keyspaces.
+  - events: the HCP 8.1 vocabulary as hcp.* VtaOperation dotted actions, the
+    single source the tasks record through (VTI-AUD-003, VTI-AUD-005).
+
+  vta-keyspaces gains HCP_AUDIT_INDEX (hcp_audit_index), to be excluded from
+  backup as rebuilt from the audit chain; like the other HCP names it joins ALL
+  with the change that first writes it.
+
+
+
+### Fixed
+
+- **vta**: Vta/restore/status answers for a restore the offline operator staged ([#2932](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2932))
+
+stagedBy is REQUIRED and must be a DID, but a restore committed by the
+  offline operator (AuthClaims::unsafe_local_cli_super_admin) recorded its
+  cli:<channel> sentinel, so restore/status failed its own schema
+  (internalError) instead of answering. Staging now records the VTA's DID for
+  that operator — it holds the keystore and acts as the VTA — falling back to
+  the backup's DID on a VTA that had none; and restore/status reports the
+  VTA's DID for a record written before this, rather than fail.
+
+
+
 ## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.49.0...vta-backup-v0.50.0) — 2026-11-28
 
 

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
 
-use crate::acl::{VtcAclEntry, VtcRole, store_acl_entry};
+use crate::acl::{VtcAclEntry, VtcRole};
 
 use crate::config::AppConfig;
 
@@ -16,7 +16,13 @@ pub struct CreateDidKeyArgs {
 
 pub async fn run_create_did_key(args: CreateDidKeyArgs) -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::load(args.config_path)?;
-    let store = crate::store::offline::open_offline(&config.store)?;
+    // Encrypted keyspaces open under the storage key (SEC-4254), derived from
+    // the key bundle in the secret store, exactly as the daemon opens them.
+    let store = crate::store::at_rest::AtRestStore::offline_from_config(
+        crate::store::offline::open_offline(&config.store)?,
+        &config,
+    )
+    .await?;
 
     let (did, private_key_multibase, _) = vta_sdk::did_key::generate_did_key()?;
 
@@ -42,9 +48,13 @@ pub async fn run_create_did_key(args: CreateDidKeyArgs) -> Result<(), Box<dyn st
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         };
-        store_acl_entry(&acl_ks, &entry).await?;
+        // A freshly generated DID has no entry; created only while that holds.
+        crate::acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
+            .await?
+            .map_err(|r| crate::acl::create_refusal(&entry.did, r))?;
         // An unrestricted admin made offline, without the consent the daemon
         // requires — audited as the break-glass it is on the next boot.
         crate::install::record_offline_acl_write(

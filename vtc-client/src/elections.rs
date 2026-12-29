@@ -1,4 +1,4 @@
-//! Community elections: `vtc/elections/create/0.5`, `list/0.5`, `show/0.6`,
+//! Community elections: `vtc/elections/create/0.5`, `list/0.6`, `show/0.7`,
 //! `{close,cancel,certify}/0.1`, `vtc/elections/tickets/issue/0.3` and
 //! `vtc/elections/ballot-boxes/list/0.1` (VTI-VOT-001 – 100).
 //!
@@ -25,8 +25,8 @@ use crate::{HolderKey, VtcClient, VtcError};
 /// on `trust-tasks-rs` itself.
 pub use vti_specs::vtc::elections::{
     ballot_boxes::list::v0_1 as ballot_boxes_list, cancel::v0_1 as cancel,
-    certify::v0_1 as certify, close::v0_1 as close, create::v0_5 as create, list::v0_5 as list,
-    show::v0_6 as show, tickets::issue::v0_3 as tickets_issue,
+    certify::v0_1 as certify, close::v0_1 as close, create::v0_5 as create, list::v0_6 as list,
+    show::v0_7 as show, tickets::issue::v0_3 as tickets_issue,
     tombstones::show::v0_1 as tombstone_show,
 };
 
@@ -36,6 +36,7 @@ pub mod task {
 
     pub const CREATE: &str = <super::create::Payload as Payload>::TYPE_URI;
     pub const LIST: &str = <super::list::Payload as Payload>::TYPE_URI;
+    #[allow(deprecated)] // superseded by 0.8, which a community from before it does not serve
     pub const SHOW: &str = <super::show::Payload as Payload>::TYPE_URI;
     pub const CLOSE: &str = <super::close::Payload as Payload>::TYPE_URI;
     pub const CANCEL: &str = <super::cancel::Payload as Payload>::TYPE_URI;
@@ -63,8 +64,9 @@ impl VtcClient {
             .await
     }
 
-    /// `vtc/elections/list/0.5` — the elections the caller may see, optionally only those in
-    /// `state`.
+    /// `vtc/elections/list/0.6` — the elections the caller may see, optionally only those in
+    /// `state`. To a caller holding `vtc.elections.manage`, each names why its ballot box needs
+    /// an administrator, while it does (`ballotBoxAttention`).
     ///
     /// # Errors
     /// [`VtcError::InvalidPayload`] for an unknown state; the VTC's refusal otherwise.
@@ -89,12 +91,14 @@ impl VtcClient {
         self.acl_task(task::LIST, payload, key, &[]).await
     }
 
-    /// `vtc/elections/show/0.6` — one election, with its parameters and disclosure, read without
-    /// a presentation.
+    /// `vtc/elections/show/0.7` — one election, with its parameters and disclosure, read without
+    /// a presentation. To a caller holding `vtc.elections.manage`, also whether its ballot box is
+    /// answering for it (`ballotBox`, VTI-VOT-051).
     ///
     /// # Errors
     /// `electionUnknown` for an election the caller may not see; `indeterminate` (retryable)
     /// when a check the community makes could not be completed; the VTC's refusal otherwise.
+    #[allow(deprecated)] // superseded by 0.8, which a community from before it does not serve
     pub async fn elections_show(
         &self,
         election_id: &str,
@@ -232,6 +236,7 @@ impl VtcClient {
     /// # Errors
     /// [`VtcError::Http`] for a refusal, carrying the `trust-task-error` document as its body.
     pub async fn send_signed_document(&self, document: &Value) -> Result<Value, VtcError> {
+        let request_id = crate::reply::request_id(document)?;
         let resp = self
             .http
             .post(format!("{}/trust-tasks", self.base_url))
@@ -241,18 +246,14 @@ impl VtcClient {
             .await?;
         let status = resp.status();
         let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(VtcError::Http {
-                status: status.as_u16(),
-                body: text,
-            });
+        let reply = self
+            .verify_https_reply(&request_id, status.as_u16(), &text)
+            .await?
+            .into_verified()?;
+        if !reply.is_success() {
+            return Err(reply.into_refusal());
         }
-        let doc: trust_tasks_rs::TrustTask<Value> =
-            serde_json::from_str(&text).map_err(|e| VtcError::Http {
-                status: status.as_u16(),
-                body: format!("not a Trust Task document: {e}: {text}"),
-            })?;
-        Ok(doc.payload)
+        Ok(reply.trust_task()?.payload)
     }
 }
 
@@ -267,6 +268,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)] // show/0.7 is what this client sends
     fn requests_out_of_schema_are_refused_before_sending() {
         assert!(checked::<list::Payload>(json!({ "state": "voting" })).is_ok());
         assert!(checked::<list::Payload>(json!({ "state": "nonsense" })).is_err());

@@ -17,9 +17,9 @@
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
-use vti_common::auth::passkey::{PasskeyState, build_webauthn};
 use vti_common::config::{AuthConfig, StoreConfig};
 use vti_common::store::Store;
+use vti_passkey::{PasskeyState, build_webauthn};
 
 use vtc_service::config::AppConfig;
 use vtc_service::server::AppState;
@@ -186,6 +186,11 @@ async fn build_state(public_url: Option<&str>) -> (AppState, tempfile::TempDir) 
         registry_drift: vtc_service::registry::DriftState::new(),
         syncer_health: vtc_service::registry::SyncerHealth::new(),
         credential_signer: None,
+        issuance: vtc_service::credentials::IssuanceContext::fixed(
+            vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey,
+        ),
+        status_list_publication: Default::default(),
+        vta_link_health: Default::default(),
         config: Arc::new(RwLock::new(config)),
         did_resolver: None,
         secrets_resolver: None,

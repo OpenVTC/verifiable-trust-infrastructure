@@ -1,13 +1,14 @@
 //! The community's side of VTN membership, against a fake network built from `vti_vtn`.
 //! The fake network checks every signature the community sends, as a real one does.
 
+use crate::clock;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use axum::extract::State as AxState;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use vti_vtn::credentials::{listing_vsc, membership_offer};
@@ -47,7 +48,7 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
     let identity = Identity::generate();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let now = Utc::now() - Duration::seconds(60);
+    let now = SystemTime::now() - clock::seconds(60);
     let mut listing = listing_vsc(
         identity.did(),
         community,
@@ -65,7 +66,7 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
         identity.did(),
         community,
         now,
-        Some(now + Duration::days(365)),
+        Some(now + clock::days(365)),
         credential_status(&url, 1),
     );
     let shared: Shared = Arc::new(Mutex::new(Net {
@@ -127,7 +128,7 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
                 "issuer": me,
                 "recipient": issuer,
                 "threadId": doc["id"],
-                "issuedAt": Utc::now(),
+                "issuedAt": crate::clock::rfc3339(SystemTime::now()),
                 "payload": payload,
             }))
         };
@@ -198,7 +199,7 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
                     &issuer,
                     &me,
                     &LocalDidKeyResolver,
-                    Utc::now(),
+                    SystemTime::now(),
                 )
                 .await
                 else {
@@ -208,7 +209,7 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
                     &me,
                     &reg.group,
                     &doc,
-                    Utc::now() - Duration::seconds(30),
+                    SystemTime::now() - clock::seconds(30),
                     json!([]),
                 )
                 .unwrap();
@@ -223,7 +224,7 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
                         "endpoint": reg.endpoint,
                         "registration": doc,
                         "acceptance": acc,
-                        "registeredAt": Utc::now(),
+                        "registeredAt": crate::clock::rfc3339(SystemTime::now()),
                     } })),
                 )
             }
@@ -236,7 +237,7 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
                     &n.offer,
                     &issuer,
                     &LocalDidKeyResolver,
-                    Utc::now(),
+                    SystemTime::now(),
                 )
                 .await
                 .is_err()
@@ -257,7 +258,7 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
                     &n.listing,
                     n.grant.as_ref(),
                     &LocalDidKeyResolver,
-                    Utc::now(),
+                    SystemTime::now(),
                 )
                 .await
                 else {
@@ -299,11 +300,11 @@ async fn community() -> (TestVtc, String) {
 /// A group with a DID of its own, and `members` as its active members.
 async fn admins_group(state: &AppState, members: &[&str]) -> String {
     let group_did = Identity::generate().did().to_string();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let group: crate::groups::Group = serde_json::from_value(json!({
         "groupId": "admins", "groupDid": group_did, "signingKeyId": "admins-key", "name": "Admins",
         "joinPolicy": "closed", "visibility": "members", "showMembers": "admins",
-        "issuesCredentials": true, "createdAt": now, "updatedAt": now,
+        "issuesCredentials": true, "createdAt": crate::clock::rfc3339(now), "updatedAt": crate::clock::rfc3339(now),
     }))
     .unwrap();
     let ks = state.directory.ks();
@@ -316,7 +317,7 @@ async fn admins_group(state: &AppState, members: &[&str]) -> String {
             ks,
             &serde_json::from_value(json!({
                 "groupId": "admins", "entryId": card.entry_id, "source": "added",
-                "since": now, "state": "active",
+                "since": crate::clock::rfc3339(now), "state": "active",
             }))
             .unwrap(),
         )
@@ -440,8 +441,8 @@ async fn a_broadcast_is_delivered_once_and_only_by_the_network() {
             body: "09:00 UTC".into(),
             reply_to: None,
         },
-        Duration::hours(1),
-        Utc::now(),
+        clock::hours(1),
+        SystemTime::now(),
     )
     .await
     .unwrap();
@@ -486,8 +487,8 @@ async fn a_broadcast_is_delivered_once_and_only_by_the_network() {
             body: "y".into(),
             reply_to: None,
         },
-        Duration::hours(1),
-        Utc::now(),
+        clock::hours(1),
+        SystemTime::now(),
     )
     .await
     .unwrap();
@@ -520,8 +521,8 @@ async fn a_broadcast_is_delivered_once_and_only_by_the_network() {
             body: "y".into(),
             reply_to: None,
         },
-        Duration::hours(1),
-        Utc::now(),
+        clock::hours(1),
+        SystemTime::now(),
     )
     .await
     .unwrap();
@@ -560,7 +561,7 @@ async fn evidence_is_only_for_members_of_the_group() {
         "registration": links[0]["registration"], "acceptance": links[0]["acceptance"],
     }))
     .unwrap();
-    let verified = vti_vtn::rooms::verify_link(&link, &LocalDidKeyResolver, Utc::now())
+    let verified = vti_vtn::rooms::verify_link(&link, &LocalDidKeyResolver, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(verified.owner, did);
@@ -608,8 +609,8 @@ async fn leaving_repudiates_the_grant_and_stops_relaying() {
             body: "y".into(),
             reply_to: None,
         },
-        Duration::hours(1),
-        Utc::now(),
+        clock::hours(1),
+        SystemTime::now(),
     )
     .await
     .unwrap();

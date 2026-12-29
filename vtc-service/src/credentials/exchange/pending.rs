@@ -4,9 +4,9 @@
 use super::issue::{credential_offer, issue_on_request};
 use super::jwt::decode_segment;
 use affinidi_openid4vci::{CredentialOffer, CredentialRequest, CredentialResponse};
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -30,7 +30,7 @@ use vti_common::store::KeyspaceHandle;
 const PENDING_PREFIX: &str = "credx-pending:";
 
 /// Default lifetime of a pending offer before it expires unredeemed.
-pub const DEFAULT_OFFER_TTL: Duration = Duration::minutes(30);
+pub const DEFAULT_OFFER_TTL: Duration = Duration::from_secs(1800);
 
 fn pending_key(code: &str) -> String {
     format!("{PENDING_PREFIX}{code}")
@@ -63,14 +63,14 @@ pub async fn make_offer(
     credential: Value,
     expected_holder_did: &str,
     ttl: Duration,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(CredentialOffer, String), AppError> {
     let code = format!("pac_{}", Uuid::new_v4().simple());
     let pending = PendingIssuance {
         credential,
         expected_holder_did: expected_holder_did.to_string(),
         issuer_id: issuer_id.to_string(),
-        expires_at: (now + ttl).timestamp(),
+        expires_at: affinidi_time::unix_seconds(vti_rooms::clock::add(now, ttl)),
     };
     ks.insert(pending_key(&code), &pending).await?;
     Ok((credential_offer(issuer_id, config_ids, code.clone()), code))
@@ -82,9 +82,9 @@ pub async fn make_offer(
 /// Returns the count purged. Called by the daemon's retention sweeper.
 pub async fn sweep_expired_pending(
     ks: &KeyspaceHandle,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, AppError> {
-    let now_ts = now.timestamp();
+    let now_ts = affinidi_time::unix_seconds(now);
     let mut purged = 0usize;
     for (k, raw) in ks
         .prefix_iter_raw(PENDING_PREFIX.as_bytes().to_vec())
@@ -111,7 +111,7 @@ pub async fn sweep_expired_pending(
 pub async fn redeem(
     ks: &KeyspaceHandle,
     request: &CredentialRequest,
-    now: DateTime<Utc>,
+    now: SystemTime,
     resolver: &crate::credentials::vm_resolver::DidVmResolver,
 ) -> Result<CredentialResponse, AppError> {
     let code = proof_nonce(request)?.ok_or_else(|| {
@@ -126,7 +126,7 @@ pub async fn redeem(
         )
     })?;
 
-    if now.timestamp() > pending.expires_at {
+    if affinidi_time::unix_seconds(now) > pending.expires_at {
         // Best-effort cleanup of the expired record; ignore the result.
         let _ = ks.remove(pending_key(&code)).await;
         return Err(AppError::Validation("pending issuance has expired".into()));

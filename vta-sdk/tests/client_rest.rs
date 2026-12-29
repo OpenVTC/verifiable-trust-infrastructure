@@ -15,7 +15,6 @@
 
 #![cfg(feature = "client")]
 
-use chrono::Utc;
 use serde_json::{Value, json};
 use vta_sdk::client::*;
 use vta_sdk::error::VtaError;
@@ -32,11 +31,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 // the payload is what the VTA actually acts on.
 
 const TASK_ACL_LIST: &str = "https://trusttasks.org/spec/acl/list/0.4";
-const TASK_KEYS_LIST: &str = "https://trusttasks.org/spec/keys/list/0.2";
+const TASK_KEYS_LIST: &str = "https://trusttasks.org/spec/keys/list/0.5";
 const TASK_AUDIT_LIST: &str = "https://trusttasks.org/spec/audit/list/0.2";
 /// `get_key_secret` dispatches this: the operation moved to the seeds slice
 /// because it acts on the seed behind the key, not the key itself.
-const TASK_KEYS_EXPORT_SECRET: &str = "https://trusttasks.org/spec/keys/export-secret/0.1";
+const TASK_KEYS_EXPORT_SECRET: &str = "https://trusttasks.org/spec/keys/export-secret/0.4";
 const TASK_VTA_DIDS_LIST: &str = "https://trusttasks.org/spec/vta/dids/list/0.1";
 
 /// A success response document carrying `payload`.
@@ -87,6 +86,7 @@ fn test_identity() -> vta_sdk::client::ClientIdentity {
         ),
         vta_did: test_vta_key().0,
         verification_method: None,
+        ml_dsa_65: None,
     }
 }
 
@@ -124,13 +124,19 @@ async fn signed_response(payload: Value) -> Value {
     .await
 }
 
+/// A `trust-task-error` document carrying `payload`, signed as the mock VTA —
+/// a client verifies a refusal as it verifies a result (SEC-4254 VTI-B053).
+async fn signed_refusal(payload: Value) -> Value {
+    signed_response_typed("https://trusttasks.org/spec/trust-task-error/0.5", payload).await
+}
+
 /// [`signed_response`], keeping the caller's own response type.
 async fn signed_response_typed(type_uri: &str, payload: Value) -> Value {
     let (vta_did, vta_priv) = test_vta_key();
     let mut doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": "urn:uuid:00000000-0000-4000-8000-000000000000",
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .expect("a well-formed Trust-Task document");
@@ -196,10 +202,8 @@ async fn mount_status(server: &MockServer, _m: &str, _p: &str, status: u16) -> w
         .await
 }
 
-fn iso(s: &str) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .unwrap()
-        .with_timezone(&Utc)
+fn iso(s: &str) -> std::time::SystemTime {
+    affinidi_time::parse_rfc3339(s).unwrap()
 }
 
 // ── Health (no auth) ────────────────────────────────────────────────
@@ -485,6 +489,49 @@ async fn list_keys_paginates_query_params() {
     assert_eq!(resp.keys.len(), 1);
 }
 
+/// `list_all_keys` pages by the cursor at the specification's maximum page
+/// size, never past it, and stops only on a page with no `nextCursor`.
+#[tokio::test]
+async fn list_all_keys_follows_the_cursor_at_the_maximum_page_size() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(auth_match())
+        .and(body_partial_json(json!({
+            "type": TASK_KEYS_LIST,
+            "payload": { "limit": KEYS_LIST_MAX_LIMIT, "status": "active", "contextId": "ctx-a" }
+        })))
+        .and(no_payload_key("cursor"))
+        .respond_with(
+            tt_ok(json!({
+                "keys": [key_record_json("k1"), key_record_json("k2")],
+                "nextCursor": "page-2"
+            }))
+            .await,
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(auth_match())
+        .and(body_partial_json(json!({
+            "type": TASK_KEYS_LIST,
+            "payload": { "cursor": "page-2", "limit": KEYS_LIST_MAX_LIMIT }
+        })))
+        .respond_with(tt_ok(json!({ "keys": [key_record_json("k3")] })).await)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let c = client(&server).await;
+    let keys = c
+        .list_all_keys(Some("active"), Some("ctx-a"))
+        .await
+        .unwrap();
+    let ids: Vec<_> = keys.iter().map(|k| k.key_id.as_str()).collect();
+    assert_eq!(ids, ["k1", "k2", "k3"]);
+}
+
 #[tokio::test]
 async fn get_key_path_encodes_did_fragment() {
     let server = MockServer::start().await;
@@ -667,6 +714,104 @@ async fn import_key_posts() {
     let resp = c.import_key(req).await.unwrap();
     assert_eq!(resp.key_id, "imported");
     assert_eq!(resp.origin, KeyOrigin::Imported);
+}
+
+/// A request without a JWE asks `keys/import/0.5`, then 0.4, then 0.3; a VTA
+/// that serves none refuses each before doing anything, and the same request
+/// is asked at 0.2.
+#[tokio::test]
+async fn import_key_falls_back_to_0_2_at_a_vta_without_0_3_to_0_5() {
+    let server = MockServer::start().await;
+    let _v5 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/import/0.5", 1).await;
+    let _v4 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/import/0.4", 1).await;
+    let _v3 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/import/0.3", 1).await;
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = asked.clone();
+    let _v2 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type("https://trusttasks.org/spec/keys/import/0.2"))
+        .and(move |req: &wiremock::Request| {
+            if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+                seen.lock().unwrap().push(v["payload"].clone());
+            }
+            true
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(signed_response(imported_key_envelope("imported")).await),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let req = ImportKeyRequest {
+        key_type: KeyType::Ed25519,
+        private_key_sealed: Some("armored".into()),
+        private_key_jwe: None,
+        private_key_multibase: None,
+        label: None,
+        context_id: None,
+    };
+    assert_eq!(c.import_key(req).await.unwrap().key_id, "imported");
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["privateKeySealed"], "armored");
+}
+
+/// `create_key` asks `keys/create/0.4` (`mlkem1024`), then 0.3; a VTA that
+/// serves neither is asked the same request at 0.2.
+#[tokio::test]
+async fn create_key_falls_back_to_0_2_at_a_vta_without_0_3_or_0_4() {
+    let server = MockServer::start().await;
+    let _v4 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/create/0.4", 1).await;
+    let _v3 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/create/0.3", 1).await;
+    let _v2 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type("https://trusttasks.org/spec/keys/create/0.2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(signed_response(json!({ "key": key_record_json("minted") })).await),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let req = CreateKeyRequest {
+        key_type: KeyType::Ed25519,
+        derivation_path: None,
+        key_id: None,
+        mnemonic: None,
+        label: None,
+        context_id: None,
+        internal: None,
+    };
+    assert_eq!(c.create_key(req).await.unwrap().key_id, "minted");
+}
+
+/// `keys/import/0.3` has no JWE carrier, so a JWE request goes at 0.2 only.
+#[tokio::test]
+async fn a_jwe_import_goes_at_0_2_only() {
+    let server = MockServer::start().await;
+    let _v2 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type("https://trusttasks.org/spec/keys/import/0.2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(signed_response(imported_key_envelope("imported")).await),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let req = ImportKeyRequest {
+        key_type: KeyType::Ed25519,
+        private_key_sealed: None,
+        private_key_jwe: Some("a.b.c.d.e".into()),
+        private_key_multibase: None,
+        label: None,
+        context_id: None,
+    };
+    assert_eq!(c.import_key(req).await.unwrap().key_id, "imported");
 }
 
 // ── Seeds ───────────────────────────────────────────────────────────
@@ -987,6 +1132,7 @@ async fn update_acl_patches() {
         allowed_keys: None,
         capabilities: None,
         purposes: None,
+        attestation_grants: None,
     };
     let resp = c.update_acl("did:key:zAdmin", req).await.unwrap();
     assert_eq!(resp.did, "did:key:zAdmin");
@@ -1038,6 +1184,7 @@ async fn update_acl_moves_contexts_by_widening_then_narrowing() {
         allowed_keys: None,
         capabilities: None,
         purposes: None,
+        attestation_grants: None,
     };
     c.update_acl("did:key:zAdmin", req).await.unwrap();
 }
@@ -1626,6 +1773,7 @@ async fn rotate_did_webvh_keys_by_did_sends_the_canonical_task() {
     let body = vta_sdk::protocols::did_management::update::RotateDidWebvhKeysBody {
         pre_rotation_count: Some(2),
         label: Some("scheduled".into()),
+        acknowledge_holder_break: None,
     };
     let r = c
         .rotate_did_webvh_keys_by_did("did:webvh:Qabc:host:slug", body)
@@ -1742,7 +1890,7 @@ async fn audit_list_percent_encodes_rfc3339_bounds() {
         .await;
     let c = client(&server).await;
     let params = vta_sdk::protocols::audit_management::list::ListAuditLogsBody {
-        from: Some("2026-07-01T00:00:00Z".parse().unwrap()),
+        from: Some(iso("2026-07-01T00:00:00Z")),
         ..Default::default()
     };
     let r = c.list_audit_logs(&params).await.unwrap();
@@ -2258,19 +2406,25 @@ async fn shutdown_is_noop_for_rest() {
 
 // ── external/credentials/issue/0.3: splitting a presign batch ───────
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// A stand-in VTA for `external/credentials/issue/0.3` presign batches. It
 /// refuses `invalidBatch` a batch whose `uploadId` no operation needs (as
 /// `vta_external::batch::check_batch` does, Conformance item 4), and
 /// `responseTooLarge` one of more than `fits` operations — naming `fits` as
-/// `maxOperations` when `names_max`. Every request's size and whether it
-/// carried `uploadId` is recorded.
+/// `maxOperations` when mounted with `names_max`. Every request's size and whether it
+/// carried `uploadId` is recorded, and its `sealingKey` in `keys`.
 struct PresignVta {
     fits: usize,
-    names_max: bool,
     ok: Value,
+    /// The signed `invalidBatch` refusal.
+    invalid_batch: Value,
+    /// The signed `responseTooLarge` refusal (naming `fits` when mounted with `names_max`).
+    too_large: Value,
     asked: std::sync::Arc<std::sync::Mutex<Vec<(usize, bool)>>>,
+    keys: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 impl wiremock::Respond for PresignVta {
     fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&req.body).unwrap();
@@ -2278,14 +2432,10 @@ impl wiremock::Respond for PresignVta {
         let ops = presign["requests"].as_array().unwrap();
         let has_upload_id = presign.get("uploadId").is_some();
         self.asked.lock().unwrap().push((ops.len(), has_upload_id));
-        let refuse = |code: &str, details: Value| {
-            ResponseTemplate::new(422).set_body_json(json!({
-                "id": "urn:uuid:00000000-0000-4000-8000-000000000001",
-                "type": "https://trusttasks.org/spec/trust-task-error/0.5",
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                "payload": { "code": code, "message": "no", "retryable": false, "details": details },
-            }))
-        };
+        if let Some(k) = body["payload"]["sealingKey"].as_str() {
+            self.keys.lock().unwrap().push(k.to_string());
+        }
+        let refuse = |doc: &Value| ResponseTemplate::new(422).set_body_json(doc.clone());
         let needs = ops.iter().any(|op| {
             matches!(
                 op["operation"].as_str(),
@@ -2293,26 +2443,26 @@ impl wiremock::Respond for PresignVta {
             )
         });
         if has_upload_id != needs {
-            return refuse("external/credentials/issue:invalidBatch", json!({}));
+            return refuse(&self.invalid_batch);
         }
         if ops.len() > self.fits {
-            let details = if self.names_max {
-                json!({ "maxOperations": self.fits })
-            } else {
-                json!({})
-            };
-            return refuse("external/credentials/issue:responseTooLarge", details);
+            return refuse(&self.too_large);
         }
         ResponseTemplate::new(200).set_body_json(self.ok.clone())
     }
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// Mount a [`PresignVta`] and return what it records.
+#[allow(clippy::type_complexity)]
 async fn mount_presign_vta(
     server: &MockServer,
     fits: usize,
     names_max: bool,
-) -> std::sync::Arc<std::sync::Mutex<Vec<(usize, bool)>>> {
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<(usize, bool)>>>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
     let ok = signed_response(json!({
         "expiresAt": "2030-01-01T00:00:00Z",
         "sealedCredential": format!(
@@ -2322,42 +2472,64 @@ async fn mount_presign_vta(
         "presign": { "prefix": "rooms/x/", "objectKey": "o", "requests": [{ "operation": "head" }] },
     }))
     .await;
+    let refusal = |code: &'static str, details: Value| {
+        signed_refusal(
+            json!({ "code": code, "message": "no", "retryable": false, "details": details }),
+        )
+    };
+    let invalid_batch = refusal("external/credentials/issue:invalidBatch", json!({})).await;
+    let too_large = refusal(
+        "external/credentials/issue:responseTooLarge",
+        if names_max {
+            json!({ "maxOperations": fits })
+        } else {
+            json!({})
+        },
+    )
+    .await;
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keys = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(auth_match())
         .respond_with(PresignVta {
+            invalid_batch,
+            too_large,
             fits,
-            names_max,
             ok,
             asked: asked.clone(),
+            keys: keys.clone(),
         })
         .mount(server)
         .await;
-    asked
+    (asked, keys)
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 fn presign_request(
     upload_id: Option<&str>,
     ops: Vec<Value>,
-) -> vti_specs::external::credentials::issue::v0_3::Payload {
+) -> vti_specs::external::credentials::issue::v0_5::Payload {
     let mut presign = json!({ "prefix": "rooms/x/", "objectKey": "o", "requests": ops });
     if let Some(id) = upload_id {
         presign["uploadId"] = json!(id);
     }
+    let key = vta_sdk::client::IssueSealingKey::generate();
     serde_json::from_value(json!({
         "account": "a", "context": "c", "ttlSeconds": 300, "presign": presign,
+        "sealingKey": key.sealing_key(),
     }))
-    .expect("a valid issue/0.3 presign payload")
+    .expect("a valid issue/0.5 presign payload")
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// `issue/0.3` consumer items 4 and 5: the checks-and-completion batch of a
 /// multipart upload, split, sends the trailing `head` without `uploadId` —
 /// carrying it there is `invalidBatch` (Conformance item 4).
 #[tokio::test]
 async fn a_split_part_with_no_multipart_operation_omits_the_upload_id() {
     let server = MockServer::start().await;
-    let asked = mount_presign_vta(&server, 2, true).await;
+    let (asked, keys) = mount_presign_vta(&server, 2, true).await;
     let c = client(&server).await;
     let req = presign_request(
         Some("U"),
@@ -2374,8 +2546,25 @@ async fn a_split_part_with_no_multipart_operation_omits_the_upload_id() {
         [(3, true), (2, true), (1, false)],
         "refused whole, then the multipart part with uploadId, then head without"
     );
+    // `issue/0.5`: every request, each part included, carried a fresh key of
+    // its own — never the one in `req` — and each part keeps the key its
+    // answer opens with.
+    let keys = keys.lock().unwrap().clone();
+    assert_eq!(keys.len(), 3);
+    let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!(distinct.len(), 3, "{keys:?}");
+    let req_key = serde_json::to_value(&req).unwrap()["sealingKey"].clone();
+    assert!(keys.iter().all(|k| *k != req_key), "{keys:?}");
+    for part in &answers {
+        assert!(keys.contains(&part.key.sealing_key().to_string()));
+        assert_eq!(
+            part.answer.sealed_to,
+            vta_sdk::client::IssueSeal::RequestKey
+        );
+    }
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// `issue/0.3` consumer item 5: `maxOperations` holds for the first part only.
 /// A later part refused `responseTooLarge` again is split again — here in
 /// half, since that refusal names no count — rather than failing the batch.
@@ -2383,7 +2572,7 @@ async fn a_split_part_with_no_multipart_operation_omits_the_upload_id() {
 async fn a_part_refused_again_is_split_again() {
     let server = MockServer::start().await;
     // Fits 3, but the first refusal names none: 8 → 4 (refused) → 2, 2, 2, 2.
-    let asked = mount_presign_vta(&server, 3, false).await;
+    let (asked, _) = mount_presign_vta(&server, 3, false).await;
     let c = client(&server).await;
     let parts = (1..=8)
         .map(|n| {
@@ -2402,13 +2591,14 @@ async fn a_part_refused_again_is_split_again() {
     assert_eq!(sizes, [8, 4, 2, 2, 2, 2]);
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// `issue/0.3` consumer item 5: a single operation refused `responseTooLarge`
 /// cannot be split, and asking for it again will not succeed — the refusal is
 /// returned after exactly one request for it.
 #[tokio::test]
 async fn a_single_operation_too_large_is_not_asked_again() {
     let server = MockServer::start().await;
-    let asked = mount_presign_vta(&server, 0, false).await;
+    let (asked, _) = mount_presign_vta(&server, 0, false).await;
     let c = client(&server).await;
     let err = c
         .external_credentials_issue_presign(&presign_request(
@@ -2423,6 +2613,68 @@ async fn a_single_operation_too_large_is_not_asked_again() {
         "{err:?}"
     );
     assert_eq!(*asked.lock().unwrap(), [(1, false)]);
+}
+
+// ── external/credentials/issue 0.5, falling back to 0.4, then 0.3 ───────
+
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
+/// `external/credentials/issue/0.5`: a VTA that serves neither 0.5 nor 0.4
+/// refuses each `unsupportedType` before doing anything, and is asked the same
+/// request at 0.3 without `sealingKey`, which 0.3 does not define; its answer
+/// is sealed to the caller's DID.
+#[tokio::test]
+async fn external_credentials_issue_falls_back_to_0_3_at_a_vta_without_0_4() {
+    let server = MockServer::start().await;
+    let _v5 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/external/credentials/issue/0.5",
+        1,
+    )
+    .await;
+    let _v4 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/external/credentials/issue/0.4",
+        1,
+    )
+    .await;
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = asked.clone();
+    let _v3 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(
+            "https://trusttasks.org/spec/external/credentials/issue/0.3",
+        ))
+        .and(move |req: &wiremock::Request| {
+            if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+                seen.lock().unwrap().push(v["payload"].clone());
+            }
+            true
+        })
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                signed_response(json!({
+                    "expiresAt": "2030-01-01T00:00:00Z",
+                    "sealedCredential": format!(
+                        "-----BEGIN VTA SEALED BUNDLE-----\n{}\n-----END VTA SEALED BUNDLE-----\n",
+                        "x".repeat(64)
+                    ),
+                    "presign": { "prefix": "rooms/x/", "objectKey": "o",
+                                 "requests": [{ "operation": "head" }] },
+                }))
+                .await,
+            ),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let req = presign_request(None, vec![json!({ "operation": "head" })]);
+    let answer = c.external_credentials_issue(&req).await.unwrap();
+    assert_eq!(answer.sealed_to, vta_sdk::client::IssueSeal::CallerDid);
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["presign"]["objectKey"], "o");
+    assert!(asked[0].get("sealingKey").is_none(), "{}", asked[0]);
 }
 
 // ── rooms/keys/act 0.2, falling back to 0.1 ─────────────────────────
@@ -2446,19 +2698,62 @@ async fn mount_unsupported(
     Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(task_type(uri))
-        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
-            "id": "urn:uuid:00000000-0000-4000-8000-000000000001",
-            "type": "https://trusttasks.org/spec/trust-task-error/0.5",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            "payload": {
-                "code": "unsupportedType",
-                "message": format!("unsupported type: {uri}"),
-                "retryable": false,
-            },
-        })))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(
+                signed_refusal(json!({
+                    "code": "unsupportedType",
+                    "message": format!("unsupported type: {uri}"),
+                    "retryable": false,
+                }))
+                .await,
+            ),
+        )
         .expect(times)
         .mount_as_scoped(server)
         .await
+}
+
+/// A VTA that serves neither `rooms/keys/list/0.4` nor 0.3 is asked at 0.2, with the same
+/// request, and its answer read as 0.4's without `readMarker`.
+#[tokio::test]
+async fn room_list_falls_back_to_0_2_at_a_vta_without_0_3() {
+    let server = MockServer::start().await;
+    let _v4 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/rooms/keys/list/0.4",
+        1,
+    )
+    .await;
+    let _v3 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/rooms/keys/list/0.3",
+        1,
+    )
+    .await;
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = asked.clone();
+    let _v2 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type("https://trusttasks.org/spec/rooms/keys/list/0.2"))
+        .and(move |req: &wiremock::Request| {
+            if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+                seen.lock().unwrap().push(v["payload"].clone());
+            }
+            true
+        })
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(signed_response(json!({ "rooms": [] })).await),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let listed = c.room_list(true).await.unwrap();
+    assert!(listed.rooms.is_empty());
+    assert_eq!(
+        asked.lock().unwrap().clone(),
+        vec![json!({ "includePersonal": true })]
+    );
 }
 
 /// `rooms/keys/act/0.10` only: answered there, and never asked at an older version.
@@ -2540,13 +2835,32 @@ async fn room_act_never_falls_back_to_a_superseded_version() {
     }
 }
 
-/// The owner's group tasks go at their current version only: a VTA that does not serve it
-/// is reported as such, never asked at a superseded version.
+/// The owner's group tasks go at their current version, and at the one trust-tasks-tf
+/// #1552 superseded — the same task with 2,048-character DIDs — of a VTA without it; never
+/// further back. A VTA serving neither is reported as such.
 #[tokio::test]
 async fn room_group_tasks_never_fall_back_to_a_superseded_version() {
     let server = MockServer::start().await;
     let room = "did:webvh:example.com:rooms:northwind";
     let member = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    let _add_new = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/rooms/owner/group/add/0.4",
+        1,
+    )
+    .await;
+    let _renew_new = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/rooms/owner/group/renew/0.3",
+        1,
+    )
+    .await;
+    let _remove_new = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/rooms/owner/group/remove/0.5",
+        1,
+    )
+    .await;
     let _add = mount_unsupported(
         &server,
         "https://trusttasks.org/spec/rooms/owner/group/add/0.3",
@@ -2601,34 +2915,32 @@ async fn an_earlier_removal_refused_is_final_and_never_falls_back() {
     let server = MockServer::start().await;
     let room = "did:webvh:example.com:rooms:northwind";
     let earlier = "did:key:z6MkEarlier";
-    let refusal = |code: &str| {
-        ResponseTemplate::new(409).set_body_json(json!({
-            "id": "urn:uuid:00000000-0000-4000-8000-000000000001",
-            "type": "https://trusttasks.org/spec/trust-task-error/0.5",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            "payload": {
+    let refusal = |code: &'static str| async move {
+        ResponseTemplate::new(409).set_body_json(
+            signed_refusal(json!({
                 "code": code,
                 "message": "an earlier removal did not take effect",
                 "retryable": true,
                 "details": { "member": earlier, "code": "permissionDenied", "listKept": true },
-            },
-        }))
+            }))
+            .await,
+        )
     };
     let _add = Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(task_type(
-            "https://trusttasks.org/spec/rooms/owner/group/add/0.3",
+            "https://trusttasks.org/spec/rooms/owner/group/add/0.4",
         ))
-        .respond_with(refusal("rooms/owner/group/add:earlierRemovalRefused"))
+        .respond_with(refusal("rooms/owner/group/add:earlierRemovalRefused").await)
         .expect(1)
         .mount_as_scoped(&server)
         .await;
     let _renew = Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(task_type(
-            "https://trusttasks.org/spec/rooms/owner/group/renew/0.2",
+            "https://trusttasks.org/spec/rooms/owner/group/renew/0.3",
         ))
-        .respond_with(refusal("rooms/owner/group/renew:earlierRemovalRefused"))
+        .respond_with(refusal("rooms/owner/group/renew:earlierRemovalRefused").await)
         .expect(1)
         .mount_as_scoped(&server)
         .await;
@@ -2698,7 +3010,8 @@ async fn room_owner_register_never_falls_back_to_0_1() {
 
 // ── rooms/keys/list 0.2 ──────────────────────────────────────────────
 
-/// `include_personal` is the request's `includePersonal`, and only when asked.
+/// `include_personal` is the request's `includePersonal`, and only when asked; the list
+/// is asked at 0.4 (trust-tasks-tf #1552).
 #[tokio::test]
 async fn room_list_asks_for_labels_only_when_told() {
     let server = MockServer::start().await;
@@ -2706,7 +3019,7 @@ async fn room_list_asks_for_labels_only_when_told() {
     let seen = asked.clone();
     Mock::given(method("POST"))
         .and(path("/trust-tasks"))
-        .and(task_type("https://trusttasks.org/spec/rooms/keys/list/0.2"))
+        .and(task_type("https://trusttasks.org/spec/rooms/keys/list/0.4"))
         .and(move |req: &wiremock::Request| {
             if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
                 seen.lock().unwrap().push(v["payload"].clone());
@@ -2723,4 +3036,87 @@ async fn room_list_asks_for_labels_only_when_told() {
     c.room_list(true).await.unwrap();
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked, vec![json!({}), json!({ "includePersonal": true })]);
+}
+
+// ── vta/dids/resolve 0.3, falling back to 0.2, then 0.1 ────────────────────
+
+/// `vta/dids/resolve/0.3` (trust-tasks-tf #1648): a VTA that serves neither
+/// 0.3 nor 0.2 refuses each `unsupportedType`, and is asked the same request at
+/// 0.1, whose answer is read as 0.3's.
+#[tokio::test]
+async fn resolve_did_via_vta_falls_back_to_0_1_at_a_vta_without_0_2() {
+    let server = MockServer::start().await;
+    let _v3 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/vta/dids/resolve/0.3",
+        1,
+    )
+    .await;
+    let _v2 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/vta/dids/resolve/0.2",
+        1,
+    )
+    .await;
+    let did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    let _v1 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(
+            "https://trusttasks.org/spec/vta/dids/resolve/0.1",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                signed_response_typed(
+                    "https://trusttasks.org/spec/vta/dids/resolve/0.1#response",
+                    json!({
+                        "didDocument": { "id": did },
+                        "didDocumentMetadata": {},
+                        "didResolutionMetadata": { "contentType": "application/did+json" },
+                    }),
+                )
+                .await,
+            ),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let r = c.resolve_did_via_vta(did, None, None).await.unwrap();
+    assert_eq!(serde_json::to_value(&r).unwrap()["didDocument"]["id"], did);
+}
+
+/// A VTA that serves `vta/dids/resolve/0.3` is asked 0.3 and nothing else.
+#[tokio::test]
+async fn resolve_did_via_vta_asks_0_3_first() {
+    let server = MockServer::start().await;
+    let did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    let _v3 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(
+            "https://trusttasks.org/spec/vta/dids/resolve/0.3",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                signed_response_typed(
+                    "https://trusttasks.org/spec/vta/dids/resolve/0.3#response",
+                    json!({
+                        "didDocument": { "id": did },
+                        "didDocumentMetadata": {},
+                        "didResolutionMetadata": { "contentType": "application/did+json" },
+                    }),
+                )
+                .await,
+            ),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let _older = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/vta/dids/resolve/0.2",
+        0,
+    )
+    .await;
+    let c = client(&server).await;
+    c.resolve_did_via_vta(did, None, None).await.unwrap();
 }

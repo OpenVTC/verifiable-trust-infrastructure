@@ -1,8 +1,9 @@
 //! HCP access tokens: opaque, 256-bit, hashed at rest (hcp.md §4.2, §11
 //! decision 5).
 //!
-//! - **Opaque.** A token is 32 bytes from the OS RNG, base64url without
-//!   padding. It encodes nothing; the grant is found by its hash.
+//! - **Opaque.** A token is 32 bytes from `rand`'s thread-local CSPRNG
+//!   (seeded from the OS), base64url without padding. It encodes nothing; the
+//!   grant is found by its hash.
 //! - **Hashed at rest.** Only [`TokenHash`] (SHA-256) is ever stored, in the
 //!   `hcp_tokens` keyspace, which is excluded from backup: a token hash is
 //!   never restored (§10).
@@ -35,7 +36,7 @@ pub const TOKEN_BYTES: usize = 32;
 pub struct AccessToken(Zeroizing<String>);
 
 impl AccessToken {
-    /// Mint a fresh token: [`TOKEN_BYTES`] from the OS RNG, base64url without
+    /// Mint a fresh token: [`TOKEN_BYTES`] from the thread-local CSPRNG, base64url without
     /// padding.
     #[must_use]
     pub fn mint() -> Self {

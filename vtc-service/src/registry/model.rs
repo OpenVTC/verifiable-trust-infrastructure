@@ -13,9 +13,11 @@
 //! retry-schedule helper. Lives here so it can be unit-tested
 //! independently of the syncer task.
 
-use chrono::{DateTime, Utc};
+use std::time::{Duration, SystemTime};
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use vti_rooms::clock;
 
 /// Wire-form status for [`RegistryRecord::status`]. Mirrors the
 /// `status ∈ { Active, Departed }` enumeration in spec §5.7.
@@ -35,10 +37,13 @@ pub enum RegistryStatus {
 pub struct RegistryRecord {
     pub member_did: String,
     pub status: RegistryStatus,
-    pub active_from: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub active_from: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_to: Option<DateTime<Utc>>,
-    pub last_synced_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub active_to: Option<SystemTime>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub last_synced_at: SystemTime,
     /// Where to read the member's external card, while one is published
     /// (`vtc/directory/card/publish`, *The registry pointer*). Carries no
     /// profile value.
@@ -78,7 +83,7 @@ impl RegistryRecord {
     /// Convenience constructor for an Active record being
     /// freshly published.
     pub fn fresh_active(member_did: impl Into<String>) -> Self {
-        let now = Utc::now();
+        let now = clock::now();
         Self {
             member_did: member_did.into(),
             status: RegistryStatus::Active,
@@ -95,15 +100,15 @@ impl RegistryRecord {
     /// it `None`; Historical fills it).
     pub fn departed(
         member_did: impl Into<String>,
-        active_from: DateTime<Utc>,
-        active_to: Option<DateTime<Utc>>,
+        active_from: SystemTime,
+        active_to: Option<SystemTime>,
     ) -> Self {
         Self {
             member_did: member_did.into(),
             status: RegistryStatus::Departed,
             active_from,
             active_to,
-            last_synced_at: Utc::now(),
+            last_synced_at: clock::now(),
             directory_card: None,
         }
     }
@@ -123,7 +128,7 @@ impl RegistryRecord {
                 Some(Self::fresh_active(&job.member_did))
             }
             SyncJobKind::MarkDeparted => {
-                let now = Utc::now();
+                let now = clock::now();
                 // Historical fills the active window's end; Tombstone
                 // leaves `active_to` open (`None`).
                 let active_to = (job.disposition.as_deref() == Some("historical")).then_some(now);
@@ -215,11 +220,14 @@ pub struct SyncJob {
     /// `MarkDeparted` path. `None` on publish / update jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposition: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_attempted_at: Option<DateTime<Utc>>,
-    pub next_attempt_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub last_attempted_at: Option<SystemTime>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub next_attempt_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub state: SyncJobState,
@@ -234,7 +242,7 @@ pub struct SyncJob {
 impl SyncJob {
     /// Construct a fresh job, eligible for immediate dispatch.
     pub fn fresh(kind: SyncJobKind, member_did: impl Into<String>) -> Self {
-        let now = Utc::now();
+        let now = clock::now();
         Self {
             id: Uuid::new_v4(),
             kind,
@@ -252,7 +260,7 @@ impl SyncJob {
 
     /// `true` when the job is ready to dispatch (state is
     /// `Pending` and `next_attempt_at <= now`).
-    pub fn is_dispatchable(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_dispatchable(&self, now: SystemTime) -> bool {
         matches!(self.state, SyncJobState::Pending) && self.next_attempt_at <= now
     }
 
@@ -262,14 +270,15 @@ impl SyncJob {
     /// DEFAULT_MAX_ATTEMPTS`.
     pub fn record_failure(&mut self, error: impl Into<String>) {
         self.attempts += 1;
-        self.last_attempted_at = Some(Utc::now());
+        self.last_attempted_at = Some(clock::now());
         self.last_error = Some(error.into());
         if self.attempts > DEFAULT_MAX_ATTEMPTS {
             self.state = SyncJobState::Failed;
             return;
         }
         let backoff = exponential_backoff_seconds(self.attempts);
-        self.next_attempt_at = Utc::now() + chrono::Duration::seconds(backoff);
+        self.next_attempt_at =
+            clock::add(clock::now(), Duration::from_secs(backoff.unsigned_abs()));
         self.state = SyncJobState::Pending;
     }
 
@@ -278,7 +287,7 @@ impl SyncJob {
     /// complete — the audit envelope + the row deletion both
     /// happen inside the syncer.
     pub fn record_success(&mut self) {
-        self.last_attempted_at = Some(Utc::now());
+        self.last_attempted_at = Some(clock::now());
         self.last_error = None;
         self.state = SyncJobState::Complete;
     }
@@ -303,6 +312,19 @@ pub fn exponential_backoff_seconds(attempts: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mirror rows and queue rows chrono wrote read back and write out byte
+    /// for byte (RFC 3339, `Z`, as many fraction digits as the instant had).
+    #[test]
+    fn stored_records_written_by_chrono_round_trip() {
+        let record = r#"{"memberDid":"did:key:zMember","status":"departed","activeFrom":"2026-01-01T00:00:00Z","activeTo":"2026-08-01T12:30:00.123456789Z","lastSyncedAt":"2026-08-01T12:30:01.250Z"}"#;
+        let parsed: RegistryRecord = serde_json::from_str(record).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), record);
+
+        let job = r#"{"id":"6f1c2b9e-1d2a-4c55-9a7e-3a1f0e5b7c11","kind":"publishMember","memberDid":"did:key:zMember","createdAt":"2026-01-01T00:00:00.000001Z","attempts":3,"lastAttemptedAt":"2026-01-01T00:01:00Z","nextAttemptAt":"2026-01-01T00:02:00.500Z","lastError":"timeout","state":"pending","rtbfBatched":false}"#;
+        let parsed: SyncJob = serde_json::from_str(job).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), job);
+    }
 
     #[test]
     fn backoff_is_monotonic_until_cap() {
@@ -329,7 +351,7 @@ mod tests {
     #[test]
     fn fresh_job_is_immediately_dispatchable() {
         let job = SyncJob::fresh(SyncJobKind::PublishMember, "did:key:zX");
-        assert!(job.is_dispatchable(Utc::now() + chrono::Duration::seconds(1)));
+        assert!(job.is_dispatchable(clock::add(clock::now(), Duration::from_secs(1))));
         assert_eq!(job.attempts, 0);
         assert_eq!(job.state, SyncJobState::Pending);
     }
@@ -389,7 +411,7 @@ mod tests {
 
     #[test]
     fn departed_omits_active_to_when_none() {
-        let from = Utc::now();
+        let from = clock::now();
         let rec = RegistryRecord::departed("did:key:zMember", from, None);
         let v = serde_json::to_value(&rec).unwrap();
         assert!(

@@ -39,15 +39,20 @@ pub enum UpdateDidWebvhError {
     #[error("invalid document: {0}")]
     InvalidDocument(String),
 
-    /// Caller-supplied witness configuration is invalid (witness DID
-    /// did not resolve, malformed witness entry, …).
-    #[error("invalid witness configuration: {0}")]
+    /// Witnesses this VTA does not support yet: the caller names some, or the
+    /// log's next entry needs proofs by those it already names.
+    #[error("witnesses not supported: {0}")]
     InvalidWitness(String),
 
     /// Caller-supplied watcher URL is invalid (parse error, wrong
     /// scheme, query/fragment present, …).
     #[error("invalid watcher: {0}")]
     InvalidWatcher(String),
+
+    /// A caller-supplied parameter is out of range — `preRotationCount`
+    /// above [`crate::operations::did_webvh::MAX_PRE_ROTATION_COUNT`].
+    #[error("invalid parameter: {0}")]
+    InvalidParameter(String),
 
     /// Underlying `didwebvh-rs` library error *other than* a refused
     /// transition: a malformed stored log, a missing record, an
@@ -94,12 +99,57 @@ pub enum UpdateDidWebvhError {
     #[error("scidAliasRequired: {0}")]
     ScidAliasRequired(String),
 
-    /// A `scidAlsoKnownAs` update whose resulting document and parameters equal
+    /// A `scidAlsoKnownAs`, `xwingKeyAgreement`, `mlKem1024KeyAgreement` or
+    /// `pqHybridDidcomm` update whose resulting document and parameters equal
     /// the latest entry's. Nothing is published and the update key is not
     /// rotated. `vta/webvh/dids/update/1.1` answers with its declared
     /// `noChange`.
     #[error("noChange: {0}")]
     NoChange(String),
+
+    /// `xwingKeyAgreement: true`: this VTA offers the sealed transfer version
+    /// 3 alone and lists no X-Wing key (`vta/webvh/dids/update/1.4`, "An agent
+    /// may offer version 3 alone"). Nothing is published. 1.4 answers with its
+    /// declared `xwingKeyNotOffered`.
+    #[error("xwingKeyNotOffered: {0}")]
+    XwingKeyNotOffered(String),
+
+    /// The resulting document would list an X-Wing key-agreement method whose
+    /// key its X25519 key-agreement secret derives — the derivation of 1.2 and
+    /// 1.3, which a quantum adversary undoes from the published X25519 key.
+    /// Nothing is published. 1.4 answers with its declared `derivedXWingKey`.
+    #[error("derivedXWingKey: {0}")]
+    DerivedXWingKey(String),
+
+    /// The resulting document would list an X-Wing key-agreement method whose
+    /// key this VTA did not mint for the DID. A caller never chooses the key a
+    /// sender seals to. Nothing is published.
+    /// 1.4 answers with its declared `sealingKeyNotHeld`.
+    #[error("sealingKeyNotHeld: {0}")]
+    SealingKeyNotHeld(String),
+
+    /// The resulting document would list an ML-KEM-1024 key-agreement method
+    /// whose decapsulation key this VTA does not hold — supplied in
+    /// `document`, or already listed when `mlKem1024KeyAgreement` is `true`.
+    /// A caller never chooses the key a sender encapsulates to. Nothing is
+    /// published. `vta/webvh/dids/update/1.4` answers with its declared
+    /// `mlKemKeyNotHeld`.
+    #[error("mlKemKeyNotHeld: {0}")]
+    MlKemKeyNotHeld(String),
+
+    /// `pqHybridDidcomm: true`, but the resulting document lists no ML-KEM
+    /// key-agreement method whose decapsulation key this VTA holds, or no
+    /// `DIDCommMessaging` service whose `accept` list names `didcomm/v2`.
+    /// Nothing is published. `vta/webvh/dids/update/1.4` answers with its
+    /// declared `pqHybridKeyUnavailable`.
+    #[error("pqHybridKeyUnavailable: {0}")]
+    PqHybridKeyUnavailable(String),
+
+    /// The DID is a key-role identity, whose history only the key-role log
+    /// append writes (`vta/dids/*`; VTI-KEY-113, VTI-KEY-180). Refused on
+    /// every single-key update path, audited.
+    #[error("keyRoleIdentity: {0}")]
+    KeyRoleIdentity(String),
 
     /// Failed to publish the new log entry to the webvh hosting server.
     /// The local log was written successfully; the operator can retry
@@ -137,23 +187,46 @@ impl UpdateDidWebvhError {
     }
 }
 
+/// What every "no such DID" and "not a DID you can reach" says on the wire,
+/// so the two cannot be told apart (CWE-204).
+pub const DID_NOT_REACHABLE: &str =
+    "no DID by that identifier is held in a context this caller can reach";
+
+/// Longest library rejection text forwarded to the caller, in characters.
+pub(crate) const MAX_REJECTION_CHARS: usize = 512;
+
 impl From<UpdateDidWebvhError> for AppError {
     fn from(err: UpdateDidWebvhError) -> Self {
         match err {
             // Both NotFound and Forbidden map to NotFound at the wire
             // boundary so an admin of context A can't probe whether a
             // DID exists in context B.
+            //
+            // The *message* is uniform too: the variants' own text names the
+            // context a DID lives in ("not an admin of context `payroll`") or
+            // differs between "absent" and "not yours", either of which would
+            // rebuild the oracle the status collapse removes. The detail goes
+            // to the log.
             UpdateDidWebvhError::NotFound(msg) | UpdateDidWebvhError::Forbidden(msg) => {
-                AppError::NotFound(msg)
+                tracing::debug!(detail = %msg, "webvh DID not reachable by this caller");
+                AppError::NotFound(DID_NOT_REACHABLE.into())
             }
             UpdateDidWebvhError::Conflict(msg) => AppError::Conflict(msg),
             UpdateDidWebvhError::InvalidDocument(msg)
             | UpdateDidWebvhError::InvalidWitness(msg)
-            | UpdateDidWebvhError::InvalidWatcher(msg) => AppError::Validation(msg),
+            | UpdateDidWebvhError::InvalidWatcher(msg)
+            | UpdateDidWebvhError::InvalidParameter(msg)
+            | UpdateDidWebvhError::KeyRoleIdentity(msg) => AppError::Validation(msg),
             // Kept as the variant's own text: the declared code leads it, so an
             // operator on a path that cannot answer with the code (a 1.0
             // request, a consent dry-run) still reads which refusal it was.
-            e @ (UpdateDidWebvhError::ScidAliasRequired(_) | UpdateDidWebvhError::NoChange(_)) => {
+            e @ (UpdateDidWebvhError::ScidAliasRequired(_)
+            | UpdateDidWebvhError::NoChange(_)
+            | UpdateDidWebvhError::XwingKeyNotOffered(_)
+            | UpdateDidWebvhError::DerivedXWingKey(_)
+            | UpdateDidWebvhError::SealingKeyNotHeld(_)
+            | UpdateDidWebvhError::MlKemKeyNotHeld(_)
+            | UpdateDidWebvhError::PqHybridKeyUnavailable(_)) => {
                 AppError::Validation(e.to_string())
             }
             UpdateDidWebvhError::Library(msg)
@@ -163,9 +236,12 @@ impl From<UpdateDidWebvhError> for AppError {
             // refused their update and not just its complaint. The wording
             // mirrors the variant's `#[error]` attribute above, and the
             // `rejected_carries_the_reason_to_the_caller` test pins it.
-            UpdateDidWebvhError::Rejected(msg) => {
-                AppError::Validation(format!("webvh rejected this update: {msg}"))
-            }
+            // Bounded and control-escaped: the library's text is not ours,
+            // and nothing else caps how much of it reaches the caller.
+            UpdateDidWebvhError::Rejected(msg) => AppError::Validation(format!(
+                "webvh rejected this update: {}",
+                vti_common::error::quote_untrusted(&msg, MAX_REJECTION_CHARS)
+            )),
             // The transports' own refusal, passed through so the caller learns
             // both protocol sets and the SDK recovers its typed variant.
             UpdateDidWebvhError::NoMatchingProtocol { refusal, .. } => {

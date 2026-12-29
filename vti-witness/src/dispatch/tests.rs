@@ -49,7 +49,7 @@ fn request(type_uri: &str, issuer: &str, recipient: &str, payload: Value) -> Val
         "type": type_uri,
         "issuer": issuer,
         "recipient": recipient,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": rfc3339_offset(SystemTime::now()),
         "payload": payload,
     })
 }
@@ -60,7 +60,7 @@ async fn send(identity: &IdentityContext, sender: &str, doc: &Value) -> Outcome 
         sender,
         &serde_json::to_vec(doc).unwrap(),
         &resolver(),
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
 }
@@ -96,6 +96,9 @@ fn error_code(reply: &Value) -> &str {
     reply["payload"]["code"].as_str().expect("an error code")
 }
 
+// trust-tasks-rs 0.45.3 marks trust-task-discovery/0.4 superseded by 0.5;
+// 0.4 is what this workspace speaks until it moves.
+#[allow(deprecated)]
 #[tokio::test]
 async fn discovery_is_answered_with_this_identitys_task_list_and_signed_by_it() {
     let identity = witness();
@@ -279,7 +282,9 @@ async fn a_stale_document_is_refused() {
     let identity = witness();
     let party = party();
     let mut doc = request(DISCOVERY_V0_4, &party.did, identity.did(), json!({}));
-    doc["issuedAt"] = json!((Utc::now() - chrono::TimeDelta::hours(2)).to_rfc3339());
+    doc["issuedAt"] = json!(rfc3339_offset(
+        SystemTime::now() - std::time::Duration::from_secs(2 * 3600)
+    ));
     let reply = signed_reply(&identity, &party.did, &doc).await;
     assert_eq!(error_code(&reply), "expired", "{reply:#}");
 }
@@ -298,7 +303,7 @@ async fn errors_and_responses_are_dropped_rather_than_answered() {
         "type": trust_tasks_rs::trust_task_error_type_uri().to_string(),
         "issuer": party.did,
         "recipient": identity.did(),
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": rfc3339_offset(SystemTime::now()),
         "payload": { "code": "unsupportedType", "retryable": false },
     });
     assert!(matches!(
@@ -312,7 +317,7 @@ async fn errors_and_responses_are_dropped_rather_than_answered() {
         "type": format!("{DISCOVERY_V0_4}#response"),
         "issuer": party.did,
         "recipient": identity.did(),
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": rfc3339_offset(SystemTime::now()),
         "payload": { "supportedTypes": [] },
     });
     assert!(matches!(
@@ -329,7 +334,7 @@ async fn bytes_that_are_not_a_trust_task_are_dropped() {
         "did:example:x",
         b"not json",
         &resolver(),
-        Utc::now(),
+        SystemTime::now(),
     )
     .await;
     assert!(matches!(outcome, Outcome::Drop(DropReason::NotJson)));
@@ -339,7 +344,7 @@ async fn bytes_that_are_not_a_trust_task_are_dropped() {
         "did:example:x",
         br#"{"hello":"world"}"#,
         &resolver(),
-        Utc::now(),
+        SystemTime::now(),
     )
     .await;
     assert!(matches!(outcome, Outcome::Drop(DropReason::NotATrustTask)));
@@ -370,4 +375,11 @@ fn the_witness_tasks_are_the_generated_uris_and_are_served() {
         assert!(SERVED.contains(&uri), "{uri}");
         assert!(uri.starts_with("https://trusttasks.org/spec/witness/session/"));
     }
+}
+
+/// The text chrono's `to_rfc3339()` wrote (`+00:00`), as these documents
+/// always carried.
+fn rfc3339_offset(t: SystemTime) -> String {
+    let z = affinidi_time::format_rfc3339(t).unwrap();
+    format!("{}+00:00", z.strip_suffix('Z').unwrap())
 }

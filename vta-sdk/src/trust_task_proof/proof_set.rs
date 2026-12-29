@@ -32,12 +32,16 @@
 //! anyone could append a proof to a credential and have its failure ignored.
 //!
 //! One kind of proof is set aside rather than refused: a proof whose
-//! `cryptosuite` this build does not implement. A verifier cannot check it,
-//! so it neither counts toward the "at least one" nor refuses the set — that
-//! is what lets a hybrid credential carry a suite a classical verifier has
-//! never heard of. A verifier that needs a particular suite says so with
-//! [`require_suites`], and a set whose required suite is absent is refused.
-//! A malformed proof, or a known suite whose proof fails, is never skipped.
+//! `cryptosuite` is outside the verifier's accepted set — one this build does
+//! not implement, one VTI does not accept (an RDFC suite), or one the operator
+//! has retired ([`retire`](crate::data_integrity_suites::retire)). It is not
+//! evaluated (VTI-KEY-102), so it neither counts toward the "at least one" nor
+//! refuses the set — that is what lets a hybrid credential carry a suite a
+//! classical verifier has never heard of, and what keeps a retired algorithm
+//! from vetoing an artefact its other proofs establish (VTI-KEY-013). A
+//! verifier that needs a particular suite says so with [`require_suites`], and
+//! a set whose required suite is absent is refused. A malformed proof, or an
+//! accepted suite whose proof fails, is never skipped.
 //!
 //! # The rule that is not about cryptography
 //!
@@ -56,18 +60,20 @@
 
 use serde_json::Value as JsonValue;
 
-use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions, crypto_suites::CryptoSuite};
+use affinidi_data_integrity::{DataIntegrityProof, crypto_suites::CryptoSuite};
 
 use super::purpose::{ProofPurpose, PurposeBound, PurposeVmResolver};
+use crate::data_integrity_suites;
 
-/// The proofs on `proof_value` that this build can verify, whether it carries
-/// one or several.
+/// The proofs on `proof_value` that this verifier evaluates, whether it
+/// carries one or several.
 ///
 /// A bare object is one proof — the historical shape, and the reason this is
-/// not simply `Vec::deserialize`. A proof whose `cryptosuite` this build does
-/// not implement is left out (see the module docs); if that leaves nothing, the
-/// document is refused, because a verifier that can check none of its proofs
-/// has no basis to accept it. A malformed proof is refused, naming its index.
+/// not simply `Vec::deserialize`. A proof whose `cryptosuite` is outside the
+/// [accepted set](crate::data_integrity_suites::accepted) is left out (see the
+/// module docs); if that leaves nothing, the document is refused, because a
+/// verifier that can check none of its proofs has no basis to accept it. A
+/// malformed proof is refused, naming its index.
 pub fn proof_set(proof_value: &JsonValue) -> Result<Vec<DataIntegrityProof>, String> {
     let raw: Vec<&JsonValue> = match proof_value {
         JsonValue::Array(items) => items.iter().collect(),
@@ -83,7 +89,7 @@ pub fn proof_set(proof_value: &JsonValue) -> Result<Vec<DataIntegrityProof>, Str
 
     let mut proofs = Vec::with_capacity(raw.len());
     for (i, v) in raw.iter().enumerate() {
-        if unsupported_suite(v) {
+        if not_evaluated(v) {
             continue;
         }
         proofs.push(
@@ -96,21 +102,25 @@ pub fn proof_set(proof_value: &JsonValue) -> Result<Vec<DataIntegrityProof>, Str
     }
     if proofs.is_empty() {
         return Err(
-            "no proof uses a cryptosuite this verifier implements, so none can be checked"
-                .to_string(),
+            "no proof uses a cryptosuite this verifier accepts, so none can be checked".to_string(),
         );
     }
     Ok(proofs)
 }
 
-/// A Data Integrity proof naming, as a string, a `cryptosuite` this build
-/// does not implement. Anything else — including a proof with no suite, or a
-/// suite that is not a string — is left for the parser to refuse.
-fn unsupported_suite(v: &JsonValue) -> bool {
+/// A Data Integrity proof naming, as a string, a `cryptosuite` outside the
+/// accepted set: one this build does not implement, or one it implements but
+/// does not [accept now](data_integrity_suites::is_accepted) (VTI-KEY-102).
+/// Anything else — including a proof with no suite, or a suite that is not a
+/// string — is left for the parser to refuse.
+fn not_evaluated(v: &JsonValue) -> bool {
     v.get("type").and_then(JsonValue::as_str) == Some("DataIntegrityProof")
         && v.get("cryptosuite")
             .and_then(JsonValue::as_str)
-            .is_some_and(|suite| CryptoSuite::try_from(suite).is_err())
+            .is_some_and(|suite| {
+                CryptoSuite::try_from(suite)
+                    .map_or(true, |suite| !data_integrity_suites::is_accepted(&suite))
+            })
 }
 
 /// Local policy: refuse `proofs` unless each of `required` suites is among
@@ -150,6 +160,8 @@ pub fn proof_signer_did(proof: &DataIntegrityProof) -> &str {
 /// The proof must declare that purpose, and its key is resolved for it, so a
 /// key its DID document lists only for another purpose — or only for key
 /// agreement — cannot make the proof.
+///
+/// Only the [accepted cryptosuites](crate::data_integrity_suites) verify.
 pub async fn verify_one<S>(
     proof: &DataIntegrityProof,
     doc: &S,
@@ -167,7 +179,7 @@ where
         ));
     }
     proof
-        .verify(doc, &bound, VerifyOptions::new())
+        .verify(doc, &bound, crate::data_integrity_suites::verify_options())
         .await
         .map_err(|e| e.to_string())
 }
@@ -247,7 +259,7 @@ impl VerifiedProofSet {
     }
 
     /// The proofs that were checked, all of which verified. Proofs in a suite
-    /// this build does not implement are not among them.
+    /// outside the accepted set are not among them.
     #[must_use]
     pub fn proofs(&self) -> &[DataIntegrityProof] {
         &self.proofs
@@ -287,7 +299,60 @@ pub async fn verify_proof_set(
         outcomes.push((did, r));
     }
     let signer = accept_all(&outcomes).map_err(ProofSetError::NotVerified)?;
+
+    // VTI-KEY-222: an attestation artefact must carry a verifying proof under
+    // every algorithm its signer publishes for attestation that this build
+    // implements, so a proof stripped from a hybrid set is refused.
+    if expected == ProofPurpose::AssertionMethod {
+        let published = resolver
+            .published_key_types(&signer, expected)
+            .await
+            .map_err(|e| {
+                ProofSetError::NotVerified(format!(
+                    "the signer's published attestation keys could not be read: {e}"
+                ))
+            })?;
+        require_published_algorithms(&proofs, &published).map_err(ProofSetError::NotVerified)?;
+    }
     Ok(VerifiedProofSet { signer, proofs })
+}
+
+/// VTI-KEY-222 over a verified set: where `published` names more than one
+/// algorithm, each one a cryptosuite [accepted now](data_integrity_suites::accepted)
+/// signs with must be the algorithm of at least one proof in `proofs` (which
+/// [`accept_all`] has already required to verify).
+///
+/// The accepted set, not the suites this build implements: a proof under a
+/// suite VTI does not accept, or one the operator has retired, is not evaluated
+/// (VTI-KEY-102), so demanding it would refuse every artefact of a signer
+/// publishing that algorithm (VTI-KEY-013).
+pub fn require_published_algorithms(
+    proofs: &[DataIntegrityProof],
+    published: &[affinidi_secrets_resolver::secrets::KeyType],
+) -> Result<(), String> {
+    if published.len() < 2 {
+        return Ok(());
+    }
+    let accepted = data_integrity_suites::accepted();
+    for algorithm in published {
+        if !accepted
+            .iter()
+            .any(|suite| suite.compatible_key_types().contains(algorithm))
+        {
+            continue;
+        }
+        let carried = proofs
+            .iter()
+            .any(|p| p.cryptosuite.compatible_key_types().contains(algorithm));
+        if !carried {
+            return Err(format!(
+                "the signer publishes a {algorithm:?} attestation key and this verifier \
+                 accepts a cryptosuite for it, but the document carries no proof under it \
+                 (VTI-KEY-222: a proof stripped from a hybrid set is refused)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -537,6 +602,87 @@ mod tests {
         assert!(err.contains("1 of 2 proofs"), "{err}");
     }
 
+    // ─── Accepted cryptosuites ──────────────────────────────────────────
+
+    const VC_V2: &str = "https://www.w3.org/ns/credentials/v2";
+
+    const VC_EXAMPLES: &str = "https://www.w3.org/ns/credentials/examples/v2";
+
+    fn credential(issuer: &str) -> JsonValue {
+        json!({
+            "@context": [VC_V2, VC_EXAMPLES],
+            "type": ["VerifiableCredential"],
+            "issuer": issuer,
+            "credentialSubject": { "id": "did:example:s", "role": "member" },
+        })
+    }
+
+    async fn proof_in(suite: CryptoSuite, secret: &Secret, doc: &JsonValue) -> DataIntegrityProof {
+        DataIntegrityProof::sign(
+            doc,
+            secret,
+            SignOptions::new()
+                .with_cryptosuite(suite)
+                .with_context(vec![VC_V2.to_string(), VC_EXAMPLES.to_string()])
+                .with_proof_purpose("assertionMethod"),
+        )
+        .await
+        .expect("sign")
+    }
+
+    /// A valid `eddsa-rdfc-2022` proof — one the library verifies when no
+    /// suite is restricted — does not verify here; the same credential with an
+    /// `eddsa-jcs-2022` proof does.
+    #[tokio::test]
+    async fn only_accepted_cryptosuites_verify() {
+        let (vm, secret) = did_key_signer(0x36);
+        let did = vm.split('#').next().unwrap().to_string();
+        let doc = credential(&did);
+        let resolver = TrustTaskVmResolver::did_key_only();
+
+        let rdfc = proof_in(CryptoSuite::EddsaRdfc2022, &secret, &doc).await;
+        rdfc.verify_with_public_key(
+            &doc,
+            secret.get_public_bytes(),
+            affinidi_data_integrity::VerifyOptions::new(),
+        )
+        .expect("the proof itself is valid");
+        verify_one(&rdfc, &doc, &resolver, ProofPurpose::AssertionMethod)
+            .await
+            .expect_err("eddsa-rdfc-2022 is not accepted");
+        let mut signed = doc.clone();
+        signed["proof"] = serde_json::to_value(&rdfc).unwrap();
+        verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect_err("eddsa-rdfc-2022 is not accepted in a proof set");
+
+        let jcs = proof_in(CryptoSuite::EddsaJcs2022, &secret, &doc).await;
+        verify_one(&jcs, &doc, &resolver, ProofPurpose::AssertionMethod)
+            .await
+            .expect("eddsa-jcs-2022 verifies");
+        signed["proof"] = serde_json::to_value(&jcs).unwrap();
+        assert_eq!(
+            verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+                .await
+                .expect("eddsa-jcs-2022 verifies")
+                .signer(),
+            did
+        );
+
+        // A JCS proof beside an RDFC one: the RDFC proof is outside the
+        // accepted set, so it is not evaluated (VTI-KEY-102) and the JCS proof
+        // decides.
+        signed["proof"] = json!([
+            serde_json::to_value(&jcs).unwrap(),
+            serde_json::to_value(&rdfc).unwrap()
+        ]);
+        let verified = verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect("the eddsa-jcs-2022 proof verifies; the rdfc one is set aside");
+        assert_eq!(verified.proofs().len(), 1);
+        assert_eq!(verified.proofs()[0].cryptosuite, CryptoSuite::EddsaJcs2022);
+    }
+
     // ─── verify_proof_set over a hybrid (Ed25519 + ML-DSA-44) signer ────
 
     const ISSUER: &str = "did:web:issuer.example";
@@ -557,6 +703,23 @@ mod tests {
                 .find(|(id, _)| id == vm)
                 .map(|(_, k)| k.clone())
                 .ok_or_else(|| DataIntegrityError::Resolver(format!("unknown method {vm}")))
+        }
+
+        async fn published_key_types(
+            &self,
+            did: &str,
+            _purpose: ProofPurpose,
+        ) -> Result<
+            Vec<affinidi_secrets_resolver::secrets::KeyType>,
+            affinidi_data_integrity::DataIntegrityError,
+        > {
+            let mut out = Vec::new();
+            for (id, key) in self.0.iter().map(|(id, k)| (id, k)) {
+                if id.split('#').next() == Some(did) && !out.contains(&key.key_type) {
+                    out.push(key.key_type);
+                }
+            }
+            Ok(out)
         }
     }
 
@@ -644,6 +807,329 @@ mod tests {
         );
     }
 
+    /// VTI-KEY-222: a signer publishing Ed25519 and ML-DSA-44 attestation keys
+    /// must prove under both; the classical proof alone, with the ML-DSA
+    /// proof stripped, is refused although it verifies.
+    #[tokio::test]
+    async fn vti_key_222_a_stripped_pq_proof_is_refused() {
+        let (ed, pq) = hybrid_keys();
+        let resolver = FixedKeys(vec![key_of(&ed), key_of(&pq)]);
+        let mut signed = sign_set(doc(), &[&ed, &pq], "assertionMethod").await;
+        let classical = signed["proof"][0].clone();
+        signed["proof"] = json!([classical]);
+        let err = verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect_err("a proof was stripped from the hybrid set");
+        assert!(
+            matches!(&err, ProofSetError::NotVerified(d) if d.contains("VTI-KEY-222")),
+            "{err:?}"
+        );
+
+        // The classical proof stripped instead is refused the same way.
+        let mut signed = sign_set(doc(), &[&ed, &pq], "assertionMethod").await;
+        let pq_only = signed["proof"][1].clone();
+        signed["proof"] = pq_only;
+        assert!(
+            verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+                .await
+                .is_err()
+        );
+    }
+
+    /// VTI-KEY-222 binds attestation proofs only. A signer publishing Ed25519
+    /// and ML-DSA-65 `authentication` keys — a `hybrid` key-role identity,
+    /// whose ML-DSA-65 key signs TSP (VTI-KEY-223) — still has a single
+    /// Ed25519 authentication proof on a Trust Task document accepted.
+    #[tokio::test]
+    async fn an_authentication_proof_is_not_held_to_every_published_algorithm() {
+        let ed = Secret::generate_ed25519(Some(&format!("{ISSUER}#key-0")), Some(&[0x43; 32]));
+        let pq = Secret::generate_ml_dsa_65(Some(&format!("{ISSUER}#key-3")), Some(&[0x44; 32]));
+        let resolver = FixedKeys(vec![key_of(&ed), key_of(&pq)]);
+        let signed = sign_set(doc(), &[&ed], "authentication").await;
+        verify_proof_set(&signed, ProofPurpose::Authentication, &resolver)
+            .await
+            .expect("one Ed25519 authentication proof from a hybrid signer");
+    }
+
+    /// VTI-KEY-222 binds only where more than one algorithm is published: a
+    /// classical-only signer's single proof is unaffected.
+    #[tokio::test]
+    async fn vti_key_222_a_single_algorithm_signer_is_unaffected() {
+        let (ed, _) = hybrid_keys();
+        let resolver = FixedKeys(vec![key_of(&ed)]);
+        let signed = sign_set(doc(), &[&ed], "assertionMethod").await;
+        verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect("one algorithm published, one proof");
+    }
+
+    /// The rule over published algorithms, without signatures.
+    #[test]
+    fn vti_key_222_require_published_algorithms() {
+        use affinidi_secrets_resolver::secrets::KeyType;
+        let _policy = data_integrity_suites::TEST_SUITE_POLICY.blocking_lock();
+        let proof = |suite: &str| -> DataIntegrityProof {
+            let mut p = a_proof("did:example:alice#k");
+            p["cryptosuite"] = json!(suite);
+            serde_json::from_value(p).unwrap()
+        };
+        let both = [KeyType::Ed25519, KeyType::MlDsa44];
+        assert!(require_published_algorithms(&[proof("eddsa-jcs-2022")], &both).is_err());
+        assert!(require_published_algorithms(&[proof("mldsa44-jcs-2024")], &both).is_err());
+        assert!(
+            require_published_algorithms(
+                &[proof("eddsa-jcs-2022"), proof("mldsa44-jcs-2024")],
+                &both
+            )
+            .is_ok()
+        );
+        assert!(
+            require_published_algorithms(&[proof("eddsa-jcs-2022")], &[KeyType::Ed25519]).is_ok()
+        );
+        // ML-DSA-65 and ML-DSA-87 now have accepted suites, so a signer
+        // publishing either must prove under it.
+        for (key_type, suite) in [
+            (KeyType::MlDsa65, "mldsa65-jcs-2024"),
+            (KeyType::MlDsa87, "mldsa87-jcs-2024"),
+        ] {
+            let published = [KeyType::Ed25519, key_type];
+            assert!(
+                require_published_algorithms(&[proof("eddsa-jcs-2022")], &published).is_err(),
+                "{suite}"
+            );
+            assert!(
+                require_published_algorithms(&[proof("eddsa-jcs-2022"), proof(suite)], &published)
+                    .is_ok(),
+                "{suite}"
+            );
+            // An ML-DSA-44 proof is not an ML-DSA-65 or -87 one.
+            assert!(
+                require_published_algorithms(
+                    &[proof("eddsa-jcs-2022"), proof("mldsa44-jcs-2024")],
+                    &published
+                )
+                .is_err(),
+                "{suite}"
+            );
+        }
+    }
+
+    /// Restores the accepted suites when a test that retired one ends, even
+    /// by panicking.
+    struct Unretire;
+
+    impl Drop for Unretire {
+        fn drop(&mut self) {
+            data_integrity_suites::retire(&[]).expect("restore the accepted suites");
+        }
+    }
+
+    /// VTI-KEY-013 with VTI-KEY-102 and VTI-KEY-222: once `mldsa87-jcs-2024`
+    /// is retired, an Ed25519 + ML-DSA-87 signer's set verifies on its
+    /// `eddsa-jcs-2022` proof. The retired proof is set aside rather than
+    /// evaluated, and it is not demanded; accepted again, it is both.
+    #[tokio::test]
+    async fn vti_key_013_a_retired_suite_neither_vetoes_nor_is_demanded() {
+        let _policy = data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+        let ed = Secret::generate_ed25519(Some(&format!("{ISSUER}#key-0")), Some(&[0x51; 32]));
+        let pq = Secret::generate_ml_dsa_87(Some(&format!("{ISSUER}#key-3")), Some(&[0x52; 32]));
+        let resolver = FixedKeys(vec![key_of(&ed), key_of(&pq)]);
+        let signed = sign_set(doc(), &[&ed, &pq], "assertionMethod").await;
+        let mut classical_only = signed.clone();
+        classical_only["proof"] = json!([signed["proof"][0].clone()]);
+        // A broken ML-DSA-87 proof: evaluated, it refuses the set.
+        let mut broken = signed.clone();
+        broken["proof"][1]["proofValue"] = signed["proof"][0]["proofValue"].clone();
+
+        data_integrity_suites::retire(&["mldsa87-jcs-2024".into()]).expect("retire");
+        let _restore = Unretire;
+        let verified = verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect("the retired proof is set aside");
+        assert_eq!(verified.proofs().len(), 1);
+        verify_proof_set(&classical_only, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect("a retired suite's proof is not demanded");
+        verify_proof_set(&broken, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect("a retired proof is not evaluated, so its failure refuses nothing");
+
+        data_integrity_suites::retire(&[]).expect("accept it again");
+        assert_eq!(
+            verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+                .await
+                .expect("both proofs verify")
+                .proofs()
+                .len(),
+            2
+        );
+        assert!(
+            verify_proof_set(&classical_only, ProofPurpose::AssertionMethod, &resolver)
+                .await
+                .is_err(),
+            "accepted again, the ML-DSA-87 proof is required"
+        );
+        assert!(
+            verify_proof_set(&broken, ProofPurpose::AssertionMethod, &resolver)
+                .await
+                .is_err(),
+            "accepted again, the broken proof is evaluated"
+        );
+    }
+
+    // ─── ML-DSA-65 and ML-DSA-87 ────────────────────────────────────────
+
+    /// An ML-DSA key of `set` (44, 65 or 87) under [`ISSUER`] at `fragment`.
+    fn ml_dsa_key(set: u8, fragment: &str, seed: u8) -> Secret {
+        let id = format!("{ISSUER}#{fragment}");
+        match set {
+            44 => Secret::generate_ml_dsa_44(Some(&id), Some(&[seed; 32])),
+            65 => Secret::generate_ml_dsa_65(Some(&id), Some(&[seed; 32])),
+            87 => Secret::generate_ml_dsa_87(Some(&id), Some(&[seed; 32])),
+            _ => unreachable!("not an ML-DSA parameter set: {set}"),
+        }
+    }
+
+    /// Each new suite: a valid proof verifies under the key that fixes its
+    /// suite, a tampered document is refused, and every pairing of the proof
+    /// with another suite's name or another algorithm's key is refused.
+    #[tokio::test]
+    async fn mldsa65_and_mldsa87_jcs_proofs_verify_and_refuse_cross_pairs() {
+        let _policy = data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+        for (set, suite) in [
+            (65u8, CryptoSuite::MlDsa65Jcs2024),
+            (87, CryptoSuite::MlDsa87Jcs2024),
+        ] {
+            let key = ml_dsa_key(set, "key-pq", set);
+            let resolver = FixedKeys(vec![key_of(&key)]);
+            let signed = sign_set(doc(), &[&key], "assertionMethod").await;
+            assert_eq!(signed["proof"][0]["cryptosuite"], suite.to_string());
+
+            let verified = verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+                .await
+                .unwrap_or_else(|e| panic!("{suite}: {e}"));
+            assert_eq!(verified.signer(), ISSUER);
+            require_suites(verified.proofs(), &[suite]).expect("checked");
+
+            // Tampered: the document changed after signing.
+            let mut tampered = signed.clone();
+            tampered["credentialSubject"]["id"] = json!("did:example:mallory");
+            assert!(
+                verify_proof_set(&tampered, ProofPurpose::AssertionMethod, &resolver)
+                    .await
+                    .is_err(),
+                "{suite}: tampered"
+            );
+
+            // Cross suite: the proof renamed to every other accepted suite.
+            for other in data_integrity_suites::ACCEPTED_CRYPTOSUITES {
+                if *other == suite {
+                    continue;
+                }
+                let mut renamed = signed.clone();
+                renamed["proof"][0]["cryptosuite"] = json!(other.to_string());
+                assert!(
+                    verify_proof_set(&renamed, ProofPurpose::AssertionMethod, &resolver)
+                        .await
+                        .is_err(),
+                    "{suite} renamed {other}"
+                );
+            }
+
+            // Cross key: the method resolves to a key of another algorithm.
+            for wrong in [
+                Secret::generate_ed25519(Some(&key.id), Some(&[0x70; 32])),
+                ml_dsa_key(44, "key-pq", 0x71),
+                ml_dsa_key(if set == 65 { 87 } else { 65 }, "key-pq", 0x72),
+            ] {
+                let resolver = FixedKeys(vec![key_of(&wrong)]);
+                let err = verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+                    .await
+                    .expect_err("a key of another algorithm");
+                assert!(
+                    matches!(&err, ProofSetError::NotVerified(_)),
+                    "{suite} under {:?}: {err:?}",
+                    wrong.get_key_type()
+                );
+            }
+        }
+    }
+
+    /// `mldsa65-rdfc-2024` is implemented by the library but not accepted:
+    /// alone it leaves nothing to evaluate, and beside an accepted proof it
+    /// is set aside (VTI-KEY-102).
+    #[tokio::test]
+    async fn mldsa65_rdfc_2024_is_not_evaluated() {
+        let _policy = data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+        let ed = Secret::generate_ed25519(Some(&format!("{ISSUER}#key-0")), Some(&[0x73; 32]));
+        let pq = ml_dsa_key(65, "key-pq", 0x74);
+        let resolver = FixedKeys(vec![key_of(&ed)]);
+        let doc = credential(ISSUER);
+        let rdfc = proof_in(CryptoSuite::MlDsa65Rdfc2024, &pq, &doc).await;
+        rdfc.verify_with_public_key(
+            &doc,
+            pq.get_public_bytes(),
+            affinidi_data_integrity::VerifyOptions::new(),
+        )
+        .expect("the proof itself is valid");
+
+        let mut signed = doc.clone();
+        signed["proof"] = serde_json::to_value(&rdfc).unwrap();
+        assert!(matches!(
+            verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver).await,
+            Err(ProofSetError::Unreadable(_))
+        ));
+
+        let jcs = proof_in(CryptoSuite::EddsaJcs2022, &ed, &doc).await;
+        signed["proof"] = json!([
+            serde_json::to_value(&jcs).unwrap(),
+            serde_json::to_value(&rdfc).unwrap()
+        ]);
+        let verified = verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect("the rdfc proof is set aside");
+        assert_eq!(verified.proofs().len(), 1);
+    }
+
+    /// A proof set of Ed25519, ML-DSA-65 and ML-DSA-87 from one signer
+    /// verifies with every proof checked, and VTI-KEY-222 refuses it with
+    /// either post-quantum proof stripped.
+    #[tokio::test]
+    async fn a_hybrid_ed25519_mldsa65_mldsa87_set_verifies_and_refuses_stripping() {
+        let _policy = data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+        let ed = Secret::generate_ed25519(Some(&format!("{ISSUER}#key-0")), Some(&[0x75; 32]));
+        let pq65 = ml_dsa_key(65, "key-65", 0x76);
+        let pq87 = ml_dsa_key(87, "key-87", 0x77);
+        let resolver = FixedKeys(vec![key_of(&ed), key_of(&pq65), key_of(&pq87)]);
+        let signed = sign_set(doc(), &[&ed, &pq65, &pq87], "assertionMethod").await;
+
+        let verified = verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect("every proof verifies");
+        assert_eq!(verified.proofs().len(), 3);
+        require_suites(
+            verified.proofs(),
+            &[
+                CryptoSuite::EddsaJcs2022,
+                CryptoSuite::MlDsa65Jcs2024,
+                CryptoSuite::MlDsa87Jcs2024,
+            ],
+        )
+        .expect("all three suites were checked");
+
+        for stripped in [1usize, 2] {
+            let mut fewer = signed.clone();
+            fewer["proof"].as_array_mut().unwrap().remove(stripped);
+            let err = verify_proof_set(&fewer, ProofPurpose::AssertionMethod, &resolver)
+                .await
+                .expect_err("a post-quantum proof was stripped");
+            assert!(
+                matches!(&err, ProofSetError::NotVerified(d) if d.contains("VTI-KEY-222")),
+                "{err:?}"
+            );
+        }
+    }
+
     /// A proof from a second party appended to a genuine one is refused, even
     /// though both signatures are real.
     #[tokio::test]
@@ -699,5 +1185,106 @@ mod tests {
                 .unwrap_err(),
             ProofSetError::NotAnObject
         );
+    }
+
+    // ─── Proof sets made by vta-signing (VTI-KEY-103, VTI-KEY-222) ──────
+
+    /// `vta-signing`'s Ed25519 and ML-DSA-44 attestation keys under
+    /// [`ISSUER`], the `vta-key-roles` template's pair, with the resolver
+    /// their DID document would give.
+    fn vta_signing_attestation_keys() -> (
+        vta_signing::SigningSecret,
+        vta_signing::SigningSecret,
+        FixedKeys,
+    ) {
+        use affinidi_secrets_resolver::secrets::KeyType;
+        use vta_signing::Signer as _;
+        let ed = vta_signing::SigningSecret::ed25519([0x51; 32]);
+        let ml = vta_signing::SigningSecret::ml_dsa_from_seed(
+            vta_signing::Algorithm::MlDsa44,
+            &[0x52; 32],
+        )
+        .expect("an ML-DSA-44 seed");
+        let resolver = FixedKeys(vec![
+            (
+                format!("{ISSUER}#attest-ed"),
+                ResolvedKey::new(KeyType::Ed25519, ed.public_key().as_bytes().to_vec()),
+            ),
+            (
+                format!("{ISSUER}#attest-mldsa"),
+                ResolvedKey::new(KeyType::MlDsa44, ml.public_key().as_bytes().to_vec()),
+            ),
+        ]);
+        (ed, ml, resolver)
+    }
+
+    fn vta_signing_set(
+        ed: &vta_signing::SigningSecret,
+        ml: &vta_signing::SigningSecret,
+    ) -> JsonValue {
+        let ed_vm = format!("{ISSUER}#attest-ed");
+        let ml_vm = format!("{ISSUER}#attest-mldsa");
+        vta_signing::di::sign_proof_set(
+            &[(ed, ed_vm.as_str()), (ml, ml_vm.as_str())],
+            &credential(ISSUER),
+            "2026-12-15T00:00:00Z",
+        )
+        .expect("a proof set")
+        .document
+    }
+
+    /// VTI-KEY-103 with VTI-KEY-222: the proof set `vta-signing` makes with an
+    /// Ed25519 and an ML-DSA-44 attestation key verifies here, both suites
+    /// checked, for the issuer that publishes both keys.
+    #[tokio::test]
+    async fn vti_key_103_a_vta_signing_proof_set_verifies_under_vti_key_222() {
+        let _policy = data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+        let (ed, ml, resolver) = vta_signing_attestation_keys();
+        let signed = vta_signing_set(&ed, &ml);
+
+        let verified = verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect("both proofs verify");
+        assert_eq!(verified.signer(), ISSUER);
+        require_suites(
+            verified.proofs(),
+            &[CryptoSuite::EddsaJcs2022, CryptoSuite::MlDsa44Jcs2024],
+        )
+        .expect("both suites were checked");
+    }
+
+    /// VTI-KEY-222: either proof stripped from a `vta-signing` set is refused,
+    /// though the proof that remains verifies.
+    #[tokio::test]
+    async fn vti_key_222_either_proof_stripped_from_a_vta_signing_set_is_refused() {
+        let _policy = data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+        let (ed, ml, resolver) = vta_signing_attestation_keys();
+        let signed = vta_signing_set(&ed, &ml);
+        for kept in [0, 1] {
+            let mut stripped = signed.clone();
+            stripped["proof"] = json!([signed["proof"][kept].clone()]);
+            let err = verify_proof_set(&stripped, ProofPurpose::AssertionMethod, &resolver)
+                .await
+                .expect_err("a proof was stripped from the hybrid set");
+            assert!(
+                matches!(&err, ProofSetError::NotVerified(d) if d.contains("VTI-KEY-222")),
+                "kept proof {kept}: {err:?}"
+            );
+        }
+    }
+
+    /// The proofs of a set are independent: the set verifies in either order.
+    #[tokio::test]
+    async fn vti_key_103_a_vta_signing_set_verifies_in_either_order() {
+        let _policy = data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+        let (ed, ml, resolver) = vta_signing_attestation_keys();
+        let mut signed = vta_signing_set(&ed, &ml);
+        signed["proof"]
+            .as_array_mut()
+            .expect("a proof array")
+            .reverse();
+        verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect("the reversed set verifies");
     }
 }

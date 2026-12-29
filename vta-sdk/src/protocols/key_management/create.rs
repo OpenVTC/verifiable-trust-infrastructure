@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{KeyOrigin, KeyStatus, KeyType};
@@ -81,6 +80,11 @@ impl std::fmt::Debug for CreateKeyBody {
 pub struct CreateKeyResultBody {
     #[serde(alias = "key_id")]
     pub key_id: String,
+    /// `keys/create/0.2`, `keys/import/0.2`: the DID whose namespace the key
+    /// was created in — the caller's own (`keys/_shared/0.2` CONVENTIONS §6.2).
+    /// Absent on 0.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     #[serde(alias = "key_type")]
     pub key_type: KeyType,
     #[serde(alias = "derivation_path")]
@@ -93,7 +97,9 @@ pub struct CreateKeyResultBody {
     #[serde(default = "default_derived")]
     pub origin: KeyOrigin,
     #[serde(alias = "created_at")]
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub created_at: std::time::SystemTime,
 }
 
 /// `keys/create/0.1` response — the realized record under `key`.

@@ -33,8 +33,8 @@
 //! module is the canonical store; the migration story is the
 //! responsibility of the caller that owns the legacy fallback path.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 use vti_common::error::AppError;
 
@@ -81,7 +81,8 @@ pub struct WebvhKeyHandle {
     pub seed_id: Option<u32>,
     pub role: WebvhKeyRole,
     pub label: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 const ACTIVE_PREFIX: &str = "webvh:";
@@ -162,6 +163,75 @@ pub async fn find_handle_by_hash(
     Ok(None)
 }
 
+/// Move every active handle of `scid` naming `public_key` to the
+/// `superseded:` prefix, whatever version installed it. Used once a
+/// single-key identity is raised to a key-role identity
+/// (`vta/dids/upgrade`): its level-1 update key must stay reachable by no live
+/// handle. Idempotent.
+pub async fn supersede_handles_of_key(
+    keys_ks: &KeyspaceHandle,
+    scid: &str,
+    public_key: &str,
+) -> Result<(), AppError> {
+    let prefix = format!("{ACTIVE_PREFIX}{scid}:");
+    for raw in keys_ks.prefix_keys(prefix.as_bytes().to_vec()).await? {
+        let Ok(key) = std::str::from_utf8(&raw).map(str::to_string) else {
+            continue;
+        };
+        let Some(handle) = keys_ks.get::<WebvhKeyHandle>(raw.clone()).await? else {
+            continue;
+        };
+        if handle.public_key != public_key {
+            continue;
+        }
+        keys_ks
+            .insert(supersede_key_for(&key).into_bytes(), &handle)
+            .await?;
+        keys_ks.remove(raw).await?;
+    }
+    Ok(())
+}
+
+/// Every handle of `scid`, active and superseded: every key this VTA ever
+/// derived to authorize or pre-rotate the identifier's log. Read when the
+/// identifier is retired, so each key's path can be refused for good
+/// (`rooms/owner/retire/0.1` item 8, VTI-VTA-021).
+pub async fn all_handles(
+    keys_ks: &KeyspaceHandle,
+    scid: &str,
+) -> Result<Vec<WebvhKeyHandle>, AppError> {
+    let mut out = Vec::new();
+    for prefix in [ACTIVE_PREFIX, SUPERSEDED_PREFIX] {
+        let prefix = format!("{prefix}{scid}:");
+        for raw in keys_ks.prefix_keys(prefix.as_bytes().to_vec()).await? {
+            if let Some(handle) = keys_ks.get::<WebvhKeyHandle>(raw).await? {
+                out.push(handle);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Move every active handle of `scid` to the `superseded:` prefix: a
+/// deactivated identifier's log takes no further entry, so no handle of it may
+/// stay live (`rooms/owner/retire/0.1` item 8). Idempotent.
+pub async fn supersede_all(keys_ks: &KeyspaceHandle, scid: &str) -> Result<(), AppError> {
+    let prefix = format!("{ACTIVE_PREFIX}{scid}:");
+    for raw in keys_ks.prefix_keys(prefix.as_bytes().to_vec()).await? {
+        let Ok(key) = std::str::from_utf8(&raw).map(str::to_string) else {
+            continue;
+        };
+        let Some(handle) = keys_ks.get::<WebvhKeyHandle>(raw.clone()).await? else {
+            continue;
+        };
+        keys_ks
+            .insert(supersede_key_for(&key).into_bytes(), &handle)
+            .await?;
+        keys_ks.remove(raw).await?;
+    }
+    Ok(())
+}
+
 /// Move every handle for `(scid, version_id)` from the active prefix
 /// to the `superseded:` prefix. Idempotent — re-running on an
 /// already-superseded version is a no-op.
@@ -205,7 +275,9 @@ mod tests {
         // Leak the tempdir so the keyspace stays valid for the test.
         // Test fixture only — no production code does this.
         std::mem::forget(dir);
-        let store = Store::open(&cfg).expect("open store");
+        let store = Store::open(&cfg)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         store.keyspace(crate::keyspaces::KEYS).expect("keyspace")
     }
 
@@ -219,7 +291,7 @@ mod tests {
             seed_id: Some(1),
             role,
             label: "test".into(),
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
         }
     }
 

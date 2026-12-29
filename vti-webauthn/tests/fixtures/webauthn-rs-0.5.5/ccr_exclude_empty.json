@@ -1,0 +1,38 @@
+{
+  "publicKey": {
+    "attestation": "none",
+    "authenticatorSelection": {
+      "requireResidentKey": false,
+      "residentKey": "discouraged",
+      "userVerification": "required"
+    },
+    "challenge": "xjk2Z1xBfvC5AajRzRlVf8IwsMMPF_Kl6h1PuPwOICc",
+    "excludeCredentials": [],
+    "extensions": {
+      "credProps": true,
+      "credentialProtectionPolicy": "userVerificationRequired",
+      "enforceCredentialProtectionPolicy": false,
+      "uvm": true
+    },
+    "pubKeyCredParams": [
+      {
+        "alg": -7,
+        "type": "public-key"
+      },
+      {
+        "alg": -257,
+        "type": "public-key"
+      }
+    ],
+    "rp": {
+      "id": "vtc.example.com",
+      "name": "Verifiable Trust Infrastructure"
+    },
+    "timeout": 300000,
+    "user": {
+      "displayName": "Alice Display",
+      "id": "AQIDBAUGBwgJCgsMDQ4PEA",
+      "name": "alice name"
+    }
+  }
+}

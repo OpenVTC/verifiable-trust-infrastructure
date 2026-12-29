@@ -218,6 +218,15 @@ reachable for one to start.
    The VTC needs `vta_did` in its configuration. A VTC with such an identity and
    no `vta_did` does not start.
 
+   A key's name at the VTA is unique only within its owner's namespace
+   (VTI-B084): the DID that created it. When an administrator created the key,
+   add `--vta-key-owner <DID>` with the `owner` that `pnm keys show <key id>`
+   prints. The VTC then names the key with its owner, through
+   `keys/sign-jws/0.2`. Without that flag the VTC sends `keys/sign-jws/0.1` and
+   a bare name. That still reaches a key created before owner namespaces, but
+   the fallback is deprecated and goes when 0.1 does. A key created since then
+   needs `--vta-key-owner`.
+
 3. Start the VTC. Each JWS the VTA returns is checked against the identity's
    public key before a wallet sees it; a VTA that refuses (an entry without
    `sign-jws`, say) refuses the session's start, with the reason in the log.

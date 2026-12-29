@@ -28,6 +28,7 @@ use serde_json::json;
 use vta_sdk::prelude::*;
 use vta_sdk::protocols::memory::{MemoryItem, MemoryListResponse};
 use vta_sdk::specs::vta::memory::{get::v0_2 as get_spec, list::v0_3 as list_spec};
+use vta_sdk::untrusted_text::{sanitize_display, sanitize_display_bounded};
 
 /// The page size `recall` and `wipe` ask for while reading a whole context.
 const PAGE: u64 = 500;
@@ -63,7 +64,10 @@ pub async fn cmd_memory_plant(
     println!(
         "{GREEN}\u{2713}{RESET} Planted {BOLD}{key}{RESET} in context '{context}' (version {version})."
     );
-    println!("  {DIM}{value}{RESET}");
+    println!(
+        "  {DIM}{}{RESET}",
+        sanitize_display_bounded(value, MAX_VALUE_DISPLAY_CHARS)
+    );
     Ok(())
 }
 
@@ -111,10 +115,25 @@ pub async fn cmd_memory_recall(
     println!("{BOLD}Memory for context '{context}'{RESET}");
     println!();
     for item in &items {
-        println!("  {CYAN}{}{RESET}  {}", item.key, item.value);
+        println!("{}", recall_line(&item.key, &item.value));
     }
     println!();
     Ok(())
+}
+
+/// How much of a memory value the human output shows. Values are free text a
+/// context writer chose; `--json` carries the whole of it.
+const MAX_VALUE_DISPLAY_CHARS: usize = 4096;
+
+/// One line of `recall`'s human output. Key and value were written by whoever
+/// holds MemoryWrite in the context, so control characters (ANSI/OSC escapes,
+/// CR/LF) and bidi overrides are escaped and the length bounded (VTI-B030).
+fn recall_line(key: &str, value: &str) -> String {
+    format!(
+        "  {CYAN}{}{RESET}  {}",
+        sanitize_display(key),
+        sanitize_display_bounded(value, MAX_VALUE_DISPLAY_CHARS)
+    )
 }
 
 /// `delete` (hidden alias `forget`) → `vta/memory/delete/0.2` for one key.
@@ -148,6 +167,12 @@ pub async fn cmd_memory_forget(
 /// Each delete is conditional on the version the list showed, so an item
 /// another writer changed after the operator confirmed is not wiped with it:
 /// the `versionConflict` stops the wipe and says where.
+///
+/// Items written *after* the list are wiped too: the context is re-listed
+/// after each pass until it comes back empty, for at most [`WIPE_PASSES`]
+/// passes. A context still holding items after the last one fails the wipe
+/// and names them, so a concurrent writer is never hidden behind a success
+/// line (VTI-B029).
 ///
 /// The confirmation is where the operator consents to a destructive op;
 /// `--yes` is the only thing allowed to stand in for it. `--json` selects an
@@ -195,21 +220,39 @@ pub async fn cmd_memory_wipe(
     // Not atomic: on a mid-loop failure, name what did delete before surfacing
     // the error. Re-running `wipe` is safe and finishes the job — but only if
     // the operator can see where it stopped.
+    //
+    // Nor is the list a snapshot: an item written after it is not in it. So
+    // after each pass the context is listed again and whatever arrived is
+    // wiped too, until a list comes back empty — bounded, so a writer that
+    // never stops cannot keep the wipe running forever. Anything still there
+    // after the last pass is named and the wipe fails, rather than reporting
+    // a context wiped that is not (VTI-B029).
     let mut wiped: Vec<String> = Vec::with_capacity(items.len());
-    for item in &items {
-        if let Err(e) = client
-            .memory_delete_versioned(context, &item.key, Some(item.version))
-            .await
-        {
-            return Err(format!(
-                "wiped {} of {} before failing on '{}': {e}",
-                wiped.len(),
-                items.len(),
-                item.key,
-            )
-            .into());
+    let mut pending = items;
+    for pass in 1..=WIPE_PASSES {
+        let attempted = wiped.len() + pending.len();
+        for item in &pending {
+            if let Err(e) = client
+                .memory_delete_versioned(context, &item.key, Some(item.version))
+                .await
+            {
+                return Err(format!(
+                    "wiped {} of {} before failing on '{}': {e}",
+                    wiped.len(),
+                    attempted,
+                    sanitize_display_bounded(&item.key, MAX_KEY_DISPLAY_CHARS),
+                )
+                .into());
+            }
+            wiped.push(item.key.clone());
         }
-        wiped.push(item.key.clone());
+        pending = list_items(client, context, None).await?;
+        if pending.is_empty() {
+            break;
+        }
+        if pass == WIPE_PASSES {
+            return Err(survivors_error(context, wiped.len(), &pending).into());
+        }
     }
 
     if is_json_output() {
@@ -221,6 +264,46 @@ pub async fn cmd_memory_wipe(
         count_memories(wiped.len())
     );
     Ok(())
+}
+
+/// Delete passes `wipe` makes before giving up on a context that keeps being
+/// written to: the confirmed list, then re-lists for what arrived meanwhile.
+const WIPE_PASSES: usize = 4;
+
+/// How many surviving keys a failed `wipe` names; the count covers the rest.
+const MAX_SURVIVORS_NAMED: usize = 10;
+
+/// How much of one key an error message shows.
+const MAX_KEY_DISPLAY_CHARS: usize = 128;
+
+/// The error for a `wipe` that ended with items still in the context: written
+/// by someone else while it ran, faster than it could delete them. Keys are
+/// caller-written, so they are escaped and bounded (as `recall` does).
+fn survivors_error(context: &str, wiped: usize, survivors: &[Item]) -> String {
+    let mut named: Vec<String> = survivors
+        .iter()
+        .take(MAX_SURVIVORS_NAMED)
+        .map(|i| {
+            format!(
+                "'{}'",
+                sanitize_display_bounded(&i.key, MAX_KEY_DISPLAY_CHARS)
+            )
+        })
+        .collect();
+    if survivors.len() > MAX_SURVIVORS_NAMED {
+        named.push(format!(
+            "and {} more",
+            survivors.len() - MAX_SURVIVORS_NAMED
+        ));
+    }
+    format!(
+        "wiped {} but context '{}' is not empty: {} written during the wipe survived \
+         {WIPE_PASSES} passes: {}",
+        count_memories(wiped),
+        sanitize_display_bounded(context, MAX_KEY_DISPLAY_CHARS),
+        count_memories(survivors.len()),
+        named.join(", ")
+    )
 }
 
 /// Every live item in a context, every page, typed-decoded. Decoding into the
@@ -252,6 +335,7 @@ async fn list_items(
 }
 
 /// One named item, or `None` when the key holds nothing.
+#[allow(deprecated)] // get 0.2 is superseded by 0.3; pnm still sends 0.2 so older VTAs answer
 async fn get_item(
     client: &VtaClient,
     context: &str,
@@ -260,33 +344,59 @@ async fn get_item(
 ) -> Result<Option<Item>, Box<dyn std::error::Error>> {
     let resp: get_spec::Response =
         serde_json::from_value(client.memory_get_for(context, &[key], purpose).await?)?;
-    Ok(resp.items.into_iter().find_map(live_item))
+    for record in resp.items {
+        if let Some(item) = live_item(record)? {
+            return Ok(Some(item));
+        }
+    }
+    Ok(None)
 }
 
 /// Typed decode of one `vta/memory/list/0.3` page: its live items and the
 /// cursor for the next. Factored out so the "malformed → error" contract is
 /// unit-testable without a live VTA.
+#[allow(deprecated)] // list 0.3 is superseded by 0.4; pnm still sends 0.3 so older VTAs answer
 fn decode_page(resp: serde_json::Value) -> Result<(Vec<Item>, Option<String>), serde_json::Error> {
     let page: list_spec::Response = serde_json::from_value(resp)?;
-    Ok((
-        page.items.into_iter().filter_map(live_item).collect(),
-        page.next_cursor,
-    ))
+    let items = page
+        .items
+        .into_iter()
+        .map(live_item)
+        .filter_map(Result::transpose)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((items, page.next_cursor))
 }
 
-/// A live item from a generated record; a tombstone (no value) is none.
-fn live_item<R: serde::Serialize>(record: R) -> Option<Item> {
+/// A live item from a generated record; a tombstone is `Ok(None)`.
+///
+/// A record that is not a tombstone but lacks its key, value or version is an
+/// error, never `None` (VTI-B168). The schema makes `value` optional for
+/// tombstones and metadata-only views, and neither caller asks for a
+/// metadata-only view, so a live record without one is a server breaking its
+/// contract. Dropping it would shorten the list `recall` prints and, worse, the
+/// list `wipe` deletes from and then re-checks: the wipe would report the
+/// context empty while the record survived.
+fn live_item<R: serde::Serialize>(record: R) -> Result<Option<Item>, serde_json::Error> {
     // Read through JSON rather than the generated newtypes: the two response
     // modules each generate their own `MemoryRecord`, with the same shape.
-    let v = serde_json::to_value(record).ok()?;
+    let v = serde_json::to_value(record)?;
     if v.get("deleted").and_then(|d| d.as_bool()) == Some(true) {
-        return None;
+        return Ok(None);
     }
-    Some(Item {
-        key: v.get("key")?.as_str()?.to_string(),
-        value: v.get("value")?.as_str()?.to_string(),
-        version: v.get("version")?.as_u64()?,
-    })
+    let key = v.get("key").and_then(|k| k.as_str());
+    let value = v.get("value").and_then(|x| x.as_str());
+    let version = v.get("version").and_then(|n| n.as_u64());
+    match (key, value, version) {
+        (Some(key), Some(value), Some(version)) => Ok(Some(Item {
+            key: key.to_string(),
+            value: value.to_string(),
+            version,
+        })),
+        _ => Err(<serde_json::Error as serde::de::Error>::custom(
+            "a live memory record came back without its key, value or version; \
+             refusing to drop it from the list",
+        )),
+    }
 }
 
 /// What `wipe` should do about the confirmation, given the two inputs that
@@ -320,6 +430,18 @@ fn count_memories(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VTI-B030: a stored value cannot drive the operator's terminal.
+    #[test]
+    fn recall_line_escapes_stored_control_sequences() {
+        let line = recall_line("k\u{202e}", "v\u{1b}]0;pwned\u{7}\nforged");
+        let body = line
+            .replace(&CYAN.to_string(), "")
+            .replace(&RESET.to_string(), "");
+        assert!(!body.chars().any(char::is_control), "{body:?}");
+        assert!(!body.contains('\u{202e}'), "{body:?}");
+        assert!(body.contains("\\nforged"), "{body:?}");
+    }
 
     #[test]
     fn wipe_yes_always_proceeds() {
@@ -375,6 +497,42 @@ mod tests {
                                      "deleted": false, "updatedAt": "2026-11-09T00:00:00Z" } ],
                         "highWatermark": 1 });
         assert!(decode_page(v).is_err());
+    }
+
+    /// VTI-B168: a live record without a value fails the decode. Dropped, it
+    /// would vanish from the list `wipe` deletes from and re-checks, and the
+    /// wipe would report the context empty with the record still there.
+    #[test]
+    fn vti_b168_live_record_without_value_errors_rather_than_vanishing() {
+        let v = json!({
+            "items": [
+                record("a", "1", 3),
+                { "contextId": "c", "key": "b", "version": 4, "deleted": false,
+                  "updatedAt": "2026-11-09T00:00:00Z" },
+            ],
+            "highWatermark": 4
+        });
+        assert!(decode_page(v).is_err());
+    }
+
+    /// VTI-B029: a wipe that could not empty the context names what survived,
+    /// escaped and bounded, instead of reporting the context wiped.
+    #[test]
+    fn vti_b029_survivors_are_named_not_hidden() {
+        let item = |key: &str| Item {
+            key: key.into(),
+            value: String::new(),
+            version: 1,
+        };
+        let one = survivors_error("ctx", 3, &[item("late\x1b[2Jkey")]);
+        assert!(one.contains("wiped 3 memories"), "{one}");
+        assert!(one.contains("1 memory written during the wipe"), "{one}");
+        assert!(!one.contains('\x1b'), "keys are escaped: {one}");
+
+        let many: Vec<Item> = (0..13).map(|i| item(&format!("k{i}"))).collect();
+        let msg = survivors_error("ctx", 0, &many);
+        assert!(msg.contains("'k9'") && !msg.contains("'k10'"), "{msg}");
+        assert!(msg.contains("and 3 more"), "{msg}");
     }
 
     #[test]

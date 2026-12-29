@@ -20,7 +20,8 @@
 
 use vta_sdk::approvals::{
     ApprovalRule, ApprovalsError, ApproverSets, DECLARATIVE_POLICY_ID, DECLARATIVE_POLICY_NAME,
-    DECLARATIVE_POLICY_PRIORITY, EXT_KEY_APPROVER_SETS, EXT_KEY_RULES, synthesize_rego, validate,
+    DECLARATIVE_POLICY_PRIORITY, EXT_KEY_APPROVER_SETS, EXT_KEY_RULES, applicable_rule,
+    synthesize_rego, validate,
 };
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -36,24 +37,15 @@ pub struct DeclarativeModel {
 }
 
 impl DeclarativeModel {
-    /// The rule governing `type_uri` in `context_id`, if any.
+    /// The rule governing `type_uri` in `context_id`, if any (VTI-APV-001).
     ///
-    /// A context-scoped rule wins over an unscoped one for the same task type;
-    /// [`vta_sdk::approvals::validate`] guarantees at most one of each can
-    /// match, so this cannot be ambiguous.
+    /// A scoped rule covers each context it names and every descendant of one;
+    /// the rule naming the deepest such context wins, and an unscoped rule
+    /// applies only where no scoped rule does
+    /// ([`vta_sdk::approvals::applicable_rule`], the precedence the synthesized
+    /// module encodes).
     pub fn rule_for(&self, type_uri: &str, context_id: &str) -> Option<&ApprovalRule> {
-        let mut unscoped = None;
-        for rule in &self.rules {
-            if rule.task_type != type_uri {
-                continue;
-            }
-            if rule.contexts.is_empty() {
-                unscoped = Some(rule);
-            } else if rule.contexts.iter().any(|c| c == context_id) {
-                return Some(rule);
-            }
-        }
-        unscoped
+        applicable_rule(&self.rules, type_uri, context_id)
     }
 
     /// Members of a named approver set. Absent or empty both read as "nobody",
@@ -338,6 +330,48 @@ pub async fn migrate_retired_task_types(
     Ok(moved)
 }
 
+/// Re-derive the reserved row's module from its rules when the stored module is
+/// not what this release synthesizes, rewriting the row (new version). Returns
+/// whether it wrote.
+///
+/// The rules in `ext` are authoritative and the module only their rendering,
+/// so a rendering that changed between releases — scoped rules now covering
+/// descendant contexts and yielding to deeper scopes (VTI-APV-001) — must
+/// reach a row written before it, or that row would go on deciding by the old
+/// guards. Run at boot. A model this release refuses is left as it is and the
+/// error returned, so boot reports it rather than silently rewriting it.
+pub async fn resynthesize_stale_module(
+    policy_ks: &KeyspaceHandle,
+    now_rfc3339: &str,
+) -> Result<bool, AppError> {
+    let Some(row) = storage::get_policy(policy_ks, DECLARATIVE_POLICY_ID).await? else {
+        return Ok(false);
+    };
+    if !is_declarative(&row.ext) {
+        return Ok(false);
+    }
+    let model = model_from_ext(&row.ext)?;
+    if row.module == synthesize_rego(&model.rules) {
+        return Ok(false);
+    }
+    validate(&model.rules, &model.approver_sets).map_err(|e| {
+        AppError::Validation(format!(
+            "the stored approval rules no longer validate, so their module was not \
+             re-derived: {e}. Edit the rules with `pnm approvals`"
+        ))
+    })?;
+    let mut rewritten = declarative_row(&model, row.version + 1, now_rfc3339, &row.created_at);
+    // Keep what the row carried beyond the model (enabled, applies_to,
+    // priority, description): only the module is re-derived.
+    rewritten.enabled = row.enabled;
+    rewritten.applies_to = row.applies_to.clone();
+    rewritten.priority = row.priority;
+    rewritten.description = row.description.clone();
+    super::engine::compile(&rewritten.module, DECLARATIVE_POLICY_ID)?;
+    storage::store_policy(policy_ks, &rewritten).await?;
+    Ok(true)
+}
+
 /// Read the declarative model from the policy keyspace.
 ///
 /// A missing row is an empty model, not an error: a VTA that has never had an
@@ -494,6 +528,126 @@ mod tests {
                 .unwrap()
                 .decision,
             Disposition::RequireConsent
+        );
+    }
+
+    fn evaluate(compiled: &engine::CompiledPolicy, ctx: &str) -> Option<Disposition> {
+        engine::evaluate_decision(compiled, &input(ACL_GRANT, ctx))
+            .unwrap()
+            .map(|d| d.decision)
+    }
+
+    /// VTI-APV-001: a scoped rule covers descendants (segment-wise), the
+    /// deepest scope wins, and the unscoped rule decides only outside every
+    /// scope — in the Rego that decides, not just in the lookup.
+    #[test]
+    fn vti_apv_001_scoped_rules_cover_descendants_and_the_deepest_wins() {
+        let mut outer = ApprovalRule::consent(ACL_GRANT, "ops");
+        outer.contexts = vec!["acme".into()];
+        let mut inner = ApprovalRule::reauth(ACL_GRANT);
+        inner.contexts = vec!["acme/eng".into()];
+        let mut deepest = ApprovalRule::consent(ACL_GRANT, "ops");
+        deepest.contexts = vec!["acme/eng/secure".into()];
+        // The unscoped rule is a consent rule that names a second set, so it
+        // is told apart from `outer` by the set it names.
+        let unscoped = ApprovalRule::consent(ACL_GRANT, "fallback");
+        let m = model(
+            vec![unscoped, outer, inner, deepest],
+            &[("ops", &["did:key:zA"]), ("fallback", &["did:key:zB"])],
+        );
+        validate(&m.rules, &m.approver_sets).expect("APV-009 allows this model");
+        let compiled = engine::compile(&synthesize_rego(&m.rules), "test").unwrap();
+
+        let set_at = |ctx: &str| {
+            engine::evaluate_decision(&compiled, &input(ACL_GRANT, ctx))
+                .unwrap()
+                .and_then(|d| d.require_consent)
+                .map(|rc| rc.approver_set)
+        };
+        assert_eq!(set_at("acme").as_deref(), Some("ops"));
+        assert_eq!(set_at("acme/ops/x").as_deref(), Some("ops"));
+        assert_eq!(
+            evaluate(&compiled, "acme/eng"),
+            Some(Disposition::RequireStepUp)
+        );
+        assert_eq!(
+            evaluate(&compiled, "acme/eng/x"),
+            Some(Disposition::RequireStepUp)
+        );
+        assert_eq!(set_at("acme/eng/secure/y").as_deref(), Some("ops"));
+        assert_eq!(set_at("acme-evil").as_deref(), Some("fallback"));
+        assert_eq!(set_at("default").as_deref(), Some("fallback"));
+
+        // The lookup the CLI's `explain` and the gate's reporting use agrees
+        // with the module, context by context.
+        for ctx in [
+            "acme",
+            "acme/ops/x",
+            "acme/eng",
+            "acme/eng/x",
+            "acme/eng/secure",
+            "acme/eng/secure/y",
+            "acme-evil",
+            "default",
+        ] {
+            let rule = m.rule_for(ACL_GRANT, ctx).expect("a rule applies");
+            let d = engine::evaluate_decision(&compiled, &input(ACL_GRANT, ctx))
+                .unwrap()
+                .expect("the module decides");
+            match rule.requires {
+                Requires::Reauth => assert_eq!(d.decision, Disposition::RequireStepUp, "{ctx}"),
+                Requires::Consent => assert_eq!(
+                    d.require_consent.map(|rc| rc.approver_set),
+                    rule.approver_set.clone(),
+                    "{ctx}"
+                ),
+            }
+        }
+    }
+
+    /// A row stored by an earlier release (scoped rules matched exactly) is
+    /// re-derived at boot, keeping the row's own settings.
+    #[tokio::test]
+    async fn a_stale_module_is_resynthesized_at_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::Store::open(&vta_config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
+        let ks = store.keyspace(vta_keyspaces::POLICY).unwrap();
+
+        let mut scoped = ApprovalRule::reauth(ACL_GRANT);
+        scoped.contexts = vec!["acme".into()];
+        let m = model(vec![scoped], &[]);
+        let mut row = declarative_row(&m, 3, "2026-08-09T00:00:00Z", "2026-08-01T00:00:00Z");
+        row.module = "package vta.policy\n\nimport rego.v1\n\ndecision := {\"decision\": \
+                      \"requireStepUp\"} if {\n\tinput.request.typeUri == \"x\"\n\tinput.contextId \
+                      in {\"acme\"}\n}\n"
+            .to_string();
+        row.priority = 250;
+        storage::store_policy(&ks, &row).await.unwrap();
+
+        assert!(
+            resynthesize_stale_module(&ks, "2026-12-22T00:00:00Z")
+                .await
+                .unwrap()
+        );
+        let after = storage::get_policy(&ks, DECLARATIVE_POLICY_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.module, synthesize_rego(&m.rules));
+        assert_eq!(after.version, 4);
+        assert_eq!(after.priority, 250);
+        assert_eq!(after.created_at, "2026-08-01T00:00:00Z");
+        verify_declarative_row(&after.ext, &after.module).unwrap();
+
+        // Idempotent.
+        assert!(
+            !resynthesize_stale_module(&ks, "2026-12-23T00:00:00Z")
+                .await
+                .unwrap()
         );
     }
 

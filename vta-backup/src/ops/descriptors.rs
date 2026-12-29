@@ -19,7 +19,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use chrono::Utc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -144,7 +143,7 @@ pub async fn initiate_export(
     #[cfg(unix)]
     set_file_mode_600(&blob_path).await?;
 
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let record = BundleRecord {
         bundle_id,
         kind: BundleKind::Export,
@@ -287,7 +286,7 @@ pub async fn initiate_import(
 
     let bundle_id = Uuid::new_v4();
     let (token, token_hash) = mint_token()?;
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let record = BundleRecord {
         bundle_id,
         kind: BundleKind::Import,
@@ -382,6 +381,7 @@ pub async fn finalize_import(
                 committer: deps.committer,
                 auth,
                 replace_identity: body.replace_identity(),
+                move_identity: body.move_identity(),
             },
         )
         .await?;
@@ -418,7 +418,7 @@ pub async fn finalize_import(
             &envelope,
             &body.password,
             running_did.as_deref(),
-            body.replace_identity(),
+            body.replace_identity() || body.move_identity(),
         )
         .await?;
         record.state = BundleState::ImportPreviewed;
@@ -556,8 +556,8 @@ mod tests {
 
     use super::*;
     use crate::backup_bundle_store::{BundleKind, BundleRecord, BundleState};
-    use chrono::Duration;
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::sync::RwLock;
     use vti_common::acl::Role;
     use vti_common::config::StoreConfig as VtiStoreConfig;
@@ -594,7 +594,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(vta_keyspaces::BACKUP_BUNDLES).unwrap();
         (dir, ks)
     }
@@ -618,13 +619,13 @@ mod tests {
     }
 
     fn seed_export_ready(bundle_id: Uuid, owner: &str, token_hash: [u8; 32]) -> BundleRecord {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         BundleRecord {
             bundle_id,
             kind: BundleKind::Export,
             state: BundleState::ExportReady,
             created_at: now,
-            expires_at: now + Duration::minutes(5),
+            expires_at: now + Duration::from_secs(5 * 60),
             created_by: owner.into(),
             algorithm: "stream".into(),
             expected_sha256: "deadbeef".into(),
@@ -797,13 +798,13 @@ mod tests {
             .unwrap();
         let (token, token_hash) = mint_token().unwrap();
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let record = BundleRecord {
             bundle_id: id,
             kind: BundleKind::Import,
             state: BundleState::ImportPending,
             created_at: now,
-            expires_at: now + Duration::minutes(5),
+            expires_at: now + Duration::from_secs(5 * 60),
             created_by: auth.did.clone(),
             algorithm: "stream".into(),
             expected_sha256: "a".repeat(64),

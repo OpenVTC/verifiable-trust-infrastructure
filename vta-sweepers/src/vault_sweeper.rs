@@ -34,7 +34,9 @@ pub async fn sweep_expired(
     vault_ks: &KeyspaceHandle,
     audit: &SharedAuditSink,
 ) -> Result<(), AppError> {
-    let now = chrono::Utc::now().to_rfc3339();
+    // The form `grace_until` is written in (chrono's `to_rfc3339()`, `+00:00`),
+    // so the lexical comparison below orders the two as instants.
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     let mut purged = 0usize;
 
     // Password-vault tombstones (`vault:` records).

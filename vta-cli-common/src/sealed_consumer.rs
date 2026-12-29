@@ -3,11 +3,21 @@
 //! Generates ephemeral Ed25519 keypairs (exposed as `did:key` on the wire)
 //! and persists the seed under `<config_dir>/bootstrap-secrets/<bundle_id>.key`
 //! (mode 0600 on Unix) so a subsequent open call can retrieve it. At open
-//! time the X25519 HPKE secret is derived from the seed via
-//! [`vta_sdk::sealed_transfer::ed25519_seed_to_x25519_secret`].
+//! time the secret for the suite the request asked for is derived from the
+//! seed by [`vta_sdk::sealed_transfer::open_requested_bundle`].
 //!
 //! The pnm-cli and cnm-cli bootstrap subcommands both route through this
 //! module — the only per-CLI concern is which `config_dir` to use.
+//!
+//! **Requests are version 2 by default** (X-Wing, post-quantum design note
+//! §5.3): the seed of a v2 request is stored as `<bundle_id>.v2.key`, and the
+//! name is the record that this host asked for v2 — a bundle for it that
+//! arrives as v1 is refused, so whoever relays the request cannot downgrade
+//! it. [`create_bootstrap_request_classical`] still makes a v1 request
+//! (`<bundle_id>.key`) for a producer that cannot seal v2 yet, and
+//! [`create_bootstrap_request_for`] a version 3 one (ML-KEM-1024,
+//! `<bundle_id>.v3.key`) on request — opt-in, since a producer that does not
+//! seal v3 yet refuses it.
 
 use std::fs;
 use std::io::Write;
@@ -16,13 +26,53 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use vta_sdk::credentials::CredentialBundle;
-use vta_sdk::sealed_transfer::verify::{VerifiedAssertion, verify_producer_assertion_with_pubkey};
+use vta_sdk::sealed_transfer::verify::{
+    VerifiedAssertion, verify_producer_assertion_v2_with_pubkey,
+    verify_producer_assertion_v3_with_pubkey, verify_producer_assertion_with_pubkey,
+};
 use vta_sdk::sealed_transfer::{
-    AssertionProof, BootstrapRequest, SealedPayloadV1, armor, bundle_digest,
-    ed25519_seed_to_x25519_secret, generate_ed25519_keypair, open_bundle,
+    AssertionProof, BootstrapRequest, MlKem1024PublicKey, PinnedOnlyPolicy, RequestedSuite,
+    SealedPayloadV1, SealedTransferError, XWingPublicKey, armor, bundle_digest,
+    derive_mlkem1024_keypair, derive_xwing_keypair, generate_ed25519_keypair,
+    open_requested_bundle,
 };
 
 const SECRETS_SUBDIR: &str = "bootstrap-secrets";
+
+/// `--suite`: which sealed-transfer suite a request asks the producer for.
+/// Version 2 is the default; version 3 is opt-in, since a producer that does
+/// not seal it yet refuses the request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum SuiteArg {
+    /// Version 1: X25519 only. Not post-quantum; for a producer that takes
+    /// only a did:key and a nonce.
+    V1,
+    /// Version 2: X-Wing (ML-KEM-768 + X25519), post-quantum hybrid.
+    #[default]
+    V2,
+    /// Version 3: ML-KEM-1024 with HKDF-SHA384 and AES-256-GCM.
+    V3,
+}
+
+impl SuiteArg {
+    /// The suite the request names.
+    pub fn requested(self) -> RequestedSuite {
+        match self {
+            Self::V1 => RequestedSuite::V1,
+            Self::V2 => RequestedSuite::V2,
+            Self::V3 => RequestedSuite::V3,
+        }
+    }
+
+    /// One line for the banner a request command prints.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::V1 => "version 1 (X25519 only, not post-quantum)",
+            Self::V2 => "version 2 (X-Wing, post-quantum hybrid)",
+            Self::V3 => "version 3 (ML-KEM-1024, post-quantum)",
+        }
+    }
+}
 
 /// Resolve the per-config bootstrap secrets directory, creating it on first
 /// use with owner-only permissions (0700 on Unix, user-only DACL on
@@ -46,8 +96,38 @@ fn secret_path(
     config_dir: &Path,
     bundle_id_hex: &str,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    Ok(secrets_dir(config_dir)?.join(format!("{bundle_id_hex}.key")))
+    secret_path_for(config_dir, bundle_id_hex, RequestedSuite::V1)
 }
+
+/// Where a version 2 request's seed is stored. A seed here means this host
+/// asked for v2, so only a v2 bundle opens with it.
+fn secret_path_v2(
+    config_dir: &Path,
+    bundle_id_hex: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    secret_path_for(config_dir, bundle_id_hex, RequestedSuite::V2)
+}
+
+/// Where the seed of a request for `suite` is stored: `<bundle_id>.key` for
+/// v1, `<bundle_id>.v2.key` and `<bundle_id>.v3.key` for the post-quantum
+/// suites. The name is the record of what this host asked for, so only a
+/// bundle of that version opens with the seed.
+fn secret_path_for(
+    config_dir: &Path,
+    bundle_id_hex: &str,
+    suite: RequestedSuite,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let name = match suite.version() {
+        1 => format!("{bundle_id_hex}.key"),
+        v => format!("{bundle_id_hex}.v{v}.key"),
+    };
+    Ok(secrets_dir(config_dir)?.join(name))
+}
+
+/// The suites a stored seed may record, newest first: the order the opener
+/// looks for them in.
+const STORED_SUITES: [RequestedSuite; 3] =
+    [RequestedSuite::V3, RequestedSuite::V2, RequestedSuite::V1];
 
 fn write_secret(path: &Path, secret: &[u8; 32]) -> Result<(), Box<dyn std::error::Error>> {
     let mut opts = fs::OpenOptions::new();
@@ -129,14 +209,80 @@ pub struct CreatedRequest {
     pub secret_path: PathBuf,
 }
 
-/// Generate a fresh Ed25519 keypair + nonce, persist the **seed** (not the
-/// derived X25519 secret) under `config_dir`, and return a
-/// [`BootstrapRequest`] ready to hand to the producer.
+/// Generate a fresh Ed25519 keypair + nonce, persist the **seed** (not a
+/// derived secret) under `config_dir`, and return a version 2
+/// [`BootstrapRequest`] ready to hand to the producer: it carries the X-Wing
+/// key derived from the seed, so the producer seals under the post-quantum
+/// suite, and the bundle that comes back must be v2.
 ///
-/// Persisting the Ed25519 seed (rather than the X25519 secret) means the
-/// same stored material can later be reused as a signing identity without
-/// regenerating.
+/// Persisting the Ed25519 seed means the same stored material derives both
+/// the X-Wing key that opens the bundle and, if wanted, a signing identity.
 pub fn create_bootstrap_request(
+    config_dir: &Path,
+    label: Option<String>,
+) -> Result<CreatedRequest, Box<dyn std::error::Error>> {
+    let (seed, _) = generate_ed25519_keypair();
+    let nonce: [u8; 16] = rand::random();
+    let bundle_id_hex = hex_lower(&nonce);
+    let sp = secret_path_v2(config_dir, &bundle_id_hex)?;
+    write_secret(&sp, &seed)?;
+    let request = BootstrapRequest::new_v2(&seed, nonce, label);
+    Ok(CreatedRequest {
+        request,
+        bundle_id_hex,
+        secret_path: sp,
+    })
+}
+
+/// [`create_bootstrap_request`] for the suite named: version 1 (X25519),
+/// 2 (X-Wing, the default elsewhere) or 3 (ML-KEM-1024). The bundle that comes
+/// back must be of that version.
+pub fn create_bootstrap_request_for(
+    config_dir: &Path,
+    label: Option<String>,
+    suite: RequestedSuite,
+) -> Result<CreatedRequest, Box<dyn std::error::Error>> {
+    create_bootstrap_request_accepting(config_dir, label, suite, &[])
+}
+
+/// A request for `suite` (as [`create_bootstrap_request_for`]) that also
+/// declares, signed by the request key, the payload kinds this consumer can
+/// take up (`BootstrapRequest::accepts`) — `pnm` declares
+/// `context_admin_grant`, which its `bootstrap open --out` takes up.
+pub fn create_bootstrap_request_accepting(
+    config_dir: &Path,
+    label: Option<String>,
+    suite: RequestedSuite,
+    accepts: &[&str],
+) -> Result<CreatedRequest, Box<dyn std::error::Error>> {
+    let (seed, public) = generate_ed25519_keypair();
+    let nonce: [u8; 16] = rand::random();
+    let bundle_id_hex = hex_lower(&nonce);
+    let sp = secret_path_for(config_dir, &bundle_id_hex, suite)?;
+    let request = match suite {
+        RequestedSuite::V1 => BootstrapRequest::new(public, nonce, label),
+        RequestedSuite::V2 => BootstrapRequest::new_v2(&seed, nonce, label),
+        RequestedSuite::V3 => BootstrapRequest::new_v3(&seed, nonce, label),
+        other => return Err(format!("no request can be made for suite {other:?}").into()),
+    };
+    let request = if accepts.is_empty() {
+        request
+    } else {
+        request.declare_accepts(&seed, accepts)?
+    };
+    write_secret(&sp, &seed)?;
+    Ok(CreatedRequest {
+        request,
+        bundle_id_hex,
+        secret_path: sp,
+    })
+}
+
+/// [`create_bootstrap_request`] as a version 1 (X25519-only) request, for a
+/// producer that takes only a `did:key` and a nonce and so cannot seal v2 —
+/// such as a VTA that serves only `vta/attestation/mnemonic-export/1.1`
+/// (1.2 carries the v2 key).
+pub fn create_bootstrap_request_classical(
     config_dir: &Path,
     label: Option<String>,
 ) -> Result<CreatedRequest, Box<dyn std::error::Error>> {
@@ -172,6 +318,47 @@ pub struct OpenedArmored {
     /// into
     /// [`vta_sdk::sealed_transfer::verify::verify_producer_assertion_with_pubkey`].
     pub client_x25519_pub: [u8; 32],
+    /// The X-Wing key the bundle was sealed to, when it is a v2 bundle: a v2
+    /// `DidSigned` assertion binds it.
+    pub kem_key: Option<XWingPublicKey>,
+    /// The ML-KEM-1024 key the bundle was sealed to, when it is a v3 bundle: a
+    /// v3 `DidSigned` assertion binds it.
+    pub ml_kem_1024_key: Option<MlKem1024PublicKey>,
+}
+
+impl OpenedArmored {
+    /// Dispatch the producer assertion under the rules of the bundle's
+    /// version — v1's domain tag, v2's, which also binds [`Self::kem_key`], or
+    /// v3's, which binds [`Self::ml_kem_1024_key`].
+    pub fn verify_producer(
+        &self,
+        producer_ed25519_pubkey: Option<&[u8; 32]>,
+    ) -> Result<VerifiedAssertion<'_>, SealedTransferError> {
+        if let Some(ml_kem) = &self.ml_kem_1024_key {
+            return verify_producer_assertion_v3_with_pubkey(
+                &self.producer,
+                &self.client_x25519_pub,
+                ml_kem,
+                &self.bundle_id,
+                producer_ed25519_pubkey,
+            );
+        }
+        match &self.kem_key {
+            Some(kem_key) => verify_producer_assertion_v2_with_pubkey(
+                &self.producer,
+                &self.client_x25519_pub,
+                kem_key,
+                &self.bundle_id,
+                producer_ed25519_pubkey,
+            ),
+            None => verify_producer_assertion_with_pubkey(
+                &self.producer,
+                &self.client_x25519_pub,
+                &self.bundle_id,
+                producer_ed25519_pubkey,
+            ),
+        }
+    }
 }
 
 /// Read an armored sealed bundle from `bundle_path`, load the corresponding
@@ -233,17 +420,23 @@ pub fn open_armored_bundle_keeping_secret(
     let bundle = &bundles[0];
     let bundle_id_hex = hex_lower(&bundle.bundle_id);
 
-    let sp = secret_path(config_dir, &bundle_id_hex)?;
-    if !sp.exists() {
+    let mut found = None;
+    for suite in STORED_SUITES {
+        let path = secret_path_for(config_dir, &bundle_id_hex, suite)?;
+        if path.exists() {
+            found = Some((path, suite));
+            break;
+        }
+    }
+    let Some((sp, suite)) = found else {
         return Err(format!(
             "no stored secret for bundle_id {bundle_id_hex} (expected at {}). \
              Did you run `bootstrap request` on this host?",
-            sp.display()
+            secret_path_v2(config_dir, &bundle_id_hex)?.display()
         )
         .into());
-    }
+    };
     let ed_seed = read_secret(&sp)?;
-    let x_secret = ed25519_seed_to_x25519_secret(&ed_seed);
 
     // Derive the consumer's X25519 pubkey — the producer signed over
     // this in its DidSigned assertion. Derived here (while we still
@@ -260,7 +453,33 @@ pub fn open_armored_bundle_keeping_secret(
     };
 
     let digest = bundle_digest(bundle);
-    let opened = open_bundle(&x_secret, bundle, expect_digest)?;
+    let opened = open_requested_bundle(
+        &ed_seed,
+        suite,
+        bundle,
+        expect_digest,
+        PinnedOnlyPolicy::RequireOobDigest,
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> {
+        match e {
+            SealedTransferError::Downgrade { got, .. } => format!(
+                "this host asked for a post-quantum (version {asked}) bundle, but {} holds \
+                 a version {got} one; refusing it, since a relay could have stripped or \
+                 swapped the request's KEM key. Send the producer the request file itself \
+                 (`--recipient <file>`), not its did:key and nonce, and have them seal \
+                 again",
+                bundle_path.display(),
+                asked = suite.version(),
+            )
+            .into(),
+            other => other.into(),
+        }
+    })?;
+    // The KEM key the producer's v2 or v3 assertion binds, derived while the
+    // seed is still at hand.
+    let kem_key = (suite == RequestedSuite::V2).then(|| derive_xwing_keypair(&ed_seed).1);
+    let ml_kem_1024_key =
+        (suite == RequestedSuite::V3).then(|| derive_mlkem1024_keypair(&ed_seed).1);
 
     Ok((
         OpenedArmored {
@@ -270,6 +489,8 @@ pub fn open_armored_bundle_keeping_secret(
             bundle_id_hex,
             digest,
             client_x25519_pub,
+            kem_key,
+            ml_kem_1024_key,
         },
         sp,
     ))
@@ -334,7 +555,11 @@ pub async fn create_provision_request(
 ) -> Result<CreatedProvisionRequest, Box<dyn std::error::Error>> {
     let signed = builder.sign_ephemeral().await?;
     let bundle_id_hex = hex_lower(&signed.bundle_id);
-    let sp = secret_path(config_dir, &bundle_id_hex)?;
+    // A request carrying `kemKey` (`provision/integration/0.4`) asked for v2,
+    // one carrying `mlKem1024Key` (`0.5`) for v3: the seed goes where
+    // `open_armored_bundle` reads what this host asked for, so a bundle of any
+    // other version is refused as the downgrade it would be.
+    let sp = secret_path_for(config_dir, &bundle_id_hex, signed.request.requested_suite())?;
     write_secret(&sp, &signed.seed)?;
     Ok(CreatedProvisionRequest {
         request: signed.request,
@@ -380,6 +605,13 @@ pub fn extract_admin_credential(
             bin = crate::render::bin_name()
         )
         .into()),
+        SealedPayloadV1::TemplateBootstrapKeyRoles(_) => Err(format!(
+            "TemplateBootstrapKeyRoles payloads carry a VC-issued admin authorization, not a \
+             CredentialBundle — open via `{bin} bootstrap open` and use the provision-integration \
+             flow to install",
+            bin = crate::render::bin_name()
+        )
+        .into()),
         SealedPayloadV1::AdminRotation(_) => Err(format!(
             "AdminRotation payloads carry a VC-issued admin authorization, not a \
              CredentialBundle — open via `{bin} bootstrap open` and use the provision-integration \
@@ -417,6 +649,13 @@ pub fn extract_admin_credential(
              CredentialBundle"
                 .into(),
         ),
+        SealedPayloadV1::ContextAdminGrant(g) => Err(format!(
+            "this bundle carries no private key: it enrols this request's own key ({}) as an \
+             admin of context '{}'. Take it up with the personal network manager's \
+             `bootstrap open --bundle <file> --expect-digest <hex> --out <credential.json>`",
+            g.admin_did, g.context_id
+        )
+        .into()),
         // `SealedPayloadV1` is `#[non_exhaustive]`: only the two variants above
         // carry an admin credential.
         _ => Err("this sealed payload is not an admin credential bundle".into()),
@@ -540,6 +779,27 @@ pub fn verify_admin_bundle(
     expect_digest: Option<&str>,
     expected_vta_did: Option<&str>,
 ) -> Result<CredentialBundle, Box<dyn std::error::Error>> {
+    check_anchor(&opened, expect_digest, expected_vta_did)?;
+    let credential = extract_admin_credential(opened.payload)?;
+    if let Some(expected) = expected_vta_did
+        && credential.vta_did != expected
+    {
+        return Err(format!(
+            "the credential is for VTA {}, not the expected {expected}; refusing to install it",
+            credential.vta_did
+        )
+        .into());
+    }
+    Ok(credential)
+}
+
+/// The anchor rules of [`verify_admin_bundle`], whatever the payload: the
+/// out-of-band digest, or a signature by `expected_vta_did`.
+fn check_anchor(
+    opened: &OpenedArmored,
+    expect_digest: Option<&str>,
+    expected_vta_did: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(expected) = expect_digest
         && expected != opened.digest
     {
@@ -581,12 +841,7 @@ pub fn verify_admin_bundle(
         _ => None,
     };
 
-    let verdict = verify_producer_assertion_with_pubkey(
-        producer,
-        &opened.client_x25519_pub,
-        &opened.bundle_id,
-        producer_pubkey.as_ref(),
-    )?;
+    let verdict = opened.verify_producer(producer_pubkey.as_ref())?;
 
     // Exhaustive, so a new assertion kind has to be decided on here rather
     // than being accepted by default.
@@ -618,17 +873,433 @@ pub fn verify_admin_bundle(
         }
     }
 
-    let credential = extract_admin_credential(opened.payload)?;
+    Ok(())
+}
+
+/// A [`ContextAdminGrantBundle`](vta_sdk::context_provision::ContextAdminGrantBundle)
+/// that is anchored to its producer and names **this** request's key as the
+/// admin, with that key — the only way into [`take_up_context_admin_grant`].
+pub struct VerifiedContextAdminGrant {
+    /// The grant.
+    pub grant: vta_sdk::context_provision::ContextAdminGrantBundle,
+    /// The request key, as a credential for the provisional entry.
+    request_credential: CredentialBundle,
+    /// Where the request seed is kept. The take-up removes it only once it
+    /// has succeeded (VTI-CLT-034).
+    request_secret: PathBuf,
+    /// The bundle id the request seed is stored under. The long-term key a
+    /// take-up mints is kept under it too, so a retry resumes with that key
+    /// and no other (#3248).
+    bundle_id_hex: String,
+}
+
+impl VerifiedContextAdminGrant {
+    /// Where the long-term key a take-up of this grant minted is kept until
+    /// the take-up has succeeded: in the bootstrap secret store, beside the
+    /// request seed, under the same bundle id. Never in `--out`, whose
+    /// contents this host did not necessarily write.
+    fn pending_successor_path(&self) -> PathBuf {
+        let dir = self
+            .request_secret
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        dir.join(format!("{}.successor.key", self.bundle_id_hex))
+    }
+
+    /// The long-term key an earlier, unfinished take-up of this grant minted,
+    /// as a credential for the grant's VTA. `None` when there is none.
+    fn pending_successor(&self) -> Result<Option<CredentialBundle>, Box<dyn std::error::Error>> {
+        let path = self.pending_successor_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let seed = zeroize::Zeroizing::new(read_secret(&path).map_err(|e| {
+            format!(
+                "the long-term key an earlier take-up of this grant minted, kept at {}, cannot \
+                 be read: {e}",
+                path.display()
+            )
+        })?);
+        Ok(Some(credential_from_seed(&seed, &self.grant)?))
+    }
+
+    /// The DID of the long-term key an unfinished take-up of this grant
+    /// minted, if there is one: what a retry resumes with.
+    pub fn pending_successor_did(&self) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        Ok(self.pending_successor()?.map(|c| c.did))
+    }
+
+    /// Mint the long-term key and keep it under this grant's bundle id before
+    /// anything is committed with it (VTI-CLT-022, VTI-CLT-033). Written to a
+    /// temporary name and renamed, so a crash never leaves half a key.
+    fn mint_pending_successor(&self) -> Result<CredentialBundle, Box<dyn std::error::Error>> {
+        let (seed, _) = vta_sdk::sealed_transfer::generate_ed25519_keypair();
+        let path = self.pending_successor_path();
+        let tmp = path.with_extension("key.tmp");
+        write_secret(&tmp, &seed)?;
+        fs::rename(&tmp, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("keep the new long-term key at {}: {e}", path.display())
+        })?;
+        credential_from_seed(&seed, &self.grant)
+    }
+}
+
+/// An Ed25519 seed as a credential for the grant's VTA.
+fn credential_from_seed(
+    seed: &[u8; 32],
+    grant: &vta_sdk::context_provision::ContextAdminGrantBundle,
+) -> Result<CredentialBundle, Box<dyn std::error::Error>> {
+    let seed_multibase =
+        zeroize::Zeroizing::new(multibase::encode(multibase::Base::Base58Btc, seed));
+    let (credential, _) = CredentialBundle::from_ed25519_seed_multibase(
+        &seed_multibase,
+        &grant.vta_did,
+        grant.vta_url.as_deref(),
+    )
+    .map_err(|e| format!("decode a stored seed: {e}"))?;
+    Ok(credential)
+}
+
+/// Written by hand so the request key never reaches a log.
+impl std::fmt::Debug for VerifiedContextAdminGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedContextAdminGrant")
+            .field("grant", &self.grant)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Check that an opened bundle is a context admin grant, anchored as
+/// [`verify_admin_bundle`] requires, for the key stored at `request_secret`.
+///
+/// The grant names the DID the producer enrolled. That must be the `did:key`
+/// of this request's own seed: the grant is taken up by signing in with that
+/// key, and a bundle naming any other DID was not made for this request.
+pub fn verify_context_admin_grant(
+    opened: OpenedArmored,
+    expect_digest: Option<&str>,
+    expected_vta_did: Option<&str>,
+    request_secret: &Path,
+) -> Result<VerifiedContextAdminGrant, Box<dyn std::error::Error>> {
+    check_anchor(&opened, expect_digest, expected_vta_did)?;
+    let bundle_id_hex = opened.bundle_id_hex;
+    let SealedPayloadV1::ContextAdminGrant(grant) = opened.payload else {
+        return Err("this sealed payload is not a context admin grant".into());
+    };
+    let grant = *grant;
     if let Some(expected) = expected_vta_did
-        && credential.vta_did != expected
+        && grant.vta_did != expected
     {
         return Err(format!(
-            "the credential is for VTA {}, not the expected {expected}; refusing to install it",
-            credential.vta_did
+            "the grant is for VTA {}, not the expected {expected}; refusing it",
+            grant.vta_did
         )
         .into());
     }
-    Ok(credential)
+    let seed = zeroize::Zeroizing::new(read_secret(request_secret)?);
+    let seed_multibase =
+        zeroize::Zeroizing::new(multibase::encode(multibase::Base::Base58Btc, *seed));
+    let (request_credential, request_did) = CredentialBundle::from_ed25519_seed_multibase(
+        &seed_multibase,
+        &grant.vta_did,
+        grant.vta_url.as_deref(),
+    )
+    .map_err(|e| format!("decode the request seed: {e}"))?;
+    if request_did != grant.admin_did {
+        return Err(format!(
+            "the grant enrols {}, not this request's key {request_did}: it was not made for \
+             this request, so nothing was written",
+            grant.admin_did
+        )
+        .into());
+    }
+    Ok(VerifiedContextAdminGrant {
+        grant,
+        request_credential,
+        request_secret: request_secret.to_path_buf(),
+        bundle_id_hex,
+    })
+}
+
+/// Take a context admin grant up: sign in as the request key the producer
+/// enrolled, and rotate its bootstrap entry (`claimBy`) onto a long-term key
+/// minted here with `acl/swap-key` (VTI-CLT-022, VTI-CLT-025 – 030), writing
+/// that key's credential to `out`. Returns the long-term DID.
+///
+/// The same order as `pnm bootstrap connect`'s hand-over:
+///
+/// 1. **Stage** the long-term key before anything is committed, so it is
+///    durable at the commit (VTI-CLT-033). It is kept in the bootstrap secret
+///    store beside the request seed, bound to this grant's bundle id — not in
+///    `out`. A key an earlier, unfinished take-up of *this* grant staged
+///    there is reused: it may be the one a commit whose answer was lost
+///    already enrolled. Nothing else is ever adopted: a credential found at
+///    `out` was not necessarily minted for this grant, and rotating the grant
+///    onto it could re-enrol a revoked key (#3248).
+/// 2. **Commit**, signed in as the request key: `acl/swap-key` onto the
+///    long-term key, with a link proof it signs. The rotation clears
+///    `claimBy` and keeps everything else (VTI-CLT-029) — the context, the
+///    label (so a later reprovision finds it), and the absent expiry.
+/// 3. **Confirm**, whatever the commit answered: sign in as the long-term key,
+///    and as it check that it is an admin of the grant's context and that the
+///    request key's provisional entry is gone (VTI-CLT-031).
+/// 4. **Persist** the credential to `out`, then remove the staged key and the
+///    request seed (VTI-CLT-034).
+///
+/// `out` must not exist, unless it holds exactly the staged key (an earlier
+/// run of this take-up wrote it and was stopped before cleaning up), or
+/// `force` is set. `force` only permits replacing the file: the key written is
+/// still the staged or a freshly minted one, never the file's. The check is
+/// made before anything is sent.
+///
+/// On any error the request seed and the staged key are kept, so the same
+/// command resumes while the provisional entry lives (VTI-CLT-035).
+pub async fn take_up_context_admin_grant(
+    verified: &VerifiedContextAdminGrant,
+    out: &Path,
+    force: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let grant = &verified.grant;
+    let base_url = grant.vta_url.as_deref().ok_or_else(|| {
+        format!(
+            "the grant names no URL for {}, so there is nowhere to sign in and take it up. The \
+             VTA's public URL must be configured where the bundle was made; ask its operator to \
+             set it and reprovision",
+            grant.vta_did
+        )
+    })?;
+
+    // 0. Never take over a credential file this take-up did not write.
+    let pending = verified.pending_successor()?;
+    let out_holds_pending = match fs::read(out) {
+        Ok(bytes) => {
+            let bytes = zeroize::Zeroizing::new(bytes);
+            let ours = pending.as_ref().is_some_and(|p| {
+                serde_json::from_slice::<CredentialBundle>(&bytes).is_ok_and(|c| {
+                    c.did == p.did && c.private_key_multibase == p.private_key_multibase
+                })
+            });
+            if !ours && !force {
+                return Err(format!(
+                    "{} already exists, and it is not a credential this take-up wrote; refusing \
+                     to overwrite it. Its key is never used to take a grant up: a new long-term \
+                     key is minted for this grant. Give --out a path that does not exist (and \
+                     move the file into place afterwards), or pass --force to replace it. \
+                     Nothing was sent to the VTA.",
+                    out.display()
+                )
+                .into());
+            }
+            ours
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("read {}: {e}", out.display()).into()),
+    };
+
+    // 1. Stage the long-term key.
+    let successor = match pending {
+        Some(c) => c,
+        None => verified.mint_pending_successor()?,
+    };
+
+    // 2. Commit, as the request key.
+    let request = &verified.request_credential;
+    let committed = async {
+        let token = vta_sdk::session::challenge_response(
+            base_url,
+            &request.did,
+            &request.private_key_multibase,
+            &grant.vta_did,
+        )
+        .await?;
+        let client = vta_sdk::client::VtaClient::authenticated(
+            base_url,
+            vta_sdk::client::ClientIdentity {
+                client_did: request.did.clone(),
+                private_key_multibase: request.private_key_multibase.clone(),
+                vta_did: grant.vta_did.clone(),
+                verification_method: None,
+                ml_dsa_65: None,
+            },
+            token.access_token,
+        )
+        .await;
+        client
+            .claim_bootstrap_entry(
+                &request.did,
+                &successor.did,
+                &successor.private_key_multibase,
+                &grant.vta_did,
+            )
+            .await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+
+    // 3. Confirm, whatever the commit reported.
+    if let Err(confirm) = confirm_take_up(verified, base_url, &successor).await {
+        let cause = match committed {
+            Err(e) => format!("{e} (and then: {confirm})"),
+            Ok(()) => confirm.to_string(),
+        };
+        return Err(format!(
+            "taking up the grant of context '{}' did not complete: {cause}\n\n\
+             The request key and the new long-term key ({}) are kept. Run the same command \
+             again before {} to resume. If the VTA says the request key has no entry, the grant \
+             has lapsed or was revoked: ask the operator to reprovision.",
+            grant.context_id,
+            successor.did,
+            crate::duration::format_local_time(grant.expires_at),
+        )
+        .into());
+    }
+
+    // 4. Persist, then clean up. Taken up, but not yet written: the staged
+    // key is the only copy of the admin's key, so nothing is removed.
+    let written = if out_holds_pending || force {
+        write_credential_file(out, &successor)
+    } else {
+        write_new_credential_file(out, &successor)
+    };
+    if let Err(e) = written {
+        return Err(format!(
+            "the grant of context '{}' was taken up: its admin is now {}. But its credential \
+             could not be written: {e}\n\nThe key is kept in pnm's bootstrap secret store. Run \
+             the same command again with an --out path that can be written, to write it.",
+            grant.context_id, successor.did,
+        )
+        .into());
+    }
+    consume_secret(&verified.pending_successor_path());
+    consume_secret(&verified.request_secret);
+    Ok(successor.did)
+}
+
+/// Step 3 of [`take_up_context_admin_grant`]: the take-up is complete only
+/// when the long-term key signs in, holds an admin entry acting in the grant's
+/// context, and the request key's provisional entry is gone (VTI-CLT-031).
+///
+/// A fresh key that signs in can only have been enrolled by this grant's
+/// rotation (nobody else holds it), and a rotation moves the entry atomically
+/// (VTI-CLT-025); the entries are read back all the same, so a success is
+/// reported only on what the VTA shows.
+async fn confirm_take_up(
+    verified: &VerifiedContextAdminGrant,
+    base_url: &str,
+    successor: &CredentialBundle,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let grant = &verified.grant;
+    let token = vta_sdk::session::challenge_response(
+        base_url,
+        &successor.did,
+        &successor.private_key_multibase,
+        &grant.vta_did,
+    )
+    .await?;
+    let client = vta_sdk::client::VtaClient::authenticated(
+        base_url,
+        vta_sdk::client::ClientIdentity {
+            client_did: successor.did.clone(),
+            private_key_multibase: successor.private_key_multibase.clone(),
+            vta_did: grant.vta_did.clone(),
+            verification_method: None,
+            ml_dsa_65: None,
+        },
+        token.access_token,
+    )
+    .await;
+    let own = client.get_acl(&successor.did).await?;
+    if own.role != "admin" || !own.allowed_contexts.iter().any(|c| c == &grant.context_id) {
+        return Err(format!(
+            "{} signs in, but its entry is role '{}' acting in {:?}, not an admin of context '{}'",
+            successor.did, own.role, own.allowed_contexts, grant.context_id
+        )
+        .into());
+    }
+    // Rotated, not merely signed in: the rotation clears the claim deadline
+    // (VTI-CLT-029), and an entry still carrying one lapses at it.
+    match own.claim_by() {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return Err(format!(
+                "{}'s entry still carries a claim deadline: it was not rotated",
+                successor.did
+            )
+            .into());
+        }
+        Err(e) => return Err(format!("{}'s entry: {e}", successor.did).into()),
+    }
+    match client.get_acl(&verified.request_credential.did).await {
+        Err(vta_sdk::error::VtaError::NotFound(_)) => Ok(()),
+        Ok(_) => Err(format!(
+            "the request key's provisional entry ({}) is still there",
+            verified.request_credential.did
+        )
+        .into()),
+        Err(e) => Err(format!(
+            "could not check that the request key's provisional entry is gone: {e}"
+        )
+        .into()),
+    }
+}
+
+/// Serialize a [`CredentialBundle`] to `path`, owner-readable only.
+///
+/// Field names come from the type's serde renames (`privateKeyMultibase`,
+/// `vtaDid`, `vtaUrl`), so the output is exactly the shape file-based
+/// consumers expect — e.g. the trust registry's `TR_VTA_CREDENTIAL`.
+pub fn write_credential_file(
+    path: &Path,
+    bundle: &CredentialBundle,
+) -> Result<(), Box<dyn std::error::Error>> {
+    write_credential(path, bundle, false)
+}
+
+/// [`write_credential_file`], refusing a path that already exists — checked
+/// by the create itself, so a file appearing in the meantime is not
+/// overwritten.
+pub fn write_new_credential_file(
+    path: &Path,
+    bundle: &CredentialBundle,
+) -> Result<(), Box<dyn std::error::Error>> {
+    write_credential(path, bundle, true)
+}
+
+fn write_credential(
+    path: &Path,
+    bundle: &CredentialBundle,
+    create_new: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let json = zeroize::Zeroizing::new(serde_json::to_vec_pretty(bundle)?);
+
+    let mut opts = fs::OpenOptions::new();
+    if create_new {
+        opts.create_new(true).write(true);
+    } else {
+        opts.create(true).write(true).truncate(true);
+    }
+    // Open at 0600 so the private key is never briefly world-readable
+    // between create and chmod.
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    file.write_all(&json)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+
+    if let Err(e) = crate::secure_file::restrict_file_to_owner(path) {
+        eprintln!(
+            "warning: could not restrict {} to owner ({e}) — the private key may be \
+             readable by other local users",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -693,6 +1364,93 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// The default (v2, X-Wing) request round-trips a realistically sized
+    /// payload through the producer `vta context reprovision` and
+    /// `pnm contexts reprovision` share (`emit_context_provision_bundle`,
+    /// writing the armor to a file) and the opener `pnm bootstrap open` uses.
+    ///
+    /// The other round trips seal a one-line credential, which stays under
+    /// ciborium's 4 KiB reader scratch buffer; a real context bundle (a DID
+    /// document, its log entry, its secrets) does not, and every such v2
+    /// bundle failed to open with `invalid type: bytes, expected bytes`.
+    #[tokio::test]
+    async fn a_full_context_provision_bundle_opens_under_v2() {
+        use vta_sdk::context_provision::{ContextProvisionBundle, ProvisionedDid};
+        use vta_sdk::did_secrets::SecretEntry;
+
+        let tmp = std::env::temp_dir().join(format!("vta-test-{}", rand::random::<u32>()));
+        let created = create_bootstrap_request(&tmp, None).unwrap();
+        assert_eq!(
+            created.request.recipient().unwrap().version(),
+            vta_sdk::sealed_transfer::VERSION_V2,
+            "`bootstrap request` asks for v2 by default"
+        );
+        let recipient =
+            SealedRecipient::from_json_str(&serde_json::to_string(&created.request).unwrap())
+                .unwrap();
+
+        let did = "did:webvh:QmExample:example.com:app";
+        let services: Vec<serde_json::Value> = (0..40)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("{did}#service-{i}"),
+                    "type": "DIDCommMessaging",
+                    "serviceEndpoint": {"uri": format!("https://mediator-{i}.example.com/v1")},
+                })
+            })
+            .collect();
+        let bundle = ContextProvisionBundle {
+            context_id: "app".into(),
+            context_name: "Application".into(),
+            vta_url: Some("https://vta.example.com".into()),
+            vta_did: Some("did:key:z6MkVTA".into()),
+            credential: vta_sdk::credentials::CredentialBundle::new(
+                "did:key:z6Mk123",
+                "z1234567890",
+                "did:key:z6MkVTA",
+            ),
+            admin_did: "did:key:z6Mk123".into(),
+            did: Some(ProvisionedDid {
+                id: did.into(),
+                did_document: Some(serde_json::json!({"id": did, "service": services})),
+                log_entry: Some("x".repeat(6000)),
+                secrets: (0..4)
+                    .map(|i| SecretEntry {
+                        key_id: format!("{did}#key-{i}"),
+                        key_type: vta_sdk::keys::KeyType::Ed25519,
+                        private_key_multibase: "z3u2en7t5LR2WtQH5PfsRmmHBpPhRuyA8N1NzW3cP8dB"
+                            .into(),
+                    })
+                    .collect(),
+            }),
+        };
+
+        let bundle_path = tmp.join("bundle.armor");
+        crate::sealed_producer::emit_context_provision_bundle(
+            bundle,
+            &recipient,
+            Some(&bundle_path),
+        )
+        .await
+        .unwrap();
+        let armored = fs::read_to_string(&bundle_path).unwrap();
+        assert!(armored.contains("Version: 2"));
+        let digest = bundle_digest(&armor::decode(&armored).unwrap()[0]);
+
+        let opened = open_armored_bundle(&bundle_path, &tmp, Some(&digest), false).unwrap();
+        assert!(opened.kem_key.is_some(), "opened as a v2 bundle");
+        match opened.payload {
+            SealedPayloadV1::ContextProvision(b) => {
+                let d = b.did.unwrap();
+                assert_eq!(d.id, did);
+                assert_eq!(d.secrets.len(), 4);
+                assert_eq!(d.log_entry.unwrap().len(), 6000);
+            }
+            other => panic!("wrong payload variant: {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     /// VTI-53: inspecting a bundle must not destroy the only key that opens
     /// it. Opening with the seed kept leaves it in place, the bundle opens a
     /// second time, and only `consume_request_secret` removes the seed.
@@ -747,10 +1505,13 @@ mod tests {
 
         let created = create_provision_request(&tmp, builder).await.unwrap();
 
-        // Seed persisted under bootstrap-secrets/<bundle_id>.key, 32 bytes.
+        // Seed persisted under bootstrap-secrets/<bundle_id>.v2.key, 32
+        // bytes: the request carries `kemKey` (provision/integration/0.4),
+        // so the opener must insist on a v2 bundle.
+        assert!(created.request.kem_key.is_some(), "v2 by default");
         assert!(created.secret_path.exists(), "secret must be persisted");
-        let stem = created.secret_path.file_stem().unwrap().to_str().unwrap();
-        assert_eq!(stem, created.bundle_id_hex);
+        let name = created.secret_path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, format!("{}.v2.key", created.bundle_id_hex));
         let bytes = fs::read(&created.secret_path).unwrap();
         assert_eq!(bytes.len(), 32);
 
@@ -923,13 +1684,14 @@ mod tests {
         producer: ProducerAssertion,
         payload: &SealedPayloadV1,
     ) -> (PathBuf, String) {
-        let client_x = created.request.decode_client_x25519_pub().unwrap();
+        let recipient = created.request.recipient().unwrap();
         let bundle_id = created.request.decode_nonce().unwrap();
         let store = vta_sdk::sealed_transfer::InMemoryNonceStore::new();
-        let bundle =
-            vta_sdk::sealed_transfer::seal_payload(&client_x, bundle_id, producer, payload, &store)
-                .await
-                .unwrap();
+        let bundle = vta_sdk::sealed_transfer::seal_payload_to(
+            &recipient, bundle_id, producer, payload, &store,
+        )
+        .await
+        .unwrap();
         let path = dir.join("bundle.armor");
         fs::write(&path, armor::encode(&bundle)).unwrap();
         (path, bundle_digest(&bundle))
@@ -950,9 +1712,14 @@ mod tests {
         let key_did = affinidi_crypto::did_key::ed25519_pub_to_did_key(&public);
         let did = producer_did.unwrap_or(&key_did).to_string();
 
-        let mut msg = vta_sdk::sealed_transfer::verify::DID_SIGNED_DOMAIN_TAG.to_vec();
-        msg.extend_from_slice(&created.request.decode_client_x25519_pub().unwrap());
-        msg.extend_from_slice(&created.request.decode_nonce().unwrap());
+        let client_x = created.request.decode_client_x25519_pub().unwrap();
+        let nonce = created.request.decode_nonce().unwrap();
+        let msg = match created.request.recipient().unwrap() {
+            vta_sdk::sealed_transfer::Recipient::XWing(kem) => {
+                vta_sdk::sealed_transfer::verify::did_signed_message_v2(&client_x, &kem, &nonce)
+            }
+            _ => vta_sdk::sealed_transfer::verify::did_signed_message(&client_x, &nonce),
+        };
         let sig = ed25519_dalek::SigningKey::from_bytes(&seed).sign(&msg);
 
         let assertion = ProducerAssertion {
@@ -1093,5 +1860,171 @@ mod tests {
             normalize_expected_digest(&"AB".repeat(32)).unwrap(),
             "ab".repeat(32)
         );
+    }
+
+    /// A host that asked for version 2 refuses a v1 bundle for the request —
+    /// what a producer given only the did:key and nonce would seal — and says
+    /// how to get a v2 one. The seed survives, so a resealed bundle opens.
+    #[tokio::test]
+    async fn a_v1_bundle_for_a_v2_request_is_refused() {
+        let tmp = tmp_dir();
+        let created = create_bootstrap_request(&tmp, None).unwrap();
+        let nonce_hex = hex_lower(&created.request.decode_nonce().unwrap());
+        let downgraded =
+            SealedRecipient::from_inline(&created.request.client_did, &nonce_hex).unwrap();
+        let sealed = seal_for_recipient(&downgraded, &admin_payload("did:key:z6MkVTA"))
+            .await
+            .unwrap();
+        let path = tmp.join("bundle.armor");
+        fs::write(&path, sealed.armored.as_bytes()).unwrap();
+        let err = open_armored_bundle(&path, &tmp, Some(&sealed.digest), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("version 2"), "{err}");
+        assert!(err.contains("--recipient <file>"), "{err}");
+        assert!(created.secret_path.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A classical (version 1) request still round-trips, for producers that
+    /// take only a did:key and a nonce.
+    #[tokio::test]
+    async fn a_classical_request_round_trips_as_v1() {
+        let tmp = tmp_dir();
+        let created = create_bootstrap_request_classical(&tmp, None).unwrap();
+        assert_eq!(created.request.version, vta_sdk::sealed_transfer::VERSION);
+        assert!(created.secret_path.to_string_lossy().ends_with(".key"));
+        let recipient =
+            SealedRecipient::from_json_str(&serde_json::to_string(&created.request).unwrap())
+                .unwrap();
+        let sealed = seal_for_recipient(&recipient, &admin_payload("did:key:z6MkVTA"))
+            .await
+            .unwrap();
+        let path = tmp.join("bundle.armor");
+        fs::write(&path, sealed.armored.as_bytes()).unwrap();
+        let opened = open_armored_bundle(&path, &tmp, Some(&sealed.digest), false).unwrap();
+        assert!(opened.kem_key.is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A verified grant for a request seed kept under `dir`, to be taken up at
+    /// `vta_url`. Built directly: these tests are about the take-up's local
+    /// checks, not the bundle.
+    fn grant_for(dir: &Path, vta_url: &str) -> VerifiedContextAdminGrant {
+        let secrets = secrets_dir(dir).unwrap();
+        let bundle_id_hex = "00112233445566778899aabbccddeeff".to_string();
+        let request_secret = secrets.join(format!("{bundle_id_hex}.v2.key"));
+        let (seed, _) = vta_sdk::sealed_transfer::generate_ed25519_keypair();
+        write_secret(&request_secret, &seed).unwrap();
+        let mut grant = vta_sdk::context_provision::ContextAdminGrantBundle::new(
+            "app",
+            "App",
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            "unused",
+            u64::MAX,
+        );
+        grant.vta_url = Some(vta_url.to_string());
+        let request_credential = credential_from_seed(&seed, &grant).unwrap();
+        grant.admin_did = request_credential.did.clone();
+        VerifiedContextAdminGrant {
+            grant,
+            request_credential,
+            request_secret,
+            bundle_id_hex,
+        }
+    }
+
+    /// A URL nothing listens on.
+    fn dead_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// #3248: the staged key is bound to the bundle id and kept beside the
+    /// request seed, owner-only, and survives a failed take-up.
+    #[tokio::test]
+    async fn the_staged_key_is_bound_to_the_bundle_and_kept_on_failure() {
+        let tmp = tmp_dir();
+        let verified = grant_for(&tmp, &dead_url());
+        let out = tmp.join("credential.json");
+        assert!(verified.pending_successor_did().unwrap().is_none());
+
+        take_up_context_admin_grant(&verified, &out, false)
+            .await
+            .expect_err("nothing listens");
+        let path = verified.pending_successor_path();
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            "00112233445566778899aabbccddeeff.successor.key"
+        );
+        assert_eq!(path.parent(), verified.request_secret.parent());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let first = verified.pending_successor_did().unwrap().expect("staged");
+        assert!(verified.request_secret.exists(), "the request seed is kept");
+        assert!(!out.exists(), "--out is not written before the take-up");
+
+        // A second failed attempt reuses it rather than minting another.
+        take_up_context_admin_grant(&verified, &out, false)
+            .await
+            .expect_err("nothing listens");
+        assert_eq!(verified.pending_successor_did().unwrap(), Some(first));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #3248: an `--out` holding exactly the staged key — written by this
+    /// take-up, which was stopped before cleaning up — is not a foreign file:
+    /// the take-up goes on (here to the network, which is absent). Any other
+    /// content at `--out` is refused before anything is sent or minted.
+    #[tokio::test]
+    async fn only_the_staged_key_at_out_is_taken_as_this_take_ups_own() {
+        let tmp = tmp_dir();
+        let verified = grant_for(&tmp, &dead_url());
+        let out = tmp.join("credential.json");
+
+        // Foreign content: refused, nothing minted.
+        let (foreign, _) = crate::local_keygen::generate_admin_did_key(
+            verified.grant.vta_did.clone(),
+            verified.grant.vta_url.clone(),
+        );
+        write_credential_file(&out, &foreign).unwrap();
+        let err = take_up_context_admin_grant(&verified, &out, false)
+            .await
+            .expect_err("a foreign file is refused");
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert!(err.to_string().contains("Nothing was sent"), "{err}");
+        assert!(verified.pending_successor_did().unwrap().is_none());
+
+        // Stage a key (a failed attempt to a fresh path), then put exactly
+        // that key at `--out`: the guard lets it through.
+        let other = tmp.join("other.json");
+        take_up_context_admin_grant(&verified, &other, false)
+            .await
+            .expect_err("nothing listens");
+        let staged = verified.pending_successor().unwrap().expect("staged");
+        write_credential_file(&out, &staged).unwrap();
+        let err = take_up_context_admin_grant(&verified, &out, false)
+            .await
+            .expect_err("nothing listens");
+        assert!(
+            err.to_string().contains("did not complete"),
+            "past the guard: {err}"
+        );
+
+        // The same DID with another private key is not the staged key.
+        let mut forged = staged.clone();
+        forged.private_key_multibase = foreign.private_key_multibase.clone();
+        write_credential_file(&out, &forged).unwrap();
+        let err = take_up_context_admin_grant(&verified, &out, false)
+            .await
+            .expect_err("refused");
+        assert!(err.to_string().contains("already exists"), "{err}");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

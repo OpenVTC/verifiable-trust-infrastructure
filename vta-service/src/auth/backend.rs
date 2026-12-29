@@ -115,20 +115,7 @@ impl AuthBackend for VtaAuthBackend {
     }
 
     async fn check_acl(&self, did: &str) -> Result<RoleResolution<Self::Role>, Self::Error> {
-        let (role, allowed_contexts) =
-            vti_common::acl::check_acl_full(&self.state.acl_ks, did).await?;
-
-        // A disabled or wiped device must not authenticate. The device kill
-        // switch (`device/disable`, `device/wipe`) is only meaningful if it
-        // actually revokes access — without this gate it would merely hide the
-        // binding from `device/list`. Only Service/Companion consumers carry a
-        // `DeviceBinding`; ordinary DIDs have none and pass straight through.
-        if let Some(entry) = vti_common::acl::get_acl_entry(&self.state.acl_ks, did).await? {
-            device_access_gate(&entry).inspect_err(|e| {
-                tracing::warn!(%did, "auth rejected: {e}");
-            })?;
-        }
-
+        let (role, allowed_contexts) = current_authority(&self.state.acl_ks, did).await?;
         Ok(RoleResolution::with_contexts(role, allowed_contexts))
     }
 
@@ -220,6 +207,51 @@ impl AuthBackend for VtaAuthBackend {
     fn refresh_reuse_grace(&self) -> u64 {
         self.refresh_reuse_grace
     }
+}
+
+/// The role and contexts `did` holds now: its live, unexpired entry, refused
+/// for a disabled or wiped device.
+///
+/// One rule for both doors: sign-in (`check_acl`) and every bearer request
+/// after it (`AuthState::current_authority`), so a revoke, a narrowing, an
+/// expiry or a disabled device binds the next request and not only the next
+/// sign-in (VTI-ACL-001, VTI-ACL-004). One read of the entry, so role,
+/// contexts and device state come from the same version of it.
+pub(crate) async fn current_authority(
+    acl_ks: &vti_common::store::KeyspaceHandle,
+    did: &str,
+) -> Result<(vti_common::acl::Role, Vec<String>), AppError> {
+    let entry = vti_common::acl::check_acl_entry(acl_ks, did).await?;
+    // A disabled or wiped device must not authenticate. The device kill
+    // switch (`device/disable`, `device/wipe`) is only meaningful if it
+    // actually revokes access — without this gate it would merely hide the
+    // binding from `device/list`. Only Service/Companion consumers carry a
+    // `DeviceBinding`; ordinary DIDs have none and pass straight through.
+    device_access_gate(&entry).inspect_err(|e| {
+        tracing::warn!(%did, "auth rejected: {e}");
+    })?;
+    // A sub-service delegation stands only while the service owner that wrote
+    // it does, at every level up to the service root (VTI-CTX-042 item 1,
+    // VTI-ACL-071): decided from the entries now, failing closed when they
+    // cannot be read (VTI-CTX-040 item 3).
+    if entry.sub_service {
+        let now = crate::auth::session::now_epoch();
+        let stands = vti_common::acl::service::delegation_stands(acl_ks, &entry, now)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(%did, error = %e, "could not read a sub-service's writer chain; refusing");
+                false
+            });
+        if !stands {
+            tracing::warn!(%did, "auth rejected: sub-service delegation no longer stands");
+            return Err(AppError::Forbidden(
+                "this entry is a sub-service delegation whose service owner no longer holds \
+                 the service (VTI-CTX-042, VTI-ACL-071)"
+                    .into(),
+            ));
+        }
+    }
+    Ok((entry.role, entry.allowed_contexts))
 }
 
 /// Reject authentication for a disabled or wiped device binding.

@@ -2,6 +2,559 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.74.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.73.0...vta-config-v0.74.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
+## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.72.0...vta-config-v0.73.0) — 2026-12-27
+
+
+### Fixed
+
+- **vta-service**: Change the config file and the running config together ([#3563](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3563))
+
+
+## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.71.0...vta-config-v0.72.0) — 2026-12-26
+
+
+### Added
+
+- **acl**: Replace the withdrawn hand-off with claimBy bootstrap entries (VTI-ACL-004/053/059, CLT-014/029) ([#3503](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3503))
+
+* fix(bootstrap): refuse the TEE first-boot claim once any administrator exists (VTI-ACL-059)
+
+  VTI-ACL-059 item 3 says the node honours one claim only, "and none once
+  any administrator entry exists, whether the claim wrote it or not".
+  `enrol_mode_b` checked only the carve-out sentinel, so a host that
+  deleted the sentinel (or a torn write that lost it) reopened the claim
+  for the configured claim key on a node that already had an
+  administrator.
+
+  The claim is now also refused (410 Gone, as a consumed carve-out) when
+  the ACL holds any administrator entry: `Role::Admin` or
+  `Role::Initiator`, live or expired. The new
+  `vti_common::acl::any_administrator_entry` fails closed: a row that does
+  not deserialize counts as an administrator. The refusal is logged as a
+  security alert and audited (`bootstrap.claim`, denied).
+
+  A torn write that leaves {ACL entry, no sentinel} now stays closed; the
+  claim DID still holds its bootstrap entry and can roll it over.
+
+
+
+## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.70.0...vta-config-v0.71.0) — 2026-12-23
+
+
+## [0.70.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.69.0...vta-config-v0.70.0) — 2026-12-20
+
+
+## [0.69.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.67.0...vta-config-v0.69.0) — 2026-12-18
+
+
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.66.0...vta-config-v0.67.0) — 2026-12-17
+
+
+## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.64.0...vta-config-v0.66.0) — 2026-12-16
+
+
+## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.63.0...vta-config-v0.64.0) — 2026-12-15
+
+
+## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.62.0...vta-config-v0.63.0) — 2026-12-14
+
+
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.61.0...vta-config-v0.62.0) — 2026-12-13
+
+
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.60.0...vta-config-v0.61.0) — 2026-12-12
+
+
+### Added
+
+- **vta**: Give DID-hosting node DIDs the wallet sign-in services ([#3219](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3219))
+
+* feat(vta): give DID-hosting node DIDs the wallet sign-in services
+
+  A DID-hosting node whose DID this VTA minted from `did-host-didcomm` or
+  `did-host-tsp` lacked `TrustTaskHTTPS` and `SignInPortal`, so wallets refused
+  its sign-in links ("This code can't be used", VTI-LNK-102). The node cannot
+  fix its own document: the VTA holds the update keys.
+
+- **vta-config**: Upgrades tolerate retired config settings ([#3216](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3216))
+
+An upgraded VTA no longer refuses to start over a config.toml line this
+  version only ignores. `vta_config::retired::RETIRED_SETTINGS` is the one
+  registry of retired settings. Each entry is either Ignore (no effect, or
+  dropping it is as safe or safer: warn and continue) or Refuse (dropping it
+  would weaken a control or change data silently: the load fails, naming the
+  fix). `AppConfig::load` applies it before deserializing. Retiring a setting
+  never turns a control off: `[hardened] enabled = false` loads as `true`.
+
+
+
+## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.59.0...vta-config-v0.60.0) — 2026-12-08
+
+
+### Added
+
+- **webauthn**: MDS off by default, blob_file mode, signing-chain CRL checks ([#3118](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3118))
+
+* feat(webauthn)!: FIDO MDS blob_file mode, CRL checks of the BLOB signing chain, enclave default off
+
+  FIDO metadata can now be used on hosts without egress, the BLOB's signing
+  chain is checked for revocation as MDS3 requires, and an enclave VTA no
+  longer tries to fetch by default.
+
+  MDS default and offline mode (vti-passkey, vta-service):
+
+  - `[webauthn.attestation.mds] enabled` is now optional. Unset, it is on,
+    except in an enclave VTA build (vta-service's `tee` feature, which
+    vta-enclave turns on), where it is off. An explicit setting always wins.
+    `AttestationTrustConfig::build_store_with_mds_default` takes the host's
+    default; `build_store` keeps it on. Breaking: `MdsConfig::enabled` is an
+    `Option<bool>` (`MdsConfig::enabled_or` reads it).
+  - `mds.blob_file`: read the BLOB from a file instead of fetching it. It is
+    verified exactly as a fetched BLOB (signature, root, signer name,
+    nextUpdate, serial floor), read up to `max_bytes`, and re-read every
+    `refresh_hours`. It is exclusive with fetching: `url` must stay at its
+    default, nothing is fetched (BLOB or CRLs), and the store's BLOB cache is
+    neither read nor written. A file that is missing, unreadable, too large
+    or does not verify is logged and recorded in the metadata status, and
+    attestation is recorded unverified (metadataUnavailable); it never fails
+    startup or a registration.
+  - `mds.crl_files` (with `blob_file` only): the chain's CRLs, DER or PEM,
+    re-read and verified like fetched ones. Without them, revocation is not
+    checked in file mode: a warning naming the chain's CRL URLs is logged once
+    and the BLOB is used.
+  - One INFO line at startup says whether metadata is on and its source (URL
+    or file); each BLOB loaded with a new serial logs its serial and
+    nextUpdate.
+
+  CRL checking of the MDS signing chain (vti-webauthn `rp::crl`, vti-passkey):
+
+  - Each certificate below the root (the signer and every intermediate) must
+    be covered by a CRL from its issuer: issuer name matched, `cRLSign`, the
+    signature verified with aws-lc-rs under the issuer's key (the certificate
+    algorithm allowlist), thisUpdate/nextUpdate current, no critical
+    extension but a covering issuing distribution point (delta, indirect and
+    reason-partitioned CRLs are not used). Parsing is x509-parser, capped at
+    4 MiB.
+  - CRLs are fetched from the certificates' http distribution points through
+    the hardened foreign-fetch client (public hosts only, guarded DNS,
+    redirects re-checked, 30 s timeout, size cap, the refresh backoff) and
+    kept in memory until their nextUpdate. The cached BLOB is checked at
+    startup too.
+  - A revoked certificate refuses the BLOB and drops the BLOB held. A status
+    that cannot be determined refuses the BLOB and keeps the one held until
+    its nextUpdate. Neither blocks startup or registration.
+  - New store hooks: `AttestationTrustStore::mds_signing_chain` and
+    `discard_blob`.
+
+  Root expiry guard: `vti-webauthn/tests/mds_root_expiry.rs` fails once the
+  embedded GlobalSign Root CA - R3 (notAfter 2029-03-18) is within 365 days of
+  expiry, saying what to replace.
+
+  The `fuzz_webauthn_rp` target gains mode 7 (CRL files, CRL verification and
+  the revocation walk) with a GlobalSign R3 CRL seed. No new dependencies; the
+  vti-passkey tests use rcgen, aws-lc-rs and base64, already in the workspace.
+
+- **vta**: Ask for passkey attestation when enrolling a verification method (enroll-challenge 0.2) ([#3106](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3106))
+
+The VTA verifies and records a passkey verification method's attestation
+  ([#3075](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3075)), but could not ask for one: enroll-challenge 0.1's response has no
+  conveyance member, so the wallet decided alone.
+
+  vta/passkey-vms/enroll-challenge/0.2 (extends 0.1; pinned in vti-specs-vta)
+  adds `attestation`, WebAuthn's AttestationConveyancePreference, to the
+  response. The VTA states `[webauthn.attestation] passkey_vm` there:
+  "direct" by default, "none" or "indirect" by configuration. It is what the
+  relying party's own options request, and a preference only:
+  finish_enrollment still verifies whatever statement comes back and enrols
+  one that is weaker than asked, or none ("allow, record verified").
+
+  0.1 is still served, superseded by 0.2 (a SUPERSEDED_TASKS row counts it
+  and names the successor at document level). Its response never carries
+  `attestation`: 0.1's schema is closed and its generated Response is
+  deny_unknown_fields, so an older wallet would refuse the member. An older
+  wallet keeps choosing its own conveyance and still enrols. The REST
+  challenge route always carries the member, and the auth portal and
+  examples/vta-auth-demo now pass it to navigator.credentials.create instead
+  of a hard-coded "none".
+
+- **webauthn**: Require passkey attestation per role ([#3105](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3105))
+
+* feat(webauthn): require passkey attestation per role
+
+  Operators can now require attested authenticators for specific passkey
+  roles. The VTC reads [webauthn.attestation.require] (admin, step_up,
+  member); the VTA reads [webauthn.require] (one key per ACL role). Levels
+  are any (default), attested, configured and certified, with a
+  configurable certification floor (L1 by default). Unknown levels fail
+  config load, and so does conveyance "none" beside a requirement; a role
+  with a requirement asks for direct conveyance automatically.
+
+  Enforcement fails closed: registration, console sign-in, step-up
+  (bound and passkey redeem), the install claim and member portal sign-in
+  refuse a credential that does not meet its role's requirement, with one
+  generic error naming only the requirement. Sign-in re-checks the stored
+  record's AAGUID against the MDS blob held now, so a model revoked or a
+  key compromised since registration stops qualifying. When no current
+  metadata is available, the stored verified record stands, so an MDS
+  outage cannot lock everyone out.
+
+  The VTC refuses to start when an admin requirement would leave no
+  administrator with a qualifying passkey, and otherwise warns with the
+  count and DIDs of administrators who lack one. Passkey listings show
+  whether each passkey meets its role's requirement. The reference doc
+  covers config, levels, lockout and recovery.
+
+- Retire a cryptosuite by configuration (VTI-KEY-013) ([#3099](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3099))
+
+
+### Security
+
+- **hcp**: Cap the live entries one Context Client creates per context ([#3132](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3132))
+
+A Context Client may hold at most [hcp] max_entries_per_client live HCP entries it created in one context (default 10000); a create past it is refused unavailable with retryAfter, counted under the one namespace lock.
+
+
+
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.58.0...vta-config-v0.59.0) — 2026-12-06
+
+
+### Added
+
+- **webauthn**: Verify and record FIDO passkey attestation ([#3075](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3075))
+
+* feat(webauthn)!: verify and record FIDO passkey attestation
+
+  Check attestation statements per WebAuthn L3 section 8 (packed, fido-u2f,
+  tpm, android-key, apple; android-safetynet recorded unverified as
+  deprecated), verify certificate chains against the FIDO Metadata Service
+  (MDS3 BLOB verified to the embedded GlobalSign Root CA - R3) and
+  operator-configured roots, and record the result beside each passkey.
+
+  An invalid statement refuses the registration. Missing provenance (no
+  trusted root, no metadata, MDS unavailable) registers the passkey and
+  records it unverified. MDS compromise statuses record it untrusted and log
+  a security alert.
+
+  The VTC and VTA fetch the BLOB in the background through the hardened
+  foreign-fetch client, cache it in the passkey keyspace, and fail open.
+  Conveyance is configurable per VTC ceremony (admin and step-up default to
+  direct, member to none). Results appear in the existing passkey listings.
+
+
+
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.57.0...vta-config-v0.58.0) — 2026-12-06
+
+
+### Added
+
+- **vta**: A VTA's store is always encrypted (D8) ([#3084](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3084))
+
+* feat(vta)!: a VTA's store is always encrypted (D8)
+
+  [hardened] enabled defaults to true and false is refused, with the fix
+  named, by the daemon, the embedded VTA, setup and the offline CLI. The
+  setup wizard no longer asks; it mints a per-VTA salt. The enclave drops
+  its now-meaningless warning.
+
+  A VTA set up with hardened off moves its plaintext store to the encrypted,
+  hidden-key form on its next boot ([#3076](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3076)). Because hardened is now always on,
+  the existing refusal of cleartext seed backends (the plaintext seed file and
+  an inlined [secrets] seed) applies to every non-TEE VTA; an upgraded VTA on
+  one of them stops at boot naming the backends to move to, until the
+  automatic seed move lands.
+
+  Docs say the same throughout. Offline-CLI, setup and embedded tests run
+  against an encrypted store, from an inlined test seed, the mock keyring or
+  a passphrase-keyed encrypted seed file.
+
+- **vta**: Move a hardened VTA's store to hidden keys at boot ([#3076](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3076))
+
+* feat(vti-common): switch a store to hidden keys and migrate rows into the hidden form
+
+- **hcp**: Re-check VC Evidence status before disclosure, credential states and import (H3) ([#3063](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3063))
+
+HCP 14.7, 14.6, 5.4.3 on top of the H3 ingest verifier:
+
+  - Every status list goes into one bounded process-wide cache. A disclosure to
+    a Context Client (query and get) reads only that cache, never fetching, and
+    withholds an entry whose lists are not cached within the policy's
+    credential_status_interval ([hcp] credential_status_interval_secs, 60 to
+    86400, default 3600; out of range refuses to start).
+  - The HCP sweep re-reads each list in use at half the interval and moves
+    entries to revoked (terminal for the sweep) or suspended and back, flipping
+    revoked or suspended supporting credentials to failed. Each change records
+    the new context.credentialStatus event before its compare-and-set. A revoked
+    or suspended entry is left by the issuer's revision only with a new
+    credential.
+  - An active entry whose credential has expired reads expired to the
+    Management Client and is kept from get as well as query.
+  - Import re-verifies every credential; a failed content credential is rejected
+    as credential invalid.
+  - The vault's status-list resolver refuses a list credential outside its own
+    validity period.
+
+- **hcp**: Keyring follow-ups: unverified requesting party in consent, configurable C9 windows, idempotent key sweep, revoke on unknownRequest, per-grant relinquish budget ([#3045](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3045))
+
+- Consent: with no Client Operator configured, the hcpClient summary names
+    the request's requestingParty, marked as stated by the agent and not
+    verified; detail carries requestingParty and requestingPartyVerified=false.
+  - [hcp] election_window_secs (60..=3600) and renewal_horizon_days (1..=365),
+    refused at boot outside range; defaults unchanged.
+  - pnm hcp: one shared print_json_or_human helper for --json output.
+  - Management Client: writers serialised in-process; apply_due never
+    re-audits a removal it already audited with the same outcome. Key history
+    pruning documented as not safely possible here.
+  - hcp/grants/issued:unknownRequest: the provider revokes the unused grant
+    through the one revocation path ([#3030](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3030)).
+  - hcp/grants/relinquish with a verifying token is budgeted per grant, never
+    to the shared unauthenticated budget (question 62, trust-tasks-tf #1481).
+
+
+
+## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.56.0...vta-config-v0.57.0) — 2026-12-05
+
+
+### Added
+
+- **hcp**: Management Client keys for several devices, with delayed removal ([#3034](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3034))
+
+* feat(hcp)!: Management Client keys for several devices (trust-tasks-tf #1505)
+
+  The Management Client becomes an ordered list of up to 8 keys with one
+  primary. hcp/management-client/set gains action (set|add|remove|primary)
+  and compromised/compromisedSince on remove, with tooManyKeys, notListed
+  and lastKey; get reports keys, maxKeys and formerKeys.
+
+  Any listed key governs, mints and presents a Management Client token,
+  asks hcp/grants/fetch-request and answers the HCP task-consent decision;
+  a held request is put to the primary. The stored record keeps a key
+  history, never deleted, that decides provenance: a write by a key marked
+  compromised from before it is withheld from Context Clients until the
+  person confirms it from a sound key. The person's subject.id derives
+  from the first key stored, so it is one id whichever key acts. A record
+  holding one stored DID is read as a one-key list.
+
+  pnm hcp management-client gains add, remove [--compromised [--since]]
+  and primary; the SDK gains the matching calls. Both specs re-pinned.
+
+- **hcp**: Management Client tasks, request 0.3 and per-grant notice delivery ([#3029](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3029))
+
+VTI support for dtgwg-trust-tasks-tf #1501 (the suite's questions 74, 76).
+
+  - Pins hcp/management-client/{get,set}/0.1, hcp/grants/request/0.3 and
+    hcp/disclosures/summary/0.2.
+  - The Management Client in effect is [hcp] management_client, else the
+    DID set through hcp/management-client/set while still an unrestricted
+    admin (kept in the new backed-up hcp_settings keyspace), else the sole
+    unrestricted admin, else none. get answers any admin with the source,
+    per-transport sightings (vti_common::tsp_reach::sightings) and
+    readiness; set follows the spec's rules (fixedByProvider, notEligible,
+    unchanged, alreadySet unless the current one replaces itself) and is
+    audited before a compare-and-set write.
+  - grants/request 0.3 refuses a first submission with no Management
+    Client as managementClientNotConfigured {reason, setWith}; 0.1 and 0.2
+    keep unavailable. A hold awaiting election names electBy in the 0.3
+    hint.
+  - disclosures/summary 0.2 gives each revoked grant its notice delivery
+    (status, attempts, lastAttemptAt, lastOutcome; notOwed with none). The
+    push engine reports each settled attempt through
+    PushReissuer::attempt_settled.
+  - SDK methods, pnm hcp management-client get|set, census lists and docs.
+
+
+
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.55.0...vta-config-v0.56.0) — 2026-12-04
+
+
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.54.0...vta-config-v0.55.0) — 2026-12-03
+
+
+## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.53.0...vta-config-v0.54.0) — 2026-12-02
+
+
+## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.52.0...vta-config-v0.53.0) — 2026-12-02
+
+
+## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.51.0...vta-config-v0.52.0) — 2026-12-01
+
+
+### Added
+
+- **vta**: Connector ways in — Microsoft device code, provider discovery and busy from a private iCal address (VTI-CAL-119 – 126) ([#2972](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2972))
+
+Pins and serves vta/calendar/connectors/{create,list,show,update}/0.2 and
+  providers/list/0.1 beside the 0.1 tasks the browser extension still sends,
+  and adds `pnm calendar connect`, a guided wizard over them.
+
+  - providers/list (VTI-CAL-119, 125): each provider, whether it is available
+    and why not, its ways in in the order recommended (a Microsoft device code
+    first where a client allows it), the redirect kinds an authorization code
+    accepts, whether a built-in client stands behind a way, and CalDAV's hosts.
+    Never a client id or secret. Never a device code for Google.
+  - Microsoft device code (VTI-CAL-120 – 122): `flow: deviceCode` opens a
+    device authorization for the connector scopes alone, only for a client with
+    `device_code = true` (Entra "Allow public client flows"; vta-config
+    `OAuthClientConfig::device_code`, `BuiltinClient::with_device_code`). The
+    user code is answered once and never recorded — create/update 0.2 are in
+    BEARER_RESPONSES — and the device code is wrapped at
+    `cconn-device:<id>` in external_secrets (excluded from backups). The
+    connector shows `awaitingUser` while the VTA polls the token endpoint
+    itself, never sooner than its interval and five seconds slower after each
+    `slow_down`, from a per-connector watcher and the sweeper's minute. A
+    refused or lapsed first grant goes `reauthorizationRequired` with
+    `authorizationDenied` / `authorizationExpired`; a refused renewal restores
+    the earlier state and keeps the earlier grant.
+  - icsBusy (VTI-CAL-123, 124): busy time from a private iCalendar address,
+    writing nothing. The address arrives only sealed — new additive variant
+    `SealedPayloadV1::CalendarIcsAddress`, `seal_calendar_ics_address` — is
+    kept as the connector's credential, and is never answered, logged, audited,
+    exported or backed up. HTTPS only (webcal:// read as https://, up to three
+    redirects each checked); anything not an iCalendar object is
+    `addressRejected`. A new reader (`calendar_connectors/ics.rs`) keeps only
+    each event's times and free/cancelled marks and expands a bounded RRULE
+    subset in the event's own zone (DAILY/WEEKLY/MONTHLY/YEARLY, INTERVAL,
+    COUNT, UNTIL, BYDAY incl. monthly ordinals, BYMONTHDAY, EXDATE,
+    RECURRENCE-ID overrides); any other rule counts its first instance only.
+    `[calendar.connectors] ics_busy` (default on).
+  - Audit (VTI-CAL-126): calendar.connector.device.open,
+    calendar.connector.device.outcome and calendar.connector.address.replace,
+    by connector id and provider only.
+  - 0.1 compatibility: a 0.1 caller never sees an icsBusy connector, reads
+    `awaitingUser` as `authorizing`, and reads the new fault classes as the
+    nearest 0.1 has.
+  - Divergence: there is no remove/0.2, and remove/0.1's connector cannot name
+    `icsBusy`; such a connector is removed and answered in the 0.2 connector
+    shape (checked against show/0.2's schema) until remove/0.2 is published.
+    Recorded in the specification's divergence register.
+
+- **vta**: Built-in OAuth clients for calendar connectors, operator-overridable ([#2967](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2967))
+
+The VTA now ships the Google and Microsoft OAuth clients OpenVTC publishes
+  (vta-config/src/builtin_oauth_clients.rs), the way a desktop calendar
+  application ships its publisher's client, so a principal connects a calendar
+  by signing in with nothing registered by the operator first (VTI-CAL-102,
+  107). The table is empty until OpenVTC registers the clients; filling it is
+  one reviewed change (docs/04-reference/openvtc-oauth-clients.md).
+
+  The operator's own clients come first and override the built-ins
+  (CalendarConnectorsConfig::google_clients / microsoft_clients merge them,
+  selected by redirect as before); [calendar.connectors] builtin_clients =
+  false turns the built-ins off. A connector records whether its client is
+  built in (client_builtin) and keeps refreshing with it. The config
+  attestation view lists the built-in ids in use (builtin_in_use) and never a
+  secret; the configuration file never carries the table. providerUnavailable
+  now says the operator must configure a client.
+
+  Google's Web client for the browser extension has a confidential secret, so
+  a built-in one ships only if the maintainers accept publishing it; the
+  checklist and module docs say so. This reverses the 2026-11-30 decision that
+  each operator registers its own clients; the design note records why.
+
+
+
+### Fixed
+
+- **vta**: Several OAuth clients per calendar provider, chosen by redirect ([#2953](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2953))
+
+Google issues a Desktop app client for pnm's loopback redirect and a
+  separate Web application client, with its own id, for the browser
+  extension's https://<extension-id>.chromiumapp.org/connectors redirect.
+  [calendar.connectors.google] held one client, so an operator could
+  serve pnm or the extension, not both.
+
+  - vta-config: OAuthProviderConfig holds several clients
+    ([[calendar.connectors.<provider>.clients]]), each with its own
+    client_id, client_secret, redirect_uris and tenant; the original
+    one-client table shape is still read as the provider's first client.
+    client_for_redirect picks the client listing the redirect exactly,
+    else one admitting it as a loopback address on another port
+    (VTI-CAL-102); every secret is redacted in Debug and stripped from
+    the attestation view.
+  - vta-service: the grant records the client it was asked with, the
+    code is redeemed with it, and the connector keeps its id only once
+    redeemed, so every refresh uses the client the credential was issued
+    to and an abandoned reauthorization through another client changes
+    nothing. A connector made before this uses the client admitting its
+    redirect.
+  - vti-specs-vta: re-pin vta/calendar/connectors/* 0.1 from the
+    registry (tt-tf #1464 removed the CalDAV account from the connector
+    schema; VTI never sent it).
+  - docs: the extension's redirect, the two-client Google set-up and the
+    Microsoft registration with both platforms; corrects the claim that
+    loopback addresses were admitted unlisted.
+
+
+
+## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.50.0...vta-config-v0.51.0) — 2026-12-01
+
+
+### Added
+
+- **vta**: Calendar connectors — Google and CalDAV (VTI-CAL-100 – 118) ([#2949](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2949))
+
+A principal's calendar at Google or a CalDAV server (iCloud, Fastmail,
+  Nextcloud) that the VTA writes events into and reads busy time back from,
+  over vta/calendar/connectors/{create,authorize/complete,list,show,update,remove}/0.1.
+  The connection lives in the VTA; a client only starts the grant and relays the code.
+
+  - Grant: PKCE S256, a 256-bit single-use state kept as its digest, 10 minutes;
+    the client's loopback or registered redirect (VTI-CAL-101, 102).
+  - Credentials wrapped under the imported-secret KEK in external_secrets,
+    excluded from backups; a restored connector reports reauthorizationRequired.
+    CalDAV passwords arrive only as the additive SealedPayloadV1::CalendarCredential
+    (VTI-CAL-106). Nothing answers, logs or audits a credential or the account.
+  - Writes only into a calendar the VTA created; off / busy / titles per context
+    and community; per-connector UIDs; a diff outbox driven by the calendar
+    sweeper with backoff (VTI-CAL-103, 104, 108, 109).
+  - Busy pull through Google freeBusy or CalDAV free-busy-query, falling back to
+    a calendar-query reading only times (VTI-CAL-110 - 113).
+  - Remove deletes the calendar, revokes the grant, forgets (VTI-CAL-116); limit 8
+    (VTI-CAL-115). Provider fetches use the foreign-fetch client only.
+  - pnm calendar connectors {create,complete,list,show,update,remove} with a
+    loopback redirect listener; MCP guard rows; docs with operator OAuth
+    registration and the egress allowlist.
+
+  Microsoft Graph is not yet implemented: create answers providerUnavailable
+  (VTI-CAL-105 stays open).
+
+- **hcp**: Hold hcp/grants/request for the person's consent (A3) ([#2867](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2867))
+
+HCP V0 task A3 (docs/05-design-notes/hcp-tasks.md; hcp.md §4.1, §5;
+  decisions 3, 4, 10, 18, 19, 22; the suite's hcp/grants/request 0.1,
+  "Holding while the person decides" and "After approval").
+
+
+
+### Fixed
+
+- **hcp**: Sweep ended holds and tie governance to the Management Client ([#2875](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2875))
+
+Ended holds and their consent: rows were kept in hcp_holds forever. The VTA
+  now forgets a hold once no resubmission on its thread can be answered with
+  anything but a refusal (hcp.md §5.2, §10; the suite's rule 6 and "After
+  approval"): vta_hcp::request::remembered_until is the hold's expiry, the
+  600-second window in which an approval is collected
+  (policy::APPROVAL_COLLECT_WINDOW, the single-use consent grant's life, pinned
+  by a test) and the one-hour resubmission window. sweep_ended_holds removes
+  those holds and every consent: row whose hold is gone; vta-service runs it
+  every minute (operations::hcp::sweep_loop), off the startup path.
+
+  Governance (hcp/grants/revoke, hcp/audit/read, hcp/disclosures/summary) and a
+  tokenless hcp/entries/create accepted any unrestricted admin, while a held
+  request went to the one resolved Management Client. They now accept only that
+  DID (hcp.md §4.4, "the enrolled admin DID"): another unrestricted admin is
+  permissionDenied (NotPermitted(NotManagementClient)) with an audit row, and
+  while no Management Client resolves (none configured and not exactly one
+  unrestricted admin) nobody governs.
+
+
+
 ## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.49.0...vta-config-v0.50.0) — 2026-11-28
 
 

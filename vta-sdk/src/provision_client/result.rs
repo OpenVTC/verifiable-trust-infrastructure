@@ -11,12 +11,18 @@
 
 use serde_json::Value;
 
+use crate::provision_integration::BootstrapRequest;
 use crate::provision_integration::http::{ProvisionIntegrationResponse, ProvisionSummary};
 use crate::provision_integration::payload::{
     DidKeyMaterial, TemplateBootstrapPayload, TemplateOutput,
 };
-use crate::sealed_transfer::template_bootstrap::{DidKeyMaterialV2, TemplateBootstrapPayloadV2};
-use crate::sealed_transfer::{SealedPayloadV1, armor, open_bundle};
+use crate::sealed_transfer::template_bootstrap::{
+    DidKeyMaterialV2, RoleKeyMaterial, TemplateBootstrapPayloadV2,
+};
+use crate::sealed_transfer::{
+    OpenedBundle, PinnedOnlyPolicy, SealedPayloadV1, SealedTransferError, armor,
+    open_requested_bundle,
+};
 
 use super::error::ProvisionError;
 
@@ -137,7 +143,18 @@ pub struct ProvisionResultV2 {
     /// Summary block the VTA includes on the response.
     pub summary: ProvisionSummary,
     /// Full payload, in the shape that can carry more than one signing key.
+    ///
+    /// For a key-role integration (a `TemplateBootstrapKeyRoles` bundle) the
+    /// integration's entry here is [`RoleKeyMaterial::as_pair`]: its Ed25519
+    /// `operational` key as `signing_key` and its X25519 `messaging` key as
+    /// `ka_key`, so a consumer that reads the pair keeps working. The full
+    /// set, roles included, is [`Self::role_keys`].
     pub payload: TemplateBootstrapPayloadV2,
+    /// The integration's keys by role, when it was minted from a key-role
+    /// template (level 2): only its `operational` and `messaging` keys, since
+    /// its `attestation` and `update` keys never leave the VTA (VTI-VTA-033).
+    /// `None` for every other bundle.
+    pub role_keys: Option<RoleKeyMaterial>,
 }
 
 impl ProvisionResultV2 {
@@ -190,10 +207,17 @@ impl ProvisionResultV2 {
     /// ([`DidKeyMaterialV2::secrets_bundle`]): what a host service stores and
     /// signs its Trust Tasks from. `None` when no integration DID was minted.
     pub fn integration_secrets_bundle(&self) -> Option<crate::did_secrets::DidSecretsBundle> {
-        Some(
-            self.integration_key()?
-                .secrets_bundle(&self.payload.config.did_document),
-        )
+        let document = &self.payload.config.did_document;
+        if let Some(role_keys) = &self.role_keys {
+            return Some(role_keys.secrets_bundle(document));
+        }
+        Some(self.integration_key()?.secrets_bundle(document))
+    }
+
+    /// The integration's keys by role, for a key-role integration (see
+    /// [`Self::role_keys`]).
+    pub fn integration_role_keys(&self) -> Option<&RoleKeyMaterial> {
+        self.role_keys.as_ref()
     }
 
     /// The authorization VC. Opaque JSON.
@@ -219,13 +243,43 @@ fn webs_keri_cesr<'a>(outputs: &'a [TemplateOutput], did: &str) -> Option<&'a st
 /// for a consumer that simply wants one code path across both.
 pub fn response_to_result_v2(
     seed: &[u8; 32],
-    vp_nonce: [u8; 16],
+    vp: &BootstrapRequest,
     response: ProvisionIntegrationResponse,
 ) -> Result<ProvisionResultV2, ProvisionError> {
-    let (bundle_id_hex, digest, opened_payload) = open_provision_bundle(seed, vp_nonce, &response)?;
+    let (bundle_id_hex, digest, opened_payload) = open_provision_bundle(seed, vp, &response)?;
 
+    let mut role_keys = None;
     let payload = match opened_payload {
         SealedPayloadV1::TemplateBootstrapV2(boxed) => *boxed,
+        // A key-role integration (level 2). Refused unless it carries exactly
+        // what a provisioning bundle may (VTI-VTA-033), and named for the DID
+        // the summary says was minted, so a holder never installs role keys
+        // for a DID it did not ask for.
+        SealedPayloadV1::TemplateBootstrapKeyRoles(boxed) => {
+            let p = *boxed;
+            p.integration
+                .check_deliverable()
+                .map_err(ProvisionError::Armor)?;
+            if response.summary.integration_did.as_deref() != Some(p.integration.did.as_str()) {
+                return Err(ProvisionError::Armor(format!(
+                    "the bundle's role keys are for {}, and the VTA's summary names {:?} as the \
+                     integration DID",
+                    p.integration.did, response.summary.integration_did
+                )));
+            }
+            let mut secrets = p.secrets;
+            let pair = p
+                .integration
+                .as_pair()
+                .expect("check_deliverable holds the pair");
+            secrets.insert(p.integration.did.clone(), pair);
+            role_keys = Some(p.integration);
+            TemplateBootstrapPayloadV2 {
+                authorization: p.authorization,
+                secrets,
+                config: p.config,
+            }
+        }
         SealedPayloadV1::TemplateBootstrap(boxed) => {
             let v1 = *boxed;
             let mut secrets = std::collections::BTreeMap::new();
@@ -250,19 +304,42 @@ pub fn response_to_result_v2(
         digest,
         summary: response.summary,
         payload,
+        role_keys,
     })
 }
 
 /// Decode the armor, check the bundle id against the VP nonce, and open.
 ///
-/// Shared by both `response_to_result` entry points so the checks that make the
-/// bundle trustworthy — the nonce binding and the digest pin — cannot come to
-/// differ between them.
+/// Shared by every `response_to_result` entry point so the checks that make the
+/// bundle trustworthy — the nonce binding, the digest pin and the suite — cannot
+/// come to differ between them.
 fn open_provision_bundle(
     seed: &[u8; 32],
-    vp_nonce: [u8; 16],
+    vp: &BootstrapRequest,
     response: &ProvisionIntegrationResponse,
 ) -> Result<(String, String, SealedPayloadV1), ProvisionError> {
+    let (expected, opened) = open_provision_armor(seed, vp, response)?;
+    Ok((
+        hex_lower(&opened.bundle_id),
+        expected.unwrap_or_default(),
+        opened.payload,
+    ))
+}
+
+/// Open the bundle in `response` with `seed`, the key `vp` was signed with,
+/// under the suite `vp` asked for.
+///
+/// A VP that carried `kemKey` (`provision/integration/0.4`) asked for the
+/// post-quantum sealed transfer v2, and a v1 bundle is then refused as
+/// [`SealedTransferError::Downgrade`]: whoever relayed the request could have
+/// stripped the key, so only the VP's own proof — which covers `kemKey` — says
+/// what the holder asked for. A VP without one opens v1.
+fn open_provision_armor(
+    seed: &[u8; 32],
+    vp: &BootstrapRequest,
+    response: &ProvisionIntegrationResponse,
+) -> Result<(Option<String>, OpenedBundle), ProvisionError> {
+    let vp_nonce = decode_nonce_b64url(&vp.nonce).map_err(ProvisionError::Armor)?;
     let bundles =
         armor::decode(&response.bundle).map_err(|e| ProvisionError::Armor(e.to_string()))?;
     if bundles.len() != 1 {
@@ -278,20 +355,54 @@ fn open_provision_bundle(
         ));
     }
 
-    let x_secret = crate::sealed_transfer::ed25519_seed_to_x25519_secret(seed);
+    // Decoded back to hex for the comparison: the pin travels as a multibase
+    // multihash from 0.3 on, but the opener compares the hex it computes.
+    // `None` is a real answer — the member is OPTIONAL, and a holder that does
+    // not pin the bundle out of band sends no digest to check against.
     let expected = response
         .digest_multibase
         .as_deref()
         .map(crate::sealed_transfer::multibase_digest_to_hex)
         .transpose()
         .map_err(|e| ProvisionError::Armor(e.to_string()))?;
-    let opened = open_bundle(&x_secret, bundle, expected.as_deref())?;
 
-    Ok((
-        hex_lower(&opened.bundle_id),
-        expected.unwrap_or_default(),
-        opened.payload,
-    ))
+    if let Some(sent) = &vp.kem_key {
+        let (_, pk) = crate::sealed_transfer::derive_xwing_keypair(seed);
+        if pk.to_wire() != *sent {
+            return Err(ProvisionError::Armor(
+                "the VP's kemKey is not the one this seed derives — the bundle cannot be \
+                 opened with this key"
+                    .into(),
+            ));
+        }
+    }
+    if let Some(sent) = &vp.ml_kem_1024_key {
+        let (_, pk) = crate::sealed_transfer::derive_mlkem1024_keypair(seed);
+        if pk.to_wire() != *sent {
+            return Err(ProvisionError::Armor(
+                "the VP's mlKem1024Key is not the one this seed derives — the bundle cannot                  be opened with this key"
+                    .into(),
+            ));
+        }
+    }
+    let suite = vp.requested_suite();
+    let opened = open_requested_bundle(
+        seed,
+        suite,
+        bundle,
+        expected.as_deref(),
+        PinnedOnlyPolicy::RequireOobDigest,
+    )
+    .map_err(|e| match e {
+        SealedTransferError::Downgrade { got, .. } => ProvisionError::Armor(format!(
+            "the request asked for a post-quantum (version {}) bundle and the VTA's \
+             reply holds a version {got} one; refused, since a relay could have \
+             stripped the request's KEM key",
+            suite.version()
+        )),
+        other => ProvisionError::Open(other),
+    })?;
+    Ok((expected, opened))
 }
 
 /// Translate a [`ProvisionIntegrationResponse`] (from either DIDComm or
@@ -304,10 +415,10 @@ fn open_provision_bundle(
 /// across them.
 pub fn response_to_result(
     seed: &[u8; 32],
-    vp_nonce: [u8; 16],
+    vp: &BootstrapRequest,
     response: ProvisionIntegrationResponse,
 ) -> Result<ProvisionResult, ProvisionError> {
-    let (bundle_id_hex, digest, opened_payload) = open_provision_bundle(seed, vp_nonce, &response)?;
+    let (bundle_id_hex, digest, opened_payload) = open_provision_bundle(seed, vp, &response)?;
 
     let payload = match opened_payload {
         SealedPayloadV1::TemplateBootstrap(boxed) => *boxed,
@@ -338,36 +449,10 @@ pub fn response_to_result(
 /// admin DID + its private key for the long-term credential.
 pub fn admin_rotation_response_to_reply(
     seed: &[u8; 32],
-    vp_nonce: [u8; 16],
+    vp: &BootstrapRequest,
     response: ProvisionIntegrationResponse,
 ) -> Result<super::intent::AdminCredentialReply, ProvisionError> {
-    let bundles =
-        armor::decode(&response.bundle).map_err(|e| ProvisionError::Armor(e.to_string()))?;
-    if bundles.len() != 1 {
-        return Err(ProvisionError::Armor(format!(
-            "expected exactly one armored bundle, found {}",
-            bundles.len()
-        )));
-    }
-    let bundle = &bundles[0];
-    if bundle.bundle_id != vp_nonce {
-        return Err(ProvisionError::Armor(
-            "returned bundle_id does not match the VP nonce".into(),
-        ));
-    }
-
-    let x_secret = crate::sealed_transfer::ed25519_seed_to_x25519_secret(seed);
-    // Decoded back to hex for the comparison: the pin travels as a multibase
-    // multihash from 0.3 on, but `open_bundle` compares the hex it computes.
-    // `None` is a real answer — the member is OPTIONAL, and a holder that does
-    // not pin the bundle out of band sends no digest to check against.
-    let expected = response
-        .digest_multibase
-        .as_deref()
-        .map(crate::sealed_transfer::multibase_digest_to_hex)
-        .transpose()
-        .map_err(|e| ProvisionError::Armor(e.to_string()))?;
-    let opened = open_bundle(&x_secret, bundle, expected.as_deref())?;
+    let (_, opened) = open_provision_armor(seed, vp, &response)?;
 
     let payload = match opened.payload {
         SealedPayloadV1::AdminRotation(boxed) => *boxed,

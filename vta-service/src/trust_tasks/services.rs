@@ -81,15 +81,23 @@ async fn live_didcomm_prover(
         let config = state.config.read().await;
         config.vta_did.clone()?
     };
+    let own_ids = state.own_keys.snapshot();
     crate::messaging::live_prover::try_build_from_parts(
         &state.didcomm_bridge,
         &vta_did,
         state.secrets_resolver.as_ref()?,
-        state.signing_vm_id.as_ref()?,
-        state.ka_vm_id.as_ref()?,
+        own_ids.signing.as_ref()?,
+        own_ids.key_agreement.as_ref()?,
     )
     .await
 }
+
+/// The most each network stage of the first-enable handshake may take while
+/// it holds `OWN_SECRETS_LOCK`, whatever `handshakeTimeoutSeconds` asks for:
+/// with resolution, the ACL setup and a bounded teardown, the hold stays
+/// about 55-60 s at worst.
+#[cfg(feature = "didcomm")]
+const FIRST_ENABLE_STAGE_CAP: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[cfg(feature = "didcomm")]
 async fn run_first_enable_handshake(
@@ -104,7 +112,6 @@ async fn run_first_enable_handshake(
         TransientHandshakeContext, run_transient_handshake,
     };
     use affinidi_tdk::common::config::TDKConfig;
-    use affinidi_tdk::secrets_resolver::SecretsResolver;
 
     let missing = |name: &str| HandshakeError::Failed {
         stage: HandshakeStage::Connect,
@@ -114,14 +121,18 @@ async fn run_first_enable_handshake(
         .secrets_resolver
         .as_ref()
         .ok_or_else(|| missing("secrets resolver"))?;
-    let signing_vm_id = state
-        .signing_vm_id
+    // One snapshot of the live ids; a switch to changed ids before the lock
+    // below is taken leaves these naming keys no longer held, and the
+    // handshake then fails for want of them rather than use a retired one.
+    let own_ids = state.own_keys.snapshot();
+    let signing_vm_id = own_ids
+        .signing
         .as_ref()
         .ok_or_else(|| missing("signing verification method"))?;
-    let ka_vm_id = state
-        .ka_vm_id
+    let ka_vm_id = own_ids
+        .key_agreement
         .as_ref()
-        .ok_or_else(|| missing("key-agreement verification method"))?;
+        .ok_or_else(|| missing("key-agreement (`messaging`) verification method"))?;
     let vta_did = state
         .config
         .read()
@@ -130,12 +141,55 @@ async fn run_first_enable_handshake(
         .clone()
         .ok_or_else(|| missing("VTA DID"))?;
 
-    let mut secrets = Vec::with_capacity(2);
-    if let Some(secret) = secrets_resolver.get_secret(signing_vm_id).await {
-        secrets.push(secret);
+    // Held from the copy of this VTA's own secrets until the transient
+    // session is gone, as `connect_once` holds it until its session is
+    // installed (VTI-KEY-122, VTI-KEY-125; #3253 review). The transient
+    // session is in no `OwnSecretHolders` list, so a rotation of the VTA's
+    // own keys could never take a retired key out of it: it waits instead.
+    // Nothing below takes the lock (`run_transient_handshake` builds its own
+    // ATM and never reaches `connect_once` or a rotation), so this cannot
+    // deadlock.
+    //
+    // Bounded (#3268 review): `handshakeTimeoutSeconds` has no maximum in the
+    // pinned `vta/services/enable` schema, and it bounds each of the
+    // handshake's two caller-timed network stages (the websocket, the
+    // trust-ping), so the lock — which every reconnect and a committed own
+    // rotation wait on — would be held for a multiple of it. It is capped
+    // here, in code, at `FIRST_ENABLE_STAGE_CAP` per stage. The whole hold is
+    // then the mediator's DID resolution (the resolver's own network bound),
+    // the websocket (at most 20 s), the ACL setup (`acl_setup`'s fixed 10 s),
+    // the trust-ping (at most 20 s) and the bounded `graceful_shutdown`:
+    // about 55-60 s at worst. An outer timeout would not do: dropping the
+    // handshake's future skips its explicit teardown and leaves the
+    // transient session running.
+    let timeout = timeout.min(FIRST_ENABLE_STAGE_CAP);
+    let _own_secrets = crate::operations::own_identity::OWN_SECRETS_LOCK
+        .lock()
+        .await;
+    // Not with keys that may be retired (#3284 sixth review, S8): a transient
+    // session authenticated with them is what the supervisor's gate keeps
+    // from opening while a rotation of this VTA's own DID is pending, and a
+    // refused key signs nothing.
+    #[cfg(feature = "webvh")]
+    if crate::operations::did_webvh::own_rotation_pending(&vta_did) {
+        return Err(HandshakeError::Failed {
+            stage: HandshakeStage::Connect,
+            cause: "a rotation of this VTA's own DID is pending; the keys it holds may be \
+                    retired, so no mediator session is opened with them until it completes"
+                .into(),
+        });
     }
-    if let Some(secret) = secrets_resolver.get_secret(ka_vm_id).await {
-        secrets.push(secret);
+    let mut secrets = Vec::with_capacity(2);
+    for vm_id in [signing_vm_id, ka_vm_id] {
+        let held = crate::operations::own_identity::own_secret(&**secrets_resolver, vm_id)
+            .await
+            .map_err(|cause| HandshakeError::Failed {
+                stage: HandshakeStage::Connect,
+                cause,
+            })?;
+        if let Some(secret) = held {
+            secrets.push(secret);
+        }
     }
     if secrets.is_empty() {
         return Err(missing("VTA signing and key-agreement secrets"));
@@ -423,7 +477,7 @@ fn mutation(
     log_entry_version_id: String,
     vta_did: String,
     serverless: bool,
-    drain_until: Option<chrono::DateTime<chrono::Utc>>,
+    drain_until: Option<std::time::SystemTime>,
     draining_mediator: Option<String>,
 ) -> Result<spec::enable::v1_1::ServiceMutationResult, AppError> {
     built(
@@ -436,8 +490,8 @@ fn mutation(
                     AppError::Internal("operation returned an empty log entry id".into())
                 })?,
             )
-            .effective_at(chrono::Utc::now())
-            .drain_ends_at(drain_until)
+            .effective_at(vta_sdk::tt_time::stamp(crate::clock::now()))
+            .drain_ends_at(drain_until.map(vta_sdk::tt_time::stamp))
             .draining_mediator(draining_mediator)
             .vta_did((!vta_did.is_empty()).then_some(vta_did))
             .serverless(serverless),
@@ -1002,7 +1056,7 @@ fn rollback_result(
     spec::rollback::v1_2::RollbackResult::builder()
         .kind(kind)
         .log_entry_version_id(new_version_id)
-        .effective_at(wrote_an_entry.then(chrono::Utc::now))
+        .effective_at(wrote_an_entry.then(|| vta_sdk::tt_time::stamp(crate::clock::now())))
         .draining_mediator(draining_mediator)
         .vta_did((!vta_did.is_empty()).then_some(vta_did))
         .serverless(serverless)
@@ -1189,9 +1243,9 @@ pub(super) async fn handle_drain_list(
                             )
                             .endpoint(e.endpoint)
                             .drain_ends_at(
-                                e.drains_until
-                                    .parse::<chrono::DateTime<chrono::Utc>>()
-                                    .map_err(|_| {
+                                crate::clock::parse(&e.drains_until)
+                                    .map(vta_sdk::tt_time::stamp)
+                                    .ok_or_else(|| {
                                         AppError::Internal(
                                             "drain entry has an unparseable deadline".into(),
                                         )
@@ -1274,7 +1328,10 @@ pub(super) async fn handle_report(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    if let (Some(since), Some(until)) = (req.since, req.until)
+    // As instants: either may carry an offset.
+    let since = req.since.as_ref().map(|t| t.system_time());
+    let until = req.until.as_ref().map(|t| t.system_time());
+    if let (Some(since), Some(until)) = (since, until)
         && since > until
     {
         return super::helpers::reject_declared(
@@ -1286,18 +1343,17 @@ pub(super) async fn handle_report(
     let report = match crate::operations::protocol::report::mediator_report(
         &state_.telemetry,
         auth,
-        crate::operations::protocol::report::ReportParams {
-            since: req.since,
-            until: req.until,
-        },
+        crate::operations::protocol::report::ReportParams { since, until },
     )
     .await
     {
         Ok(r) => r,
         Err(e) => return app_error_to_reject(&doc, AppError::Internal(e.to_string())),
     };
-    let ts =
-        |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    // Whole seconds with `Z`; takes the report's instants as they are.
+    fn ts(t: impl Into<std::time::SystemTime>) -> String {
+        crate::clock::rfc3339_secs(t.into())
+    }
     let body = serde_json::json!({
         "since": report.since.map(ts),
         "until": ts(report.until),

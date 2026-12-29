@@ -34,27 +34,57 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use tokio::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
 use vti_vetting_pcs::{
     ProtoError,
     applicant::ApplicantEngine,
+    applicant::ApplicantRef,
     community::CommunityParams,
     issuer::{RootCredentialWire, TokenBatchWire},
     meta::StatementMeta,
-    scheme::{member_key_from_seed, point_from_text, point_text},
+    scheme::{BindingRef, MemberIds, member_id, member_key_from_seed, point_from_text},
     snapshot::{ApplicantSnapshot, HeldAttestation, VetterSnapshot},
     vetter::{EnrolmentBlinding, VetterEngine},
     wire::{SUITE, SubmissionWire},
 };
+use vti_voting::{
+    rule_set::{self, RuleSet},
+    rules,
+};
 
 use crate::error::AppError;
 use crate::server::AppState;
+
+/// What the PCS engine may reach (§5.8.3 of the post-quantum design): its own records, the
+/// key records its member keys are allocated in, the contexts those keys derive under, the key
+/// engine and the audit sink custody refusals go to. Nothing else of the service's state, so a
+/// defect here cannot read sessions, the ACL or another subsystem's records.
+pub struct PcsDeps<'a> {
+    pub(super) pcs_engine_ks: &'a vti_common::store::KeyspaceHandle,
+    pub(super) keys_ks: &'a vti_common::store::KeyspaceHandle,
+    pub(super) contexts_ks: &'a vti_common::store::KeyspaceHandle,
+    pub(super) key_engine: &'a crate::keys::engine::KeyEngine,
+    pub(super) audit_sink: &'a vta_audit::SharedAuditSink,
+}
+
+impl<'a> PcsDeps<'a> {
+    /// The PCS engine's share of the service's state.
+    pub fn of(state: &'a AppState) -> Self {
+        Self {
+            pcs_engine_ks: &state.pcs_engine_ks,
+            keys_ks: &state.keys_ks,
+            contexts_ks: &state.contexts_ks,
+            key_engine: &state.key_engine,
+            audit_sink: &state.audit_sink,
+        }
+    }
+}
 
 const VETTER_STATE_TYPE: &str = "pcs-vetter-state";
 const APPLICANT_STATE_TYPE: &str = "pcs-applicant-state";
@@ -89,6 +119,9 @@ pub enum PcsError {
     TicketHeld,
     ManifestMismatch,
     BallotInvalid(String),
+    /// The manifest is a small group vote's, and the request does not say the member confirmed it
+    /// (VTI-VOT-067).
+    SmallGroupNotConfirmed,
     NotOpen,
     ReceiptInvalid(String),
     EvidenceInvalid(String),
@@ -121,6 +154,14 @@ pub enum PcsError {
     AuthorizationInvalid(String),
     /// This trustee has already decrypted another authorized set of targets.
     AlreadyDecrypted,
+    /// Neither the manifest nor the request says which rules the election runs under
+    /// (trustee/enrol/0.5 item 4).
+    RulesNotStated,
+    /// The community's signed ticket count is missing, not its own for this election, or below the
+    /// crowd floor (VTI-VOT-066).
+    BelowCrowdFloor(String),
+    /// Fewer casts to decrypt than the manifest's `textReleaseThreshold` (VTI-VOT-065).
+    BelowTextThreshold(String),
     KeyMismatch,
     NoDealing,
     KeyNotHeld,
@@ -149,6 +190,10 @@ pub enum PcsError {
     PersonaUnknown(String),
     /// The operation, its payload or its signer do not fit together.
     OperationInvalid(String),
+    /// A board operation for a board whose event's roster is not `anonymous` (VTI-EVT-253).
+    NotAnonymous,
+    /// A `feedbackAnswer` naming a form whose mode is not `anonymous` (VTI-EVT-295).
+    NotAnonymousForm,
     App(AppError),
 }
 
@@ -216,6 +261,11 @@ impl std::fmt::Display for PcsError {
                 "the manifest or ballot is not the one this election was registered with",
             ),
             Self::BallotInvalid(e) => write!(f, "the ballot does not answer the manifest: {e}"),
+            Self::SmallGroupNotConfirmed => f.write_str(
+                "the election is a small group vote, whose ballots are not secret from its small \
+                 group: tell the member so, and send smallGroupConfirmed only once they have \
+                 confirmed it for this election (VTI-VOT-067)",
+            ),
             Self::NotOpen => f.write_str("voting is not open"),
             Self::ReceiptInvalid(e) => write!(f, "the receipt is not this voter's: {e}"),
             Self::EvidenceInvalid(e) => write!(f, "the inclusion evidence does not verify: {e}"),
@@ -242,6 +292,13 @@ impl std::fmt::Display for PcsError {
             Self::AlreadyDecrypted => {
                 f.write_str("this trustee has already decrypted another authorized set of targets")
             }
+            Self::RulesNotStated => f.write_str(
+                "the manifest carries no text, so its digest does not say which rules the election \
+                 runs under: name the crowdFloor it was registered with, or, for one registered \
+                 before voting/election/register/0.5, enrol with vta/pcs/trustee/enrol/0.4",
+            ),
+            Self::BelowCrowdFloor(e) => write!(f, "nothing of this election is decrypted: {e}"),
+            Self::BelowTextThreshold(e) => write!(f, "nothing of this election is decrypted: {e}"),
             Self::KeyMismatch => f.write_str(
                 "the election key's verification key for this trustee is not the share computed here",
             ),
@@ -282,12 +339,74 @@ impl std::fmt::Display for PcsError {
                 "this agent holds no authentication key of {did} that you may act as"
             ),
             Self::OperationInvalid(e) => write!(f, "the operation cannot be built: {e}"),
+            Self::NotAnonymous => f.write_str(
+                "the board's event is not anonymous: post with the board's ordinary tasks",
+            ),
+            Self::NotAnonymousForm => f.write_str(
+                "the form is not anonymous: answer it with vtc/events/feedback/answer",
+            ),
             Self::App(e) => write!(f, "{e}"),
         }
     }
 }
 
 pub(super) type Result<T> = std::result::Result<T, PcsError>;
+
+/// Whether a voting task's version was made before `voting/_shared/0.5` or with it. It says how
+/// the manifest's digest is taken from the request: the earlier versions have one rule, over the
+/// whole manifest, and the later ones use the rule recorded for the election. It never says which
+/// rules the election runs under, which its record holds (CONVENTIONS §10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskVersion {
+    Earlier,
+    V0_5,
+}
+
+impl TaskVersion {
+    /// The rules a request at this version reads the manifest by, for an election recorded under
+    /// `recorded`.
+    pub(super) fn reads_by(self, recorded: RuleSet) -> RuleSet {
+        match self {
+            Self::Earlier => RuleSet::Earlier,
+            Self::V0_5 => recorded,
+        }
+    }
+}
+
+/// A manifest's digest as first recorded, and the rule it was taken by.
+pub(super) struct ManifestDigest {
+    pub digest: [u8; 32],
+    /// Over the projection without text (CONVENTIONS §10.1); otherwise over the whole manifest, the
+    /// rule of an election registered before `voting/election/register/0.5`.
+    pub projection: bool,
+    /// Whether the two rules give this manifest the same digest: it carries no text.
+    pub ambiguous: bool,
+}
+
+/// The digest to record an election by (voter/register/0.6 item 6, trustee/enrol/0.5 item 4): the
+/// projection's, or the whole manifest's where that is the one `named`.
+///
+/// # Errors
+/// [`PcsError::ManifestMismatch`] if `named` is neither.
+pub(super) fn digest_to_record(manifest: &Value, named: Option<&str>) -> Result<ManifestDigest> {
+    let bad = |e: rules::RuleError| PcsError::App(AppError::Validation(format!("manifest: {e}")));
+    let projected =
+        rules::manifest_digest(&rule_set::project(manifest).map_err(bad)?).map_err(bad)?;
+    let whole = rules::manifest_digest(manifest).map_err(bad)?;
+    let as_projection = |projection| ManifestDigest {
+        digest: if projection { projected } else { whole },
+        projection,
+        ambiguous: projected == whole,
+    };
+    let Some(named) = named else {
+        return Ok(as_projection(true));
+    };
+    match rules::digest_from_multibase(named) {
+        Some(d) if d == projected => Ok(as_projection(true)),
+        Some(d) if d == whole => Ok(as_projection(false)),
+        _ => Err(PcsError::ManifestMismatch),
+    }
+}
 
 /// Serialise engine read-modify-writes. One lock for the engine: its traffic is a person's
 /// pace (a session, a drip a few times a day), and an interleaved write would lose a token or
@@ -314,7 +433,8 @@ pub struct VetterRecord {
     pub seed_id: u32,
     /// The vetter's PCS identifier — public.
     pub id: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 /// An applicant engine's public record.
@@ -329,7 +449,8 @@ pub struct ApplicationRecord {
     pub path: String,
     pub seed_id: u32,
     pub id: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 /// A vetter engine's secret state. The snapshot's `usk` is always empty at rest.
@@ -347,6 +468,10 @@ struct VetterState {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ApplicantState {
+    /// The vetter label the application lives under: its helper key is the one its identifier
+    /// is under.
+    #[serde(default)]
+    label: String,
     held: Vec<HeldAttestation>,
 }
 
@@ -369,46 +494,42 @@ pub struct Caller<'a> {
 }
 
 pub(super) async fn load_secret_json<T: serde::de::DeserializeOwned>(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     key: &str,
     key_type: &str,
     seed_id: u32,
 ) -> Result<T> {
-    let seed = vta_keys::seeds::load_seed_bytes(&state.keys_ks, &*state.seed_store, Some(seed_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("load seed: {e}")))?;
-    let bytes = Zeroizing::new(
-        vta_keys::imported::load_secret(&state.pcs_engine_ks, &state.keys_ks, &seed, key, key_type)
-            .await?,
-    );
+    let bytes = state
+        .key_engine
+        .imported_secret_under(state.pcs_engine_ks, state.keys_ks, seed_id, key, key_type)
+        .await?;
     serde_json::from_slice(&bytes).map_err(|e| {
         AppError::Internal(format!("stored PCS engine state is unreadable: {e}")).into()
     })
 }
 
 pub(super) async fn store_secret_json<T: Serialize>(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     key: &str,
     key_type: &str,
     seed_id: u32,
     value: &T,
 ) -> Result<()> {
-    let seed = vta_keys::seeds::load_seed_bytes(&state.keys_ks, &*state.seed_store, Some(seed_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("load seed: {e}")))?;
     let bytes = Zeroizing::new(
         serde_json::to_vec(value)
             .map_err(|e| AppError::Internal(format!("serialise PCS engine state: {e}")))?,
     );
-    vta_keys::imported::store_secret(
-        &state.pcs_engine_ks,
-        &state.keys_ks,
-        &seed,
-        key,
-        key_type,
-        &bytes,
-    )
-    .await?;
+    state
+        .key_engine
+        .store_imported_secret_under(
+            state.pcs_engine_ks,
+            state.keys_ks,
+            seed_id,
+            key,
+            key_type,
+            &bytes,
+        )
+        .await?;
     Ok(())
 }
 
@@ -459,31 +580,31 @@ pub(super) fn proto(e: ProtoError) -> PcsError {
 /// Allocate a fresh path under the context's base, for a new member key. The counter is the
 /// one key records use, so no record is ever given this path.
 pub(super) async fn allocate_member_path(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     context_id: &str,
 ) -> Result<(String, u32)> {
-    let ctx = crate::contexts::get_context(&state.contexts_ks, context_id)
+    let ctx = crate::contexts::get_context(state.contexts_ks, context_id)
         .await?
         .ok_or(PcsError::NotFound)?;
-    let path = vta_keys::paths::allocate_path(&state.keys_ks, &ctx.base_path).await?;
-    let seed_id = vta_keys::seeds::get_active_seed_id(&state.keys_ks)
+    let path = vta_keys::paths::allocate_path(state.keys_ks, &ctx.base_path).await?;
+    let seed_id = vta_keys::seeds::get_active_seed_id(state.keys_ks)
         .await
         .map_err(|e| AppError::Internal(format!("active seed id: {e}")))?;
     Ok((path, seed_id))
 }
 
 pub(super) async fn member_seed(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     path: &str,
     seed_id: u32,
 ) -> Result<Zeroizing<[u8; 32]>> {
     Ok(super::key_custody::derive_pcs_member_seed(
-        &state.contexts_ks,
-        &state.keys_ks,
-        &*state.seed_store,
-        &state.audit_sink,
+        state.contexts_ks,
+        state.keys_ks,
+        state.key_engine,
+        state.audit_sink,
         caller.did,
         context_id,
         path,
@@ -503,7 +624,7 @@ struct LoadedVetter {
 }
 
 async fn vetter_record(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     context_id: &str,
     community: &str,
 ) -> Result<Option<VetterRecord>> {
@@ -513,7 +634,7 @@ async fn vetter_record(
         .await?)
 }
 
-async fn load_vetter_state(state: &AppState, record: &VetterRecord) -> Result<VetterState> {
+async fn load_vetter_state(state: &PcsDeps<'_>, record: &VetterRecord) -> Result<VetterState> {
     load_secret_json(
         state,
         &vetter_key(&record.context_id, &record.community),
@@ -524,7 +645,7 @@ async fn load_vetter_state(state: &AppState, record: &VetterRecord) -> Result<Ve
 }
 
 async fn load_vetter(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     record: VetterRecord,
 ) -> Result<LoadedVetter> {
@@ -537,11 +658,9 @@ async fn load_vetter(
         record.seed_id,
     )
     .await?;
-    let (id, usk) = member_key_from_seed(&record.community, &seed).map_err(proto)?;
-    let keyed = VetterSnapshot::new(&record.member_did, &usk, &id).map_err(proto)?;
-    st.snapshot.usk = keyed.usk;
-    st.snapshot.id = keyed.id;
-    let engine = VetterEngine::restore(&st.snapshot, &record.community).map_err(proto)?;
+    let usk = member_key_from_seed(&record.community, &seed).map_err(proto)?;
+    st.snapshot = st.snapshot.with_key(&usk).map_err(proto)?;
+    let engine = VetterEngine::restore(&st.snapshot).map_err(proto)?;
     Ok(LoadedVetter {
         record,
         engine,
@@ -549,9 +668,8 @@ async fn load_vetter(
     })
 }
 
-async fn save_vetter(state: &AppState, v: &LoadedVetter) -> Result<()> {
-    let mut snapshot = v.engine.snapshot().map_err(proto)?;
-    snapshot.usk = String::new();
+async fn save_vetter(state: &PcsDeps<'_>, v: &LoadedVetter) -> Result<()> {
+    let snapshot = v.engine.snapshot().map_err(proto)?.without_key();
     store_secret_json(
         state,
         &vetter_key(&v.record.context_id, &v.record.community),
@@ -572,11 +690,7 @@ fn vetter_summary(
     snap: &VetterSnapshot,
     enrolments: &BTreeMap<String, String>,
 ) -> Value {
-    let mut enrolled: Vec<String> = snap
-        .credentials
-        .keys()
-        .map(|p| format!("vetter/{p}"))
-        .collect();
+    let mut enrolled: Vec<String> = snap.credentials.keys().cloned().collect();
     enrolled.sort_unstable_by(|a, b| b.cmp(a));
     let draws: Vec<Value> = snap
         .pending
@@ -606,7 +720,7 @@ fn loaded_summary(v: &LoadedVetter) -> Result<Value> {
 /// `vta/pcs/root-request`: the blinded enrolment request for `label`, creating the vetter
 /// engine on first use.
 pub async fn root_request(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -634,13 +748,9 @@ pub async fn root_request(
                 suite: SUITE.to_string(),
                 path,
                 seed_id,
-                id: point_text(engine.id()).map_err(proto)?,
-                created_at: Utc::now(),
+                id: String::new(),
+                created_at: crate::clock::now(),
             };
-            state
-                .pcs_engine_ks
-                .insert(vetter_key(context_id, community), &record)
-                .await?;
             LoadedVetter {
                 record,
                 engine,
@@ -648,12 +758,24 @@ pub async fn root_request(
             }
         }
     };
-    let period = label.trim_start_matches("vetter/");
     let mut rng = vti_vetting_pcs::rand::rngs::OsRng;
     let (wire, blinding) = v
         .engine
-        .enrolment_request(&params, period, &mut rng)
+        .enrolment_request(&params, label, &mut rng)
         .map_err(proto)?;
+    // The identifier the community will bind: this period's, with the period's key
+    // (`BindingRef`), so that a recovery can search for it.
+    v.record.id = BindingRef {
+        label: label.to_string(),
+        hvk: params.hvk(label).map_err(proto)?.vk().clone(),
+        id: point_from_text(&wire.id).map_err(proto)?,
+    }
+    .to_text()
+    .map_err(proto)?;
+    state
+        .pcs_engine_ks
+        .insert(vetter_key(context_id, community), &v.record)
+        .await?;
     let blinding = blinding
         .to_bytes()
         .map_err(|e| proto(ProtoError::from(e)))?;
@@ -667,7 +789,7 @@ pub async fn root_request(
 
 /// `vta/pcs/root-accept`: unblind the community's answer into the vetter's class credential.
 pub async fn root_accept(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -688,7 +810,9 @@ pub async fn root_accept(
         predicate_credential_system::serialization::from_multibase(&encoded)
             .map_err(|e| proto(ProtoError::from(e)))?,
     );
-    let blinding = EnrolmentBlinding::from_bytes(&bytes).map_err(|e| proto(ProtoError::from(e)))?;
+    let blinding: EnrolmentBlinding =
+        predicate_credential_system::serialization::from_bytes(&bytes)
+            .map_err(|e| proto(ProtoError::from(e)))?;
     v.engine
         .accept_enrolment(
             &params,
@@ -696,7 +820,7 @@ pub async fn root_accept(
                 label: label.to_string(),
                 pre_credential: pre_credential.to_string(),
             },
-            &blinding,
+            blinding,
         )
         .map_err(|e| PcsError::CredentialInvalid(e.to_string()))?;
     v.enrolments.remove(label);
@@ -707,7 +831,7 @@ pub async fn root_accept(
 /// `vta/pcs/tokens/request`: one draw of the drip, recorded as in flight.
 #[allow(clippy::too_many_arguments)]
 pub async fn tokens_request(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -749,7 +873,7 @@ pub async fn tokens_request(
 
 /// `vta/pcs/tokens/accept`: take the community's answer to a draw into the wallet.
 pub async fn tokens_accept(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -783,7 +907,7 @@ pub async fn tokens_accept(
 /// `vta/pcs/tokens/abandon`: discard a draw the community refused. Needs no parameters and no
 /// key: it edits the stored state alone.
 pub async fn tokens_abandon(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     context_id: &str,
     community: &str,
     label: &str,
@@ -816,7 +940,7 @@ pub async fn tokens_abandon(
 /// its wire form (`vetting/attestation/0.1`, without `ext`).
 #[allow(clippy::too_many_arguments)]
 pub async fn attest(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -829,7 +953,8 @@ pub async fn attest(
     if meta.community != community {
         return Err(PcsError::CommunityMismatch);
     }
-    let id = point_from_text(applicant_id).map_err(|_| PcsError::ApplicantInvalid)?;
+    let applicant =
+        ApplicantRef::from_text(applicant_id).map_err(|_| PcsError::ApplicantInvalid)?;
     let _guard = write_lock().await;
     let record = vetter_record(state, context_id, community)
         .await?
@@ -838,10 +963,10 @@ pub async fn attest(
     // Enrolment before a token is reserved: a vetter with no live credential has nothing to
     // attest under, and "no token" would send it to wait for a drip that cannot help.
     let snap = v.engine.snapshot().map_err(proto)?;
-    let enrolled = params.vetter_labels().iter().any(|l| {
-        snap.credentials
-            .contains_key(l.trim_start_matches("vetter/"))
-    });
+    let enrolled = params
+        .vetter_labels()
+        .iter()
+        .any(|l| snap.credentials.contains_key(l));
     if !enrolled {
         return Err(PcsError::NotEnrolled);
     }
@@ -851,10 +976,20 @@ pub async fn attest(
         other => proto(other),
     })?;
     let mut rng = vti_vetting_pcs::rand::rngs::OsRng;
-    let attestation = match v.engine.attest(&params, &reservation, &id, meta, &mut rng) {
+    let attestation = match v
+        .engine
+        .attest(&params, &reservation, &applicant, meta, &mut rng)
+    {
         Ok(a) => a,
-        Err(ProtoError::NoLiveCredential) => return Err(PcsError::NotEnrolled),
+        Err(ProtoError::NoLiveCredential | ProtoError::NoCredentialForPeriod(_)) => {
+            v.engine.decline(&reservation);
+            return Err(PcsError::NotEnrolled);
+        }
         Err(ProtoError::AtCapacity { .. }) => return Err(PcsError::NoToken),
+        Err(ProtoError::PeriodNotLive(_) | ProtoError::Pcs(_)) => {
+            v.engine.decline(&reservation);
+            return Err(PcsError::ApplicantInvalid);
+        }
         Err(e) => return Err(proto(e)),
     };
     save_vetter(state, &v).await?;
@@ -863,7 +998,7 @@ pub async fn attest(
 }
 
 /// `vta/pcs/vetter/show`. Reads stored state alone: no key is derived.
-pub async fn vetter_show(state: &AppState, context_id: &str, community: &str) -> Result<Value> {
+pub async fn vetter_show(state: &PcsDeps<'_>, context_id: &str, community: &str) -> Result<Value> {
     let record = vetter_record(state, context_id, community)
         .await?
         .ok_or(PcsError::NotFound)?;
@@ -922,7 +1057,7 @@ pub async fn purge_context(
 /// recovery must not hand to another one. A member's identifier is a function of its seed alone
 /// (not of the community), so a key serving two engines would show one identifier to two
 /// parties — an applicant's key turned vetter's would link the two roles.
-async fn paths_held(state: &AppState) -> Result<std::collections::HashSet<String>> {
+async fn paths_held(state: &PcsDeps<'_>) -> Result<std::collections::HashSet<String>> {
     let mut held = std::collections::HashSet::new();
     for prefix in KEYED_RECORD_PREFIXES {
         for (_, raw) in state.pcs_engine_ks.prefix_iter_raw(*prefix).await? {
@@ -940,10 +1075,10 @@ async fn paths_held(state: &AppState) -> Result<std::collections::HashSet<String
 /// The vetter engine for `community` with identifier `id` in a context other than
 /// `context_id` that the caller may act in, if there is one.
 async fn vetter_elsewhere(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     context_id: &str,
     community: &str,
-    id: &vti_vetting_pcs::scheme::G1,
+    id: &vti_vetting_pcs::scheme::Id,
     may_act_in: &impl Fn(&str) -> bool,
 ) -> Result<Option<String>> {
     for (_, raw) in state.pcs_engine_ks.prefix_iter_raw("vetter:").await? {
@@ -952,7 +1087,7 @@ async fn vetter_elsewhere(
         };
         if r.community == community
             && r.context_id != context_id
-            && point_from_text(&r.id).is_ok_and(|p| p == *id)
+            && BindingRef::from_text(&r.id).is_ok_and(|b| b.id == *id)
             && may_act_in(&r.context_id)
         {
             return Ok(Some(r.context_id));
@@ -972,7 +1107,7 @@ async fn vetter_elsewhere(
 /// Nothing here logs, audits or returns a key, a seed or a path.
 #[allow(clippy::too_many_arguments)]
 pub async fn vetter_recover(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -980,9 +1115,11 @@ pub async fn vetter_recover(
     bound_id: &str,
     may_act_in: impl Fn(&str) -> bool,
 ) -> Result<(bool, Value)> {
-    // A string the schema admits but that is no point in the group is no key's identifier.
-    let bound = point_from_text(bound_id)
-        .map_err(|_| PcsError::BoundKeyNotFound("boundId is not a PCS identifier".to_string()))?;
+    // A string the schema admits but that is no binding is no key's identifier. The binding
+    // names the period's key, under which the identifier is searched for (`BindingRef`).
+    let binding = BindingRef::from_text(bound_id)
+        .map_err(|_| PcsError::BoundKeyNotFound("boundId is not a PCS binding".to_string()))?;
+    let bound = binding.id;
     let _guard = write_lock().await;
     let existing = vetter_record(state, context_id, community).await?;
     if let Some(record) = &existing {
@@ -992,7 +1129,7 @@ pub async fn vetter_recover(
         }
         let st = load_vetter_state(state, record).await?;
         // Rule 3: already the bound key.
-        if point_from_text(&record.id).is_ok_and(|p| p == bound) {
+        if BindingRef::from_text(&record.id).is_ok_and(|b| b.id == bound) {
             return Ok((false, vetter_summary(record, &st.snapshot, &st.enrolments)));
         }
         // Rule 4: anything a community issued to the current key.
@@ -1010,7 +1147,7 @@ pub async fn vetter_recover(
     }
 
     // Rule 5. A context that does not exist derives nothing.
-    if crate::contexts::get_context(&state.contexts_ks, context_id)
+    if crate::contexts::get_context(state.contexts_ks, context_id)
         .await?
         .is_none()
     {
@@ -1018,13 +1155,15 @@ pub async fn vetter_recover(
             "the context does not exist".to_string(),
         ));
     }
-    let ids = vti_vetting_pcs::scheme::MemberIds::for_community(community).map_err(proto)?;
+    let ids = MemberIds::for_period(community, &binding.hvk).map_err(|_| {
+        PcsError::BoundKeyNotFound("boundId names no helper key of this community".to_string())
+    })?;
     let skip = paths_held(state).await?;
     let outcome = super::key_custody::search_pcs_member_keys(
-        &state.contexts_ks,
-        &state.keys_ks,
-        &*state.seed_store,
-        &state.audit_sink,
+        state.contexts_ks,
+        state.keys_ks,
+        state.key_engine,
+        state.audit_sink,
         caller.did,
         context_id,
         &skip,
@@ -1057,8 +1196,10 @@ pub async fn vetter_recover(
         suite: SUITE.to_string(),
         path,
         seed_id,
-        id: point_text(&bound).map_err(proto)?,
-        created_at: existing.as_ref().map_or_else(Utc::now, |r| r.created_at),
+        id: bound_id.to_string(),
+        created_at: existing
+            .as_ref()
+            .map_or_else(crate::clock::now, |r| r.created_at),
     };
     let st = VetterState {
         snapshot: VetterSnapshot::without_keys(member_did),
@@ -1125,14 +1266,14 @@ fn application_summary(record: &ApplicationRecord, held: &[HeldAttestation]) -> 
         "suite": record.suite,
         "id": record.id,
         "attestations": held.iter().map(|h| &h.meta).collect::<Vec<_>>(),
-        "createdAt": record.created_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "createdAt": crate::clock::rfc3339_secs(record.created_at),
     })
 }
 
 /// The application with this handle, if the caller may see it. A handle in a context the caller
 /// has no standing in reads as absent, so a refusal does not confirm that it exists.
 pub async fn application_record(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     application_id: &str,
     may_act_in: impl Fn(&str) -> bool,
 ) -> Result<ApplicationRecord> {
@@ -1148,7 +1289,7 @@ pub async fn application_record(
 }
 
 async fn load_applicant_state(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     record: &ApplicationRecord,
 ) -> Result<ApplicantState> {
     load_secret_json(
@@ -1160,11 +1301,14 @@ async fn load_applicant_state(
     .await
 }
 
-async fn load_applicant(
-    state: &AppState,
+/// What an application is rebuilt from: its key, derived again from its seed, and its state.
+/// The async half of [`load_applicant`]; nothing here borrows the community's parameters across
+/// an await.
+async fn load_applicant_parts(
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     record: &ApplicationRecord,
-) -> Result<ApplicantEngine> {
+) -> Result<(vti_vetting_pcs::scheme::Usk, ApplicantState)> {
     let st = load_applicant_state(state, record).await?;
     let seed = member_seed(
         state,
@@ -1174,15 +1318,32 @@ async fn load_applicant(
         record.seed_id,
     )
     .await?;
-    let (id, usk) = member_key_from_seed(&record.community, &seed).map_err(proto)?;
-    let mut snap = ApplicantSnapshot::new(&usk, &id, &record.join_did).map_err(proto)?;
+    let usk = member_key_from_seed(&record.community, &seed).map_err(proto)?;
+    Ok((usk, st))
+}
+
+/// The application's engine under the community's parameters.
+fn load_applicant(
+    record: &ApplicationRecord,
+    params: &CommunityParams,
+    usk: &vti_vetting_pcs::scheme::Usk,
+    st: ApplicantState,
+) -> Result<ApplicantEngine> {
+    // The application lives in one period: once its key is no longer published, nothing it
+    // holds can be proved any more.
+    let hvk = params
+        .hvk(&st.label)
+        .map_err(|e| PcsError::ParametersInvalid(e.to_string()))?;
+    let id = member_id(params.pcreds(), hvk, usk).map_err(proto)?;
+    let mut snap = ApplicantSnapshot::new(usk, &st.label, &id, &record.join_did).map_err(proto)?;
     snap.held = st.held;
-    ApplicantEngine::restore(&snap).map_err(proto)
+    ApplicantEngine::restore(&snap, params).map_err(proto)
 }
 
 async fn save_applicant(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     record: &ApplicationRecord,
+    label: &str,
     held: Vec<HeldAttestation>,
 ) -> Result<()> {
     store_secret_json(
@@ -1190,14 +1351,17 @@ async fn save_applicant(
         &app_key(&record.application_id),
         APPLICANT_STATE_TYPE,
         record.seed_id,
-        &ApplicantState { held },
+        &ApplicantState {
+            label: label.to_string(),
+            held,
+        },
     )
     .await
 }
 
 /// `vta/pcs/applications/create`.
 pub async fn create_application(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -1216,11 +1380,16 @@ pub async fn create_application(
         suite: SUITE.to_string(),
         path,
         seed_id,
-        id: point_text(engine.id()).map_err(proto)?,
-        created_at: Utc::now(),
+        // The application's attestation request, as every vetter receives it: the identifier
+        // with its proof of ownership (`ApplicantRef`).
+        id: engine
+            .reference(&params)
+            .and_then(|r| r.to_text())
+            .map_err(proto)?,
+        created_at: crate::clock::now(),
     };
     let _guard = write_lock().await;
-    save_applicant(state, &record, Vec::new()).await?;
+    save_applicant(state, &record, engine.label(), Vec::new()).await?;
     state
         .pcs_engine_ks
         .insert(app_key(&record.application_id), &record)
@@ -1229,16 +1398,16 @@ pub async fn create_application(
 }
 
 /// `vta/pcs/applications/show`. Reads stored state alone: no key is derived.
-pub async fn show_application(state: &AppState, record: &ApplicationRecord) -> Result<Value> {
+pub async fn show_application(state: &PcsDeps<'_>, record: &ApplicationRecord) -> Result<Value> {
     let st = load_applicant_state(state, record).await?;
     Ok(application_summary(record, &st.held))
 }
 
 /// `vta/pcs/applications/delete`: the record and the wrapped state. The key goes with them —
 /// it was never stored, and nothing names its path any more.
-pub async fn delete_application(state: &AppState, record: &ApplicationRecord) -> Result<()> {
+pub async fn delete_application(state: &PcsDeps<'_>, record: &ApplicationRecord) -> Result<()> {
     let _guard = write_lock().await;
-    vta_keys::imported::delete_secret(&state.pcs_engine_ks, &app_key(&record.application_id))
+    vta_keys::imported::delete_secret(state.pcs_engine_ks, &app_key(&record.application_id))
         .await?;
     state
         .pcs_engine_ks
@@ -1250,7 +1419,7 @@ pub async fn delete_application(state: &AppState, record: &ApplicationRecord) ->
 /// `vta/pcs/verify-attestation`: check an attestation against the application and keep it,
 /// replacing an earlier one from the same vetter. Returns the summary and the metadata taken.
 pub async fn verify_attestation(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     record: &ApplicationRecord,
     published: &Value,
@@ -1267,12 +1436,13 @@ pub async fn verify_attestation(
         .restore()
         .map_err(|e| PcsError::AttestationInvalid(e.to_string()))?;
     let _guard = write_lock().await;
-    let mut engine = load_applicant(state, caller, record).await?;
+    let (usk, st) = load_applicant_parts(state, caller, record).await?;
+    let mut engine = load_applicant(record, &params, &usk, st)?;
     engine
         .replace(&params, att)
         .map_err(|e| PcsError::AttestationInvalid(e.to_string()))?;
     let snap = engine.snapshot().map_err(proto)?;
-    save_applicant(state, record, snap.held.clone()).await?;
+    save_applicant(state, record, &snap.label, snap.held.clone()).await?;
     let accepted =
         serde_json::to_value(&held.meta).map_err(|e| AppError::Internal(e.to_string()))?;
     Ok((application_summary(record, &snap.held), accepted))
@@ -1280,7 +1450,7 @@ pub async fn verify_attestation(
 
 /// `vta/pcs/prove`: the `extensions.hiddenVetting` member of a join submission.
 pub async fn prove(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     record: &ApplicationRecord,
     published: &Value,
@@ -1288,7 +1458,8 @@ pub async fn prove(
     challenge: &str,
 ) -> Result<Value> {
     let params = community_params(&record.community, published)?;
-    let engine = load_applicant(state, caller, record).await?;
+    let (usk, st) = load_applicant_parts(state, caller, record).await?;
+    let engine = load_applicant(record, &params, &usk, st)?;
     if engine.usable(&params).map_err(proto)? == 0 {
         return Err(PcsError::NoUsableAttestation);
     }

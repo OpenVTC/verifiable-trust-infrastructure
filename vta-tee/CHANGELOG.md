@@ -2,6 +2,366 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.74.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.73.0...vta-tee-v0.74.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
+## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.72.0...vta-tee-v0.73.0) — 2026-12-27
+
+
+## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.71.0...vta-tee-v0.72.0) — 2026-12-26
+
+
+### Added
+
+- **acl**: Replace the withdrawn hand-off with claimBy bootstrap entries (VTI-ACL-004/053/059, CLT-014/029) ([#3503](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3503))
+
+* fix(bootstrap): refuse the TEE first-boot claim once any administrator exists (VTI-ACL-059)
+
+  VTI-ACL-059 item 3 says the node honours one claim only, "and none once
+  any administrator entry exists, whether the claim wrote it or not".
+  `enrol_mode_b` checked only the carve-out sentinel, so a host that
+  deleted the sentinel (or a torn write that lost it) reopened the claim
+  for the configured claim key on a node that already had an
+  administrator.
+
+  The claim is now also refused (410 Gone, as a consumed carve-out) when
+  the ACL holds any administrator entry: `Role::Admin` or
+  `Role::Initiator`, live or expired. The new
+  `vti_common::acl::any_administrator_entry` fails closed: a row that does
+  not deserialize counts as an administrator. The refusal is logged as a
+  security alert and audited (`bootstrap.claim`, denied).
+
+  A torn write that leaves {ACL entry, no sentinel} now stays closed; the
+  claim DID still holds its bootstrap entry and can roll it over.
+
+
+
+### Fixed
+
+- **vta**: Harden ACL bootstrap, step-up writes and auth challenges (VTI-ACL-059, ACL-053, SES-005/007, AUD-001, LNK-145) ([#3499](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3499))
+
+* fix(bootstrap): refuse the TEE first-boot claim once any administrator exists (VTI-ACL-059)
+
+  VTI-ACL-059 item 3 says the node honours one claim only, "and none once
+  any administrator entry exists, whether the claim wrote it or not".
+  `enrol_mode_b` checked only the carve-out sentinel, so a host that
+  deleted the sentinel (or a torn write that lost it) reopened the claim
+  for the configured claim key on a node that already had an
+  administrator.
+
+  The claim is now also refused (410 Gone, as a consumed carve-out) when
+  the ACL holds any administrator entry: `Role::Admin` or
+  `Role::Initiator`, live or expired. The new
+  `vti_common::acl::any_administrator_entry` fails closed: a row that does
+  not deserialize counts as an administrator. The refusal is logged as a
+  security alert and audited (`bootstrap.claim`, denied).
+
+  A torn write that leaves {ACL entry, no sentinel} now stays closed; the
+  claim DID still holds its bootstrap entry and can roll it over.
+
+
+
+## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.70.0...vta-tee-v0.71.0) — 2026-12-23
+
+
+## [0.70.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.69.0...vta-tee-v0.70.0) — 2026-12-20
+
+
+## [0.69.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.67.0...vta-tee-v0.69.0) — 2026-12-18
+
+
+### Fixed
+
+- **vta-service**: Provisioning and TEE first-boot review follow-ups ([#3393](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3393))
+
+Review follow-ups to #3388 and #3385.
+
+  - The key-role creation lock is keyed by holder and context (the scope a
+    creation plan supersedes within), not process-wide, so a slow hosting
+    service stalls only that holder's provisionings into that context.
+  - A hosted slot reads as absent only when did/info names no head and both
+    the host's log URL and the DID's own resolution URL (didwebvh-rs's
+    derivation, webvh_host::did_log_url) answer 404.
+  - A hand-off rollover whose marker or granter bound has expired is
+    terminal: one security_alert naming the fix, one acl.handoff failure
+    audit row, row dropped. The rollover: row is bound to the marker it was
+    checked against, so it never exercises a later re-grant of the same
+    holder DID.
+  - SlotEvidence, CreationVerdict, SlotReading and ServedLog are
+    #[non_exhaustive] (none released yet).
+  - vta_tee::did_autogen maps the context DID through log_did_for before
+    reading the own-raise marker, so an interrupted level-2 first boot
+    presented as did:scid is not re-minted at level 1; an unmapped did:scid
+    is refused. A level-1 re-mint revokes the interrupted attempt's key
+    records once the new identity is recorded.
+
+
+
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.66.0...vta-tee-v0.67.0) — 2026-12-17
+
+
+### Fixed
+
+- **vta-tee**: Refuse a level-1 mint over an interrupted level-2 first boot; state the level-2 grant's risk ([#3385](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3385))
+
+Follow-up to #3382's review.
+
+  - vta_tee::did_autogen's level-1 path refuses (security_alert) only when
+    the vta context's DID carries the own-raise marker, read through
+    vta_webvh::webvh_store::own_raised: an interrupted level-2 first boot
+    is never re-minted at level 1, and is adopted at level 2. An interrupted
+    level-1 first boot (no marker) mints again with a plain warning; nothing
+    is published before tee:vta_did commits. tee:vta_did and the KEYS copy
+    of tee:did_log are written in one batch (the context lives in another
+    keyspace, so it is written first, as commented). vta-tee now depends on
+    vta-webvh (layer 4); the crate map and the keyspace owner census are
+    updated.
+  - The printed level-2 provisioning grant stays a full super-admin
+    (`pnm acl create --did <did> --role admin --expires 1h --handoff`):
+    the hand-off successor is capped at the setup key's capabilities
+    (VTI-ACL-055), so narrowing it would starve the integration's long-term
+    admin, and super-admin authority is role plus scope, not capabilities.
+    Every place that prints it now adds a one-line risk note
+    (vta_sdk::provision_client::grant::SUPER_ADMIN_GRANT_RISK).
+  - A vta-service test pins provisioning_refusal's text to the SDK's
+    is_attestation_refusal recogniser.
+  - The SDK's delete-then-create fix names its scope ("for a setup DID
+    scoped to one context"), and vtc setup says first, at level 2, that the
+    VTC does not support a level-2 VTA yet and recommends a level-1 VTA.
+
+
+
+## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.64.0...vta-tee-v0.66.0) — 2026-12-16
+
+
+## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.63.0...vta-tee-v0.64.0) — 2026-12-15
+
+
+## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.62.0...vta-tee-v0.63.0) — 2026-12-14
+
+
+### Changed
+
+- Affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common ([#3282](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3282))
+
+* refactor!: affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common
+
+  Moves the did:webs stack to affinidi-did-webs 0.17 (affinidi-keri 0.11,
+  did-scid 0.8, affinidi-did-resolver-cache-sdk 0.11.1) and affinidi-vc 0.4,
+  and removes chrono from vta-sdk and vti-common, so a consumer of those two
+  (webvh-service, trust-registry) no longer needs the RUSTSEC-2026-0543 ignore
+  on VTI's account. Time is std `SystemTime` / `Duration` and the first-party
+  `affinidi-time` crate.
+
+  affinidi-tdk stays at 0.55: 0.56 changes only the optional did-webs / did-scid
+  dependencies VTI does not enable, and test-mediator 0.62 (a dev-dependency)
+  needs ^0.55, so 0.56 would put two affinidi-tdk copies in the graph. VTI takes
+  did-webs 0.17 directly; every crate above resolves to one copy, with no new
+  cargo-deny skip. deploy/nitro/enclave-proxy moves with it.
+
+  Wire formats are unchanged:
+  - Trust Task `issuedAt` / `expiresAt` and every `_secs` stamp keep whole
+    seconds with `Z`; serde timestamps keep chrono's form (`Z`, 0/3/6/9
+    fractional digits).
+  - Audit chain digests, checkpoint signatures, audit storage keys and the
+    audit-log `recordedAt` keep chrono's `to_rfc3339` form (`+00:00`), so
+    existing chains and checkpoints verify unchanged.
+  - Response bodies built with `json!` (chunked backup and HCP transfer,
+    room blob targets, website uploads, the MCP bridge's `retryAfter`) write
+    RFC 3339, never `SystemTime`'s own serde form.
+  - Expiry, freshness and window checks compare instants and refuse on
+    overflow (fail closed): card and statement windows, auth retry windows,
+    provisioning credential and request validity, the acceptance window,
+    presigned-URL reuse, idempotency grace.
+
+  Behaviour changes:
+  - Timestamps are parsed as strict RFC 3339: chrono's lenient forms (a space
+    for `T`) are refused. An HTTP-date `Retry-After` is read by a std parser
+    (IMF-fixdate and `+hhmm` offsets; RFC 850 and asctime forms are refused).
+  - A timestamp past year 9999 cannot be written: where a request states one,
+    it is refused (`BadIssuedAt`, `Validation`) instead of formatted as
+    `+10000-…`.
+  - `VtaError::Unavailable` / `RateLimited` and `TaskConsentError::Expired`
+    display their instant as RFC 3339 instead of chrono's `… UTC` form.
+  - provision/integration refuses a `vcValiditySeconds` that is not positive
+    rather than issuing an already-expired credential, and the VTA's
+    `--vc-validity-hours` refuses one that is not positive and finite.
+
+  Breaking API changes (vta-sdk, vti-common and the crates on them):
+  - Every `chrono::DateTime<Utc>` in a public type, field or signature is
+    `std::time::SystemTime`; every `chrono::Duration` is `std::time::Duration`.
+    This includes the SDK's wire and client types, `VtaError::Unavailable` /
+    `RateLimited` (`retry_after`), `TaskConsentError::Expired`,
+    `vetting::card::{MAX_CARD_VALIDITY, CLOCK_SKEW}`,
+    `vetting::max_statement_age` / `parse_iso8601_duration`,
+    `provision_integration::{DEFAULT_VALIDITY, VtaAuthorizationParams::with_validity}`,
+    `ProvisionRequestBuilder::validity`, `BootstrapRequest::sign`,
+    `verify_template_bootstrap`, vti-common's `trust_task::ACCEPTANCE_WINDOW`,
+    `AcceptanceWindow { max_age, clock_skew, expiry_horizon }`,
+    `acceptance::retain_until`, `IdempotencyStore::claim_retained`'s grace,
+    `blob_store` presigned requests, the telemetry filter and the backup
+    bundle records.
+  - `vta_sdk::tt_time`: `to_chrono`, `to_naive_date` and `to_rfc3339_date` are
+    gone; `to_timestamp` / `stamp` take `impl Into<SystemTime>`; new
+    `rfc3339_secs`, `stamp_secs`, `now_rfc3339_secs`, `rfc3339_offset`,
+    `now_rfc3339_offset`, `truncate_to_seconds` and `parse_http_date`.
+  - `vti_common::backup_transfer::sweeper::RETENTION_DURATION_HOURS` is `u64`.
+  - vta-sdk's `vetting` feature still pulls chrono through dtg-credentials 0.18,
+    whose API is chrono's; it is used only at that boundary. vti-common's
+    `policy` (regorus) and `blob-s3` / `blob-gcs` (object_store) features pull it
+    through those crates.
+  - vta-audit, vti-trust-task-server, vti-oob-server, vta-test-support and
+    vta-webvh drop chrono too. The other crates keep it internally and convert
+    at the SDK boundary.
+
+
+
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.61.0...vta-tee-v0.62.0) — 2026-12-13
+
+
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.60.0...vta-tee-v0.61.0) — 2026-12-12
+
+
+### Fixed
+
+- **vta-tee**: Keep the enclave clock on the hypervisor's time ([#3215](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3215))
+
+* feat(tee): keep the enclave clock on the hypervisor's time
+
+  A Nitro enclave's clock is set once, when the enclave starts, and then
+  runs free: it has no network and no time service. The VTA stamps and
+  checks every timestamp from that clock, so a long-running enclave ends up
+  producing times its peers refuse, starting with a did:webvh log entry
+  whose versionTime is in the future.
+
+  Every attestation document from /dev/nsm carries a millisecond timestamp
+  written by the hypervisor, which the parent instance cannot set. The new
+  vta_tee::clock_sync samples it (three requests, tightest round trip),
+  steps the clock once at boot when it is more than 100 ms off, and then
+  feeds the kernel's phase-locked loop every 60 s, which also learns the
+  drift rate. Later steps happen only above 500 ms. Only the wall clock
+  moves; monotonic timers never jump.
+
+  It does nothing outside an enclave, never fails the boot, and stops with
+  one warning when the process may not set the clock.
+
+  Proof of concept: compiled and unit-tested, not yet run in an enclave.
+  The method follows nitro-timesync (MIT OR Apache-2.0).
+
+
+
+### Security
+
+- **vta-sdk**: Key records carry the purpose the VTA minted them for (VTI-KEY-021) ([#3205](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3205))
+
+A KeyRecord said how a key was made and where it lives, never what it is
+  for, so the VTA could not tell a DID's verification-method key from a
+  free-standing admin credential ([#3198](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3198)). VTI-KEY-021: "A key authorized for
+  one purpose MUST NOT be used for another."
+
+  KeyRecord gains `purpose: Option<KeyPurpose>` (didVerificationMethod,
+  didUpdate, adminCredential, didKeyIdentity, freeStanding), set by the VTA on
+  the path that creates the key and never taken from a caller:
+  `save_key_record` and `derive_and_store_did_key` / `KeyEngine::did_key` take
+  the purpose; keys/create and keys/import write freeStanding; DID mints and
+  updates write didVerificationMethod, pre-rotation and next keys didUpdate;
+  provision-integration's admin mint writes adminCredential and its
+  integration did:key didKeyIdentity; a committed did:webs next key becomes a
+  verification method.
+
+  Storage only: the keys/_shared KeyRecord has no such member
+  (additionalProperties: false), so wire_record strips it beside
+  owner_handle. It survives keys/rename, which a DID URL id does not.
+
+  Records written before this are backfilled at boot from the id the VTA
+  stored them under (a DID URL other than a did:key's own is that DID's key:
+  keys/create, import and rename refuse such ids); `effective_purpose` reads
+  the same inference until then. A did:key:<mb>#<mb> record stays unmarked.
+
+
+
+## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.59.0...vta-tee-v0.60.0) — 2026-12-08
+
+
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.58.0...vta-tee-v0.59.0) — 2026-12-06
+
+
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.57.0...vta-tee-v0.58.0) — 2026-12-06
+
+
+### Added
+
+- **vta-keyspaces**: Declare every VTA keyspace's key layout and attach it at store open ([#3068](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3068))
+
+* feat(vti-common): attach declared key layouts by keyspace name
+
+
+
+## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.56.0...vta-tee-v0.57.0) — 2026-12-05
+
+
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.55.0...vta-tee-v0.56.0) — 2026-12-04
+
+
+### Build & CI
+
+- **deps**: Re-enable the mediator-backed harnesses on mediator 0.60 ([#3014](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3014))
+
+* build(deps): re-enable the mediator-backed harnesses on mediator 0.60
+
+  affinidi-messaging-mediator 0.60.0 is the first release on the TDK 0.53
+  generation (on vta-sdk 0.102), which closes the mediator <-> VTI cycle
+  #3005 had to break. Everything it switched off under TEMP(tdk-0.53 cycle)
+  comes back:
+
+  - affinidi-messaging-test-mediator 0.60 as a workspace dependency, and the
+    `transport-harness` features of vta-service, vta-test-support and
+    vtc-service, and vta-mcp's `hcp-e2e`;
+  - the full tests/e2e suite, room-host's carrier test, and the vtc-service
+    join_didcomm, election and vetting tests gated on the harness;
+  - `pnm messaging`, on mediator-admin and mediator-tui 0.60;
+  - the mediator-backed CI steps and the join_didcomm soak workflow;
+  - the `unexpected_cfgs` declarations that only existed for the gates.
+
+  No TEMP(tdk-0.53 cycle) marker is left.
+
+
+
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.54.0...vta-tee-v0.55.0) — 2026-12-03
+
+
+### Build & CI
+
+- **deps**: Move to the affinidi TDK 0.53 generation ([#3005](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3005))
+
+* build(deps)!: move to the affinidi TDK 0.53 generation
+
+  The workspace moves to the coordinated breaking TDK release that removed
+  deprecated and dead API (affinidi-tdk-rs #1204): affinidi-tdk 0.53,
+  affinidi-tdk-common 0.9, affinidi-messaging-sdk 0.54,
+  affinidi-messaging-didcomm 0.17, affinidi-crypto 0.5, affinidi-did-common 0.6,
+  affinidi-secrets-resolver 0.7, affinidi-data-integrity 0.10,
+  affinidi-did-resolver-cache-sdk 0.10, affinidi-did-resolver-traits 0.3,
+  affinidi-did-webs 0.15, agent-names 0.3, affinidi-oid4vc-core 0.2,
+  affinidi-openid4vci 0.3, affinidi-openid4vp 0.2, affinidi-status-list 0.3,
+  affinidi-messaging-delivery 0.3.5, affinidi-vc 0.3.4, affinidi-sd-jwt 0.2.3,
+  affinidi-mdoc 0.6.4, with trust-tasks-didcomm 0.46, trust-tasks-https 0.45,
+  trust-tasks-tsp 0.45, didwebvh-rs 0.8.5 and dtg-credentials 0.17.
+
+
+
+## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.53.0...vta-tee-v0.54.0) — 2026-12-02
+
+
+## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.51.0...vta-tee-v0.53.0) — 2026-12-01
+
+
+## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.50.0...vta-tee-v0.51.0) — 2026-12-01
+
+
 ## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.49.0...vta-tee-v0.50.0) — 2026-11-28
 
 

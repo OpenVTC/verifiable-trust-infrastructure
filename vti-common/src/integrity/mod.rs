@@ -85,6 +85,10 @@ pub const MANIFEST_KEY: &str = "tee:integrity-manifest";
 
 const ACL_PREFIX: &str = "acl:";
 const PATH_COUNTER_PREFIX: &str = "path_counter:";
+/// Covers the top-level counter (`ctx_counter`) and every parent's
+/// (`ctx_counter:<parent>`) in one scan. No trailing `:` on purpose: the VTA
+/// declares both as one key family whose head is exactly this, so the prefix
+/// ends on the family's head and a key-hiding store still matches both.
 const CTX_COUNTER_PREFIX: &str = "ctx_counter";
 
 /// HKDF `info` separating the manifest MAC key from the storage-encryption key

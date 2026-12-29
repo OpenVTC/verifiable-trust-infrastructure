@@ -1,7 +1,7 @@
 [package]
 name = "vta-service"
 description = "Service for Verifiable Trust Agents operating in Verifiable Trust Communities"
-version = "0.89.0"
+version = "0.114.0"
 edition.workspace = true
 # Published for one reason: `openvtc-core` dev-depends on it for
 # `test_support::MockVta`, the in-process VTA its end-to-end tests run against.
@@ -53,7 +53,10 @@ default = ["setup", "keyring", "rest", "didcomm", "tsp", "cli-synthesis", "webs"
 jemalloc = ["dep:tikv-jemallocator"]
 
 rest = []
-didcomm = []
+# Opens the hybrid ML-KEM envelope (`didcomm/v2;env=pq-hybrid`) an identity
+# publishing an ML-KEM key-agreement key receives; stated here rather than
+# left to `affinidi-tdk`'s default features reaching the same crate.
+didcomm = ["dep:affinidi-messaging-sdk", "affinidi-messaging-sdk/post-quantum"]
 # Trust Spanning Protocol transport — the preferred transport, ON by default
 # alongside DIDComm (Keyring VTI-33: a VTA that could not receive TSP was the
 # default, while every peer prefers it). A build without it refuses
@@ -73,7 +76,10 @@ tsp = [
     # The shared durable relationship store (`vti_common::relationship_store`).
     "vti-common/tsp",
 ]
-webvh = ["dep:didwebvh-rs", "dep:url", "dep:reqwest", "dep:urlencoding", "dep:vta-webvh", "vta-vault/webvh", "vta-keyspaces/webvh", "vta-backup/webvh"]
+# `vta-sdk/key-assurance-webvh`: `vta/dids/keys/list` states a key-role
+# identity's level as a verifier establishes it over its did:webvh log
+# (VTI-KEY-199).
+webvh = ["dep:didwebvh-rs", "dep:urlencoding", "dep:vta-webvh", "vta-vault/webvh", "vta-keyspaces/webvh", "vta-backup/webvh", "vta-sdk/key-assurance-webvh"]
 # The setup engine (`vta_service::setup`). Carries `vti-common/cli-synthesis`:
 # setup runs before any caller can authenticate, as the local operator.
 setup = ["webvh", "dep:tempfile", "vti-common/cli-synthesis"]
@@ -188,47 +194,55 @@ name = "it"
 path = "tests/it/main.rs"
 
 [dependencies]
-vti-common = { path = "../vti-common", version = "0.73", features = ["encryption", "passkey", "openapi", "rate-limit"] }
+# `mediator-account`: `[messaging] setup_acl`, the VTA opening its own mediator
+# account on the transport the mediator speaks, again after every reconnect.
+vti-common = { path = "../vti-common", version = "0.97", features = ["encryption", "openapi", "rate-limit", "mediator-account"] }
+# Passkey ceremonies and storage (passkey VMs), shared with the VTC; the
+# relying party underneath is `vti_webauthn::rp` (aws-lc-rs, no OpenSSL).
+vti-passkey = { path = "../vti-passkey", version = "0.18" }
 # Seed-store backends + `create_seed_store` factory + `SecretsConfig` (lifted
 # from this crate into a shared crate so external integrations can reuse them).
 # Per-backend features are activated by this crate's matching features below.
-vti-secrets = { path = "../vti-secrets", version = "0.46" }
-vta-keyspaces = { path = "../vta-keyspaces", version = "0.47" }
+vti-secrets = { path = "../vti-secrets", version = "0.70" }
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.71" }
 # The durable accepted-document-id record (`StoreAcceptedIds`, VTI-OPS-025 …
 # 027), shared with the VTC.
-vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.19" }
+vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.43" }
 # Structured audit logging (the `audit!` macro + audit-keyspace helpers),
 # extracted and re-exported as `crate::audit`.
-vta-audit = { path = "../vta-audit", version = "0.45" }
+vta-audit = { path = "../vta-audit", version = "0.69" }
 # VTA configuration types (AppConfig + sub-configs), extracted and re-exported
 # as `crate::config`. `vta-config/tee` is always on: it only adds the
 # `AppConfig.tee` field and its types, and a sibling crate (vta-tee) turns it
 # on anyway, so gating our struct literals on this crate's own `tee` feature
 # broke any build that unified the two. Behaviour stays behind `tee`.
-vta-config = { path = "../vta-config", version = "0.50", features = ["tee"] }
+vta-config = { path = "../vta-config", version = "0.74", features = ["tee"] }
 # Shared mid-layer services (contexts, seal, sealed_nonce_store), re-exported
 # as crate::{contexts,seal,sealed_nonce_store}.
-vta-support = { path = "../vta-support", version = "0.48" }
+vta-support = { path = "../vta-support", version = "0.72" }
 # Key management (seed store, BIP-32 derivation, wrapping), extracted and
 # re-exported as `crate::keys`. Backend features chain to `vta-keys/*`.
-vta-keys = { path = "../vta-keys", version = "0.51" }
+vta-keys = { path = "../vta-keys", version = "0.75" }
+# Key roles (VTI-KEY-070 onward): the key-role-identity check that keeps the
+# level-1 webvh tasks off a key-role identity (CONVENTIONS §3.1).
+vta-key-roles = { path = "../vta-key-roles", version = "0.14" }
 # The bytes a JWS or an eddsa-jcs-2022 proof signs, and the signature itself.
-vta-signing = { path = "../vta-signing", version = "0.1" }
+vta-signing = { path = "../vta-signing", version = "0.5" }
 # Holder credential vault (storage/query/receive/present/status), extracted to
 # its own crate and re-exported as `crate::vault`. Feature edges: this crate's
 # `bbs` / `webvh` features enable `vta-vault/bbs` / `vta-vault/webvh`.
-vta-persona = { path = "../vta-persona", version = "0.51" }
-vta-vault = { path = "../vta-vault", version = "0.49" }
+vta-persona = { path = "../vta-persona", version = "0.75" }
+vta-vault = { path = "../vta-vault", version = "0.73" }
 # External accounts — the VTA as the key authority for cloud and third-party
 # accounts (`external/*`), re-exported as `crate::external`.
-vta-external = { path = "../vta-external", version = "0.34" }
+vta-external = { path = "../vta-external", version = "0.58" }
 # The hidden-vetting PCS engine (`vta/pcs/*`): the member-side vetter and
 # applicant engines this VTA runs for its principal. Always compiled — a hosted
 # VTA is what serves a wallet that cannot run PCS itself.
-vti-vetting-pcs = { path = "../vti-vetting-pcs", version = "0.30" }
+vti-vetting-pcs = { path = "../vti-vetting-pcs", version = "0.55" }
 # The voter role of the PCS engine (`vta/pcs/voter/*`, `vta/pcs/vote`): tickets,
 # casts and the receipt checks, over the same PCS instance.
-vti-voting = { path = "../vti-voting", version = "0.26" }
+vti-voting = { path = "../vti-voting", version = "0.51" }
 # The PCS crate itself, for the multibase codec of the blinding state an
 # enrolment in flight is stored as. Pinned with `vti-vetting-pcs`.
 predicate-credential-system = { workspace = true, features = ["serde"] }
@@ -246,37 +260,36 @@ dtg-credentials = { workspace = true }
 # feature unification turns `host` on here too. That adds nothing new to the
 # graph — `host` adds only `vti-common`, `tokio`, `uuid` and `tracing`, all
 # direct dependencies of this crate already (#2566).
-vti-rooms = { path = "../vti-rooms", version = "0.44", default-features = false, features = [
+vti-rooms = { path = "../vti-rooms", version = "0.68", default-features = false, features = [
   "mls",
 ] }
-vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.46" }
+vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.70" }
 # Background TTL sweepers (acl/consent/vault), extracted and re-exported as
 # crate::{acl_sweeper,consent_sweeper,vault_sweeper}.
-vta-sweepers = { path = "../vta-sweepers", version = "0.46" }
+vta-sweepers = { path = "../vta-sweepers", version = "0.70" }
 # Backup/restore subsystem (export/import ops + backup-bundle store/sweeper),
 # extracted and re-exported as crate::operations::backup +
 # crate::{backup_bundle_store,backup_bundle_sweeper}. Feature edges: this
 # crate's `webvh` / `tee` features enable `vta-backup/webvh` / `vta-backup/tee`.
-vta-backup = { path = "../vta-backup", version = "0.50" }
+vta-backup = { path = "../vta-backup", version = "0.74" }
 # TEE bootstrap subsystem (attestation, KMS, anchor MAC, DID autogen),
 # extracted and re-exported as crate::tee behind this crate's `tee` feature.
-vta-tee = { path = "../vta-tee", version = "0.50", optional = true }
+vta-tee = { path = "../vta-tee", version = "0.74", optional = true }
 # The Human Context Protocol provider, behind this crate's `hcp` feature. It
 # does not depend on this crate.
-vta-hcp = { path = "../vta-hcp", version = "0.1", optional = true }
+vta-hcp = { path = "../vta-hcp", version = "0.25", optional = true }
 # Policy subsystem (regorus engine, default bundle, consent model), extracted
 # and re-exported as crate::policy.
-vta-policy = { path = "../vta-policy", version = "0.46" }
+vta-policy = { path = "../vta-policy", version = "0.70" }
 # The local did:webvh store, extracted to its own crate and re-exported as
 # crate::webvh_store behind this crate's `webvh` feature.
-vta-webvh = { path = "../vta-webvh", version = "0.47", optional = true }
-vta-sdk = { path = "../vta-sdk", version = "0.97", features = ["didcomm", "sealed-transfer", "provision-integration", "openapi", "crypto-provider", "acl-setup", "x509-issuers"] }
-# DID-VM-resolved WebAuthn assertion verifier — drives the new
-# `vta/auth/passkey-login-{start,finish}/1.0` trust-task handlers.
-# Distinct from `webauthn-rs` (which drives the passkey *enrolment*
-# ceremony in `operations::passkey_vms`); this crate handles the
-# *assertion* (login) path against DID-document VMs.
-vti-webauthn = { path = "../vti-webauthn", version = "0.3" }
+vta-webvh = { path = "../vta-webvh", version = "0.71", optional = true }
+vta-sdk = { path = "../vta-sdk", version = "0.121", features = ["didcomm", "sealed-transfer", "provision-integration", "openapi", "crypto-provider", "acl-setup", "x509-issuers"] }
+# DID-VM-resolved WebAuthn assertion verifier — drives the
+# `vta/auth/passkey-login-{start,finish}/1.0` trust-task handlers against
+# DID-document VMs. Its relying party (`rp`, through `vti-passkey`) drives the
+# passkey *enrolment* ceremony in `operations::passkey_vms`.
+vti-webauthn = { path = "../vti-webauthn", version = "0.6" }
 # Trust-Tasks framework — wire-envelope for the trust-task migration.
 # `trust-tasks-rs` provides TrustTask<P>, Proof, dispatcher types.
 # `trust-tasks-https` provides the HttpsHandler adapter + status-code
@@ -286,7 +299,7 @@ vti-webauthn = { path = "../vti-webauthn", version = "0.3" }
 trust-tasks-rs = { workspace = true }
 # The generated Trust Task wire types, at the versions VTI pins (CLAUDE.md,
 # "Pinning a task version").
-vti-specs = { path = "../vti-specs", version = "0.20" }
+vti-specs = { path = "../vti-specs", version = "0.39" }
 trust-tasks-didcomm = { workspace = true }
 # The TSP envelope type, read by `messaging::tsp_inbound` only.
 trust-tasks-tsp = { workspace = true, optional = true }
@@ -294,7 +307,7 @@ trust-tasks-tsp = { workspace = true, optional = true }
 # generation, bundle opening). Used by `vta bootstrap request` /
 # `vta bootstrap open` so cold-start clients can run the offline flow
 # without depending on `pnm`. Binary-only, so behind `cli-synthesis` (#2566).
-vta-cli-common = { path = "../vta-cli-common", version = "0.70", optional = true }
+vta-cli-common = { path = "../vta-cli-common", version = "0.94", optional = true }
 affinidi-crypto = { workspace = true }
 # Low-level `Secret` type for loading the VTA's signing key at
 # provision time. Already transitively present via affinidi-tdk; made
@@ -320,6 +333,8 @@ affinidi-openid4vp = { workspace = true }
 # ISO 18013-5 mdoc — the receive handler decodes an inbound IssuerSigned to read
 # its x5chain before asking the trust store which issuer key to demand.
 affinidi-mdoc = { workspace = true }
+# The COSE algorithm a custody-held mdoc device key names (`HolderSigner`).
+coset = { workspace = true }
 # OID4VCI offer/request types + wallet builders — the holder `offer → request`
 # leg (task 3.2). Same crate vta-sdk's OfferBody / RequestBody use.
 affinidi-openid4vci = { workspace = true }
@@ -347,7 +362,7 @@ async-trait = { workspace = true }
 # the release built against that resolver, so a floor below it can resolve a
 # second, pre-host-policy resolver-cache copy into the graph through
 # `TDKSharedState`.
-affinidi-tdk-common = "0.8"
+affinidi-tdk-common = "0.11"
 affinidi-did-resolver-cache-sdk = { workspace = true }
 # A `did:peer` persona's document, derived from the identifier with no I/O
 # (`operations::persona`) — the shape of a pairwise relationship DID.
@@ -376,11 +391,17 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 bip39 = { workspace = true }
 ed25519-dalek = { workspace = true }
-chrono-tz = { workspace = true }
 hex = { workspace = true }
+subtle = { workspace = true }
 keyring-core = { workspace = true, optional = true }
 uuid = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
+# IANA time zones for the member's calendar (operations::calendar_tz). The
+# database is bundled into the binary on every platform, as a server cannot
+# rely on the host's zoneinfo.
+jiff = { workspace = true, features = ["std", "tzdb-bundle-always"] }
+# Civil dates and times (calendar recurrence, fixed layouts) without chrono.
+time = { workspace = true, features = ["formatting", "parsing", "macros"] }
 clap = { workspace = true }
 didwebvh-rs = { workspace = true, optional = true }
 affinidi-did-webs = { workspace = true, optional = true }
@@ -406,16 +427,12 @@ p256 = { workspace = true }
 # DER writer for the `keys/sign-csr` certificate request the VTA builds and
 # signs itself (`operations::sign_formats`). The version rcgen 0.14 uses.
 yasna = "0.6"
-# WebAuthn — used by `operations::passkey_vms` to drive the
-# registration ceremony for passkey-as-verificationMethod enrolment.
-webauthn-rs = { workspace = true }
-webauthn-rs-proto = { workspace = true }
 # CBOR decoder for parsing the WebAuthn attestationObject's authData
 # so the VTA can re-derive the COSE public key and reject any
 # tampered browser-supplied multikey.
 ciborium = { workspace = true }
-url = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
+url = { workspace = true }
+reqwest = { workspace = true }
 tempfile = { workspace = true, optional = true }
 # Embedded mediator for `MockVta::start_with_transports` (`transport-harness`).
 # A real dependency rather than a dev-dependency: `test-support` exists to serve
@@ -430,11 +447,24 @@ tower = { workspace = true, features = ["limit"] }
 affinidi-rate-limit = { workspace = true }
 ipnetwork = { workspace = true }
 metrics = { workspace = true }
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 aes-gcm = { workspace = true }
 hmac = { workspace = true }
 
 [dev-dependencies]
+# `test-util`: paused time, for the wait on slow DID documents (`request_proofs`).
+tokio = { workspace = true, features = ["test-util"] }
+# TDK's own TSP resolver, already in the tree through the messaging SDK: the
+# check that a `vtc-host` document listing an X-Wing key still resolves to its
+# X25519 key for a TSP peer.
+affinidi-tsp = "0.7.5"
+# The X-Wing KEM, for a test that rebuilds the key update/1.2 and 1.3 derived
+# from an X25519 secret (the SDK only recognises it), to drive update/1.4 into
+# `derivedXWingKey`. Already a workspace dependency, through `vta-sdk`.
+hpke = { workspace = true }
+# `rp::ceremony::MemoryStore`, for tests finishing a ceremony whose state
+# they hold.
+vti-webauthn = { path = "../vti-webauthn", version = "0.6", features = ["test-store"] }
 # `tests/it/payload_type_census.rs` reads every Trust Task handler's parse sites.
 syn = { workspace = true, features = ["full", "parsing", "visit"] }
 # Reads back the `keys/sign-csr` request and checks its signature.
@@ -444,10 +474,10 @@ rcgen = { workspace = true, features = ["default", "x509-parser"] }
 # The signed room fixtures, for the oracle round-trip test. A dev-dependency so
 # the feature never reaches a release build — a permissive fixture is exactly
 # what should not ship, which is why the crate gates it.
-vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.46", features = ["test-support"] }
+vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.70", features = ["test-support"] }
 # An in-process community (`vtc::Vtc`) for driving the PCS engine end to end:
 # enrolment, the drip, attestation, the proof and the community's decision.
-vti-vetting-pcs = { path = "../vti-vetting-pcs", version = "0.30", features = ["harness"] }
+vti-vetting-pcs = { path = "../vti-vetting-pcs", version = "0.55", features = ["harness"] }
 # A real room host, dispatched in process, for the end-to-end check that a record a
 # member's own client writes through `rooms/keys/act` is recorded as the persona's.
 # Path-only (no version): `room-host` is `publish = false`, and a dev-dependency
@@ -460,6 +490,9 @@ room-host = { path = "../room-host", features = ["test-support"] }
 vti-witness = { path = "../vti-witness" }
 # The S3-shaped mock store, for the act-driven direct-upload test.
 vti-common = { path = "../vti-common", features = ["blob-presigned", "test-support"] }
+# A Bitstring Status List for the HCP one store's VC Evidence tests (a revoked
+# credential's status re-check); already a workspace dependency of `vta-hcp`.
+affinidi-status-list = { workspace = true }
 reqwest = { workspace = true }
 tempfile = { workspace = true }
 # The exact parser the DID-hosting server uses to read `alsoKnownAs` off a
@@ -493,9 +526,13 @@ vta-service = { path = ".", features = ["test-support", "config-seed"] }
 # here rather than from `vta-sdk`'s own tests — the workspace patches `vta-sdk`
 # onto itself, so `-p vta-sdk --features test-loopback` leaves the built unit
 # Fresh and the feature never reaches the compiler.
-vta-sdk = { path = "../vta-sdk", version = "0.97", features = [
+# `key-assurance-webvh` compiles `vta_sdk::key_assurance::webvh` for the
+# workspace test run, so its unit tests (a real, witnessed did:webvh log) run
+# in CI; nothing in a build of this crate uses it yet.
+vta-sdk = { path = "../vta-sdk", version = "0.121", features = [
   "provision-client",
   "test-loopback",
+  "key-assurance-webvh",
 ] }
 # `MockVta`, for the integration tests that drive a VTA over the wire. It moved
 # out of `test_support` into its own crate (#2570); path-only, so publishing

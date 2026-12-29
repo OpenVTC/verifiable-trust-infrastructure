@@ -66,6 +66,7 @@ async fn revoke(
     target: &str,
     doc_id: &str,
 ) -> (StatusCode, Value) {
+    ctx.set_acl_authority(&caller(), role, vec![]).await;
     let claims = ctx.jwt_keys.new_claims(
         caller(),
         caller_session.into(),
@@ -78,7 +79,7 @@ async fn revoke(
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("urn:uuid:{doc_id}"),
         "type": vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": &caller(),
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": { "sessionId": target },
@@ -239,7 +240,7 @@ async fn post_signed(
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": ctx.vta_did,
         "payload": payload,

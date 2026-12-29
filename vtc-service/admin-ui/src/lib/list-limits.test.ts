@@ -44,14 +44,14 @@ const ENDORSEMENTS = `${T}/vtc/endorsements/list/0.2`;
 const ENDORSEMENT_TYPES = `${T}/vtc/endorsement-types/list/0.2`;
 const ROOMS = `${T}/vtc/rooms/list/0.2`;
 const ROOMS_USAGE = `${T}/vtc/rooms/usage/0.1`;
-const COMMUNITY_ROOMS = `${T}/vtc/rooms/community/list/0.4`;
+const COMMUNITY_ROOMS = `${T}/vtc/rooms/community/list/0.5`;
 const COMMUNITY_ROOM_MEMBERS = `${T}/vtc/rooms/community/members/list/0.2`;
 const STORAGE_CONFIGS = `${T}/vtc/storage/configs/list/0.2`;
 const ACCEPTS = `${T}/vtc/schemas/accepts/list/0.2`;
 const GRANTS = `${T}/vtc/vetting/vetters/grants/list/0.1`;
 const REVOCATIONS = `${T}/vtc/vetting/revocations/list/0.1`;
 const VETTERS = `${T}/vtc/vetting/vetters/list/0.1`;
-const ACTIVITY = `${T}/git-ns/activity/list/0.3`;
+const ACTIVITY = `${T}/git-ns/activity/list/0.4`;
 const DIRECTORY_ENTRIES = `${T}/vtc/directory/entries/list/0.2`;
 const DIRECTORY_EXPORT = `${T}/vtc/directory/export/0.2`;
 const GROUPS_LIST = `${T}/vtc/groups/list/0.2`;
@@ -61,20 +61,25 @@ const BADGES_AWARDS = `${T}/vtc/badges/awards/list/0.1`;
 const BADGES_CLAIMS = `${T}/vtc/badges/claims/list/0.1`;
 const BADGES_HOLDERS = `${T}/vtc/badges/holders/list/0.1`;
 const BADGES_KUDOS = `${T}/vtc/badges/kudos/list/0.1`;
-const EVENTS_LIST = `${T}/vtc/events/list/0.4`;
+const EVENTS_LIST = `${T}/vtc/events/list/0.5`;
 const EVENTS_CALENDARS = `${T}/vtc/events/calendars/list/0.2`;
 const EVENTS_MINE = `${T}/vtc/events/mine/list/0.3`;
-const EVENTS_REGISTRATIONS = `${T}/vtc/events/registrations/list/0.3`;
+const EVENTS_REGISTRATIONS = `${T}/vtc/events/registrations/list/0.4`;
 const EVENTS_INVITATIONS = `${T}/vtc/events/invitations/list/0.1`;
 const EVENTS_OPTOUTS = `${T}/vtc/events/optouts/list/0.1`;
 const EVENTS_ANNOUNCEMENTS = `${T}/vtc/events/announcements/list/0.1`;
 const EVENTS_CHECKINS = `${T}/vtc/events/checkin/list/0.2`;
+const MEETING_ACTIONS = `${T}/vtc/events/meeting/actions/list/0.1`;
+const BOOKING_PAGES = `${T}/vtc/booking/pages/list/0.2`;
+const BOOKINGS = `${T}/vtc/booking/bookings/list/0.1`;
+const SESSIONS = `${T}/vtc/events/sessions/list/0.1`;
+const SPEAKERS = `${T}/vtc/events/speakers/list/0.1`;
 const NETWORKS_LIST = `${T}/vtc/networks/list/0.2`;
 const BOARDS_SHOW = `${T}/vtc/boards/show/0.1`;
 const BOARDS_NOTES = `${T}/vtc/boards/notes/list/0.1`;
 const GROUPS_MEMBERS = `${T}/vtc/groups/members/list/0.2`;
 const GROUPS_REQUESTS = `${T}/vtc/groups/requests/list/0.2`;
-const ELECTIONS = `${T}/vtc/elections/list/0.5`;
+const ELECTIONS = `${T}/vtc/elections/list/0.6`;
 const NOTIFICATIONS = `${T}/vtc/notifications/list/0.1`;
 const AUDIT = `${T}/audit/list/0.2`;
 const POLICIES = `${T}/policy/list/0.3`;
@@ -152,6 +157,20 @@ const SITES: Site[] = [
   { file: "members/events-api.ts", site: "(EVENTS_INVITATIONS_TASK, { limit: 100 }", uri: EVENTS_INVITATIONS, from: ["100"] },
   { file: "members/events-api.ts", site: "(EVENTS_OPTOUT_LIST_TASK, { limit: 100 }", uri: EVENTS_OPTOUTS, from: ["100"] },
   { file: "members/events-api.ts", site: "(EVENTS_ANNOUNCEMENTS_TASK, { eventId, limit: 100 }", uri: EVENTS_ANNOUNCEMENTS, from: ["100"] },
+  // A meeting's action items, the operator's booking pages and a page's bookings, followed to the end.
+  { file: "lib/events-more.ts", site: "eventId,\n      limit: PAGE", uri: MEETING_ACTIONS, from: ["PAGE"] },
+  { file: "lib/events-more.ts", site: "mine: true,\n      limit: PAGE", uri: BOOKING_PAGES, from: ["PAGE"] },
+  { file: "lib/events-more.ts", site: "pageId,\n      limit: PAGE", uri: BOOKINGS, from: ["PAGE"] },
+  // An event's programme and the operator's own requests to speak, followed to the end.
+  { file: "lib/events-programme.ts", site: "eventId,\n      limit: PAGE", uri: SESSIONS, from: ["PAGE"] },
+  { file: "lib/events-programme.ts", site: "mine: true,\n      limit: PAGE", uri: SPEAKERS, from: ["PAGE"] },
+  // The member's view of an event's programme: one page.
+  { file: "members/events-programme-api.ts", site: "{ eventId, limit: 200 }", uri: SESSIONS, from: ["200"] },
+  // The member's own action items, the pages they may book and their bookings: one page each.
+  { file: "members/events-more-api.ts", site: "{ assignedToMe: true, limit: 100 }", uri: MEETING_ACTIONS, from: ["100"] },
+  { file: "members/events-more-api.ts", site: "(PAGES_LIST_TASK, { limit: 100 }", uri: BOOKING_PAGES, from: ["100"] },
+  { file: "members/events-more-api.ts", site: "{ mine: true, limit: 100 }", uri: BOOKING_PAGES, from: ["100"] },
+  { file: "members/events-more-api.ts", site: "{ role: \"booker\", limit: 100 }", uri: BOOKINGS, from: ["100"] },
   // The badge pages name members through one page of directory entries.
   { file: "members/Badges.tsx", site: "listEntries({ limit: 100 })", uri: DIRECTORY_ENTRIES, uriFile: "members/directory-api.ts", from: ["100"] },
   { file: "members/Badges.tsx", site: "listEntries({ limit: 100, ...(query", uri: DIRECTORY_ENTRIES, uriFile: "members/directory-api.ts", from: ["100"] },

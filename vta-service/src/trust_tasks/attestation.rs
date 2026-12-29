@@ -18,7 +18,8 @@ use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask};
 use vta_sdk::sealed_transfer::BootstrapRequest;
 use vti_common::error::AppError;
-use vti_specs::vta::attestation::mnemonic_export::v1_1 as mnemonic_export_spec;
+// 1.2 is 1.1 plus an optional `kemKey`, so its payload type reads both.
+use vti_specs::vta::attestation::mnemonic_export::v1_3 as mnemonic_export_spec;
 
 use super::helpers::{
     TrustTaskOutcome, app_error_to_reject, parse_payload, reject_declared, reject_with,
@@ -45,8 +46,7 @@ fn tee_type_wire(tee_type: &str) -> &'static str {
 
 /// Unix seconds as the RFC 3339 `generatedAt` the specifications carry.
 fn rfc3339(secs: u64) -> Option<String> {
-    chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, 0)
-        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    crate::clock::from_unix_secs(i64::try_from(secs).ok()?).map(crate::clock::rfc3339_secs)
 }
 
 /// Build the response through the generated type, so what goes out is checked
@@ -238,9 +238,12 @@ pub(super) async fn handle_mnemonic_status(
     typed_response::<mnemonic_status_spec::Response>(&doc, body)
 }
 
-/// `spec/vta/attestation/mnemonic-export/1.1` — release the TEE VTA's seed
-/// mnemonic, sealed to the requester, over one of the two paths the
-/// specification's *Channel* section defines.
+/// `spec/vta/attestation/mnemonic-export/1.1` – `1.3` — release the TEE VTA's
+/// seed mnemonic, sealed to the requester, over one of the two paths the
+/// specification's *Channel* section defines. A 1.2 or 1.3 request carrying
+/// `kemKey` is answered under the post-quantum sealed transfer v2, sealed to
+/// that key; a 1.3 request carrying `mlKem1024Key` under v3. A request carrying
+/// both is refused.
 ///
 /// Entitlement first (super admin holding `key-export`), then the path. Both
 /// paths need the request signed by the caller ([`signed_by_the_caller`]):
@@ -268,6 +271,40 @@ pub(super) async fn handle_mnemonic_export(
         Err(resp) => return resp,
     };
     let client_did = payload.client_did.to_string();
+    let uri = doc.type_uri.to_string();
+    let is_1_3 = uri == vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_3;
+    let is_1_2 = uri == vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2;
+    let malformed = |reason: String| reject_with(&doc, RejectReason::MalformedRequest { reason });
+    // `kemKey` is a 1.2 member and `mlKem1024Key` a 1.3 one: the earlier
+    // schemas refuse them already, and this keeps a request from asking for a
+    // suite by a member its version lacks.
+    if payload.kem_key.is_some() && !(is_1_2 || is_1_3) {
+        return malformed("kemKey is a vta/attestation/mnemonic-export/1.2 member".into());
+    }
+    if payload.ml_kem1024_key.is_some() && !is_1_3 {
+        return malformed("mlKem1024Key is a vta/attestation/mnemonic-export/1.3 member".into());
+    }
+    // 1.3: at most one of the two; the agent MUST refuse a request with both
+    // rather than pick a suite the requester may refuse.
+    let pq_recipient = match (
+        payload.kem_key.as_deref(),
+        payload.ml_kem1024_key.as_deref(),
+    ) {
+        (Some(_), Some(_)) => {
+            return malformed("a request carries at most one of kemKey and mlKem1024Key".into());
+        }
+        (Some(k), None) => match vta_sdk::sealed_transfer::XWingPublicKey::from_wire(k) {
+            Ok(k) => Some(vta_sdk::sealed_transfer::Recipient::XWing(k)),
+            Err(e) => return malformed(format!("kemKey: {e}")),
+        },
+        // A key FIPS 203 does not accept is refused, never sealed with
+        // another suite.
+        (None, Some(k)) => match vta_sdk::sealed_transfer::MlKem1024PublicKey::from_wire(k) {
+            Ok(k) => Some(vta_sdk::sealed_transfer::Recipient::MlKem1024(k)),
+            Err(e) => return malformed(format!("mlKem1024Key: {e}")),
+        },
+        (None, None) => None,
+    };
     if let Err(e) = entitled(state, auth).await {
         return app_error_to_reject(&doc, e);
     }
@@ -288,11 +325,20 @@ pub(super) async fn handle_mnemonic_export(
         client_did,
         nonce: payload.nonce.to_string(),
         label: payload.label.map(|l| l.to_string()),
+        // The 1.2 `kemKey` (1.3 `mlKem1024Key`) is bound to `clientDid` by the request's own proof
+        // (checked by `signed_by_the_caller` and the spine), not by a
+        // sealed-transfer `kem_key_proof`, so it travels beside the request.
+        kem_key: None,
+        kem_key_proof: None,
+        // A mnemonic export takes nothing up.
+        accepts: None,
+        accepts_proof: None,
     };
     match operations::attestation::export_mnemonic_sealed(
         state,
         auth,
         req,
+        pq_recipient,
         transport::audit_channel(),
     )
     .await
@@ -334,7 +380,7 @@ async fn signed_by_the_caller(
             "the request must carry the caller's own proof; a bearer token alone never              releases the mnemonic",
         ));
     };
-    if proof.proof_purpose != "authentication" {
+    if proof.iter().any(|p| p.proof_purpose != "authentication") {
         return Err(refuse(
             "the request's proof must be made for authentication",
         ));
@@ -393,7 +439,7 @@ async fn signed_by_the_caller(
         }
         _ => return Err(refuse("the request's recipient must be this VTA's DID")),
     }
-    if let Err(reason) = doc.validate_freshness(chrono::Utc::now(), &super::freshness_policy()) {
+    if let Err(reason) = doc.validate_freshness(affinidi_time::now(), &super::freshness_policy()) {
         return Err(Box::new(reject_with(doc, reason)));
     }
     Ok(())
@@ -445,6 +491,11 @@ mod tests {
         signer: Option<u8>,
         client_did: String,
         purpose: &'static str,
+        /// `Some`: a 1.2 request carrying this `kemKey`.
+        kem_key: Option<String>,
+        /// The version the document is typed with, when not the one
+        /// `kem_key` implies.
+        uri: Option<&'static str>,
     }
 
     impl Request {
@@ -454,6 +505,8 @@ mod tests {
                 signer: Some(TEST_ADMIN_SEED[0]),
                 client_did,
                 purpose: "authentication",
+                kem_key: None,
+                uri: None,
             }
         }
     }
@@ -463,20 +516,26 @@ mod tests {
     }
 
     async fn request_doc(state: &crate::server::AppState, req: &Request) -> TrustTask<Value> {
-        let uri: TypeUri = vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_1
+        let uri: TypeUri = req
+            .uri
+            .unwrap_or(if req.kem_key.is_some() {
+                vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2
+            } else {
+                vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_1
+            })
             .parse()
             .unwrap();
         let nonce =
             base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [7u8; 16]);
-        let mut doc = TrustTask::new(
-            format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-            uri,
-            json!({ "clientDid": req.client_did, "nonce": nonce }),
-        );
+        let mut payload = json!({ "clientDid": req.client_did, "nonce": nonce });
+        if let Some(kem) = &req.kem_key {
+            payload["kemKey"] = json!(kem);
+        }
+        let mut doc = TrustTask::new(format!("urn:uuid:{}", uuid::Uuid::new_v4()), uri, payload);
         let issuer = did_for_seed(req.signer.unwrap_or(TEST_ADMIN_SEED[0])).0;
         doc.issuer = Some(issuer);
         doc.recipient = state.config.read().await.vta_did.clone();
-        doc.issued_at = Some(chrono::Utc::now());
+        doc.issued_at = Some(vta_sdk::tt_time::stamp(crate::clock::now()));
         if let Some(seed) = req.signer {
             sign_as_for(seed, req.purpose, &mut doc);
         }
@@ -562,6 +621,72 @@ mod tests {
         assert!(again["payload"]["bundle"].is_null(), "{again}");
     }
 
+    /// `vta/attestation/mnemonic-export/1.2`: a request carrying `kemKey` is
+    /// answered under the post-quantum sealed transfer v2, sealed to that key —
+    /// the requester's X-Wing secret opens it, and no v1 opener does.
+    #[tokio::test]
+    async fn a_1_2_export_is_sealed_v2_to_the_requesters_kem_key() {
+        use vta_sdk::sealed_transfer::{PinnedOnlyPolicy, derive_xwing_keypair, open_bundle_v2};
+
+        let (state, guard, _dir) = state_with_guard().await;
+        let (seed, client_pub) = generate_ed25519_keypair();
+        let (kem_secret, kem_pub) = derive_xwing_keypair(&seed);
+        let req = Request {
+            kem_key: Some(kem_pub.to_wire()),
+            ..Request::signed_to(affinidi_crypto::did_key::ed25519_pub_to_did_key(
+                &client_pub,
+            ))
+        };
+        let doc = export_over(
+            &state,
+            TransportConfidentiality::EndToEnd,
+            &super_admin_claims(),
+            &req,
+        )
+        .await;
+        let armored = doc["payload"]["bundle"].as_str().expect("a bundle");
+        let digest = doc["payload"]["digest"].as_str().expect("a digest");
+        let bundle = &armor::decode(armored).expect("armor")[0];
+        assert_eq!(bundle.version, vta_sdk::sealed_transfer::VERSION_V2);
+        let opened = open_bundle_v2(
+            &kem_secret,
+            bundle,
+            Some(digest),
+            PinnedOnlyPolicy::RequireOobDigest,
+        )
+        .expect("the requester's X-Wing key opens it");
+        assert!(matches!(opened.payload, SealedPayloadV1::SeedMnemonic(_)));
+        assert!(
+            open_bundle(&ed25519_seed_to_x25519_secret(&seed), bundle, Some(digest)).is_err(),
+            "a v1 opener does not"
+        );
+        assert!(guard.status().already_exported, "one time");
+    }
+
+    /// `kemKey` is a 1.2 member: a 1.1 request carrying it is refused, and
+    /// the release is untouched.
+    #[tokio::test]
+    async fn a_1_1_request_carrying_kem_key_is_refused() {
+        let (state, guard, _dir) = state_with_guard().await;
+        let (seed, client_pub) = generate_ed25519_keypair();
+        let (_, kem_pub) = vta_sdk::sealed_transfer::derive_xwing_keypair(&seed);
+        let req = Request {
+            kem_key: Some(kem_pub.to_wire()),
+            uri: Some(vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_1),
+            ..Request::signed_to(affinidi_crypto::did_key::ed25519_pub_to_did_key(
+                &client_pub,
+            ))
+        };
+        let doc = export_over(
+            &state,
+            TransportConfidentiality::EndToEnd,
+            &super_admin_claims(),
+            &req,
+        )
+        .await;
+        assert_refused_untouched(&doc, &guard, "malformedRequest");
+    }
+
     /// First boot over HTTPS: signed by the caller and sealed to the caller's
     /// own DID, the mnemonic is released, and only the caller's key opens it.
     #[tokio::test]
@@ -625,6 +750,8 @@ mod tests {
             signer: Some(intruder),
             client_did: did_for_seed(intruder).0,
             purpose: "authentication",
+            kem_key: None,
+            uri: None,
         };
         let doc = export_over(
             &state,
@@ -782,7 +909,7 @@ mod tests {
             "type": type_uri,
             // The spec leaves it optional; this agent requires it on every
             // document, to bound its duplicate-execution record (SPEC §7.2).
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         });
         if let Some(vta_did) = state.config.read().await.vta_did.clone() {

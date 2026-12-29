@@ -1,6 +1,10 @@
 //! What an HCP operation runs with: [`HcpCtx`], and the facts the spine
 //! proved about the request ([`RequestOrigin`], [`ManagementAuthority`]).
 //!
+//! Requirements: HCP 3.2.3 (the Management Client), 5.4; VTI-ACL-001 (a party
+//! with no ACL entry acts here with zero authority, the divergence of hcp.md
+//! §12); the suite's questions 22, 53 and 56.
+//!
 //! The spine (`vta-service/src/trust_tasks/hcp.rs`, task A8) authenticates;
 //! this crate decides. The spine verifies the transport sender (TSP or DIDComm
 //! authcrypt) and the document proof, then builds a [`RequestOrigin`] carrying
@@ -22,14 +26,15 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use vta_audit::SharedAuditSink;
 
 use crate::error::{HcpError, NotPermittedCause};
 use crate::model::{EntryId, GrantId};
 use crate::policy::HcpPolicy;
 use crate::store::HcpStores;
+use crate::vc_evidence::CredentialSources;
 
 /// A verifiable identifier (a DID) as the VTA compares it: exactly, octet for
 /// octet. A client's VID is its `client.id` (the suite's question 23).
@@ -163,14 +168,22 @@ impl RequestOrigin {
 /// §11 decision 7; the suite's question 56): Keyring, as the admin DID the
 /// person enrolled.
 ///
-/// Built only by [`ManagementAuthority::from_enrolled_admin`], which holds the
-/// rule: the sender, the proven `issuer` and the enrolled admin DID are one
-/// identifier. The spine supplies the enrolled admin DID after its ACL check
+/// Built by [`ManagementAuthority::from_listed_key`] (the sender is the proven
+/// `issuer`, a key on the Management Client list) or
+/// [`ManagementAuthority::from_enrolled_admin`] (its one-key form), which hold
+/// the rule. The spine supplies the list after its ACL check
 /// (the admin role through `act_scope()` and `require_capability`); any other
 /// issuer is refused `permissionDenied` with the fixed message.
 #[derive(Debug)]
 pub struct ManagementAuthority {
     admin: Vid,
+    /// The DID the person's own `subject.id` is derived from: the list's
+    /// anchor ([`crate::model::ManagementClientRecord::person`]), the same
+    /// whichever key acts.
+    person: Vid,
+    /// Established by a Management Client token, not by the request's proof
+    /// alone ([`Self::by_management_token`]).
+    by_token: bool,
 }
 
 impl ManagementAuthority {
@@ -191,13 +204,68 @@ impl ManagementAuthority {
         }
         Ok(Self {
             admin: enrolled_admin.clone(),
+            person: enrolled_admin.clone(),
+            by_token: false,
         })
     }
 
-    /// The admin DID, for the audit row's actor.
+    /// The Management Client, when `origin`'s sender and proven issuer are
+    /// one key on `listed`, the Management Client list in effect (the suite's
+    /// `hcp/management-client/set`, Definitions: any listed key qualifies
+    /// where the issuer must be the Management Client in effect); `person` is
+    /// the list's anchor. Otherwise [`HcpError::NotPermitted`]; with no
+    /// proof, [`HcpError::ProofRequired`].
+    pub fn from_listed_key(
+        origin: &RequestOrigin,
+        listed: &[Vid],
+        person: &Vid,
+    ) -> Result<Self, HcpError> {
+        let Some(issuer) = origin.proven_issuer() else {
+            return Err(HcpError::ProofRequired);
+        };
+        if origin.sender() != issuer || !listed.contains(issuer) {
+            return Err(HcpError::NotPermitted(
+                NotPermittedCause::NotManagementClient,
+            ));
+        }
+        Ok(Self {
+            admin: issuer.clone(),
+            person: person.clone(),
+            by_token: false,
+        })
+    }
+
+    /// The Management Client a [`crate::management::authority`] check found
+    /// presenting a live Management Client token minted for it, sent and
+    /// proven by it, and still the enrolled admin DID. Only that check calls
+    /// this.
+    pub(crate) fn from_management_token(enrolled_admin: Vid, person: Vid) -> Self {
+        Self {
+            admin: enrolled_admin,
+            person,
+            by_token: true,
+        }
+    }
+
+    /// Whether the request presented a Management Client token, verified by
+    /// [`crate::management::authority`]. A governance request carrying an
+    /// `accessToken` is honoured only then: any other token is a Context
+    /// Client's (HCP 6.1.9).
+    #[must_use]
+    pub fn by_management_token(&self) -> bool {
+        self.by_token
+    }
+
+    /// The admin DID, for the audit row's actor: the key that acted.
     #[must_use]
     pub fn admin(&self) -> &Vid {
         &self.admin
+    }
+
+    /// The DID the person's own `subject.id` is derived from.
+    #[must_use]
+    pub fn person(&self) -> &Vid {
+        &self.person
     }
 }
 
@@ -228,7 +296,8 @@ pub struct HcpCtx<'a> {
     keys: &'a dyn HcpKeys,
     policy: &'a HcpPolicy,
     origin: &'a RequestOrigin,
-    now: DateTime<Utc>,
+    now: SystemTime,
+    credentials: Option<CredentialSources>,
 }
 
 impl<'a> HcpCtx<'a> {
@@ -241,7 +310,7 @@ impl<'a> HcpCtx<'a> {
         keys: &'a dyn HcpKeys,
         policy: &'a HcpPolicy,
         origin: &'a RequestOrigin,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Self {
         Self {
             stores,
@@ -250,7 +319,24 @@ impl<'a> HcpCtx<'a> {
             policy,
             origin,
             now,
+            credentials: None,
         }
+    }
+
+    /// The same context, verifying VC Evidence credentials (HCP 14) with
+    /// `sources`. Without them a credential fails its verification method,
+    /// so a content credential is refused (fail closed).
+    #[must_use]
+    pub fn with_credentials(mut self, sources: CredentialSources) -> Self {
+        self.credentials = Some(sources);
+        self
+    }
+
+    /// What VC Evidence credentials are verified with, where the spine
+    /// supplied it.
+    #[must_use]
+    pub fn credentials(&self) -> Option<&CredentialSources> {
+        self.credentials.as_ref()
     }
 
     /// The HCP keyspaces.
@@ -286,7 +372,7 @@ impl<'a> HcpCtx<'a> {
 
     /// The request's one reading of the clock.
     #[must_use]
-    pub fn now(&self) -> DateTime<Utc> {
+    pub fn now(&self) -> SystemTime {
         self.now
     }
 }

@@ -5,9 +5,9 @@
 //! the event, the settings are well formed — and able only to refuse. Nothing it returns makes
 //! anyone a host or a registrant.
 
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use super::{Calendar, EventRecord};
@@ -21,7 +21,7 @@ const DECISION_QUERY: &str = "data.vtc.events.decision";
 pub struct Facts<'a> {
     /// `create` | `update` | `publish`.
     pub operation: &'static str,
-    pub now: DateTime<Utc>,
+    pub now: SystemTime,
     pub actor_did: &'a str,
     pub actor_role: Option<&'a str>,
     pub actor_runs_all: bool,
@@ -50,12 +50,17 @@ fn input(f: &Facts<'_>) -> Value {
     let (start, end) = f
         .event
         .interval()
-        .map(|(s, e)| (json!(s), json!(e)))
+        .map(|(s, e)| {
+            (
+                json!(crate::clock::rfc3339(s)),
+                json!(crate::clock::rfc3339(e)),
+            )
+        })
         .unwrap_or((Value::Null, Value::Null));
     let settings = f.event.settings();
     json!({
         "operation": f.operation,
-        "now": f.now,
+        "now": crate::clock::rfc3339(f.now),
         "actor": {
             "did": f.actor_did,
             "role": f.actor_role,
@@ -90,7 +95,11 @@ fn input(f: &Facts<'_>) -> Value {
 /// # Errors
 /// A decision this service cannot read.
 pub fn judge(policy: &CompiledPolicy, facts: &Facts<'_>) -> Result<Option<String>, AppError> {
-    let results = match evaluate(policy, DECISION_QUERY, input(facts)) {
+    judge_input(policy, input(facts))
+}
+
+fn judge_input(policy: &CompiledPolicy, input: Value) -> Result<Option<String>, AppError> {
+    let results = match evaluate(policy, DECISION_QUERY, input) {
         Ok(r) => r,
         // A pathological policy fails closed, as every policy here does.
         Err(e @ AppError::ResourceExhausted(_)) => {
@@ -138,4 +147,55 @@ pub async fn decide(state: &AppState, facts: &Facts<'_>) -> Result<Option<String
     )
     .await?;
     judge(&policy, facts)
+}
+
+/// What a booking page's creation or change is decided on (VTI-BKG-002): the page has no
+/// calendar and is no event, so the input names it instead.
+pub struct PageFacts<'a> {
+    /// `bookingPageCreate` | `bookingPageUpdate`.
+    pub operation: &'static str,
+    pub now: SystemTime,
+    pub actor_did: &'a str,
+    pub actor_role: Option<&'a str>,
+    pub actor_runs_all: bool,
+    /// Empty on create.
+    pub page_id: &'a str,
+    /// The tiers the page offers, across its meeting types.
+    pub tiers: Vec<&'a str>,
+    pub meeting_types: usize,
+}
+
+fn page_input(f: &PageFacts<'_>) -> Value {
+    json!({
+        "operation": f.operation,
+        "now": crate::clock::rfc3339(f.now),
+        "actor": {
+            "did": f.actor_did,
+            "role": f.actor_role,
+            "runsAll": f.actor_runs_all,
+        },
+        "page": {
+            "pageId": f.page_id,
+            "tiers": f.tiers,
+            "meetingTypes": f.meeting_types,
+        },
+    })
+}
+
+/// [`decide`] for a booking page (VTI-BKG-002, VTI-EVT-080): the same `events` policy, asked
+/// last, able only to refuse.
+///
+/// # Errors
+/// A store failure or a decision this service cannot read.
+pub async fn decide_page(
+    state: &AppState,
+    facts: &PageFacts<'_>,
+) -> Result<Option<String>, AppError> {
+    let policy = crate::policy::load_active_compiled(
+        &state.active_policies_ks,
+        &state.policies_ks,
+        PolicyPurpose::Events,
+    )
+    .await?;
+    judge_input(&policy, page_input(facts))
 }

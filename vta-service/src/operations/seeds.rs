@@ -235,7 +235,9 @@ mod tests {
             let store_config = StoreConfig {
                 data_dir: dir.path().to_path_buf(),
             };
-            let store = Store::open(&store_config).expect("open store");
+            let store = Store::open(&store_config)
+                .expect("open store")
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
 
             let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
             let imported_ks = store.keyspace(crate::keyspaces::IMPORTED_SECRETS).unwrap();
@@ -248,7 +250,7 @@ mod tests {
                 Arc::new(MockSeedStore(Mutex::new(Some(initial_seed))));
 
             // Bootstrap: create a seed record for generation 0 so rotation works
-            let now = chrono::Utc::now();
+            let now = crate::clock::now();
             save_seed_record(
                 &keys_ks,
                 &SeedRecord {
@@ -395,7 +397,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let imported_ks = store.keyspace(crate::keyspaces::IMPORTED_SECRETS).unwrap();
         let audit: vta_audit::SharedAuditSink =
@@ -408,7 +411,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: chrono::Utc::now(),
+                created_at: crate::clock::now(),
                 retired_at: None,
             },
         )

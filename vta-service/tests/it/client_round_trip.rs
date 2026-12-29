@@ -113,6 +113,7 @@ async fn acl_lifecycle_round_trips_through_the_real_client() {
                 allowed_keys: None,
                 capabilities: None,
                 purposes: None,
+                attestation_grants: None,
             },
         )
         .await
@@ -175,9 +176,8 @@ async fn acl_expiry_survives_the_epoch_rfc3339_conversion() {
 /// authority-bearing: a dropped `approve` silently confers nothing (safe but
 /// wrong), and a dropped `stepUp.approver` loses a field a caller set.
 ///
-/// `stepUp.require` is deliberately **not** part of this any more — see the test
-/// below. It is the one member of the nesting that is now refused rather than
-/// carried.
+/// `stepUp.require` has its own tests below: `self` round-trips, a delegated
+/// mode is refused.
 #[tokio::test]
 async fn acl_step_up_and_approve_survive_their_canonical_nesting() {
     let mock = MockVta::start().await;
@@ -204,14 +204,70 @@ async fn acl_step_up_and_approve_survive_their_canonical_nesting() {
     assert_eq!(fetched.step_up_approver(), Some("did:key:z6MkTheApprover"));
 }
 
-/// `stepUp.require` is refused, not carried.
+/// `stepUp.require: self` is written, read back and cleared through the real
+/// client — the path `pnm acl create/update --step-up-require` takes.
 ///
-/// It used to round-trip here, and that assertion was correct while a per-entry
-/// override could raise an `[auth.step_up]` floor. The floors are retired, so
-/// there is no floor for an override to raise: storing one would echo back on
-/// every read as a gate that does not exist, which is a worse outcome than
-/// refusing the write. The refusal has to reach the client — a caller that sets
-/// the field and gets a success has been told something false.
+/// #914 refused every value; with the requirement enforced again
+/// (`trust_tasks::entry_step_up`, VTI-ACL-002), `self` is a requirement this
+/// VTA satisfies, so a write may set it.
+#[tokio::test]
+async fn acl_step_up_require_self_round_trips_and_clears() {
+    let mock = MockVta::start().await;
+    let client = admin_client(&mock).await;
+    let subject = "did:key:z6MkSelfStepUpSubject";
+
+    let created = client
+        .create_acl(
+            CreateAclRequest::new(subject, "application")
+                .contexts(vec!["ctx1".into()])
+                .step_up_require("self"),
+        )
+        .await
+        .expect("a `self` step-up requirement is accepted on create");
+    assert_eq!(created.step_up_require(), Some("self"));
+    let fetched = client.get_acl(subject).await.expect("show round-trips");
+    assert_eq!(fetched.step_up_require(), Some("self"));
+
+    for clear in ["", "none"] {
+        client
+            .update_acl(
+                subject,
+                UpdateAclRequest {
+                    step_up_require: Some("self".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a `self` step-up requirement is accepted on update");
+        assert_eq!(
+            client.get_acl(subject).await.unwrap().step_up_require(),
+            Some("self")
+        );
+        client
+            .update_acl(
+                subject,
+                UpdateAclRequest {
+                    step_up_require: Some(clear.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{clear:?} clears the requirement: {e}"));
+        assert_eq!(
+            client.get_acl(subject).await.unwrap().step_up_require(),
+            None,
+            "{clear:?} must clear the requirement"
+        );
+    }
+}
+
+/// A delegated `stepUp.require` is refused, not carried.
+///
+/// A third party ratifying the subject's elevation is what VTI-APV-005
+/// forbids, and an entry carrying one is refused on every request
+/// (`trust_tasks::entry_step_up`), so storing it would lock the subject out.
+/// The refusal has to reach the client — a caller that sets the field and gets
+/// a success has been told something false.
 #[tokio::test]
 async fn acl_step_up_require_is_refused_rather_than_stored() {
     let mock = MockVta::start().await;
@@ -228,13 +284,245 @@ async fn acl_step_up_require_is_refused_rather_than_stored() {
 
     let msg = err.to_string();
     assert!(
-        msg.contains("no longer honoured"),
-        "the refusal must say the field is dead, got: {msg}"
+        msg.contains("not accepted on a new write"),
+        "the refusal must say the write is not accepted, got: {msg}"
     );
     assert!(
         msg.contains("pnm approvals require"),
         "and name what replaces it, got: {msg}"
     );
+}
+
+/// DID-qualified `sign-attestation` grants (Appendix C.2, VTI-ACL-035) round
+/// trip through the real client: written by `acl/grant/0.3` on an
+/// `application` entry, read back as grants and never as a name in the
+/// narrowing, kept when another member of the entry changes — the narrowing
+/// included, which travels in the same wire member — and removed only when
+/// asked.
+#[tokio::test]
+async fn acl_attestation_grants_round_trip_through_the_real_client() {
+    let mock = MockVta::start().await;
+    let client = admin_client(&mock).await;
+    let own = mock.vta_did().to_string();
+    let service = "did:key:z6MkAttestingServiceProcess";
+
+    // ── grant: a super-admin confers the VTA's own seal ────────────────
+    let created = client
+        .create_acl(
+            CreateAclRequest::new(service, "application")
+                .contexts(vec!["ctx1".into()])
+                .attestation_grants(vec![own.clone()]),
+        )
+        .await
+        .expect("a super-admin writes an own-identity grant");
+    assert_eq!(created.attestation_grants(), std::slice::from_ref(&own));
+    assert!(
+        !created
+            .capabilities()
+            .iter()
+            .any(|c| c == "sign-attestation"),
+        "a qualified grant is not the unqualified capability: {:?}",
+        created.capabilities()
+    );
+
+    // ── show and list read it the same way ─────────────────────────────
+    let shown = client.get_acl(service).await.expect("show");
+    assert_eq!(shown.attestation_grants(), std::slice::from_ref(&own));
+    // Written by a stored entry, so not marked as having no writer
+    // (VTI-ACL-112).
+    assert!(shown.unbound_attestation_grants().is_empty());
+    let listed = client.list_acl(None).await.expect("list");
+    let row = listed
+        .entries
+        .iter()
+        .find(|e| e.did == service)
+        .expect("listed");
+    assert_eq!(row.attestation_grants(), std::slice::from_ref(&own));
+
+    // ── another member changes; the grant stays ────────────────────────
+    let relabelled = client
+        .update_acl(
+            service,
+            UpdateAclRequest {
+                label: Some("community service".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("label update");
+    assert_eq!(relabelled.attestation_grants(), std::slice::from_ref(&own));
+
+    // The narrowing shares the wire member: changing it must not drop the
+    // grant, which the client carries over from the stored entry.
+    let narrowed = client
+        .update_acl(
+            service,
+            UpdateAclRequest {
+                capabilities: Some(vec!["sign".into(), "vault-read".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("narrowing update");
+    assert_eq!(narrowed.attestation_grants(), std::slice::from_ref(&own));
+    let mut caps = narrowed.capabilities();
+    caps.sort();
+    assert_eq!(caps, ["sign".to_string(), "vault-read".to_string()]);
+
+    // And changing the grants keeps the narrowing.
+    let cleared = client
+        .update_acl(
+            service,
+            UpdateAclRequest {
+                attestation_grants: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("clearing the grants");
+    assert!(cleared.attestation_grants().is_empty());
+    let mut caps = cleared.capabilities();
+    caps.sort();
+    assert_eq!(caps, ["sign".to_string(), "vault-read".to_string()]);
+
+    let regranted = client
+        .update_acl(
+            service,
+            UpdateAclRequest {
+                attestation_grants: Some(vec![own.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("granting again by update");
+    assert_eq!(regranted.attestation_grants(), std::slice::from_ref(&own));
+}
+
+/// A grant named in both spellings — `sign-attestation@<DID>` in
+/// `capabilities` and `attestation_grants` — is refused before anything is
+/// sent, and the entry is left as it was (#3358 review N2).
+#[tokio::test]
+async fn acl_attestation_grant_named_both_ways_is_refused() {
+    let mock = MockVta::start().await;
+    let client = admin_client(&mock).await;
+    let own = mock.vta_did().to_string();
+    let service = "did:key:z6MkGrantNamedTwice";
+    client
+        .create_acl(CreateAclRequest::new(service, "application").contexts(vec!["ctx1".into()]))
+        .await
+        .expect("entry without a grant");
+
+    let err = client
+        .update_acl(
+            service,
+            UpdateAclRequest {
+                capabilities: Some(vec![format!("sign-attestation@{own}")]),
+                attestation_grants: Some(vec![own.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("one spelling per update");
+    assert!(
+        matches!(&err, vta_sdk::error::VtaError::Validation(m) if m.contains("one form")),
+        "{err:?}"
+    );
+    let shown = client.get_acl(service).await.expect("show");
+    assert!(shown.attestation_grants().is_empty());
+
+    #[cfg(feature = "cli-synthesis")]
+    {
+        let message = vta_cli_common::commands::acl::cmd_acl_update(
+            &client,
+            service,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(vec![format!("sign-attestation@{own}")]),
+            None,
+            Some(vec![own.clone()]),
+            None,
+            false,
+        )
+        .await
+        .expect_err("the CLI refuses both flags")
+        .to_string();
+        assert!(
+            message.contains("--capabilities sign-attestation@<did>")
+                && message.contains("--attestation-grant <did>"),
+            "{message}"
+        );
+    }
+}
+
+/// A writer who may not confer the grant is refused `permissionDenied`, and
+/// `pnm acl update` turns the refusal into the command a super-admin runs
+/// (Appendix C.2, VTI-ACL-112; the operator-errors rule).
+#[cfg(feature = "cli-synthesis")]
+#[tokio::test]
+async fn acl_attestation_grant_refusal_names_the_fix() {
+    let mock = MockVta::start().await;
+    let client = admin_client(&mock).await;
+    let own = mock.vta_did().to_string();
+    let service = "did:key:z6MkServiceWithoutSeal";
+    client
+        .create_acl(CreateAclRequest::new(service, "application").contexts(vec!["ctx1".into()]))
+        .await
+        .expect("entry without a grant");
+
+    // A context administrator holds sign-attestation by role within its
+    // scope, never for the VTA's own identity, and cannot confer that.
+    let ctx_admin = mock
+        .signing_client(0x31, "admin", vec!["ctx1".into()])
+        .await;
+    let err = ctx_admin
+        .update_acl(
+            service,
+            UpdateAclRequest {
+                attestation_grants: Some(vec![own.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("a context admin cannot hand out the VTA's seal");
+    assert!(
+        matches!(err, vta_sdk::error::VtaError::Forbidden(_))
+            || err.rejection_code() == Some("permissionDenied"),
+        "refused as permissionDenied, got {err:?}"
+    );
+
+    let message = vta_cli_common::commands::acl::cmd_acl_update(
+        &ctx_admin,
+        service,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(vec![own.clone()]),
+        None,
+        false,
+    )
+    .await
+    .expect_err("the CLI reports the refusal")
+    .to_string();
+    assert!(
+        message.contains(&format!("acl update {service} --attestation-grant {own}")),
+        "the refusal names the command to run: {message}"
+    );
+    assert!(message.contains("super-admin"), "{message}");
+
+    // Nothing was written.
+    let shown = client.get_acl(service).await.expect("show");
+    assert!(shown.attestation_grants().is_empty());
 }
 
 // ── Config ──────────────────────────────────────────────────────────
@@ -354,7 +642,7 @@ async fn audit_list_round_trips_through_the_real_client() {
         "eventId must survive: {entry:?}"
     );
     assert!(
-        chrono::DateTime::parse_from_rfc3339(&entry.recorded_at).is_ok(),
+        affinidi_time::parse_rfc3339(&entry.recorded_at).is_ok(),
         "recordedAt must be RFC 3339, got {:?}",
         entry.recorded_at
     );
@@ -470,8 +758,8 @@ async fn webvh_get_did_round_trips_after_the_get_log_fold() {
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 1,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: affinidi_time::now(),
+        updated_at: affinidi_time::now(),
     };
     vta_service::webvh_store::store_did(&mock.ctx.webvh_ks, &record)
         .await
@@ -512,7 +800,7 @@ async fn webvh_get_did_round_trips_after_the_get_log_fold() {
                 serde_json::from_value(serde_json::json!({
                     "id": format!("urn:uuid:webvh-get-{include_log}"),
                     "type": vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0,
-                    "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                     "issuer": issuer,
                     "recipient": recipient,
                     "payload": { "did": did, "includeLog": include_log },
@@ -737,6 +1025,7 @@ async fn acl_change_role_compare_and_swaps() {
                 allowed_keys: None,
                 capabilities: None,
                 purposes: None,
+                attestation_grants: None,
             },
         )
         .await

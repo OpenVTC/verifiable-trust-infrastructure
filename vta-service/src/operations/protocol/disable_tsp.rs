@@ -249,7 +249,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         TestFixture {
             _dir: dir,
             config: Arc::new(RwLock::new(cfg)),

@@ -13,9 +13,9 @@
 use std::sync::Arc;
 
 use affinidi_status_list::StatusPurpose;
-use chrono::Duration;
 use ed25519_dalek::SigningKey;
 use serde_json::json;
+use std::time::Duration;
 
 use crate::acl::get_acl_entry;
 use crate::credentials::dtg;
@@ -71,9 +71,16 @@ async fn vtc_with_signer(signer: &LocalSigner) -> TestVtc {
 /// check is a no-op) bound to `subject`, returning `(vp, vic_id)`.
 async fn issue_vic_vp(signer: &LocalSigner, subject: &str) -> (serde_json::Value, String) {
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
-    let vic = dtg::issue_invitation(signer, subject, Some(&id), None, Duration::days(7), &[])
-        .await
-        .expect("issue VIC");
+    let vic = dtg::issue_invitation(
+        &signer.issuer(),
+        subject,
+        Some(&id),
+        None,
+        Duration::from_secs(7 * 86_400),
+        &[],
+    )
+    .await
+    .expect("issue VIC");
     let vp = json!({
         "type": "VerifiablePresentation",
         "holder": subject,
@@ -244,7 +251,7 @@ async fn an_invitation_consumed_since_the_decision_admits_nobody() {
     let vic_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let record = crate::credentials::invitation_verify::ConsumedInvitation {
         applicant: "did:key:zSomeoneElse".into(),
-        consumed_at: chrono::Utc::now(),
+        consumed_at: vti_rooms::clock::now(),
         via_join_request_id: "earlier".into(),
     };
     assert!(

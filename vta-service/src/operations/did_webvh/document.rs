@@ -153,6 +153,98 @@ fn is_tsp_service(service: &serde_json::Value) -> bool {
     }
 }
 
+/// Refuse a caller-supplied service that claims one of the VTA's own service
+/// entries, unless it says exactly what the VTA would publish (VTI-B075).
+///
+/// `additionalServices` on a wire create is appended to a document for a DID
+/// this VTA holds keys for, and [`with_tsp_service`] stands down as soon as any
+/// entry is a `TSPTransport`. Unchecked, a caller could publish its own `#tsp`
+/// (or `#vta-didcomm`, `#vta-rest`) endpoint under the VTA's service id and
+/// route that DID's peers to a host it controls. So, for a caller's entry:
+///
+/// - an id ending in `#tsp`, `#vta-didcomm` or `#vta-rest`, or any entry whose
+///   `type` is `TSPTransport`, is accepted only when every endpoint it names is
+///   the one this VTA would publish there: the configured mediator DID for TSP
+///   and DIDComm, the configured `public_url` for REST;
+/// - every other entry is the caller's own business and passes untouched.
+///
+/// Applied at the Trust Task boundary only. The VTA's own callers — setup, the
+/// TEE bootstrap and the operator's local CLI — build these entries from its
+/// configuration and do not pass through here.
+pub(crate) fn check_caller_services(
+    services: &[serde_json::Value],
+    config: &AppConfig,
+) -> Result<(), AppError> {
+    use crate::operations::protocol::document::{DIDCOMM_SERVICE_FRAGMENT, REST_SERVICE_FRAGMENT};
+    let mediator = config
+        .messaging
+        .as_ref()
+        .map(|m| m.mediator_did.trim())
+        .filter(|d| !d.is_empty());
+    let public_url = config
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+
+    for svc in services {
+        let fragment = svc
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| id.rfind('#').map(|i| &id[i..]));
+        let expected = match fragment {
+            Some(f) if f == TSP_SERVICE_FRAGMENT || f == DIDCOMM_SERVICE_FRAGMENT => {
+                Some((f, mediator))
+            }
+            Some(f) if f == REST_SERVICE_FRAGMENT => Some((f, public_url)),
+            _ if is_tsp_service(svc) => Some((TSP_SERVICE_FRAGMENT, mediator)),
+            _ => None,
+        };
+        let Some((reserved, expected)) = expected else {
+            continue;
+        };
+        let endpoints = service_endpoint_uris(svc.get("serviceEndpoint"));
+        let matches = match expected {
+            Some(want) => !endpoints.is_empty() && endpoints.iter().all(|e| e.trim() == want),
+            None => false,
+        };
+        if !matches {
+            return Err(AppError::Validation(format!(
+                "additionalServices: `{reserved}` is this VTA's own service entry and may \
+                 only name the endpoint this VTA publishes there; set it with \
+                 `addTspService` / `addMediatorService` instead"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Every endpoint a service entry names: a string, an object's `uri`, or an
+/// array of either.
+fn service_endpoint_uris(endpoint: Option<&serde_json::Value>) -> Vec<&str> {
+    fn one(v: &serde_json::Value) -> Option<&str> {
+        match v {
+            serde_json::Value::String(s) => Some(s),
+            serde_json::Value::Object(o) => o.get("uri").and_then(serde_json::Value::as_str),
+            _ => None,
+        }
+    }
+    match endpoint {
+        Some(serde_json::Value::Array(items)) => {
+            // An entry that is neither form makes the whole endpoint unreadable,
+            // which must not read as "names nothing else".
+            let uris: Vec<&str> = items.iter().filter_map(one).collect();
+            if uris.len() == items.len() {
+                uris
+            } else {
+                Vec::new()
+            }
+        }
+        Some(v) => one(v).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
 /// Add a `#tsp` entry to a **template-rendered** document when the caller asked
 /// for one, at the mediator the document's own DIDComm entry names.
 ///
@@ -733,6 +825,58 @@ mod tests {
     fn no_mediator_means_no_tsp_entry() {
         let out = with_tsp_service(true, &config_with(true, None), None);
         assert!(out.is_none());
+    }
+
+    /// VTI-B075: a caller's service may not claim the VTA's `#tsp` (by id or by
+    /// `TSPTransport` type), `#vta-didcomm` or `#vta-rest` with an endpoint of
+    /// its own; naming exactly what the VTA publishes there is accepted, and
+    /// every other service is left alone.
+    #[test]
+    fn vti_b075_a_caller_cannot_publish_its_own_endpoint_under_a_vta_service_id() {
+        use super::check_caller_services as check;
+        let mut config = config_with(true, Some(MEDIATOR));
+        config.public_url = Some("https://vta.example.com".into());
+        let evil = "did:webvh:attacker.example:mediator";
+
+        for refused in [
+            json!({"id": "{DID}#tsp", "type": "TSPTransport", "serviceEndpoint": evil}),
+            json!({"id": "#tsp", "type": "Other", "serviceEndpoint": evil}),
+            json!({"id": "{DID}#relay", "type": "TSPTransport", "serviceEndpoint": evil}),
+            json!({"id": "{DID}#x", "type": ["TSPTransport"], "serviceEndpoint": [evil]}),
+            json!({"id": "{DID}#tsp", "type": "TSPTransport", "serviceEndpoint": [MEDIATOR, evil]}),
+            json!({"id": "{DID}#tsp", "type": "TSPTransport"}),
+            json!({"id": "{DID}#vta-didcomm", "type": "DIDCommMessaging",
+                   "serviceEndpoint": [{"accept": ["didcomm/v2"], "uri": evil}]}),
+            json!({"id": "{DID}#vta-rest", "type": "VTARest",
+                   "serviceEndpoint": "https://attacker.example"}),
+        ] {
+            assert!(
+                check(std::slice::from_ref(&refused), &config).is_err(),
+                "must refuse {refused}"
+            );
+        }
+
+        for accepted in [
+            json!({"id": "{DID}#tsp", "type": "TSPTransport", "serviceEndpoint": MEDIATOR}),
+            json!({"id": "{DID}#vta-didcomm", "type": "DIDCommMessaging",
+                   "serviceEndpoint": [{"accept": ["didcomm/v2"], "uri": MEDIATOR}]}),
+            json!({"id": "{DID}#vta-rest", "type": "VTARest",
+                   "serviceEndpoint": "https://vta.example.com"}),
+            json!({"id": "{DID}#files", "type": "LinkedDomains",
+                   "serviceEndpoint": "https://files.example"}),
+            json!({"id": "{DID}#didcomm-2", "type": "DIDCommMessaging",
+                   "serviceEndpoint": "did:example:other-mediator"}),
+        ] {
+            assert!(
+                check(std::slice::from_ref(&accepted), &config).is_ok(),
+                "must accept {accepted}"
+            );
+        }
+
+        // No mediator configured: nothing the VTA would publish, so no
+        // caller-supplied TSP entry at all.
+        let tsp = json!({"id": "{DID}#tsp", "type": "TSPTransport", "serviceEndpoint": MEDIATOR});
+        assert!(check(&[tsp], &config_with(true, None)).is_err());
     }
 
     /// A caller who hand-built their own `TSPTransport` keeps it: two `#tsp`

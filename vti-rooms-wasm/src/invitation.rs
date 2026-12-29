@@ -64,8 +64,19 @@
 //!   key from a convincingly-wrong one. That is the resolver's job, and it is why the
 //!   parameter exists rather than this module growing an HTTP client it could not use.
 
-use chrono::Utc;
+use affinidi_data_integrity::crypto_suites::CryptoSuite;
 use dtg_credentials::{DTGCredential, DTGCredentialType};
+
+/// The cryptosuites an invitation's proof may use: the ones VTI verifies policy for. The same
+/// list as `vta_sdk::data_integrity_suites::ACCEPTED_CRYPTOSUITES`, kept here because this
+/// crate compiles for the browser without `vta-sdk`.
+const ACCEPTED_CRYPTOSUITES: &[CryptoSuite] = &[
+    CryptoSuite::EddsaJcs2022,
+    CryptoSuite::EcdsaJcs2019,
+    CryptoSuite::MlDsa44Jcs2024,
+    CryptoSuite::MlDsa65Jcs2024,
+    CryptoSuite::MlDsa87Jcs2024,
+];
 
 /// What a verified invitation yields: the id to record as spent, and nothing else worth
 /// carrying. Constructible only by [`verify`], so a caller cannot reach the spending step
@@ -92,6 +103,9 @@ pub struct VerifiedInvitation {
 ///
 /// A `did:webvh` room — what production mints — would need real resolution, and that is the
 /// one thing this module would have to grow.
+/// The multicodec of an Ed25519 public key (`ed`), as `did:key` and Multikey carry it.
+const ED25519_PUB_MULTICODEC: u64 = 0xed;
+
 fn verification_key(verification_method: &str, supplied: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let did = verification_method
         .split('#')
@@ -114,7 +128,7 @@ fn verification_key(verification_method: &str, supplied: Option<&[u8]>) -> Resul
     }
 
     if did.starts_with("did:peer:") {
-        use affinidi_did_common::DID;
+        use affinidi_did_common::{DID, verification_method::VerificationRelationship};
         use affinidi_did_resolver_traits::{PeerResolver, Resolver};
 
         let parsed =
@@ -131,16 +145,42 @@ fn verification_key(verification_method: &str, supplied: Option<&[u8]>) -> Resul
             .split_once('#')
             .map(|(_, fragment)| format!("#{fragment}"))
             .unwrap_or_default();
+        // The method must be one the room asserts with, and its key must be Ed25519
+        // (VTI-B196). A did:peer document also lists its keyAgreement (X25519) key, whose
+        // 32 bytes would otherwise be taken as an Ed25519 verifying key just because the
+        // proof named it. `assertionMethod` is the relationship a credential proof is made
+        // for, and the key type is the check the `did:key` branch above already makes.
+        let names_it = |id: &str| id == verification_method || id == relative;
         let entry = doc
-            .verification_method
+            .assertion_method
             .iter()
-            .find(|m| m.id.as_str() == verification_method || m.id.as_str() == relative)
+            .find(|r| names_it(r.get_id()))
             .ok_or_else(|| {
-                format!("`{verification_method}` is not in the DID document for `{did}`")
+                format!(
+                    "`{verification_method}` is not an assertionMethod of `{did}`; a room's \
+                     invitation is signed with one"
+                )
+            })
+            .and_then(|r| match r {
+                VerificationRelationship::VerificationMethod(vm) => Ok(vm.as_ref()),
+                _ => doc
+                    .verification_method
+                    .iter()
+                    .find(|m| names_it(m.id.as_str()))
+                    .ok_or_else(|| {
+                        format!("`{verification_method}` is not in the DID document for `{did}`")
+                    }),
             })?;
-        return entry
-            .get_public_key_bytes()
-            .map_err(|e| format!("`{verification_method}` public key: {e}"));
+        let (codec, key) = entry
+            .decode_public_key()
+            .map_err(|e| format!("`{verification_method}` public key: {e}"))?;
+        return if codec == ED25519_PUB_MULTICODEC && key.len() == 32 {
+            Ok(key)
+        } else {
+            Err(format!(
+                "`{verification_method}` is not an Ed25519 key; a room signs with Ed25519"
+            ))
+        };
     }
 
     match supplied {
@@ -193,12 +233,12 @@ pub fn verify(
     }
 
     // 4. In window, and the proof verifies.
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let common = credential.credential();
-    if common.valid_from > now {
+    if common.valid_from() > now {
         return Err("the invitation is not valid yet".into());
     }
-    if let Some(until) = common.valid_until
+    if let Some(until) = common.valid_until()
         && until < now
     {
         return Err("the invitation has expired".into());
@@ -233,6 +273,29 @@ pub fn verify(
         ));
     }
 
+    // `verify_proof_with_public_key` builds its own verify options, so the accepted
+    // cryptosuites are checked here, before it.
+    if !ACCEPTED_CRYPTOSUITES.contains(&proof.cryptosuite) {
+        return Err(format!(
+            "the invitation's proof uses cryptosuite {}, which this verifier does not accept",
+            proof.cryptosuite
+        ));
+    }
+    // The key fixes the suite. `verification_key` yields only Ed25519 keys (a room signs with
+    // Ed25519), so a proof naming any other suite is refused here by name rather than left to
+    // fail inside the signature check.
+    if !proof
+        .cryptosuite
+        .compatible_key_types()
+        .contains(&affinidi_secrets_resolver::secrets::KeyType::Ed25519)
+    {
+        return Err(format!(
+            "the invitation's proof uses cryptosuite {}, which an Ed25519 key does not sign; a \
+             room signs with Ed25519",
+            proof.cryptosuite
+        ));
+    }
+
     let key = verification_key(&proof.verification_method, issuer_key)?;
     credential
         .verify_proof_with_public_key(&key)
@@ -264,4 +327,37 @@ fn decode(encoded: &str) -> Result<DTGCredential, String> {
         .decode(trimmed.as_bytes())
         .map_err(|e| format!("invitation base64: {e}"))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("invitation JSON: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verification_key;
+
+    /// VTI-B196: a did:peer room's keyAgreement (X25519) key is not accepted as the key
+    /// an invitation was signed with; its assertion (Ed25519) key is.
+    #[test]
+    fn vti_b196_a_did_peer_key_agreement_key_is_not_a_signing_key() {
+        use affinidi_tdk::dids::{DID, KeyType, PeerKeyRole};
+
+        let (room, _secrets) = DID::generate_did_peer(
+            vec![
+                (PeerKeyRole::Verification, KeyType::Ed25519),
+                (PeerKeyRole::Encryption, KeyType::X25519),
+            ],
+            None,
+        )
+        .expect("mint the room's did:peer");
+
+        let signing =
+            verification_key(&format!("{room}#key-1"), None).expect("the assertion key resolves");
+        assert_eq!(signing.len(), 32);
+
+        let err = verification_key(&format!("{room}#key-2"), None)
+            .expect_err("the key-agreement key must be refused");
+        assert!(err.contains("assertionMethod"), "{err}");
+
+        let err = verification_key(&format!("{room}#key-9"), None)
+            .expect_err("an absent method must be refused");
+        assert!(err.contains("assertionMethod"), "{err}");
+    }
 }

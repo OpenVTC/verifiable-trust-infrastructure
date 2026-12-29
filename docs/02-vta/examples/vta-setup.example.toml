@@ -95,7 +95,11 @@ level  = "info"   # "trace" | "debug" | "info" | "warn" | "error"
 format = "json"   # "text" | "json"
 
 # Audit-log retention. Default 28 days. Compliance-driven deployments
-# typically want 90 or 365.
+# typically want 90 or 365. A sweep runs every
+# `auth.session_cleanup_interval` (600 s) and logs
+# `audit retention: swept entries older than the retention period` at info,
+# with how many it removed, the total pruned so far and the oldest entry
+# kept: always for the first sweep after start, then whenever it removes any.
 [audit]
 retention_days = 28
 
@@ -276,23 +280,34 @@ kind               = "create_webvh"
 url                = "https://trust.example.com/dids/vta"
 portable           = true   # default true — DID can move to a different domain later
 pre_rotation_count = 2      # default 1; recommended 1–3
+# key_assurance_level = 2   # default 1 (again since 2026-12-17). Level 2:
+#                           # role-separated keys with an ML-DSA-44 attestation
+#                           # key (remove portable and pre_rotation_count: level
+#                           # 2 refuses them). Its credentials carry an ML-DSA-44
+#                           # + Ed25519 proof set, which peers and the mediator
+#                           # verify only with vta-sdk 0.112.0 or later (#3328);
+#                           # provisioning an integration needs a super-admin;
+#                           # the VTC does not support a level-2 VTA yet. See
+#                           # non-interactive-setup.md.
 
 # ---------------------------------------------------------------------------
-# Hardened non-TEE mode (optional; default = disabled)
+# Hardened non-TEE mode (always on; `enabled = false` is refused)
 #
-# When enabled, closes two security gaps present in standard vta-service:
+# Closes two security gaps:
 #   1. Storage encryption — all 23 fjall keyspaces encrypted with AES-256-GCM
 #      (VAE1 format, same as TEE mode). Key derived from master seed via HKDF.
 #   2. JWT signing key — randomly generated on first boot, AES-GCM sealed in
 #      the `bootstrap` keyspace. Never written to config.toml.
 #
-# Requires the [secrets] backend to be a real secret store (OS keyring, cloud
-# SM, …). The plaintext file fallback defeats the protection.
+# Requires the [secrets] backend to be a real secret store (OS keyring,
+# encrypted_file, cloud SM, …). config_seed and plaintext are refused
+# — at setup and at every boot — because a cleartext seed
+# gives away the storage and JWT keys. Local development only:
+# VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1.
 #
 # storage_key_salt: treat as a permanent constant per VTA instance. Changing
-# it after first boot invalidates all encrypted data. Set a unique value so
-# two VTAs with the same seed (e.g. disaster-recovery clone) have independent
-# storage keys.
+# it after first boot invalidates all encrypted data. Omit it and setup
+# generates a random per-VTA salt and writes it into config.toml.
 #
 # To rotate the JWT signing key without touching the seed:
 #   vta --config <path> hardened rotate-jwt   # daemon must be stopped

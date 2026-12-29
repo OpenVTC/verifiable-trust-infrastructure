@@ -18,6 +18,8 @@ write into the committed one:
 | `sd-jwt-presentation/` | Compact SD-JWT-VC presentation | `fuzz_sd_jwt_presentation` (`parse_sd_jwt_presentation`) |
 | `vp-token/` | OID4VP `vp_token` (bare string + DCQL map) | `fuzz_vp_token` (`flatten_vp_token`, then `parse_sd_jwt_presentation` per entry) |
 | `oid4vci-proof/` | OID4VCI key-binding proof JWT | `fuzz_oid4vci_proof` (`verify_oid4vci_proof`) |
+| `webauthn-rp/` | Mode byte + a registration / assertion response (JSON), `attestationObject` (CBOR) or `authenticatorData`, from `webauthn-rs` 0.5.5's golden Ed25519 ceremony (`vti-webauthn/tests/fixtures/`) | `fuzz_webauthn_rp` |
+| `hcp-vc-evidence/` | W3C vc-di-eddsa B.1 `eddsa-rdfc-2022` credential | `fuzz_hcp_vc_evidence` (`vc_evidence::verify_credential`, `verify_proof`) |
 | `nitro-quote/` | COSE_Sign1 AWS Nitro attestation quote (`.cose`) | `fuzz_nitro_quote`, `fuzz_nitro_verify` |
 
 The credential-exchange entry points are the sync, IO-free cores in
@@ -48,6 +50,11 @@ VTC_SKIP_ADMIN_UI_BUILD=1 cargo test -p vtc-service \
 cargo test -p vta-sdk --features attest-verify \
     attestation::test_quote::tests::gen_nitro_fuzz_seed -- --ignored
 ```
+
+`hcp-admission/` is written by hand: four Trust Task documents an HCP agent
+client sends with no ACL entry (a grant request, a query, a notice
+acknowledgement, a discovery request), unsigned, since the target drives the
+payload readers and not proof verification. A token in them is a placeholder.
 
 Both generators write here (`<workspace-root>/fuzz/seeds/`). The vta-sdk
 generator accepts an alternate output directory as its first argument.

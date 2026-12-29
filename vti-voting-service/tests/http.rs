@@ -6,9 +6,9 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 use tower::ServiceExt;
 use trust_tasks_rs::TrustTask;
 use uuid::Uuid;
@@ -20,9 +20,22 @@ use vti_voting::{
     voter::Voter,
 };
 use vti_voting_service::{
-    AppState, boxes::Boxes, config::CommunitiesConfig, identity::Identity, journal::FileJournal,
-    router,
+    AppState,
+    boxes::Boxes,
+    config::{CommunitiesConfig, RateLimitsConfig},
+    identity::Identity,
+    journal::FileJournal,
+    router, serving_router,
 };
+
+/// A request as the server sees it: from `peer`, as `into_make_service_with_connect_info`
+/// records it.
+fn from_peer<B>(mut request: Request<B>, peer: &str) -> Request<B> {
+    request.extensions_mut().insert(axum::extract::ConnectInfo(
+        peer.parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    request
+}
 
 fn state(dir: &std::path::Path) -> Arc<AppState> {
     state_serving(dir, CommunitiesConfig::any())
@@ -64,8 +77,8 @@ fn accepted_ids(dir: &std::path::Path) -> vti_common::store::KeyspaceHandle {
 /// A registration of `community`'s election `id` on the box `service_did`.
 fn registration(community: &Identity, service_did: &str, id: &str) -> Value {
     let reg = Registrar::generate(&community.did, &mut StdRng::seed_from_u64(1)).unwrap();
-    let now = Utc::now();
-    let t = |d: chrono::DateTime<Utc>| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = SystemTime::now();
+    let t = |d: SystemTime| affinidi_time::format_rfc3339_secs(d).unwrap();
     let manifest = json!({
         "electionId": id,
         "community": community.did,
@@ -74,9 +87,9 @@ fn registration(community: &Identity, service_did: &str, id: &str) -> Value {
             "minSelections": 1, "maxSelections": 1, "optional": false }],
         "secrecy": "open",
         "roll": { "rule": "members" },
-        "registrationOpensAt": t(now - Duration::days(2)),
-        "votingOpensAt": t(now - Duration::hours(1)),
-        "votingClosesAt": t(now + Duration::days(1)),
+        "registrationOpensAt": t(now - Duration::from_secs(2 * 86_400)),
+        "votingOpensAt": t(now - Duration::from_secs(3600)),
+        "votingClosesAt": t(now + Duration::from_secs(86_400)),
         "revote": "replace",
         "board": { "visibility": "public", "auditors": [] },
         "ballotBox": service_did,
@@ -90,7 +103,7 @@ fn registration(community: &Identity, service_did: &str, id: &str) -> Value {
         "community": community.did,
         "manifest": manifest,
         "manifestDigest": digest_multibase(&digest),
-        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text().unwrap() },
+        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text(&election_of(&community.did, &manifest, &digest)).unwrap() },
     })
 }
 
@@ -233,6 +246,81 @@ async fn one_election_held_holds_up_no_other() {
         svc.ballot_boxes.get(&community.did, "egm").unwrap(),
     );
     assert!(!Arc::ptr_eq(&a, &b));
+}
+
+/// One election the journal cannot give back holds up no other: the service starts and serves the
+/// rest. The damaged one is `unavailable` to every task and never `electionUnknown`, and it cannot
+/// be registered again over the record that is there; repaired, it is served as it was.
+#[tokio::test]
+async fn an_unreadable_election_stops_no_other_and_is_never_started_again() {
+    let community = Identity::from_seed(&[0x3b; 32]).unwrap();
+    // An entry as the journal frames it, of a kind no release has written.
+    let later_kind = {
+        let entry = br#"{"kind":"fromALaterRelease"}"#;
+        let mut record = u32::try_from(entry.len()).unwrap().to_be_bytes().to_vec();
+        record.extend(entry);
+        record
+    };
+    for (file, damage) in [
+        ("election.json", Some(b"{ cut sh".to_vec())),
+        ("election.json", None),
+        ("entries.log", Some(later_kind)),
+    ] {
+        let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+        let svc = state(&dir);
+        let box_did = svc.identity.did.clone();
+        let agm = registration(&community, &box_did, "agm");
+        for payload in [agm.clone(), registration(&community, &box_did, "egm")] {
+            let request = doc("election/register", &box_did, Some(&community), payload).await;
+            let (status, answer) = send(&svc, request).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+        let sel = |id: &str| json!({ "community": community.did, "electionId": id });
+        let (_, head) = send(&svc, doc("board/head", &box_did, None, sel("agm")).await).await;
+        let root = head["payload"]["head"]["rootHash"].clone();
+        assert!(root.is_string(), "{head}");
+        drop(svc);
+
+        let held = std::fs::read_dir(dir.join("journal"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                std::fs::read_to_string(p.join("election.json"))
+                    .unwrap()
+                    .contains("\"agm\"")
+            })
+            .unwrap();
+        let sound = std::fs::read(held.join(file)).unwrap();
+        match &damage {
+            Some(bytes) => std::fs::write(held.join(file), bytes).unwrap(),
+            None => std::fs::remove_file(held.join(file)).unwrap(),
+        }
+
+        let svc = state(&dir);
+        let (status, answer) =
+            send(&svc, doc("election/show", &box_did, None, sel("egm")).await).await;
+        assert_eq!(status, StatusCode::OK, "{file}: {answer}");
+        for request in [
+            doc("election/show", &box_did, None, sel("agm")).await,
+            doc("election/register", &box_did, Some(&community), agm.clone()).await,
+        ] {
+            let (status, answer) = send(&svc, request).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{file}: {answer}");
+            assert_eq!(answer["payload"]["code"], "unavailable", "{file}");
+        }
+        assert_eq!(
+            std::fs::read(held.join(file)).ok(),
+            damage,
+            "{file}: nothing was written over it"
+        );
+        drop(svc);
+
+        std::fs::write(held.join(file), sound).unwrap();
+        let svc = state(&dir);
+        let (_, head) = send(&svc, doc("board/head", &box_did, None, sel("agm")).await).await;
+        assert_eq!(head["payload"]["head"]["rootHash"], root, "{file}: {head}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The box serves `voting/election/{register,show}` at 0.3 and 0.2 and `voting/board/read` at
@@ -417,14 +505,85 @@ async fn vti_vot_025_a_credential_roll_is_registered_and_shown_at_0_4_only() {
     }
 }
 
+/// CONVENTIONS §10: an election registered under `voting/election/register/0.5`, found in the
+/// journal, runs under its own rules for every older version of a task that names it, and what was
+/// not published stays so across the restart (VTI-VOT-054).
+#[tokio::test]
+async fn a_0_5_election_in_the_journal_keeps_its_rules_for_every_older_task() {
+    use vti_voting::service::ElectionVersion;
+    let community = Identity::from_seed(&[0x3c; 32]).unwrap();
+    let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+    let box_did = state(&dir).identity.did.clone();
+    let earlier = registration(&community, &box_did, "agm");
+    let mut later = earlier.clone();
+    later["crowdFloor"] = json!(10);
+    // An hour ahead of the service's clock, so that no hour of its own ends during the test: the
+    // opening is on the board and in no batch.
+    let ahead = SystemTime::now() + std::time::Duration::from_secs(3600);
+    {
+        let journal = Arc::new(FileJournal::open(&dir.join("journal")).unwrap());
+        let mut bb = vti_voting::service::BallotBox::with_journal(&box_did, journal);
+        let answer = bb
+            .register_at(ElectionVersion::V0_5, &community.did, &later, ahead)
+            .unwrap();
+        assert_eq!(answer["election"]["state"], "voting");
+    }
+
+    let svc = state(&dir);
+    let sel = |extra: Value| {
+        let mut v = json!({ "community": community.did, "electionId": "agm" });
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v
+    };
+    let ask = async |task: &str, version: &str, payload: Value| {
+        let d = doc_at(task, version, &box_did, Some(&community), payload).await;
+        let (_, answer) = send(&svc, d).await;
+        answer["payload"].clone()
+    };
+    for v in ["0.2", "0.3", "0.4"] {
+        let a = ask("election/show", v, sel(json!({}))).await;
+        assert_eq!(a["code"], "unsupportedVersion", "{v}: {a}");
+        let a = ask("election/register", v, earlier.clone()).await;
+        assert_eq!(
+            a["code"], "voting/election/register:alreadyRegistered",
+            "{v}: {a}"
+        );
+    }
+    let a = ask("board/head", "0.1", sel(json!({}))).await;
+    assert_eq!(a["head"]["treeSize"], 0, "{a}");
+    let a = ask("board/read", "0.2", sel(json!({ "from": 0, "limit": 5 }))).await;
+    assert_eq!(a, json!({ "treeSize": 0, "entries": [] }));
+    for (task, q) in [
+        ("inclusion", json!({ "leafIndex": 0, "treeSize": 1 })),
+        ("consistency", json!({ "firstSize": 1, "secondSize": 1 })),
+    ] {
+        let a = ask(&format!("board/{task}"), "0.1", sel(q)).await;
+        assert_eq!(a["code"], format!("voting/board/{task}:outOfRange"), "{a}");
+    }
+    let a = ask("result/show", "0.1", sel(json!({}))).await;
+    assert_eq!(a["code"], "voting/result/show:notTallied", "{a}");
+    // Cancelling publishes the board.
+    let a = ask(
+        "election/cancel",
+        "0.1",
+        sel(json!({ "reason": "Withdrawn." })),
+    )
+    .await;
+    assert_eq!(a["election"]["head"]["treeSize"], 2, "{a}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 async fn send(state: &Arc<AppState>, doc: Value) -> (StatusCode, Value) {
     let res = router(state.clone())
-        .oneshot(
+        .oneshot(from_peer(
             Request::post("/trust-tasks")
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&doc).unwrap()))
                 .unwrap(),
-        )
+            "192.0.2.1:4000",
+        ))
         .await
         .unwrap();
     let status = res.status();
@@ -454,7 +613,7 @@ async fn doc_at(
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": format!("https://trusttasks.org/spec/voting/{task}/{version}#request"),
         "recipient": to,
-        "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(SystemTime::now()).unwrap(),
         "payload": payload,
     });
     if let Some(s) = signer {
@@ -485,7 +644,7 @@ async fn an_election_over_http_with_a_restart() {
 
     let community = Identity::from_seed(&[7; 32]).unwrap();
     let reg = Registrar::generate(&community.did, &mut StdRng::seed_from_u64(1)).unwrap();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let manifest = json!({
         "electionId": "board-2027",
         "community": community.did,
@@ -494,9 +653,9 @@ async fn an_election_over_http_with_a_restart() {
             "minSelections": 1, "maxSelections": 1, "optional": false }],
         "secrecy": "open",
         "roll": { "rule": "members" },
-        "registrationOpensAt": (now - Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "votingOpensAt": (now - Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "votingClosesAt": (now + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "registrationOpensAt": affinidi_time::format_rfc3339_secs(now - Duration::from_secs(2 * 86_400)).unwrap(),
+        "votingOpensAt": affinidi_time::format_rfc3339_secs(now - Duration::from_secs(3600)).unwrap(),
+        "votingClosesAt": affinidi_time::format_rfc3339_secs(now + Duration::from_secs(86_400)).unwrap(),
         "revote": "replace",
         "board": { "visibility": "public", "auditors": [] },
         "ballotBox": service_did,
@@ -510,7 +669,7 @@ async fn an_election_over_http_with_a_restart() {
         "community": community.did,
         "manifest": manifest,
         "manifestDigest": digest_multibase(&digest),
-        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text().unwrap() },
+        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text(&election_of(&community.did, &manifest, &digest)).unwrap() },
     });
 
     // Unsigned registration: refused, and the refusal is signed too.
@@ -555,20 +714,20 @@ async fn an_election_over_http_with_a_restart() {
     assert_eq!(signed_by(&answer).await, service_did);
 
     // A voter: ticket from the registrar, cast from a one-time key.
-    let params = reg.params();
     let election = Election::new(
         &community.did,
         ElectionId::new("board-2027").unwrap(),
         digest,
     )
     .unwrap();
+    let params = reg.params(&election);
     let mut r = StdRng::seed_from_u64(3);
     let voter = Voter::generate(&params, &mut r).unwrap();
     let (req, st) = voter.ticket_request(&params, &election, &mut r).unwrap();
     let pre = reg
-        .issue_ticket(&election, voter.id(), &req, &mut r)
+        .issue_ticket(&election, &voter.id(&params).unwrap(), &req, &mut r)
         .unwrap();
-    let ticket = voter.accept_ticket(&params, &election, &pre, &st).unwrap();
+    let ticket = voter.accept_ticket(&params, &election, &pre, st).unwrap();
     let ballot = json!({
         "electionId": "board-2027",
         "manifestDigest": digest_multibase(&digest),
@@ -697,7 +856,7 @@ async fn a_reply_is_never_answered() {
             "type": type_uri,
             "issuer": "did:key:z6MkOther",
             "recipient": st.identity.did,
-            "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": affinidi_time::format_rfc3339_secs(SystemTime::now()).unwrap(),
             "payload": {},
         });
         let bytes = serde_json::to_vec(&reply).unwrap();
@@ -720,7 +879,7 @@ async fn trustees_enrol_over_http() {
         .map(|i| Identity::from_seed(&[20 + i; 32]).unwrap())
         .collect();
     let reg = Registrar::generate(&community.did, &mut StdRng::seed_from_u64(2)).unwrap();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let manifest = json!({
         "electionId": "sealed-2027",
         "community": community.did,
@@ -730,9 +889,9 @@ async fn trustees_enrol_over_http() {
         "secrecy": "sealed",
         "trustees": { "dids": trustees.iter().map(|t| t.did.clone()).collect::<Vec<_>>(), "threshold": 2 },
         "roll": { "rule": "members" },
-        "registrationOpensAt": (now - Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "votingOpensAt": (now + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "votingClosesAt": (now + Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "registrationOpensAt": affinidi_time::format_rfc3339_secs(now - Duration::from_secs(86_400)).unwrap(),
+        "votingOpensAt": affinidi_time::format_rfc3339_secs(now + Duration::from_secs(86_400)).unwrap(),
+        "votingClosesAt": affinidi_time::format_rfc3339_secs(now + Duration::from_secs(2 * 86_400)).unwrap(),
         "revote": "replace",
         "board": { "visibility": "public", "auditors": [] },
         "ballotBox": service_did,
@@ -746,7 +905,7 @@ async fn trustees_enrol_over_http() {
         "community": community.did,
         "manifest": manifest,
         "manifestDigest": digest_multibase(&digest),
-        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text().unwrap() },
+        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text(&election_of(&community.did, &manifest, &digest)).unwrap() },
     });
     let (status, _) = send(
         &svc,
@@ -1140,7 +1299,8 @@ async fn a_communitys_request_older_than_the_acceptance_window_is_refused() {
     let mut old = doc("election/register", &service_did, None, register.clone()).await;
     old["issuer"] = json!(community.did);
     old["issuedAt"] = json!(
-        (Utc::now() - Duration::minutes(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        affinidi_time::format_rfc3339_secs(SystemTime::now() - Duration::from_secs(20 * 60))
+            .unwrap()
     );
     let (status, answer) = send(&svc, sign(old, &community).await).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
@@ -1149,7 +1309,8 @@ async fn a_communitys_request_older_than_the_acceptance_window_is_refused() {
     let mut recent = doc("election/register", &service_did, None, register).await;
     recent["issuer"] = json!(community.did);
     recent["issuedAt"] = json!(
-        (Utc::now() - Duration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        affinidi_time::format_rfc3339_secs(SystemTime::now() - Duration::from_secs(5 * 60))
+            .unwrap()
     );
     let (status, answer) = send(&svc, sign(recent, &community).await).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -1244,5 +1405,223 @@ async fn an_unsigned_read_over_messaging_is_answered_and_a_close_is_not() {
     .await;
     let answer = out.doc.expect("answered");
     assert_eq!(answer["payload"]["code"], "proofRequired", "{answer}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The election a registration names: under `pcreds` its voting key is its own.
+fn election_of(community: &str, manifest: &serde_json::Value, digest: &[u8; 32]) -> Election {
+    Election::new(
+        community,
+        ElectionId::new(manifest["electionId"].as_str().unwrap()).unwrap(),
+        *digest,
+    )
+    .unwrap()
+}
+
+/// The client-address rule with no trusted proxy: every request is charged to its peer.
+fn direct() -> vti_common::rate_limit::TrustedProxyKeyExtractor {
+    vti_common::rate_limit::TrustedProxyKeyExtractor::new(Vec::new()).unwrap()
+}
+
+/// Limits small enough to reach in a test: three requests per address, then one a minute.
+fn tight(total_burst: u32) -> RateLimitsConfig {
+    use std::num::{NonZeroU32, NonZeroU64};
+    RateLimitsConfig {
+        address_burst: NonZeroU32::new(3).unwrap(),
+        address_interval_ms: NonZeroU64::new(60_000).unwrap(),
+        total_per_sec: NonZeroU32::new(1).unwrap(),
+        total_burst: NonZeroU32::new(total_burst).unwrap(),
+    }
+}
+
+/// `POST /trust-tasks` from `peer` on `app`, with a body the spine refuses cheaply.
+async fn knock(app: &axum::Router, peer: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(from_peer(
+            Request::post("/trust-tasks")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+            peer,
+        ))
+        .await
+        .unwrap()
+}
+
+/// An address within its burst reaches the spine; past it, `429` with `Retry-After` in the
+/// workspace's rate-limit shape, before the spine runs. Another address keeps its own budget,
+/// and an IPv6 client is charged as its `/64`.
+#[tokio::test]
+async fn the_cast_door_limits_each_address_on_its_own() {
+    let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+    let app = serving_router(state(&dir), &tight(1_000), direct());
+
+    for _ in 0..3 {
+        // The spine's own refusal of `{}`: the request got through.
+        assert_eq!(
+            knock(&app, "192.0.2.1:4000").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let refused = knock(&app, "192.0.2.1:4001").await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        refused.headers()["x-rate-limit-source"],
+        "vti-voting-service"
+    );
+    let retry_after: u64 = refused.headers()[axum::http::header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&retry_after), "{retry_after}");
+    let body: Value =
+        serde_json::from_slice(&refused.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"], "rate_limited", "{body}");
+    assert_eq!(body["limiter"], "address", "{body}");
+
+    // Another client is untouched by the first one's flood.
+    for _ in 0..3 {
+        assert_eq!(
+            knock(&app, "198.51.100.7:4000").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        knock(&app, "198.51.100.7:4000").await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Rotating through one IPv6 /64 buys no fresh budget.
+    for host in 1..=3 {
+        assert_eq!(
+            knock(&app, &format!("[2001:db8:1:2::{host}]:4000"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        knock(&app, "[2001:db8:1:2::ffff]:4000").await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // The health reads are never limited.
+    let health = app
+        .clone()
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Across every client the door holds the backstop's burst, refused as the framework's
+/// retryable `unavailable`.
+#[tokio::test]
+async fn the_cast_door_holds_every_client_together_to_the_backstop() {
+    let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+    let app = serving_router(state(&dir), &tight(2), direct());
+    assert_eq!(
+        knock(&app, "192.0.2.1:1").await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        knock(&app, "192.0.2.2:1").await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let refused = knock(&app, "192.0.2.3:1").await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        refused
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER)
+    );
+    let body: Value =
+        serde_json::from_slice(&refused.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["payload"]["code"], "unavailable", "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A request with no peer address cannot be charged to anyone, so it is refused.
+#[tokio::test]
+async fn the_cast_door_refuses_a_request_with_no_peer_address() {
+    let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+    let res = serving_router(state(&dir), &RateLimitsConfig::default(), direct())
+        .oneshot(
+            Request::post("/trust-tasks")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `POST /trust-tasks` from `peer`, naming `forwarded` in `X-Forwarded-For`.
+async fn knock_via(app: &axum::Router, peer: &str, forwarded: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(from_peer(
+            Request::post("/trust-tasks")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", forwarded)
+                .body(Body::from("{}"))
+                .unwrap(),
+            peer,
+        ))
+        .await
+        .unwrap()
+}
+
+/// `X-Forwarded-For` is read only from a peer inside `trust_xff_cidrs`: from a named proxy each
+/// client it forwards has its own budget; from any other peer the header is ignored and the
+/// peer is charged, whatever client it names.
+#[tokio::test]
+async fn the_cast_door_reads_x_forwarded_for_only_from_a_trusted_proxy() {
+    let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+    let clients =
+        vti_common::rate_limit::TrustedProxyKeyExtractor::new(vec!["10.0.0.0/8".parse().unwrap()])
+            .unwrap();
+    let app = serving_router(state(&dir), &tight(1_000), clients);
+
+    // A trusted proxy: one client spends its own budget, and the next is untouched by it.
+    for _ in 0..3 {
+        assert_eq!(
+            knock_via(&app, "10.0.0.5:4000", "198.51.100.1")
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        knock_via(&app, "10.0.0.5:4000", "198.51.100.1")
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        knock_via(&app, "10.0.0.5:4000", "198.51.100.2")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // An untrusted peer naming a fresh client each time is still one client: itself.
+    for n in 1..=3 {
+        assert_eq!(
+            knock_via(&app, "192.0.2.9:4000", &format!("203.0.113.{n}"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        knock_via(&app, "192.0.2.9:4000", "203.0.113.200")
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

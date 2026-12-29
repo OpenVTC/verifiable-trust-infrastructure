@@ -8,9 +8,10 @@
 //! `no_bare_keyspace_literals` guard in `vta-service` keeps it that way by
 //! scanning that crate's source for bare `.keyspace("…")` literals.
 //!
-//! Keyspace *names* live here; per-keyspace *key formats* (the `key:`, `seed:`,
-//! `path_counter:` … record families inside a keyspace) are a separate concern
-//! and are not yet centralised.
+//! Keyspace *names* live here, and so does each keyspace's declared key
+//! layout ([`layouts`]): the `key:`, `seed:`, `path_counter:` … record
+//! families inside it, which the store's census checks and key hiding
+//! tokenises by.
 //!
 //! A near-leaf crate: it holds the shared keyspace vocabulary (the name
 //! constants) plus the [`Keyspaces`] handle bundle, so that every VTA subsystem
@@ -18,6 +19,8 @@
 //! only dependency is `vti-common` (for `KeyspaceHandle`).
 
 use vti_common::store::KeyspaceHandle;
+
+pub mod layouts;
 
 /// Shared bundle of borrowed keyspace handles passed to operations that need
 /// several keyspaces at once.
@@ -80,7 +83,10 @@ pub struct Keyspaces<'a> {
 }
 
 /// Master seed + key records (`key:`, `seed:`, `path_counter:`,
-/// `active_seed_id`, `imported_kek_salt`, …) and the backup import sentinel.
+/// `active_seed_id`, `imported_kek_salt`, …), the key-role rows beside them
+/// (`role_binding:`, `role_schedule:`, `retire_pending:`, a removed messaging
+/// key's decryption hold, `role_hold:`, and the history of planned rotations,
+/// `rotation_record:`) and the backup import sentinel.
 pub const KEYS: &str = "keys";
 /// Auth sessions + challenges.
 pub const SESSIONS: &str = "sessions";
@@ -100,6 +106,12 @@ pub const AUDIT: &str = "audit";
 /// that references it or those entries stop being checkable against a
 /// candidate identifier.
 pub const AUDIT_KEY: &str = "audit_key";
+/// Signed checkpoints over the audit log's hash chain
+/// (`vta_audit::checkpoint`): a periodic commitment to its head and the number
+/// of entries behind it, signed with this VTA's own authentication key, so a
+/// log shortened below a signed count is detectable. Never pruned: a
+/// checkpoint is what a sweep or a truncation is measured against.
+pub const AUDIT_CHECKPOINT: &str = "audit_checkpoint";
 /// Imported secret material (KEK-wrapped). Named `imported_secrets`, **not**
 /// `imported` — the latter was a long-standing test-only typo that operated on
 /// an empty keyspace disjoint from production. Always reference this const.
@@ -128,6 +140,17 @@ pub const WEBVH: &str = "webvh";
 /// `did:webs` DID records: the published `keri.cesr`, the controller state and
 /// the key ids that continue the key event log.
 pub const WEBS: &str = "webs";
+/// Preview plans of the key-role identity tasks (`vta/dids/*`; CONVENTIONS
+/// §6.1): one `vta_key_roles::plan::Plan` per `plan:<previewId>`, and per
+/// role it holds an `open:<subject>\0<caller>\0<role>` row naming the one
+/// outstanding plan of that subject, role and caller. A plan lives an hour
+/// unless it is applied; the sweep reaps it and destroys its pending keys.
+///
+/// In [`EXCLUDED_FROM_BACKUP`]: a plan does not survive a restore (key-roles
+/// plan, decision 5). A restored plan would name pending keys the restore did
+/// not bring and a version the restored identity may not be at, and its
+/// approval was given to the VTA that computed it.
+pub const DIDS_PLANS: &str = "dids_plans";
 /// In-flight passkey-as-verificationMethod enrolment state.
 pub const PASSKEY_VMS: &str = "passkey_vms";
 /// Persisted protocol-management drain set.
@@ -137,6 +160,9 @@ pub const DRAINS: &str = "drains";
 pub const SNAPSHOT: &str = "service_prev_config";
 /// KMS-protected, unencrypted boot keyspace (TEE integrity manifest, etc.).
 pub const BOOTSTRAP: &str = "bootstrap";
+/// The keyspaces a sealed store leaves unencrypted (`Store::seal`): only
+/// [`BOOTSTRAP`], which holds what is needed to derive the storage key.
+pub const UNENCRYPTED: &[&str] = &[BOOTSTRAP];
 /// Inbound-messaging consent: durable grants + TTL'd pending requests
 /// (`vti_common::consent`). The VTA is the first gate for bridged conversations.
 pub const CONSENT: &str = "consent";
@@ -358,6 +384,13 @@ pub const EXTERNAL_ACCOUNTS: &str = "external_accounts";
 /// and password-protected, so a super-admin holding a backup and its password
 /// could otherwise take a provider secret away. A restored account reports
 /// `providerSetupRequired` until its secret is set again.
+///
+/// Calendar connectors keep their credentials here too, for the same reason
+/// (VTI-CAL-106): a connector's OAuth refresh token or CalDAV password under
+/// `cconn:<connectorId>` (an OAuth refresh token, a CalDAV password, or an `icsBusy`
+/// connector's private iCal address), a pending PKCE grant under `cconn-auth:<connectorId>`
+/// and an open device authorization's device code under `cconn-device:<connectorId>`
+/// (VTI-CAL-121, 124). A restored connector reports `reauthorizationRequired`.
 pub const EXTERNAL_SECRETS: &str = "external_secrets";
 
 /// The VTA's hidden-vetting **PCS engine** state (`vta/pcs/*`): one vetter
@@ -425,11 +458,14 @@ pub const COLLECTION: &str = "collection";
 /// (`ent:<ctx>\0<community>\0<eventId>`, with the reminders already fired), where each
 /// community's last read stands (`mark:<ctx>\0<community>`), the principal's own reminders
 /// (`alert:…`), kept receipts exactly as received (`rcpt:<ctx>\0<id>`, by digest
-/// `rcptdig:…`), the choices to share busy times (`busy:…`); and the feeds (`feed:<id>`,
-/// whose address is kept only as a digest, `feeddig:<digest>`).
+/// `rcptdig:…`), the choices to share busy times (`busy:…`), the events the principal hosts
+/// outside any community (`vta/events/*`, VTI-PEV-001: `pev:<ctx>\0<eventId>`, indexed by
+/// `pevid:<eventId>`); and the feeds (`feed:<id>`, whose address is kept only as a digest,
+/// `feeddig:<digest>`).
 ///
 /// In [`BACKED_UP`]: receipts are evidence the community will not hand out again
-/// (VTI-CAL-032), and settings, alerts and feeds are the principal's own choices.
+/// (VTI-CAL-032), settings, alerts and feeds are the principal's own choices, and a hosted
+/// event exists nowhere else.
 pub const CALENDAR: &str = "calendar";
 
 /// The watches this VTA holds for its principal's clients (`rooms/keys/watch/0.1`): one
@@ -494,7 +530,7 @@ pub const HCP_HOLDS: &str = "hcp_holds";
 ///
 /// In [`BACKED_UP`]: the person's context.
 pub const HCP_ENTRIES: &str = "hcp_entries";
-/// HCP directives (V1; nothing writes it in V0).
+/// HCP directives (`hcp/directives/set`, A7).
 ///
 /// In [`BACKED_UP`]: the person's choices.
 pub const HCP_DIRECTIVES: &str = "hcp_directives";
@@ -510,6 +546,24 @@ pub const HCP_NOTICES: &str = "hcp_notices";
 /// In [`EXCLUDED_FROM_BACKUP`]: rebuilt from the audit chain
 /// (`vta_hcp::events::rebuild_index`, run after a restore).
 pub const HCP_AUDIT_INDEX: &str = "hcp_audit_index";
+/// Chunked HCP export and import transfers (`hcp/export/initiate`,
+/// `hcp/import/initiate`): the backup family's bundle records and chunk plans
+/// for each, and the binding of each transfer to the Management Client and the
+/// authority that opened it. The staged bytes are files beside it.
+///
+/// In [`EXCLUDED_FROM_BACKUP`]: a staged export is a copy of the person's whole
+/// context, which the suite forbids keeping in a backup (`hcp/export/initiate`,
+/// *Life and cleanup*), and a transfer outlives no restart worth restoring.
+pub const HCP_TRANSFERS: &str = "hcp_transfers";
+
+/// The provider's own HCP settings: today the Management Client set through
+/// `hcp/management-client/set` (`management-client`), with the signed request
+/// that set it.
+///
+/// In [`BACKED_UP`]: the person's choice of where their consent is asked. A
+/// restored value is used only while its DID is still an unrestricted admin of
+/// the restored ACL; otherwise the VTA falls back as if none were set.
+pub const HCP_SETTINGS: &str = "hcp_settings";
 
 /// Every HCP keyspace, in the order of hcp.md §10.
 pub const HCP: &[&str] = &[
@@ -522,7 +576,84 @@ pub const HCP: &[&str] = &[
     HCP_DIRECTIVES,
     HCP_NOTICES,
     HCP_AUDIT_INDEX,
+    HCP_TRANSFERS,
+    HCP_SETTINGS,
 ];
+
+/// The crate that owns each keyspace: the one implementing its record families
+/// (post-quantum-vta design note, §5.8.3). `vta-service` owns what no
+/// subsystem crate has taken yet, and as the composition root it opens every
+/// keyspace at boot to hand the handles out.
+///
+/// `tests/owner_census.rs` fails when a crate other than the owner names a
+/// keyspace and the reach is not listed there with its reason, so a logic or
+/// authorization defect in one subsystem cannot quietly gain another's data.
+/// Every keyspace in [`ALL`] has exactly one owner (`every_keyspace_has_one_owner`).
+pub const OWNERS: &[(&str, &str)] = &[
+    (KEYS, "vta-keys"),
+    (IMPORTED_SECRETS, "vta-keys"),
+    (INTERNAL_KEYS, "vta-keys"),
+    (AUDIT, "vta-audit"),
+    (AUDIT_KEY, "vta-audit"),
+    (AUDIT_CHECKPOINT, "vta-audit"),
+    (VAULT, "vta-vault"),
+    (PERSONA, "vta-persona"),
+    (POLICY, "vta-policy"),
+    (WEBVH, "vta-webvh"),
+    (CONTEXTS, "vta-support"),
+    (BOOTSTRAP, "vta-support"),
+    (BACKUP_BUNDLES, "vta-backup"),
+    (HCP_GRANTS, "vta-hcp"),
+    (HCP_CLIENTS, "vta-hcp"),
+    (HCP_TOKENS, "vta-hcp"),
+    (HCP_TOMBSTONES, "vta-hcp"),
+    (HCP_HOLDS, "vta-hcp"),
+    (HCP_ENTRIES, "vta-hcp"),
+    (HCP_DIRECTIVES, "vta-hcp"),
+    (HCP_NOTICES, "vta-hcp"),
+    (HCP_AUDIT_INDEX, "vta-hcp"),
+    (HCP_TRANSFERS, "vta-hcp"),
+    (HCP_SETTINGS, "vta-hcp"),
+    (SESSIONS, "vta-service"),
+    (ACL, "vta-service"),
+    (DID_TEMPLATES, "vta-service"),
+    (SERVICE_STATE, "vta-service"),
+    (SEALED_NONCES, "vta-service"),
+    (WEBS, "vta-service"),
+    (DIDS_PLANS, "vta-service"),
+    (PASSKEY_VMS, "vta-service"),
+    (DRAINS, "vta-service"),
+    (SNAPSHOT, "vta-service"),
+    (CONSENT, "vta-service"),
+    (CONSENT_APPROVERS, "vta-service"),
+    (ISSUED_CREDENTIALS, "vta-service"),
+    (MEMORY, "vta-service"),
+    (ROOM_GROUPS, "vta-service"),
+    (ROOM_INVITATIONS, "vta-service"),
+    (APP_STATE, "vta-service"),
+    (TASK_CONSENT, "vta-service"),
+    (OUTBOX, "vta-service"),
+    (TRUST_TASK_PUSHES, "vta-service"),
+    (IDEMPOTENCY, "vta-service"),
+    (ACCEPTED_IDS, "vta-service"),
+    (RELATIONSHIPS, "vta-service"),
+    (EXTERNAL_ACCOUNTS, "vta-service"),
+    (EXTERNAL_SECRETS, "vta-service"),
+    (PCS_ENGINE, "vta-service"),
+    (WITNESS_SESSIONS, "vta-service"),
+    (NOTIFICATIONS, "vta-service"),
+    (COLLECTION, "vta-service"),
+    (CALENDAR, "vta-service"),
+    (ROOM_KEY_WATCHES, "vta-service"),
+];
+
+/// The crate owning `keyspace`, per [`OWNERS`].
+pub fn owner_of(keyspace: &str) -> Option<&'static str> {
+    OWNERS
+        .iter()
+        .find(|(ks, _)| *ks == keyspace)
+        .map(|(_, owner)| *owner)
+}
 
 /// Every production keyspace. Partitioned by [`BACKED_UP`] +
 /// [`EXCLUDED_FROM_BACKUP`]; the [`tests::backup_partition_is_total`] guard
@@ -537,6 +668,7 @@ pub const ALL: &[&str] = &[
     DID_TEMPLATES,
     AUDIT,
     AUDIT_KEY,
+    AUDIT_CHECKPOINT,
     IMPORTED_SECRETS,
     VAULT,
     SERVICE_STATE,
@@ -544,6 +676,7 @@ pub const ALL: &[&str] = &[
     BACKUP_BUNDLES,
     WEBVH,
     WEBS,
+    DIDS_PLANS,
     PASSKEY_VMS,
     DRAINS,
     SNAPSHOT,
@@ -580,6 +713,8 @@ pub const ALL: &[&str] = &[
     HCP_DIRECTIVES,
     HCP_NOTICES,
     HCP_AUDIT_INDEX,
+    HCP_TRANSFERS,
+    HCP_SETTINGS,
 ];
 
 /// Keyspaces a backup carries, **every row of each**, as a raw dump.
@@ -607,6 +742,10 @@ pub const BACKED_UP: &[&str] = &[
     // candidate identifier again — the commitments become opaque. The key is
     // generated rather than derived, so nothing else reproduces it.
     AUDIT_KEY,
+    // The checkpoints travel with the log they attest: a restored log is
+    // measured against them, and a restore without them would start a log with
+    // no signed history at all.
+    AUDIT_CHECKPOINT,
     IMPORTED_SECRETS,
     // The holder's secrets and credentials. The reason a person keeps a VTA.
     VAULT,
@@ -671,6 +810,7 @@ pub const BACKED_UP: &[&str] = &[
     HCP_ENTRIES,
     HCP_DIRECTIVES,
     HCP_NOTICES,
+    HCP_SETTINGS,
 ];
 
 /// Keyspaces deliberately **not** in a backup, each for a stated reason.
@@ -687,6 +827,11 @@ pub const EXCLUDED_FROM_BACKUP: &[&str] = &[
     BACKUP_BUNDLES,
     // TTL'd, in-flight passkey enrolment ceremonies.
     PASSKEY_VMS,
+    // Preview plans of key-role identity changes: an hour long, bound to the
+    // version and the pending keys of the VTA that computed them, so a
+    // restore destroys them rather than carrying them (key-roles plan,
+    // decision 5).
+    DIDS_PLANS,
     // The deployment's own boot material: KMS ciphertexts, the integrity
     // manifest, the staged restore itself. A restore writes the target's.
     BOOTSTRAP,
@@ -731,6 +876,9 @@ pub const EXCLUDED_FROM_BACKUP: &[&str] = &[
     HCP_HOLDS,
     // The HCP read index: rebuilt from the audit chain, which is carried.
     HCP_AUDIT_INDEX,
+    // Chunked HCP transfers: a staged export is the person's whole context,
+    // never kept in a backup (`hcp/export/initiate`, *Life and cleanup*).
+    HCP_TRANSFERS,
 ];
 
 /// Rows inside a [`BACKED_UP`] keyspace that belong to the **deployment**, not
@@ -795,6 +943,19 @@ mod tests {
         );
     }
 
+    /// §5.8.3: every production keyspace has exactly one owning crate, and
+    /// the owner table names nothing that is not a keyspace.
+    #[test]
+    fn every_keyspace_has_one_owner() {
+        let all: BTreeSet<&str> = ALL.iter().copied().collect();
+        let owned: BTreeSet<&str> = OWNERS.iter().map(|(ks, _)| *ks).collect();
+        assert_eq!(owned.len(), OWNERS.len(), "OWNERS names a keyspace twice");
+        assert_eq!(
+            owned, all,
+            "OWNERS and ALL differ: every keyspace in ALL needs exactly one owner"
+        );
+    }
+
     /// The HCP names are their own namespace: distinct, `hcp_`-prefixed, and
     /// never the name of a keyspace that already holds something else.
     #[test]
@@ -827,10 +988,11 @@ mod tests {
             HCP_ENTRIES,
             HCP_DIRECTIVES,
             HCP_NOTICES,
+            HCP_SETTINGS,
         ] {
             assert!(BACKED_UP.contains(&ks), "{ks} must be backed up");
         }
-        for ks in [HCP_TOKENS, HCP_HOLDS, HCP_AUDIT_INDEX] {
+        for ks in [HCP_TOKENS, HCP_HOLDS, HCP_AUDIT_INDEX, HCP_TRANSFERS] {
             assert!(
                 EXCLUDED_FROM_BACKUP.contains(&ks),
                 "{ks} must never be restored"
@@ -974,6 +1136,12 @@ pub const fn did_delete_effect(keyspace: &str) -> Option<DidDeleteEffect> {
         b"outbox" | b"trust_task_pushes" | b"relationships" => Orphaned,
         // In-flight passkey enrolment for the DID (TTL'd).
         b"passkey_vms" => Orphaned,
+        // A preview plan of a change to the DID. It cannot be applied once
+        // the identity is gone (the version it was computed against no longer
+        // exists), and the plan sweep reaps it within the hour — destroying
+        // its pending keys — so the gap is bounded; the deletion should reap
+        // it at once.
+        b"dids_plans" => Orphaned,
         // Consent state and the vault are held *for* a holder; with the holder
         // gone they are unreachable by anyone.
         b"consent" | b"task_consent" | b"vault" => Orphaned,
@@ -1032,7 +1200,7 @@ pub const fn did_delete_effect(keyspace: &str) -> Option<DidDeleteEffect> {
         // ---- Not keyed to a DID ------------------------------------------
         // The audit log is deliberately here: it is append-only, and the record
         // that a DID was deleted is the one thing that must survive deleting it.
-        b"audit" | b"audit_key" => Unrelated,
+        b"audit" | b"audit_key" | b"audit_checkpoint" => Unrelated,
         b"did_templates" | b"sealed_nonces" | b"backup_bundles" => Unrelated,
         b"drains" | b"bootstrap" | b"idempotency" => Unrelated,
         // Keyed by Trust Task document `id`, and gone within the document's
@@ -1047,7 +1215,7 @@ pub const fn did_delete_effect(keyspace: &str) -> Option<DidDeleteEffect> {
         // `hcp/grants/revoke`, not by a DID deletion.
         b"hcp_grants" | b"hcp_clients" | b"hcp_tokens" | b"hcp_tombstones" => Unrelated,
         b"hcp_holds" | b"hcp_entries" | b"hcp_directives" | b"hcp_notices" => Unrelated,
-        b"hcp_audit_index" => Unrelated,
+        b"hcp_audit_index" | b"hcp_transfers" | b"hcp_settings" => Unrelated,
 
         _ => return None,
     })
@@ -1179,7 +1347,7 @@ pub const fn context_delete_effect(keyspace: &str) -> Option<ContextDeleteEffect
 
         // ---- Kept on purpose --------------------------------------------
         // Append-only; the record that a context was deleted must survive it.
-        b"audit" | b"audit_key" => Retained,
+        b"audit" | b"audit_key" | b"audit_checkpoint" => Retained,
         // Credentials the VTA issued: third parties hold copies, so the record
         // is what revokes them. The context's DIDs are deleted through the DID
         // cascade, which revokes what was issued to them.
@@ -1199,6 +1367,9 @@ pub const fn context_delete_effect(keyspace: &str) -> Option<ContextDeleteEffect
         // witness records likewise.
         b"sessions" | b"task_consent" | b"passkey_vms" => Lapses,
         b"idempotency" | b"accepted_ids" | b"witness_sessions" => Lapses,
+        // A creation plan names its context; it lapses within the hour and is
+        // checked against the caller's ACL again when it is applied.
+        b"dids_plans" => Lapses,
         // A watch whose caller loses standing in the context is forgotten by the
         // watch sweep's next pass, and every watch lapses within 30 days. Its member
         // is a persona DID, which a recreated context never holds again.
@@ -1212,7 +1383,7 @@ pub const fn context_delete_effect(keyspace: &str) -> Option<ContextDeleteEffect
         // carry no context id in V0.
         b"hcp_grants" | b"hcp_clients" | b"hcp_tokens" | b"hcp_tombstones" => Unrelated,
         b"hcp_holds" | b"hcp_entries" | b"hcp_directives" | b"hcp_notices" => Unrelated,
-        b"hcp_audit_index" => Unrelated,
+        b"hcp_audit_index" | b"hcp_transfers" | b"hcp_settings" => Unrelated,
 
         _ => return None,
     })

@@ -1,5 +1,5 @@
 //! The pull-request gate end to end: a `git-ns/bridge/event/0.6`
-//! `pullRequestOpened` in, a `git-ns/bridge/job/0.7` `closePullRequest` out
+//! `pullRequestOpened` in, a `git-ns/bridge/job/0.8` `closePullRequest` out
 //! (request step 6 of the event, step 7 of the job).
 
 use super::super::bridge::{JOB_TYPE, JobKind, JobState};
@@ -167,7 +167,7 @@ async fn an_outsiders_pull_request_is_closed_by_a_0_6_job_with_the_rendered_mess
     assert_eq!(pr.author_login, "eve-dev");
     assert_eq!(pr.level, "committers");
     // The generated job 0.6 type accepts it.
-    serde_json::from_value::<vti_specs::git_ns::bridge::job::v0_7::Payload>(job.payload.clone())
+    serde_json::from_value::<vti_specs::git_ns::bridge::job::v0_8::Payload>(job.payload.clone())
         .unwrap();
 
     // A repeated event while the job is open queues nothing more.

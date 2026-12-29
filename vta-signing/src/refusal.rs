@@ -30,4 +30,10 @@ pub enum FormatRefusal {
     IssuerMismatch(&'static str),
     /// `keys/sign-document:purposeNotAuthorized`, naming the purpose.
     PurposeNotAuthorized(&'static str),
+    /// `keys/sign-http-message:componentInvalid`: the covered component at
+    /// `index` (from zero) cannot be signed as given.
+    ComponentInvalid { index: usize, reason: String },
+    /// `keys/sign-http-message:originNotCovered`: no covered component is
+    /// `@authority` or `@target-uri`.
+    OriginNotCovered,
 }

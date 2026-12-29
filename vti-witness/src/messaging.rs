@@ -47,7 +47,7 @@ impl vti_common::host_session::Responder for WitnessResponder {
             sender,
             document,
             &self.vm_resolver,
-            chrono::Utc::now(),
+            std::time::SystemTime::now(),
         )
         .await
         {

@@ -144,6 +144,12 @@ storage, and signed enclave images.
 > // `verified.config_view_json()` before trusting them.
 > ```
 >
+> **With `pnm`, this is one flag.** `pnm bootstrap connect --expect-pcr0 <hex>
+> --expect-key-arn <your KMS key ARN>` runs this verification itself, before
+> it sends the claim (VTI-B034). It refuses the VTA on any mismatch, with the
+> one-shot first boot unspent and the claim DID not enrolled. Fleet-mode
+> tenants MUST pass it. Without it, `connect` only warns.
+>
 > **`expected_key_arn` is mandatory**, and mandatory PCR0 does **not** substitute
 > for it. Fleet mode runs one approved image (one PCR0) across tenants and accepts
 > tenant-specific runtime key ARNs, so an approved image can truthfully attest
@@ -1387,15 +1393,19 @@ curl -s http://localhost:8443/attestation/mnemonic \
     -H "Authorization: Bearer $JWT" | jq
 
 # Export (one-time, entropy zeroed after) with the Trust Task
-# spec/vta/attestation/mnemonic-export/1.1. The REST route
+# spec/vta/attestation/mnemonic-export/1.2 (1.1, classical only, is still
+# served). The REST route
 # POST /attestation/mnemonic refuses with 403: a bearer token alone never
 # releases the mnemonic. The request is always a document the super admin
 # signs (proofPurpose authentication, issuer = your DID, recipient = the VTA's
 # DID, a fresh issuedAt and a new id).
 #
 # Over DIDComm or TSP: on the offline machine that will hold the backup, mint
-# an ephemeral key and nonce, and send the payload
-# {"clientDid": <client_did from req.json>, "nonce": <nonce from req.json>}.
+# an ephemeral key and nonce, and send the 1.2 payload
+# {"clientDid": <client_did>, "kemKey": <kem_key>, "nonce": <nonce>} from
+# req.json. The VTA seals the mnemonic under the post-quantum version 2 to
+# kemKey, and `pnm bootstrap open` refuses a v1 bundle for a v2 request.
+# (`--classical` makes a version 1 request for a VTA serving only 1.1.)
 pnm bootstrap request --out req.json
 #
 # At first boot, before the VTA is reachable over DIDComm or TSP, POST the

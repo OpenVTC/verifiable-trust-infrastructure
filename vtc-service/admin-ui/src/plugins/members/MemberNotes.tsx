@@ -71,9 +71,10 @@ export function MemberNotesCard({ did }: { did: string }) {
     onError: (e) => toast.pushFromError(e, "Export failed"),
   });
 
-  // Not a notes holder, or no directory entry: nothing to show.
-  if (!entryId || notes.isError) return null;
-  const items = notes.data?.items ?? [];
+  // Not a notes holder, no directory entry, or not answered yet: nothing to show. Until the
+  // community answers, whether this administrator holds the capability is not known.
+  if (!notes.data || notes.isError) return null;
+  const items = notes.data.items;
   // Withdrawing a note, and releasing the notes to their member: out of the
   // community theme's reach (vtc/community/theme/show/0.1, client item 2).
   return (

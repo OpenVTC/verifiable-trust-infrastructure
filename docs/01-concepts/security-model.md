@@ -4,9 +4,9 @@
 
 The VTA implements a defense-in-depth security model with eight layers of
 protection when deployed in TEE mode. Standard (non-TEE) deployments use
-layers 4-8 by default. Enabling **hardened configuration** (`[hardened]
-enabled = true` in `config.toml`) brings layer 3 equivalent protection
-to non-TEE deployments — the master seed is loaded from an external secret
+layers 4-8, and **hardened configuration** — always on since storage
+encryption stopped being optional — brings layer 3 equivalent protection
+to them — the master seed is loaded from an external secret
 store, the storage-encryption key is HKDF-derived from it, and the JWT
 signing key is randomly generated and AES-GCM sealed — without requiring a
 Nitro Enclave. TEE deployments add hardware isolation, KMS-backed secrets,
@@ -51,8 +51,7 @@ For the non-TEE hardened configuration, see
 - Each value: `[4-byte magic "VAE1"][12-byte random nonce][ciphertext + 16-byte GCM tag]`, AEAD-bound (AAD) to its `(keyspace, key)` location
 
 > **Non-TEE equivalent (hardened configuration):** The same VAE1
-> AES-256-GCM per-value encryption activates for non-TEE deployments
-> when `[hardened] enabled = true`. The storage key is HKDF-derived from
+> AES-256-GCM per-value encryption is always on for non-TEE deployments. The storage key is HKDF-derived from
 > the master seed loaded from the external secret store (OS keyring, AWS
 > SM, GCP SM, …). See [hardened configuration](../02-vta/non-interactive-setup.md#hardened-configuration).
 
@@ -240,7 +239,7 @@ Client                          VTA (in enclave)
   │                                  │ ← Validate session state
   │                                  │ ← Verify challenge match
   │                                  │ ← Check challenge TTL
-  │                                  │ ← Issue JWT (EdDSA signed)
+  │                                  │ ← Issue JWT (HS384 MAC)
   │  {accessToken, refreshToken}     │
   │ ◄─────────────────────────────   │
   │                                  │
@@ -405,6 +404,63 @@ Escalate privileges
 | COSE_Sign1 | Attestation reports (Nitro) | ES384 | RFC 8152 |
 | RSAES-OAEP-SHA256 | KMS attested `Recipient` (data-key unwrap) | RSA-2048 (ephemeral) | PKCS#1 v2.2 |
 | AES-256-CBC | KMS `CiphertextForRecipient` CMS content encryption | 256-bit | RFC 5652 / NIST SP 800-38A |
+| HS384 (HMAC-SHA-384) | Session tokens | 384-bit (HKDF from the 32-byte session secret) | RFC 7518 |
+| X-Wing (MLKEM768-X25519) | Sealed transfer v2 | ML-KEM-768 + X25519 | draft-connolly-cfrg-xwing-kem |
+
+### Retiring an algorithm
+
+The Data Integrity cryptosuites a node accepts are `eddsa-jcs-2022`,
+`ecdsa-jcs-2019`, `mldsa44-jcs-2024`, `mldsa65-jcs-2024` and
+`mldsa87-jcs-2024`
+(`vta_sdk::data_integrity_suites::ACCEPTED_CRYPTOSUITES`), each fixed by the
+resolved key's algorithm: a proof naming a suite its key does not sign is
+refused. The RDFC suites are not accepted, because their signature covers the
+RDF form of a document rather than the JSON a policy reads. A proof in a suite
+outside the accepted set is not evaluated (VTI-KEY-102): it neither verifies
+an artefact nor refuses one. An operator retires
+one without a software change (VTI-KEY-013), in the VTA's or the VTC's
+`config.toml`:
+
+```toml
+[crypto]
+retired_cryptosuites = ["ecdsa-jcs-2019"]
+```
+
+From the next start no verifier on that node evaluates a proof in a retired
+suite. That includes `vti_vtn::verify`, through which a VTC verifies a
+network's listings, acceptances and grants: it reads the proof block through
+the SDK's proof-set code and verifies against the same process-wide accepted
+set, so it applies the set-aside rule, retirement and VTI-KEY-222 as the VTA
+and the VTC's own verifiers do. A document whose only proofs are in a retired
+suite is refused, and a proof set
+stands or falls on its other proofs, which is what lets a retired algorithm
+leave a hybrid credential verifiable. A retired suite is also no longer one a
+proof set must carry under VTI-KEY-222. A name the build does not accept, or a
+list retiring every suite, stops the node from starting rather than being
+ignored.
+
+The same section sets the lowest sealed-transfer suite the node seals to:
+
+```toml
+[crypto]
+min_sealed_transfer_version = 2   # 1 X25519, 2 X-Wing, 3 ML-KEM-1024
+```
+
+A recipient that offers only an older suite is refused rather than sealed to,
+by the node and by its offline `vta bootstrap` commands. A value outside 1–3
+stops the node from starting.
+
+`3` is accepted, with a warning at boot naming what it refuses, because few
+recipients give an ML-KEM-1024 key yet. Only requests that ask for v3 are
+served: `provision/integration/0.5` and bootstrap requests made with
+`--suite v3`, and `vta/attestation/mnemonic-export/1.3` carrying
+`mlKem1024Key`. Every `external/credentials/issue` is refused, since no DID
+publishes an ML-KEM-1024 key to seal to, and that includes the short-lived
+storage credentials a community's `vta` storage configs need. What
+administrators seal to the node (`keys/import-wrapping-key/0.3`, a community's
+`vtc/storage/credentials/recipient/0.4`) is opened at any version; the floor
+governs sealing only. Requests default to v2, so set 3 only once the
+consumers you serve ask for v3.
 
 ## Deployment Security Checklist
 

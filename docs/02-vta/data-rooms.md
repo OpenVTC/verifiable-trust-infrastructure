@@ -31,7 +31,7 @@ because three of them are commonly assumed to be one thing.
 
 | Piece | What it is | Who holds it |
 |---|---|---|
-| **The room** | A DID (`did:webvh`, ideally witnessed). Its identifier **is** the `roomId`. It issues every credential in the room. | Controlled by the **owner** |
+| **The room** | A DID (`did:webvh`). Its identifier **is** the `roomId`. It issues every credential in the room. | Controlled by the **owner** |
 | **The host** | Stores records and answers `rooms/*` Trust Tasks. Holds no member list and could not consult one. | A VTC, or the `room-host` binary |
 | **The member's VTA** | Holds the member's room credentials, their MLS group state, and acts as an oracle for their agents. | Each member, separately |
 | **The credentials** | VIC to enter once, VMC to prove membership, VAC for what you may do. All issued **by the room**. | Each member's VTA |
@@ -91,13 +91,13 @@ knowing which half you are standing on saves an afternoon.
 | **Read mirrors** (T3) | **`room-host --mirror-config`** — a host serves a read-only copy fed by `sinceVersion` pulls and refuses every write, naming the primary. A mirror pulls **as a member**, presenting a room-issued `read` chain |
 | **Reading across a membership change** | **Works, including for a member who has just joined.** Records are sealed per epoch, and the *epoch key chain* carries a member back across every advance. The owner hands each rung to the host on `rooms/epoch/mint`; a joiner fetches the chain with `rooms/epoch/chain` and reads everything the room retains. Rungs are ciphertext — the key that opens one is a storage key no host holds |
 | **An agent reading history through its VTA** | **Works.** `rooms/keys/open` resolves from the chain the VTA holds, which it accrues from every commit it applies — and a member who *joined* fills the rest with `rooms/keys/chain/0.2`, handing their own VTA the rungs they fetched from the host. The response says how far back it can now read, which is the only number worth having: a rung extends reach only if every rung above it is present too |
-| **Cryptographic deletion** | **At the host, and at members' key holders as far as they conform.** `rooms/epoch/prune/0.2` (`admin`) erases the epoch key chain below an epoch at a host, and the host keeps the room's **epoch floor** (`beforeEpoch − 1`), which `rooms/epoch/chain/0.2` serves. A member's VTA that learns it — `rooms/keys/backfill/0.2`, `rooms/keys/chain/0.2`, a read's catch-up — discards every rung at or below it, refuses to derive below it (`beyondChain`), and never stores such a rung again from any source (trust-tasks-tf #869). Both hosts serve it (audited `room.epoch.prune`, `notAhead` for a floor at the current epoch); `pnm rooms prune` sends 0.2, warns, and asks first (§10.4). Nothing already read is recalled |
+| **Cryptographic deletion** | **At the host, and at members' key holders as far as they conform.** `rooms/epoch/prune/0.2` (`admin`) erases the epoch key chain below an epoch at a host, and the host keeps the room's **epoch floor** (`beforeEpoch − 1`), which `rooms/epoch/chain/0.2` serves. A member's VTA that learns it on the room's own authority — the admin's prune request `rooms/epoch/chain/0.3` serves with it, verified, through `rooms/keys/backfill`, `rooms/keys/chain/0.3` or a read's catch-up (trust-tasks-tf #1477) — discards every rung at or below it, refuses to derive below it (`beyondChain`), and never stores such a rung again from any source (trust-tasks-tf #869). Both hosts serve it (audited `room.epoch.prune`, `notAhead` for a floor at the current epoch); `pnm rooms prune` sends 0.2, warns, and asks first (§10.4). Nothing already read is recalled |
 | **Record retention and pruning records** | **Work, on both hosts.** A room states how long it keeps tombstones and records (`rooms/create/0.2` – `0.3`, `rooms/records/retention/set/0.1`, served by `rooms/info/0.3` – `0.4`), and an administrator removes what that makes eligible (`rooms/records/prune/0.2`), leaving a `lastPrune` mark that `rooms/records/list/0.5` and `rooms/keys/browse/0.3` carry. `pnm rooms records {prune,retention}` (§10.5) |
 | **Record provenance and expiry** | **Work.** `basis`, `confidence`, `evidence`, `validFor`, `validUntil` inside a sealed body, or in an open room's cleartext at `rooms/records/put/0.3`; readers hide an expired record by default (§9) |
 | **Record kinds, replies and the host's record times** | **On both hosts.** An open room's cleartext may carry `kind`, `inReplyTo`, `writtenAt` and `editedAt` at `rooms/records/put/0.5`, held to their schema and stored as received; a sealed room carries them inside the body. Every put records `bodyStoredAt`, and a record's first version `createdAt` and (on `open` and `attributed`) `createdBy`, kept across edits and curation; `rooms/records/list/0.6` serves them with an open record's `kind`, `rooms/records/get/0.3` serves them uncommitted. A record stored before this carries none and serves none. On an `open` room the host refuses a new version of a `message` or `reaction` from anyone but its original author (`permissionDenied`, put/0.5 Host item 15) — on by default; `room-host --allow-rewrites-by-others` or the VTC's `[rooms] refuse_rewrites_by_others = false` turns it off |
 | **Members' names in a room** | **Writer and reader in `pnm`.** A member writes its own name as a record of kind `memberProfile` with the name in `title` (`rooms/_shared/0.3` `MemberProfileRecord`, trust-tasks-tf #1035) — sealed on `attributed` and `private`, cleartext at `rooms/records/put/0.5` on `open` — only where the room's profile lists `kind` **and** `memberProfile` in `recordMembers`. `pnm rooms name set` / `clear`; `pnm rooms list`, `get` and `read` show a name record as a name, never a note, and a name beside its author's DID. No host, seal or act change: a name is an ordinary record |
 | **Watching a room** | **On both hosts.** `rooms/watch/0.1` (`read`, as a listing) arms one content-free `rooms/changed/0.1` signal to an address the member names, sent once the room moves past the member's watermark — at once if it already has — after a 2–6 s randomised delay, or with no wait of the host's own where the room's **signal delay** is `none` (§10.6), then disarmed (trust-tasks-tf #1036, #1084). `rooms/watch/0.2` adds a **live** watch (`live: true`, trust-tasks-tf #1087) for a conversation on screen: a signal each time the room moves past the version last signalled, coalesced to at most one a second per watch — never a queue per change, never a resend — under a lease of at most 120 s the member renews; only where the signal delay is `none` (`liveNotPermitted` otherwise), and ended at once, silently, when it goes back to `randomised`. Over the host's own messaging, TSP before DIDComm by what the address's DID document advertises; a host with none refuses `addressUnreachable`. `pnm rooms watch [--live]` (§9) |
-| **Witnessed anchoring** | **Works, as an explicit owner task; not yet on every renewal.** `rooms/owner/anchor/0.1` (the owner's VTA) reads the room's head from its host as the owner's persona and publishes a `RoomEpochAnchor` service entry — the epoch, a SHA-256 of the MLS epoch authenticator, `headVersion`, and `dataCommitment` with `recordCount` — as a `did:webvh` update of the room's own DID, replacing the previous one; a room DID with no witnesses is refused. `rooms/keys/read/0.2` and `rooms/keys/browse` compare what a host serves against it (`verification.anchor`: `agrees`, `ahead`, `behind`, `conflict`, `none`, `notChecked`). Not yet: anchoring on renewal (`group-renew` and `rooms/epoch/mint` anchor nothing), a `pnm` command, and refusing writes on a mismatch. See [`epoch anchoring`](../05-design-notes/data-rooms-epoch-anchoring.md) (§10.1) |
+| **Witnessed anchoring** | **Not yet usable: no room DID can have witnesses.** `rooms/owner/anchor/0.1` (the owner's VTA) is served and is meant to publish a `RoomEpochAnchor` service entry — the epoch, a SHA-256 of the MLS epoch authenticator, `headVersion`, and `dataCommitment` with `recordCount` — as a `did:webvh` update of the room's own DID. But an anchor needs a witnessed log, and a VTA does not yet collect witness proofs, so it refuses to set witnesses (on a new DID or an existing one) and every anchor is refused. The reading half works: `rooms/keys/read/0.2` and `rooms/keys/browse` compare what a host serves against an anchor (`verification.anchor`: `agrees`, `ahead`, `behind`, `conflict`, `none`, `notChecked`), which is `none` until one can be published. Also not yet: anchoring on renewal (`group-renew` and `rooms/epoch/mint` anchor nothing), a `pnm` command, and refusing writes on a mismatch. See [`epoch anchoring`](../05-design-notes/data-rooms-epoch-anchoring.md) (§10.1) |
 
 ---
 
@@ -178,6 +178,26 @@ applied the same way everywhere (`vta_service::operations::persona`):
   first `assertionMethod` key of its own published log held in that context;
 - a `did:key`: your VTA holds its key, in a context you act in.
 
+What the persona *attests* — a presentation's leaf, a record body, a profile
+statement — is signed for `assertionMethod` with that key. What it *sends* — every
+`rooms/*` request, including the owner's `rooms/create`, `rooms/epoch/mint` and
+`rooms/revocations/put` — is its operational material (VTI-KEY-081), signed for
+`authentication` with the first key its document lists there, since a host checks
+the key against the purpose the proof declares (VTI-KEY-022). A key-role persona
+lists its operational key under `authentication` alone; a persona listing no key
+your VTA holds there cannot send a room request and is refused, never signed for
+under another purpose. An owner task (`rooms/owner/group/{add,remove,renew}`,
+`rooms/owner/revoke`) answers that refusal with `permissionDenied`, naming
+`authentication` as what is missing. It is not `noAuthority`, which means no
+`admin` credential is held, and the tasks declare no code for this case yet. A
+revocation list still owed to a host on such a persona's behalf is kept, audited
+and reported at `warn` when it is parked, and retried only hourly until the
+persona's DID document lists a key there: add the key to `authentication` to
+deliver it. The same holds when your VTA finds no held, active key for the
+persona at all. Such a delivery is never dropped, because "no key found" cannot
+be told apart from a record being rotated or restored. Delivering the list with
+`rooms/owner/revoke`, as a persona that can sign, settles it.
+
 A persona held in a context you cannot act in is refused in exactly the words
 used for a DID your VTA does not hold at all, so a refusal never tells you whose
 personas live there. The VTA's own DID is **not** a persona: it is shared by
@@ -237,8 +257,8 @@ pnm rooms keys label <room-did> --member <persona-did> \
   safe to retry as it is.
 - **Who may.** The `roomOpen` capability, and acting as the member. A room you do
   not hold as that member and a member you do not act as are the same
-  `rooms/keys/label:notHeld`. A delegate (an AI agent or mediator entry — the kind
-  `rooms/keys/present` equips) is `permissionDenied`, and lists no rooms at 0.2.
+  `rooms/keys/label:notHeld`. A delegate (any non-`admin` entry, or one registered
+  as an AI agent or mediator — the kind `rooms/keys/present` equips; §7) is `permissionDenied`, and lists no rooms at 0.2.
 - **Private.** The VTA sends a label to no room, host, owner or community and puts
   it in nothing it completes, signs or seals (`act`, `seal`, `present`). Its text
   is never logged or audited — the audit row (`rooms.keys.label`) names the room,
@@ -347,9 +367,13 @@ first use, loudly.
 
 `did:webvh` rather than `did:peer` on purpose: a `did:peer` encodes its keys in
 the identifier, so its controller can never change — and transferring a room is
-a controller change. Set `WITNESSES` for any room whose host you do not fully
-trust; witnessing is what makes a host serving a stale log *evident* rather than
-merely possible.
+a controller change.
+
+Witnesses aren't supported yet. A witnessed log is what would make a host serving
+a stale log *evident* rather than merely possible, but a VTA does not yet collect
+witness proofs, so a `WITNESSES` variable is refused, and so is setting
+`witnesses` in a later update of the room's DID. Until then, host the DID with a
+party you trust to serve its log.
 
 `pnm bootstrap provision-request --template room` renders the same template and
 is the shape to reach for when the room's keys must reach *another* party — it
@@ -944,11 +968,23 @@ it holds and when it began enforcing it), `refused` (with its code) or
 own client — `pnm`, the browser extension, your phone — *is* you, and acts as
 your persona through `rooms/keys/act/0.8` (§9): the host records the persona.
 An **agent** you equip is a different party, rightly recorded as itself: it
-asks for a presentation with `rooms/keys/present/0.2`, signs its own requests
+asks for a presentation with `rooms/keys/present` (0.2 or 0.3), signs its own requests
 and its own record bodies, and is refused `act` and `seal`'s `signAsPrincipal`
-with `permissionDenied`. Your VTA tells the two apart by the consumer kind on
-the caller's ACL entry: one registered as an AI agent (or a mediator) is a
-delegate.
+with `permissionDenied`. Your VTA tells the two apart by what you set when you
+granted the caller access: only an `admin` entry is your own client. An entry with
+any narrower role (`initiator`, `application`, `reader`) is a delegate, and so is
+one that registered itself as an AI agent or a mediator. What a caller declares at
+`device/register` can make it a delegate but never makes it you.
+
+**Acting as itself is not delegation.** The gate is decided for the member a request
+acts as, once that member is resolved. When that member is the caller's own
+authenticated DID, the VTA admits it whatever the caller's role or declared kind. A VTC
+is the common case: it signs in as the community's DID, a persona its VTA holds, and
+writes the room's profile as that DID. The specifications refuse "a caller to which
+the principal has delegated narrower standing", and nobody delegated anything to a
+caller that is writing as itself. Acting as any *other* member, including the principal
+whose context the caller acts in, stays refused to a delegate. `act` asks a delegate to
+name itself as the document's `issuer`.
 
 The case rooms were designed for: a member holds `read`/`write`, and their agent
 runs on a chain one link longer whose leaf confers only `read`, expires in
@@ -959,7 +995,7 @@ The member's VTA does both halves:
 
 | Task | What it does | Gate |
 |---|---|---|
-| `rooms/keys/present/0.2` | Attenuates the principal persona's VAC into a one-action leaf granted to the caller, signed as the persona, and returns a presentation | `roomPresent` capability + acting in the persona's context |
+| `rooms/keys/present/0.2`, `0.3` | Attenuates the principal persona's VAC into a one-action leaf granted to the caller, signed as the persona, and returns a presentation. 0.3 also takes an earlier end (`validUntil`) and an opaque `grantId` for the audit row | `roomPresent` capability + acting in the persona's context |
 | `rooms/keys/open/0.2` (and `0.1`) | Takes ciphertext, returns plaintext | `roomOpen` capability |
 
 ```jsonc
@@ -981,8 +1017,10 @@ have become the credential hand-off it exists to replace:
 - **A presentation made out to somebody else** — the leaf grants to the DID the
   *transport* authenticated, never one named in the payload. Minted for A, it is
   worthless to B.
-- **A long-lived leaf** — the lifetime is a constant (4 hours), not a request
-  parameter.
+- **A long-lived leaf** — the lifetime is at most a constant (4 hours); the
+  agent's ACL entry can only shorten it (a lifetime cap, a room's end time:
+  *Rooms* below), and so can the agent itself with 0.3's `validUntil` (*Asking
+  for an earlier end* below). Nothing in a request lengthens it.
 - **Somebody else's standing** — the credentials narrowed are those the room
   issued to a persona the caller may act as (§5), and the leaf is signed as that
   persona. A caller acting in one context never presents a credential whose
@@ -1006,6 +1044,146 @@ entry and no further presentations are minted. That is the whole value of an
 oracle over handing credentials across: there is a place to say no.
 
 ---
+
+### Rooms: which rooms an agent may present in
+
+An agent's ACL entry can name the rooms it may present or act in as the person.
+`pnm acl rooms <agent-did> --rooms <roomId>,<roomId>` limits it to those;
+`--rooms-none` allows no room; `--rooms-all` removes the limit. On the wire it is
+`ext["org.openvtc.rooms"]` on the entry (`acl/grant/0.3`, `acl/update/0.3`):
+absent is every room, an array is only those rooms, an empty array is no room
+(never every room), and `null` on an update clears it.
+
+The VTA reads the stored entry on every request, so a narrowing binds the agent's
+next call. `rooms/keys/present`, `rooms/keys/act`, `rooms/keys/seal` with
+`signAsPrincipal` and every member task acting as a persona refuse a room outside
+the list with `permissionDenied`, and `rooms/keys/list` leaves such rooms out.
+
+The list also bounds what the agent may do as a room's **owner**. Every
+`rooms/owner/*` task — `invite`, `issue-membership`, `issue-authority` (0.2 and
+0.3), `register` (0.2 and 0.3), `anchor`, `group/create`, `group/add`,
+`group/remove`, `group/renew` and `revoke` — refuses a room outside the list, or
+past its end time, with `permissionDenied` before the room's key is named or
+used, a host is contacted or anything is stored. Holding `credentialWrite` and a
+key the agent may name is no longer enough to issue for a room the list does
+not reach. None of these tasks creates a room's identity: `register` tells a
+host about a room whose DID already exists, so an agent whose list does not name
+the room cannot register it either. An entry with no list reaches every room, as
+before.
+
+A granter whose own entry is limited can only grant a subset of its rooms
+(VTI-ACL-053). The member is still a persona: limit an agent to one persona by
+its contexts, and to some of that persona's rooms with this list.
+
+**An end time for a room.** An item of the list may be an object instead of a
+room id, naming when the entry's reach into that room ends:
+
+```jsonc
+// acl/grant/0.3, acl/update/0.3: ext["org.openvtc.rooms"]
+[
+  "did:webvh:…:room-a",                                          // no end
+  { "roomId": "did:webvh:…:room-b", "until": "2026-12-14T00:00:00Z" }
+]
+```
+
+`pnm acl rooms <agent-did> --rooms <ids> --until 2026-12-14T00:00:00Z` (or a
+duration from now, `--until 7d`) writes it for every room named.
+
+- From `until` on, the room is out of scope, exactly as if it were not listed:
+  every task the list gates refuses it with `permissionDenied`, mentions
+  included. An end time is the end of the offer of that room to the agent, not
+  of a narrower grant inside it.
+- Before it, a leaf `rooms/keys/present` mints for that room expires no later
+  than `until`. A host refuses an expired chain, so the end binds the read itself,
+  not only the next mint, and holds while the owner's devices are offline.
+- The subset rule covers it: a granter whose own entry ends room A at T cannot
+  write a later end, or none, for A on another entry (VTI-ACL-053).
+- An object with a member other than `roomId` and `until`, an `until` that is not
+  an RFC 3339 time, or a room named twice with different end times is refused
+  with `malformedRequest`; nothing is stored.
+- Replacing the list replaces the end times: a room the new list names as a
+  plain id has no end time afterwards.
+- End times are not sticky. They bind the agent, not the people who manage its
+  entry: any administrator whose own entry covers the agent's and has no end
+  time of its own for the room can lift or extend one with `acl/update`, as the
+  subset rule allows (VTI-ACL-053 bounds a writer by its own entry, never by the
+  entry it writes). The same holds for the cap below.
+- A watch (`rooms/keys/watch`) armed while the room was in scope passes no
+  signal on after `until`; the sweep then forgets it.
+
+**A cap on each leaf's lifetime.** `ext["org.openvtc.presentation-lifetime-secs"]`
+on the entry caps every leaf minted for it, in seconds, from 60 up to the VTA's
+own four hours; `null` on an update clears it. `pnm acl rooms <agent-did>
+--leaf-lifetime 1h` sets it (`--leaf-lifetime-none` clears it). A leaf's
+`validUntil` is the earliest of four hours, the cap and the room's end time.
+Withdrawing access (narrowing the list, removing the entry) stops new leaves at
+once, but a leaf already issued lives until its `validUntil`: an hour's cap for
+an agent makes a withdrawal bind within the hour with no host change. It sits
+beside the room list rather than inside it because it bounds every leaf,
+whether or not the entry names rooms. The subset rule covers it too: a granter
+whose own leaves are capped cannot write a longer cap, or none.
+
+Each `rooms.keys.present` audit row's detail records the leaf's `validUntil`, and
+the room's end time (`roomUntil`) and the cap (`lifetimeCapSecs`) where the entry
+has them. A 0.3 request adds the end it asked for (`requestedValidUntil`) and its
+`grantId`, each where sent.
+
+**Asking for an earlier end, and naming the grant (`rooms/keys/present/0.3`).**
+0.3 is 0.2 plus two optional request members; the response is unchanged, and 0.2
+is still served exactly as before.
+
+```jsonc
+// rooms/keys/present/0.3 payload
+{
+  "roomId":     "did:webvh:…:room-b",
+  "action":     "read",
+  "validUntil": "2026-12-07T10:45:00Z",                   // optional: an earlier end
+  "grantId":    "6f1c2a9e-4b7d-4c1e-9a53-2f8d0b7e1c44",   // optional: opaque, audited
+  "ext": { "com.example.client": { "readGrant": { … } } } // ignored, never verified
+}
+```
+
+- **`validUntil` only narrows.** The leaf's `validUntil` (and the response's
+  `expiresAt`) is the earliest of the request's `validUntil`, the entry's end
+  time for the room (`presentation_room_until`), the entry's leaf-lifetime cap
+  (`presentation_lifetime_secs`) and four hours from the mint. A later value
+  changes nothing and is not an error. It is applied after the VTA decided to
+  mint, so it never decides whether the caller may present.
+- **A `validUntil` at or before the VTA's current time** is refused with the
+  framework's `malformedRequest`; nothing is minted and no `success` audit row is
+  written. The leaf carries whole seconds, so a fractional end is rounded down,
+  never up. Leave a margin: an end within plausible clock skew of now can be
+  refused or yield a leaf a host refuses moments later.
+- **`grantId`** — 1 to 128 printable ASCII characters, no whitespace
+  (`^[!-~]{1,128}$`; anything else is `malformedRequest`) — names the client
+  grant the agent acts under. The VTA records it in the `rooms.keys.present`
+  audit row as an opaque string and nowhere else: it never affects the decision,
+  the action or the lifetime (two requests that differ only in it are decided
+  identically, refusals included), and it is never placed in the presentation.
+  Make it random, never personal data: anyone reading the audit log can join
+  every mint under one grant, which is its purpose.
+- A client's own description of the grant travels under its own `ext`
+  namespace, on 0.2 or 0.3; the VTA ignores it and does not verify it.
+- A caller that relies on the narrowing checks `expiresAt` against what it asked
+  for: a VTA that serves only 0.2 answers 0.3 with `unsupportedVersion`, and a
+  caller falling back to 0.2 gets the leaf the entry's policy sets. The SDK's
+  `VtaClient::room_present_v0_3` never falls back.
+
+**Reading entries back, and older versions.** `acl/show` and `acl/list` render
+a room as its plain id unless it has an end time, and the cap only when one is
+set, so an entry without them reads exactly as before. Writing either fails
+safe on an older VTA only for the end time: an object in the list is refused
+there with `malformedRequest` and nothing is stored, so a client that sees the
+refusal writes the plain list. An older VTA ignores the cap member, so read the
+entry back (`pnm acl get`) to confirm it holds. Reading does not fail safe: an
+SDK (`rooms_from_ext`) or `pnm` from before end times errors on an entry whose
+list holds an object, so update clients that read entries before writing end
+times.
+
+A VTA downgraded to a version from before end times and the cap drops both:
+it reads the stored row without them, so every room on the list is in scope with
+no end and each leaf lives four hours, and the next write of the entry stores
+them no longer. Re-apply them after upgrading again.
 
 ### Purposes: what an agent may use what it opens for
 
@@ -1089,11 +1267,25 @@ room-host \
   serves almost nothing — but turning it on means an *unauthenticated* request
   can make this host fetch. `did:key`-only is the conservative construction and
   is what the example and the tests run on.
-- **The binary is deliberately thin.** No TLS, no rate limiter, no admin
-  surface, no roster, and no body cap of its own beyond axum's 2 MB default. Put
-  it behind a reverse proxy that provides the first two. The absence of the
-  roster is the portability guarantee: there is nothing in the binary that could
-  consult one.
+- **The binary is deliberately thin.** No TLS, no admin surface, no roster,
+  and no body cap of its own beyond axum's 2 MB default. Put it behind a reverse
+  proxy that provides TLS. The absence of the roster is the portability
+  guarantee: there is nothing in the binary that could consult one.
+- **`POST /trust-tasks` is rate limited**, before the body is read: per client
+  address a burst of `--address-rate-burst` (default 400), then one every
+  `--address-rate-interval-ms` (default 10), the VTC's own per-address ceiling
+  on room documents, refused `429` with `Retry-After`; and across every client
+  `--total-rate-per-sec` (default 200) with bursts of `--total-rate-burst`
+  (default 400), refused as the retryable `unavailable`. `/health` is not
+  limited. The client address is the TCP peer's (an IPv6 client's `/64`), so
+  behind a reverse proxy every client shares the proxy's budget unless the
+  proxy is named with `--trust-xff-cidrs <CIDR>` (repeatable or
+  comma-separated; none by default), as the VTA's and VTC's `trust_xff_cidrs`:
+  `X-Forwarded-For` is then read only when the TCP peer is inside a named
+  range, walked from the right past each named proxy, and an unreadable chain
+  from one is refused `400`. A range covering every address (`0.0.0.0/0`,
+  `::/0`) is refused. Name only proxies that overwrite or append to the header,
+  never a layer-4 (TCP) forwarder.
 - **It is not part of the VTA, on purpose.** The process guarding a master seed
   should not also terminate presentations from arbitrary DIDs. The host's own
   identity comes from its VTA context (above), never from the VTA's own DID.
@@ -2151,9 +2343,13 @@ host can see, which is exactly the correlation the tiers exist to deny.
 The design also wants each renewal **anchored in the room's witnessed DID log**
 (the MLS epoch authenticator plus the version watermark), which is what makes a
 host claiming a live room lapsed, a forked group, and a rolled-back mirror all
-detectable. That is the owner's job, not the host's. The owner's VTA does it on
-request — `rooms/owner/anchor/0.1`, not yet on renewal itself, and with no `pnm`
-command yet, so send the task to the VTA directly:
+detectable. That is the owner's job, not the host's.
+
+**It cannot be done yet.** An anchor needs a witnessed log, and a VTA does not
+yet collect witness proofs: it refuses to give a room's DID witnesses, so
+`rooms/owner/anchor/0.1` refuses every room. The task is served, and this is what
+it will do on request once witnesses are supported (not on renewal itself, and
+with no `pnm` command yet):
 
 - It reads the room's head (`headVersion`, `dataCommitment`, `recordCount`) from
   the host named in `host`, presenting the owner persona's `read` grant, and takes
@@ -2164,7 +2360,7 @@ command yet, so send the task to the VTA directly:
   `dataCommitment` only together with `recordCount`. Each anchor replaces the one
   before it, and like every webvh update it rotates the room DID's update key.
 - It refuses a room DID with no witnesses: an entry nobody co-signed is the
-  controller's own word. The answer names the log entry (`versionId`) and says
+  controller's own word. Today that is every room. The answer names the log entry (`versionId`) and says
   whether the head it anchored `reconciled`.
 
 The anchor is public, as the room's DID document is: anyone can read the room's
@@ -2278,6 +2474,22 @@ What it does, and what it does not:
   derive below it (`beyondChain` with an earliest epoch at or above it), and never
   takes such a rung back — not from a mirror that was not pruned, not from its
   principal. It keeps the floor in its own row, for as long as it holds the room.
+  **The VTA raises its floor only on the room's own decision** (trust-tasks-tf
+  #1477): the room admin's signed prune request, which the host keeps exactly as
+  it received it and serves as `epochFloorAuthority` on `rooms/epoch/chain/0.3`.
+  Before acting on it the VTA checks that it is a prune of this room, signed by
+  its issuer, whose chain from the room confers `admin` at the prune's `issuedAt`,
+  and that no credential in it is withdrawn. It also refuses a prune whose
+  `beforeEpoch` is not below the room epoch it holds — the rule a host applies
+  (`notAhead`) — so an admin-signed prune a host refused cannot take the keys
+  the member reads at now; a member behind the room learns the floor again once
+  catch-up brings it current. The prune is addressed to the host and may be
+  older than the relay: neither is a reason to refuse it, since a floor only
+  rises. A floor without that — relayed on
+  `rooms/keys/chain/0.2`, or served by a host that predates 0.3 — raises nothing,
+  whoever sends it: any party can answer as a host, so a host's number is not the
+  room's decision. Relay the floor with `rooms/keys/chain/0.3` and its authority,
+  or let backfill and catch-up fetch it.
   It is not a recall: anything already read, decrypted or exported stays, and a
   key holder that does not conform keeps what it held. A browser member
   (`vti-rooms-wasm`) applies it with `applyEpochFloor` and keeps it in its
@@ -2409,6 +2621,105 @@ pnm rooms owner register --room <room-did> --host-did <host-did> --owner <person
   (`vtc/rooms/community/create/0.5`, `update/0.4`; `cnm rooms create|update
   --signal-delay`) — see `docs/03-vtc/community-rooms.md`.
 
+### 10.7 Retiring a room
+
+A room you own ends for good with `rooms/owner/retire/0.1` (VTI-VTA-021). Your VTA,
+which holds the room's keys, does it as you — the room's current owner, as its
+authority chain says (the room's `admin` grant on a persona you act as) — never
+because you may update or delete identifiers in the room's trust context, which
+retiring does not need. Nothing the room issued keeps working, at any host you
+name, and the room can never issue, sign or be updated again.
+
+```bash
+pnm rooms retire <room-did> --signing-key <room's key> \
+    --host <host-did> [--host <mirror-did>]... [--reason "the deal closed"]
+```
+
+It asks first; without a terminal it refuses unless `--yes` is given. In order:
+
+1. **Refusals before anything is signed**: `noSigningKey` (you may not name the
+   key, or it is not one of the room's own signing keys — its public key must be
+   that of a method under the room's DID which the room's own document, as your VTA
+   holds it, lists under `assertionMethod`; a persona's key or another room's is
+   refused, whatever it is called), `noAuthority` (your VTA holds no `admin` grant of the room for a persona
+   you act as), `notDeactivatable` (the room's identifier is not a single-key
+   `did:webvh` your VTA holds the update key of — a `did:key` room, one it does not
+   hold, one with key roles, or a serverless room whose log uses pre-rotation: its
+   deactivation takes two entries and the answer can carry only one, so the log you
+   serve could not be brought to a valid end from it).
+2. **The room's keys are retiring, and the retirement is recorded.** The first write
+   marks every key of the room as retiring — its signing key, every key under its
+   DID (whatever its name, one made later included), its owner namespace, and its
+   log's update keys. From that write on, every door of your VTA refuses those keys:
+   `keys/sign`, `keys/sign-document` and `keys/sign-jws` as the room, an export, key
+   agreement, every derivation, and a signature that was being made as the write
+   landed (the signing chokepoint reads the key again before releasing one). Only
+   the retirement's own two signatures — the final list and the deactivating entry —
+   are let through. Every other `rooms/owner/*` act for the room is refused, as if
+   your VTA did not hold its key (each task's own `noSigningKey`, `permissionDenied`
+   where it declares none) — no credential can postdate the final list. A mark is
+   never moved from one room to another: if any of them is already held for another
+   room's retirement, nothing is written and the answer is `noSigningKey`. Collection
+   for the room's identifier stops the moment the marks are written, before the
+   retirement is recorded or anything signed, so a retirement that fails part way
+   leaves no session open for it, and the collector opens none for a room being
+   retired (an identifier whose mark cannot be read is skipped, never collected for).
+   A session already open stops answering within a second of the marks in any case:
+   its keys read as out of force from them.
+3. **The final list**: everything live on the room's list plus one `room`
+   withdrawal, stamped when it is signed, kept before it goes anywhere, and
+   delivered to every host you name. Its proof names the verification method the
+   room's own document lists the signing key under (`#key-0`, say — whatever it is
+   called), found when the retirement began and kept with it, so a host verifying the
+   list against the room's document accepts it. `rooms/owner/revoke` and
+   `group/remove` name the same method where your VTA holds the room's document. A host that does not answer gets it again
+   from your VTA's redelivery sweep, as any list does (§6).
+4. **The deactivation** (VTI-KEY-064): a last log entry with `deactivated: true`,
+   pre-rotation ended first where a hosted log uses it. A room published by a hosting
+   service is published there, and your VTA keeps publishing it until the service
+   accepts (`published` in the answer). A serverless room's answer carries the
+   entry (`deactivation.logEntry`, `serverless: true`): append it to the room's
+   `did.jsonl` wherever you serve it — never retire a room by ceasing to publish
+   its log, which reads as an outage.
+5. **Your VTA stops acting for it**: collection for the identifier, watches on the
+   room, and every persona's group state for it (with read markers and labels).
+6. **Its keys are destroyed** — the room's signing key and every key record under
+   its identifier or in its owner namespace, found by reading them all rather than
+   by name — only once the list and the deactivation are kept, and their
+   derivation paths are refused from then on, so no key of the room is derived
+   again. The identifier's record and log stay on your VTA: withdrawing them is an
+   administrator's act.
+
+The answer is success whatever the deliveries did; each host is reported
+`accepted`, `refused` or `unreachable`. Running the same command again is safe:
+it answers from your VTA's record — the same `retiredAt`, list and deactivation,
+nothing signed again — and delivers the final list once more to the hosts you
+name — and to every host an earlier run named that was never handed the list — which
+is how a host the first run missed is brought up to date. A delivery whose record
+your VTA cannot write first is not sent at all — a send nothing would retry — and the
+room is not deactivated before that host has the list (a host checks the list against
+the room's document): the request answers `taskFailed`, the retirement recorded, with
+that host reported `unreachable` in `details.deliveries`, and the sweep below retains
+and delivers it, then deactivates.
+
+A retirement cut off part way resumes from where it stopped, **without you asking
+again**: the record keeps the hosts you named, and the same sweep that redelivers
+lists carries every unfinished retirement on — when your VTA starts and every 30
+seconds after — signing the final list if it is not yet kept, delivering it to every
+host not yet handed it, signing the deactivating entry if it is not yet kept, then
+stopping and destroying the room's keys, through the very steps the request runs and
+under the same per-room lock, so nothing is signed twice (a room a request is
+retiring at that moment is skipped for that pass). It acts as the persona the
+retirement recorded, and signs with the very key record the retirement began with —
+never whatever key now bears that name — within that key's own trust context and no
+wider.
+One it cannot sign is retried on a backoff and logged as a security alert, never
+dropped; until it finishes the room's keys refuse every other use. Running the
+command again resumes it too. A retirement recorded by an earlier release, which did
+not keep its hosts, waits for that repeat. A request that could not sign its final
+list says so (`taskFailed`, the retirement recorded) rather than answer as if nothing
+happened. `reason` is yours alone: it is never kept, signed or published.
+
 ---
 
 ## 11. When something is refused
@@ -2501,22 +2812,24 @@ and `vtc-service` — the same tasks and versions on both:
 | `rooms/keys/commit/0.1` | the MLS group itself |
 | `rooms/keys/open/0.2` | `roomOpen` capability |
 | `rooms/keys/file-key/0.2` | `roomOpen` capability |
-| `rooms/keys/seal/0.2`, `0.3` | `roomOpen` capability; `signAsPrincipal` refused to a delegate. 0.3 accepts `kind`, `inReplyTo`, `writtenAt`, `editedAt` and a file's `width`, `height` and `preview`, which 0.2 refuses `bodyInvalid` |
-| `rooms/keys/act/0.8`, `0.9`, `0.10`, `0.11`, `0.12` | `roomPresent` capability; refused to a delegate. 0.10 adds `vtc/rooms/memberships/list/0.2` to the community types; 0.11 adds `rooms/records/put/0.5`, `rooms/records/list/0.6` and `rooms/records/get/0.3`; 0.12 adds `rooms/watch/0.1` (`read`), its `address`, `sinceVersion` and `leaseSeconds` passed through unread |
-| `rooms/keys/watch/0.1` | `roomPresent` capability + acting as `member` (`memberNotPrincipal` otherwise); refused to a delegate. Up to 64 rooms at one host, one outcome each; each armed with its own `rooms/watch/0.1`, presentation and `did:peer` address; bounds 64 per member, 64 per client, 256 in all |
-| `rooms/keys/watch/0.2` | as 0.1, and `live: true`: each room armed with `rooms/watch/0.2` live, every signal passed on, the address kept across renewals; a switch one-shot ↔ live arms a new address first and cancels the old after; the host's `liveNotPermitted` is `hostRefused`, never a fallback to one-shot |
+| `rooms/keys/seal/0.2`, `0.3` | `roomOpen` capability; `signAsPrincipal` refused to a delegate unless the body's `author` is the delegate's own DID. 0.3 accepts `kind`, `inReplyTo`, `writtenAt`, `editedAt` and a file's `width`, `height` and `preview`, which 0.2 refuses `bodyInvalid` |
+| `rooms/keys/act/0.8`, `0.9`, `0.10`, `0.11`, `0.12`, `0.13` | `roomPresent` capability; refused to a delegate unless it names its own DID as `issuer`. 0.10 adds `vtc/rooms/memberships/list/0.2` to the community types; 0.11 adds `rooms/records/put/0.5`, `rooms/records/list/0.6` and `rooms/records/get/0.3`; 0.12 adds `rooms/watch/0.1` (`read`), its `address`, `sinceVersion` and `leaseSeconds` passed through unread; 0.13 is 0.12 with `principal` admitting a 4,096-character DID, and before 0.13 a principal longer than 2,048 characters is refused before anything is signed |
+| `rooms/keys/watch/0.1` | `roomPresent` capability + acting as `member` (`memberNotPrincipal` otherwise); refused to a delegate unless `member` is its own DID. Up to 64 rooms at one host, one outcome each; each armed with its own `rooms/watch/0.1`, presentation and `did:peer` address; bounds 64 per member, 64 per client, 256 in all |
+| `rooms/keys/watch/0.2`, `0.3` | as 0.1, and `live: true`: each room armed with `rooms/watch/0.2` live, every signal passed on, the address kept across renewals; a switch one-shot ↔ live arms a new address first and cancels the old after; the host's `liveNotPermitted` is `hostRefused`, never a fallback to one-shot. 0.3 is 0.2 with `member` and `host` admitting a 4,096-character DID |
 | `rooms/keys/list/0.2` | `roomOpen` capability; a delegate is listed nothing, and `personal` only with `includePersonal` |
 | `rooms/keys/list/0.3` | as 0.2; `includePersonal` also adds each entry's `readMarker` |
-| `rooms/keys/label/0.1` | `roomOpen` capability + acting as `member`; refused to a delegate |
-| `rooms/keys/read-marker/set/0.1` | `roomOpen` capability + acting as `member`; refused to a delegate. Forward only unless `rewind`; never audited or logged. A move sends `rooms/keys/read-marker/moved/0.1` to the member's other watching clients (coalesced, 3 s) |
-| `rooms/keys/profile/read/0.1` | `roomOpen` capability; reads at the host as the persona, presenting its `read` |
-| `rooms/keys/profile/write/0.1` | `roomOpen` capability; refused to a delegate. The persona's `write` and `curate` or `admin` (`noAuthority` before the host); clearing takes `curate` |
-| `rooms/keys/browse/0.3`, `0.4`, `0.5`, `0.6` | `roomOpen` capability; passes the host's `lastPrune` through. 0.4 lists with `rooms/records/list/0.6` (else 0.5) and passes its `RecordMetadataV3` rows through as served: `createdAt`, `bodyStoredAt`, `createdBy` (`open`, `attributed`), `kind` (`open`). 0.5 lists with list/0.7, passing `order` through, stops at `maxPages`, and answers `nextCursor` exactly when `complete` is false; `newestFirst` at a host without list/0.7 is `hostRefused`. 0.6 lists with list/0.8 (else 0.7), passing `beforeVersion` through; `beforeVersion` at a host without list/0.8 is `hostRefused`, and a listing bounded by it is never compared |
-| `rooms/keys/read/0.1`, `0.2` | `roomOpen` capability. 0.2 fetches with `rooms/records/get/0.3` (else 0.2) and passes `createdAt`, `createdBy` and `bodyStoredAt` through; `keys` reads up to 32 records, each answered on its own in `results` (`notAttempted` past 512 KiB of answers or 15 s), repairing once per batch |
-| `rooms/keys/chain/0.2` | `roomOpen` capability; applies a relayed `epochFloor` (alone or with rungs) and reports the floor held |
-| `rooms/keys/backfill/0.2` | `roomOpen` capability; fetches with `rooms/epoch/chain/0.2`, applies and reports the floor |
+| `rooms/keys/list/0.4` | as 0.3, each entry's `member` admitting a 4,096-character DID; 0.2 and 0.3 leave out an entry whose member is longer than 2,048 characters |
+| `rooms/keys/label/0.1`, `0.2` | `roomOpen` capability + acting as `member`; refused to a delegate |
+| `rooms/keys/read-marker/set/0.1`, `0.2` | `roomOpen` capability + acting as `member`; refused to a delegate. Forward only unless `rewind`; never audited or logged. A move sends `rooms/keys/read-marker/moved` to the member's other watching clients (coalesced, 3 s): 0.1 while the member fits its 2,048 characters, 0.2 otherwise |
+| `rooms/keys/profile/read/0.1`, `0.2` | `roomOpen` capability; reads at the host as the persona, presenting its `read` |
+| `rooms/keys/profile/write/0.1`, `0.2` | `roomOpen` capability; refused to a delegate unless the member it writes as (named, or the one it may act as) is its own DID. The persona's `write` and `curate` or `admin` (`noAuthority` before the host); clearing takes `curate` |
+| `rooms/keys/browse/0.3`, `0.4`, `0.5`, `0.6`, `0.7` | `roomOpen` capability; passes the host's `lastPrune` through. 0.4 lists with `rooms/records/list/0.6` (else 0.5) and passes its `RecordMetadataV3` rows through as served: `createdAt`, `bodyStoredAt`, `createdBy` (`open`, `attributed`), `kind` (`open`). 0.5 lists with list/0.7, passing `order` through, stops at `maxPages`, and answers `nextCursor` exactly when `complete` is false; `newestFirst` at a host without list/0.7 is `hostRefused`. 0.6 lists with list/0.8 (else 0.7), passing `beforeVersion` through; `beforeVersion` at a host without list/0.8 is `hostRefused`, and a listing bounded by it is never compared. 0.7 is 0.6 with its DID members admitting 4,096 characters |
+| `rooms/keys/read/0.1`, `0.2`, `0.3`, `0.4` | `roomOpen` capability. 0.2 fetches with `rooms/records/get/0.3` (else 0.2) and passes `createdAt`, `createdBy` and `bodyStoredAt` through; `keys` reads up to 32 records, each answered on its own in `results` (`notAttempted` past 512 KiB of answers or 15 s), repairing once per batch |
+| `rooms/keys/chain/0.2` | `roomOpen` capability, the member's own client only (a delegate is `permissionDenied` unless the member is its own DID); keeps rungs, raises no floor (a 0.2 `epochFloor` carries no authority), and reports the floor held |
+| `rooms/keys/chain/0.3` | as 0.2; raises the floor only on a verified `epochFloorAuthority` (the room admin's prune request) |
+| `rooms/keys/backfill/0.2`, `0.3` | `roomOpen` capability; fetches with `rooms/epoch/chain/0.3` (0.2 at a host without it), raises the floor only on a verified authority, and reports the floor held |
 | `rooms/keys/present/0.2` | `roomPresent` capability + acting in the persona's context |
-| `rooms/changed/0.1` | none — a host's one-way signal to a watch's address, from a sender with no ACL entry. At a `rooms/keys/watch` address, passed on once as `rooms/keys/changed/0.1` when the transport proved the watch's host and it names the watch's room; anything else, and anything at the VTA's own DID, dropped and answered with nothing |
+| `rooms/changed/0.1` | none — a host's one-way signal to a watch's address, from a sender with no ACL entry. At a `rooms/keys/watch` address, passed on once as `rooms/keys/changed` (0.1 while its member and host fit 2,048 characters, else 0.2) when the transport proved the watch's host and it names the watch's room; anything else, and anything at the VTA's own DID, dropped and answered with nothing |
 
 **Owner tasks** (`https://trusttasks.org/spec/rooms/owner/…`), served by
 `vta-service` — the room's own key, used without it leaving the VTA. The family
@@ -2531,12 +2844,23 @@ hosts as the owner:
 | `rooms/owner/issue-membership/0.1` | a VMC — the room's statement that a DID is a member | same |
 | `rooms/owner/issue-authority/0.2` | a VAC chain root; `validUntil` required | same |
 | `rooms/owner/register/0.2` | nothing — asks this VTA to call `rooms/create` on a host, signing **as the owner** (your persona: a DID it holds the key for, in a context you act in), not as the room or the agent; 0.2 reports the room's revocation list there (`inForce` / `pending` / `refused`) | same, plus a resolver |
-| `rooms/owner/group/create/0.1` | founds the room's MLS group with the owner's persona as its only leaf; never over an existing one (`alreadyExists`) | `credentialWrite` + control of the room's key (`noSigningKey`), checked without signing |
-| `rooms/owner/group/add/0.3` | admits a member's KeyPackage, advancing the room at its host first, and returns the Welcome (§6) | `credentialWrite` + the room's group on this VTA (`noGroup`) + an `admin` grant naming a persona you act as (`noAuthority`), presented at the host |
-| `rooms/owner/group/remove/0.4` | on `attributed`, withdraws the member's credentials at the host, then drops their leaf, host first; on `private`, the leaf alone (`withdrawn: false`). 0.3 is not served | same as `add`, plus control of the room's key when `signingKeyId` names one |
-| `rooms/owner/group/renew/0.2` | renews a sealed room with a commit that changes no membership, host first (§10.1) | same as `add` |
-| `rooms/owner/revoke/0.1` | the room's next revocation list, signed as the room, kept, and delivered to every host named (§6) | `credentialWrite` + control of the room's key + an `admin` grant naming a persona you act as |
-| `rooms/owner/anchor/0.1` | publishes the room's epoch authenticator and head as a `RoomEpochAnchor` entry in its witnessed `did:webvh` log (§10.1); a room DID with no witnesses is refused | `credentialWrite` + the owner persona's `read`, presented at the host + the room's DID managed by this VTA in a context you act in |
+| `rooms/owner/group/create/0.1`, `0.2` | founds the room's MLS group with the owner's persona as its only leaf; never over an existing one (`alreadyExists`) | `credentialWrite` + control of the room's key (`noSigningKey`), checked without signing |
+| `rooms/owner/group/add/0.3`, `0.4` | admits a member's KeyPackage, advancing the room at its host first, and returns the Welcome (§6) | `credentialWrite` + the room's group on this VTA (`noGroup`) + an `admin` grant naming a persona you act as (`noAuthority`), presented at the host |
+| `rooms/owner/group/remove/0.4`, `0.5` | on `attributed`, withdraws the member's credentials at the host, then drops their leaf, host first; on `private`, the leaf alone (`withdrawn: false`). 0.3 is not served | same as `add`, plus control of the room's key when `signingKeyId` names one |
+| `rooms/owner/group/renew/0.2`, `0.3` | renews a sealed room with a commit that changes no membership, host first (§10.1) | same as `add` |
+| `rooms/owner/revoke/0.1`, `0.2` | the room's next revocation list, signed as the room, kept, and delivered to every host named (§6) | `credentialWrite` + control of the room's key + an `admin` grant naming a persona you act as |
+| `rooms/owner/anchor/0.1` | publishes the room's epoch authenticator and head as a `RoomEpochAnchor` entry in its witnessed `did:webvh` log (§10.1); a room DID with no witnesses is refused, which today is every room | `credentialWrite` + the owner persona's `read`, presented at the host + the room's DID managed by this VTA in a context you act in |
+
+**Post-quantum member DIDs** (trust-tasks-tf #1552). The versions above whose
+number rose last — `keys/{act/0.13, browse/0.7, changed/0.2, label/0.2, list/0.4,
+profile/{read,write}/0.2, read/0.4, read-marker/{set,moved}/0.2, watch/0.3}` and
+`owner/{group/{create/0.2, add/0.4, remove/0.5, renew/0.3}, revoke/0.2}` — are their
+predecessors with every DID member admitting 4,096 characters rather than 2,048, so an
+ML-DSA-65 or -87 `did:key` (up to 3,552) can be a member, host, principal or subject.
+Both versions are served by the same handler; the older one is held to its own bounds —
+a request by the schema check, a member the VTA resolves or lists by
+`trust_tasks::room_did_bound` — and is never answered with a DID it cannot carry. The
+SDK asks the newer version first and the older of a VTA that does not serve it.
 
 **Constants**
 

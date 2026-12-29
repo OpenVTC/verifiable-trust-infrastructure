@@ -42,10 +42,10 @@
 //! `CONSUMED_INVITATIONS`: a claim that did not survive a restore would let a
 //! restored community admit the duplicate it had already refused.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use uuid::Uuid;
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
@@ -68,7 +68,8 @@ const DOMAIN_TAG: &[u8] = b"vtc-personhood-pseudonym/v1\0";
 pub struct PseudonymClaim {
     /// The member this pseudonym is bound to.
     pub member_did: String,
-    pub claimed_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub claimed_at: SystemTime,
     /// The `vetted/1` statement the community issued when it bound this
     /// pseudonym itself ([`claim_for_statement`]): the row
     /// `vtc/endorsements/revoke/0.1` withdraws, which releases the binding.
@@ -188,7 +189,7 @@ pub async fn claim_all(
                 k.clone(),
                 &PseudonymClaim {
                     member_did: member_did.to_string(),
-                    claimed_at: Utc::now(),
+                    claimed_at: SystemTime::now(),
                     endorsement_id: None,
                 },
             )?;
@@ -260,7 +261,7 @@ pub async fn claim_for_statement(
             k.clone(),
             &PseudonymClaim {
                 member_did: member_did.to_string(),
-                claimed_at: Utc::now(),
+                claimed_at: SystemTime::now(),
                 endorsement_id: Some(endorsement_id),
             },
         )?;

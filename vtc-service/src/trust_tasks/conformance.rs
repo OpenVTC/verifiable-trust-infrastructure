@@ -118,7 +118,6 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::DateTime;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -378,9 +377,7 @@ fn base_disclosure() -> Value {
 /// with one relay decision.
 fn sample_received_notification() -> serde_json::Value {
     use crate::notifications::inbox::{ReceivedNotification, RelayDecision, Selection};
-    let at = DateTime::parse_from_rfc3339("2027-03-01T09:00:02Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let at = vti_rooms::clock::parse_rfc3339("2027-03-01T09:00:02Z").unwrap();
     let rec = ReceivedNotification {
         record_id: "rn-4Tq8Zr2Lw9Ks6Pm1".into(),
         originator: "did:web:community.example".into(),
@@ -425,9 +422,7 @@ fn sample_received_notification() -> serde_json::Value {
 /// `vtc/_shared/0.7` `NetworkMembership` — with its admins group registered.
 fn sample_network_membership() -> serde_json::Value {
     use crate::networks::{Membership, RegisteredGroup, State};
-    let at = DateTime::parse_from_rfc3339("2026-11-03T10:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let at = vti_rooms::clock::parse_rfc3339("2026-11-03T10:00:00Z").unwrap();
     let cred = |issuer: &str, subject: &str| {
         json!({
             "type": ["VerifiableCredential", "DTGCredential", "StatementCredential"],
@@ -468,9 +463,7 @@ fn sample_binding() -> crate::groups::bindings::Binding {
         group_id: "grp_W5k2N8xRb3Qz7TpLAAAAAA".into(),
         binding: json!({ "kind": "room", "roomId": "did:key:z6MkRoom", "actions": ["read"], "validFor": "P30D" }),
         state: "active".into(),
-        created_at: chrono::DateTime::parse_from_rfc3339("2026-10-20T09:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc),
+        created_at: vti_rooms::clock::parse_rfc3339("2026-10-20T09:00:00Z").unwrap(),
         created_by: "did:example:administrator".into(),
         reason: "The working group's room.".into(),
         delegated_by: None,
@@ -483,9 +476,9 @@ fn admin_note() -> crate::directory::notes::Note {
         note_id: "note_Q2xhcmFRMmxoY21GUk1t".into(),
         entry_id: DIRECTORY_ENTRY.into(),
         author: "did:example:administrator".into(),
-        created_at: "2026-10-19T09:00:00Z".parse().unwrap(),
+        created_at: affinidi_time::parse_rfc3339("2026-10-19T09:00:00Z").unwrap(),
         text: Some("Spoke at the June meetup.".into()),
-        follow_up: Some(chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()),
+        follow_up: Some(jiff::civil::date(2026, 11, 1)),
         redacts: None,
         redacted_by: None,
     }
@@ -567,7 +560,7 @@ fn directory_card() -> Value {
         DID,
         &crate::directory::model::Settings::default(),
         Some("Carol"),
-        chrono::Utc::now(),
+        std::time::SystemTime::now(),
     );
     c.entry_id = DIRECTORY_ENTRY.into();
     c.visibility.insert(
@@ -872,6 +865,7 @@ fn role_set_entry() -> crate::acl::VtcAclEntry {
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     }
 }
@@ -912,7 +906,7 @@ fn community_profile() -> Value {
     p.contact_email = Some("ops@community.example".into());
     p.language = "en".into();
     p.relationship_identifier_default = "pairwise".into();
-    p.created_at = TS.parse().expect("fixture timestamp");
+    p.created_at = affinidi_time::parse_rfc3339(TS).expect("fixture timestamp");
     p.extensions = json!({ "tier": "gold" });
     serde_json::to_value(p).expect("CommunityProfile serialises")
 }
@@ -1005,7 +999,7 @@ fn endorsement() -> Value {
     serde_json::to_value(endorsement_row(
         crate::endorsements::ops::CredentialReference {
             credential_id: VEC_ID.into(),
-            issued_at: Some(TS.parse().expect("fixture timestamp")),
+            issued_at: Some(affinidi_time::parse_rfc3339(TS).expect("fixture timestamp")),
             expires_at: None,
         },
     ))
@@ -1065,7 +1059,7 @@ fn schema_entry() -> Value {
         credential_schema: Some(json!({ "type": "object" })),
         kind: crate::schemas::SchemaKind::Accepts,
         description: Some("Membership evidence".into()),
-        created_at: TS.parse().expect("fixture timestamp"),
+        created_at: affinidi_time::parse_rfc3339(TS).expect("fixture timestamp"),
         created_by_did: OTHER_DID.into(),
     })
 }
@@ -1091,7 +1085,7 @@ fn accepts_criterion() -> Value {
     c.query = Some(dcql_query());
     c.credential_issuers = Some(crate::schemas::accepts::CredentialIssuers::Recognised);
     c.description = Some("A membership credential".into());
-    c.created_at = TS.parse().expect("fixture timestamp");
+    c.created_at = affinidi_time::parse_rfc3339(TS).expect("fixture timestamp");
     c.to_wire()
 }
 
@@ -1101,7 +1095,7 @@ fn auto_grant_status() -> Value {
         sweep_minutes: 60,
         validity_seconds: 31_536_000,
         last_sweep: Some(vta_sdk::protocols::vetting::AutoGrantSweep {
-            ran_at: TS.parse().expect("fixture timestamp"),
+            ran_at: affinidi_time::parse_rfc3339(TS).expect("fixture timestamp"),
             granted: 2,
             revoked: 0,
             errors: 0,
@@ -1756,6 +1750,90 @@ fn table() -> Vec<Conformance> {
                 "changedAt": "2026-11-03T10:00:00Z", "changedBy": "did:key:z6MkAdmin",
             })) })
         ),
+        // ─── removal under the community's stated minimum (VTI-APV-025) ───
+        checked!(
+            s::rooms::community::list::v0_5::Payload,
+            s::rooms::community::list::v0_5::Response,
+            json!({ "limit": 10, "states": ["removalScheduled"] }),
+            json!({ "items": [sample_community_room_v3(json!({
+                "state": "removalScheduled", "access": "noAccess",
+                "changedAt": "2026-11-02T10:00:02Z", "changedBy": "did:key:z6MkAdmin",
+                "purgeAt": "2026-11-09T10:00:02Z",
+                "removal": {
+                    "requestedAt": "2026-11-02T10:00:02Z", "requestedBy": "did:key:z6MkAdmin",
+                    "minimumGraceDays": 7, "minimumPurgeAt": "2026-11-09T10:00:02Z",
+                    "expediteActionId": "act-3f2a9c41d0b74e2a9c6f1b8e5d3a7c20", "requestedPurgeAt": "2026-11-02T10:00:02Z",
+                    "noticeActionId": "act-9e1b77c2a4f04d1e8b3c6a9f2d5e7b10",
+                },
+            }))] })
+        ),
+        checked!(
+            s::rooms::community::get::v0_7::Payload,
+            s::rooms::community::get::v0_7::Response,
+            json!({ "roomId": "did:key:z6MkRoom" }),
+            json!({
+                "room": sample_community_room_v3(json!({
+                    "state": "removed", "changedAt": "2026-11-02T10:00:02Z",
+                    "changedBy": "did:key:z6MkAdmin", "purgeAt": "2026-11-02T10:00:02Z",
+                    "removedAt": "2026-11-02T10:01:00Z",
+                    "removal": {
+                        "requestedAt": "2026-11-02T09:00:00Z", "requestedBy": "did:key:z6MkAdmin",
+                        "minimumGraceDays": 7, "minimumPurgeAt": "2026-11-09T09:00:00Z",
+                        "expedited": true, "expeditedUnder": "agreement",
+                    },
+                    "retirement": { "state": "refused", "attempts": 1,
+                        "nextAttemptAt": "2026-11-03T10:01:00Z",
+                        "lastError": "the community's VTA refused: noAuthority",
+                        "refusal": { "code": "noAuthority", "message": "the authority lapsed" } },
+                })),
+                "signalDelay": "randomised",
+            })
+        ),
+        checked!(
+            s::rooms::community::remove::v0_2::Payload,
+            s::rooms::community::remove::v0_2::Response,
+            json!({ "roomId": "did:key:z6MkRoom", "graceDays": 0, "reason": "unlawful content" }),
+            json!({ "room": sample_community_room_v3(json!({
+                "state": "purging", "changedAt": "2026-11-02T10:00:02Z",
+                "changedBy": "did:key:z6MkAdmin", "purgeAt": "2026-11-02T10:00:02Z",
+                "purge": { "attempts": 0 },
+                "removal": {
+                    "requestedAt": "2026-11-02T10:00:02Z", "requestedBy": "did:key:z6MkAdmin",
+                    "minimumGraceDays": 0, "minimumPurgeAt": "2026-11-02T10:00:02Z",
+                },
+                "retirement": { "state": "retired", "retiredAt": "2026-11-02T10:00:03Z",
+                    "deactivated": true, "published": true },
+            })) })
+        ),
+        checked!(
+            s::rooms::community::removal::cancel::v0_2::Payload,
+            s::rooms::community::removal::cancel::v0_2::Response,
+            json!({ "roomId": "did:key:z6MkRoom", "reason": "removed by mistake" }),
+            json!({ "room": sample_community_room_v3(json!({
+                "state": "archived", "access": "noAccess",
+                "changedAt": "2026-11-03T10:00:00Z", "changedBy": "did:key:z6MkAdmin",
+            })) })
+        ),
+        checked!(
+            s::rooms::community::removal::settings::show::v0_1::Payload,
+            s::rooms::community::removal::settings::show::v0_1::Response,
+            json!({}),
+            json!({
+                "settings": { "minimumGraceDays": 7, "defaultGraceDays": 30,
+                    "pendingMinimum": { "minimumGraceDays": 0,
+                        "effectiveAt": "2026-11-09T10:00:00Z",
+                        "requestedBy": "did:key:z6MkAdmin" },
+                    "updatedAt": "2026-11-02T10:00:00Z", "updatedBy": "did:key:z6MkAdmin" },
+                "singleAdministratorMode": true,
+            })
+        ),
+        checked!(
+            s::rooms::community::removal::settings::update::v0_1::Payload,
+            s::rooms::community::removal::settings::update::v0_1::Response,
+            json!({ "minimumGraceDays": 14, "defaultGraceDays": 30, "reason": "more care" }),
+            json!({ "settings": { "minimumGraceDays": 14, "defaultGraceDays": 30,
+                "updatedAt": "2026-11-02T10:00:00Z", "updatedBy": "did:key:z6MkAdmin" } })
+        ),
         checked!(
             s::rooms::community::members::list::v0_2::Payload,
             s::rooms::community::members::list::v0_2::Response,
@@ -1892,6 +1970,46 @@ fn table() -> Vec<Conformance> {
                 "communityDid": "did:webs:vtc.example.com:EAbcAid",
                 "verificationMethod": "did:webs:vtc.example.com:EAbcAid#DKey",
                 "recipientKey": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            })
+        ),
+        checked!(
+            s::storage::credentials::recipient::v0_2::Payload,
+            s::storage::credentials::recipient::v0_2::Response,
+            json!({}),
+            json!({
+                "communityDid": "did:webs:vtc.example.com:EAbcAid",
+                "verificationMethod": "did:webs:vtc.example.com:EAbcAid#DKey",
+                "recipientKey": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                // The X-Wing encapsulation key the handler derives from the
+                // community's signing seed (1216 bytes, 1622 characters).
+                "kemKey": vta_sdk::sealed_transfer::derive_xwing_keypair(&[9u8; 32]).1.to_wire(),
+            })
+        ),
+        checked!(
+            s::storage::credentials::recipient::v0_3::Payload,
+            s::storage::credentials::recipient::v0_3::Response,
+            json!({}),
+            json!({
+                "communityDid": "did:webs:vtc.example.com:EAbcAid",
+                // Past 0.2's 1,200 characters: 0.3 carries a DID URL up to
+                // 8,192 (trust-tasks-tf #1541).
+                "verificationMethod": format!("did:webs:vtc.example.com:EAbcAid#{}", "D".repeat(2_000)),
+                "recipientKey": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                "kemKey": vta_sdk::sealed_transfer::derive_xwing_keypair(&[9u8; 32]).1.to_wire(),
+            })
+        ),
+        checked!(
+            s::storage::credentials::recipient::v0_4::Payload,
+            s::storage::credentials::recipient::v0_4::Response,
+            json!({}),
+            json!({
+                "communityDid": "did:webs:vtc.example.com:EAbcAid",
+                "verificationMethod": "did:webs:vtc.example.com:EAbcAid#DKey",
+                "recipientKey": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                "kemKey": vta_sdk::sealed_transfer::derive_xwing_keypair(&[9u8; 32]).1.to_wire(),
+                // 0.4: the ML-KEM-1024 key the handler derives from the same seed
+                // (1568 bytes, 2091 characters).
+                "mlKem1024Key": vta_sdk::sealed_transfer::derive_mlkem1024_keypair(&[9u8; 32]).1.to_wire(),
             })
         ),
         checked!(
@@ -2295,8 +2413,8 @@ fn table() -> Vec<Conformance> {
             serde_json::to_value(crate::endorsements::ops::IssueResponse {
                 endorsement: endorsement_row(crate::endorsements::ops::CredentialReference {
                     credential_id: VEC_ID.into(),
-                    issued_at: Some(TS.parse().expect("fixture timestamp")),
-                    expires_at: Some(TS.parse().expect("fixture timestamp")),
+                    issued_at: Some(affinidi_time::parse_rfc3339(TS).expect("fixture timestamp")),
+                    expires_at: Some(affinidi_time::parse_rfc3339(TS).expect("fixture timestamp")),
                 }),
                 credential: credential(),
             })
@@ -2612,9 +2730,7 @@ fn table() -> Vec<Conformance> {
                 code: Some(jr::ADMIN_REJECT_CODE.into()),
                 reason: Some("insufficient evidence".into()),
                 decided_at: Some(
-                    chrono::DateTime::parse_from_rfc3339(TS)
-                        .expect("fixture ts")
-                        .with_timezone(&chrono::Utc),
+                    vti_rooms::clock::parse_rfc3339(TS).expect("fixture ts"),
                 ),
                 credentials_delivered: None,
                 credential_resend: None,
@@ -3051,8 +3167,7 @@ fn table() -> Vec<Conformance> {
                     path: "index.html".into(),
                     size: 2048,
                     etag: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
-                    updated_at: DateTime::from_timestamp(1_755_946_800, 0)
-                        .expect("fixture timestamp"),
+                    updated_at: crate::clock::from_unix_secs(1_755_946_800).expect("fixture timestamp"),
                 }],
                 next_cursor: Some("styles/main.css".into()),
             })
@@ -3074,7 +3189,7 @@ fn table() -> Vec<Conformance> {
                 generations: vec![crate::website::ops::generations::GenerationRow {
                     generation: "1".into(),
                     current: false,
-                    deployed_at: TS.parse().expect("fixture timestamp"),
+                    deployed_at: affinidi_time::parse_rfc3339(TS).expect("fixture timestamp"),
                     size_bytes: 1_048_576,
                 }],
             })
@@ -3208,7 +3323,7 @@ fn table() -> Vec<Conformance> {
                             }))
                             .expect("vetting requirements"),
                         ),
-                        created_at: chrono::Utc::now(),
+                        created_at: std::time::SystemTime::now(),
                         created_by_did: DID.into(),
                     }],
                     Some(
@@ -3334,10 +3449,22 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r#"{"board": {"boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "title": "Trust Week Unconference", "description": "Propose a session for Friday. The sessions with the most support fill the twelve slots.", "status": "open", "audience": {"kind": "members"}, "proposals": {"opensAt": "2026-11-02T00:00:00Z", "closesAt": "2026-11-10T00:00:00Z"}, "voting": {"opensAt": "2026-11-09T00:00:00Z", "closesAt": "2026-11-12T09:00:00Z"}, "topics": ["Identity", "Governance", "Voting"], "formats": ["Discussion", "Talk", "Workshop", "Demo"], "maxIdeasPerMember": 3, "selectionRule": "The twelve sessions the most members would attend.", "timetable": [{"slotId": "a-0900", "label": "Room A", "startsAt": "2026-11-13T01:00:00Z", "endsAt": "2026-11-13T02:00:00Z"}], "template": {"questions": [{"key": "attend", "type": "choice", "text": "Would you attend this session?", "options": [{"key": "yes", "label": "Yes, I'd attend"}, {"key": "no", "label": "Not for me"}], "minSelections": 1, "maxSelections": 1, "optional": false}], "secrecy": "open", "revote": "replace", "board": {"visibility": "public", "auditors": []}, "ballotBox": "did:example:ballot-box", "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "createdAt": "2026-11-01T03:00:00Z", "facilitator": true, "ideaCounts": {}}}"#).unwrap()
         ),
         checked!(
+            s::boards::create::v0_2::Payload,
+            s::boards::create::v0_2::Response,
+            serde_json::from_str::<Value>(r#"{"title": "Trust Week Unconference", "description": "Propose a session for Friday. The sessions with the most support fill the twelve slots.", "audience": {"kind": "event", "eventId": "evt_TrustWeek2026Nov01"}, "proposals": {"opensAt": "2026-11-02T00:00:00Z", "closesAt": "2026-11-10T00:00:00Z"}, "voting": {"opensAt": "2026-11-09T00:00:00Z", "closesAt": "2026-11-12T09:00:00Z"}, "topics": ["Identity", "Governance", "Voting"], "formats": ["Discussion", "Talk", "Workshop", "Demo"], "maxIdeasPerMember": 3, "selectionRule": "The twelve sessions the most members would attend.", "timetable": [{"slotId": "a-0900", "label": "Room A", "startsAt": "2026-11-13T01:00:00Z", "endsAt": "2026-11-13T02:00:00Z"}], "template": {"questions": [{"key": "attend", "type": "choice", "text": "Would you attend this session?", "options": [{"key": "yes", "label": "Yes, I'd attend"}, {"key": "no", "label": "Not for me"}], "minSelections": 1, "maxSelections": 1, "optional": false}], "secrecy": "open", "revote": "replace", "board": {"visibility": "public", "auditors": []}, "ballotBox": "did:example:ballot-box", "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}}"#).unwrap(),
+            serde_json::from_str::<Value>(r#"{"board": {"boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "title": "Trust Week Unconference", "description": "Propose a session for Friday. The sessions with the most support fill the twelve slots.", "status": "open", "audience": {"kind": "event", "eventId": "evt_TrustWeek2026Nov01"}, "proposals": {"opensAt": "2026-11-02T00:00:00Z", "closesAt": "2026-11-10T00:00:00Z"}, "voting": {"opensAt": "2026-11-09T00:00:00Z", "closesAt": "2026-11-12T09:00:00Z"}, "topics": ["Identity", "Governance", "Voting"], "formats": ["Discussion", "Talk", "Workshop", "Demo"], "maxIdeasPerMember": 3, "selectionRule": "The twelve sessions the most members would attend.", "timetable": [{"slotId": "a-0900", "label": "Room A", "startsAt": "2026-11-13T01:00:00Z", "endsAt": "2026-11-13T02:00:00Z"}], "template": {"questions": [{"key": "attend", "type": "choice", "text": "Would you attend this session?", "options": [{"key": "yes", "label": "Yes, I'd attend"}, {"key": "no", "label": "Not for me"}], "minSelections": 1, "maxSelections": 1, "optional": false}], "secrecy": "open", "revote": "replace", "board": {"visibility": "public", "auditors": []}, "ballotBox": "did:example:ballot-box", "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "createdAt": "2026-11-01T03:00:00Z", "facilitator": true, "ideaCounts": {}}}"#).unwrap()
+        ),
+        checked!(
             s::boards::update::v0_1::Payload,
             s::boards::update::v0_1::Response,
             serde_json::from_str::<Value>(r#"{"boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "status": "closed"}"#).unwrap(),
             serde_json::from_str::<Value>(r#"{"board": {"boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "title": "Trust Week Unconference", "description": "Propose a session for Friday. The sessions with the most support fill the twelve slots.", "status": "closed", "audience": {"kind": "members"}, "proposals": {"opensAt": "2026-11-02T00:00:00Z", "closesAt": "2026-11-10T00:00:00Z"}, "voting": {"opensAt": "2026-11-09T00:00:00Z", "closesAt": "2026-11-12T09:00:00Z"}, "topics": ["Identity", "Governance", "Voting"], "formats": ["Discussion", "Talk", "Workshop", "Demo"], "maxIdeasPerMember": 3, "selectionRule": "The twelve sessions the most members would attend.", "timetable": [{"slotId": "a-0900", "label": "Room A", "startsAt": "2026-11-13T01:00:00Z", "endsAt": "2026-11-13T02:00:00Z"}], "template": {"questions": [{"key": "attend", "type": "choice", "text": "Would you attend this session?", "options": [{"key": "yes", "label": "Yes, I'd attend"}, {"key": "no", "label": "Not for me"}], "minSelections": 1, "maxSelections": 1, "optional": false}], "secrecy": "open", "revote": "replace", "board": {"visibility": "public", "auditors": []}, "ballotBox": "did:example:ballot-box", "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "createdAt": "2026-11-01T03:00:00Z", "facilitator": true, "ideaCounts": {"proposed": 2, "open": 4, "selected": 0, "notSelected": 0, "declined": 0, "merged": 0, "withdrawn": 0}}}"#).unwrap()
+        ),
+        checked!(
+            s::boards::update::v0_2::Payload,
+            s::boards::update::v0_2::Response,
+            serde_json::from_str::<Value>(r#"{"boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "status": "closed"}"#).unwrap(),
+            serde_json::from_str::<Value>(r#"{"board": {"boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "title": "Trust Week Unconference", "description": "Propose a session for Friday. The sessions with the most support fill the twelve slots.", "status": "closed", "audience": {"kind": "event", "eventId": "evt_TrustWeek2026Nov01"}, "proposals": {"opensAt": "2026-11-02T00:00:00Z", "closesAt": "2026-11-10T00:00:00Z"}, "voting": {"opensAt": "2026-11-09T00:00:00Z", "closesAt": "2026-11-12T09:00:00Z"}, "topics": ["Identity", "Governance", "Voting"], "formats": ["Discussion", "Talk", "Workshop", "Demo"], "maxIdeasPerMember": 3, "selectionRule": "The twelve sessions the most members would attend.", "timetable": [{"slotId": "a-0900", "label": "Room A", "startsAt": "2026-11-13T01:00:00Z", "endsAt": "2026-11-13T02:00:00Z"}], "template": {"questions": [{"key": "attend", "type": "choice", "text": "Would you attend this session?", "options": [{"key": "yes", "label": "Yes, I'd attend"}, {"key": "no", "label": "Not for me"}], "minSelections": 1, "maxSelections": 1, "optional": false}], "secrecy": "open", "revote": "replace", "board": {"visibility": "public", "auditors": []}, "ballotBox": "did:example:ballot-box", "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "createdAt": "2026-11-01T03:00:00Z", "facilitator": true, "ideaCounts": {"proposed": 2, "open": 4, "selected": 0, "notSelected": 0, "declined": 0, "merged": 0, "withdrawn": 0}}}"#).unwrap()
         ),
         #[cfg(feature = "voting")]
         checked!(
@@ -3432,8 +3559,8 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "hosts": ["dir_PriyaNatarajan000"]}"##).unwrap()
         ),
         checked!(
-            s::events::list::v0_4::Payload,
-            s::events::list::v0_4::Response,
+            s::events::list::v0_5::Payload,
+            s::events::list::v0_5::Response,
             serde_json::from_str::<Value>(r##"{"from": "2026-11-30T00:00:00Z", "to": "2027-01-01T00:00:00Z", "limit": 50}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"items": [{"event": {"eventId": "evt_S0lderIntroNov2026", "calendarId": "cal_ElectronicsCal00001", "kind": "event", "status": "published", "title": "Intro to Soldering", "description": "Learn to solder through-hole parts and build a blinking LED badge to take home. Suitable for complete beginners.", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "placeSummary": "Riverside, near the station", "audience": {"scope": "groups", "groups": ["grp_ElectronicsGrp00001"]}, "registration": {"mode": "approval", "capacity": 12, "waitlist": true, "plusOnes": 1, "questions": [{"questionId": "dietary", "label": "Any dietary needs?", "kind": "text"}, {"questionId": "experience", "label": "Have you soldered before?", "kind": "choice", "choices": ["Never", "A little", "Often"], "required": true}]}, "roster": "hidden", "showCount": true, "countThreshold": 5, "listed": true, "accessibility": {"stepFree": true, "quietSpace": true}, "suggestedReminderMinutes": [1440, 60], "hosts": ["dir_Pr1yaNatarajan00"], "goingCount": {"exact": 9}, "full": false, "sequence": 0, "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-20T09:30:01Z", "publishedAt": "2026-11-20T09:30:01Z"}, "myStatus": "going"}]}"##).unwrap()
         ),
@@ -3468,8 +3595,8 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"decision": "approve", "registration": {"registrationId": "reg_Kf3nP8qLs2Vx7Bd1", "eventId": "evt_IntroSoldering2611", "entryId": "dir_AdaLovelace000000", "status": "going", "guests": 1, "answers": {"dietary": "Vegetarian", "step-free": true}, "codeOfConductAcknowledged": "3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b", "roster": "hidden", "eventSequence": 1, "createdAt": "2026-11-20T19:02:11Z", "updatedAt": "2026-11-21T08:05:01Z"}, "event": {"eventId": "evt_IntroSoldering2611", "title": "Intro to Soldering", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "status": "published", "sequence": 1}}"##).unwrap()
         ),
         checked!(
-            s::events::registrations::list::v0_3::Payload,
-            s::events::registrations::list::v0_3::Response,
+            s::events::registrations::list::v0_4::Payload,
+            s::events::registrations::list::v0_4::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "statuses": ["pending"]}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "view": "host", "registrations": [{"registrationId": "reg_Kf3nP8qLs2Vx7Bd1", "eventId": "evt_IntroSoldering2611", "entryId": "dir_AdaLovelace000000", "status": "pending", "guests": 1, "answers": {"dietary": "Vegetarian", "step-free": true}, "codeOfConductAcknowledged": "3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b", "roster": "hidden", "eventSequence": 1, "createdAt": "2026-11-20T19:02:11Z", "updatedAt": "2026-11-20T19:02:11Z"}]}"##).unwrap()
         ),
@@ -3534,6 +3661,18 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z", "credential": {"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiableCredential", "EventTicket"], "issuer": "did:example:event", "validFrom": "2026-11-28T10:00:00Z", "validUntil": "2026-11-30T20:00:00Z", "credentialSubject": {"id": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "event": "evt_Sd8Kq2Lm4Rt8Vx1Z"}}, "validUntil": "2026-11-30T20:00:00Z"}"##).unwrap()
         ),
         checked!(
+            s::events::checkin::ticket_session::start::v0_1::Payload,
+            s::events::checkin::ticket_session::start::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z", "clientIdPrefix": "decentralized_identifier"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"sessionId": "Qm7Lk2Tn9Bv4Xs1Hr8Wp3Zd6", "eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z", "walletUri": "swiyu-verify://?client_id=decentralized_identifier%3Adid%3Aexample%3Averifier&request_uri=https%3A%2F%2Fvtc.example%2Fv1%2Foid4vp%2Frequest%2FQm7Lk2Tn9Bv4Xs1Hr8Wp3Zd6", "clientId": "decentralized_identifier:did:example:verifier", "expiresAt": "2026-11-30T18:30:01Z"}"##).unwrap()
+        ),
+        checked!(
+            s::events::checkin::ticket_session::status::v0_1::Payload,
+            s::events::checkin::ticket_session::status::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "Qm7Lk2Tn9Bv4Xs1Hr8Wp3Zd6"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"sessionId": "Qm7Lk2Tn9Bv4Xs1Hr8Wp3Zd6", "eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z", "state": "admitted", "checkIn": {"registrationId": "reg_Hk3Wq9Ls2Dn6Hy4B", "entryId": "dir_Pr1yaNatarajan00", "registrantKind": "member", "method": "ticket", "checkedInAt": "2026-11-30T18:25:31Z", "counts": true}}"##).unwrap()
+        ),
+        checked!(
             s::events::report::v0_1::Payload,
             s::events::report::v0_1::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_FreeLaserCutting001", "reason": "misleading", "note": "Listed as a free workshop; the description asks people to pay a third party to book."}"##).unwrap(),
@@ -3594,6 +3733,348 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"items": [{"scope": "calendar", "calendarId": "cal_ElectronicsGroup00", "createdAt": "2026-11-20T10:00:01Z"}]}"##).unwrap()
         ),
         checked!(
+            s::events::attachments::add::v0_1::Payload,
+            s::events::attachments::add::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "kind": "material", "material": {"name": "Kit list", "url": "https://riverside-makers.example/files/kit-list.pdf"}}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"attachment": {"attachmentId": "att_KitListSoldering01", "eventId": "evt_IntroSoldering2611", "kind": "material", "material": {"name": "Kit list", "url": "https://riverside-makers.example/files/kit-list.pdf"}, "attachedAt": "2026-11-18T10:00:01Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::attachments::list::v0_1::Payload,
+            s::events::attachments::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "items": [{"attachmentId": "att_SolderingRoom00001", "eventId": "evt_IntroSoldering2611", "kind": "room", "roomId": "did:webvh:QmRoom:rooms.example:soldering", "admits": "going", "attachedAt": "2026-11-18T10:00:01Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::events::attachments::remove::v0_1::Payload,
+            s::events::attachments::remove::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"attachmentId": "att_KitListSoldering01", "reason": "Superseded."}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"attachmentId": "att_KitListSoldering01", "eventId": "evt_IntroSoldering2611"}"##).unwrap()
+        ),
+        checked!(
+            s::events::attachments::enter::v0_1::Payload,
+            s::events::attachments::enter::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_SupportCircleNov26", "attachmentId": "att_CircleOptInRoom001", "disclosureDigest": "n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"attachment": {"attachmentId": "att_CircleOptInRoom001", "eventId": "evt_SupportCircleNov26", "kind": "optInRoom", "roomId": "did:webvh:QmRoom:rooms.example:circle", "disclosure": "Those in this room see each other.", "attachedAt": "2026-11-18T10:00:01Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::attachments::leave::v0_1::Payload,
+            s::events::attachments::leave::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_SupportCircleNov26", "attachmentId": "att_CircleOptInRoom001"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"attachmentId": "att_CircleOptInRoom001", "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::sessions::create::v0_1::Payload,
+            s::events::sessions::create::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "placeSummary": "Room B", "capacity": 20, "attachmentIds": ["att_SummitWorkshopRoom01"]}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z", "placeSummary": "Room B", "attachmentIds": ["att_SummitWorkshopRoom01"], "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 0}}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::sessions::update::v0_1::Payload,
+            s::events::sessions::update::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "ses_KeynoteOpeningTalk01", "startsAfterMinutes": 45}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"session": {"sessionId": "ses_KeynoteOpeningTalk01", "eventId": "evt_SummitDecember2026Day1", "title": "Opening keynote: keeping our own calendars", "track": "Main stage", "startsAfterMinutes": 45, "durationMinutes": 45, "startsAt": "2026-12-12T09:45:00Z", "endsAt": "2026-12-12T10:30:00Z", "placeSummary": "Main hall", "resourceBookingId": "rbk_MainHallSummitBooking1", "status": "scheduled", "speakers": [{"speakerId": "spk_AdaKeynoteSpeaker01", "sessionId": "ses_KeynoteOpeningTalk01", "eventId": "evt_SummitDecember2026Day1", "identifier": "did:example:ada-persona", "state": "accepted", "displayName": "Ada", "invitedAt": "2026-11-20T10:00:00Z", "acceptedAt": "2026-11-21T08:00:00Z"}], "createdAt": "2026-11-20T09:00:00Z", "updatedAt": "2026-11-25T10:00:00Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::sessions::remove::v0_1::Payload,
+            s::events::sessions::remove::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "ses_RustWorkshopRoomB001"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"deleted": false, "session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z", "placeSummary": "Room B", "attachmentIds": ["att_SummitWorkshopRoom01"], "status": "cancelled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 0}}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-12-01T09:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::sessions::list::v0_1::Payload,
+            s::events::sessions::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_SummitDecember2026Day1"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"items": [{"sessionId": "ses_KeynoteOpeningTalk01", "eventId": "evt_SummitDecember2026Day1", "title": "Opening keynote: keeping our own calendars", "track": "Main stage", "startsAfterMinutes": 30, "durationMinutes": 45, "startsAt": "2026-12-12T09:30:00Z", "endsAt": "2026-12-12T10:15:00Z", "placeSummary": "Main hall", "status": "scheduled", "speakers": [{"speakerId": "spk_AdaKeynoteSpeaker01", "sessionId": "ses_KeynoteOpeningTalk01", "identifier": "did:example:ada-persona", "state": "accepted", "displayName": "Ada", "acceptedAt": "2026-11-21T08:00:00Z"}], "createdAt": "2026-11-20T09:00:00Z", "updatedAt": "2026-11-21T08:00:00Z"}, {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z", "placeSummary": "Room B", "attachmentIds": ["att_SummitWorkshopRoom01"], "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 12}, "mine": true}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::events::sessions::show::v0_1::Payload,
+            s::events::sessions::show::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "ses_RustWorkshopRoomB001"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z", "placeSummary": "Room B", "attachmentIds": ["att_SummitWorkshopRoom01"], "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 14}, "mine": true}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z", "access": {"places": [{"name": "Room B, first floor", "description": "Up the stairs on the left."}], "notes": "Bring a laptop."}}}"##).unwrap()
+        ),
+        checked!(
+            s::events::speakers::appoint::v0_1::Payload,
+            s::events::speakers::appoint::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "ses_KeynoteOpeningTalk01", "identifier": "did:example:ada-persona"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"speaker": {"speakerId": "spk_AdaKeynoteSpeaker01", "sessionId": "ses_KeynoteOpeningTalk01", "eventId": "evt_SummitDecember2026Day1", "identifier": "did:example:ada-persona", "state": "invited", "invitedAt": "2026-11-20T10:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::speakers::accept::v0_1::Payload,
+            s::events::speakers::accept::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"speakerId": "spk_AdaKeynoteSpeaker01", "displayName": "Ada"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"speaker": {"speakerId": "spk_AdaKeynoteSpeaker01", "sessionId": "ses_KeynoteOpeningTalk01", "eventId": "evt_SummitDecember2026Day1", "identifier": "did:example:ada-persona", "state": "accepted", "invitedAt": "2026-11-20T10:00:00Z", "displayName": "Ada", "acceptedAt": "2026-11-21T08:00:00Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::speakers::decline::v0_1::Payload,
+            s::events::speakers::decline::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"speakerId": "spk_AdaKeynoteSpeaker01"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"ended": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::speakers::remove::v0_1::Payload,
+            s::events::speakers::remove::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"speakerId": "spk_AdaKeynoteSpeaker01"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"ended": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::speakers::list::v0_1::Payload,
+            s::events::speakers::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"mine": true}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"items": [{"speakerId": "spk_AdaKeynoteSpeaker01", "sessionId": "ses_KeynoteOpeningTalk01", "eventId": "evt_SummitDecember2026Day1", "identifier": "did:example:ada-persona", "state": "invited", "invitedAt": "2026-11-20T10:00:00Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::events::sessions::seats::reserve::v0_1::Payload,
+            s::events::sessions::seats::reserve::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "ses_RustWorkshopRoomB001"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z", "placeSummary": "Room B", "attachmentIds": ["att_SummitWorkshopRoom01"], "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 13}, "mine": true}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::sessions::seats::release::v0_1::Payload,
+            s::events::sessions::seats::release::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "ses_RustWorkshopRoomB001"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z", "placeSummary": "Room B", "attachmentIds": ["att_SummitWorkshopRoom01"], "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 12}, "mine": false}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::show::v0_1::Payload,
+            s::events::meeting::show::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "agenda": [{"itemId": "agi_Budget2027Item0001", "title": "2027 budget", "owner": "dir_KwameOsei000000000", "timeboxMinutes": 20}], "chair": "dir_MaryOkafor00000000", "secretary": "dir_LenaBrandt00000000", "quorumRule": {"of": "role", "role": "member", "fractionPercent": 50}, "quorum": {"present": 23, "eligible": 40, "required": 20, "met": true}, "motions": [{"motionId": "mot_AdoptBudget2027000", "title": "Adopt the 2027 budget", "agendaItemId": "agi_Budget2027Item0001", "electionId": "meeting.evt_AGM2026HarbourRowing.mot_AdoptBudget2027000", "openedAt": "2026-12-05T19:40:00Z", "presentAtOpening": 23}], "minutes": {"state": "draft", "text": "Opened at seven. The budget was adopted.", "recordedAt": "2026-12-05T21:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::agenda::update::v0_1::Payload,
+            s::events::meeting::agenda::update::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "agenda": [{"title": "Apologies", "timeboxMinutes": 5}, {"itemId": "agi_Budget2027Item0001", "title": "2027 budget", "owner": "dir_KwameOsei000000000"}]}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "agenda": [{"itemId": "agi_Apologies000000001", "title": "Apologies", "timeboxMinutes": 5}, {"itemId": "agi_Budget2027Item0001", "title": "2027 budget", "owner": "dir_KwameOsei000000000", "timeboxMinutes": 20}]}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::roles::appoint::v0_1::Payload,
+            s::events::meeting::roles::appoint::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "role": "chair", "entryId": "dir_MaryOkafor00000000"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "chair": "dir_MaryOkafor00000000"}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::roles::remove::v0_1::Payload,
+            s::events::meeting::roles::remove::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "role": "secretary"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "chair": "dir_MaryOkafor00000000"}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::quorum::set::v0_1::Payload,
+            s::events::meeting::quorum::set::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "quorumRule": {"of": "role", "role": "member", "fractionPercent": 50}}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "quorumRule": {"of": "role", "role": "member", "fractionPercent": 50}, "quorum": {"present": 23, "eligible": 40, "required": 20, "met": true}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::quorum::show::v0_1::Payload,
+            s::events::meeting::quorum::show::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "quorumRule": {"of": "role", "role": "member", "fractionPercent": 50}, "quorum": {"present": 23, "eligible": 40, "required": 20, "met": true}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::motions::open::v0_1::Payload,
+            s::events::meeting::motions::open::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "title": "Adopt the 2027 budget", "agendaItemId": "agi_Budget2027Item0001", "template": {"questions": [{"key": "carried", "type": "choice", "text": "Carry the motion?", "options": [{"key": "yes", "label": "Yes"}, {"key": "no", "label": "No"}], "minSelections": 1, "maxSelections": 1, "optional": false}], "secrecy": "open", "revote": "replace", "board": {"visibility": "public", "auditors": []}, "ballotBox": "did:example:ballot-box", "allowEarlyClose": true, "resultsBeforeClose": false, "textReleaseThreshold": 10}}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"motion": {"motionId": "mot_AdoptBudget2027000", "title": "Adopt the 2027 budget", "agendaItemId": "agi_Budget2027Item0001", "electionId": "meeting.evt_AGM2026HarbourRowing.mot_AdoptBudget2027000", "openedAt": "2026-12-05T19:40:00Z", "presentAtOpening": 23}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::minutes::record::v0_1::Payload,
+            s::events::meeting::minutes::record::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "text": "Opened at seven. The budget was adopted."}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "minutes": {"state": "draft", "text": "Opened at seven. The budget was adopted.", "recordedAt": "2026-12-05T21:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::minutes::approve::v0_1::Payload,
+            s::events::meeting::minutes::approve::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "minutes": {"state": "approved", "text": "Opened at seven. The budget was adopted.", "recordedAt": "2026-12-05T21:00:00Z", "approvedAt": "2026-12-06T09:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::actions::add::v0_1::Payload,
+            s::events::meeting::actions::add::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "title": "Book the hall for March", "assignee": "dir_KwameOsei000000000", "dueAt": "2027-01-15T17:00:00Z"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"action": {"actionId": "act_BookTheHall0000000", "eventId": "evt_AGM2026HarbourRowing", "title": "Book the hall for March", "assignee": "dir_KwameOsei000000000", "dueAt": "2027-01-15T17:00:00Z", "status": "open", "createdAt": "2026-12-05T20:10:00Z", "updatedAt": "2026-12-05T20:10:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::actions::update::v0_1::Payload,
+            s::events::meeting::actions::update::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"actionId": "act_BookTheHall0000000", "status": "done"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"action": {"actionId": "act_BookTheHall0000000", "eventId": "evt_AGM2026HarbourRowing", "title": "Book the hall for March", "assignee": "dir_KwameOsei000000000", "dueAt": "2027-01-15T17:00:00Z", "status": "done", "createdAt": "2026-12-05T20:10:00Z", "updatedAt": "2026-12-05T20:10:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::actions::list::v0_1::Payload,
+            s::events::meeting::actions::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"assignedToMe": true}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"items": [{"actionId": "act_BookTheHall0000000", "eventId": "evt_AGM2026HarbourRowing", "title": "Book the hall for March", "assignee": "dir_KwameOsei000000000", "dueAt": "2027-01-15T17:00:00Z", "status": "open", "createdAt": "2026-12-05T20:10:00Z", "updatedAt": "2026-12-05T20:10:00Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::events::polls::create::v0_1::Payload,
+            s::events::polls::create::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"calendarId": "cal_HarbourRowingMain", "kind": "meeting", "title": "AGM 2026", "slots": [{"slotId": "sat-5", "when": {"start": "2026-12-05T10:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}, {"slotId": "sun-6", "when": {"start": "2026-12-06T14:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}], "voters": "hidden"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"poll": {"pollId": "pol_AGM2026TimesPoll01", "calendarId": "cal_HarbourRowingMain", "kind": "meeting", "title": "AGM 2026", "slots": [{"slotId": "sat-5", "when": {"start": "2026-12-05T10:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}, {"slotId": "sun-6", "when": {"start": "2026-12-06T14:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}], "audience": {"scope": "members"}, "voters": "hidden", "state": "open", "createdAt": "2026-11-20T09:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::polls::show::v0_2::Payload,
+            s::events::polls::show::v0_2::Response,
+            serde_json::from_str::<Value>(r##"{"pollId": "pol_AGM2026TimesPoll01"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"poll": {"pollId": "pol_AGM2026TimesPoll01", "calendarId": "cal_HarbourRowingMain", "title": "AGM 2026", "slots": [{"slotId": "sat-5", "when": {"start": "2026-12-05T10:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}, {"slotId": "sun-6", "when": {"start": "2026-12-06T14:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}], "audience": {"scope": "members"}, "voters": "visible", "state": "open", "createdAt": "2026-11-20T09:00:00Z"}, "tallies": [{"slotId": "sat-5", "yes": 1, "ifNeedBe": 0, "no": 0, "voters": {"dir_MaryOkafor00000000": "yes"}}, {"slotId": "sun-6", "yes": 0, "ifNeedBe": 1, "no": 0, "voters": {"dir_MaryOkafor00000000": "ifNeedBe"}}], "myAnswers": {"sat-5": "yes", "sun-6": "ifNeedBe"}, "myAnswersBy": "agent"}"##).unwrap()
+        ),
+        checked!(
+            s::events::polls::answer::v0_2::Payload,
+            s::events::polls::answer::v0_2::Response,
+            serde_json::from_str::<Value>(r##"{"pollId": "pol_AGM2026TimesPoll01", "answers": {"sat-5": "yes", "sun-6": "ifNeedBe"}, "answeredBy": "agent"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"pollId": "pol_AGM2026TimesPoll01", "myAnswers": {"sat-5": "yes", "sun-6": "ifNeedBe"}, "answeredBy": "agent"}"##).unwrap()
+        ),
+        checked!(
+            s::events::polls::close::v0_1::Payload,
+            s::events::polls::close::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pollId": "pol_AGM2026TimesPoll01", "chosenSlotId": "sat-5", "createEvent": true}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"poll": {"pollId": "pol_AGM2026TimesPoll01", "calendarId": "cal_HarbourRowingMain", "kind": "meeting", "title": "AGM 2026", "slots": [{"slotId": "sat-5", "when": {"start": "2026-12-05T10:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}, {"slotId": "sun-6", "when": {"start": "2026-12-06T14:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}], "audience": {"scope": "members"}, "voters": "hidden", "state": "closed", "chosenSlotId": "sat-5", "eventId": "evt_AGM2026HarbourRowing", "createdAt": "2026-11-20T09:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::publication::set::v0_1::Payload,
+            s::events::publication::set::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "public": true}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "public": true}"##).unwrap()
+        ),
+        checked!(
+            s::booking::pages::create::v0_2::Payload,
+            s::booking::pages::create::v0_2::Response,
+            serde_json::from_str::<Value>(r##"{"title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "place": {"virtualPlaces": [{"uri": "https://meet.example/priya"}]}, "tiers": [{"tier": "members"}, {"tier": "guests"}]}]}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"page": {"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "place": {"virtualPlaces": [{"uri": "https://meet.example/priya"}]}, "tiers": [{"tier": "members"}, {"tier": "guests"}]}], "link": "https://link.trustoverip.org/t#_from=did:webvh:QmCommunity:makers.example&_id=Hk2pQ9xV4mT7rW1sZ8yN3AHk2pQ9xV4mT7rW1sZ8yN3A", "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-28T10:05:01Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::booking::pages::update::v0_2::Payload,
+            s::booking::pages::update::v0_2::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "title": "Mentoring calls"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"page": {"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "place": {"virtualPlaces": [{"uri": "https://meet.example/priya"}]}, "tiers": [{"tier": "members"}, {"tier": "guests"}]}], "link": "https://link.trustoverip.org/t#_from=did:webvh:QmCommunity:makers.example&_id=Hk2pQ9xV4mT7rW1sZ8yN3AHk2pQ9xV4mT7rW1sZ8yN3A", "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-28T10:05:01Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::booking::pages::delete::v0_1::Payload,
+            s::booking::pages::delete::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "reason": "Closing the page."}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "bookingsCancelled": 1}"##).unwrap()
+        ),
+        checked!(
+            s::booking::pages::hosts::accept::v0_1::Payload,
+            s::booking::pages::hosts::accept::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"page": {"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "team": {"mode": "roundRobin", "hosts": [{"entryId": "dir_SamOkafor0000000", "state": "accepted", "acceptedAt": "2026-11-29T10:05:01Z"}]}, "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "tiers": [{"tier": "members"}]}], "link": "https://link.trustoverip.org/t#_from=did:webvh:QmCommunity:makers.example&_id=Hk2pQ9xV4mT7rW1sZ8yN3AHk2pQ9xV4mT7rW1sZ8yN3A", "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-29T10:05:01Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::booking::pages::hosts::leave::v0_1::Payload,
+            s::booking::pages::hosts::leave::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "changed": true, "bookingsReassigned": 1, "bookingsCancelled": 0}"##).unwrap()
+        ),
+        checked!(
+            s::booking::pages::show::v0_2::Payload,
+            s::booking::pages::show::v0_2::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"page": {"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "tiers": [{"tier": "members"}]}], "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-28T10:05:01Z"}, "tier": "members"}"##).unwrap()
+        ),
+        checked!(
+            s::booking::pages::list::v0_2::Payload,
+            s::booking::pages::list::v0_2::Response,
+            serde_json::from_str::<Value>(r##"{}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"items": [{"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "tiers": [{"tier": "members"}]}], "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-28T10:05:01Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::booking::slots::list::v0_1::Payload,
+            s::booking::slots::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "meetingTypeId": "intro", "from": "2026-12-01T00:00:00Z", "to": "2026-12-02T00:00:00Z"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"meetingTypeId": "intro", "tier": "members", "timeZone": "Europe/London", "slots": [{"start": "2026-12-01T14:00:00Z", "end": "2026-12-01T14:30:00Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::booking::bookings::book::v0_1::Payload,
+            s::booking::bookings::book::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "meetingTypeId": "intro", "start": "2026-12-01T14:00:00Z"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"booking": {"bookingId": "bkg_IntroCallBen2612a", "pageId": "bkp_MentoringPriya2611", "meetingTypeId": "intro", "eventId": "evt_IntroCallBen26120", "start": "2026-12-01T14:00:00Z", "end": "2026-12-01T14:30:00Z", "tier": "members", "status": "going", "bookerEntryId": "dir_Kq7Wz2Lp5DRb8Nc3", "createdAt": "2026-11-28T10:10:01Z", "updatedAt": "2026-11-28T10:10:01Z"}, "event": {"eventId": "evt_IntroCallBen26120", "title": "Intro call", "when": {"start": "2026-12-01T14:00:00", "timeZone": "Europe/London", "duration": "PT30M"}, "status": "published", "sequence": 0}, "registration": {"registrationId": "reg_IntroCallBen26120", "eventId": "evt_IntroCallBen26120", "entryId": "dir_Kq7Wz2Lp5DRb8Nc3", "status": "going", "guests": 0, "roster": "hidden", "eventSequence": 0, "createdAt": "2026-11-28T10:10:01Z", "updatedAt": "2026-11-28T10:10:01Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::booking::bookings::reschedule::v0_1::Payload,
+            s::booking::bookings::reschedule::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"bookingId": "bkg_IntroCallBen2612a", "start": "2026-12-01T14:00:00Z"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"booking": {"bookingId": "bkg_IntroCallBen2612a", "pageId": "bkp_MentoringPriya2611", "meetingTypeId": "intro", "eventId": "evt_IntroCallBen26120", "start": "2026-12-01T14:00:00Z", "end": "2026-12-01T14:30:00Z", "tier": "members", "status": "going", "bookerEntryId": "dir_Kq7Wz2Lp5DRb8Nc3", "createdAt": "2026-11-28T10:10:01Z", "updatedAt": "2026-11-28T10:10:01Z"}, "event": {"eventId": "evt_IntroCallBen26120", "title": "Intro call", "when": {"start": "2026-12-01T14:00:00", "timeZone": "Europe/London", "duration": "PT30M"}, "status": "published", "sequence": 0}, "registration": {"registrationId": "reg_IntroCallBen26120", "eventId": "evt_IntroCallBen26120", "entryId": "dir_Kq7Wz2Lp5DRb8Nc3", "status": "going", "guests": 0, "roster": "hidden", "eventSequence": 0, "createdAt": "2026-11-28T10:10:01Z", "updatedAt": "2026-11-28T10:10:01Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::booking::bookings::cancel::v0_1::Payload,
+            s::booking::bookings::cancel::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"bookingId": "bkg_IntroCallBen2612a", "reason": "Travelling."}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"booking": {"bookingId": "bkg_IntroCallBen2612a", "pageId": "bkp_MentoringPriya2611", "meetingTypeId": "intro", "eventId": "evt_IntroCallBen26120", "start": "2026-12-01T14:00:00Z", "end": "2026-12-01T14:30:00Z", "tier": "members", "status": "going", "bookerEntryId": "dir_Kq7Wz2Lp5DRb8Nc3", "createdAt": "2026-11-28T10:10:01Z", "updatedAt": "2026-11-28T10:10:01Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::booking::bookings::list::v0_1::Payload,
+            s::booking::bookings::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"role": "booker"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"items": [{"bookingId": "bkg_IntroCallBen2612a", "pageId": "bkp_MentoringPriya2611", "meetingTypeId": "intro", "eventId": "evt_IntroCallBen26120", "start": "2026-12-01T14:00:00Z", "end": "2026-12-01T14:30:00Z", "tier": "members", "status": "going", "bookerEntryId": "dir_Kq7Wz2Lp5DRb8Nc3", "createdAt": "2026-11-28T10:10:01Z", "updatedAt": "2026-11-28T10:10:01Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::resources::create::v0_2::Payload,
+            s::resources::create::v0_2::Response,
+            serde_json::from_str::<Value>(r##"{"name": "Workshop", "kind": "room", "capacity": 20, "placeSummary": "Workshop, ground floor", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "monday", "startTime": "09:00", "endTime": "21:00"}, {"day": "thursday", "startTime": "09:00", "endTime": "21:00"}]}, "bufferAfterMinutes": 30, "tiers": [{"tier": "members"}]}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"resource": {"resourceId": "res_WorkshopGround0001", "name": "Workshop", "kind": "room", "status": "active", "use": "both", "capacity": 20, "placeSummary": "Workshop, ground floor", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "monday", "startTime": "09:00", "endTime": "21:00"}, {"day": "thursday", "startTime": "09:00", "endTime": "21:00"}]}, "bufferAfterMinutes": 30, "tiers": [{"tier": "members"}], "createdAt": "2026-11-29T10:00:01Z", "updatedAt": "2026-11-29T10:00:01Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::resources::update::v0_2::Payload,
+            s::resources::update::v0_2::Response,
+            serde_json::from_str::<Value>(r##"{"resourceId": "res_WorkshopGround0001", "capacity": 20}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"resource": {"resourceId": "res_WorkshopGround0001", "name": "Workshop", "kind": "room", "status": "active", "use": "both", "capacity": 20, "placeSummary": "Workshop, ground floor", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "monday", "startTime": "09:00", "endTime": "21:00"}, {"day": "thursday", "startTime": "09:00", "endTime": "21:00"}]}, "bufferAfterMinutes": 30, "tiers": [{"tier": "members"}], "createdAt": "2026-11-29T10:00:01Z", "updatedAt": "2026-11-29T10:00:01Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::resources::retire::v0_1::Payload,
+            s::resources::retire::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"resourceId": "res_WorkshopGround0001", "reason": "Moving premises."}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"resource": {"resourceId": "res_WorkshopGround0001", "name": "Workshop", "kind": "room", "status": "retired", "use": "both", "capacity": 20, "placeSummary": "Workshop, ground floor", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "monday", "startTime": "09:00", "endTime": "21:00"}, {"day": "thursday", "startTime": "09:00", "endTime": "21:00"}]}, "bufferAfterMinutes": 30, "tiers": [{"tier": "members"}], "createdAt": "2026-11-29T10:00:01Z", "updatedAt": "2026-12-10T09:00:01Z", "retiredAt": "2026-12-10T09:00:01Z"}, "released": 1}"##).unwrap()
+        ),
+        checked!(
+            s::resources::show::v0_2::Payload,
+            s::resources::show::v0_2::Response,
+            serde_json::from_str::<Value>(r##"{"resourceId": "res_WorkshopGround0001"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"resource": {"resourceId": "res_WorkshopGround0001", "name": "Workshop", "kind": "room", "status": "active", "use": "both", "capacity": 20, "placeSummary": "Workshop, ground floor", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "monday", "startTime": "09:00", "endTime": "21:00"}, {"day": "thursday", "startTime": "09:00", "endTime": "21:00"}]}, "bufferAfterMinutes": 30, "tiers": [{"tier": "members"}], "createdAt": "2026-11-29T10:00:01Z", "updatedAt": "2026-11-29T10:00:01Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::resources::list::v0_2::Payload,
+            s::resources::list::v0_2::Response,
+            serde_json::from_str::<Value>(r##"{"kind": "room"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"resources": [{"resourceId": "res_WorkshopGround0001", "name": "Workshop", "kind": "room", "status": "active", "use": "both", "capacity": 20, "placeSummary": "Workshop, ground floor", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "monday", "startTime": "09:00", "endTime": "21:00"}, {"day": "thursday", "startTime": "09:00", "endTime": "21:00"}]}, "bufferAfterMinutes": 30, "tiers": [{"tier": "members"}], "createdAt": "2026-11-29T10:00:01Z", "updatedAt": "2026-11-29T10:00:01Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::resources::slots::list::v0_1::Payload,
+            s::resources::slots::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"resourceId": "res_WorkshopGround0001", "from": "2026-12-01T00:00:00Z", "to": "2026-12-05T00:00:00Z", "lengthMinutes": 120}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"resourceId": "res_WorkshopGround0001", "tier": "members", "timeZone": "Europe/London", "booked": [{"start": "2026-12-03T18:30:00Z", "end": "2026-12-03T21:00:00Z"}], "slots": [{"start": "2026-12-01T09:00:00Z", "end": "2026-12-01T11:00:00Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::resources::bookings::book::v0_1::Payload,
+            s::resources::bookings::book::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"resourceId": "res_WorkshopGround0001", "eventId": "evt_IntroSoldering2611"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"booking": {"bookingId": "rbk_Kq7Wn2Ls9Rd4Bt1X", "resourceId": "res_WorkshopGround0001", "start": "2026-12-03T18:30:00Z", "end": "2026-12-03T20:30:00Z", "eventId": "evt_IntroSoldering2611", "tier": "members", "status": "confirmed", "bookerEntryId": "dir_MaryOkonkwo00000", "createdAt": "2026-11-29T10:05:00Z", "updatedAt": "2026-11-29T10:05:00Z"}, "event": {"eventId": "evt_IntroSoldering2611", "title": "Intro to Soldering", "when": {"start": "2026-12-03T18:30:00", "timeZone": "Europe/London", "duration": "PT2H"}, "status": "published", "sequence": 0}}"##).unwrap()
+        ),
+        checked!(
+            s::resources::bookings::decide::v0_1::Payload,
+            s::resources::bookings::decide::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"bookingId": "rbk_Kq7Wn2Ls9Rd4Bt1X", "decision": "approve"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"booking": {"bookingId": "rbk_Kq7Wn2Ls9Rd4Bt1X", "resourceId": "res_WorkshopGround0001", "start": "2026-12-03T18:30:00Z", "end": "2026-12-03T20:30:00Z", "eventId": "evt_IntroSoldering2611", "tier": "members", "status": "confirmed", "bookerEntryId": "dir_MaryOkonkwo00000", "createdAt": "2026-11-29T10:05:00Z", "updatedAt": "2026-11-29T10:05:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::resources::bookings::cancel::v0_1::Payload,
+            s::resources::bookings::cancel::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"bookingId": "rbk_Kq7Wn2Ls9Rd4Bt1X", "reason": "The class moved online."}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"booking": {"bookingId": "rbk_Kq7Wn2Ls9Rd4Bt1X", "resourceId": "res_WorkshopGround0001", "start": "2026-12-03T18:30:00Z", "end": "2026-12-03T20:30:00Z", "eventId": "evt_IntroSoldering2611", "tier": "members", "status": "cancelled", "bookerEntryId": "dir_MaryOkonkwo00000", "createdAt": "2026-11-29T10:05:00Z", "updatedAt": "2026-11-30T09:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::resources::bookings::list::v0_1::Payload,
+            s::resources::bookings::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"bookings": [{"bookingId": "rbk_Kq7Wn2Ls9Rd4Bt1X", "resourceId": "res_WorkshopGround0001", "start": "2026-12-03T18:30:00Z", "end": "2026-12-03T20:30:00Z", "eventId": "evt_IntroSoldering2611", "tier": "members", "status": "confirmed", "bookerEntryId": "dir_MaryOkonkwo00000", "createdAt": "2026-11-29T10:05:00Z", "updatedAt": "2026-11-29T10:05:00Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::booking::busy::put::v0_1::Payload,
+            s::booking::busy::put::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "intervals": [{"start": "2026-12-01T09:00:00Z", "end": "2026-12-01T10:00:00Z"}]}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "intervals": 1, "suppliedAt": "2026-11-28T10:00:01Z"}"##).unwrap()
+        ),
+        checked!(
             s::events::announcements::send::v0_1::Payload,
             s::events::announcements::send::v0_1::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "text": "Bring a laptop if you have one \u2014 we will flash the badge's firmware."}"##).unwrap(),
@@ -3607,8 +4088,8 @@ fn table() -> Vec<Conformance> {
         ),
 
         checked!(
-            s::events::show::v0_4::Payload,
-            s::events::show::v0_4::Response,
+            s::events::show::v0_5::Payload,
+            s::events::show::v0_5::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_S0lderIntroNov2026"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"event": {"eventId": "evt_S0lderIntroNov2026", "calendarId": "cal_ElectronicsCal00001", "kind": "event", "status": "published", "title": "Intro to Soldering", "description": "Learn to solder through-hole parts and build a blinking LED badge to take home. Suitable for complete beginners.", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "placeSummary": "Riverside, near the station", "audience": {"scope": "groups", "groups": ["grp_ElectronicsGrp00001"]}, "registration": {"mode": "approval", "capacity": 12, "waitlist": true, "plusOnes": 1, "questions": [{"questionId": "dietary", "label": "Any dietary needs?", "kind": "text"}, {"questionId": "experience", "label": "Have you soldered before?", "kind": "choice", "choices": ["Never", "A little", "Often"], "required": true}]}, "roster": "hidden", "showCount": true, "countThreshold": 5, "listed": true, "accessibility": {"stepFree": true, "quietSpace": true}, "suggestedReminderMinutes": [1440, 60], "hosts": ["dir_Pr1yaNatarajan00"], "goingCount": {"exact": 9}, "full": false, "sequence": 0, "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-20T09:30:01Z", "publishedAt": "2026-11-20T09:30:01Z"}, "myRegistration": {"registrationId": "reg_Ad4L0vel4ceNov2026", "eventId": "evt_S0lderIntroNov2026", "entryId": "dir_AdaLovelace000001", "status": "going", "guests": 1, "answers": {"dietary": "Vegetarian", "experience": "Never"}, "roster": "hidden", "eventSequence": 0, "createdAt": "2026-11-21T08:12:00Z", "updatedAt": "2026-11-22T10:00:00Z"}}"##).unwrap()
         ),
@@ -3806,10 +4287,22 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r#"{"boards": [{"boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "title": "Trust Week Unconference", "description": "Propose a session for Friday. The sessions with the most support fill the twelve slots.", "status": "open", "audience": {"kind": "members"}, "proposals": {"opensAt": "2026-11-02T00:00:00Z", "closesAt": "2026-11-10T00:00:00Z"}, "voting": {"opensAt": "2026-11-09T00:00:00Z", "closesAt": "2026-11-12T09:00:00Z"}, "topics": ["Identity", "Governance", "Voting"], "formats": ["Discussion", "Talk", "Workshop", "Demo"], "maxIdeasPerMember": 3, "selectionRule": "The twelve sessions the most members would attend.", "timetable": [{"slotId": "a-0900", "label": "Room A", "startsAt": "2026-11-13T01:00:00Z", "endsAt": "2026-11-13T02:00:00Z"}], "template": {"questions": [{"key": "attend", "type": "choice", "text": "Would you attend this session?", "options": [{"key": "yes", "label": "Yes, I'd attend"}, {"key": "no", "label": "Not for me"}], "minSelections": 1, "maxSelections": 1, "optional": false}], "secrecy": "open", "revote": "replace", "board": {"visibility": "public", "auditors": []}, "ballotBox": "did:example:ballot-box", "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "createdAt": "2026-11-01T03:00:00Z", "facilitator": false, "ideaCounts": {"proposed": 2, "open": 4, "selected": 0, "notSelected": 0, "declined": 0, "merged": 0, "withdrawn": 0}}]}"#).unwrap()
         ),
         checked!(
+            s::boards::list::v0_2::Payload,
+            s::boards::list::v0_2::Response,
+            serde_json::from_str::<Value>(r#"{"status": "open"}"#).unwrap(),
+            serde_json::from_str::<Value>(r#"{"boards": [{"boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "title": "Trust Week Unconference", "description": "Propose a session for Friday. The sessions with the most support fill the twelve slots.", "status": "open", "audience": {"kind": "event", "eventId": "evt_TrustWeek2026Nov01"}, "proposals": {"opensAt": "2026-11-02T00:00:00Z", "closesAt": "2026-11-10T00:00:00Z"}, "voting": {"opensAt": "2026-11-09T00:00:00Z", "closesAt": "2026-11-12T09:00:00Z"}, "topics": ["Identity", "Governance", "Voting"], "formats": ["Discussion", "Talk", "Workshop", "Demo"], "maxIdeasPerMember": 3, "selectionRule": "The twelve sessions the most members would attend.", "timetable": [{"slotId": "a-0900", "label": "Room A", "startsAt": "2026-11-13T01:00:00Z", "endsAt": "2026-11-13T02:00:00Z"}], "template": {"questions": [{"key": "attend", "type": "choice", "text": "Would you attend this session?", "options": [{"key": "yes", "label": "Yes, I'd attend"}, {"key": "no", "label": "Not for me"}], "minSelections": 1, "maxSelections": 1, "optional": false}], "secrecy": "open", "revote": "replace", "board": {"visibility": "public", "auditors": []}, "ballotBox": "did:example:ballot-box", "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "createdAt": "2026-11-01T03:00:00Z", "facilitator": false, "ideaCounts": {"proposed": 2, "open": 4, "selected": 0, "notSelected": 0, "declined": 0, "merged": 0, "withdrawn": 0}}]}"#).unwrap()
+        ),
+        checked!(
             s::boards::show::v0_1::Payload,
             s::boards::show::v0_1::Response,
             serde_json::from_str::<Value>(r#"{"boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "state": ["open"]}"#).unwrap(),
             serde_json::from_str::<Value>(r#"{"board": {"boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "title": "Trust Week Unconference", "description": "Propose a session for Friday. The sessions with the most support fill the twelve slots.", "status": "open", "audience": {"kind": "members"}, "proposals": {"opensAt": "2026-11-02T00:00:00Z", "closesAt": "2026-11-10T00:00:00Z"}, "voting": {"opensAt": "2026-11-09T00:00:00Z", "closesAt": "2026-11-12T09:00:00Z"}, "topics": ["Identity", "Governance", "Voting"], "formats": ["Discussion", "Talk", "Workshop", "Demo"], "maxIdeasPerMember": 3, "selectionRule": "The twelve sessions the most members would attend.", "timetable": [{"slotId": "a-0900", "label": "Room A", "startsAt": "2026-11-13T01:00:00Z", "endsAt": "2026-11-13T02:00:00Z"}], "template": {"questions": [{"key": "attend", "type": "choice", "text": "Would you attend this session?", "options": [{"key": "yes", "label": "Yes, I'd attend"}, {"key": "no", "label": "Not for me"}], "minSelections": 1, "maxSelections": 1, "optional": false}], "secrecy": "open", "revote": "replace", "board": {"visibility": "public", "auditors": []}, "ballotBox": "did:example:ballot-box", "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "createdAt": "2026-11-01T03:00:00Z", "facilitator": false, "ideaCounts": {"proposed": 2, "open": 4, "selected": 0, "notSelected": 0, "declined": 0, "merged": 0, "withdrawn": 0}}, "ideas": [{"ideaId": "ida_Pk3Wq9Ls2Dn6Hy4B", "boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "state": "open", "title": "Accessible wallet sign-in", "description": "The on-screen number, screen readers, and people who can't scan a code. List the barriers and pick three to fix.", "format": "Discussion", "topic": "Identity", "proposer": {"entryId": "dir_Rb8Nc3Kq7Wz2Lp5D", "name": "Elif Polat"}, "proposedAt": "2026-11-04T02:10:00Z", "noteCount": 2, "election": {"electionId": "board.brd_Uc7N2qLm4Rt8Vx1Z.ida_Pk3Wq9Ls2Dn6Hy4B", "state": "voting", "ballotsOnBoard": 38, "boardHeadIssuedAt": "2026-11-10T04:00:00Z"}}]}"#).unwrap()
+        ),
+        checked!(
+            s::boards::show::v0_2::Payload,
+            s::boards::show::v0_2::Response,
+            serde_json::from_str::<Value>(r#"{"boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "state": ["open"]}"#).unwrap(),
+            serde_json::from_str::<Value>(r#"{"board": {"boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "title": "Trust Week Unconference", "description": "Propose a session for Friday. The sessions with the most support fill the twelve slots.", "status": "open", "audience": {"kind": "event", "eventId": "evt_TrustWeek2026Nov01"}, "proposals": {"opensAt": "2026-11-02T00:00:00Z", "closesAt": "2026-11-10T00:00:00Z"}, "voting": {"opensAt": "2026-11-09T00:00:00Z", "closesAt": "2026-11-12T09:00:00Z"}, "topics": ["Identity", "Governance", "Voting"], "formats": ["Discussion", "Talk", "Workshop", "Demo"], "maxIdeasPerMember": 3, "selectionRule": "The twelve sessions the most members would attend.", "timetable": [{"slotId": "a-0900", "label": "Room A", "startsAt": "2026-11-13T01:00:00Z", "endsAt": "2026-11-13T02:00:00Z"}], "template": {"questions": [{"key": "attend", "type": "choice", "text": "Would you attend this session?", "options": [{"key": "yes", "label": "Yes, I'd attend"}, {"key": "no", "label": "Not for me"}], "minSelections": 1, "maxSelections": 1, "optional": false}], "secrecy": "open", "revote": "replace", "board": {"visibility": "public", "auditors": []}, "ballotBox": "did:example:ballot-box", "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "createdAt": "2026-11-01T03:00:00Z", "facilitator": false, "ideaCounts": {"proposed": 2, "open": 4, "selected": 0, "notSelected": 0, "declined": 0, "merged": 0, "withdrawn": 0}}, "ideas": [{"ideaId": "ida_Pk3Wq9Ls2Dn6Hy4B", "boardId": "brd_Uc7N2qLm4Rt8Vx1Z", "state": "open", "title": "Accessible wallet sign-in", "description": "The on-screen number, screen readers, and people who can't scan a code. List the barriers and pick three to fix.", "format": "Discussion", "topic": "Identity", "proposer": {"entryId": "dir_Rb8Nc3Kq7Wz2Lp5D", "name": "Elif Polat"}, "proposedAt": "2026-11-04T02:10:00Z", "noteCount": 2, "election": {"electionId": "board.brd_Uc7N2qLm4Rt8Vx1Z.ida_Pk3Wq9Ls2Dn6Hy4B", "state": "voting", "ballotsOnBoard": 38, "boardHeadIssuedAt": "2026-11-10T04:00:00Z"}}]}"#).unwrap()
         ),
         checked!(
             s::boards::ideas::propose::v0_1::Payload,
@@ -4004,7 +4497,9 @@ fn table() -> Vec<Conformance> {
             to_v(
                 s::vetting::revoke_statement::v0_1::Response::try_from(
                     s::vetting::revoke_statement::v0_1::Response::builder()
-                        .recorded_at(TS.parse::<DateTime<chrono::Utc>>().unwrap()),
+                        .recorded_at(
+                            vta_sdk::tt_time::stamp(affinidi_time::parse_rfc3339(TS).unwrap()),
+                        ),
                 )
                 .expect("revoke-statement response")
             )
@@ -4018,12 +4513,12 @@ fn table() -> Vec<Conformance> {
                     s::vetting::vetters::grant::v0_1::Response::builder()
                         .endorsement_id(REQUEST_ID)
                         .credential_id(format!("urn:uuid:{REQUEST_ID}"))
-                        .valid_from(TS.parse::<DateTime<chrono::Utc>>().unwrap())
-                        .valid_until(
-                            "2027-08-23T00:00:00Z"
-                                .parse::<DateTime<chrono::Utc>>()
-                                .unwrap()
-                        ),
+                        .valid_from(vta_sdk::tt_time::stamp(
+                            affinidi_time::parse_rfc3339(TS).unwrap()
+                        ))
+                        .valid_until(vta_sdk::tt_time::stamp(
+                            affinidi_time::parse_rfc3339("2027-08-23T00:00:00Z").unwrap()
+                        )),
                 )
                 .expect("grant response")
             )
@@ -4045,7 +4540,7 @@ fn table() -> Vec<Conformance> {
                 s::vetting::vetters::profile::v0_1::Response::try_from(
                     s::vetting::vetters::profile::v0_1::Response::builder()
                         .listed(true)
-                        .updated_at(TS.parse::<DateTime<chrono::Utc>>().unwrap()),
+                        .updated_at(vta_sdk::tt_time::stamp(affinidi_time::parse_rfc3339(TS).unwrap())),
                 )
                 .expect("profile response")
             )
@@ -4068,7 +4563,9 @@ fn table() -> Vec<Conformance> {
                             )
                             .expect("grant id")
                         ))
-                        .valid_until(Some(TS.parse::<DateTime<chrono::Utc>>().unwrap()))
+                        .valid_until(Some(vta_sdk::tt_time::stamp(
+                            affinidi_time::parse_rfc3339(TS).unwrap(),
+                        )))
                         .listed(Some(true)),
                 )
                 .expect("show response")
@@ -4116,7 +4613,7 @@ fn table() -> Vec<Conformance> {
                 s::vetting::vetters::resend::v0_2::Response::try_from(
                     s::vetting::vetters::resend::v0_2::Response::builder()
                         .credential_id(format!("urn:uuid:{REQUEST_ID}"))
-                        .valid_until(TS.parse::<DateTime<chrono::Utc>>().unwrap()),
+                        .valid_until(vta_sdk::tt_time::stamp(affinidi_time::parse_rfc3339(TS).unwrap())),
                 )
                 .expect("resend response")
             )
@@ -4233,7 +4730,7 @@ fn table() -> Vec<Conformance> {
                     kind: crate::schemas::SchemaKind::Accepts,
                     description: Some("Membership evidence".into()),
                     has_credential_schema: true,
-                    created_at: TS.parse().expect("fixture timestamp"),
+                    created_at: vti_rooms::clock::parse_rfc3339(TS).expect("fixture timestamp"),
                     created_by_did: OTHER_DID.into(),
                 })],
                 "nextCursor": "o1",
@@ -4290,8 +4787,8 @@ fn table() -> Vec<Conformance> {
                     endorsement_id: "11111111-1111-4111-8111-111111111111".into(),
                     member_did: DID.into(),
                     credential_id: VEC_ID.into(),
-                    valid_from: TS.parse().expect("fixture timestamp"),
-                    valid_until: Some(TS.parse().expect("fixture timestamp")),
+                    valid_from: affinidi_time::parse_rfc3339(TS).expect("fixture timestamp"),
+                    valid_until: Some(affinidi_time::parse_rfc3339(TS).expect("fixture timestamp")),
                     revoked: false,
                     revoked_at: None,
                     live: true,
@@ -4326,7 +4823,7 @@ fn table() -> Vec<Conformance> {
                     statement_id: VEC_ID.into(),
                     statement_digest_multibase: "zQmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG".into(),
                     reason: Some("mistake".into()),
-                    recorded_at: TS.parse().expect("fixture timestamp"),
+                    recorded_at: vti_rooms::clock::parse_rfc3339(TS).expect("fixture timestamp"),
                     review_state: crate::vetting::ops::RevocationReviewState::NeedsReview,
                     affected_join_requests: vec![uuid()],
                     affected_members: vec![DID.into()],
@@ -4340,7 +4837,7 @@ fn table() -> Vec<Conformance> {
             to_v(crate::relationships::ops::LifecycleResponse {
                 id: uuid(),
                 state: crate::relationships::InForce::Suspended {
-                    since: TS.parse().expect("fixture timestamp"),
+                    since: vti_rooms::clock::parse_rfc3339(TS).expect("fixture timestamp"),
                 },
             })
         ),
@@ -4385,7 +4882,7 @@ fn table() -> Vec<Conformance> {
                         invitation_required: false,
                         satisfied: true,
                         needs: vec![],
-                        recorded_at: TS.parse().expect("fixture timestamp"),
+                        recorded_at: vti_rooms::clock::parse_rfc3339(TS).expect("fixture timestamp"),
                     }),
                 })
             }
@@ -4434,9 +4931,127 @@ fn table() -> Vec<Conformance> {
     table.extend(pcs_witnesses());
     #[cfg(feature = "vetting-pcs")]
     table.extend(anonymous_event_witnesses());
+    table.extend(feedback_witnesses());
+    #[cfg(feature = "vetting-pcs")]
+    table.extend(anonymous_feedback_witnesses());
     #[cfg(feature = "voting")]
     table.extend(election_witnesses());
     table
+}
+
+const FEEDBACK_QUESTIONS: &str = r#"[{"questionId": "overall", "label": "How was it?", "kind": "rating", "scale": 5, "required": true}, {"questionId": "best", "label": "What was best?", "kind": "text"}]"#;
+
+fn feedback_form(mode: &str, state: &str, extra: &str) -> String {
+    format!(
+        r#"{{"formId": "fbk_BuildNightDec10Form01", "eventId": "evt_BuildNightDec10x", "questions": {FEEDBACK_QUESTIONS}, "mode": "{mode}", "state": "{state}", "opensAt": "2026-12-10T21:00:00Z", "closesAt": "2026-12-17T21:00:00Z"{extra}}}"#
+    )
+}
+
+/// Feedback forms (`vtc/events/feedback/*`, VTI-EVT-290 – 299, 313).
+#[allow(deprecated)] // show/0.1: superseded by 0.2, still served, and witnessed
+fn feedback_witnesses() -> Vec<Conformance> {
+    use vti_specs::vtc::events::feedback as s;
+    let v = |text: &str| serde_json::from_str::<Value>(text).expect("fixture JSON");
+    vec![
+        checked!(
+            s::create::v0_1::Payload,
+            s::create::v0_1::Response,
+            v(&format!(
+                r#"{{"eventId": "evt_BuildNightDec10x", "mode": "hostsOnly", "questions": {FEEDBACK_QUESTIONS}}}"#
+            )),
+            v(&format!(
+                r#"{{"form": {}}}"#,
+                feedback_form("hostsOnly", "open", r#", "respondents": 12, "answers": 0"#)
+            ))
+        ),
+        checked!(
+            s::show::v0_1::Payload,
+            s::show::v0_1::Response,
+            v(r#"{"formId": "fbk_BuildNightDec10Form01"}"#),
+            v(&format!(
+                r#"{{"forms": [{}]}}"#,
+                feedback_form(
+                    "identified",
+                    "open",
+                    r#", "answered": true, "myAnswers": {"overall": 4}"#
+                )
+            ))
+        ),
+        // 0.2 (VTI-EVT-313): an anonymous form shows the community's key and deployment.
+        checked!(
+            s::show::v0_2::Payload,
+            s::show::v0_2::Response,
+            v(r#"{"formId": "fbk_BuildNightDec10Form01"}"#),
+            v(&format!(
+                r#"{{"forms": [{}]}}"#,
+                feedback_form(
+                    "anonymous",
+                    "open",
+                    r#", "anonymity": {"suite": "ps-ddh-bls12381", "pcsIdentity": "zQ3shZc2UkAfJCdc1TR8E66J85h48P19mxcSvquTzPSnSqgxT", "classLabel": "feedback/fbk_BuildNightDec10Form01", "floor": 10, "verificationKey": "z3u2en7t5LR2WJQ2YcVPYa1XxYz8XoJ7v1q5pFh3pE6Kp6uJmKq9ZcN3", "deployment": "vtc-events:did:webvh:vtc.example.com:abc"}"#
+                )
+            ))
+        ),
+        checked!(
+            s::answer::v0_1::Payload,
+            s::answer::v0_1::Response,
+            v(
+                r#"{"formId": "fbk_BuildNightDec10Form01", "answers": {"overall": 4, "best": "the talks"}}"#
+            ),
+            v(
+                r#"{"formId": "fbk_BuildNightDec10Form01", "answered": true, "answeredAt": "2026-12-11T09:00:00Z"}"#
+            )
+        ),
+        checked!(
+            s::close::v0_1::Payload,
+            s::close::v0_1::Response,
+            v(r#"{"formId": "fbk_BuildNightDec10Form01"}"#),
+            v(&format!(
+                r#"{{"form": {}}}"#,
+                feedback_form(
+                    "hostsOnly",
+                    "closed",
+                    r#", "respondents": 12, "answers": 7"#
+                )
+            ))
+        ),
+        checked!(
+            s::results::v0_1::Payload,
+            s::results::v0_1::Response,
+            v(r#"{"formId": "fbk_BuildNightDec10Form01"}"#),
+            v(
+                r#"{"results": {"formId": "fbk_BuildNightDec10Form01", "state": "closed", "answers": 2, "respondents": 12, "questions": [{"questionId": "overall", "answered": 2, "counts": {"4": 1, "5": 1}}, {"questionId": "best", "answered": 1, "texts": [{"text": "the talks"}]}]}}"#
+            )
+        ),
+    ]
+}
+
+/// An `anonymous` form's enrolment and answers (VTI-EVT-295), witnessed only where they are
+/// bound (`vetting-pcs`).
+#[cfg(feature = "vetting-pcs")]
+fn anonymous_feedback_witnesses() -> Vec<Conformance> {
+    use vti_specs::vtc::events::feedback as s;
+    let v = |text: &str| serde_json::from_str::<Value>(text).expect("fixture JSON");
+    const ATT: &str = r#"{"suite": "ps-ddh-bls12381", "attestation": "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK", "tag": "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK", "classLabel": "feedback/fbk_BuildNightDec10Form01"}"#;
+    vec![
+        checked!(
+            s::enrol::v0_1::Payload,
+            s::enrol::v0_1::Response,
+            v(
+                r#"{"formId": "fbk_BuildNightDec10Form01", "pcsIdentity": "zQ3shZc2UkAfJCdc1TR8E66J85h48P19mxcSvquTzPSnSqgxT", "request": "z3u2en7t5LR2WJQ2YcVPYa1XxYz8XoJ7v1q5pFh3pE6Kp6uJmKq9ZcN3"}"#
+            ),
+            v(
+                r#"{"formId": "fbk_BuildNightDec10Form01", "classLabel": "feedback/fbk_BuildNightDec10Form01", "preCredential": "z4h7Xr2pQ9vB3nK8mW5tY1sL6cF8dJ2gH4aZ7eR3uN9xV5"}"#
+            )
+        ),
+        checked!(
+            s::anonymous::answer::v0_1::Payload,
+            s::anonymous::answer::v0_1::Response,
+            v(&format!(
+                r#"{{"formId": "fbk_BuildNightDec10Form01", "answers": {{"overall": 5}}, "attestation": {ATT}}}"#
+            )),
+            v(r#"{"formId": "fbk_BuildNightDec10Form01", "answered": true}"#)
+        ),
+    ]
 }
 
 /// Community elections (`vtc/elections/*`), witnessed only where they are bound: each the
@@ -4525,6 +5140,18 @@ fn election_witnesses() -> Vec<Conformance> {
             s::elections::show::v0_6::Response,
             serde_json::from_str::<Value>(r#"{"electionId": "eng-offsite-2026", "presentation": {"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiablePresentation"], "holder": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "nonce": "urn:uuid:9e0f1a2b-3c4d-45e6-8f70-8192a3b4c5d6", "domain": "did:webvh:QmCommunity:community.example", "verifiableCredential": [{"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiableCredential", "MembershipCredential"], "issuer": "did:webvh:QmGroupEng:community.example:groups:g7", "validFrom": "2026-10-25T00:00:00Z", "validUntil": "2026-11-24T00:00:00Z", "credentialSubject": {"id": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}, "proof": {"type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022", "proofValue": "z5vExampleCredentialProof"}}], "proof": {"type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022", "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK#z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "proofPurpose": "authentication", "proofValue": "z2pExamplePresentationProof"}}}"#).unwrap(),
             serde_json::from_str::<Value>(r#"{"manifest": {"electionId": "eng-offsite-2026", "community": "did:webvh:QmCommunity:community.example", "title": "Engineering offsite 2026", "questions": [{"key": "venue", "type": "choice", "text": "Where should we meet?", "options": [{"key": "lisbon"}, {"key": "berlin"}], "minSelections": 1, "maxSelections": 1, "optional": true}], "secrecy": "open", "roll": {"rule": "credential", "memberOf": "did:webvh:QmGroupEng:community.example:groups:g7"}, "registrationOpensAt": "2026-11-01T00:00:00Z", "votingOpensAt": "2026-11-08T00:00:00Z", "votingClosesAt": "2026-11-15T00:00:00Z", "revote": "replace", "board": {"visibility": "public", "auditors": ["did:web:audit.example"]}, "ballotBox": "did:web:ballots.example", "binding": false, "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "manifestDigest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR", "state": "registration", "parameters": {"suite": "ps-ddh-bls12381", "votingKey": "z3Xef1JY2x1s2vY6yKWfLu8Ap2vKuoZGwaQLZ2tjq8QkEZbGeZyaNgtznZ8B7N1yf14"}, "disclosure": {"ballotBox": "did:web:ballots.example", "ballotBoxOperator": "Ballots Example Ltd", "sameOperator": false, "boardVisibility": "public", "auditors": ["did:web:audit.example"], "revote": "replace", "coercionResistance": false, "rollCredential": {"memberOf": "did:webvh:QmGroupEng:community.example:groups:g7", "memberOfKind": "communityGroup", "memberOfName": "Engineering", "presenterDisclosed": true}}, "checkpoints": []}"#).unwrap()
+        ),
+        checked!(
+            s::elections::list::v0_6::Payload,
+            s::elections::list::v0_6::Response,
+            serde_json::from_str::<Value>(r#"{"state": "voting", "limit": 20}"#).unwrap(),
+            serde_json::from_str::<Value>(r#"{"elections": [{"electionId": "eng-offsite-2026", "title": "Engineering offsite 2026", "state": "voting", "votingOpensAt": "2026-11-08T00:00:00Z", "votingClosesAt": "2026-11-15T00:00:00Z", "binding": false, "ticketHeld": false, "ballotBoxAttention": "unreachable"}]}"#).unwrap()
+        ),
+        checked!(
+            s::elections::show::v0_7::Payload,
+            s::elections::show::v0_7::Response,
+            serde_json::from_str::<Value>(r#"{"electionId": "eng-offsite-2026", "presentation": {"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiablePresentation"], "holder": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "nonce": "urn:uuid:9e0f1a2b-3c4d-45e6-8f70-8192a3b4c5d6", "domain": "did:webvh:QmCommunity:community.example", "verifiableCredential": [{"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiableCredential", "MembershipCredential"], "issuer": "did:webvh:QmGroupEng:community.example:groups:g7", "validFrom": "2026-10-25T00:00:00Z", "validUntil": "2026-11-24T00:00:00Z", "credentialSubject": {"id": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}, "proof": {"type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022", "proofValue": "z5vExampleCredentialProof"}}], "proof": {"type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022", "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK#z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "proofPurpose": "authentication", "proofValue": "z2pExamplePresentationProof"}}}"#).unwrap(),
+            serde_json::from_str::<Value>(r#"{"manifest": {"electionId": "eng-offsite-2026", "community": "did:webvh:QmCommunity:community.example", "title": "Engineering offsite 2026", "questions": [{"key": "venue", "type": "choice", "text": "Where should we meet?", "options": [{"key": "lisbon"}, {"key": "berlin"}], "minSelections": 1, "maxSelections": 1, "optional": true}], "secrecy": "open", "roll": {"rule": "credential", "memberOf": "did:webvh:QmGroupEng:community.example:groups:g7"}, "registrationOpensAt": "2026-11-01T00:00:00Z", "votingOpensAt": "2026-11-08T00:00:00Z", "votingClosesAt": "2026-11-15T00:00:00Z", "revote": "replace", "board": {"visibility": "public", "auditors": ["did:web:audit.example"]}, "ballotBox": "did:web:ballots.example", "binding": false, "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "manifestDigest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR", "state": "registration", "parameters": {"suite": "ps-ddh-bls12381", "votingKey": "z3Xef1JY2x1s2vY6yKWfLu8Ap2vKuoZGwaQLZ2tjq8QkEZbGeZyaNgtznZ8B7N1yf14"}, "disclosure": {"ballotBox": "did:web:ballots.example", "ballotBoxOperator": "Ballots Example Ltd", "sameOperator": false, "boardVisibility": "public", "auditors": ["did:web:audit.example"], "revote": "replace", "coercionResistance": false, "rollCredential": {"memberOf": "did:webvh:QmGroupEng:community.example:groups:g7", "memberOfKind": "communityGroup", "memberOfName": "Engineering", "presenterDisclosed": true}}, "checkpoints": [], "ticketsIssued": 12, "ballotBox": {"lastAnsweredAt": "2026-11-08T06:00:02Z", "failingSince": "2026-11-08T12:00:00Z", "failures": 12, "lastError": "no answer within 30s", "attention": {"reason": "unreachable", "since": "2026-11-08T12:00:00Z"}}}"#).unwrap()
         ),
         checked!(
             s::elections::tickets::issue::v0_3::Payload,
@@ -4619,6 +5246,58 @@ fn anonymous_event_witnesses() -> Vec<Conformance> {
                 registration.replace("\"going\"", "\"withdrawn\"")
             ))
         ),
+        // A seat in an anonymous event's session (VTI-EVT-309): the tag's own seat, a count.
+        checked!(
+            s::sessions::seats::anonymous::reserve::v0_1::Payload,
+            s::sessions::seats::anonymous::reserve::v0_1::Response,
+            v(&format!(
+                r#"{{"sessionId": "ses_RustWorkshopRoomB001", "attestation": {ATT}}}"#
+            )),
+            v(
+                r#"{"session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_QuietMeetingNov2026", "title": "Hands-on", "startsAfterMinutes": 0, "durationMinutes": 60, "startsAt": "2026-11-30T18:30:00Z", "endsAt": "2026-11-30T19:30:00Z", "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 13}, "mine": true}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z"}, "changed": true}"#
+            )
+        ),
+        checked!(
+            s::sessions::seats::anonymous::release::v0_1::Payload,
+            s::sessions::seats::anonymous::release::v0_1::Response,
+            v(&format!(
+                r#"{{"sessionId": "ses_RustWorkshopRoomB001", "attestation": {ATT}}}"#
+            )),
+            v(
+                r#"{"session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_QuietMeetingNov2026", "title": "Hands-on", "startsAfterMinutes": 0, "durationMinutes": 60, "startsAt": "2026-11-30T18:30:00Z", "endsAt": "2026-11-30T19:30:00Z", "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 12}, "mine": false}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z"}, "changed": true}"#
+            )
+        ),
+        // Posting to an anonymous event's board (VTI-EVT-251, 252): shown with no author.
+        checked!(
+            vti_specs::vtc::boards::anonymous::propose::v0_1::Payload,
+            vti_specs::vtc::boards::anonymous::propose::v0_1::Response,
+            v(&format!(
+                r#"{{"boardId": "brd_CircleTopics2026x", "title": "Coping with the holidays", "description": "Sharing what helps when the season is hard.", "attestation": {ATT}}}"#
+            )),
+            v(
+                r#"{"idea": {"ideaId": "ida_CardsWithoutNames01", "boardId": "brd_CircleTopics2026x", "state": "proposed", "title": "Coping with the holidays", "description": "Sharing what helps when the season is hard.", "proposer": {}, "proposedAt": "2026-12-01T19:00:01Z", "noteCount": 0}}"#
+            )
+        ),
+        checked!(
+            vti_specs::vtc::boards::anonymous::note::v0_1::Payload,
+            vti_specs::vtc::boards::anonymous::note::v0_1::Response,
+            v(&format!(
+                r#"{{"boardId": "brd_CircleTopics2026x", "ideaId": "ida_CardsWithoutNames01", "text": "Walks help.", "attestation": {ATT}}}"#
+            )),
+            v(
+                r#"{"note": {"noteId": "bnt_WalksHelpNote0001", "boardId": "brd_CircleTopics2026x", "ideaId": "ida_CardsWithoutNames01", "author": {}, "text": "Walks help.", "createdAt": "2026-12-01T19:05:00Z", "state": "visible"}}"#
+            )
+        ),
+        checked!(
+            vti_specs::vtc::boards::anonymous::withdraw::v0_1::Payload,
+            vti_specs::vtc::boards::anonymous::withdraw::v0_1::Response,
+            v(&format!(
+                r#"{{"boardId": "brd_CircleTopics2026x", "noteId": "bnt_WalksHelpNote0001", "attestation": {ATT}}}"#
+            )),
+            v(
+                r#"{"note": {"noteId": "bnt_WalksHelpNote0001", "boardId": "brd_CircleTopics2026x", "ideaId": "ida_CardsWithoutNames01", "author": {}, "createdAt": "2026-12-01T19:05:00Z", "state": "withdrawn"}}"#
+            )
+        ),
     ]
 }
 
@@ -4637,7 +5316,10 @@ fn pcs_witnesses() -> Vec<Conformance> {
     }
 
     const MB: &str = "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK";
-    let date = |d: &str| d.parse::<chrono::NaiveDate>().expect("fixture date");
+    let date = |d: &str| {
+        crate::tt_dates::to_rfc3339_date(d.parse::<vti_rooms::clock::Day>().expect("fixture date"))
+            .expect("fixture date")
+    };
     let window = || {
         finish::<_, s::vetting::vetters::event_mode::v0_1::Window>(
             s::vetting::vetters::event_mode::v0_1::Window::builder()
@@ -4744,7 +5426,9 @@ fn pcs_witnesses() -> Vec<Conformance> {
             to_v(finish::<_, s::vetting::pcs_challenge::v0_1::Response>(
                 s::vetting::pcs_challenge::v0_1::Response::builder()
                     .challenge("0123456789abcdef0123456789abcdef")
-                    .expires_at(TS.parse::<DateTime<chrono::Utc>>().unwrap())
+                    .expires_at(vta_sdk::tt_time::stamp(
+                        affinidi_time::parse_rfc3339(TS).unwrap()
+                    ))
             ))
         ),
         // The community's own admin verb: turn hidden vetting on (or rotate its
@@ -4967,11 +5651,8 @@ fn status_credential_delivery_speaks_its_published_schema() {
             decided_at: None,
             credentials_delivered: Some(resend == jr::CredentialResend::NotNeeded),
             credential_resend: Some(resend),
-            retry_after: (resend == jr::CredentialResend::RateLimited).then(|| {
-                DateTime::parse_from_rfc3339(TS)
-                    .expect("fixture ts")
-                    .with_timezone(&chrono::Utc)
-            }),
+            retry_after: ((resend == jr::CredentialResend::RateLimited)
+                .then(|| vti_rooms::clock::parse_rfc3339(TS).expect("fixture ts"))),
         });
         parses::<R>(v.clone()).unwrap_or_else(|e| panic!("{resend:?}: {e}\n{v:#}"));
         validates::<R>(&v).unwrap_or_else(|e| panic!("{resend:?}: {e}\n{v:#}"));

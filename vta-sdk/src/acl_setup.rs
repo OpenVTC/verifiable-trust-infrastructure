@@ -1,7 +1,9 @@
 //! Mediator ACL setup for DIDComm/TSP clients.
 //!
 //! After a client successfully connects to a mediator, it configures its own per-DID
-//! ACL to accept all messages despite potentially restrictive global ACL defaults.
+//! ACL to accept its own (authenticated, forwarded) traffic despite potentially
+//! restrictive global ACL defaults. Anonymous receive and invite creation stay at
+//! the mediator's default (VTI-B051).
 //! This allows the client to receive messages while maintaining the flexibility to set
 //! more restrictive ACLs on specific contexts or integrations if needed.
 //!
@@ -78,10 +80,10 @@ use tracing::{debug, info, warn};
 // its `account_update` takes those, not `vti_specs`.
 use affinidi_tdk::messaging::tasks::messaging::account;
 
-/// Set a client's own ACL on the mediator to accept all messages.
+/// Set a client's own ACL on the mediator to accept its own forwarded traffic.
 ///
 /// Call this immediately after a connection to the mediator succeeds. The client
-/// sets its per-DID ACL to allow all message types, which overrides any
+/// sets its per-DID ACL to accept its own forwarded traffic, which overrides any
 /// restrictive global ACL settings on the mediator while still respecting
 /// per-context ACLs configured for integrations.
 ///
@@ -147,9 +149,9 @@ async fn set_client_acl_internal(
     // SHA-256 hex of the DID — the mediator's account-key convention.
     let client_did_hash = client_acl_hash(client_did);
 
-    // Build an "allow all" ACL that accepts every message type. Fields left
+    // Build the own-account ACL (delivery only; see `build_own_account_acl`). Fields left
     // `None` (e.g. the self-manage flags) keep the mediator's existing value.
-    let acl = build_allow_all_acl();
+    let acl = build_own_account_acl();
 
     let atm_profile_arc = Arc::new(atm_profile);
 
@@ -202,7 +204,7 @@ async fn set_client_acl_internal(
     Ok(())
 }
 
-/// Provision a client's own allow-all mediator ACL over an **already
+/// Provision a client's own mediator ACL over an **already
 /// connected** profile, awaiting the result.
 ///
 /// Unlike [`set_client_acl_on_connection`] (fire-and-forget, which builds its
@@ -225,10 +227,52 @@ pub async fn set_client_acl_with_profile(
     channel: &str,
     client_name: &str,
 ) {
+    match try_set_client_acl_with_profile(atm, profile, client_did).await {
+        Ok(()) => info!(
+            channel,
+            client_did = %client_did,
+            client = client_name,
+            "client ACL configured on mediator"
+        ),
+        Err(e) => debug!(
+            channel,
+            client_did = %client_did,
+            error = %e,
+            client = client_name,
+            "client ACL request did not complete (mediator may still process asynchronously)"
+        ),
+    }
+}
+
+/// Why [`try_set_client_acl_with_profile`] could not confirm the update.
+///
+/// Neither case proves the update was *not* applied: the mediator applies the
+/// ACL before it answers, so a lost or late reply can follow a successful
+/// change. A caller that must not stay silent about a closed account (a
+/// service whose inbound depends on it) reports these; a client connect, which
+/// tolerates either, uses [`set_client_acl_with_profile`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum AclSetupError {
+    /// The mediator answered with an error, or the request failed in transit.
+    #[error("account/update failed: {0}")]
+    Failed(String),
+    /// No answer within the bound.
+    #[error("account/update unanswered after {0:?}")]
+    TimedOut(std::time::Duration),
+}
+
+/// [`set_client_acl_with_profile`], returning the outcome instead of logging
+/// it, so the caller decides how loudly to report a failure.
+pub async fn try_set_client_acl_with_profile(
+    atm: &ATM,
+    profile: &Arc<ATMProfile>,
+    client_did: &str,
+) -> Result<(), AclSetupError> {
     // SHA-256 hex of the DID — the mediator's account-key convention.
     let client_did_hash = client_acl_hash(client_did);
 
-    let acl = build_allow_all_acl();
+    let acl = build_own_account_acl();
 
     // Bound the round-trip so a stuck mediator can't hang the caller.
     const ACL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -239,35 +283,19 @@ pub async fn set_client_acl_with_profile(
     )
     .await
     {
-        Ok(Ok(_)) => info!(
-            channel,
-            client_did = %client_did,
-            client = client_name,
-            "client ACL configured on mediator"
-        ),
-        Ok(Err(e)) => debug!(
-            channel,
-            client_did = %client_did,
-            error = %e,
-            client = client_name,
-            "client ACL request error (mediator may still process asynchronously)"
-        ),
-        Err(_) => debug!(
-            channel,
-            client_did = %client_did,
-            client = client_name,
-            "client ACL request timed out (mediator may still process asynchronously)"
-        ),
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(AclSetupError::Failed(e.to_string())),
+        Err(_) => Err(AclSetupError::TimedOut(ACL_TIMEOUT)),
     }
 }
 
-/// Provision a client's own allow-all mediator ACL over **TSP**, as a Direct
+/// Provision a client's own mediator ACL over **TSP**, as a Direct
 /// message addressed to the mediator.
 ///
 /// The TSP twin of [`set_client_acl_with_profile`], for a client whose mediator
 /// it reaches over TSP — including a TSP-only mediator, which no DIDComm-issued
 /// task can reach at all. Same task (`messaging/account/update/0.1`), same
-/// allow-all ACL, same account key (`sha256(did)`), so whichever arm runs, the
+/// own-account ACL, same account key (`sha256(did)`), so whichever arm runs, the
 /// account ends up authorised for both transports.
 ///
 /// **Reports what it sent, not what happened.** A successful send means the
@@ -288,7 +316,7 @@ pub async fn set_client_acl_over_tsp(
     channel: &str,
     client_name: &str,
 ) {
-    let doc = match build_account_update_document(client_did, mediator_did) {
+    let doc = match build_account_update_document(atm, client_did, mediator_did).await {
         Ok(doc) => doc,
         Err(e) => {
             debug!(
@@ -320,6 +348,10 @@ pub async fn set_client_acl_over_tsp(
     }
 }
 
+/// The Type URI of the mediator's `messaging/account/update` 0.2.
+#[cfg(feature = "tsp")]
+const ACCOUNT_UPDATE_0_2: &str = "https://trusttasks.org/spec/messaging/account/update/0.2";
+
 /// The `messaging/account/update/0.1` request that opens `client_did`'s account,
 /// serialised as the bare Trust Task document TSP carries.
 ///
@@ -327,8 +359,12 @@ pub async fn set_client_acl_over_tsp(
 /// where DIDComm wraps it in a binding envelope whose `body` is the document.
 /// The mediator's TSP arm recognises a request by parsing the payload and
 /// matching its type, so what goes here has to be the document itself.
+///
+/// Signed by the client: mediator 0.62 refuses an unsigned `account/update`
+/// (`e.p.proofRequired`), and the DIDComm arm's SDK signs its copy too.
 #[cfg(feature = "tsp")]
-fn build_account_update_document(
+async fn build_account_update_document(
+    atm: &ATM,
     client_did: &str,
     mediator_did: &str,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
@@ -336,18 +372,60 @@ fn build_account_update_document(
 
     let payload: account::update::v0_2::Payload = account::update::v0_2::Payload::builder()
         .did(client_acl_hash(client_did))
-        .acl(Some(build_allow_all_acl()))
+        .acl(Some(build_own_account_acl()))
         .try_into()
         .map_err(|e| format!("account/update payload: {e:?}"))?;
 
+    // Built as JSON: the payload type is the messaging SDK's, generated for
+    // its own trust-tasks-rs, which need not be the one this crate builds its
+    // `TrustTask` with.
+    //
     // `issuer`/`recipient` are set explicitly: the mediator's
     // `validate_basic` checks the document is addressed to it, and the TSP
     // envelope's sender is what authorises the change, so both have to be on
     // the document rather than inferred.
-    let mut doc = TrustTask::for_payload(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
+    let mut doc: TrustTask<serde_json::Value> = TrustTask::new(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        ACCOUNT_UPDATE_0_2.parse()?,
+        serde_json::to_value(&payload)?,
+    );
     doc.issuer = Some(client_did.to_string());
     doc.recipient = Some(mediator_did.to_string());
+    // Mediator 0.62 refuses a document without `issuedAt` (SPEC §7.2: its
+    // consumer policy bounds the duplicate-execution record by it), as
+    // `e.p.expired`. Whole seconds, never in the future.
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
+
+    let key = client_signing_key(atm, client_did).await?;
+    crate::trust_task_sign::sign_in_place_with(&mut doc, &key).await?;
     Ok(serde_json::to_vec(&doc)?)
+}
+
+/// The client's own Ed25519 key, as the ATM holds it: the first of its DID's
+/// `authentication` methods whose secret the ATM's resolver has. The same
+/// choice the SDK makes when it signs a Trust Task for a profile.
+#[cfg(feature = "tsp")]
+async fn client_signing_key(
+    atm: &ATM,
+    client_did: &str,
+) -> Result<crate::trust_task_sign::HolderKey, Box<dyn std::error::Error + Send + Sync>> {
+    use affinidi_did_common::DocumentExt as _;
+    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+    use affinidi_tdk::secrets_resolver::secrets::KeyType;
+
+    let tdk = atm.get_tdk();
+    let resolved = tdk.did_resolver().resolve(client_did).await?;
+    for kid in resolved.doc.find_authentication(None) {
+        if let Some(secret) = tdk.secrets_resolver().get_secret(kid).await
+            && secret.get_key_type() == KeyType::Ed25519
+        {
+            return Ok(crate::trust_task_sign::HolderKey::new(
+                kid,
+                secret.get_private_keymultibase()?,
+            )?);
+        }
+    }
+    Err(format!("no Ed25519 authentication key held for {client_did}").into())
 }
 
 /// SHA-256 hex of a DID — the mediator's per-account ACL key
@@ -363,17 +441,21 @@ fn client_acl_hash(did: &str) -> String {
         .collect()
 }
 
-/// Build a wire-format ACL that allows all message types.
+/// Build the wire-format ACL a client sets on its own mediator account.
 ///
-/// This creates a `MediatorAcl` wire format (the `acl` member of the trust-tasks
-/// `messaging/account/update/0.1` task, which superseded `acl/set/0.1`) that
-/// permits sending, receiving, forwarding, and anonymous messages. The
-/// access-list mode is set to ExplicitDeny (denylist semantics), allowing all
-/// except explicitly denied entries.
-fn build_allow_all_acl() -> account::update::v0_2::MediatorAcl {
-    // The self-manage flags are deliberately left unset so the mediator's
-    // defaults apply — which is what the builder does with a member never
-    // named, exactly as `..Default::default()` did.
+/// Opens what the client's own traffic needs: sending and receiving, and
+/// forwarded delivery both ways, which is how every reply from a VTA arrives.
+/// The access-list mode is ExplicitDeny (denylist semantics).
+///
+/// **`anon_receive` and `create_invites` are left unset (VTI-B051).** Unset
+/// means the mediator keeps its own value, which for a new account is the
+/// operator's `global_acl_default`. Neither is something a client needs:
+/// every VTA, VTC and client message is authcrypt, so names its sender, and
+/// no client mints out-of-band invitations through the mediator. Opening
+/// them here overrode an operator who had closed them, so anyone could fill
+/// the mailbox anonymously. The self-manage flags are unset for the same
+/// reason.
+fn build_own_account_acl() -> account::update::v0_2::MediatorAcl {
     account::update::v0_2::MediatorAcl::builder()
         .blocked(Some(false))
         .local(Some(true))
@@ -381,8 +463,6 @@ fn build_allow_all_acl() -> account::update::v0_2::MediatorAcl {
         .receive_messages(Some(true))
         .send_forwarded(Some(true))
         .receive_forwarded(Some(true))
-        .create_invites(Some(true))
-        .anon_receive(Some(true))
         .access_list_mode(Some(
             account::update::v0_2::MediatorAclAccessListMode::ExplicitDeny,
         ))
@@ -416,27 +496,38 @@ mod tests {
     }
 
     #[test]
-    fn allow_all_acl_opens_everything_but_blocked() {
-        // Serialize so the assertion is agnostic to the wire type's field-name
-        // casing: every boolean must be `true` except the `blocked` flag, and
-        // the forwarded-delivery flags (the whole point) must be present.
-        let v = serde_json::to_value(build_allow_all_acl()).expect("MediatorAcl serializes");
+    fn own_account_acl_opens_delivery_and_nothing_else() {
+        // Serialized so the assertion is agnostic to the wire type's field-name
+        // casing: every boolean set must be `true` except `blocked`, and the
+        // forwarded-delivery flags (the whole point) must be present.
+        let v = serde_json::to_value(build_own_account_acl()).expect("MediatorAcl serializes");
         let obj = v.as_object().expect("acl serializes to a JSON object");
         let mut saw_forwarded = false;
         for (field, value) in obj {
             let Some(b) = value.as_bool() else { continue };
             if field.to_ascii_lowercase().contains("block") {
-                assert!(!b, "`{field}` must be false in an allow-all ACL");
+                assert!(!b, "`{field}` must be false");
             } else {
-                assert!(b, "`{field}` must be true in an allow-all ACL");
+                assert!(b, "`{field}` must be true");
             }
             if field.to_ascii_lowercase().contains("forwarded") {
                 saw_forwarded = true;
             }
         }
-        assert!(
-            saw_forwarded,
-            "allow-all ACL must set the forwarded-delivery flags"
-        );
+        assert!(saw_forwarded, "the forwarded-delivery flags must be set");
+    }
+
+    /// VTI-B051: a client does not open its account to anonymous senders or
+    /// to invite creation; those stay at the operator's mediator default.
+    #[test]
+    fn own_account_acl_leaves_anonymous_receive_and_invites_to_the_mediator() {
+        let v = serde_json::to_value(build_own_account_acl()).expect("MediatorAcl serializes");
+        let obj = v.as_object().expect("acl serializes to a JSON object");
+        for (field, value) in obj {
+            let f = field.to_ascii_lowercase();
+            if f.contains("anon") || f.contains("invite") {
+                assert!(value.is_null(), "`{field}` must be left unset, got {value}");
+            }
+        }
     }
 }

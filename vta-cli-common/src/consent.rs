@@ -36,6 +36,7 @@
 use std::time::Duration;
 
 use vta_sdk::error::VtaError;
+use vta_sdk::untrusted_text::sanitize_display;
 
 /// How often to re-ask while the request is pending.
 ///
@@ -64,33 +65,59 @@ pub enum ConsentOutcome {
 
 /// Print the approval prompt for a freshly raised consent request.
 fn announce(payload_digest: &str, approver_set: &str, min_approvals: u32, exclude_requester: bool) {
+    eprint!(
+        "{}",
+        announcement(
+            payload_digest,
+            approver_set,
+            min_approvals,
+            exclude_requester
+        )
+    );
+}
+
+/// The text [`announce`] prints.
+fn announcement(
+    payload_digest: &str,
+    approver_set: &str,
+    min_approvals: u32,
+    exclude_requester: bool,
+) -> String {
     // The code the approving device shows: derived from the decoded digest,
     // exactly as every approver surface derives it. Printing the digest itself
     // left the operator comparing a `zQm…` string against six hex characters.
+    //
+    // Both values come from the VTA's ConsentRequired reply: escape control
+    // characters so a hostile reply cannot overwrite this warning (VTI-B032).
     let code = vta_sdk::task_consent::match_code(payload_digest)
-        .unwrap_or_else(|_| payload_digest.to_string());
-    eprintln!();
-    eprintln!("  Approval required before this can run.");
-    eprintln!();
-    eprintln!("      code: {code}");
-    eprintln!();
+        .unwrap_or_else(|_| sanitize_display(payload_digest));
+    let approver_set = sanitize_display(approver_set);
+    let mut t = String::new();
+    t.push('\n');
+    t.push_str("  Approval required before this can run.\n\n");
+    t.push_str(&format!("      code: {code}\n\n"));
     if exclude_requester {
-        eprintln!(
+        t.push_str(&format!(
             "  {min_approvals} approval(s) needed from `{approver_set}`, and this device is not \
-             eligible to give them — your policy requires a different device."
+             eligible to give them — your policy requires a different device.\n"
+        ));
+        t.push_str(
+            "  Check the code above matches the one on your approving device, then approve\n",
         );
-        eprintln!("  Check the code above matches the one on your approving device, then approve");
-        eprintln!("  it there. Do not approve a code that differs: a mismatch means the change");
-        eprintln!("  being shown is not the change that would be made.");
+        t.push_str("  it there. Do not approve a code that differs: a mismatch means the change\n");
+        t.push_str("  being shown is not the change that would be made.\n");
     } else {
-        eprintln!(
+        t.push_str(&format!(
             "  {min_approvals} approval(s) needed from `{approver_set}`. This device may give \
-             one if its DID is a member of that set."
-        );
-        eprintln!("  Approve on whichever enrolled device is showing this code.");
+             one if its DID is a member of that set.\n"
+        ));
+        t.push_str("  Approve on whichever enrolled device is showing this code.\n");
     }
-    eprintln!();
-    eprintln!("  Waiting… (Ctrl-C to stop; the request stays pending and re-running resumes it)");
+    t.push('\n');
+    t.push_str(
+        "  Waiting… (Ctrl-C to stop; the request stays pending and re-running resumes it)\n",
+    );
+    t
 }
 
 /// Run `submit`, and if the VTA defers it for consent, wait for the approval
@@ -171,6 +198,22 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// VTI-B032: a hostile ConsentRequired reply cannot overwrite the warning.
+    #[test]
+    fn announcement_escapes_reply_supplied_text() {
+        for exclude in [true, false] {
+            let t = announcement(
+                "not-a-digest\u{1b}[1A",
+                "set\u{1b}[2K\r\u{202e}",
+                1,
+                exclude,
+            );
+            assert!(!t.chars().any(|c| c.is_control() && c != '\n'), "{t:?}");
+            assert!(!t.contains('\u{202e}'), "{t:?}");
+            assert!(t.contains("set\\u{1b}[2K\\r"), "{t:?}");
+        }
+    }
 
     fn consent_required(challenge: &str) -> VtaError {
         VtaError::ConsentRequired {

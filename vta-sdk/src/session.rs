@@ -47,6 +47,252 @@ struct Session {
     /// (maybe over chat/email) does not remain long-lived.
     #[serde(default)]
     needs_rotation: bool,
+    /// `createdBy` of the ACL entry the VTA answered `acl/swap-key/0.1` with
+    /// when this session's `client_did` was rotated in: the DID that granted
+    /// the entry, preserved exactly across the swap (VTI-CLT-029). `None` for
+    /// a session that never rotated, or rotated before this was recorded. Read
+    /// through [`SessionStore::granted_by`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    granted_by: Option<String>,
+    /// The rest of a post-quantum client identity — a `did:peer:2` minted by
+    /// [`crate::did_peer::mint_pq_client_peer`], whose Ed25519 `#key-1` is
+    /// `private_key`. `None` for a `did:key` session, and for every session
+    /// written before this field existed, which therefore load unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq: Option<PqClientKeys>,
+}
+
+/// The keys a post-quantum `did:peer:2` session holds besides its Ed25519
+/// `#key-1`: the X25519 key-agreement key `#key-2`, the ML-DSA-65 seed of
+/// `#key-3` and, for an identity minted with one, the ML-KEM-1024
+/// key-agreement key `#key-4` — each multibase as the bundle carries it. The
+/// ids are not stored: [`crate::did_peer::mint_pq_client_peer`] fixes them as
+/// `<did>#key-N`.
+#[derive(Clone, Serialize, Deserialize)]
+struct PqClientKeys {
+    key_agreement_private_key: crate::secret_string::SecretString,
+    ml_dsa_65_seed: crate::secret_string::SecretString,
+    /// `None` for an identity minted before the ML-KEM key was added, which
+    /// loads unchanged and is moved onto one by
+    /// [`SessionStore::upgrade_to_post_quantum`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ml_kem_1024_private_key: Option<crate::secret_string::SecretString>,
+    /// The `MLKEM768-X25519` key TSP to this identity is sealed to. `None` for
+    /// an identity minted before it was added, as above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mlkem768_x25519_seed: Option<crate::secret_string::SecretString>,
+}
+
+/// Written by hand so no key reaches a log.
+impl std::fmt::Debug for PqClientKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqClientKeys")
+            .field("key_agreement_private_key", &"<redacted>")
+            .field("ml_dsa_65_seed", &"<redacted>")
+            .field(
+                "ml_kem_1024_private_key",
+                &self.ml_kem_1024_private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "mlkem768_x25519_seed",
+                &self.mlkem768_x25519_seed.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Key ids of a [`crate::did_peer::mint_pq_client_peer`] identity.
+const PQ_PEER_SIGNING_FRAGMENT: &str = "#key-1";
+const PQ_PEER_KEY_AGREEMENT_FRAGMENT: &str = "#key-2";
+const PQ_PEER_ML_DSA_FRAGMENT: &str = "#key-3";
+const PQ_PEER_ML_KEM_FRAGMENT: &str = "#key-4";
+const PQ_PEER_TSP_KEM_FRAGMENT: &str = "#key-5";
+
+impl PqClientKeys {
+    /// The two keys of `bundle` beyond its Ed25519 `#key-1`, which must be
+    /// laid out as [`crate::did_peer::mint_pq_client_peer`] lays it out.
+    /// Returns that `#key-1` key beside them.
+    fn from_bundle(
+        bundle: &crate::did_secrets::DidSecretsBundle,
+    ) -> Result<(String, Self), Box<dyn std::error::Error>> {
+        use crate::keys::KeyType;
+        let find = |fragment: &str, kind: KeyType| {
+            let id = format!("{}{fragment}", bundle.did);
+            bundle
+                .secrets
+                .iter()
+                .find(|e| e.key_id == id && e.key_type == kind)
+                .map(|e| e.private_key_multibase.to_string())
+                .ok_or_else(|| {
+                    format!("the identity holds no {kind:?} key {fragment}: not a post-quantum client did:peer")
+                })
+        };
+        let signing = find(PQ_PEER_SIGNING_FRAGMENT, KeyType::Ed25519)?;
+        // Optional: an identity minted before the ML-KEM or the TSP key was
+        // added has none. A `#key-4` or `#key-5` of another type is not that
+        // identity's layout, and is refused rather than silently dropped.
+        let find_optional = |fragment: &str, kind: KeyType| {
+            let id = format!("{}{fragment}", bundle.did);
+            bundle
+                .secrets
+                .iter()
+                .any(|e| e.key_id == id)
+                .then(|| find(fragment, kind).map(crate::secret_string::SecretString::new))
+                .transpose()
+        };
+        let keys = Self {
+            key_agreement_private_key: crate::secret_string::SecretString::new(find(
+                PQ_PEER_KEY_AGREEMENT_FRAGMENT,
+                KeyType::X25519,
+            )?),
+            ml_dsa_65_seed: crate::secret_string::SecretString::new(find(
+                PQ_PEER_ML_DSA_FRAGMENT,
+                KeyType::MlDsa65,
+            )?),
+            ml_kem_1024_private_key: find_optional(PQ_PEER_ML_KEM_FRAGMENT, KeyType::MlKem1024)?,
+            mlkem768_x25519_seed: find_optional(PQ_PEER_TSP_KEM_FRAGMENT, KeyType::MlKem768X25519)?,
+        };
+        Ok((signing, keys))
+    }
+}
+
+/// The keys a session's client signs and receives with — the one place
+/// every connect, login and rotation asks, so a post-quantum session is never
+/// handed to a path that would read it as a `did:key`.
+enum ClientKeys {
+    /// A `did:key`: both messaging keys come from its one Ed25519 seed.
+    DidKey { did: String, private_key: String },
+    /// A hybrid `did:peer:2` (Ed25519, X25519, ML-DSA-65 and, minted since
+    /// trust-tasks-tf #1648, ML-KEM-1024 and later the TSP
+    /// `MLKEM768-X25519`): independent keys, and an ML-DSA-65
+    /// proof beside every Ed25519 one.
+    PqPeer(crate::did_secrets::DidSecretsBundle),
+}
+
+impl ClientKeys {
+    fn did(&self) -> &str {
+        match self {
+            Self::DidKey { did, .. } => did,
+            Self::PqPeer(bundle) => &bundle.did,
+        }
+    }
+
+    /// What signs this client's Trust Tasks: a proof set for the peer.
+    fn holder_key(
+        &self,
+    ) -> Result<crate::trust_task_sign::HolderKey, crate::trust_task_sign::TrustTaskSignError> {
+        match self {
+            Self::DidKey { did, private_key } => {
+                crate::trust_task_sign::HolderKey::from_did_key(did, private_key)
+            }
+            Self::PqPeer(bundle) => crate::did_peer::pq_client_holder_key(bundle),
+        }
+    }
+
+    /// The producer identity a [`crate::client::VtaClient`] signs as.
+    fn identity(&self, vta_did: &str) -> crate::client::ClientIdentity {
+        match self {
+            Self::DidKey { did, private_key } => {
+                crate::client::ClientIdentity::did_key(did, private_key, vta_did)
+            }
+            Self::PqPeer(bundle) => crate::client::ClientIdentity::from_bundle(bundle, vta_did)
+                .expect("a post-quantum client bundle always holds its Ed25519 #key-1"),
+        }
+    }
+
+    /// The signing and key-agreement secrets its mediator session holds.
+    fn messaging_secrets(
+        &self,
+    ) -> Result<Vec<affinidi_tdk::secrets_resolver::secrets::Secret>, Box<dyn std::error::Error>>
+    {
+        match self {
+            Self::DidKey { did, private_key } => {
+                let seed = crate::did_key::decode_private_key_multibase(private_key)?;
+                let secrets = crate::did_key::secrets_from_did_key(did, &seed)?;
+                Ok(vec![secrets.signing, secrets.key_agreement])
+            }
+            Self::PqPeer(bundle) => Ok(crate::did_key::secrets_from_bundle(bundle)?),
+        }
+    }
+
+    /// The Ed25519 key that signs the `acl/swap-key` presentation, and the
+    /// verification method naming it.
+    fn swap_signer(
+        &self,
+    ) -> Result<(ed25519_dalek::SigningKey, String), Box<dyn std::error::Error>> {
+        let (private_key, vm) = match self {
+            Self::DidKey { did, private_key } => {
+                let mb = did.strip_prefix("did:key:").unwrap_or(did);
+                (private_key.as_str(), format!("{did}#{mb}"))
+            }
+            Self::PqPeer(bundle) => {
+                let entry = bundle
+                    .trust_task_signing_key()
+                    .ok_or("the post-quantum client bundle holds no Ed25519 key")?;
+                (entry.private_key_multibase.as_str(), entry.key_id.clone())
+            }
+        };
+        let seed = crate::did_key::decode_private_key_multibase(private_key)?;
+        Ok((ed25519_dalek::SigningKey::from_bytes(&seed), vm))
+    }
+}
+
+impl Session {
+    /// This session's keys: a `did:key`, or the post-quantum `did:peer:2`
+    /// its [`PqClientKeys`] complete.
+    fn keys(&self) -> ClientKeys {
+        match &self.pq {
+            None => ClientKeys::DidKey {
+                did: self.client_did.clone(),
+                private_key: self.private_key.clone(),
+            },
+            Some(pq) => {
+                use crate::did_secrets::{DidSecretsBundle, SecretEntry};
+                use crate::keys::KeyType;
+                let did = &self.client_did;
+                let entry = |fragment: &str, key_type: KeyType, key: &str| SecretEntry {
+                    key_id: format!("{did}{fragment}"),
+                    key_type,
+                    private_key_multibase: key.to_string(),
+                };
+                let mut secrets = vec![
+                    entry(
+                        PQ_PEER_SIGNING_FRAGMENT,
+                        KeyType::Ed25519,
+                        &self.private_key,
+                    ),
+                    entry(
+                        PQ_PEER_KEY_AGREEMENT_FRAGMENT,
+                        KeyType::X25519,
+                        pq.key_agreement_private_key.expose(),
+                    ),
+                    entry(
+                        PQ_PEER_ML_DSA_FRAGMENT,
+                        KeyType::MlDsa65,
+                        pq.ml_dsa_65_seed.expose(),
+                    ),
+                ];
+                if let Some(kem) = &pq.ml_kem_1024_private_key {
+                    secrets.push(entry(
+                        PQ_PEER_ML_KEM_FRAGMENT,
+                        KeyType::MlKem1024,
+                        kem.expose(),
+                    ));
+                }
+                if let Some(seed) = &pq.mlkem768_x25519_seed {
+                    secrets.push(entry(
+                        PQ_PEER_TSP_KEM_FRAGMENT,
+                        KeyType::MlKem768X25519,
+                        seed.expose(),
+                    ));
+                }
+                ClientKeys::PqPeer(DidSecretsBundle {
+                    did: did.clone(),
+                    secrets,
+                })
+            }
+        }
+    }
 }
 
 /// Written by hand so the private key and access token never reach a log: a derived `Debug` would print them.
@@ -63,6 +309,7 @@ impl std::fmt::Debug for Session {
             .field("access_expires_at", &self.access_expires_at)
             .field("token_origin", &self.token_origin)
             .field("needs_rotation", &self.needs_rotation)
+            .field("pq", &self.pq)
             .finish()
     }
 }
@@ -178,7 +425,17 @@ pub trait SessionBackend: Send + Sync {
     fn save(&self, key: &str, value: &str) -> Result<(), Box<dyn std::error::Error>>;
     /// Remove a session by key.
     fn clear(&self, key: &str);
+
+    /// How this backend protects what it holds at rest. A backend that does
+    /// not say is taken to be plaintext, so a [`RecordStore`] over it asks for
+    /// a seal key before it writes a record.
+    fn protection(&self) -> BackendProtection {
+        BackendProtection::Plaintext
+    }
 }
+
+mod records;
+pub use records::{BackendProtection, RecordError, RecordStore, SealKey};
 
 // ── Built-in backends ───────────────────────────────────────────────
 //
@@ -199,6 +456,9 @@ use backends::default_backend;
 /// provide their own backend via [`SessionStore::with_backend`].
 pub struct SessionStore {
     backend: Box<dyn SessionBackend>,
+    /// How every DIDComm connect this store makes connects
+    /// ([`with_connect_options`](Self::with_connect_options)).
+    connect_options: crate::didcomm_session::ConnectOptions,
 }
 
 impl SessionStore {
@@ -212,6 +472,7 @@ impl SessionStore {
     pub fn new(service_name: &str, sessions_dir: PathBuf) -> Self {
         Self {
             backend: default_backend(service_name, sessions_dir),
+            connect_options: Default::default(),
         }
     }
 
@@ -220,7 +481,20 @@ impl SessionStore {
     /// Use this to integrate with your application's existing secrets
     /// storage (e.g., AWS Secrets Manager, GCP Secret Manager, etc.).
     pub fn with_backend(backend: Box<dyn SessionBackend>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            connect_options: Default::default(),
+        }
+    }
+
+    /// Connect with `options` wherever this store opens a DIDComm session: a
+    /// long-running caller passes
+    /// [`ConnectOptions::keep_inbox`](crate::didcomm_session::ConnectOptions::keep_inbox)
+    /// so what was queued while it was away is delivered, not deleted.
+    #[must_use]
+    pub fn with_connect_options(mut self, options: crate::didcomm_session::ConnectOptions) -> Self {
+        self.connect_options = options;
+        self
     }
 
     // ── Internal session serialization ───────────────────────────────
@@ -282,6 +556,8 @@ impl SessionStore {
             access_expires_at: Some(token.access_expires_at),
             token_origin: url_origin(base_url),
             needs_rotation: false,
+            granted_by: None,
+            pq: None,
         };
         self.save_session(key, &session)?;
         debug!(keyring_key = key, "session saved");
@@ -313,8 +589,68 @@ impl SessionStore {
             access_expires_at: None,
             token_origin: None,
             needs_rotation: false,
+            granted_by: None,
+            pq: None,
         };
         self.save_session(key, &session)
+    }
+
+    /// Store a post-quantum session directly (without performing
+    /// authentication): `bundle` is a hybrid `did:peer:2` minted by
+    /// [`crate::did_peer::mint_pq_client_peer`] — Ed25519 `#key-1`, X25519
+    /// `#key-2`, ML-DSA-65 `#key-3` — and every Trust Task the session sends
+    /// afterwards carries a proof set of its Ed25519 and ML-DSA-65 keys.
+    /// Refused for a bundle not laid out that way.
+    pub fn store_direct_pq(
+        &self,
+        key: &str,
+        bundle: &crate::did_secrets::DidSecretsBundle,
+        vta_did: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !bundle.did.starts_with("did:peer:2") {
+            return Err("a post-quantum session's client identity must be a did:peer:2".into());
+        }
+        let (private_key, pq) = PqClientKeys::from_bundle(bundle)?;
+        let session = Session {
+            client_did: bundle.did.clone(),
+            private_key,
+            vta_did: Some(vta_did.to_string()),
+            access_token: None,
+            access_expires_at: None,
+            token_origin: None,
+            needs_rotation: false,
+            granted_by: None,
+            pq: Some(pq),
+        };
+        self.save_session(key, &session)
+    }
+
+    /// Whether the session stored under `key` holds a post-quantum client
+    /// identity ([`Self::store_direct_pq`]). `false` when there is none.
+    pub fn is_post_quantum(&self, key: &str) -> bool {
+        self.load_session(key).is_some_and(|s| s.pq.is_some())
+    }
+
+    /// Whether the session stored under `key` holds a post-quantum client
+    /// identity with an ML-KEM-1024 key-agreement key, so DIDComm to it can be
+    /// sealed in the hybrid envelope. `false` for a classical session, for
+    /// none, and for a post-quantum identity minted before the key was added
+    /// ([`Self::upgrade_to_post_quantum`] moves it onto one).
+    pub fn has_ml_kem_key(&self, key: &str) -> bool {
+        self.load_session(key)
+            .and_then(|s| s.pq)
+            .is_some_and(|pq| pq.ml_kem_1024_private_key.is_some())
+    }
+
+    /// Whether the session stored under `key` holds a post-quantum client
+    /// identity with an `MLKEM768-X25519` key, so TSP to it is sealed with the
+    /// hybrid KEM. `false` where [`Self::has_ml_kem_key`] is, and for an
+    /// identity minted before this key was added
+    /// ([`Self::upgrade_to_post_quantum`] moves it onto one).
+    pub fn has_tsp_kem_key(&self, key: &str) -> bool {
+        self.load_session(key)
+            .and_then(|s| s.pq)
+            .is_some_and(|pq| pq.mlkem768_x25519_seed.is_some())
     }
 
     /// Store a session marked for rotation on first successful authentication.
@@ -339,6 +675,8 @@ impl SessionStore {
             access_expires_at: None,
             token_origin: None,
             needs_rotation: true,
+            granted_by: None,
+            pq: None,
         };
         self.save_session(key, &session)
     }
@@ -379,6 +717,8 @@ impl SessionStore {
             access_expires_at: None,
             token_origin: None,
             needs_rotation: false,
+            granted_by: None,
+            pq: None,
         };
         self.save_session(key, &session)
     }
@@ -430,6 +770,15 @@ impl SessionStore {
     /// Clear stored credentials and cached tokens.
     pub fn logout(&self, key: &str) {
         self.clear_session(key);
+        self.clear_session(&parked_upgrade_key(key));
+    }
+
+    /// The DID an unfinished [`Self::upgrade_to_post_quantum_with_transport`]
+    /// keeps for the session under `key`: what a mediator that admits only
+    /// registered DIDs must be told of before the upgrade can finish.
+    pub fn parked_upgrade_did(&self, key: &str) -> Option<String> {
+        self.load_session(&parked_upgrade_key(key))
+            .map(|s| s.client_did)
     }
 
     /// Load the stored session for diagnostics (DID resolution, etc.).
@@ -439,6 +788,77 @@ impl SessionStore {
             vta_did: s.vta_did,
             private_key_multibase: s.private_key,
         })
+    }
+
+    /// The key the session stored under `key` signs Trust Tasks with: a
+    /// `did:key`'s, or — for a post-quantum session
+    /// ([`Self::store_direct_pq`]) — its Ed25519 `#key-1` with its ML-DSA-65
+    /// `#key-3` attached, so every proof is a proof set. Use it rather than
+    /// building a [`HolderKey`](crate::trust_task_sign::HolderKey) from
+    /// [`SessionInfo::private_key_multibase`], which reads every session as a
+    /// `did:key`. `None` when no session is stored.
+    pub fn holder_key(
+        &self,
+        key: &str,
+    ) -> Option<Result<crate::trust_task_sign::HolderKey, crate::trust_task_sign::TrustTaskSignError>>
+    {
+        self.load_session(key).map(|s| s.keys().holder_key())
+    }
+
+    /// A [`TrustPingSession`] as this session's identity, did:key or
+    /// post-quantum did:peer alike, through `mediator_did`.
+    pub async fn trust_ping_session(
+        &self,
+        key: &str,
+        mediator_did: &str,
+    ) -> Result<TrustPingSession, Box<dyn std::error::Error>> {
+        let session = self.load_session(key).ok_or("no stored session")?;
+        let secrets = session.keys().messaging_secrets()?;
+        TrustPingSession::new_with_secrets(&session.client_did, secrets, mediator_did).await
+    }
+
+    /// A [`TspPingSession`] as this session's identity, did:key or
+    /// post-quantum did:peer alike, through `mediator_did`.
+    #[cfg(feature = "tsp")]
+    pub async fn tsp_ping_session(
+        &self,
+        key: &str,
+        mediator_did: &str,
+    ) -> Result<TspPingSession, Box<dyn std::error::Error>> {
+        let session = self.load_session(key).ok_or("no stored session")?;
+        let secrets = session.keys().messaging_secrets()?;
+        TspPingSession::new_with_secrets(&session.client_did, secrets, mediator_did).await
+    }
+
+    /// The signing and key-agreement secrets of the session stored under
+    /// `key`, as its mediator session holds them: both from a `did:key`'s one
+    /// seed, or a post-quantum `did:peer:2`'s independent `#key-1` and
+    /// `#key-2`. `None` when no session is stored.
+    pub fn messaging_secrets(
+        &self,
+        key: &str,
+    ) -> Option<
+        Result<Vec<affinidi_tdk::secrets_resolver::secrets::Secret>, Box<dyn std::error::Error>>,
+    > {
+        self.load_session(key).map(|s| s.keys().messaging_secrets())
+    }
+
+    /// The DID that granted this session's ACL entry, as the VTA reported it
+    /// when the session's key was rotated in (`acl/swap-key/0.1`'s answer,
+    /// its entry's `createdBy`).
+    ///
+    /// This is how a client that was handed a throwaway key learns who
+    /// granted it after the automatic rotation in
+    /// [`ensure_authenticated`](Self::ensure_authenticated) /
+    /// [`connect`](Self::connect): the rotated DID is not an administrator,
+    /// so it cannot read its own entry with `acl/show`, and `whoami` does
+    /// not carry `createdBy`. A client that swaps its key itself gets the
+    /// whole entry from [`VtaClient::swap_acl`](crate::client::VtaClient::swap_acl).
+    ///
+    /// `None` when no session is stored under `key`, when the session never
+    /// rotated, or when it rotated before this was recorded.
+    pub fn granted_by(&self, key: &str) -> Option<String> {
+        self.load_session(key)?.granted_by
     }
 
     /// Get the status of a stored session.
@@ -537,13 +957,8 @@ impl SessionStore {
         debug!("cached token expired or missing, performing challenge-response");
 
         // Full challenge-response with the current (possibly temp) identity.
-        let result = challenge_response(
-            base_url,
-            &session.client_did,
-            &session.private_key,
-            &session_vta_did,
-        )
-        .await?;
+        let result =
+            challenge_response_with_keys(base_url, &session.keys(), &session_vta_did).await?;
 
         // If the session was provisioned as a temp did:key, rotate now —
         // before we return the token to the caller or persist the temp
@@ -557,12 +972,7 @@ impl SessionStore {
             // into this function; the token in hand is the temp DID's.
             let temp_client = crate::client::VtaClient::authenticated(
                 base_url,
-                crate::client::ClientIdentity {
-                    client_did: session.client_did.clone(),
-                    private_key_multibase: session.private_key.clone(),
-                    vta_did: session_vta_did.clone(),
-                    verification_method: None,
-                },
+                session.keys().identity(&session_vta_did),
                 result.access_token.clone(),
             )
             .await;
@@ -579,19 +989,19 @@ impl SessionStore {
                 // touches the mediator, so an unreachable one must not block the
                 // rotation itself.
                 MediatorProbe::best_effort(mediator_did.as_deref()),
+                RotationTarget::SameKind,
+                None,
             )
             .await?;
 
             // Authenticate under the new DID: this both yields the token the
             // caller asked for and confirms the swap actually landed.
-            let new_token_result = challenge_response(
-                base_url,
-                &session.client_did,
-                &session.private_key,
-                &session_vta_did,
-            )
-            .await
-            .map_err(|e| format!("rotate: new DID failed challenge-response after swap: {e}"))?;
+            let new_token_result =
+                challenge_response_with_keys(base_url, &session.keys(), &session_vta_did)
+                    .await
+                    .map_err(|e| {
+                        format!("rotate: new DID failed challenge-response after swap: {e}")
+                    })?;
             session.access_token = Some(new_token_result.access_token.clone());
             session.access_expires_at = Some(new_token_result.access_expires_at);
             session.token_origin = requested_origin.clone();
@@ -608,6 +1018,224 @@ impl SessionStore {
         debug!("new token cached");
 
         Ok(token)
+    }
+
+    /// Move a did:key session — or a post-quantum one minted before the
+    /// identity carried an ML-KEM-1024 key — onto a fresh post-quantum did:peer
+    /// client identity ([`crate::did_peer::mint_pq_client_peer`]), keeping its ACL
+    /// entry: the same `acl/swap-key/0.1` path the pending rotation takes
+    /// (`rotate_key_over_client`), so the entry's expiry, scope and
+    /// `createdBy` move unchanged (VTI-CLT-029) and nothing is committed until
+    /// the swap's answer. The new identity then authenticates — which confirms
+    /// the swap landed — and only then is the session replaced, dropping the
+    /// old key. Every Trust Task the session sends afterwards carries an
+    /// Ed25519 + ML-DSA-65 proof set, and the identity publishes an
+    /// ML-KEM-1024 key and, when the VTA names a DIDComm mediator, a DIDComm
+    /// service accepting `didcomm/v2;env=pq-hybrid` through it.
+    ///
+    /// Refused for a session whose identity already holds the ML-KEM key, and
+    /// for one still pending its first rotation (finish setup first). `base_url` is the
+    /// session's VTA, as for [`Self::ensure_authenticated`].
+    pub async fn upgrade_to_post_quantum(
+        &self,
+        base_url: &str,
+        key: &str,
+    ) -> Result<PostQuantumUpgrade, Box<dyn std::error::Error>> {
+        let session = self.load_session(key).ok_or(
+            "Not authenticated.\n\nRun `pnm setup` (or the equivalent) to provision an admin identity.",
+        )?;
+        check_upgradable(&session)?;
+        let session_vta_did = require_vta_did(&session)?.to_string();
+
+        let current =
+            challenge_response_with_keys(base_url, &session.keys(), &session_vta_did).await?;
+        let client = crate::client::VtaClient::authenticated(
+            base_url,
+            session.keys().identity(&session_vta_did),
+            current.access_token,
+        )
+        .await;
+        let mediator_did = resolve_mediator_did(&session_vta_did).await.ok().flatten();
+        let mut upgraded = rotate_key_over_client(
+            &client,
+            &session,
+            &session_vta_did,
+            MediatorProbe::best_effort(mediator_did.as_deref()),
+            RotationTarget::PostQuantum,
+            None,
+        )
+        .await?;
+
+        let confirmed = challenge_response_with_keys(base_url, &upgraded.keys(), &session_vta_did)
+            .await
+            .map_err(|e| {
+                format!(
+                    "the ACL entry moved to {}, but it failed to sign in: {e}",
+                    upgraded.client_did
+                )
+            })?;
+        upgraded.access_token = Some(confirmed.access_token);
+        upgraded.access_expires_at = Some(confirmed.access_expires_at);
+        upgraded.token_origin = url_origin(base_url);
+        self.save_session(key, &upgraded)?;
+        Ok(PostQuantumUpgrade {
+            previous_did: session.client_did.clone(),
+            client_did: upgraded.client_did.clone(),
+        })
+    }
+
+    /// [`Self::upgrade_to_post_quantum`] over whichever transport reaches the
+    /// VTA: the mediator it advertises (TSP, else DIDComm), else its REST
+    /// endpoint — `url_override`, or the one its DID document advertises,
+    /// never one guessed from the DID, whose host may only serve the document.
+    /// `transport` narrows the choice as for
+    /// [`Self::connect_with_transport`].
+    ///
+    /// Over a mediator the new identity is stored as soon as it is minted and
+    /// kept until the VTA has answered to it. An answer that is lost, or a
+    /// process that dies, is finished by calling this again: it finds which of
+    /// the two identities the VTA serves, and either completes the move or
+    /// repeats the swap onto the same new identity.
+    pub async fn upgrade_to_post_quantum_with_transport(
+        &self,
+        key: &str,
+        url_override: Option<&str>,
+        transport: TransportChoice,
+    ) -> Result<PostQuantumUpgrade, Box<dyn std::error::Error>> {
+        let session = self.load_session(key).ok_or(
+            "Not authenticated.\n\nRun `pnm setup` (or the equivalent) to provision an admin identity.",
+        )?;
+        check_upgradable(&session)?;
+        let session_vta_did = require_vta_did(&session)?.to_string();
+
+        if transport != TransportChoice::Rest
+            && let Some((via, vta_did, mediator_did, didcomm_mediator_did, rest_url)) =
+                rotation_endpoint(&session_vta_did, transport).await
+        {
+            let route = MediatorRoute {
+                via,
+                vta_did,
+                mediator_did,
+                didcomm_mediator_did,
+                rest_url,
+            };
+            return self.upgrade_over_mediator(key, &session, &route).await;
+        }
+
+        let url = match url_override {
+            Some(url) => url.to_string(),
+            None => rest_url_from_did_doc(&session_vta_did)
+                .await?
+                .ok_or_else(|| {
+                    format!(
+                        "VTA '{session_vta_did}' advertises no transport this can use (TSP or \
+                         DIDComm through a mediator, or a `#vta-rest` service), or its DID did \
+                         not resolve. Nothing was changed."
+                    )
+                })?,
+        };
+        self.upgrade_to_post_quantum(&url, key).await
+    }
+
+    async fn upgrade_over_mediator(
+        &self,
+        key: &str,
+        session: &Session,
+        route: &MediatorRoute,
+    ) -> Result<PostQuantumUpgrade, Box<dyn std::error::Error>> {
+        let parked_key = parked_upgrade_key(key);
+        // Another VTA's is not this upgrade's: the slot was set up again.
+        let parked = self
+            .load_session(&parked_key)
+            .filter(|p| p.vta_did == session.vta_did);
+
+        let client = route.connect(self.connect_options, &session.keys()).await?;
+        // An earlier attempt got as far as its swap. If the VTA no longer
+        // serves the old identity, that swap landed.
+        if parked.is_some() && vta_answers(&client).await.is_err() {
+            client.shutdown().await;
+            return self.adopt_parked_upgrade(key, session, route).await;
+        }
+
+        let probe = match route.via {
+            RotationTransport::Didcomm => MediatorProbe::Didcomm {
+                mediator_did: &route.mediator_did,
+                required: true,
+            },
+            RotationTransport::Tsp => MediatorProbe::Tsp {
+                mediator_did: &route.mediator_did,
+                didcomm_mediator_did: route.didcomm_mediator_did.as_deref(),
+            },
+        };
+        let save = |next: &Session| self.save_session(&parked_key, next);
+        let swapped = rotate_key_over_client(
+            &client,
+            session,
+            &route.vta_did,
+            probe,
+            RotationTarget::PostQuantum,
+            Some(Parking {
+                existing: parked.as_ref(),
+                save: &save,
+            }),
+        )
+        .await;
+        // A failed swap may still have landed, its answer lost on the way.
+        // The old identity being served says it did not.
+        let landed = match &swapped {
+            Ok(_) => true,
+            Err(_) => {
+                self.load_session(&parked_key).is_some() && vta_answers(&client).await.is_err()
+            }
+        };
+        client.shutdown().await;
+        match swapped {
+            Ok(upgraded) => self.save_session(&parked_key, &upgraded)?,
+            Err(e) if !landed => return Err(e),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "the swap did not answer and the old identity is no longer served; checking \
+                 the new one"
+            ),
+        }
+        self.adopt_parked_upgrade(key, session, route).await
+    }
+
+    /// Finish an upgrade whose swap was sent: confirm the VTA serves the
+    /// parked identity, then make it the session. Unconfirmed, both stay
+    /// stored and nothing is lost.
+    async fn adopt_parked_upgrade(
+        &self,
+        key: &str,
+        session: &Session,
+        route: &MediatorRoute,
+    ) -> Result<PostQuantumUpgrade, Box<dyn std::error::Error>> {
+        let parked_key = parked_upgrade_key(key);
+        let upgraded = self
+            .load_session(&parked_key)
+            .ok_or("the new identity could not be read back from the session store")?;
+        let confirmed = match route.connect(self.connect_options, &upgraded.keys()).await {
+            Ok(client) => {
+                let answered = vta_answers(&client).await.map_err(|e| e.to_string());
+                client.shutdown().await;
+                answered
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        confirmed.map_err(|e| {
+            format!(
+                "could not confirm that the VTA serves the new identity {}: {e}\n\nBoth \
+                 identities are still stored. Run the same command again to finish: it checks \
+                 which one the VTA serves.",
+                upgraded.client_did
+            )
+        })?;
+        self.save_session(key, &upgraded)?;
+        self.clear_session(&parked_key);
+        Ok(PostQuantumUpgrade {
+            previous_did: session.client_did.clone(),
+            client_did: upgraded.client_did,
+        })
     }
 
     /// Authenticate to a VTA over DIDComm and return a connected
@@ -686,8 +1314,8 @@ impl SessionStore {
         // mediator from "errors in 30s naming `--transport rest`" back into an
         // indefinite hang for exactly the operators least able to diagnose it.
         let client = connect_didcomm_bounded(
-            &session.client_did,
-            &session.private_key,
+            self.connect_options,
+            &session.keys(),
             &vta_did,
             &mediator_did,
             rest_url.clone(),
@@ -747,7 +1375,15 @@ impl SessionStore {
                 didcomm_mediator_did,
             },
         };
-        let rotated = rotate_key_over_client(&temp, session, vta_did, probe).await;
+        let rotated = rotate_key_over_client(
+            &temp,
+            session,
+            vta_did,
+            probe,
+            RotationTarget::SameKind,
+            None,
+        )
+        .await;
 
         // Tear the temp client down on *every* path, success or not. There is
         // no `Drop` impl, and an abandoned session keeps auto-reconnecting while
@@ -761,8 +1397,8 @@ impl SessionStore {
         match via {
             RotationTransport::Didcomm => {
                 connect_didcomm_bounded(
-                    &rotated.client_did,
-                    &rotated.private_key,
+                    self.connect_options,
+                    &rotated.keys(),
                     vta_did,
                     mediator_did,
                     rest_url,
@@ -770,14 +1406,7 @@ impl SessionStore {
                 .await
             }
             RotationTransport::Tsp => {
-                connect_tsp_bounded(
-                    &rotated.client_did,
-                    &rotated.private_key,
-                    vta_did,
-                    mediator_did,
-                    rest_url,
-                )
-                .await
+                connect_tsp_bounded(&rotated.keys(), vta_did, mediator_did, rest_url).await
             }
         }
     }
@@ -821,17 +1450,10 @@ impl SessionStore {
             .load_session(key)
             .ok_or_else(|| format!("session `{key}` vanished during authentication"))?;
         let vta_did = require_vta_did(&session)?.to_string();
-        Ok(crate::client::VtaClient::authenticated(
-            url,
-            crate::client::ClientIdentity {
-                client_did: session.client_did.clone(),
-                private_key_multibase: session.private_key.clone(),
-                vta_did,
-                verification_method: None,
-            },
-            token,
+        Ok(
+            crate::client::VtaClient::authenticated(url, session.keys().identity(&vta_did), token)
+                .await,
         )
-        .await)
     }
 
     pub async fn connect(
@@ -939,8 +1561,8 @@ impl SessionStore {
                     let temp = match via {
                         RotationTransport::Didcomm => {
                             connect_didcomm_bounded(
-                                &session.client_did,
-                                &session.private_key,
+                                self.connect_options,
+                                &session.keys(),
                                 &vta_did,
                                 &rotation_mediator,
                                 rest_url.clone(),
@@ -949,8 +1571,7 @@ impl SessionStore {
                         }
                         RotationTransport::Tsp => {
                             connect_tsp_bounded(
-                                &session.client_did,
-                                &session.private_key,
+                                &session.keys(),
                                 &vta_did,
                                 &rotation_mediator,
                                 rest_url.clone(),
@@ -986,8 +1607,8 @@ impl SessionStore {
         {
             debug!(mediator_did, "connecting via DIDComm (config mediator_did)");
             let client = connect_didcomm_bounded(
-                &session.client_did,
-                &session.private_key,
+                self.connect_options,
+                &session.keys(),
                 &session_vta_did,
                 mediator_did,
                 url_override.map(|s| s.to_string()),
@@ -1020,8 +1641,8 @@ impl SessionStore {
                     };
                     debug!("connecting via DIDComm (forced --transport didcomm)");
                     let client = connect_didcomm_bounded(
-                        &session.client_did,
-                        &session.private_key,
+                        self.connect_options,
+                        &session.keys(),
                         &vta_did,
                         &didcomm_mediator_did,
                         rest_url,
@@ -1042,8 +1663,8 @@ impl SessionStore {
                     && transport != TransportChoice::Tsp
                 {
                     match connect_didcomm_bounded(
-                        &session.client_did,
-                        &session.private_key,
+                        self.connect_options,
+                        &session.keys(),
                         &vta_did,
                         &didcomm,
                         rest_url.clone(),
@@ -1053,8 +1674,7 @@ impl SessionStore {
                         Ok(mut client) => {
                             match attach_tsp_leg_bounded(
                                 &mut client,
-                                &session.client_did,
-                                &session.private_key,
+                                &session.keys(),
                                 &vta_did,
                                 &didcomm,
                                 &mediator_did,
@@ -1097,8 +1717,7 @@ impl SessionStore {
                 }
 
                 match connect_tsp_bounded(
-                    &session.client_did,
-                    &session.private_key,
+                    &session.keys(),
                     &vta_did,
                     &mediator_did,
                     rest_url.clone(),
@@ -1127,8 +1746,8 @@ impl SessionStore {
                 if let Some(didcomm_mediator_did) = didcomm_mediator_did {
                     debug!("connecting via DIDComm (fallback from TSP)");
                     let client = connect_didcomm_bounded(
-                        &session.client_did,
-                        &session.private_key,
+                        self.connect_options,
+                        &session.keys(),
                         &vta_did,
                         &didcomm_mediator_did,
                         rest_url,
@@ -1158,8 +1777,8 @@ impl SessionStore {
                 }
                 debug!("connecting via DIDComm");
                 let client = connect_didcomm_bounded(
-                    &session.client_did,
-                    &session.private_key,
+                    self.connect_options,
+                    &session.keys(),
                     &vta_did,
                     &mediator_did,
                     rest_url,
@@ -1218,8 +1837,8 @@ impl SessionStore {
             if let Some(mediator_did) = discover_mediator_via_status(&rest_client).await {
                 debug!(mediator_did = %mediator_did, "connecting via DIDComm (REST discovery)");
                 let client = connect_didcomm_bounded(
-                    &session.client_did,
-                    &session.private_key,
+                    self.connect_options,
+                    &session.keys(),
                     &session_vta_did,
                     &mediator_did,
                     Some(url.to_string()),
@@ -1325,15 +1944,15 @@ async fn rotation_endpoint(
 /// mediator proves the wrong thing and fails outright, which on the rotation
 /// path would refuse a perfectly good DID.
 async fn reach_mediator(
-    client_did: &str,
-    private_key: &str,
+    keys: &ClientKeys,
     mediator_did: &str,
     over_tsp: bool,
 ) -> Result<(), String> {
     if over_tsp {
         #[cfg(feature = "tsp")]
         {
-            let s = TspPingSession::new(client_did, private_key, mediator_did)
+            let secrets = keys.messaging_secrets().map_err(|e| e.to_string())?;
+            let s = TspPingSession::new_with_secrets(keys.did(), secrets, mediator_did)
                 .await
                 .map_err(|e| e.to_string())?;
             s.shutdown().await;
@@ -1346,7 +1965,8 @@ async fn reach_mediator(
             return Err("this build has no `tsp` feature".to_string());
         }
     }
-    let s = TrustPingSession::new(client_did, private_key, mediator_did)
+    let secrets = keys.messaging_secrets().map_err(|e| e.to_string())?;
+    let s = TrustPingSession::new_with_secrets(keys.did(), secrets, mediator_did)
         .await
         .map_err(|e| e.to_string())?;
     s.shutdown().await;
@@ -1399,6 +2019,20 @@ impl<'a> MediatorProbe<'a> {
         })
     }
 
+    /// The DIDComm mediator the VTA's document names, if any: the endpoint a
+    /// post-quantum client identity's DIDComm service names
+    /// ([`crate::did_peer::mint_pq_client_peer`]).
+    fn didcomm_mediator(&self) -> Option<&'a str> {
+        match self {
+            Self::None => None,
+            Self::Didcomm { mediator_did, .. } => Some(mediator_did),
+            Self::Tsp {
+                didcomm_mediator_did,
+                ..
+            } => *didcomm_mediator_did,
+        }
+    }
+
     /// The mediator whose account should be opened, and how to reach it.
     ///
     /// DIDComm is preferred when the VTA advertises it, for the plain reason
@@ -1448,12 +2082,9 @@ enum AccountTransport {
 /// holding it open across the commit is the thing the rotation ordering exists
 /// to avoid.
 #[cfg(feature = "tsp")]
-async fn send_account_update_over_tsp(
-    client_did: &str,
-    private_key: &str,
-    mediator_did: &str,
-) -> Result<(), String> {
-    let session = TspPingSession::new(client_did, private_key, mediator_did)
+async fn send_account_update_over_tsp(keys: &ClientKeys, mediator_did: &str) -> Result<(), String> {
+    let secrets = keys.messaging_secrets().map_err(|e| e.to_string())?;
+    let session = TspPingSession::new_with_secrets(keys.did(), secrets, mediator_did)
         .await
         .map_err(|e| e.to_string())?;
     session.provision_client_acl("pnm-rotate").await;
@@ -1469,6 +2100,54 @@ async fn send_account_update_over_tsp(
 enum RotationTransport {
     Didcomm,
     Tsp,
+}
+
+/// The outcome of [`SessionStore::upgrade_to_post_quantum`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostQuantumUpgrade {
+    /// The did:key the session held, no longer in the VTA's ACL.
+    pub previous_did: String,
+    /// The post-quantum did:peer the session holds now.
+    pub client_did: String,
+}
+
+/// Whether `session` may move onto a post-quantum identity: not one already
+/// post-quantum with an ML-KEM-1024 key and a TSP `MLKEM768-X25519` key, and
+/// not one still pending its first rotation. A post-quantum identity minted
+/// before either key was added may: it rotates onto one that holds both.
+fn check_upgradable(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
+    if session
+        .pq
+        .as_ref()
+        .is_some_and(|pq| pq.ml_kem_1024_private_key.is_some() && pq.mlkem768_x25519_seed.is_some())
+    {
+        return Err(format!(
+            "this session is already post-quantum ({}): its Trust Tasks are signed with an \
+             Ed25519 + ML-DSA-65 proof set, and it publishes an ML-KEM-1024 key for hybrid \
+             DIDComm and an MLKEM768-X25519 key for hybrid TSP. Nothing to do.",
+            session.client_did
+        )
+        .into());
+    }
+    if session.needs_rotation {
+        return Err(
+            "this session is still pending its first rotation: run any authenticated \
+                    command (for example `pnm health`) to finish setup, then run this again"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// What a rotation mints. A post-quantum session always rotates to a
+/// post-quantum identity; [`RotationTarget::PostQuantum`] also moves a
+/// did:key session onto one ([`SessionStore::upgrade_to_post_quantum`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RotationTarget {
+    /// The same kind as the session holds now.
+    SameKind,
+    /// A fresh post-quantum did:peer ([`crate::did_peer::mint_pq_client_peer`]).
+    PostQuantum,
 }
 
 /// Swap a `needs_rotation=true` session's temp did:key for a fresh one —
@@ -1506,12 +2185,57 @@ async fn rotate_key_over_client(
     session: &Session,
     session_vta_did: &str,
     probe: MediatorProbe<'_>,
+    target: RotationTarget,
+    parking: Option<Parking<'_>>,
 ) -> Result<Session, Box<dyn std::error::Error>> {
-    use crate::protocols::acl_management::swap::build_swap_presentation;
+    use crate::protocols::acl_management::swap::build_swap_presentation_as;
 
-    // 1. Mint the DID that replaces the temp one.
-    let (new_did, new_private_key, new_signing) = generate_did_key()?;
+    // 1. Mint the DID that replaces the temp one — of the same kind: a
+    //    post-quantum session rotates to a fresh post-quantum did:peer, never
+    //    down to a did:key whose single key cannot sign a proof set.
+    let (new_keys, new_pq) = if let Some(parked) = parking.as_ref().and_then(|p| p.existing) {
+        (parked.keys(), parked.pq.clone())
+    } else if session.pq.is_some() || target == RotationTarget::PostQuantum {
+        // Its DIDComm service names the mediator the VTA's own document
+        // names for DIDComm, which is where this client's session lives.
+        let bundle = crate::did_peer::mint_pq_client_peer(probe.didcomm_mediator())
+            .map_err(|e| format!("minting the rotated did:peer: {e}"))?;
+        let (_, pq) = PqClientKeys::from_bundle(&bundle)?;
+        (ClientKeys::PqPeer(bundle), Some(pq))
+    } else {
+        let (did, private_key, _) = generate_did_key()?;
+        (ClientKeys::DidKey { did, private_key }, None)
+    };
+    let new_did = new_keys.did().to_string();
+    let (new_signing, new_method) = new_keys.swap_signer()?;
     debug!(%new_did, "minted rotation DID; swapping via acl/swap-key");
+
+    // Parked before anything can refuse it, so a retry uses the same DID: a
+    // mediator that admits only registered DIDs refuses it until an
+    // administrator has added it, which a fresh DID per attempt would defeat.
+    let new_private_key = match &new_keys {
+        ClientKeys::DidKey { private_key, .. } => private_key.clone(),
+        ClientKeys::PqPeer(bundle) => bundle
+            .trust_task_signing_key()
+            .map(|e| e.private_key_multibase.clone())
+            .ok_or("the rotated did:peer holds no Ed25519 key")?,
+    };
+    let mut rotated = Session {
+        client_did: new_did.clone(),
+        private_key: new_private_key,
+        vta_did: session.vta_did.clone(),
+        access_token: None,
+        access_expires_at: None,
+        token_origin: None,
+        needs_rotation: false,
+        // The entry moves with its `createdBy`, so until the swap's answer
+        // says it the granter is the one this session already knew.
+        granted_by: session.granted_by.clone(),
+        pq: new_pq,
+    };
+    if let Some(parking) = &parking {
+        (parking.save)(&rotated)?;
+    }
 
     // 2. Prove the new DID is reachable, and open its mediator account —
     //    both before anything is committed.
@@ -1535,12 +2259,24 @@ async fn rotate_key_over_client(
         let (mediator_did, over_tsp) = reach;
         let reached = tokio::time::timeout(
             PROBE_TIMEOUT,
-            reach_mediator(&new_did, &new_private_key, mediator_did, over_tsp),
+            reach_mediator(&new_keys, mediator_did, over_tsp),
         )
         .await
         .unwrap_or_else(|_| Err(format!("timed out after {}s", PROBE_TIMEOUT.as_secs())));
 
         if let Err(e) = reached {
+            // Not registered at a mediator that admits only registered DIDs:
+            // retrying alone cannot help, and the parked DID can be added.
+            if parking.is_some() && e.contains("authentication.blocked") {
+                return Err(format!(
+                    "the mediator ({mediator_did}) does not admit the new identity: it \
+                     accepts only DIDs its administrator has registered.\n\n\
+                     Nothing was changed; your existing credential is still valid. The new \
+                     identity is kept for the next attempt. Register it with `pnm messaging \
+                     admit`, acting as the mediator's administrator, then run this again."
+                )
+                .into());
+            }
             // The caller reconnects over this mediator, so committing to a DID
             // that cannot reach it is unrecoverable — the temp entry would be
             // gone. Refuse while refusing is still free.
@@ -1571,7 +2307,8 @@ async fn rotate_key_over_client(
     match probe.account_transport() {
         Some((mediator_did, AccountTransport::Didcomm)) => {
             let opened = tokio::time::timeout(PROBE_TIMEOUT, async {
-                let s = TrustPingSession::new(&new_did, &new_private_key, mediator_did)
+                let secrets = new_keys.messaging_secrets().map_err(|e| e.to_string())?;
+                let s = TrustPingSession::new_with_secrets(&new_did, secrets, mediator_did)
                     .await
                     .map_err(|e| e.to_string())?;
                 s.provision_client_acl("pnm-rotate").await;
@@ -1583,7 +2320,11 @@ async fn rotate_key_over_client(
 
             match opened {
                 Ok(()) => debug!(%new_did, "opened the rotated DID's mediator account"),
-                Err(e) => tracing::debug!(
+                // Warn, not debug (VTI-B063): until the account opens, the
+                // new DID's forwarded replies are dropped, and against a
+                // mediator whose default forbids self-management it never
+                // opens. The operator has to be able to see that.
+                Err(e) => tracing::warn!(
                     %new_did, error = %e,
                     "could not open the rotated DID's mediator account (non-fatal — it opens \
                      on the next DIDComm connect)"
@@ -1594,7 +2335,7 @@ async fn rotate_key_over_client(
         Some((mediator_did, AccountTransport::Tsp)) => {
             let sent = tokio::time::timeout(
                 PROBE_TIMEOUT,
-                send_account_update_over_tsp(&new_did, &new_private_key, mediator_did),
+                send_account_update_over_tsp(&new_keys, mediator_did),
             )
             .await
             .unwrap_or_else(|_| Err(format!("timed out after {}s", PROBE_TIMEOUT.as_secs())));
@@ -1608,7 +2349,7 @@ async fn rotate_key_over_client(
                     %new_did,
                     "sent the rotated DID's account/update over TSP (delivery not confirmed)"
                 ),
-                Err(e) => tracing::debug!(
+                Err(e) => tracing::warn!(
                     %new_did, error = %e,
                     "could not send the rotated DID's account/update over TSP (non-fatal)"
                 ),
@@ -1623,31 +2364,121 @@ async fn rotate_key_over_client(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let presentation =
-        build_swap_presentation(&new_signing, &new_did, session_vta_did, now, 300, None);
-    client
+    let presentation = build_swap_presentation_as(
+        &new_signing,
+        &new_method,
+        &new_did,
+        session_vta_did,
+        now,
+        300,
+        None,
+    );
+    let swapped = client
         .swap_acl_for(
             &session.client_did,
             crate::client::SwapAclRequest::new(presentation),
         )
         .await
-        .map_err(|e| {
-            format!(
-                "rotate: acl/swap-key failed: {e} — has your admin run \
-                 `vta import-did --did {} --role admin` yet?",
-                session.client_did
-            )
+        .map_err(|source| SwapKeyFailed {
+            temp_did: session.client_did.clone(),
+            source,
         })?;
 
-    Ok(Session {
-        client_did: new_did,
-        private_key: new_private_key,
-        vta_did: session.vta_did.clone(),
-        access_token: None,
-        access_expires_at: None,
-        token_origin: None,
-        needs_rotation: false,
-    })
+    // The swap answers with the entry it moved; its `createdBy` is the
+    // granter, which the new DID cannot otherwise read (`acl/show` needs the
+    // admin or initiator role, and `whoami` does not carry it).
+    rotated.granted_by = (!swapped.created_by.is_empty()).then_some(swapped.created_by);
+    Ok(rotated)
+}
+
+/// Keeps the new identity of a rotation somewhere durable from the moment it
+/// is minted, so a retry uses the same DID and an answer that never arrives cannot lose the only copy of
+/// the key the ACL entry moved to.
+struct Parking<'a> {
+    /// The identity an earlier, unfinished attempt parked: used again rather
+    /// than minting another, so that attempt's swap landing late still lands
+    /// on a key this client holds.
+    existing: Option<&'a Session>,
+    /// Stores the new identity. A failure stops the rotation there.
+    save: &'a (dyn Fn(&Session) -> Result<(), Box<dyn std::error::Error>> + Send + Sync),
+}
+
+/// Whether the VTA serves `client`'s identity, asked with `auth/whoami`.
+async fn vta_answers(client: &crate::client::VtaClient) -> Result<(), crate::error::VtaError> {
+    client
+        .rpc_tt::<serde_json::Value>(
+            crate::trust_tasks::TASK_AUTH_WHOAMI_0_1,
+            serde_json::json!({}),
+            30,
+        )
+        .await
+        .map(|_| ())
+}
+
+/// Where the identity of an unfinished [`SessionStore::upgrade_to_post_quantum_with_transport`]
+/// is kept, beside the session stored under `key`.
+fn parked_upgrade_key(key: &str) -> String {
+    format!("{key}.pq-upgrade")
+}
+
+/// How a session reaches its VTA through a mediator, as [`rotation_endpoint`]
+/// finds it.
+struct MediatorRoute {
+    via: RotationTransport,
+    vta_did: String,
+    mediator_did: String,
+    didcomm_mediator_did: Option<String>,
+    rest_url: Option<String>,
+}
+
+impl MediatorRoute {
+    async fn connect(
+        &self,
+        options: crate::didcomm_session::ConnectOptions,
+        keys: &ClientKeys,
+    ) -> Result<crate::client::VtaClient, Box<dyn std::error::Error>> {
+        let rest_url = self.rest_url.clone();
+        match self.via {
+            RotationTransport::Didcomm => {
+                connect_didcomm_bounded(options, keys, &self.vta_did, &self.mediator_did, rest_url)
+                    .await
+            }
+            RotationTransport::Tsp => {
+                connect_tsp_bounded(keys, &self.vta_did, &self.mediator_did, rest_url).await
+            }
+        }
+    }
+}
+
+/// `acl/swap-key` refused or failed during a pending rotation.
+///
+/// Keeps the [`VtaError`](crate::error::VtaError) as its
+/// [`source`](std::error::Error::source) rather than flattening it into the
+/// message, so a caller can still tell a VTA that has not granted the temp DID
+/// (`is_auth`) from one it could not reach — `pnm setup` reports the two
+/// differently. `Display` is unchanged: the failure, and the grant that is
+/// usually missing.
+#[derive(Debug)]
+struct SwapKeyFailed {
+    temp_did: String,
+    source: crate::error::VtaError,
+}
+
+impl std::fmt::Display for SwapKeyFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "rotate: acl/swap-key failed: {} — has your admin run \
+             `vta import-did --did {} --role admin` yet?",
+            self.source, self.temp_did
+        )
+    }
+}
+
+impl std::error::Error for SwapKeyFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 /// The origin (`scheme://host[:port]`) of `base_url`, used to bind a cached
@@ -1665,7 +2496,7 @@ fn url_origin(base_url: &str) -> Option<String> {
 
 /// Perform challenge-response authentication against a VTA.
 ///
-/// Every step (`auth/challenge`, the DI-signed `auth/authenticate/0.3`) is a
+/// Every step (`auth/challenge`, the DI-signed `auth/authenticate/0.4`) is a
 /// Trust-Task document POSTed to `/trust-tasks` — see
 /// `crate::auth_light::challenge_response_light`, which this delegates to.
 ///
@@ -1688,6 +2519,38 @@ pub async fn challenge_response(
         base_url,
         client_did,
         private_key_multibase,
+        vta_did,
+    )
+    .await?;
+    Ok(TokenResult {
+        access_token: result.access_token,
+        access_expires_at: result.access_expires_at,
+    })
+}
+
+/// [`challenge_response`] for a session's keys: a post-quantum session's
+/// authenticate document carries a proof set.
+async fn challenge_response_with_keys(
+    base_url: &str,
+    keys: &ClientKeys,
+    vta_did: &str,
+) -> Result<TokenResult, Box<dyn std::error::Error>> {
+    let holder = keys.holder_key()?;
+    challenge_response_with(base_url, &holder, vta_did).await
+}
+
+/// [`challenge_response`] for a holder of any DID method, signing with
+/// `key` — a proof set when it holds an ML-DSA-65 key
+/// ([`HolderKey::with_ml_dsa_65`](crate::trust_task_sign::HolderKey::with_ml_dsa_65)).
+pub async fn challenge_response_with(
+    base_url: &str,
+    key: &crate::trust_task_sign::HolderKey,
+    vta_did: &str,
+) -> Result<TokenResult, Box<dyn std::error::Error>> {
+    let result = crate::auth_light::challenge_response_light_with(
+        &crate::http::rest_client(),
+        base_url,
+        key,
         vta_did,
     )
     .await?;
@@ -1896,25 +2759,39 @@ fn parse_connect_timeout(raw: Option<String>, default: Duration) -> Duration {
 /// mediator surfaces as an error naming the recovery flag rather than as an
 /// indefinite hang. See [`DIDCOMM_CONNECT_TIMEOUT_DEFAULT`].
 async fn connect_didcomm_bounded(
-    client_did: &str,
-    private_key: &str,
+    options: crate::didcomm_session::ConnectOptions,
+    keys: &ClientKeys,
     vta_did: &str,
     mediator_did: &str,
     rest_url: Option<String>,
 ) -> Result<crate::client::VtaClient, Box<dyn std::error::Error>> {
     let timeout = didcomm_connect_timeout();
-    match tokio::time::timeout(
-        timeout,
-        crate::client::VtaClient::connect_didcomm(
-            client_did,
-            private_key,
-            vta_did,
-            mediator_did,
-            rest_url,
-        ),
-    )
-    .await
-    {
+    let connect = async {
+        match keys {
+            ClientKeys::DidKey { did, private_key } => {
+                crate::client::VtaClient::connect_didcomm_with_options(
+                    did,
+                    private_key,
+                    vta_did,
+                    mediator_did,
+                    rest_url,
+                    options,
+                )
+                .await
+            }
+            ClientKeys::PqPeer(bundle) => {
+                crate::client::VtaClient::connect_didcomm_bundle_with_options(
+                    bundle,
+                    vta_did,
+                    mediator_did,
+                    rest_url,
+                    options,
+                )
+                .await
+            }
+        }
+    };
+    match tokio::time::timeout(timeout, connect).await {
         Ok(result) => Ok(result?),
         Err(_) => Err(mediator_unreachable_error(mediator_did, timeout).into()),
     }
@@ -1954,8 +2831,7 @@ fn no_rest_endpoint_error(vta_did: &str) -> Box<dyn std::error::Error> {
 /// [`TSP_CONNECT_TIMEOUT_DEFAULT`] for why the ceiling is not optional.
 #[cfg_attr(not(feature = "tsp"), allow(unused_variables))]
 async fn connect_tsp_bounded(
-    client_did: &str,
-    private_key: &str,
+    keys: &ClientKeys,
     vta_did: &str,
     mediator_did: &str,
     rest_url: Option<String>,
@@ -1977,18 +2853,30 @@ async fn connect_tsp_bounded(
     #[cfg(feature = "tsp")]
     {
         let timeout = tsp_connect_timeout();
-        match tokio::time::timeout(
-            timeout,
-            crate::client::VtaClient::connect_tsp(
-                client_did,
-                private_key,
-                vta_did,
-                mediator_did,
-                rest_url,
-            ),
-        )
-        .await
-        {
+        let connect = async {
+            match keys {
+                ClientKeys::DidKey { did, private_key } => {
+                    crate::client::VtaClient::connect_tsp(
+                        did,
+                        private_key,
+                        vta_did,
+                        mediator_did,
+                        rest_url,
+                    )
+                    .await
+                }
+                ClientKeys::PqPeer(bundle) => {
+                    crate::client::VtaClient::connect_tsp_bundle(
+                        bundle,
+                        vta_did,
+                        mediator_did,
+                        rest_url,
+                    )
+                    .await
+                }
+            }
+        };
+        match tokio::time::timeout(timeout, connect).await {
             Ok(result) => Ok(result?),
             Err(_) => Err(tsp_unreachable_error(mediator_did, timeout).into()),
         }
@@ -2008,8 +2896,7 @@ async fn connect_tsp_bounded(
 #[cfg_attr(not(feature = "tsp"), allow(unused_variables))]
 async fn attach_tsp_leg_bounded(
     client: &mut crate::client::VtaClient,
-    client_did: &str,
-    private_key: &str,
+    keys: &ClientKeys,
     vta_did: &str,
     didcomm_mediator_did: &str,
     tsp_mediator_did: &str,
@@ -2032,10 +2919,14 @@ async fn attach_tsp_leg_bounded(
             client.enable_tsp_trust_tasks(tsp_mediator_did)?;
         } else {
             let timeout = tsp_connect_timeout();
-            let tsp_session = match tokio::time::timeout(
-                timeout,
-                TspSession::connect(client_did, private_key, tsp_mediator_did),
-            )
+            let tsp_session = match tokio::time::timeout(timeout, async {
+                TspSession::connect_with_secrets(
+                    keys.did(),
+                    keys.messaging_secrets()?,
+                    tsp_mediator_did,
+                )
+                .await
+            })
             .await
             {
                 Ok(result) => result?,
@@ -2475,7 +3366,9 @@ pub async fn send_trust_ping(
     // the ATM is what makes the teardown below real: an unregistered profile's
     // websocket survives `graceful_shutdown` and keeps reconnecting for the life
     // of the process (#830).
+    crate::connect_teardown::settle(client_did, Some(mediator_did)).await;
     let hub = crate::session_hub::SessionHub::new().await?;
+    let hub_teardown = hub.arm_shutdown(client_did, mediator_did);
 
     // Run the probe to completion, then tear down on EVERY path. An early `?`
     // here used to return while the ATM's websocket transport kept running and
@@ -2515,6 +3408,7 @@ pub async fn send_trust_ping(
     .map_err(|e| e.to_string());
 
     hub.shutdown().await;
+    hub_teardown.disarm();
     outcome.map_err(Into::into)
 }
 
@@ -2534,25 +3428,35 @@ pub async fn resolve_mediator_did_with_resolver(
     vta_did: &str,
     resolver: &DIDCacheClient,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    advertised_mediators(vta_did, resolver)
+        .await
+        .map(|(_tsp, didcomm)| didcomm)
+}
+
+/// The mediator DIDs a VTA's document names for TSP (`TSPTransport`) and for
+/// DIDComm (`DIDCommMessaging`), in that order. An endpoint that is not a DID
+/// is not a mediator to route through, so it is left out.
+pub(crate) async fn advertised_mediators(
+    vta_did: &str,
+    resolver: &DIDCacheClient,
+) -> Result<(Option<String>, Option<String>), Box<dyn std::error::Error>> {
+    use crate::protocol::matching::{DIDCOMM_SERVICE_TYPE, TSP_SERVICE_TYPE};
+
     let resolved = resolver
         .resolve(vta_did)
         .await
         .map_err(|e| format!("DID resolution failed: {e}"))?;
-
-    for svc in &resolved.doc.service {
-        if svc.type_.iter().any(|t| t == "DIDCommMessaging")
-            && let Some(did) = svc
-                .service_endpoint
-                .get_uris()
-                .into_iter()
-                .map(|u| u.trim_matches('"').to_string())
-                .find(|u| u.starts_with("did:"))
-        {
-            return Ok(Some(did));
-        }
-    }
-
-    Ok(None)
+    let mediator = |service_type: &str| {
+        resolved
+            .doc
+            .service
+            .iter()
+            .filter(|svc| svc.type_.iter().any(|t| t == service_type))
+            .flat_map(|svc| svc.service_endpoint.get_uris())
+            .map(|uri| uri.trim_matches('"').to_string())
+            .find(|uri| uri.starts_with("did:"))
+    };
+    Ok((mediator(TSP_SERVICE_TYPE), mediator(DIDCOMM_SERVICE_TYPE)))
 }
 
 /// A reusable DIDComm session for sending multiple trust-pings through
@@ -2574,23 +3478,42 @@ impl TrustPingSession {
         private_key_multibase: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let secrets = did_key_messaging_secrets(client_did, private_key_multibase)?;
+        Self::new_with_secrets(client_did, secrets, mediator_did).await
+    }
+
+    /// [`new`](Self::new) with pre-built secrets, for an identity that is
+    /// **not** a `did:key` — a `did:peer:2` with independent signing and
+    /// key-agreement keys ([`crate::did_key::secrets_from_bundle`]). Every
+    /// secret's `id` must be a verification method of `client_did`.
+    pub async fn new_with_secrets(
+        client_did: &str,
+        secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
+        mediator_did: &str,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        crate::connect_teardown::settle(client_did, Some(mediator_did)).await;
         let hub = crate::session_hub::SessionHub::new().await?;
+        let hub_teardown = hub.arm_shutdown(client_did, mediator_did);
         // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
         // and one held across an await would make this future non-`Send`.
         let outcome = Self::attach(
             &hub,
             crate::session_hub::HubOwnership::Exclusive,
             client_did,
-            private_key_multibase,
+            secrets,
             mediator_did,
         )
         .await
         .map_err(|e| e.to_string());
 
         match outcome {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                hub_teardown.disarm();
+                Ok(session)
+            }
             Err(msg) => {
                 hub.shutdown().await;
+                hub_teardown.disarm();
                 Err(msg.into())
             }
         }
@@ -2605,11 +3528,12 @@ impl TrustPingSession {
         private_key_multibase: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let secrets = did_key_messaging_secrets(client_did, private_key_multibase)?;
         Self::attach(
             hub,
             crate::session_hub::HubOwnership::Shared,
             client_did,
-            private_key_multibase,
+            secrets,
             mediator_did,
         )
         .await
@@ -2624,19 +3548,13 @@ impl TrustPingSession {
         hub: &std::sync::Arc<crate::session_hub::SessionHub>,
         ownership: crate::session_hub::HubOwnership,
         client_did: &str,
-        private_key_multibase: &str,
+        secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let seed = crate::did_key::decode_private_key_multibase(private_key_multibase)?;
-        let secrets = crate::did_key::secrets_from_did_key(client_did, &seed)?;
-
-        let identity = hub
-            .attach(
-                client_did,
-                vec![secrets.signing, secrets.key_agreement],
-                mediator_did,
-            )
-            .await?;
+        let identity = hub.attach(client_did, secrets, mediator_did).await?;
+        // Past the attach this connect owns the identity: detach it if the
+        // future is dropped before the session is handed over.
+        let teardown = identity.arm_teardown();
 
         // Stringified before the detach await: a boxed error is not `Send`.
         let prepared = hub
@@ -2647,9 +3565,17 @@ impl TrustPingSession {
 
         if let Err(msg) = prepared {
             identity.detach().await;
+            teardown.disarm();
             return Err(msg.into());
         }
+        // A hub shut down since the attach may have detached the identity
+        // before this transport existed; stop it rather than leave it running.
+        if let Err(e) = hub.refuse_if_shut(&identity).await {
+            teardown.disarm();
+            return Err(e.into());
+        }
 
+        teardown.disarm();
         Ok(Self {
             identity,
             ownership,
@@ -2779,23 +3705,42 @@ impl TspPingSession {
         private_key_multibase: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let secrets = did_key_messaging_secrets(client_did, private_key_multibase)?;
+        Self::new_with_secrets(client_did, secrets, mediator_did).await
+    }
+
+    /// [`new`](Self::new) with pre-built secrets, for an identity that is
+    /// **not** a `did:key` — a `did:peer:2` with independent signing and
+    /// key-agreement keys ([`crate::did_key::secrets_from_bundle`]). Every
+    /// secret's `id` must be a verification method of `client_did`.
+    pub async fn new_with_secrets(
+        client_did: &str,
+        secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
+        mediator_did: &str,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        crate::connect_teardown::settle(client_did, Some(mediator_did)).await;
         let hub = crate::session_hub::SessionHub::new().await?;
+        let hub_teardown = hub.arm_shutdown(client_did, mediator_did);
         // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
         // and one held across an await would make this future non-`Send`.
         let outcome = Self::attach(
             &hub,
             crate::session_hub::HubOwnership::Exclusive,
             client_did,
-            private_key_multibase,
+            secrets,
             mediator_did,
         )
         .await
         .map_err(|e| e.to_string());
 
         match outcome {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                hub_teardown.disarm();
+                Ok(session)
+            }
             Err(msg) => {
                 hub.shutdown().await;
+                hub_teardown.disarm();
                 Err(msg.into())
             }
         }
@@ -2809,11 +3754,12 @@ impl TspPingSession {
         private_key_multibase: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let secrets = did_key_messaging_secrets(client_did, private_key_multibase)?;
         Self::attach(
             hub,
             crate::session_hub::HubOwnership::Shared,
             client_did,
-            private_key_multibase,
+            secrets,
             mediator_did,
         )
         .await
@@ -2826,19 +3772,13 @@ impl TspPingSession {
         hub: &std::sync::Arc<crate::session_hub::SessionHub>,
         ownership: crate::session_hub::HubOwnership,
         client_did: &str,
-        private_key_multibase: &str,
+        secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let seed = crate::did_key::decode_private_key_multibase(private_key_multibase)?;
-        let secrets = crate::did_key::secrets_from_did_key(client_did, &seed)?;
-
-        let identity = hub
-            .attach(
-                client_did,
-                vec![secrets.signing, secrets.key_agreement],
-                mediator_did,
-            )
-            .await?;
+        let identity = hub.attach(client_did, secrets, mediator_did).await?;
+        // Past the attach this connect owns the identity: detach it if the
+        // future is dropped before the session is handed over.
+        let teardown = identity.arm_teardown();
 
         // Stringified before the detach await: a boxed error is not `Send`.
         let prepared = hub
@@ -2852,10 +3792,21 @@ impl TspPingSession {
             Ok(ws) => ws,
             Err(msg) => {
                 identity.detach().await;
+                teardown.disarm();
                 return Err(msg.into());
             }
         };
+        // A hub shut down since the attach has detached the identity, or will:
+        // refuse rather than hand out a session on it. The socket is an owned
+        // stream and closes with `ws`.
+        if hub.is_shut() {
+            let _ = ws.close().await;
+            identity.detach().await;
+            teardown.disarm();
+            return Err(crate::session_hub::HubError::ShutDown.into());
+        }
 
+        teardown.disarm();
         Ok(Self {
             identity,
             ownership,
@@ -2937,7 +3888,7 @@ impl TspPingSession {
             // of "is this frame the reply to that request", shared with
             // `TspSession::request`. Anything else is someone else's traffic or
             // a leftover: skip it and keep waiting within the caller's budget.
-            let Ok((payload, _sender)) = self
+            let Ok((payload, sender)) = self
                 .identity
                 .hub
                 .atm()
@@ -2959,7 +3910,10 @@ impl TspPingSession {
                 continue; // not a Trust-Task document
             };
 
-            if crate::tsp_demux::correlates(&doc, &id, Some(&nonce)) {
+            // A pong counts only from the VTA it was sent to.
+            if crate::tsp_demux::from_peer(Some(&sender), vta_did)
+                && crate::tsp_demux::correlates(&doc, &id, Some(&nonce))
+            {
                 return Ok(start.elapsed().as_millis());
             }
             tracing::debug!(
@@ -3082,10 +4036,9 @@ pub struct TspSession {
 }
 
 /// The signing + key-agreement secrets of a `did:key`, both from its one
-/// Ed25519 seed — what [`TspSession::connect`] and [`TspSession::connect_on`]
-/// hand to the secrets-driven constructors.
-#[cfg(feature = "tsp")]
-fn did_key_secrets(
+/// Ed25519 seed — what the ping sessions' and [`TspSession`]'s `did:key`
+/// constructors hand to their secrets-driven counterparts.
+fn did_key_messaging_secrets(
     client_did: &str,
     private_key_multibase: &str,
 ) -> Result<Vec<affinidi_tdk::secrets_resolver::secrets::Secret>, Box<dyn std::error::Error>> {
@@ -3096,6 +4049,24 @@ fn did_key_secrets(
 
 #[cfg(feature = "tsp")]
 impl TspSession {
+    /// What [`shutdown`](Self::shutdown) does to the hub, armed to run if a
+    /// constructor holding this finished session is cancelled before it hands
+    /// it over (`VtaClient::connect_tsp`'s relate). The socket itself is an
+    /// owned stream and closes when the dropped session drops it.
+    pub(crate) fn arm_teardown(&self) -> crate::connect_teardown::Teardown {
+        let hub = std::sync::Arc::clone(&self.identity.hub);
+        let did = self.identity.did.clone();
+        let ids = self.identity.secret_ids.clone();
+        let generation = self.identity.generation;
+        let exclusive = self.ownership == crate::session_hub::HubOwnership::Exclusive;
+        crate::connect_teardown::Teardown::arm(self.identity.route(), "TSP session", async move {
+            hub.detach(&did, &ids, generation).await;
+            if exclusive {
+                hub.shutdown().await;
+            }
+        })
+    }
+
     /// Connect the client's TSP websocket to `mediator_did` (the VTA's `#tsp`
     /// endpoint — the mediator the VTA is a local account on) as `client_did`.
     /// Same connect path as [`TspPingSession::new`]; the difference is lifetime
@@ -3105,7 +4076,7 @@ impl TspSession {
         private_key_multibase: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let secrets = did_key_secrets(client_did, private_key_multibase)?;
+        let secrets = did_key_messaging_secrets(client_did, private_key_multibase)?;
         Self::connect_with_secrets(client_did, secrets, mediator_did).await
     }
 
@@ -3130,7 +4101,9 @@ impl TspSession {
         secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        crate::connect_teardown::settle(client_did, Some(mediator_did)).await;
         let hub = crate::session_hub::SessionHub::new().await?;
+        let hub_teardown = hub.arm_shutdown(client_did, mediator_did);
         // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
         // and one held across an await would make this future non-`Send`.
         let outcome = Self::attach(
@@ -3144,9 +4117,13 @@ impl TspSession {
         .map_err(|e| e.to_string());
 
         match outcome {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                hub_teardown.disarm();
+                Ok(session)
+            }
             Err(msg) => {
                 hub.shutdown().await;
+                hub_teardown.disarm();
                 Err(msg.into())
             }
         }
@@ -3171,7 +4148,7 @@ impl TspSession {
         private_key_multibase: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let secrets = did_key_secrets(client_did, private_key_multibase)?;
+        let secrets = did_key_messaging_secrets(client_did, private_key_multibase)?;
         Self::connect_with_secrets_on(hub, client_did, secrets, mediator_did).await
     }
 
@@ -3204,6 +4181,9 @@ impl TspSession {
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let identity = hub.attach(client_did, secrets, mediator_did).await?;
+        // Past the attach this connect owns the identity: detach it if the
+        // future is dropped before the session is handed over.
+        let teardown = identity.arm_teardown();
 
         // Stringified before the detach await: a boxed error is not `Send`.
         let prepared = hub
@@ -3217,10 +4197,21 @@ impl TspSession {
             Ok(ws) => ws,
             Err(msg) => {
                 identity.detach().await;
+                teardown.disarm();
                 return Err(msg.into());
             }
         };
+        // A hub shut down since the attach has detached the identity, or will:
+        // refuse rather than hand out a session on it. The socket is an owned
+        // stream and closes with `ws`.
+        if hub.is_shut() {
+            let _ = ws.close().await;
+            identity.detach().await;
+            teardown.disarm();
+            return Err(crate::session_hub::HubError::ShutDown.into());
+        }
 
+        teardown.disarm();
         Ok(Self {
             identity,
             ownership,
@@ -3474,14 +4465,16 @@ impl TspSession {
     ///   lost a race with the live notification and stranded the reply for
     ///   days (affinidi-tdk-rs#957); for `provision/integration` that reply
     ///   carried the only copy of a freshly minted admin key (OpenVTC #501).
-    /// - **A closed socket is reopened, once.** The mediator closes every
+    /// - **A closed socket is reopened.** The mediator closes every
     ///   websocket when the access token it was opened with expires (close
     ///   1008, "authentication token expired" — 15 minutes by default), and a
     ///   session that kept the dead socket failed every later request with
     ///   "closed by the mediator" for the rest of its life. Now a request that
-    ///   finds the socket gone reconnects once — a fresh authentication, so a
-    ///   fresh token — and keeps waiting on the same waiter until its own
-    ///   deadline, or [`STRANDED_REPLY_GRACE`] if that is sooner. The request
+    ///   finds the socket gone reconnects — a fresh authentication, so a fresh
+    ///   token — and keeps waiting on the same waiter until its own deadline,
+    ///   or [`STRANDED_REPLY_GRACE`] if that is later. It does so each time the
+    ///   socket closes before the reply comes, at most three times: a reopened
+    ///   socket's token can itself expire while the request waits. The request
     ///   went out over the TSP transport's HTTP post, not this socket, so the
     ///   reply is in the inbox and the new socket's flush-on-connect delivers
     ///   it. Nothing is resent.
@@ -3506,7 +4499,10 @@ impl TspSession {
         use std::time::Instant;
 
         let (request_id, nonce) = crate::tsp_demux::TspDemux::request_keys(document)?;
-        let mut rx = self.demux.register(request_id.clone(), nonce).await;
+        let mut rx = self
+            .demux
+            .register(request_id.clone(), vta_did.to_string(), nonce)
+            .await;
 
         // Registered *before* sending: a reply can land while `send_routed` is
         // still returning, and a waiter registered afterwards would miss it.
@@ -3530,12 +4526,11 @@ impl TspSession {
 
         let deadline = Instant::now() + timeout;
         let mut outcome = self.await_reply(&request_id, &mut rx, deadline).await;
-        // At most one reconnect per request, whichever way the first wait
-        // failed, so every request stays bounded (R1.2). In both arms the
-        // waiter is still registered, so whatever the reconnect flushes is
-        // routed to it like any other frame.
-        match &outcome {
-            Err(ReplyFailure::TimedOut(_)) => match self.reconnect(None).await {
+        // A reply timeout reconnects once, to collect a stranded reply. In
+        // every arm below the waiter is still registered, so whatever a
+        // reconnect flushes is routed to it like any other frame.
+        if let Err(ReplyFailure::TimedOut(_)) = &outcome {
+            match self.reconnect(None).await {
                 Ok(()) => {
                     tracing::debug!(
                         request_id,
@@ -3547,27 +4542,44 @@ impl TspSession {
                 Err(e) => {
                     tracing::debug!(request_id, error = %e, "TSP reconnect after a reply timeout failed");
                 }
-            },
-            Err(ReplyFailure::SocketGone { generation, reason }) => {
-                let reason = reason.clone();
-                match self.reconnect(Some(*generation)).await {
-                    Ok(()) => {
-                        tracing::info!(
-                            request_id,
-                            %reason,
-                            "TSP websocket was closed; reconnected to collect the reply"
-                        );
-                        // The request's own budget, but never less than the
-                        // grace: the close may have come just before it ran out.
-                        let resume = deadline.max(Instant::now() + STRANDED_REPLY_GRACE);
-                        outcome = self.await_reply(&request_id, &mut rx, resume).await;
-                    }
-                    Err(e) => {
-                        tracing::warn!(request_id, %reason, error = %e, "TSP reconnect after the websocket closed failed");
-                    }
+            }
+        }
+        // A closed socket is reopened each time it closes before the reply
+        // comes, up to `MAX_SOCKET_REOPENS_PER_REQUEST` times. Once was not
+        // enough: the reopened socket carries a token of the mediator's full
+        // access lifetime, and a reply that has not arrived when that token
+        // expires meets a second close — which used to fail the request with
+        // its own deadline still running, though the reply was in the inbox
+        // and the next socket's flush-on-connect would have delivered it.
+        // Bounded (R1.2): at most that many reopens, each connect bounded by
+        // `STRANDED_REPLY_GRACE`, each wait by the request's deadline or the
+        // grace, whichever is later.
+        let mut resume = deadline;
+        let mut reopens = 0;
+        while let Err(ReplyFailure::SocketGone { generation, reason }) = &outcome {
+            if reopens == MAX_SOCKET_REOPENS_PER_REQUEST {
+                break;
+            }
+            reopens += 1;
+            let (generation, reason) = (*generation, reason.clone());
+            match self.reconnect(Some(generation)).await {
+                Ok(()) => {
+                    tracing::info!(
+                        request_id,
+                        %reason,
+                        reopen = reopens,
+                        "TSP websocket was closed; reconnected to collect the reply"
+                    );
+                    // The request's own budget, but never less than the
+                    // grace: the close may have come just before it ran out.
+                    resume = resume.max(Instant::now() + STRANDED_REPLY_GRACE);
+                    outcome = self.await_reply(&request_id, &mut rx, resume).await;
+                }
+                Err(e) => {
+                    tracing::warn!(request_id, %reason, error = %e, "TSP reconnect after the websocket closed failed");
+                    break;
                 }
             }
-            _ => {}
         }
         // Always deregister — a timed-out or failed request must not leave a
         // waiter behind for the pump to deliver into.
@@ -3608,6 +4620,10 @@ impl TspSession {
         if guard.is_none() {
             return Err("TSP session was shut down".to_string());
         }
+        // A shut-down hub has detached this identity: never reopen its socket.
+        if self.identity.hub.is_shut() {
+            return Err(crate::session_hub::HubError::ShutDown.to_string());
+        }
         if let Some(expected) = expected_generation
             && self.ws_generation.load(Ordering::Acquire) != expected
         {
@@ -3624,6 +4640,10 @@ impl TspSession {
         .await
         .map_err(|_| "timed out reconnecting the TSP websocket".to_string())?
         .map_err(|e| e.to_string())?;
+        if self.identity.hub.is_shut() {
+            let _ = fresh.close().await;
+            return Err(crate::session_hub::HubError::ShutDown.to_string());
+        }
         // Written under the `ws` lock, like every write of the generation.
         self.ws_generation.fetch_add(1, Ordering::AcqRel);
         if let Some(old) = guard.replace(fresh) {
@@ -3773,7 +4793,7 @@ impl TspSession {
             //
             // Same defect as affinidi-tdk-rs#800 fixed in the mediator adapter;
             // this is the second path that had it.
-            let payload = match self
+            let (payload, sender) = match self
                 .identity
                 .hub
                 .atm()
@@ -3781,7 +4801,7 @@ impl TspSession {
                 .unpack_message(&self.identity.profile, &frame)
                 .await
             {
-                Ok(InboundTsp::Application { payload, .. }) => payload,
+                Ok(InboundTsp::Application { payload, sender }) => (payload, sender),
                 Ok(InboundTsp::Control {
                     control, sender, ..
                 }) => {
@@ -3822,7 +4842,9 @@ impl TspSession {
                 .map_err(|e| SocketFault::Other(format!("TSP payload was not UTF-8: {e}")))?;
 
             // One correlation rule for every TSP session — see `tsp_demux`.
-            return Ok(match self.demux.route(json).await {
+            // `sender` is the VID the unpack proved: a reply counts only when
+            // it comes from the peer its request was sent to.
+            return Ok(match self.demux.route(json, Some(&sender)).await {
                 crate::tsp_demux::Routed::Delivered => PumpOutcome::Delivered,
                 crate::tsp_demux::Routed::Uncorrelated(doc) => PumpOutcome::Uncorrelated(doc),
             });
@@ -3853,6 +4875,13 @@ impl TspSession {
 /// genuinely slow rather than stranded and lands during the window.
 #[cfg(feature = "tsp")]
 pub const STRANDED_REPLY_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How many times one [`TspSession::request`] reopens a socket the mediator
+/// closed before its reply came. More than one, because a reopened socket can
+/// itself outlive its token while the request waits; few, because each reopen
+/// is a fresh authentication and connect.
+#[cfg(feature = "tsp")]
+const MAX_SOCKET_REOPENS_PER_REQUEST: u32 = 3;
 
 /// How long one turn at the socket lasts before the holder must release it.
 ///
@@ -3963,7 +4992,7 @@ fn ping_document(
     );
     doc.issuer = Some(client_did.to_string());
     doc.recipient = Some(vta_did.to_string());
-    doc.issued_at = Some(chrono::Utc::now());
+    doc.issued_at = Some(crate::tt_time::stamp(affinidi_time::now()));
     Ok(doc)
 }
 
@@ -3980,7 +5009,7 @@ mod ping_document_tests {
     fn a_ping_survives_a_consequential_consumers_freshness_policy() {
         let doc = ping_document("did:key:zClient", "did:key:zVta").expect("a ping document");
         doc.validate_freshness(
-            chrono::Utc::now(),
+            std::time::SystemTime::now(),
             &trust_tasks_rs::FreshnessPolicy::consequential(),
         )
         .expect(
@@ -4053,6 +5082,8 @@ mod tests {
             access_expires_at: Some(1700000000),
             token_origin: Some("https://vta.example".into()),
             needs_rotation: false,
+            granted_by: None,
+            pq: None,
         };
         let json = serde_json::to_string(&session).unwrap();
         let restored: Session = serde_json::from_str(&json).unwrap();
@@ -4214,6 +5245,8 @@ mod tests {
             access_expires_at: None,
             token_origin: None,
             needs_rotation: false,
+            granted_by: None,
+            pq: None,
         };
         let json = serde_json::to_string(&session).unwrap();
         let restored: Session = serde_json::from_str(&json).unwrap();
@@ -4306,6 +5339,391 @@ mod tests {
 
         store.logout("test");
         assert!(!store.has_session("test"));
+    }
+
+    /// A post-quantum session stores and loads its whole hybrid `did:peer:2`:
+    /// the keys it hands back are the bundle it was stored from, and nothing
+    /// secret reaches `Debug`.
+    #[test]
+    fn a_pq_session_round_trips_through_the_store() {
+        let store = test_store();
+        let bundle =
+            crate::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
+        store
+            .store_direct_pq("pq", &bundle, "did:key:zVTA")
+            .unwrap();
+
+        assert!(store.is_post_quantum("pq"));
+        let session = store.load_session("pq").unwrap();
+        assert_eq!(session.client_did, bundle.did);
+        let ClientKeys::PqPeer(loaded) = session.keys() else {
+            panic!("a pq session must load as a did:peer, not a did:key");
+        };
+        let pairs = |b: &crate::did_secrets::DidSecretsBundle| {
+            b.secrets
+                .iter()
+                .map(|e| {
+                    (
+                        e.key_id.clone(),
+                        e.key_type.clone(),
+                        e.private_key_multibase.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pairs(&loaded), pairs(&bundle));
+
+        let shown = format!("{session:?}");
+        for entry in &bundle.secrets {
+            assert!(
+                !shown.contains(&entry.private_key_multibase),
+                "Debug printed {}",
+                entry.key_id
+            );
+        }
+    }
+
+    /// A post-quantum session stored before the identity carried an
+    /// ML-KEM-1024 key — its `pq` member has no `ml_kem_1024_private_key` —
+    /// loads and keeps working: it is post-quantum, signs a proof set, hands
+    /// the messaging session its Ed25519 and X25519 keys, reports no ML-KEM
+    /// key, and may be upgraded onto an identity that has one.
+    #[test]
+    fn a_pq_session_stored_without_an_ml_kem_key_keeps_working() {
+        let store = test_store();
+        let bundle =
+            crate::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
+        store
+            .store_direct_pq("full", &bundle, "did:key:zVTA")
+            .unwrap();
+        assert!(store.has_ml_kem_key("full"));
+
+        // What an older pnm wrote: the same session without the member.
+        let mut json = serde_json::to_value(store.load_session("full").unwrap()).unwrap();
+        assert!(json["pq"]["ml_kem_1024_private_key"].is_string());
+        let pq = json["pq"].as_object_mut().unwrap();
+        pq.remove("ml_kem_1024_private_key");
+        pq.remove("mlkem768_x25519_seed");
+        let legacy: Session = serde_json::from_value(json).unwrap();
+        store.save_session("legacy", &legacy).unwrap();
+
+        assert!(store.is_post_quantum("legacy"));
+        assert!(!store.has_ml_kem_key("legacy"));
+        assert!(
+            store
+                .holder_key("legacy")
+                .unwrap()
+                .unwrap()
+                .signs_post_quantum()
+        );
+        let session = store.load_session("legacy").unwrap();
+        let secrets = session.keys().messaging_secrets().unwrap();
+        assert_eq!(secrets.len(), 2, "Ed25519 and X25519, no ML-KEM");
+        check_upgradable(&session).expect("an ML-DSA-only identity may upgrade");
+        // The full one may not: it already holds the key.
+        let err = check_upgradable(&store.load_session("full").unwrap()).unwrap_err();
+        assert!(err.to_string().contains("already post-quantum"), "{err}");
+        // Written back, it stays without the member.
+        let rewritten = serde_json::to_value(&session).unwrap();
+        assert!(rewritten["pq"].get("ml_kem_1024_private_key").is_none());
+    }
+
+    /// A post-quantum session stored before the identity carried a TSP key
+    /// keeps working, hands messaging the three keys it has, and may be
+    /// upgraded onto an identity that has one.
+    #[test]
+    fn a_pq_session_stored_without_a_tsp_key_keeps_working() {
+        let store = test_store();
+        let bundle =
+            crate::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
+        store
+            .store_direct_pq("full", &bundle, "did:key:zVTA")
+            .unwrap();
+        assert!(store.has_tsp_kem_key("full"));
+        let full = store.load_session("full").unwrap();
+        assert_eq!(full.keys().messaging_secrets().unwrap().len(), 4);
+        assert!(
+            !format!("{full:?}").contains(
+                bundle
+                    .secrets
+                    .iter()
+                    .find(|e| e.key_type == crate::keys::KeyType::MlKem768X25519)
+                    .unwrap()
+                    .private_key_multibase
+                    .as_str()
+            )
+        );
+
+        let mut json = serde_json::to_value(full).unwrap();
+        json["pq"]
+            .as_object_mut()
+            .unwrap()
+            .remove("mlkem768_x25519_seed")
+            .expect("the member an older pnm did not write");
+        let legacy: Session = serde_json::from_value(json).unwrap();
+        store.save_session("legacy", &legacy).unwrap();
+        assert!(store.has_ml_kem_key("legacy") && !store.has_tsp_kem_key("legacy"));
+        assert_eq!(legacy.keys().messaging_secrets().unwrap().len(), 3);
+        check_upgradable(&legacy).expect("an identity without the TSP key may upgrade");
+    }
+
+    /// A bundle whose `#key-4` is not ML-KEM-1024 is not a post-quantum client
+    /// identity's layout, and is refused rather than stored without it.
+    #[test]
+    fn store_direct_pq_refuses_a_key_4_of_another_type() {
+        let store = test_store();
+        let mut bundle =
+            crate::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
+        for e in &mut bundle.secrets {
+            if e.key_type == crate::keys::KeyType::MlKem1024 {
+                e.key_type = crate::keys::KeyType::X25519;
+            }
+        }
+        assert!(
+            store
+                .store_direct_pq("pq", &bundle, "did:key:zVTA")
+                .is_err()
+        );
+        assert!(!store.has_session("pq"));
+    }
+
+    /// A session stored before post-quantum sessions existed — no `pq` member
+    /// — loads exactly as it did, as a `did:key`, and is written back without
+    /// one.
+    #[test]
+    fn a_session_without_pq_keys_loads_as_a_did_key() {
+        let json = r#"{
+            "client_did": "did:key:z6Mk1",
+            "private_key": "z_seed",
+            "vta_did": "did:key:z6MkVTA",
+            "access_token": null,
+            "access_expires_at": null,
+            "needs_rotation": false
+        }"#;
+        let session: Session = serde_json::from_str(json).unwrap();
+        assert!(session.pq.is_none());
+        assert!(matches!(session.keys(), ClientKeys::DidKey { .. }));
+        let written = serde_json::to_value(&session).unwrap();
+        assert!(written.get("pq").is_none());
+    }
+
+    /// A bundle that is not a post-quantum client peer is refused rather than
+    /// stored as half a session.
+    #[test]
+    fn store_direct_pq_refuses_a_bundle_without_the_three_keys() {
+        let store = test_store();
+        let mut bundle =
+            crate::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
+        bundle
+            .secrets
+            .retain(|e| e.key_type != crate::keys::KeyType::MlDsa65);
+        assert!(
+            store
+                .store_direct_pq("pq", &bundle, "did:key:zVTA")
+                .is_err()
+        );
+        assert!(!store.has_session("pq"));
+    }
+
+    /// A did:key session's holder key and messaging secrets are exactly what
+    /// the CLIs built from `private_key_multibase` before they moved onto
+    /// `holder_key` / `messaging_secrets`: one Ed25519 proof under the
+    /// did:key's own method, and its derived signing and key-agreement pair.
+    #[tokio::test]
+    async fn a_did_key_sessions_holder_key_and_secrets_are_unchanged() {
+        let store = test_store();
+        let (did, private_key, _) = crate::did_key::generate_did_key().unwrap();
+        store
+            .store_direct("dk", &did, &private_key, "did:key:zVTA")
+            .unwrap();
+
+        let key = store.holder_key("dk").unwrap().unwrap();
+        let before = crate::trust_task_sign::HolderKey::from_did_key(&did, &private_key).unwrap();
+        assert!(!key.signs_post_quantum());
+        assert_eq!(key.holder_did(), did);
+        assert_eq!(key.verification_method(), before.verification_method());
+
+        let body = crate::trust_task_sign::build_signed_with(
+            "https://trusttasks.org/spec/acl/list/0.4",
+            serde_json::json!({}),
+            &key,
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        )
+        .await
+        .unwrap();
+        let signed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(signed["proof"].is_object(), "one proof, not a set");
+        assert_eq!(signed["proof"]["cryptosuite"], "eddsa-jcs-2022");
+
+        let secrets = store.messaging_secrets("dk").unwrap().unwrap();
+        let derived = did_key_messaging_secrets(&did, &private_key).unwrap();
+        let ids = |v: &[affinidi_tdk::secrets_resolver::secrets::Secret]| {
+            v.iter().map(|s| s.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&secrets), ids(&derived));
+    }
+
+    /// The stored session's holder key signs a proof set — Ed25519 and
+    /// ML-DSA-65 — that verifies as the `did:peer`, so every Trust Task the
+    /// session sends satisfies a `pq` VTA.
+    #[tokio::test]
+    async fn a_pq_sessions_holder_key_signs_a_proof_set_that_verifies() {
+        let store = test_store();
+        let bundle =
+            crate::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
+        store
+            .store_direct_pq("pq", &bundle, "did:key:zVTA")
+            .unwrap();
+        let key = store.holder_key("pq").unwrap().unwrap();
+        assert!(key.signs_post_quantum());
+        assert_eq!(key.holder_did(), bundle.did);
+
+        let body = crate::trust_task_sign::build_signed_with(
+            "https://trusttasks.org/spec/vta/dids/posture/set/1.0",
+            serde_json::json!({}),
+            &key,
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        )
+        .await
+        .unwrap();
+        let signed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(signed["proof"].as_array().map(Vec::len), Some(2));
+        let resolver = crate::trust_task_proof::TrustTaskVmResolver::did_key_only();
+        let signer = crate::trust_task_proof::verify_trust_task_proof_value(&signed, &resolver)
+            .await
+            .unwrap();
+        assert_eq!(signer, bundle.did);
+
+        // Its identity, the one every `VtaClient` the session builds signs
+        // as, attaches the same ML-DSA-65 key.
+        let identity = store
+            .load_session("pq")
+            .unwrap()
+            .keys()
+            .identity("did:key:zVTA");
+        assert!(identity.holder_key().unwrap().signs_post_quantum());
+        // And its messaging secrets are the peer's own — Ed25519, X25519,
+        // and the keys hybrid DIDComm and hybrid TSP to it are opened with — not a
+        // did:key derivation of its Ed25519 seed.
+        let secrets = store.messaging_secrets("pq").unwrap().unwrap();
+        let ids: Vec<&str> = secrets.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                format!("{}#key-1", bundle.did),
+                format!("{}#key-2", bundle.did),
+                format!("{}#key-4", bundle.did),
+                format!("{}#key-5", bundle.did)
+            ]
+        );
+    }
+
+    /// The REST login signs `auth/authenticate` as the `did:peer` — issuer and
+    /// both proofs — which is what `challenge_response_with_keys` sends.
+    #[tokio::test]
+    async fn a_pq_sessions_authenticate_document_is_signed_as_the_peer() {
+        let bundle =
+            crate::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
+        let keys = ClientKeys::PqPeer(bundle.clone());
+        let body = crate::auth_di::sign_authenticate_doc_with(
+            crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5,
+            &keys.holder_key().unwrap(),
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            "challenge-0123456789abcdef",
+            "session-0123456789abcdef",
+        )
+        .await
+        .unwrap();
+        let signed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(signed["issuer"], bundle.did);
+        let methods: Vec<&str> = signed["proof"]
+            .as_array()
+            .expect("a proof set")
+            .iter()
+            .filter_map(|p| p["verificationMethod"].as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                format!("{}#key-1", bundle.did),
+                format!("{}#key-3", bundle.did)
+            ]
+        );
+        let resolver = crate::trust_task_proof::TrustTaskVmResolver::did_key_only();
+        let signer = crate::trust_task_proof::verify_trust_task_proof_value(&signed, &resolver)
+            .await
+            .unwrap();
+        assert_eq!(signer, bundle.did);
+    }
+
+    /// A post-quantum session's swap presentation names the peer's `#key-1`
+    /// and is signed by it — the key the peer's resolved document lists there.
+    #[test]
+    fn a_pq_peers_swap_presentation_names_its_ed25519_method() {
+        use affinidi_did_resolver_traits::{PeerResolver, Resolver};
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+        use ed25519_dalek::Verifier;
+
+        let bundle =
+            crate::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
+        let keys = ClientKeys::PqPeer(bundle.clone());
+        let (signing, method) = keys.swap_signer().unwrap();
+        assert_eq!(method, format!("{}#key-1", bundle.did));
+
+        let jws = crate::protocols::acl_management::swap::build_swap_presentation_as(
+            &signing,
+            &method,
+            &bundle.did,
+            "did:key:zVTA",
+            1_700_000_000,
+            300,
+            None,
+        );
+        let parts: Vec<&str> = jws.split('.').collect();
+        let header: serde_json::Value =
+            serde_json::from_slice(&B64URL.decode(parts[0]).unwrap()).unwrap();
+        assert_eq!(header["kid"], method);
+        let sig = ed25519_dalek::Signature::from_slice(&B64URL.decode(parts[2]).unwrap()).unwrap();
+        signing
+            .verifying_key()
+            .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
+            .unwrap();
+
+        let did = affinidi_did_common::DID::try_from(bundle.did.as_str()).unwrap();
+        let doc = serde_json::to_value(PeerResolver.resolve(&did).unwrap().unwrap()).unwrap();
+        let listed = doc["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|vm| vm["id"].as_str().is_some_and(|id| id.ends_with("#key-1")))
+            .and_then(|vm| vm["publicKeyMultibase"].as_str())
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            listed,
+            crate::did_key::ed25519_multibase_pubkey(&signing.verifying_key().to_bytes())
+        );
+    }
+
+    /// A did:key session's swap presentation is unchanged: the same bytes
+    /// whichever builder made them.
+    #[test]
+    fn a_did_key_swap_presentation_is_unchanged() {
+        let (did, private_key, signing) = crate::did_key::generate_did_key().unwrap();
+        let keys = ClientKeys::DidKey {
+            did: did.clone(),
+            private_key,
+        };
+        let (signer, method) = keys.swap_signer().unwrap();
+        assert_eq!(signer.to_bytes(), signing.to_bytes());
+        use crate::protocols::acl_management::swap::{
+            build_swap_presentation, build_swap_presentation_as,
+        };
+        assert_eq!(
+            build_swap_presentation(&signing, &did, "did:key:zVTA", 1, 300, None),
+            build_swap_presentation_as(&signer, &method, &did, "did:key:zVTA", 1, 300, None),
+        );
     }
 
     #[test]
@@ -4435,6 +5853,8 @@ mod tests {
             access_expires_at: None,
             token_origin: None,
             needs_rotation: false,
+            granted_by: None,
+            pq: None,
         };
         let err = require_vta_did(&pending).unwrap_err();
         assert!(err.to_string().contains("pnm setup continue"));
@@ -4859,6 +6279,30 @@ mod tests {
     }
 
     #[test]
+    fn every_didcomm_connect_takes_the_stores_connect_options() {
+        // `with_connect_options` is how a long-running caller keeps its inbox
+        // (`AgentConnect::keep_inbox` on the session rung). A connect that
+        // skipped it would flush that inbox unread again.
+        let after_each: Vec<&str> = src()
+            .split("connect_didcomm_bounded(\n")
+            .skip(1)
+            .map(str::trim_start)
+            .collect();
+        // One of them is the definition, whose first parameter is `options`.
+        let calls: Vec<&&str> = after_each
+            .iter()
+            .filter(|rest| !rest.starts_with("options:"))
+            .collect();
+        assert!(!calls.is_empty());
+        for rest in calls {
+            assert!(
+                rest.starts_with("self.connect_options,"),
+                "a `connect_didcomm_bounded` call does not pass `self.connect_options`"
+            );
+        }
+    }
+
+    #[test]
     fn didcomm_rotation_path_bounds_its_connects() {
         let ensure = body_of("pub async fn ensure_authenticated_didcomm(", "\n    }\n");
         assert!(
@@ -4949,5 +6393,16 @@ mod tsp_send_assertions {
         assert_send(s.send_document("did:vta", "did:mediator", b"{}"));
         assert_send(s.announce("did:vta", "did:mediator"));
         assert_send(s.shutdown());
+    }
+
+    /// A session store keeps ML-DSA-65 identities only: an ML-DSA-87 bundle
+    /// is refused, not stored as something it is not.
+    #[test]
+    fn an_ml_dsa_87_bundle_is_refused_by_the_session_store_layout() {
+        use crate::did_peer::{PqSignatureLevel, mint_pq_client_peer_with};
+        let b87 = mint_pq_client_peer_with(None, PqSignatureLevel::MlDsa87, false).unwrap();
+        assert!(super::PqClientKeys::from_bundle(&b87).is_err());
+        let b65 = mint_pq_client_peer_with(None, PqSignatureLevel::MlDsa65, true).unwrap();
+        assert!(super::PqClientKeys::from_bundle(&b65).is_ok());
     }
 }

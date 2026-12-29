@@ -52,8 +52,8 @@ use affinidi_sd_jwt::SdJwt;
 use affinidi_sd_jwt::hasher::Sha256Hasher;
 use affinidi_sd_jwt::signer::JwtVerifier;
 use affinidi_sd_jwt::verifier::{VerificationOptions, verify};
-use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use vta_sdk::jws::{JwsKey, sd_jwt_issuer_method};
 use vta_sdk::trust_task_proof::{ProofPurpose, PurposeVmResolver, TrustTaskVmResolver};
 use vti_common::error::AppError;
@@ -156,7 +156,7 @@ pub type Provenance = Option<String>;
 /// `TrustTaskVmResolver` over the agent's DID cache reaches `did:web` /
 /// `did:webvh` issuers, `TrustTaskVmResolver::did_key_only()` reaches
 /// `did:key` alone. `source` is optional provenance. `now_unix` is the current time in Unix seconds, injected for
-/// testability (production callers pass `chrono::Utc::now().timestamp()`).
+/// testability (production callers pass `affinidi_time::unix_seconds(affinidi_time::now())`).
 ///
 /// On success the credential is stored under `id` and indexed by
 /// `{type, community_did, issuer_did, purpose, status}` so it is findable via
@@ -251,7 +251,7 @@ pub async fn receive_sd_jwt_vc(
         status,
         valid_from,
         valid_until,
-        received_at: chrono::Utc::now().to_rfc3339(),
+        received_at: crate::time_fmt::rfc3339_offset(SystemTime::now()),
         source,
         tags: std::collections::BTreeMap::new(),
         // Store the credential verbatim as the holder received it, so a later
@@ -339,7 +339,7 @@ pub async fn receive_di_vc(
     vc_json: &[u8],
     resolver: &(dyn PurposeVmResolver + '_),
     source: Provenance,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<StoredCredential, AppError> {
     if id.trim().is_empty() {
         return Err(AppError::Validation(
@@ -363,6 +363,8 @@ pub async fn receive_di_vc(
 
     // Temporal validity over W3C VC 2.0 `validFrom` / `validUntil`.
     di_temporal_valid(&vc, now)?;
+
+    let format = di_format(&vc)?;
 
     // --- map verified VC → StoredCredential envelope ---
     let types = extract_types(&vc);
@@ -388,7 +390,7 @@ pub async fn receive_di_vc(
 
     let cred = StoredCredential {
         id: id.to_string(),
-        format: CredentialFormat::EddsaJcs2022,
+        format,
         types,
         schema_id: None,
         community_did: None,
@@ -399,7 +401,7 @@ pub async fn receive_di_vc(
         status: CredentialStatus::Valid,
         valid_from,
         valid_until,
-        received_at: now.to_rfc3339(),
+        received_at: crate::time_fmt::rfc3339_offset(now),
         source,
         tags: std::collections::BTreeMap::new(),
         body: vc_json.to_vec(),
@@ -411,6 +413,32 @@ pub async fn receive_di_vc(
 
     storage::put(vault, &cred).await?;
     Ok(cred)
+}
+
+/// The format a verified Data-Integrity VC is stored under, read from the
+/// cryptosuites of its proofs (every one of which has verified):
+/// [`CredentialFormat::EddsaJcs2022`] when one of them is `eddsa-jcs-2022`,
+/// otherwise the first proof's suite name.
+fn di_format(vc: &Value) -> Result<CredentialFormat, AppError> {
+    use affinidi_data_integrity::crypto_suites::CryptoSuite;
+
+    let proofs = vc
+        .get("proof")
+        .ok_or_else(|| AppError::Validation("Data-Integrity credential has no `proof`".into()))
+        .and_then(|p| {
+            vta_sdk::trust_task_proof::proof_set(p)
+                .map_err(|e| AppError::Validation(format!("unreadable Data-Integrity proof: {e}")))
+        })?;
+    if proofs
+        .iter()
+        .any(|p| p.cryptosuite == CryptoSuite::EddsaJcs2022)
+    {
+        return Ok(CredentialFormat::EddsaJcs2022);
+    }
+    proofs
+        .first()
+        .map(|p| CredentialFormat::Other(p.cryptosuite.to_string()))
+        .ok_or_else(|| AppError::Validation("Data-Integrity credential has no proof".into()))
 }
 
 /// Receive an ISO/IEC 18013-5 **mdoc** into the vault: verify, map, and store.
@@ -455,7 +483,7 @@ pub async fn receive_mdoc(
     issuer_pub: &[u8],
     device_key_id: &str,
     source: Provenance,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<StoredCredential, AppError> {
     if id.trim().is_empty() {
         return Err(AppError::Validation(
@@ -496,7 +524,7 @@ pub async fn receive_mdoc(
     }
 
     // 3. Temporal validity.
-    let now_odt = time::OffsetDateTime::from_unix_timestamp(now.timestamp())
+    let now_odt = time::OffsetDateTime::from_unix_timestamp(crate::time_fmt::unix_seconds(now))
         .map_err(|e| AppError::Internal(format!("clock conversion: {e}")))?;
     mso.validity_info
         .check(now_odt)
@@ -521,7 +549,7 @@ pub async fn receive_mdoc(
         status: CredentialStatus::Valid,
         valid_from: Some(mso.validity_info.valid_from.clone()),
         valid_until: Some(mso.validity_info.valid_until.clone()),
-        received_at: now.to_rfc3339(),
+        received_at: crate::time_fmt::rfc3339_offset(now),
         source,
         // The holder-binding key, recorded now because nothing else in the
         // stored envelope says which VTA key can speak for this credential.
@@ -583,14 +611,14 @@ pub async fn receive(
     body: &[u8],
     issuer: IssuerKey<'_>,
     source: Provenance,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<StoredCredential, AppError> {
     match format {
         CredentialFormat::SdJwtVc => {
             let compact = std::str::from_utf8(body).map_err(|e| {
                 AppError::Validation(format!("SD-JWT-VC body is not valid UTF-8: {e}"))
             })?;
-            let now_unix = now.timestamp().max(0) as u64;
+            let now_unix = crate::time_fmt::unix_seconds(now).max(0) as u64;
             match issuer {
                 IssuerKey::Resolver(resolver) => {
                     receive_sd_jwt_vc(vault, id, compact, resolver, source, now_unix).await
@@ -644,18 +672,24 @@ pub async fn receive(
              this format-agnostic entry point cannot supply"
                 .to_string(),
         )),
+        // The tag is the sender's: bounded and control-escaped before it is
+        // reflected, so it cannot forge a log line or grow the message.
         CredentialFormat::Other(tag) => Err(AppError::Validation(format!(
-            "unsupported credential format `{tag}`"
+            "unsupported credential format `{}`",
+            vti_common::error::quote_untrusted(tag, MAX_FORMAT_TAG_CHARS)
         ))),
     }
 }
 
+/// Longest sender-supplied format tag an error reflects, in characters.
+const MAX_FORMAT_TAG_CHARS: usize = 64;
+
 /// True iff `now` lies within a W3C VC 2.0 `validFrom`/`validUntil` window.
 /// Either bound may be absent; a malformed RFC-3339 bound is a hard error
 /// (default-deny — never store a credential whose window can't be evaluated).
-pub(super) fn di_temporal_valid(vc: &Value, now: DateTime<Utc>) -> Result<(), AppError> {
+pub(super) fn di_temporal_valid(vc: &Value, now: SystemTime) -> Result<(), AppError> {
     if let Some(from) = vc.get("validFrom").and_then(Value::as_str) {
-        let from = from.parse::<DateTime<Utc>>().map_err(|e| {
+        let from = crate::time_fmt::parse_rfc3339(from).map_err(|e| {
             AppError::Validation(format!("`validFrom` ({from}) is not RFC-3339: {e}"))
         })?;
         if now < from {
@@ -665,7 +699,7 @@ pub(super) fn di_temporal_valid(vc: &Value, now: DateTime<Utc>) -> Result<(), Ap
         }
     }
     if let Some(until) = vc.get("validUntil").and_then(Value::as_str) {
-        let until = until.parse::<DateTime<Utc>>().map_err(|e| {
+        let until = crate::time_fmt::parse_rfc3339(until).map_err(|e| {
             AppError::Validation(format!("`validUntil` ({until}) is not RFC-3339: {e}"))
         })?;
         if now >= until {
@@ -753,7 +787,9 @@ pub(super) fn infer_purpose(types: &[String]) -> Option<CredentialPurpose> {
 /// claim is absent or not a representable timestamp.
 fn unix_claim_to_rfc3339(claims: &Value, key: &str) -> Option<String> {
     let secs = claims.get(key).and_then(Value::as_i64)?;
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0).map(|dt| dt.to_rfc3339())
+    affinidi_time::from_unix_seconds(secs)
+        .filter(|t| affinidi_time::format_rfc3339(*t).is_ok())
+        .map(crate::time_fmt::rfc3339_offset)
 }
 
 #[cfg(test)]
@@ -817,7 +853,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let ks = store
             .keyspace(vta_keyspaces::VAULT)
             .expect("vault keyspace");
@@ -1134,6 +1171,23 @@ mod tests {
                 .map(|(_, k)| k.clone())
                 .ok_or_else(|| DataIntegrityError::Resolver(format!("unknown method {vm}")))
         }
+
+        async fn published_key_types(
+            &self,
+            did: &str,
+            _purpose: ProofPurpose,
+        ) -> Result<
+            Vec<affinidi_secrets_resolver::secrets::KeyType>,
+            affinidi_data_integrity::DataIntegrityError,
+        > {
+            let mut out = Vec::new();
+            for (id, key) in self.0.iter().map(|(id, k)| (id, k)) {
+                if id.split('#').next() == Some(did) && !out.contains(&key.key_type) {
+                    out.push(key.key_type);
+                }
+            }
+            Ok(out)
+        }
     }
 
     fn di_vc_doc(valid_until: Option<&str>) -> Value {
@@ -1210,7 +1264,7 @@ mod tests {
             &body,
             &FixedKeys::of(&[&ed, &pq]),
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("a hybrid proof set is received");
@@ -1226,7 +1280,7 @@ mod tests {
             &body,
             IssuerKey::Resolver(&FixedKeys::of(&[&ed, &pq])),
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("dispatch a hybrid proof set");
@@ -1249,7 +1303,7 @@ mod tests {
             &serde_json::to_vec(&vc).unwrap(),
             &FixedKeys::of(&[&ed, &pq]),
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect_err("one bad proof refuses the set");
@@ -1277,7 +1331,7 @@ mod tests {
             &serde_json::to_vec(&vc).unwrap(),
             &FixedKeys::of(&[&ed, &stranger]),
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect_err("a key outside the issuer DID");
@@ -1295,7 +1349,7 @@ mod tests {
             &serde_json::to_vec(&vc).unwrap(),
             &FixedKeys::of(&[&stranger]),
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect_err("issuer spoofing");
@@ -1327,10 +1381,79 @@ mod tests {
                 &serde_json::to_vec(&vc).unwrap(),
                 &FixedKeys::of(&[&ed]),
                 None,
-                Utc::now(),
+                SystemTime::now(),
             )
             .await
             .is_err()
+        );
+    }
+
+    /// A valid `eddsa-rdfc-2022` proof does not verify on receive, and nothing
+    /// is stored; the same credential with an `eddsa-jcs-2022` proof is.
+    #[tokio::test]
+    async fn di_vc_with_an_rdfc_proof_is_refused() {
+        let (_dir, _store, vault) = fresh_vault();
+        let (ed, _) = hybrid_issuer_keys();
+        let contexts = vec![
+            "https://www.w3.org/ns/credentials/v2".to_string(),
+            "https://www.w3.org/ns/credentials/examples/v2".to_string(),
+        ];
+        let mut vc = di_vc_doc(None);
+        vc["@context"] = json!(contexts);
+        for (id, suite, accepted) in [
+            ("c1", Suite::EddsaRdfc2022, false),
+            ("c2", Suite::EddsaJcs2022, true),
+        ] {
+            let proof = DiProof::sign(
+                &vc,
+                &ed,
+                SignOptions::new()
+                    .with_proof_purpose("assertionMethod")
+                    .with_cryptosuite(suite)
+                    .with_context(contexts.clone()),
+            )
+            .await
+            .unwrap();
+            let mut signed = vc.clone();
+            signed["proof"] = serde_json::to_value(&proof).unwrap();
+            let r = receive_di_vc(
+                &vault,
+                id,
+                &serde_json::to_vec(&signed).unwrap(),
+                &FixedKeys::of(&[&ed]),
+                None,
+                SystemTime::now(),
+            )
+            .await;
+            assert_eq!(r.is_ok(), accepted, "{suite}: {r:?}");
+            assert_eq!(
+                crate::storage::get(&vault, id).await.unwrap().is_some(),
+                accepted
+            );
+        }
+    }
+
+    /// The stored format follows the proof's cryptosuite: a credential whose
+    /// one proof is `mldsa44-jcs-2024` is not recorded as `eddsa-jcs-2022`.
+    #[tokio::test]
+    async fn di_vc_format_follows_the_proof_suite() {
+        let (_dir, _store, vault) = fresh_vault();
+        let (_, pq) = hybrid_issuer_keys();
+        let mut vc = di_vc_doc(None);
+        vc["proof"] = proof_set_over(&vc, &[&pq]).await[0].clone();
+        let cred = receive_di_vc(
+            &vault,
+            "c1",
+            &serde_json::to_vec(&vc).unwrap(),
+            &FixedKeys::of(&[&pq]),
+            None,
+            SystemTime::now(),
+        )
+        .await
+        .expect("an ML-DSA-44 proof verifies");
+        assert_eq!(
+            cred.format,
+            CredentialFormat::Other("mldsa44-jcs-2024".into())
         );
     }
 
@@ -1338,7 +1461,7 @@ mod tests {
     async fn di_vc_verifies_and_stores() {
         let (_dir, _store, vault) = fresh_vault();
         let (vc, keys) = signed_di_vc(9, Some("2100-01-01T00:00:00Z")).await;
-        let cred = receive_di_vc(&vault, "c1", &vc, &keys, None, Utc::now())
+        let cred = receive_di_vc(&vault, "c1", &vc, &keys, None, SystemTime::now())
             .await
             .expect("receive DI VC");
         assert_eq!(cred.format, CredentialFormat::EddsaJcs2022);
@@ -1355,7 +1478,7 @@ mod tests {
         let mut v: Value = serde_json::from_slice(&vc).unwrap();
         v["credentialSubject"]["givenName"] = json!("Mallory"); // tamper after signing
         let tampered = serde_json::to_vec(&v).unwrap();
-        let err = receive_di_vc(&vault, "c1", &tampered, &keys, None, Utc::now())
+        let err = receive_di_vc(&vault, "c1", &tampered, &keys, None, SystemTime::now())
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Validation(_)), "{err:?}");
@@ -1366,10 +1489,42 @@ mod tests {
     async fn di_vc_expired_is_rejected() {
         let (_dir, _store, vault) = fresh_vault();
         let (vc, keys) = signed_di_vc(9, Some("2001-01-01T00:00:00Z")).await;
-        let err = receive_di_vc(&vault, "c1", &vc, &keys, None, Utc::now())
+        let err = receive_di_vc(&vault, "c1", &vc, &keys, None, SystemTime::now())
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+    }
+
+    /// VTI-B116: a sender's unknown format tag is reflected bounded and with
+    /// its control characters escaped.
+    #[tokio::test]
+    async fn an_unknown_format_tag_is_reflected_safely() {
+        let (_dir, _store, vault) = fresh_vault();
+        let tag = format!(
+            "evil\r\n2026-12-05 INFO forged\u{1b}[2J{}",
+            "x".repeat(4096)
+        );
+        let err = receive(
+            &vault,
+            "c1",
+            &CredentialFormat::Other(tag),
+            b"{}",
+            IssuerKey::None,
+            None,
+            SystemTime::now(),
+        )
+        .await
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+        assert!(
+            !message.contains('\r') && !message.contains('\n') && !message.contains('\u{1b}'),
+            "{message}"
+        );
+        assert!(
+            message.chars().count() < MAX_FORMAT_TAG_CHARS + 64,
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -1385,7 +1540,7 @@ mod tests {
                 &vc,
                 IssuerKey::None,
                 None,
-                Utc::now()
+                SystemTime::now()
             )
             .await
             .is_err()
@@ -1398,7 +1553,7 @@ mod tests {
             &vc,
             IssuerKey::Resolver(&keys),
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("dispatch DI");
@@ -1412,7 +1567,7 @@ mod tests {
                 &vc,
                 IssuerKey::None,
                 None,
-                Utc::now()
+                SystemTime::now()
             )
             .await
             .is_err()
@@ -1425,7 +1580,7 @@ mod tests {
             &vc,
             IssuerKey::None,
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .unwrap_err();
@@ -1443,7 +1598,7 @@ mod tests {
             &vc,
             IssuerKey::None,
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .unwrap_err();
@@ -1529,7 +1684,7 @@ mod tests {
             &issuer_pub,
             "key-device-1",
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("a well-formed mdoc should store");
@@ -1559,7 +1714,7 @@ mod tests {
             &attacker,
             "key-device-1",
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .unwrap_err();
@@ -1584,7 +1739,7 @@ mod tests {
             &attacker,
             "key-device-1",
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await;
 
@@ -1600,7 +1755,7 @@ mod tests {
     async fn mdoc_receive_rejects_an_expired_credential() {
         let (_tmp, _store, vault) = fresh_vault();
         let (body, issuer_pub) = test_mdoc();
-        let long_after = "2040-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let long_after = crate::time_fmt::parse_rfc3339("2040-01-01T00:00:00Z").unwrap();
 
         let err = receive_mdoc(
             &vault,
@@ -1634,7 +1789,7 @@ mod tests {
             &issuer_pub,
             "key-device-42",
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("stores");
@@ -1656,7 +1811,7 @@ mod tests {
             &[0u8; 65],
             "key-device-1",
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .unwrap_err();
@@ -1755,7 +1910,7 @@ mod tests {
             compact.as_bytes(),
             IssuerKey::Resolver(&resolver),
             None,
-            chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            affinidi_time::from_unix_seconds(1_800_000_000).unwrap(),
         )
         .await
         .expect("dispatch with a resolver");
@@ -1814,7 +1969,7 @@ mod tests {
             compact.as_bytes(),
             IssuerKey::None,
             None,
-            chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            affinidi_time::from_unix_seconds(1_800_000_000).unwrap(),
         )
         .await
         .expect_err("did:web needs a resolver");

@@ -8,8 +8,8 @@
 //! the wire never need a translation table between them.
 
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -163,11 +163,14 @@ pub struct FieldDef {
     pub order: i64,
     pub state: FieldState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retired_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub retired_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub purge_after: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub purge_after: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub updated_at: Option<SystemTime>,
 }
 
 impl FieldDef {
@@ -277,7 +280,8 @@ pub enum Introductions {
 #[serde(rename_all = "camelCase")]
 pub struct AppliedUpdate {
     pub document_id: String,
-    pub issued_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub issued_at: SystemTime,
 }
 
 /// Where a member's external card stands (`directory-card` `ExternalCard`).
@@ -303,7 +307,8 @@ pub struct ExternalCard {
     pub card_digest: Option<String>,
     /// While `published`: when the card served was published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub published_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub published_at: Option<SystemTime>,
 }
 
 impl ExternalCard {
@@ -336,7 +341,8 @@ pub struct Card {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_audience: Option<Vec<String>>,
     pub revision: u64,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_update: Option<AppliedUpdate>,
     /// Set by `card/publish` and by a withdrawal; `None` while
@@ -357,7 +363,7 @@ impl Card {
             "discoverability": self.discoverability,
             "introductions": self.introductions,
             "revision": self.revision,
-            "updatedAt": self.updated_at,
+            "updatedAt": crate::clock::rfc3339(self.updated_at),
         });
         if let Some(groups) = &self.group_audience {
             out["groupAudience"] = serde_json::json!(groups);

@@ -50,9 +50,9 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::Payload;
 use vti_common::error::AppError;
 use vti_specs::rooms::keys::profile::{read::v0_1 as profile_read, write::v0_1 as profile_write};
@@ -69,7 +69,9 @@ const FIRST_PASS: Duration = Duration::from_secs(90);
 const RETRY_BASE: Duration = Duration::from_secs(60);
 const RETRY_CAP: Duration = Duration::from_secs(6 * 60 * 60);
 
+#[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 const PROFILE_READ: &str = <profile_read::Payload as Payload>::TYPE_URI;
+#[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 const PROFILE_WRITE: &str = <profile_write::Payload as Payload>::TYPE_URI;
 
 /// The `ext` namespace in which a request to the VTA names the member it acts as — the
@@ -122,14 +124,12 @@ async fn put_members_record(
     Ok(())
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    vti_rooms::clock::rfc3339_secs(t)
 }
 
-fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+fn parse_time(s: &str) -> Option<SystemTime> {
+    vti_rooms::clock::parse_rfc3339(s)
 }
 
 /// `roomProfile` in create 0.3's and update 0.2's response.
@@ -307,7 +307,7 @@ pub async fn update_needs_write(
 /// Write `room`'s profile now — one attempt — and record what happened. `Pending` on any
 /// failure, which the sweeper then owns. Never an error for the caller's request: a store
 /// failure is logged and answered `pending`.
-pub async fn write_now(state: &AppState, room: &OwnedRoom, now: DateTime<Utc>) -> ProfileOutcome {
+pub async fn write_now(state: &AppState, room: &OwnedRoom, now: SystemTime) -> ProfileOutcome {
     match attempt(state, room, now).await {
         Ok(outcome) => outcome,
         Err(e) => {
@@ -322,7 +322,7 @@ pub async fn write_now(state: &AppState, room: &OwnedRoom, now: DateTime<Utc>) -
 async fn attempt(
     state: &AppState,
     room: &OwnedRoom,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<ProfileOutcome, AppError> {
     let mut rec = record(&state.community_rooms, &room.room_id)
         .await?
@@ -388,6 +388,7 @@ async fn attempt(
 /// carry over what the community does not manage, write the label and description — and
 /// the record members `requested` sets, when it sets them (empty: none). Answers the
 /// record members the written profile lists.
+#[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 async fn write_at_vta(
     holder: &KeyHolder,
     vtc_did: &str,
@@ -445,6 +446,7 @@ async fn write_at_vta(
 /// `emoji` and `ext` dropped `recordMembers`. A read that fails is an error, not an empty
 /// profile: written blind, the profile would lose the `recordMembers` that let the room's
 /// writers reply and react, so the write stays pending and is retried.
+#[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 async fn carried_members(
     holder: &KeyHolder,
     vtc_did: &str,
@@ -507,7 +509,9 @@ fn listed_record_members(profile: &serde_json::Map<String, Value>) -> Option<Vec
 
 fn holder_error(e: &HolderError) -> String {
     match e {
-        HolderError::Unavailable(m) => format!("rooms/keys/profile/write: {m}"),
+        HolderError::Unavailable(m) | HolderError::NoAnswer(m) => {
+            format!("rooms/keys/profile/write: {m}")
+        }
         HolderError::Refused { code, message } => {
             format!("rooms/keys/profile/write: the community's VTA refused: {code} {message}")
         }
@@ -516,7 +520,7 @@ fn holder_error(e: &HolderError) -> String {
 
 /// The wait after `attempts` consecutive failures: half the capped exponential ceiling,
 /// plus up to the other half at random.
-fn backoff(attempts: u32) -> chrono::Duration {
+fn backoff(attempts: u32) -> Duration {
     use rand::RngExt as _;
     let factor = 1u32
         .checked_shl(attempts.saturating_sub(1))
@@ -524,7 +528,7 @@ fn backoff(attempts: u32) -> chrono::Duration {
     let ceiling = RETRY_BASE.saturating_mul(factor).min(RETRY_CAP).as_secs();
     let half = ceiling / 2;
     let secs = half + rand::rng().random_range(0..=ceiling - half);
-    chrono::Duration::seconds(secs as i64)
+    Duration::from_secs(secs)
 }
 
 /// Run the sweeper until shutdown.
@@ -537,7 +541,7 @@ pub fn spawn(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) 
                 _ = tokio::time::sleep(wait) => {}
             }
             wait = TICK;
-            if let Err(e) = sweep(&state, Utc::now()).await {
+            if let Err(e) = sweep(&state, vti_rooms::clock::now()).await {
                 tracing::warn!(error = %e, "community room profile pass failed");
             }
         }
@@ -553,7 +557,7 @@ pub struct SweepReport {
 
 /// One pass at `now`: write every pending profile that is due, for a room this community
 /// still hosts and owns.
-pub async fn sweep(state: &AppState, now: DateTime<Utc>) -> Result<SweepReport, AppError> {
+pub async fn sweep(state: &AppState, now: SystemTime) -> Result<SweepReport, AppError> {
     let mut report = SweepReport::default();
     let vtc_did = state.config.read().await.vtc_did.clone();
     let Some(vtc_did) = vtc_did else {

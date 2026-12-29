@@ -22,12 +22,29 @@ pub(crate) async fn run_offline(
     pnm_config: &mut PnmConfig,
 ) -> Option<Result<(), Box<dyn std::error::Error>>> {
     match command {
-        BootstrapCommands::Request { out, label } => {
-            Some(bootstrap::run_request(out.clone(), label.clone()).await)
-        }
+        BootstrapCommands::Request {
+            out,
+            label,
+            classical,
+            suite,
+            no_admin_grant,
+        } => Some(
+            bootstrap::run_request(
+                out.clone(),
+                label.clone(),
+                if *classical {
+                    vta_cli_common::sealed_consumer::SuiteArg::V1
+                } else {
+                    suite.unwrap_or_default()
+                },
+                !*no_admin_grant,
+            )
+            .await,
+        ),
         BootstrapCommands::Open {
             bundle,
             out,
+            force,
             expect_digest,
             no_verify_digest,
             expect_vta_did,
@@ -35,6 +52,7 @@ pub(crate) async fn run_offline(
             bootstrap::run_open(
                 bundle.clone(),
                 out.clone(),
+                *force,
                 expect_digest.clone(),
                 *no_verify_digest,
                 expect_vta_did.clone(),
@@ -54,6 +72,7 @@ pub(crate) async fn run_offline(
             expect_pcr0,
             no_verify_pcr0,
             expect_pcr8,
+            expect_key_arn,
             claim_did,
             slug,
         } => Some(
@@ -63,6 +82,7 @@ pub(crate) async fn run_offline(
                 *no_verify_pcr0,
                 expect_pcr0.clone(),
                 expect_pcr8.clone(),
+                expect_key_arn.clone(),
                 claim_did.clone(),
                 slug.clone(),
                 pnm_config,
@@ -76,6 +96,7 @@ pub(crate) async fn run_offline(
             admin_template,
             validity_hours,
             label,
+            suite,
             out,
         } => Some(
             bootstrap::run_provision_request(
@@ -84,6 +105,7 @@ pub(crate) async fn run_offline(
                 context_hint.clone(),
                 admin_template.clone(),
                 *validity_hours,
+                *suite,
                 label.clone(),
                 out.clone(),
             )

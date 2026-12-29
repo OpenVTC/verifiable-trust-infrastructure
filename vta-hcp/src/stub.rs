@@ -3,6 +3,12 @@
 //! before the task modules (A3–A6) land (hcp-plan.md §3.4, "A8 starts on
 //! `StubHcp`").
 //!
+//! Requirements it keeps for real: HCP 4.2 and 6.2.2 (the per-request check
+//! and tombstones), 6.1.3 (no grant past 24 hours), VTI-AUD-003 (audit before
+//! the state change). What it fakes is listed below. `VtaHcp` delegates
+//! nothing to it: it is kept as the clients' fakes and for tests
+//! (`vta-hcp/CLAUDE.md`), and `vta-service` never installs it.
+//!
 //! The stub is honest about authority: the per-request check, the token store,
 //! the grants and the tombstones are the real ones, so a stub grant's token is
 //! refused exactly as a real one is once revoked or expired. What it fixes are
@@ -19,12 +25,20 @@
 //!   event; an unknown grant, or a token-carrying request, is
 //!   `permissionDenied`. No notice.
 //! - `hcp/audit/read` and `hcp/disclosures/summary` answer their fixtures.
+//! - `hcp/directives/set` stores the directive as the real provider does
+//!   (A7): a directive has no behaviour worth faking.
+//! - The H1 tasks (`hcp/entries/{get,revise,withdraw}`,
+//!   `hcp/grants/{read-own,relinquish}`, `hcp/shares/report`) run the real
+//!   provider's modules over the stub's stored grants and entries: each is a
+//!   rule over stored state, with nothing worth faking either.
 //!
 //! Every fixture validates against its task's pinned response schema
 //! (`stub_fixtures_validate_against_their_pinned_schemas`).
 
+#![allow(deprecated)] // the stub serves the superseded versions, still served.
+
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Timelike, Utc};
+use std::time::SystemTime;
 
 use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority};
@@ -40,7 +54,11 @@ use crate::provider::{
     NoticeAnswer, RevokeOutcome,
 };
 use crate::token::AccessToken;
-use crate::wire::{audit_read, disclosures_summary, entries_create, entries_query, grants_revoke};
+use crate::wire::{
+    audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_query,
+    entries_revise, entries_withdraw, grants_read_own, grants_relinquish, grants_revoke,
+    shares_report,
+};
 
 /// The consent modality the stub records: no person was asked.
 pub const STUB_MODALITY: &str = "stub";
@@ -51,12 +69,8 @@ pub struct StubHcp;
 
 /// `t` truncated to whole seconds: the suite gives `tokenExpiresAt` "in whole
 /// seconds", and it equals the grant's `expiresAt`.
-fn whole_seconds(t: DateTime<Utc>) -> DateTime<Utc> {
-    t.with_nanosecond(0).unwrap_or(t)
-}
-
-fn std_to_chrono(d: std::time::Duration) -> Duration {
-    Duration::from_std(d).unwrap_or(Duration::MAX)
+fn whole_seconds(t: SystemTime) -> SystemTime {
+    crate::clock::whole_seconds(t)
 }
 
 /// Mint a token under `grant`, store its hash, and wrap the response.
@@ -74,10 +88,15 @@ async fn issue(ctx: &HcpCtx<'_>, record: &GrantRecord) -> Result<IssuedGrant, Hc
     let token_expires_at = record
         .expires_at()
         .ok_or_else(|| HcpError::Internal("stub grants are temporary".into()))?;
+    let grant = record
+        .wire_grant()
+        .and_then(serde_json::from_value)
+        .map_err(|e| HcpError::Internal(format!("stub grant: {e}")))?;
     Ok(IssuedGrant {
-        grant: record.grant.clone(),
+        grant,
         token,
         token_expires_at,
+        election: None,
     })
 }
 
@@ -126,7 +145,8 @@ impl HcpProvider for StubHcp {
             let Some(record) = stores.grant(grant_id).await? else {
                 return Err(HcpError::NotPermitted(NotPermittedCause::ThreadEnded));
             };
-            let window_end = record.first_response_at + std_to_chrono(ctx.policy().resubmit_window);
+            let window_end =
+                crate::clock::add(record.first_response_at, ctx.policy().resubmit_window);
             let ended = stores.tombstone(grant_id).await?.is_some()
                 || ctx.now() >= window_end
                 || record.expires_at().is_none_or(|e| ctx.now() >= e);
@@ -147,7 +167,7 @@ impl HcpProvider for StubHcp {
             .map(std::time::Duration::from_secs)
             .unwrap_or(ctx.policy().default_grant_lifetime)
             .min(MAX_TEMPORARY_GRANT);
-        let expires_at = whole_seconds(now + std_to_chrono(lifetime));
+        let expires_at = whole_seconds(crate::clock::add(now, lifetime));
         let registration = match stores.client(issuer).await? {
             Some(r) => r,
             None => {
@@ -183,6 +203,7 @@ impl HcpProvider for StubHcp {
                 decided_at: now,
             },
             first_response_at: now,
+            election: None,
         };
 
         // Audit before the state change (VTI-AUD-003).
@@ -203,8 +224,9 @@ impl HcpProvider for StubHcp {
                 payload_digest: request.payload_digest.to_owned(),
                 payload: request.payload.clone(),
                 received_at: now,
-                expires_at: now + std_to_chrono(ctx.policy().hold_lifetime),
+                expires_at: crate::clock::add(now, ctx.policy().hold_lifetime),
                 state: HoldState::Approved { grant_id },
+                elect_by: None,
             })
             .await?;
         Ok(GrantRequestOutcome::Issued(Box::new(
@@ -236,7 +258,7 @@ impl HcpProvider for StubHcp {
             &HcpEvent::new(HcpEventKind::ContextRead, EventOutcome::Success)
                 .with_grant(&grant.grant_id())
                 .with_client(grant.client())
-                .with_purpose(payload.purpose.0.clone())
+                .with_purpose(payload.purpose.to_string())
                 .with_categories(grant.categories().to_vec())
                 .with_refs(vec![r#ref.clone()])
                 .with_use_until(use_until),
@@ -377,13 +399,78 @@ impl HcpProvider for StubHcp {
     ) -> Result<disclosures_summary::Response, HcpError> {
         fixtures::summary_response(ctx.policy(), ctx.now())
     }
+
+    async fn set_directive(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &directives_set::Payload,
+    ) -> Result<directives_set::Response, HcpError> {
+        crate::directives::set(ctx, by, payload).await
+    }
+
+    #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
+    async fn get_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_get::Payload,
+    ) -> Result<entries_get::Response, HcpError> {
+        crate::entry_ops::get(ctx, grant, payload).await
+    }
+
+    #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
+    async fn revise_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_revise::Payload,
+    ) -> Result<entries_revise::Response, HcpError> {
+        crate::entry_ops::revise(ctx, grant, payload).await
+    }
+
+    #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
+    async fn withdraw_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_withdraw::Payload,
+    ) -> Result<entries_withdraw::Response, HcpError> {
+        crate::entry_ops::withdraw(ctx, grant, payload).await
+    }
+
+    async fn read_own_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+    ) -> Result<grants_read_own::Response, HcpError> {
+        crate::own_grant::read_own(ctx, grant).await
+    }
+
+    async fn relinquish_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &grants_relinquish::Payload,
+    ) -> Result<grants_relinquish::Response, HcpError> {
+        crate::own_grant::relinquish(ctx, grant, payload).await
+    }
+
+    async fn report_share(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &shares_report::Payload,
+    ) -> Result<shares_report::Response, HcpError> {
+        crate::shares::report(ctx, grant, payload).await
+    }
 }
 
 /// The stub's canned answers, built as JSON and read through the generated
 /// types, so each is exactly what its task's schema admits.
 pub mod fixtures {
-    use chrono::{DateTime, Duration, Utc};
     use serde_json::{Value, json};
+    use std::time::SystemTime;
 
     use crate::error::HcpError;
     use crate::model::{ClientRegistration, GrantId};
@@ -416,8 +503,8 @@ pub mod fixtures {
         serde_json::from_value(v).map_err(|e| HcpError::Internal(format!("{what} fixture: {e}")))
     }
 
-    fn at(t: DateTime<Utc>) -> String {
-        t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    fn at(t: SystemTime) -> String {
+        crate::clock::secs(t)
     }
 
     /// The Client Operator: the policy's, else the fixture's.
@@ -434,8 +521,8 @@ pub mod fixtures {
     /// A disclosure's `useUntil`: an hour (the cap for a client with no
     /// notification endpoint, HCP 7.6), never past the grant.
     #[must_use]
-    pub fn use_until(now: DateTime<Utc>, grant_expires: Option<DateTime<Utc>>) -> DateTime<Utc> {
-        let cap = now + Duration::from_std(NO_ENDPOINT_USE_UNTIL).unwrap_or(Duration::hours(1));
+    pub fn use_until(now: SystemTime, grant_expires: Option<SystemTime>) -> SystemTime {
+        let cap = crate::clock::add(now, NO_ENDPOINT_USE_UNTIL);
         grant_expires.map_or(cap, |e| e.min(cap))
     }
 
@@ -449,8 +536,8 @@ pub mod fixtures {
         subject_id: &str,
         access: &[grants_request::AccessRequest],
         policy: &HcpPolicy,
-        now: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
+        now: SystemTime,
+        expires_at: SystemTime,
     ) -> Result<grants_request::Grant, HcpError> {
         let fallback = policy.purposes.first().map_or_else(
             || json!({ "code": DEFAULT_PURPOSE, "description": "Carry out a task for the person" }),
@@ -491,7 +578,7 @@ pub mod fixtures {
         )
     }
 
-    fn disclosure(r#ref: &str, categories: &[String], use_until: DateTime<Utc>) -> Value {
+    fn disclosure(r#ref: &str, categories: &[String], use_until: SystemTime) -> Value {
         let categories: Vec<&str> = if categories.is_empty() {
             vec!["preferences"]
         } else {
@@ -512,8 +599,8 @@ pub mod fixtures {
     pub fn query_response(
         r#ref: &str,
         categories: &[String],
-        use_until: DateTime<Utc>,
-        now: DateTime<Utc>,
+        use_until: SystemTime,
+        now: SystemTime,
     ) -> Result<entries_query::Response, HcpError> {
         read(
             "query response",
@@ -532,7 +619,7 @@ pub mod fixtures {
     pub fn create_response(
         r#ref: &str,
         categories: &[String],
-        use_until: DateTime<Utc>,
+        use_until: SystemTime,
     ) -> Result<entries_create::Response, HcpError> {
         read(
             "create response",
@@ -543,7 +630,7 @@ pub mod fixtures {
     /// An audit page with one `grant.issued` event.
     pub fn audit_response(
         policy: &HcpPolicy,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<audit_read::Response, HcpError> {
         let provider = policy.provider_id.as_deref().unwrap_or(PROVIDER_ID);
         read(
@@ -570,7 +657,7 @@ pub mod fixtures {
     /// A summary with one client, notification `none`.
     pub fn summary_response(
         policy: &HcpPolicy,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<disclosures_summary::Response, HcpError> {
         let operator = operator(policy)?;
         read(

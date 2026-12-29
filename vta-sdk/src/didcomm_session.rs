@@ -2,19 +2,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use affinidi_messaging_core::{Inbound, MessageTransport};
+use affinidi_messaging_core::MessageTransport;
 use affinidi_messaging_delivery::{Delivery, InMemoryOutboxStore, MessagingService, OutboxStore};
 use affinidi_tdk::didcomm::Message;
 #[cfg(feature = "tsp")]
 use affinidi_tdk::messaging::profiles::ATMProfile;
 use affinidi_tdk::messaging::{ATM, DidCommTransport};
-use futures_util::StreamExt;
-use futures_util::stream::BoxStream;
 use tracing::{debug, info, warn};
 
 use crate::error::VtaError;
 use crate::protocols::PROBLEM_REPORT_TYPE;
 use crate::session_hub::{AttachedIdentity, HubOwnership, SessionHub};
+use crate::session_inbound::{self, Next, PumpTask, PushQueue, Sinks};
 
 // Per-step ceiling for mediator round-trips during session setup. The
 // upstream calls below are otherwise unbounded — when the mediator is
@@ -22,6 +21,37 @@ use crate::session_hub::{AttachedIdentity, HubOwnership, SessionHub};
 // window (30–60s on macOS) before failing. 15s is generous for healthy
 // mediators and keeps Ctrl-C responsive.
 const MEDIATOR_OP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The receipt policy of a client session (VTI-TRN-061): a receipt goes only
+/// to the peer node the session is for — the VTA or VTC it was connected to —
+/// compared as an identity (no fragment, no `did:scid` `src`). A client holds
+/// no access control list, and that node is the party it holds a relationship
+/// with; every other sender is sent none. No resource bound of its own: the
+/// session talks to one peer.
+struct PeerReceiptPolicy {
+    peer: String,
+}
+
+impl PeerReceiptPolicy {
+    fn new(peer: &str) -> Self {
+        Self {
+            peer: crate::did_scid::identity(peer),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl affinidi_messaging_delivery::ReceiptPolicy for PeerReceiptPolicy {
+    async fn has_standing(&self, sender: &str) -> bool {
+        crate::did_scid::identity(sender) == self.peer
+    }
+
+    // No `charge`: the trait's default accepts. Only the one peer this
+    // session chose to talk to ever has standing, and it is answered only for
+    // replies to requests this client sent, so no stranger can make it spend
+    // anything; a client has no operation budget to charge (VTI-TRN-029 bounds
+    // a node's work for peers, not a client's for its own server).
+}
 
 /// Client-side DIDComm session for request-response messaging via ATM.
 ///
@@ -62,18 +92,18 @@ pub struct DIDCommSession {
     /// constructors) or was handed one. Decides whether `shutdown()` also tears
     /// the shared ATM down.
     ownership: HubOwnership,
-    /// The one persistent [`subscribe`] stream feeding [`receive_next`]. Each
-    /// subscriber is independent + buffered, so this must be created once (in
-    /// [`connect_with_secrets`]) and shared across clones — a fresh `subscribe()`
-    /// per `receive_next` call would only see messages that arrive after it.
-    ///
-    /// [`subscribe`]: affinidi_messaging_delivery::MessagingService::subscribe
-    /// [`receive_next`]: Self::receive_next
-    /// [`connect_with_secrets`]: Self::connect_with_secrets
-    subscriber: Arc<tokio::sync::Mutex<BoxStream<'static, Inbound>>>,
-    /// The TSP leg riding this same session — see [`TspLeg`]. Always built (it
-    /// costs one extra `subscribe()` receiver) so a `VtaClient` can turn TSP on
-    /// for the Trust-Task surface without reconnecting.
+    /// Unsolicited DIDComm messages for [`receive_next`](Self::receive_next),
+    /// filled by the session's inbound pump. The pump reads the session's
+    /// **one** `subscribe()` stream for the life of the session and routes
+    /// every frame as it arrives (see `session_inbound`), so a consumer that
+    /// never calls `receive_next` cannot stall the session.
+    pushes: Arc<PushQueue>,
+    /// The inbound pump's task, aborted by [`shutdown`](Self::shutdown) or when
+    /// the last clone drops.
+    pump: Arc<PumpTask>,
+    /// The TSP leg riding this same session — see [`TspLeg`]. Always built so a
+    /// `VtaClient` can turn TSP on for the Trust-Task surface without
+    /// reconnecting.
     #[cfg(feature = "tsp")]
     tsp: Arc<TspLeg>,
     /// The mediator this session is connected to. The TSP leg's route is
@@ -166,9 +196,10 @@ impl Drop for LeakGuard {
 /// its standalone TSP websocket for exactly this reason and now demuxes TSP off
 /// its single delivery-layer socket (`vta-service/src/messaging/service.rs`).
 ///
-/// The leg takes its **own** `subscribe()` receiver. Subscribers are a
-/// broadcast, so each one sees every unsolicited frame and ignores what isn't
-/// its protocol — the TSP pump cannot eat a DIDComm push, and
+/// The leg has no subscriber of its own. The session's inbound pump
+/// (`session_inbound`) routes each TSP frame to the request waiting for it, or
+/// into the leg's push queue, and each DIDComm frame into the DIDComm push
+/// queue — so the TSP leg cannot eat a DIDComm push, and
 /// [`receive_next`](DIDCommSession::receive_next) cannot eat a TSP reply.
 #[cfg(feature = "tsp")]
 struct TspLeg {
@@ -177,30 +208,61 @@ struct TspLeg {
     /// The profile the TSP keys and mediator endpoint are read from — the same
     /// one the DIDComm transport is bound to.
     profile: Arc<ATMProfile>,
-    /// In-flight `request_tsp` waiters + the parking lot for pushes. Shared
-    /// implementation with [`TspSession`](crate::session::TspSession).
-    demux: crate::tsp_demux::TspDemux,
-    /// This leg's own inbound stream. Behind a mutex so whichever task holds it
-    /// pumps on behalf of every waiter (leader/followers).
-    stream: tokio::sync::Mutex<BoxStream<'static, Inbound>>,
+    /// In-flight `request_tsp` waiters and the queue for pushes, both filled
+    /// by the session's inbound pump.
+    inbound: Arc<session_inbound::TspInbound>,
 }
 
-/// What one turn at the TSP leg's inbound stream produced.
-#[cfg(feature = "tsp")]
-enum TspPump {
-    /// A frame arrived and went to the request that was waiting for it.
-    Delivered,
-    /// A frame arrived that no in-flight request wanted.
-    Uncorrelated(String),
-    /// The slice elapsed with no TSP frame.
-    Idle,
+/// Why the inbound side of a session that was not shut down stopped.
+const INBOUND_ENDED: &str = "mediator inbound stream ended — session is no longer live";
+
+/// How a [`DIDCommSession`] connects.
+///
+/// The default is what every connect has always done. Build another with
+/// [`ConnectOptions::keep_inbox`] or the setters; the type is
+/// `#[non_exhaustive]`, so options can be added without breaking callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConnectOptions {
+    /// Delete every message already queued in the client's mediator inbox
+    /// before the session starts (default `true`).
+    ///
+    /// Right for a CLI that connects per command: what is queued is replies
+    /// to an earlier run nobody is waiting for. Wrong for a long-running
+    /// session (an agent's `serve`): its inbox legitimately holds messages
+    /// sent while it was away (an introduction, a credential grant, a chat, a
+    /// room offer) and anything that arrives while it reconnects. With
+    /// `false`, nothing is deleted at connect: turning live delivery on makes
+    /// the mediator deliver what is queued, so the session's dispatcher
+    /// receives it through the same stream as everything after it, and
+    /// deletes each message once, as it does any other. A reply to a request
+    /// an earlier run made, which no waiter on this session expects, then
+    /// arrives as unsolicited inbound (`receive_next`): a receive loop
+    /// dispatches by message type and ignores replies it is not waiting for.
+    pub flush_inbox: bool,
 }
 
-/// How long one turn at the TSP leg's stream lasts before the holder must
-/// release it, bounding lock hand-off latency between concurrent requests.
-/// Mirrors `session::PUMP_SLICE`.
-#[cfg(feature = "tsp")]
-const TSP_PUMP_SLICE: Duration = Duration::from_millis(250);
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        Self { flush_inbox: true }
+    }
+}
+
+impl ConnectOptions {
+    /// Keep the inbox: deliver what is queued rather than deleting it. For a
+    /// long-running session.
+    #[must_use]
+    pub fn keep_inbox() -> Self {
+        Self { flush_inbox: false }
+    }
+
+    /// Set [`flush_inbox`](Self::flush_inbox).
+    #[must_use]
+    pub fn with_flush_inbox(mut self, flush: bool) -> Self {
+        self.flush_inbox = flush;
+        self
+    }
+}
 
 impl DIDCommSession {
     /// The session's local DID — the one used as the authcrypt
@@ -240,17 +302,37 @@ impl DIDCommSession {
         vta_did: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::connect_with_options(
+            client_did,
+            private_key_multibase,
+            vta_did,
+            mediator_did,
+            ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect`](Self::connect) with [`ConnectOptions`]: for a long-running
+    /// session, [`ConnectOptions::keep_inbox`].
+    pub async fn connect_with_options(
+        client_did: &str,
+        private_key_multibase: &str,
+        vta_did: &str,
+        mediator_did: &str,
+        options: ConnectOptions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         // Decode private key and build DIDComm secrets for a `did:key`
         // (Ed25519 signing + X25519 key-agreement derived from it).
         let seed = crate::did_key::decode_private_key_multibase(private_key_multibase)?;
         let secrets = crate::did_key::secrets_from_did_key(client_did, &seed)?;
 
         // Delegate to the secrets-driven path (signing first, then KA).
-        Self::connect_with_secrets(
+        Self::connect_with_secrets_options(
             client_did,
             vec![secrets.signing, secrets.key_agreement],
             vta_did,
             mediator_did,
+            options,
         )
         .await
     }
@@ -278,15 +360,36 @@ impl DIDCommSession {
         vta_did: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::connect_on_with_options(
+            hub,
+            client_did,
+            private_key_multibase,
+            vta_did,
+            mediator_did,
+            ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_on`](Self::connect_on) with [`ConnectOptions`].
+    pub async fn connect_on_with_options(
+        hub: &Arc<SessionHub>,
+        client_did: &str,
+        private_key_multibase: &str,
+        vta_did: &str,
+        mediator_did: &str,
+        options: ConnectOptions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let seed = crate::did_key::decode_private_key_multibase(private_key_multibase)?;
         let secrets = crate::did_key::secrets_from_did_key(client_did, &seed)?;
 
-        Self::connect_with_secrets_on(
+        Self::connect_with_secrets_on_options(
             hub,
             client_did,
             vec![secrets.signing, secrets.key_agreement],
             vta_did,
             mediator_did,
+            options,
         )
         .await
     }
@@ -315,10 +418,31 @@ impl DIDCommSession {
         vta_did: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::connect_with_secrets_options(
+            client_did,
+            secrets,
+            vta_did,
+            mediator_did,
+            ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_with_secrets`](Self::connect_with_secrets) with
+    /// [`ConnectOptions`].
+    pub async fn connect_with_secrets_options(
+        client_did: &str,
+        secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
+        vta_did: &str,
+        mediator_did: &str,
+        options: ConnectOptions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         // A private hub for this one identity — the shape this constructor has
         // always had, now expressed in terms of the shared machinery. Its
         // `shutdown()` tears the whole hub down, because nothing else uses it.
+        crate::connect_teardown::settle(client_did, Some(mediator_did)).await;
         let hub = SessionHub::new().await?;
+        let hub_teardown = hub.arm_shutdown(client_did, mediator_did);
         // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
         // and one held across an await makes this whole future non-`Send` —
         // which breaks every caller that `tokio::spawn`s a connect.
@@ -329,16 +453,21 @@ impl DIDCommSession {
             secrets,
             vta_did,
             mediator_did,
+            options,
         )
         .await
         .map_err(|e| e.to_string());
 
         match outcome {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                hub_teardown.disarm();
+                Ok(session)
+            }
             Err(msg) => {
                 // The hub owns live background tasks from the moment it exists;
                 // a failed connect must not leave them running.
                 hub.shutdown().await;
+                hub_teardown.disarm();
                 Err(msg.into())
             }
         }
@@ -358,6 +487,27 @@ impl DIDCommSession {
         vta_did: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::connect_with_secrets_on_options(
+            hub,
+            client_did,
+            secrets,
+            vta_did,
+            mediator_did,
+            ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_with_secrets_on`](Self::connect_with_secrets_on) with
+    /// [`ConnectOptions`].
+    pub async fn connect_with_secrets_on_options(
+        hub: &Arc<SessionHub>,
+        client_did: &str,
+        secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
+        vta_did: &str,
+        mediator_did: &str,
+        options: ConnectOptions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         Self::attach(
             hub,
             HubOwnership::Shared,
@@ -365,6 +515,7 @@ impl DIDCommSession {
             secrets,
             vta_did,
             mediator_did,
+            options,
         )
         .await
     }
@@ -392,17 +543,27 @@ impl DIDCommSession {
         secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
         vta_did: &str,
         mediator_did: &str,
+        options: ConnectOptions,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let identity = Arc::new(hub.attach(client_did, secrets, mediator_did).await?);
+        // Every await in `finish_connect` is a point the caller may cancel at,
+        // the websocket transport's start among them, and that transport
+        // reconnects on its own until it is stopped: detach if dropped before
+        // the session is handed over (see `connect_teardown`).
+        let teardown = identity.arm_teardown();
 
-        let outcome = Self::finish_connect(hub, &identity, ownership, vta_did)
+        let outcome = Self::finish_connect(hub, &identity, ownership, vta_did, options)
             .await
             .map_err(|e| e.to_string());
 
         match outcome {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                teardown.disarm();
+                Ok(session)
+            }
             Err(msg) => {
                 identity.detach().await;
+                teardown.disarm();
                 Err(msg.into())
             }
         }
@@ -416,6 +577,7 @@ impl DIDCommSession {
         identity: &Arc<AttachedIdentity>,
         ownership: HubOwnership,
         vta_did: &str,
+        options: ConnectOptions,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let atm = hub.atm();
         let profile = &identity.profile;
@@ -426,8 +588,10 @@ impl DIDCommSession {
             .map_err(|e| format!("attached profile has no mediator: {e}"))?;
         let mediator_did = mediator_did.as_str();
 
-        // Flush stale messages from the inbox (accumulated between CLI runs)
-        {
+        // Flush stale messages from the inbox (accumulated between CLI runs),
+        // unless the caller keeps them (`ConnectOptions::flush_inbox`): a
+        // long-running session receives them on the live stream instead.
+        if options.flush_inbox {
             use affinidi_tdk::messaging::messages::Folder;
             match tokio::time::timeout(
                 MEDIATOR_OP_TIMEOUT,
@@ -489,6 +653,16 @@ impl DIDCommSession {
             }
         }
 
+        #[cfg(test)]
+        crate::session_hub::tests::pause_point(
+            crate::session_hub::tests::Pause::Enabled,
+            client_did,
+        )
+        .await;
+        // A hub shut down since the attach may have detached the identity
+        // before this transport existed; stop it rather than leave it running.
+        hub.refuse_if_shut(identity).await?;
+
         // Set this client's ACL on the mediator to accept all message types.
         // `set_client_acl_on_connection` is itself fire-and-forget (it spawns a
         // background task and returns immediately), so no extra spawn here — the
@@ -516,35 +690,53 @@ impl DIDCommSession {
         // deleting each message from the mediator exactly once (the F5 fix),
         // and it receipts a push that asks for one — a VTA's consent request,
         // a VTC's credential — so its sender's outbox settles `Delivered`
-        // across mediators (VTI-TRN-061).
+        // across mediators (VTI-TRN-061). Only the peer this session is for
+        // has standing (`PeerReceiptPolicy`): the client holds no access
+        // control list, and that node is the one it holds a relationship with.
         let transport: Arc<dyn MessageTransport> = Arc::new(
             DidCommTransport::new((**atm).clone(), profile.clone())
                 .await
                 .map_err(|e| format!("bind DidComm transport: {e}"))?,
         );
         let outbox: Arc<dyn OutboxStore> = Arc::new(InMemoryOutboxStore::new());
-        let service = Arc::new(MessagingService::with_receipts(
-            transport,
-            outbox,
-            Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
-                (**atm).clone(),
-                profile.clone(),
-            )),
-        ));
-        // ONE persistent subscriber for `receive_next` — a per-call `subscribe()`
-        // would miss anything delivered before it started.
-        let subscriber = Arc::new(tokio::sync::Mutex::new(service.subscribe()));
-
+        let service = Arc::new(
+            MessagingService::with_receipts(
+                transport,
+                outbox,
+                Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
+                    (**atm).clone(),
+                    profile.clone(),
+                )),
+            )
+            .with_receipt_policy(Arc::new(PeerReceiptPolicy::new(vta_did))),
+        );
+        // ONE subscriber for the whole session, taken now (a later one would
+        // miss anything delivered before it) and read all the time by the
+        // inbound pump, which routes each frame to its consumer. Never one
+        // subscriber per consumer: one nobody reads fills, and a full
+        // subscriber holds every later frame unacked at the mediator — see
+        // `session_inbound`.
+        let pushes = Arc::new(PushQueue::new("DIDComm"));
         // The TSP leg rides this same socket — see `TspLeg`. Built here rather
         // than on demand so enabling TSP for the Trust-Task surface later never
         // has to reconnect (and so it can never be tempted to open a second
-        // socket for this DID). Its cost is one more broadcast receiver.
+        // socket for this DID).
+        #[cfg(feature = "tsp")]
+        let tsp_inbound = Arc::new(session_inbound::TspInbound::new());
+        let pump = tokio::spawn(session_inbound::run(
+            service.subscribe(),
+            Sinks {
+                didcomm: Arc::clone(&pushes),
+                #[cfg(feature = "tsp")]
+                tsp: Arc::clone(&tsp_inbound),
+            },
+        ));
+        let pump = Arc::new(PumpTask(pump.abort_handle()));
         #[cfg(feature = "tsp")]
         let tsp = Arc::new(TspLeg {
             atm: Arc::clone(atm),
             profile: Arc::clone(profile),
-            demux: crate::tsp_demux::TspDemux::new(),
-            stream: tokio::sync::Mutex::new(service.subscribe()),
+            inbound: tsp_inbound,
         });
 
         debug!("DIDComm session connected via mediator {mediator_did} (delivery-layer mode)");
@@ -560,7 +752,8 @@ impl DIDCommSession {
             atm: Arc::clone(atm),
             identity: Arc::clone(identity),
             ownership,
-            subscriber,
+            pushes,
+            pump,
             #[cfg(feature = "tsp")]
             tsp,
             mediator_did: mediator_did.to_string(),
@@ -595,7 +788,11 @@ impl DIDCommSession {
                 &msg,
                 &self.vta_did,
                 Some(&self.client_did),
-                Some(&self.client_did),
+                // Authcrypt only, never sign-then-encrypt: DIDComm v2.1 says
+                // `authcrypt(sign(plaintext))` SHOULD NOT be emitted, and a
+                // non-Rust receiver binds the plaintext `from` to the `skid`
+                // (`vti_common::didcomm_pack` has the reasons).
+                None,
             )
             .await
             .map_err(|e| VtaError::DidcommTransport(format!("failed to seal vault secret: {e}")))?;
@@ -665,14 +862,18 @@ impl DIDCommSession {
             .to(recipient_did.to_string())
             .finalize();
 
-        // Pack encrypted (signed + encrypted to recipient)
+        // Authcrypt to the recipient (not signed first).
         let (packed, _) = self
             .atm
             .pack_encrypted(
                 &msg,
                 recipient_did,
                 Some(&self.client_did),
-                Some(&self.client_did),
+                // Authcrypt only, never sign-then-encrypt: DIDComm v2.1 says
+                // `authcrypt(sign(plaintext))` SHOULD NOT be emitted, and a
+                // non-Rust receiver binds the plaintext `from` to the `skid`
+                // (`vti_common::didcomm_pack` has the reasons).
+                None,
             )
             .await
             .map_err(|e| VtaError::DidcommTransport(format!("failed to pack message: {e}")))?;
@@ -894,75 +1095,29 @@ impl DIDCommSession {
     /// authorise on it. Establish who composed the document from its own Data
     /// Integrity proof ([`crate::agent_session::InboundMessage::verify`]).
     pub async fn receive_next(&self, timeout_secs: u64) -> Result<Option<String>, VtaError> {
-        // Pull from the ONE persistent subscriber. This no longer competes with
-        // `send_and_wait`: the dispatcher already routed any thread-correlated
-        // reply to its `request` waiter, so this stream carries only unsolicited
-        // inbound. The lock serialises concurrent `receive_next` calls on the
-        // same session (each message goes to exactly one caller).
+        // From the push queue the inbound pump fills. Thread-correlated replies
+        // never reach it (the dispatcher hands them to their `send_and_wait`),
+        // nor do TSP frames (the TSP leg's), so it holds only unsolicited
+        // DIDComm. Each message goes to exactly one caller.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-        let mut stream = self.subscriber.lock().await;
-        // The only `continue` in this loop is the TSP-frame skip below, which is
-        // `#[cfg(feature = "tsp")]`. Without that feature every arm returns, so
-        // clippy sees a loop that runs exactly once and fires `never_loop`. That
-        // is accurate but not actionable: the iteration exists to re-poll after
-        // skipping a frame that only exists in the `tsp` build. Allowed only in
-        // the configuration where the `continue` is compiled out, so a genuine
-        // never-looping regression still fails the `tsp` build.
-        #[cfg_attr(not(feature = "tsp"), allow(clippy::never_loop))]
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            match tokio::time::timeout(remaining, stream.next()).await {
-                Ok(Some(inbound)) => {
-                    // The mediator multiplexes DIDComm and TSP onto one socket, so
-                    // this stream carries both. A TSP frame's payload is a bare
-                    // Trust-Task document, NOT a DIDComm `Message` — parsing it as
-                    // one is a hard error, which would turn an inbound TSP frame
-                    // into a failure of the DIDComm inbox that received it. Skip it
-                    // here; the TSP leg has its own subscriber and its own copy of
-                    // this frame (see `TspLeg`), so nothing is lost.
-                    #[cfg(feature = "tsp")]
-                    if inbound.message.protocol == affinidi_messaging_core::Protocol::TSP {
-                        debug!(
-                            "skipping an inbound TSP frame on the DIDComm inbox (the TSP leg has it)"
-                        );
-                        continue;
-                    }
-                    // `payload` is the full plaintext DIDComm `Message` JSON;
-                    // re-serialise it to preserve the `{ id, type, body, from, … }`
-                    // shape callers (`InboundMessage::parse`) expect.
-                    let msg: Message =
-                        serde_json::from_slice(&inbound.message.payload).map_err(VtaError::from)?;
-                    debug!(msg_type = %msg.typ, "received inbound DIDComm message");
-                    let json = serde_json::to_string(&msg).map_err(VtaError::from)?;
-                    return Ok(Some(json));
+        match self.pushes.next(deadline).await {
+            Next::Item(json) => Ok(Some(json)),
+            // Poll window elapsed with nothing — the ordinary idle case.
+            Next::Idle => Ok(None),
+            // Nothing more will EVER arrive on this session. Distinguish the two
+            // ways that happens, because they need opposite reactions:
+            //   * we called `shutdown()` — expected teardown, report idle;
+            //   * anything else (mediator dropped us, delivery layer died) — the
+            //     session is dead and must be rebuilt.
+            // Reporting the second as `Ok(None)` made a dead session look like a
+            // quiet one, and a polling loop would spin forever without
+            // reconnecting. `Err` is what makes the supervisor reconnect.
+            Next::Closed => {
+                if self.shutdown.load(Ordering::Acquire) {
+                    Ok(None)
+                } else {
+                    Err(VtaError::DidcommTransport(INBOUND_ENDED.into()))
                 }
-                // Stream ended — nothing more will EVER arrive on this session.
-                //
-                // Distinguish the two ways that happens, because they need opposite
-                // reactions from the caller:
-                //   * we called `shutdown()` — expected teardown, report idle;
-                //   * anything else (mediator dropped us, delivery layer died) — the
-                //     session is dead and must be rebuilt.
-                //
-                // Reporting the second as `Ok(None)` made a dead session look like a
-                // quiet one: a polling loop would treat "stream ended" as "nothing
-                // yet", call again, get the same answer instantly, and spin at full
-                // tilt forever without reconnecting. `Err` is what makes the
-                // supervisor reconnect instead.
-                Ok(None) => {
-                    return if self.shutdown.load(Ordering::Acquire) {
-                        Ok(None)
-                    } else {
-                        Err(VtaError::DidcommTransport(
-                            "mediator inbound stream ended — session is no longer live".into(),
-                        ))
-                    };
-                }
-                // Poll window elapsed with nothing — the ordinary idle case.
-                Err(_) => return Ok(None),
             }
         }
     }
@@ -982,7 +1137,7 @@ impl DIDCommSession {
     /// session in this SDK registered one, so `shutdown()` stopped the deletion
     /// handler and left a reconnecting socket behind for the life of the
     /// process.
-    /// Provision this session's own allow-all mediator ACL over its **live**
+    /// Provision this session's own mediator ACL over its **live**
     /// socket, awaiting the result.
     ///
     /// The connect-time hook ([`crate::acl_setup::set_client_acl_on_connection`])
@@ -1009,11 +1164,27 @@ impl DIDCommSession {
     /// On a hub this session built for itself, the hub is torn down too.
     pub async fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
-        // Drop every TSP waiter first so an in-flight `request_tsp` fails fast
-        // with "session shut down" rather than blocking until its own deadline
-        // on a connection that is about to disappear.
-        #[cfg(feature = "tsp")]
-        self.tsp.demux.clear().await;
+        // Stop the inbound pump, then close what it fed: an in-flight
+        // `request_tsp` fails fast with "session shut down" and a waiting
+        // `receive_next` returns, rather than each blocking until its own
+        // deadline on a connection that is about to disappear.
+        self.pump.0.abort();
+        Sinks {
+            didcomm: Arc::clone(&self.pushes),
+            #[cfg(feature = "tsp")]
+            tsp: Arc::clone(&self.tsp.inbound),
+        }
+        .close()
+        .await;
+
+        // Stop reading before the socket goes. The delivery layer's forwarder
+        // polls this profile's inbound stream; removing the profile under it
+        // makes the messaging SDK warn twice ("WebSocket channel not set",
+        // "inbound stream ending") on every orderly shutdown, which reads as a
+        // fault in the host's log (a registry's or mediator's boot-time
+        // `integration::startup`, for one). Removing the transport aborts the
+        // forwarder first. Idempotent, like the detach below.
+        self.service.remove_transport("default");
 
         // Stop *this* identity's socket and evict its keys. Idempotent, so
         // calling `shutdown()` on several clones is safe.
@@ -1124,7 +1295,7 @@ impl DIDCommSession {
         tsp.form_relationship(&self.tsp.profile, recipient_did)
             .await
             .map(|_| ())
-            .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}")))
+            .map_err(|e| crate::error::tsp_relate_error(recipient_did, &e))
     }
 
     /// Force-re-form the TSP relationship after a reply-timeout that may be a
@@ -1177,9 +1348,13 @@ impl DIDCommSession {
     ///   `crate::tsp_demux::correlates` — `threadId`, falling back to an echoed
     ///   `nonce`. The mediator inbox is durable and flushes on connect, so an
     ///   uncorrelated read can hand back a reply from a *previous process run*.
-    /// - **Concurrent.** Several requests may be in flight; whichever holds the
-    ///   stream pumps for all of them.
-    /// - **Pushes survive.** A frame matching no in-flight request is parked for
+    /// - **Only from `recipient_did`.** A document counts as the reply only
+    ///   when its TSP-proven sender is the party the request was sent to, as
+    ///   for a DIDComm reply ([`send_and_wait`](Self::send_and_wait)). A
+    ///   matching document from anyone else is treated as unsolicited.
+    /// - **Concurrent.** Several requests may be in flight; the session's
+    ///   inbound pump delivers each reply to its own waiter.
+    /// - **Pushes survive.** A frame matching no in-flight request is queued for
     ///   [`receive_next_tsp`](Self::receive_next_tsp), not discarded.
     /// - **Finite.** Every wait is bounded by `timeout` (R1.2).
     ///
@@ -1194,22 +1369,41 @@ impl DIDCommSession {
     ) -> Result<String, VtaError> {
         let (request_id, nonce) =
             crate::tsp_demux::TspDemux::request_keys(document).map_err(VtaError::TspTransport)?;
-        let mut rx = self.tsp.demux.register(request_id.clone(), nonce).await;
+        let demux = &self.tsp.inbound.demux;
+        let mut rx = demux
+            .register(request_id.clone(), recipient_did.to_string(), nonce)
+            .await;
+        // Checked after registering: the pump closes the leg before it drops
+        // the waiters, so a request registered after that drop sees it closed
+        // here rather than waiting out its deadline for a reply nobody routes.
+        if self.tsp.inbound.pushes.is_closed() {
+            demux.deregister(&request_id).await;
+            return Err(VtaError::TspTransport(self.tsp_closed_reason().into()));
+        }
 
         // Registered *before* sending: a reply can land while the send is still
         // returning, and a waiter registered afterwards would miss it.
         let sent = self.send_tsp_document(recipient_did, document).await;
         if sent.is_err() {
-            self.tsp.demux.deregister(&request_id).await;
+            demux.deregister(&request_id).await;
         }
         sent?;
 
         let deadline = tokio::time::Instant::now() + timeout;
-        let outcome = self.await_tsp_reply(&request_id, &mut rx, deadline).await;
+        let outcome = tokio::time::timeout_at(deadline, &mut rx).await;
         // Always deregister — a timed-out or failed request must not leave a
         // waiter behind for the pump to deliver into.
-        self.tsp.demux.deregister(&request_id).await;
-        outcome.map_err(VtaError::TspTransport)
+        demux.deregister(&request_id).await;
+        match outcome {
+            Ok(Ok(reply)) => Ok(reply),
+            // The waiter was dropped: the session shut down, or its inbound
+            // stream ended.
+            Ok(Err(_)) => Err(VtaError::TspTransport(self.tsp_closed_reason().into())),
+            Err(_) => Err(VtaError::TspTransport(format!(
+                "{} to request '{request_id}'",
+                crate::error::TSP_REPLY_TIMEOUT_PREFIX
+            ))),
+        }
     }
 
     /// Wait up to `timeout_secs` for the next **unsolicited** inbound TSP
@@ -1221,164 +1415,30 @@ impl DIDCommSession {
     /// application message, `Ok(None)` is idle (poll again), and `Err(_)` means
     /// the connection is gone (reconnect — polling again cannot help).
     pub async fn receive_next_tsp(&self, timeout_secs: u64) -> Result<Option<String>, VtaError> {
+        // From the leg's push queue, which the inbound pump fills with every
+        // TSP document no in-flight request wanted.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-        loop {
-            // A frame an in-flight `request_tsp` read but did not want is ours.
-            // Drain that before touching the stream, or a push that already
-            // arrived would sit unseen behind a fresh read.
-            if let Some(doc) = self.tsp.demux.take_parked().await {
-                return Ok(Some(doc));
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-
-            let mut guard = self.tsp.stream.lock().await;
-            // Bounded so the lock is released periodically even while idle —
-            // otherwise a long-polling receive would hold it for its whole
-            // budget and stall every concurrent `request_tsp`.
-            let slice = TSP_PUMP_SLICE.min(remaining);
-            let outcome = self
-                .tsp_pump_once(&mut guard, slice)
-                .await
-                .map_err(VtaError::TspTransport)?;
-            match outcome {
-                // Not addressed to any in-flight request → it is a push, and
-                // pushes are what this method is for.
-                TspPump::Uncorrelated(doc) => return Ok(Some(doc)),
-                TspPump::Delivered | TspPump::Idle => {
-                    drop(guard);
-                    continue;
+        match self.tsp.inbound.pushes.next(deadline).await {
+            Next::Item(doc) => Ok(Some(doc)),
+            Next::Idle => Ok(None),
+            // Same reasoning as `receive_next`: a dead session must not look
+            // like a quiet one.
+            Next::Closed => {
+                if self.shutdown.load(Ordering::Acquire) {
+                    Ok(None)
+                } else {
+                    Err(VtaError::TspTransport(INBOUND_ENDED.into()))
                 }
             }
         }
     }
 
-    /// Wait for `request_id`'s reply, taking a turn at pumping the stream
-    /// whenever it is free.
-    ///
-    /// Leader/followers, exactly as in
-    /// [`TspSession::await_reply`](crate::session::TspSession): whoever holds
-    /// the stream reads and demultiplexes for everyone; the rest park on their
-    /// oneshot. Contending for the lock in the same `select!` as the oneshot is
-    /// what lets a follower take over the moment the leader finishes.
-    async fn await_tsp_reply(
-        &self,
-        request_id: &str,
-        rx: &mut tokio::sync::oneshot::Receiver<String>,
-        deadline: tokio::time::Instant,
-    ) -> Result<String, String> {
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(format!(
-                    "{} to request '{request_id}'",
-                    crate::error::TSP_REPLY_TIMEOUT_PREFIX
-                ));
-            }
-
-            tokio::select! {
-                biased;
-
-                // Someone else's pump already delivered our reply.
-                delivered = &mut *rx => {
-                    return delivered.map_err(|_| {
-                        "TSP session shut down while waiting for a reply".to_string()
-                    });
-                }
-
-                // We are the leader for as long as we hold this.
-                mut guard = self.tsp.stream.lock() => {
-                    let slice = TSP_PUMP_SLICE.min(remaining);
-                    // Bound before the `match`: a scrutinee temporary lives for
-                    // the whole match body, which contains an `.await`.
-                    let outcome = self.tsp_pump_once(&mut guard, slice).await?;
-                    match outcome {
-                        TspPump::Uncorrelated(doc) => {
-                            // Not ours and not any other waiter's — park it for
-                            // the push consumer instead of dropping it.
-                            self.tsp.demux.park(doc).await;
-                        }
-                        TspPump::Delivered | TspPump::Idle => {}
-                    }
-                    // Release before looping so a follower can take a turn.
-                    drop(guard);
-                }
-
-                () = tokio::time::sleep(remaining) => {
-                    return Err(format!(
-                        "{} to request '{request_id}'",
-                        crate::error::TSP_REPLY_TIMEOUT_PREFIX
-                    ));
-                }
-            }
-        }
-    }
-
-    /// Read at most one TSP frame off the leg's stream within `slice` and route
-    /// it: to the waiter it correlates with, or back to the caller as
-    /// [`TspPump::Uncorrelated`].
-    ///
-    /// DIDComm frames on this stream are **skipped, not consumed from anyone** —
-    /// this is the leg's own broadcast receiver, so
-    /// [`receive_next`](Self::receive_next) still has its own copy of every one
-    /// of them.
-    ///
-    /// `String` errors for the same `Send` reason as
-    /// [`request_tsp`](Self::request_tsp).
-    async fn tsp_pump_once(
-        &self,
-        stream: &mut BoxStream<'static, Inbound>,
-        slice: Duration,
-    ) -> Result<TspPump, String> {
-        let until = tokio::time::Instant::now() + slice;
-        loop {
-            let remaining = until.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Ok(TspPump::Idle);
-            }
-            let inbound = match tokio::time::timeout(remaining, stream.next()).await {
-                Ok(Some(inbound)) => inbound,
-                // Stream ended is an ERROR, not "nothing arrived" — asking again
-                // can never produce anything. Same reasoning as `receive_next`:
-                // conflating them makes a dead session look like a quiet one and
-                // a polling loop spins forever instead of reconnecting.
-                Ok(None) => {
-                    return Err(if self.shutdown.load(Ordering::Acquire) {
-                        "TSP leg closed: the session was shut down".to_string()
-                    } else {
-                        "mediator inbound stream ended — session is no longer live".to_string()
-                    });
-                }
-                Err(_) => return Ok(TspPump::Idle),
-            };
-
-            if inbound.message.protocol != affinidi_messaging_core::Protocol::TSP {
-                continue; // a DIDComm frame — `receive_next`'s business, not ours
-            }
-            // Carriage comes off here, so everything past this line works on the
-            // document — the mirror of `send_tsp_document` putting it on. A frame
-            // that is not our binding is skipped rather than surfaced: this
-            // socket also carries the mediator's own management traffic (which
-            // speaks the bare document — see `tsp_binding`) and TSP control
-            // frames, so "not an envelope" means "not addressed to this layer",
-            // not "malformed".
-            let document = match crate::tsp_binding::open_envelope(&inbound.message.payload) {
-                Ok(document) => document,
-                Err(reason) => {
-                    debug!(%reason, "skipping a TSP frame that is not a binding envelope");
-                    continue;
-                }
-            };
-            let json = String::from_utf8(document)
-                .map_err(|e| format!("TSP payload was not UTF-8: {e}"))?;
-
-            // One correlation rule for every TSP session — see `tsp_demux`.
-            return Ok(match self.tsp.demux.route(json).await {
-                crate::tsp_demux::Routed::Delivered => TspPump::Delivered,
-                crate::tsp_demux::Routed::Uncorrelated(doc) => TspPump::Uncorrelated(doc),
-            });
+    /// Why the TSP leg can deliver no more replies.
+    fn tsp_closed_reason(&self) -> &'static str {
+        if self.shutdown.load(Ordering::Acquire) {
+            "TSP session shut down while waiting for a reply"
+        } else {
+            INBOUND_ENDED
         }
     }
 }
@@ -1386,6 +1446,20 @@ impl DIDCommSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_connect_flushes_the_inbox() {
+        assert!(ConnectOptions::default().flush_inbox);
+    }
+
+    #[test]
+    fn keep_inbox_turns_the_flush_off() {
+        assert!(!ConnectOptions::keep_inbox().flush_inbox);
+        assert_eq!(
+            ConnectOptions::default().with_flush_inbox(false),
+            ConnectOptions::keep_inbox()
+        );
+    }
 
     fn guard(shutdown: &Arc<AtomicBool>) -> LeakGuard {
         LeakGuard {

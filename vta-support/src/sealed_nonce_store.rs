@@ -54,6 +54,17 @@ impl PersistentNonceStore {
         }
         s
     }
+
+    /// Whether a bundle was already sealed under `bundle_id`. A read, for a
+    /// producer that wants to refuse a spent request **before** doing work it
+    /// cannot undo (minting an identity), not a substitute for
+    /// [`NonceStore::check_and_record`], which stays the one atomic gate.
+    pub async fn is_spent(
+        &self,
+        bundle_id: &[u8; 16],
+    ) -> Result<bool, vti_common::error::AppError> {
+        Ok(self.ks.get_raw(Self::key(bundle_id)).await?.is_some())
+    }
 }
 
 impl NonceStore for PersistentNonceStore {

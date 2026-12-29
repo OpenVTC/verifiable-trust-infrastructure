@@ -31,10 +31,10 @@
 
 use super::routing::{Routes, on};
 use base64::Engine as _;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use trust_tasks_rs::{RejectReason, TrustTask};
 use uuid::Uuid;
 use vti_common::backup_transfer::bundle_store::{self, BundleState};
@@ -256,7 +256,7 @@ async fn collect_records(state: &AppState) -> Result<(), AppError> {
         .backup_bundles_ks
         .prefix_iter_raw(b"website-upload:".to_vec())
         .await?;
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     for (key, raw) in rows {
         let Ok(r) = serde_json::from_slice::<UploadRecord>(&raw) else {
             continue;
@@ -335,7 +335,10 @@ fn chunked_reject(doc: &TrustTask<Value>, err: ChunkedError, not_found: &str) ->
         ChunkedError::RateLimited { retry_after_secs } => reject_with(
             doc,
             RejectReason::Unavailable {
-                retry_after: Some(Utc::now() + chrono::Duration::seconds(retry_after_secs as i64)),
+                retry_after: Some(vta_sdk::tt_time::stamp(vti_rooms::clock::add(
+                    vti_rooms::clock::now(),
+                    Duration::from_secs(retry_after_secs),
+                ))),
             },
         ),
         ChunkedError::App(e) => app_error_to_reject(doc, &e),
@@ -465,7 +468,7 @@ async fn handle_begin(state: &AppState, actor: &str, doc: TrustTask<Value>) -> T
     }
     success_response(
         &doc,
-        json!({ "uploadId": slot.bundle_id, "expiresAt": slot.expires_at }),
+        json!({ "uploadId": slot.bundle_id, "expiresAt": affinidi_time::format_rfc3339(slot.expires_at).ok() }),
     )
 }
 
@@ -518,7 +521,7 @@ async fn handle_chunk(state: &AppState, actor: &str, doc: TrustTask<Value>) -> T
                 "index": index,
                 "stored": o.stored,
                 "remainingCount": o.remaining_count,
-                "expiresAt": o.expires_at,
+                "expiresAt": affinidi_time::format_rfc3339(o.expires_at).ok(),
             }),
         ),
         Err(ChunkedError::ChunkOutOfRange { index, chunk_count }) => declared(
@@ -597,7 +600,7 @@ async fn handle_commit(state: &AppState, actor: &str, doc: TrustTask<Value>) -> 
                 return app_error_to_reject(&doc, &e);
             }
             let mut body = base;
-            body["stagedUntil"] = json!(slot.expires_at);
+            body["stagedUntil"] = json!(affinidi_time::format_rfc3339(slot.expires_at).ok());
             success_response(&doc, body)
         }
         Target::File { path, if_match } => {
@@ -707,7 +710,7 @@ async fn handle_deploy(state: &AppState, actor: &str, doc: TrustTask<Value>) -> 
         Err(e) => return app_error_to_reject(&doc, &e),
     };
     let slot = match bundle_store::get_bundle(&state.backup_bundles_ks, &record.upload_id).await {
-        Ok(Some(b)) if !b.state.is_terminal() && b.expires_at > Utc::now() => b,
+        Ok(Some(b)) if !b.state.is_terminal() && b.expires_at > vti_rooms::clock::now() => b,
         Ok(_) => return not_found(&doc),
         Err(e) => return app_error_to_reject(&doc, &e),
     };

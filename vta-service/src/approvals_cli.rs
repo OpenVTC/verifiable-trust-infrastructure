@@ -306,7 +306,7 @@ async fn write_model(
     validate(&model.rules, &model.approver_sets)
         .map_err(|e| format!("the resulting rules are invalid: {e}"))?;
 
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     let created_at = existing.map(|p| p.created_at.as_str()).unwrap_or(&now);
     let version = existing.map(|p| p.version.saturating_add(1)).unwrap_or(1);
     let row = declarative_row(model, version, &now, created_at);
@@ -337,7 +337,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::POLICY).expect("keyspace");
         (ks, dir)
     }

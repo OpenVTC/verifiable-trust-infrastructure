@@ -20,6 +20,8 @@ autobins = false
 [dev-dependencies]
 # Embedded mediator fixture from affinidi-tdk-rs.
 affinidi-messaging-test-mediator = { workspace = true }
+# `MediatorStore::inbox_status`: what the mediator still holds for a DID.
+affinidi-messaging-mediator-common = { workspace = true }
 
 # VTA: enable the `test-support` feature so we can stand up complete VTA
 # state (in-memory keyspaces, default `AppConfig`, bootstrap helpers)
@@ -30,7 +32,7 @@ affinidi-messaging-test-mediator = { workspace = true }
 vta-service = { path = "../../vta-service", features = ["test-support", "transport-harness", "didcomm", "tsp", "webvh", "rest"] }
 # `MockVta` (#2570 moved it out of `vta_service::test_support`).
 vta-test-support = { path = "../../vta-test-support", features = ["transport-harness"] }
-vta-sdk = { path = "../../vta-sdk", features = ["client", "didcomm", "session", "tsp", "sealed-transfer", "provision-integration", "provision-client"] }
+vta-sdk = { path = "../../vta-sdk", features = ["client", "didcomm", "session", "integration", "tsp", "sealed-transfer", "provision-integration", "provision-client", "test-support"] }
 vti-common = { path = "../../vti-common" }
 # Community voting: the voting service and its core, and the `pnm elections trustee` code,
 # for `voting_trustees` — a trustee's round run from the CLI against a real ballot box.
@@ -49,14 +51,14 @@ serde_json_canonicalizer = { workspace = true }
 trust-tasks-rs = { workspace = true }
 # The generated Trust Task wire types, at the versions VTI pins (CLAUDE.md,
 # "Pinning a task version").
-vti-specs = { path = "../../vti-specs", version = "0.20" }
+vti-specs = { path = "../../vti-specs", version = "0.39" }
 
 affinidi-tdk = { workspace = true }
 affinidi-secrets-resolver = { workspace = true }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 affinidi-messaging-sdk = { workspace = true, features = ["default"] }
 
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
 tempfile = { workspace = true }
 reqwest = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -69,7 +71,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-chrono = { workspace = true }
 
 [lints]
 workspace = true

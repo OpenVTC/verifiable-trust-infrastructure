@@ -45,7 +45,7 @@ use uuid::Uuid;
 use vti_common::error::AppError;
 
 use super::effects::EffectPlan;
-use crate::acl::{VtcAclEntry, VtcRole, delete_acl_entry, get_acl_entry, store_acl_entry};
+use crate::acl::{VtcAclEntry, VtcRole, delete_acl_entry, get_acl_entry};
 use crate::auth::session::now_epoch;
 use crate::credentials::{
     CredentialStatusRef, RoleVacParams, VmcParams, build_role_vac, build_vmc,
@@ -233,17 +233,55 @@ async fn admit(
     // carries (the bridge, an external signer) — is not a membership: joining
     // turns it into one and keeps those grants. Anything else is a member.
     let _git = crate::git_ns::store::write_lock().await;
-    let prior_grants = match get_acl_entry(&state.acl_ks, subject_did).await? {
-        Some(e) if e.is_application() => e.resource_grants,
-        Some(_) => {
-            return Err(AppError::Conflict(format!(
-                "{subject_did} already has an ACL row; refusing to admit a duplicate membership"
-            )));
-        }
-        None => Vec::new(),
-    };
+    let created_at = now_epoch();
+    // Written only while the row is still what was read here — absent, or the
+    // `application` entry whose grants it keeps — so an entry created or
+    // changed meanwhile is never replaced.
+    crate::acl::upsert_acl_entry(
+        &state.acl_ks,
+        subject_did,
+        crate::acl::AclWriteRetry::attempts(),
+        |stored| {
+            let prior_grants = match stored {
+                Some(e) if e.is_application() => e.resource_grants,
+                Some(_) => {
+                    return Err(AppError::Conflict(format!(
+                        "{subject_did} already has an ACL row; refusing to admit a duplicate \
+                         membership"
+                    )));
+                }
+                None => Vec::new(),
+            };
+            Ok((
+                Some(admitted_entry(
+                    subject_did,
+                    &role,
+                    label.clone(),
+                    created_at,
+                    actor_did,
+                    prior_grants,
+                )),
+                (),
+            ))
+        },
+    )
+    .await?;
+    drop(_git);
 
-    let acl = VtcAclEntry {
+    create_membership(state, subject_did, role, publish_consent).await
+}
+
+/// The entry [`admit`] writes: a membership at `role`, carrying the
+/// resource grants an `application` entry held.
+fn admitted_entry(
+    subject_did: &str,
+    role: &VtcRole,
+    label: Option<String>,
+    created_at: u64,
+    actor_did: &str,
+    prior_grants: Vec<crate::acl::resource_grant::ResourceGrant>,
+) -> VtcAclEntry {
+    VtcAclEntry {
         did: subject_did.to_string(),
         role: role.clone(),
         label,
@@ -252,7 +290,7 @@ async fn admit(
         // issued (`join::invitations`, vtc-admin-roles.md §6.3).
         admin: role.implied_authority(),
         delegated_by: None,
-        created_at: now_epoch(),
+        created_at,
         created_by: actor_did.to_string(),
         updated_at: None,
         updated_by: None,
@@ -260,12 +298,9 @@ async fn admit(
         resource_grants: prior_grants,
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
-    };
-    store_acl_entry(&state.acl_ks, &acl).await?;
-    drop(_git);
-
-    create_membership(state, subject_did, role, publish_consent).await
+    }
 }
 
 /// Make an existing ACL entry a membership: write the member record and issue
@@ -327,22 +362,60 @@ async fn create_membership(
         new_row
     };
 
-    let (vmc, role_vac, status_list_index) =
-        issue_member_credentials(state, subject_did, role).await?;
+    let (vmc, role_vac, reservation) = issue_member_credentials(state, subject_did, role).await?;
+    let status_list_index = reservation.slot();
+    let list_id = reservation.list_credential_id().to_string();
     // Keep the bodies, not just the ids: the member's acknowledgement carries a
     // digest of the grant, and an id cannot be digested. See
     // [`crate::members::Member::current_vmc`].
-    let vmc_value = serde_json::to_value(&vmc)
-        .map_err(|e| AppError::Internal(format!("serialise VMC: {e}")))?;
-    let role_vac_value = serde_json::to_value(&role_vac)
-        .map_err(|e| AppError::Internal(format!("serialise role VAC: {e}")))?;
-    crate::members::storage::edit_member(&state.members_ks, subject_did, |m| {
+    let bodies = serde_json::to_value(&vmc)
+        .map_err(|e| AppError::Internal(format!("serialise VMC: {e}")))
+        .and_then(|vmc_value| {
+            serde_json::to_value(&role_vac)
+                .map(|role_vac_value| (vmc_value, role_vac_value))
+                .map_err(|e| AppError::Internal(format!("serialise role VAC: {e}")))
+        });
+    let (vmc_value, role_vac_value) = match bodies {
+        Ok(bodies) => bodies,
+        Err(e) => {
+            reservation.settle(true).await;
+            return Err(e);
+        }
+    };
+    // From here the guard steps back (rev3398c must-fix 1): the member write
+    // completes even if this request is cancelled while awaiting it, so a
+    // cancel must not keep (revoke) the slot of a member it may have recorded.
+    // The reservation stays pending and is settled below, or at boot by the
+    // sweep, which finds the owner if the write landed.
+    reservation.hand_over();
+    let recorded = crate::members::storage::edit_member(&state.members_ks, subject_did, |m| {
         m.status_list_index = Some(status_list_index);
         m.record_issued_credentials(vmc_value, role_vac_value);
         true
     })
-    .await?
-    .ok_or_else(|| AppError::Conflict("the member left while this was in progress".into()))?;
+    .await
+    .and_then(|edited| {
+        edited
+            .ok_or_else(|| AppError::Conflict("the member left while this was in progress".into()))
+    });
+    if let Err(e) = recorded {
+        // The credentials are signed and reached nobody: kept, never reused.
+        status_list::settle_unissued(
+            &state.status_lists_ks,
+            StatusPurpose::Revocation,
+            status_list_index,
+            &list_id,
+            true,
+        )
+        .await;
+        return Err(e);
+    }
+    status_list::confirm_issued(
+        &state.status_lists_ks,
+        StatusPurpose::Revocation,
+        status_list_index,
+    )
+    .await;
 
     // A new member row exists; keep the cached count in step (still under
     // LAST_ADMIN_LOCK, so it's serialised with the duplicate-admit guard).
@@ -361,75 +434,91 @@ async fn create_membership(
 /// persist the updated status-list state. Returns the signed VCs + the
 /// allocated index.
 ///
-/// The status-list state is stored only *after* both VCs build
-/// successfully, so a build failure doesn't permanently burn a slot.
-async fn issue_member_credentials(
+/// The slot is reserved before the VCs are signed and released if either
+/// fails to build and nothing naming it can have been signed, so a build
+/// failure doesn't permanently burn a slot; one the VTA may have signed for is
+/// kept (L-A). The status-list lock is never held while they are signed (S3).
+pub(crate) async fn issue_member_credentials(
     state: &AppState,
     subject_did: &str,
     role: VtcRole,
-) -> Result<(VerifiableCredential, VerifiableCredential, u32), AppError> {
-    let signer = state.credential_signer.as_ref().ok_or_else(|| {
+) -> Result<
+    (
+        VerifiableCredential,
+        VerifiableCredential,
+        status_list::pending::Reservation,
+    ),
+    AppError,
+> {
+    state.credential_signer.as_ref().ok_or_else(|| {
         AppError::Internal(
             "credential signer not initialised — cannot mint VMC (run setup first)".into(),
         )
     })?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
 
-    // Hold the status-list write lock across the whole allocate → build →
-    // store sequence (P0.1). The raw guard (not `with_locked`) is needed
-    // because the VMC/VAC build sits between the allocate and the store —
-    // see the doc comment above: the row is persisted only after both VCs
-    // build, so a build failure doesn't burn the slot. The guard keeps a
-    // concurrent writer from clobbering this allocation in that window.
-    let _sl_guard = status_list::lock().await;
-    let mut row = status_list::get_state(&state.status_lists_ks, StatusPurpose::Revocation)
-        .await?
-        .ok_or_else(|| {
-            AppError::Internal(
-                "revocation status list not provisioned — set `public_url` + restart".into(),
-            )
-        })?;
+    // Reserve the slot under the status-list lock, then let the lock go before
+    // signing (S3): at key assurance level 2 the VMC and role VAC are each a
+    // VTA round trip, and a revocation or suspension must never queue behind
+    // them. The slot is persisted as assigned (which publishes nothing), so no
+    // concurrent writer hands it out; a failure releases it unless the VTA may
+    // have signed a credential naming it (L-A). The caller settles a success
+    // with `confirm_issued` once the slot's owner is recorded; if the process
+    // dies first, the boot sweep keeps the slot (L-B).
+    let signed_before = issuer.vta_signatures();
+    // Held until settled: a request cancelled while signing keeps the slot
+    // rather than leaving its bit clear until the next boot.
+    let reservation =
+        status_list::pending::Reservation::take(&state.status_lists_ks, StatusPurpose::Revocation)
+            .await?;
+    let issued = async {
+        let status_ref = CredentialStatusRef::revocation(
+            reservation.list_credential_id().to_string(),
+            reservation.slot(),
+        );
 
-    let slot = status_list::allocate(&mut row).ok_or_else(|| {
-        AppError::Internal(format!(
-            "revocation status list exhausted (capacity = {})",
-            row.capacity
-        ))
-    })?;
+        let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
+        let vmc = build_vmc(
+            &issuer,
+            VmcParams::new(subject_did)
+                .with_id(vmc_id)
+                .with_status_ref(status_ref)
+                .with_personhood(false),
+        )
+        .await?;
 
-    let status_ref = CredentialStatusRef::revocation(row.list_credential_id.clone(), slot);
+        let vac_id = format!("urn:uuid:{}", Uuid::new_v4());
+        let role_vac = build_role_vac(
+            &issuer,
+            RoleVacParams::new(subject_did, role).with_id(vac_id),
+        )
+        .await?;
 
-    let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
-    let vmc = build_vmc(
-        signer,
-        VmcParams::new(subject_did)
-            .with_id(vmc_id)
-            .with_status_ref(status_ref)
-            .with_personhood(false),
-    )
-    .await?;
-
-    let vac_id = format!("urn:uuid:{}", Uuid::new_v4());
-    let role_vac = build_role_vac(
-        signer,
-        RoleVacParams::new(subject_did, role).with_id(vac_id),
-    )
-    .await?;
-
-    // Issue-time schema validation: if the operator registered a credentialSchema
-    // for these catalog types, the minted credentials must conform before the
-    // slot is committed. No-op when no schema is registered (seeded defaults
-    // carry none), so this is inert until an operator opts in.
-    let to_value = |vc| {
-        serde_json::to_value(vc)
-            .map_err(|e| AppError::Internal(format!("credential -> value: {e}")))
-    };
-    crate::schemas::validate_issued(&state.schemas_ks, &to_value(&vmc)?).await?;
-    crate::schemas::validate_issued(&state.schemas_ks, &to_value(&role_vac)?).await?;
-
-    status_list::store_state(&state.status_lists_ks, &row).await?;
-    status_list::maybe_emit_occupancy_warning(&row);
-
-    Ok((vmc, role_vac, slot))
+        // Issue-time schema validation: if the operator registered a
+        // credentialSchema for these catalog types, the minted credentials must
+        // conform before the slot is kept. No-op when no schema is registered
+        // (seeded defaults carry none), so this is inert until an operator opts
+        // in.
+        let to_value = |vc| {
+            serde_json::to_value(vc)
+                .map_err(|e| AppError::Internal(format!("credential -> value: {e}")))
+        };
+        crate::schemas::validate_issued(&state.schemas_ks, &to_value(&vmc)?).await?;
+        crate::schemas::validate_issued(&state.schemas_ks, &to_value(&role_vac)?).await?;
+        Ok::<_, AppError>((vmc, role_vac))
+    }
+    .await;
+    match issued {
+        Ok((vmc, role_vac)) => Ok((vmc, role_vac, reservation)),
+        Err(e) => {
+            // Released only if the VTA cannot have signed anything naming the
+            // slot (L-A); kept, never reused, otherwise.
+            reservation
+                .settle(issuer.vta_signatures() > signed_before)
+                .await;
+            Err(e)
+        }
+    }
 }
 
 /// Change a member's role in place: update the ACL row and re-mint the
@@ -501,35 +590,45 @@ async fn remint(
 ) -> Result<RemintOutcome, RemintError> {
     let _guard = LAST_ADMIN_LOCK.lock().await;
 
-    let mut acl = get_acl_entry(&state.acl_ks, subject_did)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("member not found: {subject_did}")))?;
-    if let Some(expected) = expected
-        && acl.role != *expected
-    {
-        return Err(RemintError::StateMismatch(acl.role));
-    }
-    let previous_role = acl.role.clone();
-    let now = crate::auth::session::now_epoch();
-    let mut next = acl.clone();
-    next.role = new_role.clone();
-    if crate::acl::ops::expressible_in_v0_1(&acl) {
-        next.admin = new_role.implied_authority();
-    }
+    // The move is made to the entry as read and written only while the row is
+    // still exactly that: when another writer changed it meanwhile (an
+    // administrator's narrowing, a label), it is read again and every check
+    // below runs again on what is stored, so their change is never undone.
+    let mut retry = crate::acl::AclWriteRetry::attempts();
+    let previous_role = loop {
+        let (acl, bytes) = crate::acl::get_acl_entry_with_bytes(&state.acl_ks, subject_did)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("member not found: {subject_did}")))?;
+        if let Some(expected) = expected
+            && acl.role != *expected
+        {
+            return Err(RemintError::StateMismatch(acl.role));
+        }
+        let now = crate::auth::session::now_epoch();
+        let mut next = acl.clone();
+        next.role = new_role.clone();
+        if crate::acl::ops::expressible_in_v0_1(&acl) {
+            next.admin = new_role.implied_authority();
+        }
 
-    if crate::acl::admin_consent::is_live_role_assigner(&acl, now)
-        && !crate::acl::admin_consent::is_live_role_assigner(&next, now)
-    {
-        crate::acl::admin_consent::check_attrition(state, subject_did)
-            .await
-            .map_err(|e| match e {
-                e @ AppError::Conflict(_) => RemintError::LastRoleAssigner(e),
-                e => RemintError::App(e),
-            })?;
-    }
+        if crate::acl::admin_consent::is_live_role_assigner(&acl, now)
+            && !crate::acl::admin_consent::is_live_role_assigner(&next, now)
+        {
+            crate::acl::admin_consent::check_attrition(state, subject_did)
+                .await
+                .map_err(|e| match e {
+                    e @ AppError::Conflict(_) => RemintError::LastRoleAssigner(e),
+                    e => RemintError::App(e),
+                })?;
+        }
 
-    acl = next;
-    store_acl_entry(&state.acl_ks, &acl).await?;
+        if crate::acl::replace_acl_entry_if_unchanged(&state.acl_ks, bytes, &next, None).await? {
+            break acl.role;
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(subject_did).into());
+        }
+    };
 
     // Re-mint the role VAC at the new role + repoint the member — only where
     // there *is* a member. An ACL-only subject has no role assertion to
@@ -564,14 +663,15 @@ async fn issue_role_vec(
     subject_did: &str,
     role: VtcRole,
 ) -> Result<VerifiableCredential, AppError> {
-    let signer = state.credential_signer.as_ref().ok_or_else(|| {
+    state.credential_signer.as_ref().ok_or_else(|| {
         AppError::Internal(
             "credential signer not initialised — cannot re-mint role VAC (run setup first)".into(),
         )
     })?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
     let vac_id = format!("urn:uuid:{}", Uuid::new_v4());
     build_role_vac(
-        signer,
+        &issuer,
         RoleVacParams::new(subject_did, role).with_id(vac_id),
     )
     .await
@@ -610,17 +710,36 @@ async fn depart(
 ) -> Result<DepartOutcome, AppError> {
     let _guard = LAST_ADMIN_LOCK.lock().await;
 
+    let acl = get_acl_entry(&state.acl_ks, subject_did).await?;
+    let member = get_member(&state.members_ks, subject_did).await?;
+
+    // Nothing left to remove, re-read under the lock. The callers check this
+    // too, but before the lock and with awaits in between, so two removals of
+    // one member could both pass it and both run the departure — a second
+    // removal audited and a second notice pushed (VTI-B125, OBS-02). Departures
+    // serialise here, so the later one finds the first's result and stops.
+    // A purge still has a tombstone or historical row to erase; every other
+    // disposition needs a live one, or an ACL entry.
+    let nothing_left = acl.is_none()
+        && match disposition {
+            Disposition::Purge => member.is_none(),
+            _ => member.as_ref().is_none_or(Member::is_removed),
+        };
+    if nothing_left {
+        return Err(AppError::NotFound(format!(
+            "member not found: {subject_did}"
+        )));
+    }
+
     // Attrition — checked before any write so a refusal leaves the community
     // untouched: removing a holder of `vtc.roles.assign` must not leave nobody
     // able to grant or consent to authority (VTI-APV-009).
-    let acl = get_acl_entry(&state.acl_ks, subject_did).await?;
     if let Some(acl) = acl.as_ref()
         && crate::acl::admin_consent::is_live_role_assigner(acl, crate::auth::session::now_epoch())
     {
         crate::acl::admin_consent::check_attrition(state, subject_did).await?;
     }
 
-    let member = get_member(&state.members_ks, subject_did).await?;
     // Capture the revocation slot before the disposition path mutates
     // (purge deletes the row) or clears it.
     let slot = member.as_ref().and_then(|m| m.status_list_index);
@@ -639,7 +758,62 @@ async fn depart(
         .await?;
     }
 
-    delete_acl_entry(&state.acl_ks, subject_did).await?;
+    // The entry is removed as the attrition check above read it: changed
+    // meanwhile, it is read again and checked again before it goes. A
+    // departure removes whatever the subject holds, so it keeps trying past a
+    // stream of other writes ([`AclWriteRetry::privilege_reducing`]).
+    // Nothing stored when checked: read again, so an entry written since is
+    // removed only after the same attrition check, never past it.
+    let mut current = acl;
+    if current.is_none() {
+        current = get_acl_entry(&state.acl_ks, subject_did).await?;
+        if let Some(acl) = current.as_ref()
+            && crate::acl::admin_consent::is_live_role_assigner(
+                acl,
+                crate::auth::session::now_epoch(),
+            )
+        {
+            crate::acl::admin_consent::check_attrition(state, subject_did).await?;
+        }
+    }
+    if current.is_some() {
+        let mut retry = crate::acl::AclWriteRetry::privilege_reducing();
+        while let Some(read) = current.as_ref() {
+            // A departure (VTI-ACL-074): what the entry wrote — entries,
+            // appointments, group bindings — is suspended in the batch that
+            // removes it; a member's removal states no adopter (VTI-ACL-075).
+            if let Some(bytes) = crate::acl::bytes_if_still(&state.acl_ks, read).await?
+                && crate::acl::departure::depart(
+                    state,
+                    crate::acl::departure::Departure::new(
+                        subject_did,
+                        bytes,
+                        crate::acl::departure::DepartureKind::Removal,
+                        actor_did,
+                    ),
+                )
+                .await?
+                .is_some()
+            {
+                break;
+            }
+            if !retry.another() {
+                return Err(retry.exhausted(subject_did));
+            }
+            current = get_acl_entry(&state.acl_ks, subject_did).await?;
+            if let Some(acl) = current.as_ref()
+                && crate::acl::admin_consent::is_live_role_assigner(
+                    acl,
+                    crate::auth::session::now_epoch(),
+                )
+            {
+                crate::acl::admin_consent::check_attrition(state, subject_did).await?;
+            }
+        }
+    } else {
+        // Still nothing stored: clears any stale index row.
+        delete_acl_entry(&state.acl_ks, subject_did).await?;
+    }
     // They leave the rooms the community owns too (`vtc/rooms/community/members/add` item
     // 6). Recorded now, durably, and driven by `rooms::departures` — never waiting on the
     // community's VTA. Here, before the member row changes, so a crash between the two
@@ -750,6 +924,9 @@ async fn depart(
         // a purge erases their answers (VTI-EVT-039, VTI-EVT-090).
         crate::community_events::on_departure(state, &entry_id, disposition == Disposition::Purge)
             .await?;
+        // Their booking pages go, cancelling what was booked on them and has not started
+        // (VTI-BKG-003).
+        crate::booking::on_departure(state, &entry_id).await?;
         // A badge credential they may show outside is revoked in the community's status
         // set (VTI-BDG-063); an inside-only one lapses with its renewal.
         crate::badges::credential::revoke_departed(state, &entry_id).await?;
@@ -761,7 +938,7 @@ async fn depart(
             &entry_id,
             disposition == Disposition::Purge,
             state.directory.settings().retention_days,
-            chrono::Utc::now(),
+            std::time::SystemTime::now(),
         )
         .await?;
     }

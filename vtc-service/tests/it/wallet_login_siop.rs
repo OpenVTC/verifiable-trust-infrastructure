@@ -19,7 +19,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ed25519_dalek::{Signer, SigningKey};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
+use vtc_service::clock;
 
 use vti_common::auth::session::now_epoch;
 
@@ -66,6 +68,7 @@ async fn build_fixture(holder_did: &str) -> Fixture {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -610,7 +613,7 @@ fn refresh_doc(refresh_token: &str) -> Value {
     json!({
         "id": "urn:uuid:11111111-2222-3333-4444-555555555555",
         "type": REFRESH_TYPE,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": clock::secs(SystemTime::now()),
         "payload": { "refreshToken": refresh_token },
     })
 }
@@ -922,7 +925,7 @@ async fn rest_refresh_rejects_a_malformed_payload() {
         json!({
             "id": "urn:uuid:99999999-9999-9999-9999-999999999999",
             "type": REFRESH_TYPE,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": clock::secs(SystemTime::now()),
             "payload": { "refresh_token": "wrong-casing" },
         }),
     )

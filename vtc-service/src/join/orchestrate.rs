@@ -12,6 +12,7 @@
 
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -166,6 +167,30 @@ impl From<SubmitRefusal> for AppError {
     }
 }
 
+/// How long a submission waits for an earlier one by the same applicant to
+/// finish before giving up. Bounded, so a wedged store or peer cannot hold the
+/// applicant's later submissions forever (R1.3).
+const SUBMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Per-applicant submit locks (VTI-B132). Weak, so an entry lives only while a
+/// submission holds or awaits it; dead entries are pruned on insert.
+static SUBMIT_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn submit_lock(applicant_did: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut locks = SUBMIT_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(lock) = locks.get(applicant_did).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(applicant_did.to_owned(), std::sync::Arc::downgrade(&lock));
+    lock
+}
+
 /// Shared inner implementation called by both REST and the DIDComm
 /// handler — the join ceremony's decide → effect spine.
 ///
@@ -248,6 +273,25 @@ pub async fn submit_inner(
     if let Err(reason) = check_presentation_holder(&applicant_did, &vp) {
         return Err(SubmitRefusal::PresentationInvalid(reason));
     }
+
+    // One submission per applicant at a time, held from here until the request
+    // is stored. The open-request check below and the store at the end are
+    // separated by verification, policy and invitation reads, so two
+    // concurrent submissions both found no open request and both stored one
+    // (VTI-B132). Waiting rather than refusing: the later submission then
+    // sees the earlier one's outcome and is answered by the declared checks —
+    // `alreadyMember` after an auto-admit, `requestAlreadyOpen` after a
+    // referral. Only the applicant's own proven submissions contend here.
+    let submit_lock = submit_lock(&applicant_did);
+    let _submitting = tokio::time::timeout(SUBMIT_LOCK_WAIT, submit_lock.lock())
+        .await
+        .map_err(|_| {
+            AppError::Conflict(
+                "another join submission for this applicant is still being processed; retry \
+                 shortly"
+                    .into(),
+            )
+        })?;
 
     // 1a'. A current member has nothing to apply for. Refused here, before the
     //     request is stored, rather than by the admit effect's duplicate-ACL
@@ -390,7 +434,7 @@ pub async fn submit_inner(
     // embedded credentials are verified once here — the raw presentation
     // carries them unverified — and every criterion reads the same result.
     // Peer vetting is counted under each criterion that asks for it.
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     // Evidence a wallet presented into a session the applicant opened without a
     // request is held for this submission (`wallet-session/start/0.1` consumer
     // rule 11); each credential counts only toward its session's criterion.
@@ -461,7 +505,7 @@ pub async fn submit_inner(
             &state.join_requests_ks,
             outcome.request.id,
             &facts,
-            chrono::Utc::now(),
+            vti_rooms::clock::now(),
         )
         .await
     {
@@ -492,7 +536,7 @@ async fn record_wallet_evidence(
     state: &AppState,
     request_id: Uuid,
     session_ids: &[String],
-    now: chrono::DateTime<chrono::Utc>,
+    now: SystemTime,
 ) {
     let bound = match crate::oid4vp::session::bind_to_request(
         &state.oid4vp_sessions_ks,
@@ -591,7 +635,7 @@ pub(crate) async fn record_criterion(state: &AppState, request_id: Uuid, governi
         &state.join_requests_ks,
         request_id,
         &governing.fact,
-        chrono::Utc::now(),
+        vti_rooms::clock::now(),
     )
     .await
     {
@@ -663,7 +707,7 @@ async fn apply_verdict_to_request(
                 Some(vic_id) => {
                     let record = ConsumedInvitation {
                         applicant: applicant_did.to_string(),
-                        consumed_at: chrono::Utc::now(),
+                        consumed_at: vti_rooms::clock::now(),
                         via_join_request_id: request.id.to_string(),
                     };
                     if !mark_consumed(&state.consumed_invitations_ks, vic_id, &record).await? {
@@ -778,7 +822,7 @@ async fn apply_verdict_to_request(
             request.decision = Some(JoinDecision {
                 code: d.code.clone(),
                 reason: d.reason.clone(),
-                decided_at: chrono::Utc::now(),
+                decided_at: vti_rooms::clock::now(),
             });
         }
     }
@@ -1366,7 +1410,7 @@ async fn redecide(
 
     // Re-decided under the criterion the request was first decided under: a
     // supplement answers what that criterion still lacked.
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let recorded = super::storage::get_criterion(ks, id).await?;
     // Wallet evidence recorded on the request stays with it: it is not part of
     // the presentation a supplement replaces.
@@ -1477,7 +1521,7 @@ async fn redecide(
     record_criterion(state, id, &governing).await;
     if let Some(facts) = vetting_record
         && let Err(e) =
-            super::storage::store_vetting_facts(ks, id, &facts, chrono::Utc::now()).await
+            super::storage::store_vetting_facts(ks, id, &facts, vti_rooms::clock::now()).await
     {
         warn!(
             request = %id,

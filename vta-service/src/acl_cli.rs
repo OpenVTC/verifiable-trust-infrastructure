@@ -1,10 +1,9 @@
 use crate::acl::{
     AclEntry, ApproveScope, ContextDirection, Role, acl_entry_matches_context, delete_acl_entry,
-    get_acl_entry, list_acl_entries, store_acl_entry,
+    get_acl_entry, list_acl_entries,
 };
 use crate::cli_store::CliStore;
 use crate::config::AppConfig;
-use chrono::{TimeZone, Utc};
 use dialoguer::Confirm;
 #[allow(unused_imports)]
 use std::ops::Deref as _;
@@ -78,6 +77,8 @@ pub async fn run_acl_create(
         )
         .into());
     }
+    // Never a DID document's key as the subject's credential (VTI-KEY-021).
+    cs.refuse_a_did_documents_key(&did).await?;
 
     let entry = AclEntry::new(&did, role, "vta-cli (break-glass)")
         .with_label(label)
@@ -88,7 +89,18 @@ pub async fn run_acl_create(
         .with_approve_scope(approve_scope)
         .with_capabilities(capabilities);
 
-    store_acl_entry(&acl_ks, &entry).await?;
+    // The check above is for the friendly message; this write is what holds:
+    // it lands only while the DID still has no entry, so an entry written
+    // meanwhile (by the running service, say) is never replaced.
+    if vti_common::acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
+        .await?
+        .is_err()
+    {
+        return Err(format!(
+            "an ACL entry already exists for {did} — use 'vta acl update' to change it"
+        )
+        .into());
+    }
     cs.audit_or_undo("acl.create", &did, None, || delete_acl_entry(&acl_ks, &did))
         .await?;
     cs.persist().await?;
@@ -285,53 +297,78 @@ pub async fn run_acl_update(
     let cs = CliStore::open(&config).await?;
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
 
-    let mut entry = get_acl_entry(&acl_ks, &did)
-        .await?
-        .ok_or_else(|| format!("no ACL entry found for {did}"))?;
-    let before = entry.clone();
+    // Empty or `none` clears the requirement, `self` sets it; a delegated
+    // mode is refused here as on every other write path.
+    let step_up_require = step_up_require
+        .map(|require| crate::operations::acl::parse_step_up_require(Some(&require)))
+        .transpose()?;
 
-    if let Some(role) = new_role {
-        entry.role = role;
-    }
-    if let Some(label) = label {
-        entry.label = if label.is_empty() { None } else { Some(label) };
-    }
-    if let Some(contexts) = contexts {
-        entry.allowed_contexts = contexts;
-    }
-    if let Some(approver) = step_up_approver {
-        // Empty string clears the delegated approver; any value sets it.
-        entry.step_up_approver = if approver.is_empty() {
-            None
+    // Applied to the entry as it stands when the write lands and written only
+    // while it is still those bytes (re-read and re-applied on a lost race),
+    // so a change the running service made meanwhile is not overwritten.
+    let mut before = None;
+    let (entry, ()) = vti_common::acl::modify_acl_entry(&acl_ks, &did, |entry| {
+        before = Some(entry.clone());
+        if let Some(role) = &new_role {
+            entry.role = role.clone();
+        }
+        if let Some(label) = &label {
+            entry.label = if label.is_empty() {
+                None
+            } else {
+                Some(label.clone())
+            };
+        }
+        if let Some(contexts) = &contexts {
+            entry.allowed_contexts = contexts.clone();
+        }
+        if let Some(approver) = &step_up_approver {
+            // Empty string clears the delegated approver; any value sets it.
+            entry.step_up_approver = if approver.is_empty() {
+                None
+            } else {
+                Some(approver.clone())
+            };
+        }
+        if let Some(require) = &step_up_require {
+            entry.step_up_require = *require;
+        }
+        if let Some(scope) = &approve_scope {
+            entry.approve_scope = scope.clone();
+        }
+        if let Some(names) = &capabilities {
+            // Replaces rather than merges, so an operator can narrow as well
+            // as widen; an empty list (`--capabilities ''`) means "whatever
+            // the role implies", which is what an entry written before
+            // capabilities existed already meant. Checked against the
+            // post-update role, as the `acl/update` operation does.
+            entry.capabilities = parse_capabilities(&entry.role, names)
+                .map_err(|e| vti_common::error::AppError::Validation(e.to_string()))?;
+        }
+        // An offline role change is held to the same ceiling as the running
+        // service's (VTI-ACL-111): a DID-qualified sign-attestation grant stays
+        // on an initiator or application entry only.
+        crate::operations::attestation_grants::require_grants_admitted(
+            &entry.role,
+            &entry.attestation_grants,
+        )?;
+        Ok(())
+    })
+    .await?
+    .ok_or_else(|| format!("no ACL entry found for {did}"))?;
+    let before = before.ok_or("the ACL entry was not read")?;
+
+    // The undo puts back the entry as it was read, and only while the row is
+    // still the one this update wrote.
+    let written = serde_json::to_vec(&entry)?;
+    cs.audit_or_undo("acl.update", &did, None, || async {
+        if vti_common::acl::replace_acl_entry_if_unchanged(&acl_ks, written, &before, None).await? {
+            Ok(())
         } else {
-            Some(approver)
-        };
-    }
-    if let Some(require) = step_up_require {
-        // Empty string clears the per-entry override; otherwise parse + validate.
-        entry.step_up_require = if require.trim().is_empty() {
-            None
-        } else {
-            crate::operations::acl::parse_step_up_require(Some(&require))?
-        };
-    }
-
-    if let Some(scope) = approve_scope {
-        entry.approve_scope = scope;
-    }
-
-    if let Some(names) = capabilities {
-        // Replaces rather than merges, so an operator can narrow as well as
-        // widen; an empty list (`--capabilities ''`) means "whatever the role
-        // implies", which is what an entry written before capabilities existed
-        // already meant. Checked against the post-update role, as the
-        // `acl/update` operation does.
-        entry.capabilities = parse_capabilities(&entry.role, &names)?;
-    }
-
-    store_acl_entry(&acl_ks, &entry).await?;
-    cs.audit_or_undo("acl.update", &did, None, || {
-        store_acl_entry(&acl_ks, &before)
+            Err(vti_common::error::AppError::Conflict(format!(
+                "the ACL entry for {did} changed again before this update could be undone"
+            )))
+        }
     })
     .await?;
     cs.persist().await?;
@@ -345,17 +382,57 @@ pub async fn run_acl_delete(
     config_path: Option<PathBuf>,
     did: String,
     skip_confirm: bool,
+    suspend_dependants: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::load(config_path)?;
     let cs = CliStore::open(&config).await?;
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
 
-    let entry = get_acl_entry(&acl_ks, &did)
+    let (entry, bytes) = vti_common::acl::get_acl_entry_with_bytes(&acl_ks, &did)
         .await?
         .ok_or_else(|| format!("no ACL entry found for {did}"))?;
+    // VTI-ACL-076: a removal states what becomes of the entries and grants the
+    // entry wrote. Offline there is no adopter to name, so the one disposition
+    // is suspension, and it is stated by flag.
+    let dependants = vti_common::acl::acl_dependants_of(&acl_ks, &entry).await?;
+    if !dependants.is_empty() && !suspend_dependants {
+        return Err(format!(
+            "{did} stands behind {} dependant(s) — entries or grants it wrote — and its removal \
+             must say what becomes of them (VTI-ACL-076). Rerun with --suspend-dependants to \
+             suspend them, or revoke it against the running VTA naming an adopting \
+             administrator. Nothing was deleted.",
+            dependants.len()
+        )
+        .into());
+    }
 
     eprintln!("About to delete:\n");
     print_entry_details(&entry);
+    eprintln!(
+        "  Deleting revokes: {did} cannot be enrolled again in {} until the revocation is \
+         lifted (`vta acl lift-revocation`).\n",
+        vti_common::acl::Reach::of_entry(&entry)
+    );
+    if !dependants.is_empty() {
+        eprintln!(
+            "  It wrote {} dependant(s); each is suspended, confers nothing until an \
+             administrator re-establishes it, and is withdrawn after the review period \
+             (VTI-ACL-075, VTI-ACL-078):",
+            dependants.len()
+        );
+        for d in &dependants {
+            eprintln!(
+                "    {} {}{}",
+                d.kind.as_str(),
+                d.subject.as_deref().unwrap_or("-"),
+                d.resource
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default()
+            );
+        }
+        eprintln!();
+    }
 
     if !skip_confirm
         && !Confirm::new()
@@ -367,14 +444,141 @@ pub async fn run_acl_delete(
         return Ok(());
     }
 
-    delete_acl_entry(&acl_ks, &did).await?;
-    cs.audit_or_undo("acl.delete", &did, None, || {
-        store_acl_entry(&acl_ks, &entry)
+    // A revocation, so it writes the record (VTI-ACL-083, and VTI-ACL-089 for
+    // an offline writer). Only the entry the operator was shown and
+    // confirmed: one changed since (by the running service, say) is left for
+    // the operator to look at again.
+    let record_before = vti_common::acl::get_revocation_record_with_bytes(&acl_ks, &did)
+        .await?
+        .map(|(_, b)| b);
+    if !vti_common::acl::revoke_acl_entry_if_unchanged(
+        &acl_ks,
+        &did,
+        bytes,
+        None,
+        "vta-cli (break-glass)",
+    )
+    .await?
+    {
+        return Err(format!(
+            "the ACL entry for {did} changed after it was shown; nothing was deleted — run \
+             the command again to see it as it is now"
+        )
+        .into());
+    }
+    let record_written = vti_common::acl::get_revocation_record_with_bytes(&acl_ks, &did)
+        .await?
+        .map(|(_, b)| b)
+        .ok_or("the revocation record just written is missing")?;
+    // The undo puts the entry and the record back only while nothing has
+    // changed either since.
+    let suspended_any = !dependants.is_empty();
+    cs.audit_or_undo("acl.delete", &did, None, || async {
+        // The dependants were suspended in the removal's batch: putting the
+        // entry back does not lift their suspension, so the removal is not
+        // undone. Each suspension's own event row is in the keyspace and
+        // reaches the audit log when the VTA starts (VTI-ACL-079).
+        if suspended_any {
+            return Err(vti_common::error::AppError::Conflict(format!(
+                "{did}'s dependants were suspended with it; re-establish them with \
+                 acl/suspended/re-establish once the VTA is running"
+            )));
+        }
+        if vti_common::acl::undo_revocation(&acl_ks, &entry, record_before, record_written).await? {
+            Ok(())
+        } else {
+            Err(vti_common::error::AppError::Conflict(format!(
+                "the ACL entry or the revocation record for {did} changed before this delete \
+                 could be undone"
+            )))
+        }
     })
     .await?;
     cs.persist().await?;
 
-    eprintln!("ACL entry deleted: {did}");
+    eprintln!("ACL entry deleted and revoked: {did}");
+    Ok(())
+}
+
+pub async fn run_acl_revoked(
+    config_path: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
+    let records = vti_common::acl::list_revocation_records(&acl_ks).await?;
+    if records.is_empty() {
+        eprintln!("No revocation records.");
+        return Ok(());
+    }
+    for r in records {
+        println!("{}  barred from: {}", r.subject, r.scope);
+        for ev in &r.revocations {
+            println!(
+                "    revoked {} by {} (reach: {})",
+                format_timestamp(ev.revoked_at),
+                ev.revoked_by,
+                ev.scope
+            );
+        }
+    }
+    Ok(())
+}
+
+pub async fn run_acl_lift_revocation(
+    config_path: Option<PathBuf>,
+    did: String,
+    reason: String,
+    skip_confirm: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if reason.trim().is_empty() {
+        return Err("--reason must say why the DID may come back".into());
+    }
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
+
+    let (record, bytes) = vti_common::acl::get_revocation_record_with_bytes(&acl_ks, &did)
+        .await?
+        .ok_or_else(|| format!("no revocation record for {did}"))?;
+    eprintln!(
+        "About to lift the revocation of {did}, barred from: {}\n  It may then be enrolled \
+         there again. This grants nothing by itself.\n",
+        record.scope
+    );
+    if !skip_confirm
+        && !Confirm::new()
+            .with_prompt("Lift this revocation?")
+            .default(false)
+            .interact()?
+    {
+        eprintln!("Aborted.");
+        return Ok(());
+    }
+
+    // VTI-ACL-088: the audit row first; no row, no lift.
+    let detail = format!("lifted scope: {}; reason: {reason}", record.scope);
+    cs.audit_break_glass_with_detail("acl.revocation.lift", &did, &detail)
+        .await
+        .map_err(|e| {
+            format!("the lift's audit row could not be written ({e}); nothing was lifted")
+        })?;
+    tracing::warn!(
+        security_alert = true,
+        did = %did,
+        scope = %record.scope,
+        reason = %reason,
+        "revocation record lifted offline (VTI-ACL-087)"
+    );
+    if !vti_common::acl::lift_revocation_record_if_unchanged(&acl_ks, &did, bytes).await? {
+        return Err(format!(
+            "the revocation record for {did} changed after it was shown (revoked again, \
+             perhaps); nothing was lifted — run the command again to see it as it is now"
+        )
+        .into());
+    }
+    cs.persist().await?;
+    eprintln!("Revocation lifted: {did}. Enrol it with `vta acl create` if it should come back.");
     Ok(())
 }
 
@@ -408,12 +612,14 @@ fn format_role(entry: &AclEntry) -> String {
     }
 }
 
+/// `epoch` (Unix seconds) in the operator's local time; the bare number where it
+/// is past what the layout writes (the year 9999).
 fn format_timestamp(epoch: u64) -> String {
-    match Utc.timestamp_opt(epoch as i64, 0) {
-        chrono::LocalResult::Single(dt) => dt
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M:%S %:z")
-            .to_string(),
+    use vta_cli_common::time_fmt::{Layout, format_local};
+    // 9999-12-31T23:59:59Z: later instants have no four-digit year.
+    const LAST: u64 = 253_402_300_799;
+    match std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(epoch)) {
+        Some(at) if epoch <= LAST => format_local(at, Layout::Full),
         _ => format!("{epoch}"),
     }
 }
@@ -461,5 +667,117 @@ mod tests {
     #[test]
     fn an_unknown_capability_is_refused() {
         assert!(parse_capabilities(&Role::Admin, &names(&["no-such-thing"])).is_err());
+    }
+
+    /// VTI-KEY-021 holds on the break-glass surface too: `vta acl create` for
+    /// the `did:key` of a DID's verification method is refused and audited,
+    /// and nothing is written; a key minted as an admin credential is not.
+    ///
+    /// Gated on `config-seed` (the store's seed comes from the config, no OS
+    /// keyring), as the other offline-CLI tests are; the crate's own
+    /// dev-dependency turns it on.
+    #[cfg(feature = "config-seed")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vti_key_021_break_glass_refuses_a_dids_key_as_a_subject() {
+        use vta_sdk::keys::{KeyOrigin, KeyPurpose, KeyRecord, KeyStatus, KeyType};
+
+        const VM: &str = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        const ADMIN: &str = "z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[store]\ndata_dir = \"{}\"\n\n[secrets]\nseed = \"{}\"\n",
+                data_dir.display(),
+                hex::encode([9u8; 64])
+            ),
+        )
+        .unwrap();
+
+        let config = AppConfig::load(Some(config_path.clone())).unwrap();
+        {
+            let cs = CliStore::open(&config).await.unwrap();
+            let keys_ks = cs.keyspace(crate::keyspaces::KEYS).unwrap();
+            for (key_id, public_key, purpose) in [
+                (
+                    "did:webvh:QmS:registry.example#key-0",
+                    VM,
+                    KeyPurpose::DidVerificationMethod,
+                ),
+                ("admin-key", ADMIN, KeyPurpose::AdminCredential),
+            ] {
+                let now = affinidi_time::now();
+                let record = KeyRecord {
+                    owner: None,
+                    owner_handle: None,
+                    key_id: key_id.into(),
+                    derivation_path: "m/26'/2'/1'/0'".into(),
+                    key_type: KeyType::Ed25519,
+                    status: KeyStatus::Active,
+                    public_key: public_key.into(),
+                    label: None,
+                    context_id: None,
+                    seed_id: None,
+                    exportable: None,
+                    origin: KeyOrigin::Derived,
+                    purpose: Some(purpose),
+                    created_at: now,
+                    updated_at: now,
+                };
+                keys_ks
+                    .insert(crate::keys::store_key(key_id), &record)
+                    .await
+                    .unwrap();
+            }
+            cs.persist().await.unwrap();
+        }
+
+        let create = |did: String| {
+            run_acl_create(
+                Some(config_path.clone()),
+                did,
+                "admin".into(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+                false,
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        let refused = format!("did:key:{VM}");
+        let err = create(refused.clone())
+            .await
+            .expect_err("a DID's key is refused");
+        assert!(err.to_string().contains("VTI-KEY-021"), "{err}");
+        create(format!("did:key:{ADMIN}"))
+            .await
+            .expect("an admin credential is allowed");
+
+        let cs = CliStore::open(&config).await.unwrap();
+        let acl_ks = cs.keyspace(crate::keyspaces::ACL).unwrap();
+        assert!(get_acl_entry(&acl_ks, &refused).await.unwrap().is_none());
+        let audit_ks = cs.keyspace(crate::keyspaces::AUDIT).unwrap();
+        // The break-glass sink is the chained one: each row is an envelope
+        // whose `event.data` carries the action and outcome.
+        let denied: Vec<serde_json::Value> = audit_ks
+            .prefix_iter_raw("log:")
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|(_, v)| serde_json::from_slice::<serde_json::Value>(v).ok())
+            .filter(|row| {
+                row["event"]["data"]["action"]
+                    == crate::operations::acl_subject::SUBJECT_REFUSED_ACTION
+                    && row["event"]["data"]["outcome"] == "denied"
+            })
+            .collect();
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0]["target_did_plain"], refused.as_str());
     }
 }

@@ -24,7 +24,7 @@ use super::error::ProvisionError;
 use super::event::{AttemptOutcome, VtaEvent};
 use super::intent::{AdminCredentialReply, VtaIntent, VtaReply};
 use super::messages::OperatorMessages;
-use super::result::{ProvisionResultV2, decode_nonce_b64url, response_to_result_v2};
+use super::result::{ProvisionResultV2, response_to_result_v2};
 
 /// Drive a one-shot `provision-integration` round-trip over DIDComm.
 ///
@@ -58,7 +58,6 @@ pub async fn provision_via_didcomm(
     // mediator connection (see `DIDCommSession`).
     let result = async {
         let vp = ask.to_builder().sign_with(&seed, setup_did).await?;
-        let nonce = decode_nonce_b64url(&vp.nonce).map_err(ProvisionError::Armor)?;
         let relayer_key =
             crate::trust_task_sign::HolderKey::from_did_key(setup_did, setup_private_key_mb)
                 .map_err(|e| ProvisionError::SetupKeyMalformed(e.to_string()))?;
@@ -73,7 +72,7 @@ pub async fn provision_via_didcomm(
             ProvisionSpecVersion::CURRENT,
         )
         .await?;
-        response_to_result_v2(&seed, nonce, response)
+        response_to_result_v2(&seed, &vp, response)
     }
     .await;
     session.shutdown().await;
@@ -455,8 +454,10 @@ pub(crate) async fn run_didcomm_attempt(
                         DiagCheck::ProvisionIntegration,
                         DiagStatus::Failed(msg.clone()),
                     ));
+                    let fix =
+                        super::grant::provision_refusal_fix_suffix(&err, &setup_did, ask.holder);
                     AttemptOutcome::PostAuthFailure(format!(
-                        "AdminRotation provisioning failed after auth. ({msg})"
+                        "AdminRotation provisioning failed after auth. ({msg}){fix}"
                     ))
                 }
             }
@@ -489,7 +490,6 @@ pub async fn provision_admin_rotation_via_didcomm(
     // Shut the session down on every path (Ok or Err) before returning.
     let result = async {
         let vp = ask.to_builder().sign_with(&seed, setup_did).await?;
-        let nonce = decode_nonce_b64url(&vp.nonce).map_err(ProvisionError::Armor)?;
         let relayer_key =
             crate::trust_task_sign::HolderKey::from_did_key(setup_did, setup_private_key_mb)
                 .map_err(|e| ProvisionError::SetupKeyMalformed(e.to_string()))?;
@@ -504,7 +504,7 @@ pub async fn provision_admin_rotation_via_didcomm(
             ProvisionSpecVersion::CURRENT,
         )
         .await?;
-        crate::provision_client::result::admin_rotation_response_to_reply(&seed, nonce, response)
+        crate::provision_client::result::admin_rotation_response_to_reply(&seed, &vp, response)
     }
     .await;
     session.shutdown().await;
@@ -615,7 +615,10 @@ pub async fn run_provision_flight(
                 DiagCheck::ProvisionIntegration,
                 DiagStatus::Failed(msg.clone()),
             ));
-            let hint = if msg.to_lowercase().contains("forbidden")
+            let fix = super::grant::provision_refusal_fix_suffix(&err, &setup_did, ask.holder);
+            let hint = if !fix.is_empty() {
+                format!("The VTA rejected the provisioning request for setup DID {setup_did}.{fix}")
+            } else if msg.to_lowercase().contains("forbidden")
                 || msg.contains("401")
                 || msg.contains("403")
             {

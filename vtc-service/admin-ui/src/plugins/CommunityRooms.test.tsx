@@ -9,6 +9,7 @@ import {
   COMMUNITY_ROOMS_REMOVE_TASK,
   COMMUNITY_ROOMS_UNARCHIVE_TASK,
   archivePreview,
+  isExpedited,
   lifecycleOutcome,
   roomStateLabel,
   COMMUNITY_ROOMS_GET_TASK,
@@ -17,6 +18,7 @@ import {
   COMMUNITY_ROOMS_MEMBERS_LIST_TASK,
   COMMUNITY_ROOMS_MEMBERS_REMOVE_TASK,
   COMMUNITY_ROOMS_UPDATE_TASK,
+  createRecordMembers,
   detailsUpdate,
   parseTags,
   refusalFix,
@@ -286,7 +288,7 @@ describe("Community rooms tab", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create room" }));
     expect(await screen.findByText("Created")).toBeTruthy();
     expect(sentPayloads(requests, COMMUNITY_ROOMS_CREATE_TASK)).toEqual([
-      { label: "Board pack", visibility: "attributed", reason: "the board's papers", recordMembers: ["kind", "inReplyTo", "writtenAt"] },
+      { label: "Board pack", visibility: "attributed", reason: "the board's papers", recordMembers: ["kind", "inReplyTo", "writtenAt", "memberProfile"] },
     ]);
     expect(stepUp.calls).toEqual([COMMUNITY_ROOMS_CREATE_TASK]);
   });
@@ -316,7 +318,7 @@ describe("Community rooms tab", () => {
         reason: "the board's papers",
         description: "Papers for the board's meetings.",
         tags: ["board", "finance"],
-        recordMembers: ["kind", "inReplyTo", "writtenAt"],
+        recordMembers: ["kind", "inReplyTo", "writtenAt", "memberProfile"],
       },
     ]);
   });
@@ -345,7 +347,7 @@ describe("Community rooms tab", () => {
         visibility: "attributed",
         reason: "the board talks here",
         signalDelay: "none",
-        recordMembers: ["kind", "inReplyTo", "writtenAt"],
+        recordMembers: ["kind", "inReplyTo", "writtenAt", "memberProfile"],
       },
     ]);
   });
@@ -364,6 +366,27 @@ describe("Community rooms tab", () => {
     expect(box.checked).toBe(true);
     expect(screen.getByText(/predates replies and reactions/)).toBeTruthy();
     fireEvent.click(box);
+    fireEvent.click(screen.getByRole("button", { name: "Create room" }));
+    expect(await screen.findByText("Created")).toBeTruthy();
+    // Names stay on, and still need `kind`.
+    expect(sentPayloads(requests, COMMUNITY_ROOMS_CREATE_TASK)).toEqual([
+      { label: "Board papers", visibility: "attributed", reason: "the board's papers", recordMembers: ["kind", "memberProfile"] },
+    ]);
+  });
+
+  it("creates a room with members' names on by default, and with neither choice sends no record members", async () => {
+    const requests = mockFetch([
+      ...NAME_BOOK_ROUTES,
+      taskRoute(COMMUNITY_ROOMS_LIST_TASK, { items: [] }),
+      taskRoute(COMMUNITY_ROOMS_CREATE_TASK, { room: communityRoom(), signalDelay: "randomised" }),
+    ]);
+    mount("/rooms/community?create=1");
+    fireEvent.change(await screen.findByLabelText(/^Label/), { target: { value: "Board papers" } });
+    fireEvent.change(screen.getByLabelText(/^Reason/), { target: { value: "the board's papers" } });
+    const names = screen.getByRole("checkbox", { name: /display names show/ }) as HTMLInputElement;
+    expect(names.checked).toBe(true);
+    fireEvent.click(names);
+    fireEvent.click(screen.getByRole("checkbox", { name: /reply to and react to/ }));
     fireEvent.click(screen.getByRole("button", { name: "Create room" }));
     expect(await screen.findByText("Created")).toBeTruthy();
     expect(sentPayloads(requests, COMMUNITY_ROOMS_CREATE_TASK)).toEqual([
@@ -712,7 +735,7 @@ describe("a community room's page", () => {
     ]);
     mount(page);
     expect(await screen.findByText("Replies and reactions")).toBeTruthy();
-    expect(screen.getByText("Off")).toBeTruthy();
+    expect(screen.getAllByText("Off")).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: /Edit details/ }));
     const form = screen.getByRole("region", { name: "Edit details" });
     fireEvent.change(within(form).getByLabelText(/^Reason/), { target: { value: "the board wants to reply" } });
@@ -726,6 +749,40 @@ describe("a community room's page", () => {
       roomId: ROOM,
       reason: "the board wants to reply",
       recordMembers: ["editedAt", "kind", "inReplyTo", "writtenAt"],
+    });
+  });
+
+  it("shows whether members' names show, and turns them off keeping kind for replies", async () => {
+    const requests = mockFetch([
+      ...NAME_BOOK_ROUTES,
+      taskRoute(COMMUNITY_ROOMS_GET_TASK, {
+        room: communityRoom(),
+        signalDelay: "randomised",
+        recordMembers: ["kind", "inReplyTo", "writtenAt", "memberProfile"],
+      }),
+      taskRoute(COMMUNITY_ROOMS_MEMBERS_LIST_TASK, { items: [] }),
+      taskRoute(COMMUNITY_ROOMS_UPDATE_TASK, {
+        room: communityRoom(),
+        changed: true,
+        roomProfile: "written",
+        signalDelay: "randomised",
+      }),
+    ]);
+    mount(page);
+    expect(await screen.findByText("Members’ names")).toBeTruthy();
+    expect(screen.getAllByText("On")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: /Edit details/ }));
+    const form = screen.getByRole("region", { name: "Edit details" });
+    fireEvent.change(within(form).getByLabelText(/^Reason/), { target: { value: "no names here" } });
+    const box = within(form).getByRole("checkbox", { name: /display names show/ }) as HTMLInputElement;
+    expect(box.checked).toBe(true);
+    fireEvent.click(box);
+    fireEvent.click(within(form).getByRole("button", { name: "Save details" }));
+    await waitFor(() => expect(sentPayloads(requests, COMMUNITY_ROOMS_UPDATE_TASK)).toHaveLength(1));
+    expect(sentPayloads(requests, COMMUNITY_ROOMS_UPDATE_TASK)[0]).toEqual({
+      roomId: ROOM,
+      reason: "no names here",
+      recordMembers: ["kind", "inReplyTo", "writtenAt"],
     });
   });
 
@@ -821,6 +878,34 @@ describe("community-rooms-api", () => {
       reason: "r",
       recordMembers: chat,
     });
+    // Members' names add `memberProfile` and `kind`; `kind` stays while the other choice needs it.
+    expect(detailsUpdate(room, { ...form, memberNames: true }, "randomised", chat)).toEqual({
+      roomId: ROOM,
+      reason: "r",
+      recordMembers: [...chat, "memberProfile"],
+    });
+    expect(detailsUpdate(room, { ...form, memberNames: true }, "randomised", [])).toEqual({
+      roomId: ROOM,
+      reason: "r",
+      recordMembers: ["kind", "memberProfile"],
+    });
+    expect(detailsUpdate(room, { ...form, memberNames: false }, "randomised", chat)).toBeNull();
+    expect(
+      detailsUpdate(room, { ...form, repliesAndReactions: false }, "randomised", [...chat, "memberProfile"]),
+    ).toEqual({ roomId: ROOM, reason: "r", recordMembers: ["kind", "memberProfile"] });
+    expect(
+      detailsUpdate(
+        room,
+        { ...form, repliesAndReactions: false, memberNames: false },
+        "randomised",
+        [...chat, "memberProfile"],
+      ),
+    ).toEqual({ roomId: ROOM, reason: "r", removeRecordMembers: true });
+    expect(
+      detailsUpdate(room, { ...form, repliesAndReactions: false, memberNames: true }, "randomised", chat),
+    ).toEqual({ roomId: ROOM, reason: "r", recordMembers: ["kind", "memberProfile"] });
+    expect(createRecordMembers(true, true)).toEqual([...chat, "memberProfile"]);
+    expect(createRecordMembers(false, false)).toBeUndefined();
     expect(detailsUpdate(room, { ...form, description: "  " })).toEqual({
       roomId: ROOM,
       reason: "r",
@@ -1029,6 +1114,29 @@ describe("a room's owner lifecycle", () => {
     for (const name of [/Edit details/, /Add a member/, /^Remove$/, /Archive/, /Unarchive/, /Cancel removal/]) {
       expect(screen.queryByRole("button", { name })).toBeNull();
     }
+  });
+
+  it("tells an expedited removal from one at or after the community's minimum (VTI-APV-025)", () => {
+    const settings = { minimumGraceDays: 7, defaultGraceDays: 30 };
+    expect(isExpedited(null, settings)).toBe(false);
+    expect(isExpedited(7, settings)).toBe(false);
+    expect(isExpedited(0, settings)).toBe(true);
+    expect(isExpedited(0, { minimumGraceDays: 0, defaultGraceDays: 0 })).toBe(false);
+    // A scheduled removal keeps the minimum from its first request.
+    const now = Date.parse("2026-12-10T00:00:00Z");
+    const removal = { minimumPurgeAt: "2026-12-12T00:00:00Z" };
+    expect(isExpedited(1, settings, removal, now)).toBe(true);
+    expect(isExpedited(2, settings, removal, now)).toBe(false);
+    expect(isExpedited(1, undefined)).toBe(false);
+    // While a lowering is pending the stored default may sit below the minimum in force:
+    // a removal naming none is given the minimum, never an expedited removal.
+    expect(isExpedited(null, { minimumGraceDays: 7, defaultGraceDays: 2 })).toBe(false);
+    expect(
+      refusalFix({
+        code: "vtc/rooms/community/remove:graceBelowMinimum",
+        details: { minimumGraceDays: 7, minimumPurgeAt: "2026-12-17T00:00:00Z" },
+      }),
+    ).toMatch(/minimum delay before a purge is 7 day\(s\), so not before 2026-12-17/);
   });
 
   it("names the fix for a change the room's state does not allow", () => {

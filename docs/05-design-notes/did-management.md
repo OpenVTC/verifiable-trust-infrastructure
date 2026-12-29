@@ -101,7 +101,7 @@ Each is now one rule, in one place:
 |---|---|---|
 | A DID in a context the caller cannot reach (get, update, rotate, realign, delete) | webvh: Forbidden; webs: NotFound | NotFound — existence is not disclosed |
 | A list filtered to a context the caller cannot reach | webvh: empty; webs: Forbidden | An empty page (the registry's list rule) |
-| May this DID be its context's DID? | webs create: class and node-identity checks; webvh create and `update-did`: none | One guard (`operations/dids/primary.rs`) for every create, provisioning and `update-did/1.2`, which also refuses a DID the VTA does not hold (`notHeld`) |
+| May this DID be its context's DID? | webs create: class and node-identity checks; webvh create and `update-did`: none | One guard (`operations/dids/primary.rs`) for every create, provisioning, `update-did/1.2` and a `did` sent through `contexts/update`, which also refuses a DID the VTA does not hold (`notHeld`) |
 | Deleting a context | webvh DIDs deleted with host clean-up; webs rows purged locally, host slots left; the preview counted webvh only | Every engine's DIDs, through `delete_for_context`, counted in the preview |
 | Host reconcile, retire-orphan, server remove | Compared the host against webvh records only — a webs slot looked like an orphan | Every engine's records |
 | Deleting a context's DID | webvh refused; webs did not | Both refuse |
@@ -112,6 +112,14 @@ Each is now one rule, in one place:
   `vta/webs/dids/create/0.2` to false. Those are wire semantics; changing either
   needs a new create version. The guard above makes the difference safe — a
   default can no longer replace a node's own identity — but not uniform.
+  Setting or replacing a primary DID is an administrator's act (VTI-CTX-028),
+  so a caller without the administrator role — an initiator minting with
+  `key-mint`, or a context's creator under `context-create` — must send
+  `setPrimary: false` to a webvh create (`--no-primary` in `pnm`), and is
+  refused `setPrimary: true` on either method
+  (`primary::require_primary_authority`, audited as
+  `context.primary_did_denied`). A creator names its context only with a
+  `did:key`, through `vta/contexts/update-did`.
 - **Deactivate versus delete.** A webvh delete removes the DID; a webs delete
   deactivates the AID and keeps the record. That follows the methods
   (a KEL can be ended, a webvh log can be deactivated too). Whether webvh should

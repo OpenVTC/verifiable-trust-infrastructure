@@ -174,6 +174,61 @@ describe("Elections", () => {
     expect(screen.getByText("4")).toBeTruthy();
   });
 
+  it("flags an election whose ballot box needs an administrator in the list (VTI-VOT-051)", async () => {
+    mockFetch([
+      taskRoute("https://trusttasks.org/spec/trust-task-discovery/0.3", {
+        supportedTypes: [ELECTIONS_LIST_TASK],
+      }),
+      taskRoute(ELECTIONS_LIST_TASK, {
+        elections: [
+          {
+            electionId: "agm-2027",
+            title: "Annual meeting",
+            state: "voting",
+            votingOpensAt: manifest.votingOpensAt,
+            votingClosesAt: manifest.votingClosesAt,
+            binding: false,
+            ticketHeld: false,
+            ballotBoxAttention: "unreachable",
+          },
+        ],
+      }),
+    ]);
+    renderWithProviders(<Elections />, { route: "/elections", path: "/elections/*" });
+    expect(await screen.findByText("The ballot box has not answered for a day")).toBeTruthy();
+  });
+
+  it("shows whether the ballot box is answering, and what to do when it is not (VTI-VOT-051)", async () => {
+    mockFetch(
+      routes([
+        taskRoute(
+          ELECTIONS_SHOW_TASK,
+          shown("voting", {
+            ballotBox: {
+              lastAnsweredAt: "2026-11-08T06:00:02Z",
+              failingSince: "2026-11-08T12:00:00Z",
+              failures: 12,
+              lastError: "no answer within 30s",
+              attention: { reason: "electionUnknown", since: "2026-11-09T00:00:00Z" },
+            },
+          }),
+        ),
+      ]),
+    );
+    renderWithProviders(<Elections />, { route: "/elections/agm-2027", path: "/elections/*" });
+    expect(await screen.findByText("The ballot box no longer holds this election")).toBeTruthy();
+    expect(screen.getByText(/Restore the voting service's journal/)).toBeTruthy();
+    expect(screen.getByText(/12 requests unanswered/)).toBeTruthy();
+    expect(screen.getByText("no answer within 30s")).toBeTruthy();
+  });
+
+  it("shows no ballot-box card when the answer carries none", async () => {
+    mockFetch(routes([taskRoute(ELECTIONS_SHOW_TASK, shown("voting"))]));
+    renderWithProviders(<Elections />, { route: "/elections/agm-2027", path: "/elections/*" });
+    expect(await screen.findByText("What members are told")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Ballot box" })).toBeNull();
+  });
+
   it("tells members when written answers are released, and warns below 10 (VTI-VOT-090)", async () => {
     mockFetch(
       routes([taskRoute(ELECTIONS_SHOW_TASK, shown("voting", { manifest: { ...manifest, textReleaseThreshold: 3 } }))]),

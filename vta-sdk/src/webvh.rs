@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Operator-visible metadata for a registered webvh hosting server.
@@ -16,9 +15,13 @@ pub struct WebvhServerRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(alias = "created_at")]
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub created_at: std::time::SystemTime,
     #[serde(alias = "updated_at")]
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub updated_at: std::time::SystemTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,9 +53,13 @@ pub struct WebvhDidRecord {
     #[serde(default = "default_next_fragment_id", alias = "next_fragment_id")]
     pub next_fragment_id: u32,
     #[serde(alias = "created_at")]
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub created_at: std::time::SystemTime,
     #[serde(alias = "updated_at")]
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub updated_at: std::time::SystemTime,
 }
 
 fn default_next_fragment_id() -> u32 {
@@ -69,7 +76,7 @@ mod tests {
     /// system itself enforces this — pin the invariant.
     #[test]
     fn server_record_round_trips_without_token_fields() {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let r = WebvhServerRecord {
             id: "prod".into(),
             did: "did:web:daemon.example".into(),
@@ -158,8 +165,8 @@ mod tests {
             log_entry_count: 3,
             pre_rotation_count: 2,
             next_fragment_id: 5,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: affinidi_time::now(),
+            updated_at: affinidi_time::now(),
         };
         let json = serde_json::to_string(&r).unwrap();
         let restored: WebvhDidRecord = serde_json::from_str(&json).unwrap();

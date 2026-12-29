@@ -242,7 +242,7 @@ At least one service must be enabled. These can also be disabled at compile time
 | `refresh_token_expiry` | `VTA_AUTH_REFRESH_EXPIRY` | `86400` | Refresh token lifetime in seconds |
 | `challenge_ttl` | `VTA_AUTH_CHALLENGE_TTL` | `300` | Auth challenge TTL in seconds |
 | `session_cleanup_interval` | `VTA_AUTH_SESSION_CLEANUP_INTERVAL` | `600` | Expired session cleanup interval in seconds |
-| `jwt_signing_key` | `VTA_AUTH_JWT_SIGNING_KEY` | — | Base64url-encoded 32-byte Ed25519 private key for JWT signing |
+| `jwt_signing_key` | `VTA_AUTH_JWT_SIGNING_KEY` | — | Base64url-encoded 32-byte session secret; the HS384 access-token key is derived from it |
 
 ### `[secrets]`
 

@@ -1,0 +1,9 @@
+{
+  "id": "4eHh4eHh4eHh4eHh4eHh4Q",
+  "rawId": "4eHh4eHh4eHh4eHh4eHh4Q",
+  "response": {
+    "attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVhxVduyfkyGrjhV4Fi0rr9tv9CeKc5GRQxGYYQgM1-gP3RFAAAAAAAAAAAAAAAAAAAAAAAAAAAAEOHh4eHh4eHh4eHh4eHh4eGkAQEDJyAGIVgg_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
+    "clientDataJSON": "eyJjaGFsbGVuZ2UiOiJUOUN3ellSTllFd1RRWFU5WVY3LWd5SHAyX3FCQzR5YmFsQkQ1R0NZYTFvIiwiY3Jvc3NPcmlnaW4iOmZhbHNlLCJvcmlnaW4iOiJodHRwczovL3Z0Yy5leGFtcGxlLmNvbSIsInR5cGUiOiJ3ZWJhdXRobi5jcmVhdGUifQ"
+  },
+  "type": "public-key"
+}

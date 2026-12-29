@@ -2,6 +2,350 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.71.0...vta-support-v0.72.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
+## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.70.0...vta-support-v0.71.0) — 2026-12-27
+
+
+### Added
+
+- **acl**: A removal that is not a revocation suspends under removed, never revoked (VTI-ACL-078) ([#3529](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3529))
+
+* build(vti-specs-core): pin acl/show 0.6, acl/list 0.7, acl/revoke 0.5 and acl/suspended/list 0.2
+
+  The AclEntry 0.6 versions (trustoverip/dtgwg-trust-tasks-tf#1685), fetched
+  from the published registry with `trust-tasks update` for these slugs only,
+  beside the versions already pinned. AclEntry 0.6 adds the suspension causes
+  `removed` and `authorityRemoved` (acl/_shared/0.6 CONVENTIONS §15 item 8).
+  The registry marks the older acl/list, acl/revoke, acl/show,
+  acl/suspended/list and acl/swap-key bundles superseded; those bundles are
+  refreshed in place.
+
+  acl/swap-key/0.4 is not pinned: it extends 0.3, which this VTA does not
+  serve (a single-use, audience-bound object or string `linkProof`, the
+  `claimLapsed` refusal), and serving it would claim those.
+
+
+
+## [0.70.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.69.0...vta-support-v0.70.0) — 2026-12-26
+
+
+### Added
+
+- **acl**: A context's creator record is a dependant of its creating entry (VTI-CTX-029, VTI-ACL-074 – 079) ([#3518](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3518))
+
+A context created under `context-create` now records its creator by entry
+  id, in the ACL keyspace (`acl-ctx-creator:<context>`, `vti_common::acl::
+  CreatorRecord`), bound to the context's base path. Kept beside the entries,
+  it is transferred or suspended in the same batch that removes its creator
+  (VTI-ACL-075), with its departure event (VTI-ACL-079).
+
+  - The creator check (`is_provisioner_of`) asks for the caller's stored entry
+    by entry id, an unsuspended record bound to the context as stored, and a
+    standing entry that still holds `context-create`. A rotation keeps the
+    creator; a re-enrolled subject is not it; a departed creator is the creator
+    of nothing even before its record is rewritten.
+  - A departure lists the record as a `creatorRecord` dependant, transfers it
+    to an adopter whose act scope covers the context's parent
+    (`could_adopt_creator_record`), and suspends it otherwise.
+  - `acl/suspended/list/0.1` discloses a suspended record to administrators
+    covering the context; `acl/suspended/re-establish/0.1` re-establishes it;
+    the sweep withdraws it after the review period.
+  - Creation claims the context row, then writes the record bound to the
+    creator's row as read; deletion removes the record, then the context. A
+    gap between the two writes leaves a context with no creator, never a
+    creator who should not be one.
+  - Legacy `ctx_provisioner:` rows (creator by DID) are migrated at boot:
+    bound to the entry under that DID only where it existed before the
+    context, recorded suspended otherwise. Until migrated they confer nothing.
+    `store_new_provisioned_context` and `context_provisioner` are deprecated.
+
+
+
+### Fixed
+
+- **vta-service**: Refuse a non-admin's primary-DID change and a key copied across contexts ([#3485](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3485))
+
+Two holes in DID creation, both found reviewing #3476.
+
+  A context's primary DID is set only by an administrator (VTI-CTX-028).
+  `webvh/dids/create` defaulted `setPrimary` to true and checked only the
+  node-identity case, so any `key-mint` holder could repoint the primary DID of
+  any context it reached; `did:webs` create honoured an explicit `setPrimary`
+  the same way. Both now call `require_primary_authority` (administrator within
+  act scope) before anything is minted; a refusal is audited as
+  `context.primary_did_denied` with `security_alert` and names the fix
+  (`--no-primary`, then `pnm contexts update-did`). The creator's `did:key`
+  path through `vta/contexts/update-did` is unchanged.
+
+  A key is recorded again only in its own context (custody rule 9,
+  `check_key_of_context` / `require_key_of_context`). A caller-named
+  `signingKeyId` / `kaKeyId` must belong to the target context and, if derived,
+  lie on a path that context owns (the deepest base strictly above it); it is
+  also held to the entry's `allowed_keys` (`require_key_nameable`). Release and
+  export (`release_key_secret`) apply the same owner test to every derived
+  record, closing a child's key copied into its parent, which rule 6 passed.
+  The owner test reads contexts through a strict listing that refuses, audited,
+  when any context row is unreadable; a release lists contexts once.
+
+
+
+## [0.69.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.68.0...vta-support-v0.69.0) — 2026-12-23
+
+
+## [0.68.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.67.0...vta-support-v0.68.0) — 2026-12-20
+
+
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.65.0...vta-support-v0.67.0) — 2026-12-18
+
+
+## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.64.0...vta-support-v0.65.0) — 2026-12-17
+
+
+### Added
+
+- **vta-service**: Provision-integration mints key-role templates at level 2 ([#3378](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3378))
+
+provision-integration accepts a schemaVersion 3 key-role template and
+  mints a level-2 did:webvh integration through the VTA's own key-role
+  creation (preview, claim, publish, commit). Authority is unchanged: an
+  admin of the target context.
+
+  The operator's out-of-band context grant stands as the step-up (decision
+  D5, VTI-KEY-180 SHOULD) only when the caller is the holder the signed
+  request names: a ProvisioningGrant made by ProvisioningGrant::for_holder,
+  constructible only in provision-integration. A relayed request, by a
+  super-admin or a context admin, is refused before anything is minted, as
+  is a key-role template through the offline `vta bootstrap
+  provision-integration`.
+
+  The creation is recorded (dids_plans, provision:<holder>\0<nonce>) before
+  its claim, so a resubmission of the same signed request resumes it -
+  claims, re-publishes, commits or returns the committed identity - and
+  never mints twice (R2.1). The record goes when the bundle is sealed; a
+  spent nonce is refused before the mint. A failure between commit and
+  seal is audited.
+
+  The bundle is a new additive SealedPayloadV1 variant,
+  template_bootstrap_key_roles, carrying only the operational and
+  messaging keys (ML-KEM-1024 when the template has one), sealed at the
+  version the request names. It never carries an attestation key, the
+  update key or its successor (VTI-VTA-033, VTI-KEY-110/111/115); the
+  producer and both openers check it (check_deliverable), and the bootstrap
+  printers run the check before printing. The readback checks the published
+  publicKeyMultibase against the key. The vta-sdk opener and the VTC setup
+  accept it; the VTC default template is not switched. Level-1 templates
+  are untouched.
+
+
+
+## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.62.0...vta-support-v0.64.0) — 2026-12-16
+
+
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.61.0...vta-support-v0.62.0) — 2026-12-15
+
+
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.60.0...vta-support-v0.61.0) — 2026-12-14
+
+
+### Changed
+
+- Affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common ([#3282](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3282))
+
+* refactor!: affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common
+
+  Moves the did:webs stack to affinidi-did-webs 0.17 (affinidi-keri 0.11,
+  did-scid 0.8, affinidi-did-resolver-cache-sdk 0.11.1) and affinidi-vc 0.4,
+  and removes chrono from vta-sdk and vti-common, so a consumer of those two
+  (webvh-service, trust-registry) no longer needs the RUSTSEC-2026-0543 ignore
+  on VTI's account. Time is std `SystemTime` / `Duration` and the first-party
+  `affinidi-time` crate.
+
+  affinidi-tdk stays at 0.55: 0.56 changes only the optional did-webs / did-scid
+  dependencies VTI does not enable, and test-mediator 0.62 (a dev-dependency)
+  needs ^0.55, so 0.56 would put two affinidi-tdk copies in the graph. VTI takes
+  did-webs 0.17 directly; every crate above resolves to one copy, with no new
+  cargo-deny skip. deploy/nitro/enclave-proxy moves with it.
+
+  Wire formats are unchanged:
+  - Trust Task `issuedAt` / `expiresAt` and every `_secs` stamp keep whole
+    seconds with `Z`; serde timestamps keep chrono's form (`Z`, 0/3/6/9
+    fractional digits).
+  - Audit chain digests, checkpoint signatures, audit storage keys and the
+    audit-log `recordedAt` keep chrono's `to_rfc3339` form (`+00:00`), so
+    existing chains and checkpoints verify unchanged.
+  - Response bodies built with `json!` (chunked backup and HCP transfer,
+    room blob targets, website uploads, the MCP bridge's `retryAfter`) write
+    RFC 3339, never `SystemTime`'s own serde form.
+  - Expiry, freshness and window checks compare instants and refuse on
+    overflow (fail closed): card and statement windows, auth retry windows,
+    provisioning credential and request validity, the acceptance window,
+    presigned-URL reuse, idempotency grace.
+
+  Behaviour changes:
+  - Timestamps are parsed as strict RFC 3339: chrono's lenient forms (a space
+    for `T`) are refused. An HTTP-date `Retry-After` is read by a std parser
+    (IMF-fixdate and `+hhmm` offsets; RFC 850 and asctime forms are refused).
+  - A timestamp past year 9999 cannot be written: where a request states one,
+    it is refused (`BadIssuedAt`, `Validation`) instead of formatted as
+    `+10000-…`.
+  - `VtaError::Unavailable` / `RateLimited` and `TaskConsentError::Expired`
+    display their instant as RFC 3339 instead of chrono's `… UTC` form.
+  - provision/integration refuses a `vcValiditySeconds` that is not positive
+    rather than issuing an already-expired credential, and the VTA's
+    `--vc-validity-hours` refuses one that is not positive and finite.
+
+  Breaking API changes (vta-sdk, vti-common and the crates on them):
+  - Every `chrono::DateTime<Utc>` in a public type, field or signature is
+    `std::time::SystemTime`; every `chrono::Duration` is `std::time::Duration`.
+    This includes the SDK's wire and client types, `VtaError::Unavailable` /
+    `RateLimited` (`retry_after`), `TaskConsentError::Expired`,
+    `vetting::card::{MAX_CARD_VALIDITY, CLOCK_SKEW}`,
+    `vetting::max_statement_age` / `parse_iso8601_duration`,
+    `provision_integration::{DEFAULT_VALIDITY, VtaAuthorizationParams::with_validity}`,
+    `ProvisionRequestBuilder::validity`, `BootstrapRequest::sign`,
+    `verify_template_bootstrap`, vti-common's `trust_task::ACCEPTANCE_WINDOW`,
+    `AcceptanceWindow { max_age, clock_skew, expiry_horizon }`,
+    `acceptance::retain_until`, `IdempotencyStore::claim_retained`'s grace,
+    `blob_store` presigned requests, the telemetry filter and the backup
+    bundle records.
+  - `vta_sdk::tt_time`: `to_chrono`, `to_naive_date` and `to_rfc3339_date` are
+    gone; `to_timestamp` / `stamp` take `impl Into<SystemTime>`; new
+    `rfc3339_secs`, `stamp_secs`, `now_rfc3339_secs`, `rfc3339_offset`,
+    `now_rfc3339_offset`, `truncate_to_seconds` and `parse_http_date`.
+  - `vti_common::backup_transfer::sweeper::RETENTION_DURATION_HOURS` is `u64`.
+  - vta-sdk's `vetting` feature still pulls chrono through dtg-credentials 0.18,
+    whose API is chrono's; it is used only at that boundary. vti-common's
+    `policy` (regorus) and `blob-s3` / `blob-gcs` (object_store) features pull it
+    through those crates.
+  - vta-audit, vti-trust-task-server, vti-oob-server, vta-test-support and
+    vta-webvh drop chrono too. The other crates keep it internally and convert
+    at the SDK boundary.
+
+
+
+## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.59.0...vta-support-v0.60.0) — 2026-12-13
+
+
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.58.0...vta-support-v0.59.0) — 2026-12-12
+
+
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.57.0...vta-support-v0.58.0) — 2026-12-08
+
+
+## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.56.0...vta-support-v0.57.0) — 2026-12-06
+
+
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.55.0...vta-support-v0.56.0) — 2026-12-06
+
+
+### Added
+
+- **vta**: Move a hardened VTA's store to hidden keys at boot ([#3076](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3076))
+
+* feat(vti-common): switch a store to hidden keys and migrate rows into the hidden form
+
+- **vta-keyspaces**: Declare every VTA keyspace's key layout and attach it at store open ([#3068](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3068))
+
+* feat(vti-common): attach declared key layouts by keyspace name
+
+
+
+### Changed
+
+- **vta**: The offline CLI, setup and the hardened boot seal the store ([#3088](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3088))
+
+Third step of "only the store holds the storage key" (post-quantum-vta
+  design note §5.8.2): every non-TEE path that held the key to wrap keyspace
+  handles now gives it to the store once and opens handles from it.
+
+  - `vta_support::store_format::seal(store, key)`: read the store in its
+    on-disk form, then seal it — what an offline command does before it
+    opens a keyspace. `vta_keyspaces::UNENCRYPTED` names the keyspaces a
+    sealed store leaves bare (`bootstrap`).
+  - `CliStore` seals its store and keeps no copy of the key: `from_store`
+    seals (and returns a `Result`), `enc_key()` and the wrapping `keyspace()`
+    are gone (`Deref` gives the store's own), and the zeroize-on-drop moves
+    with the key into the store.
+  - `server::build_app_state` loses its key parameter: the store comes in
+    sealed (`run_with`, `CliStore`) or plain (tests).
+  - `hardened_bootstrap::load_boot_secrets` seals after the boot migration;
+    `vta hardened rotate-jwt`, the seal check and `vta auth sign-challenge`,
+    `vta setup` (and its admin and staff seeding), and seal/unseal all seal
+    through `store_format::seal`.
+
+  Setup's admin and staff seeding opened a fresh store without reading its
+  format, so on a hidden store they wrote their ACL and context rows under
+  clear keys, left for the next boot's migration to move. Sealing through
+  `store_format::seal` reads the format first, so they are written hidden.
+
+- **vta**: Backup, restore and AppState stop carrying the storage key ([#3087](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3087))
+
+Second step of "only the store holds the storage key" (post-quantum-vta
+  design note §5.8.2).
+
+  - `vta_backup::BackupTarget` loses `storage_key`: a target's store is
+    sealed under the deployment's key, so its handles come out encrypted and
+    the key never passes through the crate. A restore applied at boot seals
+    the store first (`restore::apply_pending_restore`); the embedded VTA
+    seals right after its boot preparation, so an export cannot race the
+    server thread.
+  - `AppState.storage_encryption_key` and `VtaState.storage_encryption_key`
+    are removed; `BackupAccess` reads the environment off the store.
+  - Keys derived from the storage key come from the store for one named
+    purpose (`Store::derived_key(KeyPurpose::…)`): the persona correlation
+    key and the TEE integrity-manifest MAC key, each derived exactly as
+    before, so existing indexes and manifests verify unchanged.
+  - `Store::unsealed_keyspace` is the one way to reach rows whatever key wrote
+    them, for store maintenance only: a restore's wipe, and its reconcile of
+    `internal_keys` rows a previous key sealed.
+
+
+
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.54.0...vta-support-v0.55.0) — 2026-12-05
+
+
+## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.53.0...vta-support-v0.54.0) — 2026-12-04
+
+
+## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.52.0...vta-support-v0.53.0) — 2026-12-03
+
+
+## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.51.0...vta-support-v0.52.0) — 2026-12-02
+
+
+## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.50.0...vta-support-v0.51.0) — 2026-12-02
+
+
+## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.49.0...vta-support-v0.50.0) — 2026-12-01
+
+
+## [0.49.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.48.0...vta-support-v0.49.0) — 2026-12-01
+
+
+### Added
+
+- **vta**: Move a VTA — in-process export from an embedded VTA, and a move import ([#2901](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2901))
+
+* feat(vta): move a VTA — in-process export from an embedded VTA, and a move import
+
+  - EmbeddedVta::export_backup: the host application exports the running
+    embedded VTA in-process (no transport, so the hop-by-hop refusal does not
+    apply; the host is its operator, as the vta binary's offline commands).
+  - A move import: finalize-import ext["org.openvtc"].move (implies
+    replaceIdentity). The source is retired and this VTA holds the same keys,
+    so hosted-DID registrations stay attached instead of being detached as a
+    disaster-recovery copy's are. StageMeta and RestoreProvenance record
+    moved. vta-sdk IdentityChange {Keep, Replace, Move} with
+    backup_import_with_identity / backup_finalize_import_with_identity (the
+    bool methods delegate). pnm backup import --move.
+
+
+
 ## [0.48.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.47.0...vta-support-v0.48.0) — 2026-11-28
 
 

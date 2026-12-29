@@ -72,6 +72,38 @@ pub struct ClientIdentity {
     /// decides what its keys are called and no amount of string manipulation
     /// can guess it.
     pub verification_method: Option<String>,
+    /// The producer's ML-DSA-65 key, when it signs post-quantum as well: every
+    /// document it sends then carries a proof set of its classical proof and
+    /// an `mldsa65-jcs-2024` one ([`HolderKey::with_ml_dsa_65`]), which a `pq`
+    /// VTA requires of a request that changes a posture or creates an identity
+    /// (`vta/dids/_shared/0.5` §21.5). Its method must be a key of
+    /// `client_did`, so a `did:key` producer has none; a
+    /// [`crate::did_peer::mint_pq_client_peer`] identity does.
+    ///
+    /// [`HolderKey::with_ml_dsa_65`]: crate::trust_task_sign::HolderKey::with_ml_dsa_65
+    pub ml_dsa_65: Option<MlDsa65SigningKey>,
+}
+
+/// An ML-DSA-65 signing key a [`ClientIdentity`] signs with beside its
+/// classical key: the verification method it is listed under and its 32-byte
+/// seed, multibase-encoded.
+#[derive(Clone)]
+pub struct MlDsa65SigningKey {
+    /// The DID URL the key is listed under, e.g. `did:peer:2…#key-3`.
+    pub verification_method: String,
+    /// The key's 32-byte seed, multibase-encoded; zeroized on drop.
+    pub seed_multibase: crate::secret_string::SecretString,
+}
+
+/// Written by hand so the seed never reaches a log (the field redacts
+/// itself too; this keeps the shape the workspace's other key types print).
+impl std::fmt::Debug for MlDsa65SigningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MlDsa65SigningKey")
+            .field("verification_method", &self.verification_method)
+            .field("seed_multibase", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Written by hand so the private key never reaches a log: a derived `Debug` would print it.
@@ -82,6 +114,7 @@ impl std::fmt::Debug for ClientIdentity {
             .field("private_key_multibase", &"<redacted>")
             .field("vta_did", &self.vta_did)
             .field("verification_method", &self.verification_method)
+            .field("ml_dsa_65", &self.ml_dsa_65)
             .finish()
     }
 }
@@ -98,6 +131,7 @@ impl ClientIdentity {
             private_key_multibase: private_key_multibase.into(),
             vta_did: vta_did.into(),
             verification_method: None,
+            ml_dsa_65: None,
         }
     }
 
@@ -108,13 +142,36 @@ impl ClientIdentity {
     pub fn holder_key(
         &self,
     ) -> Result<crate::trust_task_sign::HolderKey, crate::trust_task_sign::TrustTaskSignError> {
-        match &self.verification_method {
-            Some(vm) => crate::trust_task_sign::HolderKey::new(vm, &self.private_key_multibase),
+        let key = match &self.verification_method {
+            Some(vm) => crate::trust_task_sign::HolderKey::new(vm, &self.private_key_multibase)?,
             None => crate::trust_task_sign::HolderKey::from_did_key(
                 &self.client_did,
                 &self.private_key_multibase,
-            ),
+            )?,
+        };
+        match &self.ml_dsa_65 {
+            Some(pq) => key.with_ml_dsa_65(&pq.verification_method, pq.seed_multibase.expose()),
+            None => Ok(key),
         }
+    }
+
+    /// A producer whose DID document is a [`DidSecretsBundle`]'s: its Trust
+    /// Task signing key names its own method, and — for a `did:peer:2`
+    /// client ([`crate::did_peer::mint_pq_client_peer`]) — its ML-DSA-65 key
+    /// joins every proof as a proof set. A hosted DID's ML-DSA key is not
+    /// attached. `None` when the
+    /// bundle holds no Ed25519 signing key, or is a client `did:peer:2` with an
+    /// ML-DSA-87 key (ML-DSA-65 only here; use
+    /// [`pq_client_holder_key`](crate::did_peer::pq_client_holder_key)).
+    ///
+    /// [`DidSecretsBundle`]: crate::did_secrets::DidSecretsBundle
+    #[cfg(feature = "session")]
+    #[must_use]
+    pub fn from_bundle(
+        bundle: &crate::did_secrets::DidSecretsBundle,
+        vta_did: &str,
+    ) -> Option<Self> {
+        bundle_identity(bundle, vta_did)
     }
 }
 
@@ -238,6 +295,25 @@ impl std::fmt::Display for SurfaceTransport {
     }
 }
 
+/// How tightly a reply is bound to the request it answers
+/// ([`VtaClient::check_reply_answers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyBinding {
+    /// `threadId`, a type that answers the request or a next step, and a
+    /// `recipient` that is this client when one is named.
+    Loose,
+    /// [`Self::Loose`], with a `recipient` required and no next step.
+    Bound,
+    /// [`Self::Bound`], with a proof and `issuedAt` required.
+    Strict,
+}
+
+/// The `type` prefix of the framework's refusal document, at any version.
+/// The `vta/contexts/secrets` family's Type URI, before its version.
+const CONTEXTS_SECRETS_FAMILY: &str = "https://trusttasks.org/spec/vta/contexts/secrets/";
+
+const TRUST_TASK_ERROR_TYPE_PREFIX: &str = "https://trusttasks.org/spec/trust-task-error/";
+
 /// HTTP/DIDComm client for the VTA service API.
 ///
 /// **Requires the `client` feature.** Without it the struct and all
@@ -282,6 +358,7 @@ pub struct VtaClient {
     pub(super) receive_leg: std::sync::Arc<ReceiveLeg>,
     /// The room profiles' `recordMembers` this client resolved, per room epoch — see
     /// [`VtaClient::room_record_members`]. Shared by clones.
+    #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
     pub(super) record_members: std::sync::Arc<rooms_records::RecordMembersCache>,
 }
 
@@ -406,7 +483,9 @@ pub use crate::did_templates::{
 // callers can continue to use `vta_sdk::client::*` without reaching
 // into the submodule path.
 mod types;
-pub use dids::DidListFilter;
+pub use dids::{
+    DidListFilter, DidListing, PostureRequest, UNREADABLE_DIDS_EXT, UnreadableDid, UpgradeRequest,
+};
 pub use types::*;
 
 // ── Per-domain impl blocks ─────────────────────────────────────────
@@ -425,6 +504,7 @@ mod credentials;
 mod did_templates;
 mod dids;
 mod keys;
+pub use keys::KEYS_LIST_MAX_LIMIT;
 // Consumed from `vta-service`'s dev-dependency, which enables the feature the
 // ordinary way. `cargo -p vta-sdk --features test-loopback` does *not* rebuild
 // this crate — the workspace patches `vta-sdk` onto itself, so the `-p` node
@@ -432,11 +512,22 @@ mod keys;
 // census lives downstream rather than in this crate's own tests.
 mod app_state;
 mod external;
-pub use external::presign_split_at;
+pub use external::{IssueAnswer, IssueSeal, presign_split_at};
 #[cfg(feature = "sealed-transfer")]
-pub use external::{open_external_credential, seal_external_secret};
+pub use external::{
+    IssueSealingKey, IssuedPart, open_external_credential, open_external_credential_either,
+    open_external_credential_pq, open_external_credential_v3, seal_external_secret,
+};
 mod calendar;
 mod collection;
+mod findtime;
+#[cfg(feature = "specs-hcp")]
+mod hcp;
+#[cfg(feature = "specs-hcp")]
+pub use hcp::HoldPolicy;
+pub mod detached;
+#[cfg(feature = "specs-hcp")]
+mod hcp_transfer;
 #[cfg(feature = "test-loopback")]
 pub mod loopback;
 mod memory;
@@ -444,26 +535,36 @@ mod notifications;
 mod pcs;
 mod persona;
 mod policy;
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 mod rooms;
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 mod rooms_records;
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 mod rooms_watch;
 mod webs;
 mod witness;
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 pub use rooms::{
     RoomAction, RoomLabelEdit, RoomRecordRetention, RoomRegistration, RoomRetentionPolicy,
     RoomSignalDelay, RoomVisibility, is_community_type, is_offer_type, room_label_payload,
     room_read_marker_payload, unsigned_community_request, unsigned_room_request,
 };
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 pub use rooms_records::{
     MEMBER_PROFILE_KIND, RECORD_BODY_MEMBERS, RECORD_FILE_MEMBERS, RECORD_KIND_VALUES,
     ROOM_READ_MAX_KEYS, RoomBrowse, RoomListOrder, check_record_members, record_members_permitted,
     record_members_used, unsigned_room_request_v0_11,
 };
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 pub use rooms_watch::{
     LIVE_NOT_PERMITTED, LIVE_RENEW_EVERY, ROOM_WATCH_MAX_ROOMS, RoomWatch, room_changed_signal,
     room_read_marker_moved, unsigned_room_request_v0_12,
 };
 pub use webs::webs_refusal_fix;
+#[cfg(feature = "sealed-transfer")]
+mod context_secrets;
+#[cfg(feature = "sealed-transfer")]
+pub use context_secrets::{ContextSecretsRelease, ReleasedKey, ReleasedKeyState};
 mod secrets;
 mod vault;
 mod vta_management;
@@ -506,7 +607,7 @@ impl VtaClient {
             let url = resp.url().to_string();
             let text = resp.text().await?;
             // For 409 Conflict, preserve the full JSON body so callers can
-            // extract structured details (e.g. EnableDidcommConflictBody).
+            // extract structured details (e.g. the active `mediator_did`).
             // Other error codes only need the `error` field string.
             if status == reqwest::StatusCode::CONFLICT {
                 return Err(VtaError::Conflict(text));
@@ -557,6 +658,7 @@ impl VtaClient {
             // attests to nothing is what this exists to stop being acceptable.
             require_signed_replies: true,
             receive_leg: Default::default(),
+            #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: None,
             transport: Transport::Rest {
@@ -599,6 +701,7 @@ impl VtaClient {
             private_key_multibase: cred.private_key_multibase.clone(),
             vta_did: cred.vta_did.clone(),
             verification_method: None,
+            ml_dsa_65: None,
         };
 
         Ok(Self {
@@ -609,6 +712,7 @@ impl VtaClient {
             // attests to nothing is what this exists to stop being acceptable.
             require_signed_replies: true,
             receive_leg: Default::default(),
+            #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: Some(std::sync::Arc::new(identity)),
             transport: Transport::Rest {
@@ -670,11 +774,38 @@ impl VtaClient {
         mediator_did: &str,
         rest_url: Option<String>,
     ) -> Result<Self, VtaError> {
-        let session = crate::didcomm_session::DIDCommSession::connect(
+        Self::connect_didcomm_with_options(
             client_did,
             private_key_multibase,
             vta_did,
             mediator_did,
+            rest_url,
+            crate::didcomm_session::ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_didcomm`](Self::connect_didcomm) with
+    /// [`ConnectOptions`](crate::didcomm_session::ConnectOptions): a
+    /// long-running session passes
+    /// [`ConnectOptions::keep_inbox`](crate::didcomm_session::ConnectOptions::keep_inbox)
+    /// so what was queued while it was away is delivered, not deleted. The same
+    /// [`shutdown`](Self::shutdown) contract applies.
+    #[cfg(feature = "session")]
+    pub async fn connect_didcomm_with_options(
+        client_did: &str,
+        private_key_multibase: &str,
+        vta_did: &str,
+        mediator_did: &str,
+        rest_url: Option<String>,
+        options: crate::didcomm_session::ConnectOptions,
+    ) -> Result<Self, VtaError> {
+        let session = crate::didcomm_session::DIDCommSession::connect_with_options(
+            client_did,
+            private_key_multibase,
+            vta_did,
+            mediator_did,
+            options,
         )
         .await
         .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
@@ -687,6 +818,7 @@ impl VtaClient {
                 private_key_multibase: private_key_multibase.to_string(),
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             }),
         ))
     }
@@ -719,6 +851,7 @@ impl VtaClient {
             // session) and a TSP leg attached later (counted here) feed one
             // count — the receive leg is the session's inbox either way.
             receive_leg: session.receive_leg.clone(),
+            #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: identity.map(std::sync::Arc::new),
             transport: Transport::DIDComm {
@@ -767,12 +900,37 @@ impl VtaClient {
         mediator_did: &str,
         rest_url: Option<String>,
     ) -> Result<Self, VtaError> {
-        let session = crate::didcomm_session::DIDCommSession::connect_on(
+        Self::connect_didcomm_on_with_options(
             hub,
             client_did,
             private_key_multibase,
             vta_did,
             mediator_did,
+            rest_url,
+            crate::didcomm_session::ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_didcomm_on`](Self::connect_didcomm_on) with
+    /// [`ConnectOptions`](crate::didcomm_session::ConnectOptions).
+    #[cfg(feature = "session")]
+    pub async fn connect_didcomm_on_with_options(
+        hub: &std::sync::Arc<crate::session_hub::SessionHub>,
+        client_did: &str,
+        private_key_multibase: &str,
+        vta_did: &str,
+        mediator_did: &str,
+        rest_url: Option<String>,
+        options: crate::didcomm_session::ConnectOptions,
+    ) -> Result<Self, VtaError> {
+        let session = crate::didcomm_session::DIDCommSession::connect_on_with_options(
+            hub,
+            client_did,
+            private_key_multibase,
+            vta_did,
+            mediator_did,
+            options,
         )
         .await
         .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
@@ -785,6 +943,7 @@ impl VtaClient {
                 private_key_multibase: private_key_multibase.to_string(),
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             }),
         ))
     }
@@ -816,14 +975,36 @@ impl VtaClient {
         mediator_did: &str,
         rest_url: Option<String>,
     ) -> Result<Self, VtaError> {
+        Self::connect_didcomm_bundle_with_options(
+            bundle,
+            vta_did,
+            mediator_did,
+            rest_url,
+            crate::didcomm_session::ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_didcomm_bundle`](Self::connect_didcomm_bundle) with
+    /// [`ConnectOptions`](crate::didcomm_session::ConnectOptions).
+    #[cfg(feature = "session")]
+    pub async fn connect_didcomm_bundle_with_options(
+        bundle: &crate::did_secrets::DidSecretsBundle,
+        vta_did: &str,
+        mediator_did: &str,
+        rest_url: Option<String>,
+        options: crate::didcomm_session::ConnectOptions,
+    ) -> Result<Self, VtaError> {
+        refuse_ml_dsa_87_bundle(bundle)?;
         let secrets = crate::did_key::secrets_from_bundle(bundle)
             .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
 
-        let session = crate::didcomm_session::DIDCommSession::connect_with_secrets(
+        let session = crate::didcomm_session::DIDCommSession::connect_with_secrets_options(
             &bundle.did,
             secrets,
             vta_did,
             mediator_did,
+            options,
         )
         .await
         .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
@@ -849,15 +1030,39 @@ impl VtaClient {
         mediator_did: &str,
         rest_url: Option<String>,
     ) -> Result<Self, VtaError> {
+        Self::connect_didcomm_bundle_on_with_options(
+            hub,
+            bundle,
+            vta_did,
+            mediator_did,
+            rest_url,
+            crate::didcomm_session::ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_didcomm_bundle_on`](Self::connect_didcomm_bundle_on) with
+    /// [`ConnectOptions`](crate::didcomm_session::ConnectOptions).
+    #[cfg(feature = "session")]
+    pub async fn connect_didcomm_bundle_on_with_options(
+        hub: &std::sync::Arc<crate::session_hub::SessionHub>,
+        bundle: &crate::did_secrets::DidSecretsBundle,
+        vta_did: &str,
+        mediator_did: &str,
+        rest_url: Option<String>,
+        options: crate::didcomm_session::ConnectOptions,
+    ) -> Result<Self, VtaError> {
+        refuse_ml_dsa_87_bundle(bundle)?;
         let secrets = crate::did_key::secrets_from_bundle(bundle)
             .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
 
-        let session = crate::didcomm_session::DIDCommSession::connect_with_secrets_on(
+        let session = crate::didcomm_session::DIDCommSession::connect_with_secrets_on_options(
             hub,
             &bundle.did,
             secrets,
             vta_did,
             mediator_did,
+            options,
         )
         .await
         .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
@@ -930,10 +1135,22 @@ impl VtaClient {
         // traffic flows without waiting for an accept (§3.6). `relate` is
         // idempotent, so a reconnect against a durable relationship store is a
         // no-op rather than an `InvalidTransition`.
-        session
+        // Cancelled during the relate, the finished session would be dropped
+        // without `shutdown()`: tear it down then too (`connect_teardown`).
+        let teardown = session.arm_teardown();
+        let related = session
             .relate(vta_did)
             .await
-            .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}")))?;
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()));
+        if let Err(e) = related {
+            // The session is live: close it rather than drop it, so a caller
+            // that falls back to another transport for the same DID does not
+            // meet it on the mediator's one socket per DID.
+            session.shutdown().await;
+            teardown.disarm();
+            return Err(e);
+        }
+        teardown.disarm();
 
         Ok(Self::tsp_transport(
             session,
@@ -945,7 +1162,58 @@ impl VtaClient {
                 private_key_multibase: private_key_multibase.to_string(),
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             }),
+        ))
+    }
+
+    /// Connect via **TSP** from a [`DidSecretsBundle`] — the bundle
+    /// counterpart to [`connect_tsp`](Self::connect_tsp), for an identity whose
+    /// signing and key-agreement keys are independent (a `did:peer:2`, a
+    /// hosted DID). The session's secrets come from
+    /// [`crate::did_key::secrets_from_bundle`]; the signing identity from
+    /// [`ClientIdentity::from_bundle`], so a post-quantum client `did:peer:2`
+    /// signs every Trust Task as a proof set. The same `shutdown()` contract
+    /// as [`connect_tsp`](Self::connect_tsp) applies.
+    ///
+    /// [`DidSecretsBundle`]: crate::did_secrets::DidSecretsBundle
+    #[cfg(feature = "tsp")]
+    pub async fn connect_tsp_bundle(
+        bundle: &crate::did_secrets::DidSecretsBundle,
+        vta_did: &str,
+        mediator_did: &str,
+        rest_url: Option<String>,
+    ) -> Result<Self, VtaError> {
+        refuse_ml_dsa_87_bundle(bundle)?;
+        let secrets = crate::did_key::secrets_from_bundle(bundle)
+            .map_err(|e| VtaError::TspTransport(e.to_string()))?;
+        let session =
+            crate::session::TspSession::connect_with_secrets(&bundle.did, secrets, mediator_did)
+                .await
+                .map_err(|e| VtaError::TspTransport(e.to_string()))?;
+        // §7.2.2: relate before any Trust Task, as `connect_tsp` does.
+        // Cancelled during the relate, the finished session would be dropped
+        // without `shutdown()`: tear it down then too (`connect_teardown`).
+        let teardown = session.arm_teardown();
+        let related = session
+            .relate(vta_did)
+            .await
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()));
+        if let Err(e) = related {
+            // The session is live: close it rather than drop it, so a caller
+            // that falls back to another transport for the same DID does not
+            // meet it on the mediator's one socket per DID.
+            session.shutdown().await;
+            teardown.disarm();
+            return Err(e);
+        }
+        teardown.disarm();
+        Ok(Self::tsp_transport(
+            session,
+            vta_did,
+            mediator_did,
+            rest_url,
+            bundle_identity(bundle, vta_did),
         ))
     }
 
@@ -987,10 +1255,22 @@ impl VtaClient {
         // traffic flows without waiting for an accept (§3.6). `relate` is
         // idempotent, so a reconnect against a durable relationship store is a
         // no-op rather than an `InvalidTransition`.
-        session
+        // Cancelled during the relate, the finished session would be dropped
+        // without `shutdown()`: tear it down then too (`connect_teardown`).
+        let teardown = session.arm_teardown();
+        let related = session
             .relate(vta_did)
             .await
-            .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}")))?;
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()));
+        if let Err(e) = related {
+            // The session is live: close it rather than drop it, so a caller
+            // that falls back to another transport for the same DID does not
+            // meet it on the mediator's one socket per DID.
+            session.shutdown().await;
+            teardown.disarm();
+            return Err(e);
+        }
+        teardown.disarm();
 
         Ok(Self::tsp_transport(
             session,
@@ -1002,6 +1282,7 @@ impl VtaClient {
                 private_key_multibase: private_key_multibase.to_string(),
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             }),
         ))
     }
@@ -1027,6 +1308,7 @@ impl VtaClient {
             // attests to nothing is what this exists to stop being acceptable.
             require_signed_replies: true,
             receive_leg: Default::default(),
+            #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: identity.map(std::sync::Arc::new),
             transport: Transport::Tsp {
@@ -1229,7 +1511,7 @@ impl VtaClient {
             Transport::Tsp { session, .. } => session
                 .relate(vta_did)
                 .await
-                .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}"))),
+                .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref())),
             Transport::DIDComm { session, tsp, .. } => match tsp {
                 // TSP rides the DIDComm session's own socket, so the
                 // relationship is formed on that session.
@@ -1238,7 +1520,7 @@ impl VtaClient {
                 Some(TspLeg::Separate { session, .. }) => session
                     .relate(vta_did)
                     .await
-                    .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}"))),
+                    .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref())),
                 // The Trust-Task surface is on DIDComm. Authcrypt carries its
                 // own sender authentication and has no relationship concept,
                 // so there is nothing to form.
@@ -1741,6 +2023,19 @@ impl VtaClient {
         }
     }
 
+    /// The DID whose key proves this client's documents: the sender over
+    /// DIDComm or TSP ([`Self::caller_did`]), and over REST the identity the
+    /// client was given ([`Self::with_identity`]), which signs every document
+    /// it sends. `None` for a REST client with no identity.
+    ///
+    /// For a caller that must leave its own ACL entry alone — a command
+    /// that revokes other entries in a context, say — and so needs to know
+    /// which entry is its own on every transport.
+    pub fn signer_did(&self) -> Option<&str> {
+        self.caller_did()
+            .or_else(|| self.identity.as_deref().map(|i| i.client_did.as_str()))
+    }
+
     /// The **DIDComm leg dispatches a Trust Task**
     /// (binding envelope, `tt_uri`) instead of a raw protocol message, while the
     /// **REST leg keeps using the dedicated route** built by `build_rest`.
@@ -2092,10 +2387,9 @@ impl VtaClient {
     /// code and message and drops the rest.
     ///
     /// The request is the same document on every transport, signed by this
-    /// client's identity. A `#response` document is verified exactly as
-    /// `dispatch_trust_task` verifies it; a `trust-task-error` document is
-    /// returned as received (as `dispatch_trust_task` reads one unverified).
-    /// Transport failures and a reply that is not a Trust Task document are
+    /// client's identity. The reply — a `#response` or a `trust-task-error`
+    /// document alike — is verified exactly as `dispatch_trust_task` verifies
+    /// it. Transport failures and a reply that is not a Trust Task document are
     /// still errors.
     pub async fn dispatch_trust_task_document(
         &self,
@@ -2118,14 +2412,47 @@ impl VtaClient {
     }
 
     /// Sign `payload` as a `type_uri` document, send it on this client's
-    /// transport, and answer the reply document — verified when it is a
-    /// `#response`, as received when it is a `trust-task-error`.
+    /// transport, and answer the reply document, verified (a refusal as much
+    /// as a result).
     async fn exchange_trust_task(
         &self,
         type_uri: &str,
         payload: serde_json::Value,
         timeout: u64,
     ) -> Result<serde_json::Value, VtaError> {
+        self.exchange_trust_task_in(type_uri, payload, timeout, None)
+            .await
+    }
+
+    /// [`exchange_trust_task`](Self::exchange_trust_task), the request
+    /// continuing `thread` when one is given.
+    pub(crate) async fn exchange_trust_task_in(
+        &self,
+        type_uri: &str,
+        payload: serde_json::Value,
+        timeout: u64,
+        thread: Option<&str>,
+    ) -> Result<serde_json::Value, VtaError> {
+        let doc = self.signed_task_document(type_uri, payload, thread).await?;
+        self.exchange_signed_document(type_uri, doc, timeout).await
+    }
+
+    /// Send an already-signed `type_uri` request document on this client's
+    /// transport and answer the reply document, verified as
+    /// [`exchange_trust_task_in`](Self::exchange_trust_task_in) verifies it.
+    ///
+    /// For a caller that must hold the request it sent — its `id`, to bind the
+    /// reply to it (`vta/contexts/secrets/2.0`). A transport resend sends `doc`
+    /// unchanged.
+    pub(crate) async fn exchange_signed_document(
+        &self,
+        type_uri: &str,
+        doc: serde_json::Value,
+        timeout: u64,
+    ) -> Result<serde_json::Value, VtaError> {
+        // The request a reply to this task is bound to
+        // ([`Self::check_reply_answers`]), kept before the transport takes `doc`.
+        let request = Self::reply_binding_for(type_uri).map(|b| (doc.clone(), b));
         // Raise the budget to clear the VTA's own worst case when this is a
         // task it answers by calling a third party (`budget::RELAYS_ONWARD`).
         //
@@ -2148,7 +2475,6 @@ impl VtaClient {
         )]
         let timeout = crate::budget::client_budget_secs(type_uri, timeout);
 
-        let doc = self.signed_task_document(type_uri, payload).await?;
         match &self.transport {
             Transport::Rest {
                 client,
@@ -2198,11 +2524,15 @@ impl VtaClient {
                     // A refusal document is the reply: the caller reads it (the
                     // payload extraction makes the same typed error of it that
                     // was made here before).
+                    //
+                    // Verified like any other reply (SEC-4254 VTI-B053): a refusal
+                    // decides what the caller does next — a consent prompt, a
+                    // "not found" branch — so it must be the agent's own.
                     if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text)
                         && let Some(payload) = doc.get("payload")
                         && Self::trust_task_error(payload).is_some()
                     {
-                        return Ok(doc);
+                        return self.accept_reply(request.as_ref(), doc).await;
                     }
                     if status == reqwest::StatusCode::CONFLICT {
                         return Err(VtaError::Conflict(text));
@@ -2213,7 +2543,7 @@ impl VtaClient {
                     ));
                 }
                 let response_doc: serde_json::Value = resp.json().await?;
-                self.verified_reply(response_doc).await
+                self.accept_reply(request.as_ref(), response_doc).await
             }
             // The whole typed VTA surface over TSP. The VTA's inbound
             // dispatcher opens the TSP binding envelope and hands the document
@@ -2249,7 +2579,7 @@ impl VtaClient {
                         || async { session.force_relate(vta_did).await.is_ok() },
                     )
                     .await?;
-                self.verified_reply(Self::decode_trust_task_reply(&reply)?)
+                self.accept_reply(request.as_ref(), Self::decode_trust_task_reply(&reply)?)
                     .await
             }
             #[cfg(feature = "session")]
@@ -2305,7 +2635,7 @@ impl VtaClient {
                         }
                     };
                     return self
-                        .verified_reply(Self::decode_trust_task_reply(&reply)?)
+                        .accept_reply(request.as_ref(), Self::decode_trust_task_reply(&reply)?)
                         .await;
                 }
 
@@ -2314,8 +2644,147 @@ impl VtaClient {
                 let response_doc = session
                     .send_and_wait_trust_task(TRUST_TASK_ENVELOPE_TYPE, doc, timeout)
                     .await?;
-                self.verified_reply(response_doc).await
+                self.accept_reply(request.as_ref(), response_doc).await
             }
+        }
+    }
+
+    /// [`Self::verified_reply`], after [`Self::check_reply_answers`] binds
+    /// `reply` to `request` when there is one.
+    async fn accept_reply(
+        &self,
+        request: Option<&(serde_json::Value, ReplyBinding)>,
+        reply: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        match request {
+            Some((request, binding)) => {
+                self.accept_bound_reply(request, &reply, *binding).await?;
+                Ok(reply)
+            }
+            None => self.verified_reply(reply).await,
+        }
+    }
+
+    /// Accept `reply` as the VTA's answer to `request`, bound as `binding`
+    /// says: [`Self::check_reply_answers`] on the documents as received, then
+    /// the proof ([`Self::verify_reply`], its signer the VTA), then — for
+    /// [`ReplyBinding::Bound`] and [`ReplyBinding::Strict`] — 2.0 producer item
+    /// 4 ([`Self::require_post_quantum_reply_proof`]).
+    ///
+    /// A [`ReplyBinding::Strict`] reply of another type that carries key
+    /// material is [`VtaError::KeysExposed`] only once its proof verifies as
+    /// the VTA's: an unproven one is anyone's bytes, and a forged "your keys
+    /// are exposed" would push a holder into a rotation for nothing.
+    pub(crate) async fn accept_bound_reply(
+        &self,
+        request: &serde_json::Value,
+        reply: &serde_json::Value,
+        binding: ReplyBinding,
+    ) -> Result<(), VtaError> {
+        if let Err(e) = Self::check_reply_answers(request, reply, binding) {
+            if binding == ReplyBinding::Strict
+                && Self::carries_key_material(reply.get("payload"))
+                && reply.get("threadId") == request.get("id")
+                && reply.get("proof").is_some_and(|p| !p.is_null())
+                && self.verify_reply(reply).await.is_ok()
+            {
+                let reply_type = reply
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                return Err(VtaError::KeysExposed(format!(
+                    "a VTA-signed `{reply_type}` reply carries key material outside the seal; \
+                     nothing was installed"
+                )));
+            }
+            return Err(e);
+        }
+        self.verify_reply(reply).await?;
+        if binding != ReplyBinding::Loose {
+            self.require_post_quantum_reply_proof(reply).await?;
+        }
+        Ok(())
+    }
+
+    /// 2.0 producer item 4, for every `vta/contexts/secrets` version: when the
+    /// VTA's DID document lists an ML-DSA method under `authentication`, the
+    /// reply's proof must include an `mldsa*` proof made by one of those
+    /// methods. A classical proof alone is refused as
+    /// [`VtaError::ClassicalReplyProof`], whatever posture the document
+    /// declares — `verify_reply` holds only a `pq` signer to its published
+    /// algorithms, so a hybrid VTA's Ed25519 proof alone would otherwise pass.
+    ///
+    /// Run after [`Self::verify_reply`], so every proof present has verified
+    /// and names the VTA. Fails closed: a document that cannot be read is an
+    /// error, never "no ML-DSA method".
+    async fn require_post_quantum_reply_proof(
+        &self,
+        reply: &serde_json::Value,
+    ) -> Result<(), VtaError> {
+        use crate::trust_task_proof::purpose::{
+            ProofPurpose, authorised_method, published_key_types,
+        };
+        use affinidi_secrets_resolver::secrets::KeyType;
+        let Some(identity) = self.identity.as_ref() else {
+            return Ok(());
+        };
+        let vta_did = identity.vta_did.as_str();
+        let resolver = self
+            .reply_resolver
+            .get_or_init(|| async { crate::resolver::shared_did_resolver_from_env().await.ok() })
+            .await;
+        let vm_resolver =
+            crate::trust_task_proof::TrustTaskVmResolver::from_optional(resolver.clone());
+        let document = vm_resolver.signer_document(vta_did).await.map_err(|e| {
+            VtaError::Protocol(format!(
+                "could not read `{vta_did}`'s DID document to check its reply's proof against \
+                 its post-quantum keys ({e}); the reply is not believed"
+            ))
+        })?;
+        // A `did:key` publishes no relationship to hold the proof to.
+        let Some(document) = document else {
+            return Ok(());
+        };
+        let is_ml_dsa =
+            |kt: &KeyType| matches!(kt, KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87);
+        if !published_key_types(&document, vta_did, ProofPurpose::Authentication)
+            .iter()
+            .any(is_ml_dsa)
+        {
+            return Ok(());
+        }
+        let proofs: Vec<&serde_json::Value> = match reply.get("proof") {
+            Some(serde_json::Value::Array(set)) => set.iter().collect(),
+            Some(one @ serde_json::Value::Object(_)) => vec![one],
+            _ => Vec::new(),
+        };
+        let pq_proof_by_authentication_key = proofs.iter().any(|proof| {
+            let suite = proof
+                .get("cryptosuite")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let Some(vm) = proof
+                .get("verificationMethod")
+                .and_then(serde_json::Value::as_str)
+            else {
+                return false;
+            };
+            suite.starts_with("mldsa")
+                && authorised_method(&document, vta_did, vm, ProofPurpose::Authentication)
+                    .ok()
+                    .and_then(|m| {
+                        crate::trust_task_proof::vm_resolver::declared_key_type(&m, vm).ok()
+                    })
+                    .is_some_and(|kt| is_ml_dsa(&kt))
+        });
+        if pq_proof_by_authentication_key {
+            Ok(())
+        } else {
+            Err(VtaError::ClassicalReplyProof(format!(
+                "`{vta_did}` lists an ML-DSA authentication key, but its reply carries no \
+                 ML-DSA proof by one; a classical proof alone is not accepted (2.0 producer \
+                 item 4)"
+            )))
         }
     }
 
@@ -2370,6 +2839,23 @@ impl VtaClient {
             .map_err(|e| VtaError::Protocol(format!("trust-task reply decode: {e}")))
     }
 
+    /// Verify reply proofs — and read the VTA's DID document for the checks a
+    /// reply is held to — with `resolver`, in place of the one this client
+    /// otherwise builds from the environment on first use
+    /// (`PNM_RESOLVER_URL`). For a caller that already holds a resolver it
+    /// trusts: an embedding service with its own cache, or a test whose VTA's
+    /// document is seeded into one. Every check still runs; only where the
+    /// documents are read from changes.
+    #[must_use]
+    pub fn with_reply_resolver(
+        mut self,
+        resolver: affinidi_did_resolver_cache_sdk::DIDCacheClient,
+    ) -> Self {
+        self.reply_resolver =
+            std::sync::Arc::new(tokio::sync::OnceCell::new_with(Some(Some(resolver))));
+        self
+    }
+
     /// Accept replies that carry no proof.
     ///
     /// **A staging control, not a preference.** 265 published specifications
@@ -2417,13 +2903,24 @@ impl VtaClient {
     /// refused at the agent for a missing `recipient` — so there is nothing to
     /// verify against and nothing worth verifying.
     ///
-    /// # What is exempt
+    /// # Refusals are verified too
     ///
-    /// An error document. Its `type` resolves to the framework's
-    /// `trust-task-error` specification, whose own proof requirement is
-    /// RECOMMENDED rather than REQUIRED (SPEC §8.1), so demanding one would make
-    /// every conforming refusal unreadable. A refusal confers nothing, which is
-    /// why the framework asks less of it.
+    /// An error document's `type` resolves to the framework's
+    /// `trust-task-error` specification, whose own proof requirement is only
+    /// RECOMMENDED (SPEC §8.1). It used to be exempt here on that basis — "a
+    /// refusal confers nothing". It does confer something: the SDK turns its
+    /// `code` and `details.reason` into typed outcomes ([`VtaError::ConsentRequired`],
+    /// [`VtaError::NotFound`], …) that steer the caller, so an unsigned refusal
+    /// let anyone on the path choose the caller's next branch (SEC-4254
+    /// VTI-B053).
+    ///
+    /// Every VTA since OpenVTC/verifiable-trust-infrastructure#1740 signs its
+    /// refusals, early ones included, so a refusal is held to the same rule as a
+    /// result: a present proof must verify and be the agent's, and an absent
+    /// one is refused as [`VtaError::UnsignedReply`] unless
+    /// [`trusting_unsigned_replies`](Self::trusting_unsigned_replies) — the
+    /// staging control for an older agent — is set. A refusal that is refused
+    /// is still a failure: nothing that was denied becomes allowed.
     async fn verified_reply(&self, doc: serde_json::Value) -> Result<serde_json::Value, VtaError> {
         self.verify_reply(&doc).await?;
         Ok(doc)
@@ -2437,20 +2934,31 @@ impl VtaClient {
             .get("type")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        if doc_type.starts_with("https://trusttasks.org/spec/trust-task-error/") {
-            return Ok(());
-        }
+        let has_proof = if doc_type.starts_with(TRUST_TASK_ERROR_TYPE_PREFIX) {
+            // Not parsed as a full Trust-Task document: a refusal issued before
+            // the request could be read may lack members a result always has,
+            // and the proof check below reads the value as received anyway.
+            doc.get("proof").is_some_and(|p| !p.is_null())
+        } else {
+            let parsed: trust_tasks_rs::TrustTask<serde_json::Value> =
+                serde_json::from_value(doc.clone()).map_err(|e| {
+                    VtaError::Protocol(format!("reply is not a Trust-Task document: {e}"))
+                })?;
+            parsed.proof.is_some()
+        };
 
-        let parsed: trust_tasks_rs::TrustTask<serde_json::Value> =
-            serde_json::from_value(doc.clone()).map_err(|e| {
-                VtaError::Protocol(format!("reply is not a Trust-Task document: {e}"))
-            })?;
-
-        if parsed.proof.is_none()
-            && !self.require_signed_replies
-            && !Self::reply_proof_is_load_bearing(doc_type)
-        {
-            return Ok(());
+        if !has_proof {
+            if !self.require_signed_replies
+                && !Self::reply_proof_is_load_bearing(doc_type)
+                && !Self::refusal_proof_is_load_bearing(doc_type, doc)
+            {
+                return Ok(());
+            }
+            return Err(VtaError::UnsignedReply(Self::unsigned_reply_message(
+                &identity.vta_did,
+                doc_type,
+                doc,
+            )));
         }
 
         let resolver = self
@@ -2501,16 +3009,251 @@ impl VtaClient {
         Ok(())
     }
 
+    /// Whether `reply` answers `request`, checked on the documents as
+    /// received, before the reply's proof is verified or its payload read:
+    /// its `threadId` is the request's `id` (SPEC §4.9), its type is the
+    /// request's `#response` or a `trust-task-error` (or, when
+    /// [`ReplyBinding::Loose`], a next step), and a `recipient` it carries is
+    /// the request's `issuer`.
+    ///
+    /// [`ReplyBinding::Bound`] (every `vta/contexts/secrets/*` version) also
+    /// requires the `recipient` and refuses a next step: a caller acts on these
+    /// replies by installing or destroying keys. [`ReplyBinding::Strict`]
+    /// (`vta/contexts/secrets/2.x`, producer items 2, 3 and 9) further requires
+    /// a `proof` whatever `trusting_unsigned_replies` says, and `issuedAt` on
+    /// the `#response`. Bound and Strict both refuse a `#response` whose
+    /// payload reads as an error, and an unsigned reply whose payload carries a
+    /// `code`. Without the binding a VTA-signed reply to another request —
+    /// an older one, another context's, another client's — could be replayed
+    /// into this one by anyone on the path. The proof itself is checked by
+    /// `verify_reply`, which binds its signer to the VTA.
+    pub(crate) fn check_reply_answers(
+        request: &serde_json::Value,
+        reply: &serde_json::Value,
+        binding: ReplyBinding,
+    ) -> Result<(), VtaError> {
+        let strict = binding == ReplyBinding::Strict;
+        let bound = binding != ReplyBinding::Loose;
+        let str_of = |doc: &serde_json::Value, k: &str| {
+            doc.get(k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        let request_id = str_of(request, "id").unwrap_or_default();
+        let request_type = str_of(request, "type").unwrap_or_default();
+        let thread = str_of(reply, "threadId");
+        if thread.as_deref() != Some(request_id.as_str()) {
+            return Err(VtaError::Protocol(format!(
+                "the reply is not to this request: its threadId is {thread:?}, the request's \
+                 id is `{request_id}`"
+            )));
+        }
+        let reply_type = str_of(reply, "type").unwrap_or_default();
+        let is_error = reply_type.starts_with(TRUST_TASK_ERROR_TYPE_PREFIX);
+        let is_response = reply_type == format!("{request_type}#response");
+        let next_step = !bound && crate::next_step::NextStep::is_next_step(reply);
+        if !(is_error || is_response || next_step) {
+            // A reply of another type carrying keys is `KeysExposed`, but only
+            // once its proof verifies as the VTA's
+            // ([`Self::accept_bound_reply`]); unproven, it is a protocol error.
+            return Err(VtaError::Protocol(format!(
+                "the reply's type `{reply_type}` does not answer `{request_type}`"
+            )));
+        }
+        let issuer = str_of(request, "issuer");
+        match (str_of(reply, "recipient"), bound) {
+            (Some(recipient), _) if Some(&recipient) != issuer.as_ref() => {
+                return Err(VtaError::Protocol(format!(
+                    "the reply is addressed to `{recipient}`, not to this client"
+                )));
+            }
+            (None, true) => {
+                return Err(VtaError::Protocol(
+                    "the reply names no recipient, so it is not shown to be for this client".into(),
+                ));
+            }
+            _ => {}
+        }
+        let has_proof = reply.get("proof").is_some_and(|p| !p.is_null());
+        if bound {
+            let payload = reply.get("payload");
+            // A `#response` is a result, never a refusal: one whose payload
+            // reads as an error envelope is refused rather than typed, so an
+            // unsigned document under the response type cannot become
+            // `ContextKeysWithdrawn` (2.0 producer item 9).
+            if is_response && payload.is_some_and(|p| Self::trust_task_error(p).is_some()) {
+                return Err(VtaError::Protocol(format!(
+                    "a `{reply_type}` carries an error payload; a refusal is a \
+                     trust-task-error document, so it is not read as one"
+                )));
+            }
+            // Whatever its type, a reply whose payload carries a `code` is not
+            // believed without a proof: a holder acts on these codes by
+            // destroying its keys.
+            if !has_proof
+                && payload
+                    .and_then(|p| p.get("code"))
+                    .is_some_and(serde_json::Value::is_string)
+            {
+                return Err(VtaError::UnsignedReply(format!(
+                    "a refusal of `{request_type}` is unsigned, so it is not believed: a \
+                     holder acts on it by destroying its keys, and an unsigned one could have \
+                     been written by anyone on the path"
+                )));
+            }
+        }
+        if strict {
+            if !has_proof {
+                return Err(VtaError::UnsignedReply(format!(
+                    "the reply to `{request_type}` is unsigned, so it is not believed: its \
+                     proof is the only anchor of what it carries, and an unsigned refusal \
+                     could have been written by anyone on the path"
+                )));
+            }
+            if is_response && str_of(reply, "issuedAt").is_none() {
+                return Err(VtaError::Protocol(format!(
+                    "the `{request_type}` response carries no issuedAt, which it must"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// How tightly a reply to `type_uri` is bound to its request on the
+    /// connected path ([`Self::check_reply_answers`]); `None` for a task whose
+    /// replies are not bound there yet.
+    ///
+    /// Every `vta/contexts/secrets/*` version is bound: a verified
+    /// `failedPrecondition` makes its holder destroy its keys, so a VTA-signed
+    /// refusal to another request or another client must not be replayable
+    /// into this one. 2.0 and later are [`ReplyBinding::Strict`].
+    pub(crate) fn reply_binding_for(type_uri: &str) -> Option<ReplyBinding> {
+        let version = type_uri
+            .strip_prefix(CONTEXTS_SECRETS_FAMILY)
+            .filter(|v| !v.contains('/'))?;
+        Some(if Self::is_sealed_secrets_version(version) {
+            ReplyBinding::Strict
+        } else {
+            ReplyBinding::Bound
+        })
+    }
+
+    /// Whether a `vta/contexts/secrets` version (`M.N`) is the sealed form:
+    /// 2.0 and every later version. Read by major, so a 2.1 or a 3.0 is held to
+    /// 2.0's rules rather than falling back to 1.x's.
+    fn is_sealed_secrets_version(version: &str) -> bool {
+        version
+            .split('.')
+            .next()
+            .and_then(|major| major.parse::<u32>().ok())
+            .is_some_and(|major| major >= 2)
+    }
+
+    /// Whether `payload` carries key material in the clear: a `secrets` member
+    /// (the 1.x response's shape) or a `privateKeyMultibase` at any depth.
+    fn carries_key_material(payload: Option<&serde_json::Value>) -> bool {
+        fn walk(v: &serde_json::Value, depth: usize) -> bool {
+            if depth > 16 {
+                return false;
+            }
+            match v {
+                serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
+                    k == "privateKeyMultibase"
+                        || k == "private_key_multibase"
+                        || (depth == 0 && k == "secrets" && v.is_array())
+                        || walk(v, depth + 1)
+                }),
+                serde_json::Value::Array(items) => items.iter().any(|v| walk(v, depth + 1)),
+                _ => false,
+            }
+        }
+        payload.is_some_and(|p| walk(p, 0))
+    }
+
     /// Replies whose proof is the whole point of the task, so an unsigned one
     /// is refused even under [`trusting_unsigned_replies`](Self::trusting_unsigned_replies).
     ///
     /// `keys/import-wrapping-key`: a wrapping key an intermediary substituted
     /// would read every private key sealed to it, and only the VTA's proof
     /// detects the substitution (the task's own producer rule 2).
+    ///
+    /// `provision/integration`: the reply carries the sealed bundle that
+    /// installs an admin (and integration) key, and the `digestMultibase` that
+    /// pins it travels in the same reply — so whoever can rewrite the reply can
+    /// substitute the bundle *and* recompute its pin. The VTA's proof over the
+    /// reply is the only anchor the holder has (SEC-4254 VTI-B060).
+    ///
+    /// `vta/contexts/secrets/2.0` (and every later version): the reply carries a DID's private keys
+    /// sealed to the request's key, and `did`, `bundleVersion` and
+    /// `bundleDigest` beside them; the seal is `PinnedOnly`, so the VTA's proof
+    /// over the response is the bundle's only integrity anchor (2.0
+    /// Conformance item 10).
     fn reply_proof_is_load_bearing(doc_type: &str) -> bool {
-        doc_type
-            .strip_suffix("#response")
-            .is_some_and(|uri| uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1)
+        doc_type.strip_suffix("#response").is_some_and(|uri| {
+            uri.strip_prefix(CONTEXTS_SECRETS_FAMILY)
+                .is_some_and(|v| !v.contains('/') && Self::is_sealed_secrets_version(v))
+                || uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1
+                || uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2
+                || uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3
+                || uri == crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_3
+                || uri == crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_4
+                || uri == crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_5
+        })
+    }
+
+    /// Refusals whose proof is load-bearing, so an unsigned one is refused even
+    /// under [`trusting_unsigned_replies`](Self::trusting_unsigned_replies).
+    ///
+    /// Every `vta/contexts/secrets:*` code: `failedPrecondition` tells a
+    /// holder to stop operating as the DID and destroy its keys, which it does
+    /// only once the error's proof verifies against the VTA (2.0 producer item
+    /// 9). An unsigned one read as [`VtaError::ContextKeysWithdrawn`] would let
+    /// anyone on the path make a working holder destroy its keys; the family's
+    /// other codes are held to the same rule so none of them can be forged
+    /// either.
+    fn refusal_proof_is_load_bearing(doc_type: &str, doc: &serde_json::Value) -> bool {
+        doc_type.starts_with(TRUST_TASK_ERROR_TYPE_PREFIX)
+            && doc
+                .get("payload")
+                .and_then(|p| p.get("code"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|code| code.starts_with("vta/contexts/secrets:"))
+    }
+
+    /// The explanation an [`VtaError::UnsignedReply`] carries.
+    ///
+    /// A refusal's claimed `code` is named so an operator can see what the
+    /// unverified answer said, but only when it is a plain token: the text is
+    /// the unauthenticated party's, and a message field is not repeated.
+    fn unsigned_reply_message(vta_did: &str, doc_type: &str, doc: &serde_json::Value) -> String {
+        if doc_type.starts_with(TRUST_TASK_ERROR_TYPE_PREFIX) {
+            let claimed = doc
+                .get("payload")
+                .and_then(|p| p.get("code"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|c| {
+                    !c.is_empty()
+                        && c.len() <= 64
+                        && c.chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ":._-/".contains(ch))
+                })
+                .map(|c| format!(" (claimed code `{c}`)"))
+                .unwrap_or_default();
+            format!(
+                "a refusal claiming to come from `{vta_did}`{claimed} is unsigned, so it is not \
+                 believed: an unsigned refusal could have been written by anyone on the path, \
+                 and acting on it would let them choose this client's next step. The request \
+                 may or may not have been refused; an agent since #1740 signs its refusals, so \
+                 check that you are talking to the agent you meant, or, for an older agent, \
+                 upgrade it (`trusting_unsigned_replies` is the staging control meanwhile)"
+            )
+        } else {
+            format!(
+                "the reply from `{vta_did}` is unsigned. An unsigned answer is bytes, not \
+                 evidence — every specification that requires a proof on its request requires \
+                 one on its response too (SPEC §7.3 item 7)"
+            )
+        }
     }
 
     /// Pull `payload` out of a framework trust-task response document. A success
@@ -2520,6 +3263,19 @@ impl VtaClient {
     pub(crate) fn extract_trust_task_payload(
         doc: serde_json::Value,
     ) -> Result<serde_json::Value, VtaError> {
+        // A `trust-task-next-step` carries a `payload` too, and it is not the
+        // result: the task is still open (SPEC §8.6). Handing it back as one
+        // gives the caller a `{continuation, expects}` object to deserialise as
+        // its response, and a hold reads as a schema mismatch.
+        if crate::next_step::NextStep::is_next_step(&doc) {
+            let request = doc
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if let Some(step) = crate::next_step::NextStep::from_document(&doc, request) {
+                return Err(VtaError::NextStep(Box::new(step)));
+            }
+        }
         if let Some(payload) = doc.get("payload") {
             // A failed task still carries a `payload` — the error envelope goes
             // *inside* it (`{ code, message, retryable }`). Treating "a payload
@@ -2546,6 +3302,9 @@ impl VtaClient {
         Err(VtaError::Protocol(format!("trust task rejected: {reason}")))
     }
 
+    /// The most characters of a Trust-Task error `message` kept in a [`VtaError`].
+    const MAX_TRUST_TASK_ERROR_MESSAGE_CHARS: usize = 2048;
+
     /// Recognise a trust-task error envelope carried inside `payload`.
     ///
     /// Requires **both** `code` and `message` to be strings: `code` alone is a
@@ -2553,7 +3312,15 @@ impl VtaClient {
     /// a successful response from being mistaken for a failure.
     fn trust_task_error(payload: &serde_json::Value) -> Option<VtaError> {
         let code = payload.get("code")?.as_str()?;
-        let message = payload.get("message")?.as_str()?;
+        // The message is the peer's free text and ends up in CLI output and
+        // logs: escape control characters (ANSI/OSC, CR/LF) and bidi overrides
+        // and bound it, as the unparseable-body branch already bounds raw text
+        // (VTI-B054).
+        let message = crate::untrusted_text::sanitize_display_bounded(
+            payload.get("message")?.as_str()?,
+            Self::MAX_TRUST_TASK_ERROR_MESSAGE_CHARS,
+        );
+        let message = message.as_str();
 
         // A consent refusal is not a dead end — it is a question the caller can
         // answer — so it gets a variant carrying what answering requires. The
@@ -2610,6 +3377,9 @@ impl VtaClient {
                 r::NOT_FOUND => return Some(VtaError::NotFound(message.to_string())),
                 r::CONFLICT => return Some(VtaError::Conflict(message.to_string())),
                 r::GONE => return Some(VtaError::Gone(message.to_string())),
+                r::SUBJECT_REVOKED => {
+                    return Some(VtaError::SubjectRevoked(message.to_string()));
+                }
                 // What the REST path's `from_http` already makes of a 502, so a
                 // caller matching on `Server` sees the same thing whichever
                 // transport carried the call.
@@ -2654,6 +3424,39 @@ impl VtaClient {
             .is_some_and(|(_, local)| local == "notFound")
         {
             return Some(VtaError::NotFound(message.to_string()));
+        }
+
+        // `vta/contexts/secrets:failedPrecondition` tells the holder to stop
+        // operating as the DID and destroy its keys, and `:notReleasable` that
+        // no caller may take the material: two different things to do, so
+        // neither is left as a code to string-match (2.0 producer item 9). The
+        // exact codes only: another task's `failedPrecondition` means something
+        // else.
+        if code == crate::error::CONTEXT_SECRETS_FAILED_PRECONDITION {
+            return Some(VtaError::ContextKeysWithdrawn(message.to_string()));
+        }
+        if code == crate::error::CONTEXT_SECRETS_NOT_RELEASABLE {
+            return Some(VtaError::KeysNotReleasable(message.to_string()));
+        }
+
+        // `<slug>:subjectRevoked` (`acl/grant/0.4`, `acl/update/0.4`,
+        // `acl/swap-key/0.2`): the same refusal the `details.reason` marker
+        // carries on the versions that declare no code for it (VTI-ACL-086).
+        if code
+            .rsplit_once(':')
+            .is_some_and(|(_, local)| local == "subjectRevoked")
+        {
+            return Some(VtaError::SubjectRevoked(message.to_string()));
+        }
+
+        // `keys:alreadyExists` (`keys/{create,import,rename}/0.2`): the name is
+        // taken in the caller's own namespace — the same `Conflict` the
+        // `taskFailed` marker carries, so the CLI's guidance still fires.
+        if code
+            .rsplit_once(':')
+            .is_some_and(|(_, local)| local == "alreadyExists")
+        {
+            return Some(VtaError::Conflict(message.to_string()));
         }
 
         // `permissionDenied` is the caller's authorization, which is a
@@ -2727,8 +3530,7 @@ impl VtaClient {
             let retry_after = payload
                 .get("retryAfter")
                 .and_then(|v| v.as_str())
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| t.with_timezone(&chrono::Utc));
+                .and_then(|s| affinidi_time::parse_rfc3339(s).ok());
             return Some(VtaError::Unavailable { retry_after });
         }
 
@@ -3015,9 +3817,18 @@ impl VtaClient {
         if let Some(reason) = reason {
             payload["reason"] = serde_json::Value::String(reason.to_string());
         }
-        let resp: vti_specs::auth::revoke_session::v0_2::Response = self
-            .rpc_tt(
-                crate::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2,
+        // revoke-session/0.4 admits a `subject` of up to 8,192 characters (a
+        // post-quantum `did:peer:2`, trust-tasks-tf #1648), 0.3 of up to
+        // 4,096 (a post-quantum `did:key`); the request is otherwise the same
+        // at 0.2, so a VTA that predates a version is asked the one before, and
+        // an earlier answer reads as a 0.4 one (each extends the one before).
+        let resp: vti_specs::auth::revoke_session::v0_4::Response = self
+            .rpc_tt_newest(
+                &[
+                    crate::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_4,
+                    crate::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3,
+                    crate::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2,
+                ],
                 payload,
                 30,
             )
@@ -3154,6 +3965,32 @@ mod tests {
         }
     }
 
+    /// VTI-B054: a peer's error message is escaped and bounded on parse.
+    #[test]
+    fn a_trust_task_error_message_is_sanitised_and_bounded() {
+        let long = "x".repeat(VtaClient::MAX_TRUST_TASK_ERROR_MESSAGE_CHARS + 100);
+        for (msg, check) in [
+            (
+                "denied\u{1b}[2J\nforged \u{202e}line".to_string(),
+                Box::new(|m: &str| m == "denied\\u{1b}[2J\\nforged \\u{202e}line")
+                    as Box<dyn Fn(&str) -> bool>,
+            ),
+            (
+                long,
+                Box::new(|m: &str| {
+                    m.chars().count() < VtaClient::MAX_TRUST_TASK_ERROR_MESSAGE_CHARS + 32
+                        && m.ends_with("…[+100 chars]")
+                }),
+            ),
+        ] {
+            let payload = serde_json::json!({ "code": "permissionDenied", "message": msg });
+            match VtaClient::trust_task_error(&payload) {
+                Some(VtaError::Forbidden(m)) => assert!(check(&m), "{m:?}"),
+                other => panic!("expected Forbidden, got {other:?}"),
+            }
+        }
+    }
+
     /// Against a server that predates `excludeRequester`, assume the
     /// restrictive answer. Guessing `false` would have the CLI offer a
     /// self-approval the gate then refuses with `denied:requester_excluded`;
@@ -3229,6 +4066,62 @@ mod tests {
         assert!(matches!(
             VtaClient::trust_task_error(&payload),
             Some(VtaError::Rejected { code, .. }) if code == "vta/contexts/create:parentNotFound"
+        ));
+    }
+
+    /// `keys:invalidArgument` (`keys/rename/0.2` item 3a: a DID document's key,
+    /// a DID-URL `newKeyId`) stays a typed [`VtaError::Rejected`] carrying the
+    /// code, so a caller matches on `rejection_code()` and the CLI prints the
+    /// refusal's fix — never a flat `Protocol` string, and not `Validation`,
+    /// which would drop the code.
+    #[test]
+    fn keys_invalid_argument_is_a_typed_rejection() {
+        let payload = serde_json::json!({
+            "code": "keys:invalidArgument",
+            "message": "key did:webvh:x:example.com#key-0 is a key of a DID document",
+        });
+        let err = VtaClient::trust_task_error(&payload).expect("an error");
+        assert!(
+            matches!(&err, VtaError::Rejected { code, message, .. }
+                if code == "keys:invalidArgument" && message.contains("#key-0")),
+            "{err:?}"
+        );
+        assert_eq!(err.rejection_code(), Some("keys:invalidArgument"));
+    }
+
+    /// `vta/contexts/secrets/2.0`'s `failedPrecondition` and `notReleasable`
+    /// are typed (the first tells the holder to destroy its keys), keep their
+    /// code, and are the specification's own codes; the same local code of
+    /// another task stays a plain rejection, and `notFound` is `NotFound`.
+    #[test]
+    fn context_secrets_refusals_are_typed() {
+        use crate::specs::vta::contexts::secrets::v2_0::error_codes as codes;
+        assert_eq!(
+            crate::error::CONTEXT_SECRETS_FAILED_PRECONDITION,
+            codes::FAILED_PRECONDITION.code
+        );
+        assert_eq!(
+            crate::error::CONTEXT_SECRETS_NOT_RELEASABLE,
+            codes::NOT_RELEASABLE.code
+        );
+        let refusal = |code: &str| {
+            VtaClient::trust_task_error(&serde_json::json!({ "code": code, "message": "m" }))
+                .expect("an error")
+        };
+        let err = refusal(codes::FAILED_PRECONDITION.code);
+        assert!(matches!(err, VtaError::ContextKeysWithdrawn(_)), "{err:?}");
+        assert_eq!(err.rejection_code(), Some(codes::FAILED_PRECONDITION.code));
+        assert!(err.suggested_fix().is_some_and(|f| f.contains("destroy")));
+        let err = refusal(codes::NOT_RELEASABLE.code);
+        assert!(matches!(err, VtaError::KeysNotReleasable(_)), "{err:?}");
+        assert_eq!(err.rejection_code(), Some(codes::NOT_RELEASABLE.code));
+        assert!(matches!(
+            refusal(codes::NOT_FOUND.code),
+            VtaError::NotFound(_)
+        ));
+        assert!(matches!(
+            refusal("keys/sign:failedPrecondition"),
+            VtaError::Rejected { .. }
         ));
     }
 
@@ -3565,12 +4458,54 @@ mod tests {
             .expect("staging accepts an unsigned reply");
     }
 
-    /// A refusal is exempt whatever the setting: `trust-task-error` declares its
-    /// proof RECOMMENDED, so requiring one would make every conforming refusal
-    /// unreadable — including the ones carrying the reason a caller needs.
+    /// SEC-4254 VTI-B053: an unsigned refusal is refused, with a typed error,
+    /// rather than turned into the typed outcome its `code` names. A forged
+    /// `consentRequired` or `notFound` would otherwise steer the caller.
     #[tokio::test]
-    async fn an_error_document_needs_no_proof() {
+    async fn an_unsigned_refusal_is_refused_by_default() {
         let client = signed_reply_client();
+        let doc = serde_json::json!({
+            "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+            "payload": {
+                "code": "taskFailed",
+                "message": "consent required",
+                "details": { "reason": "auth:consent_required" }
+            }
+        });
+        let err = client
+            .verify_reply(&doc)
+            .await
+            .expect_err("an unsigned refusal must not be believed");
+        let VtaError::UnsignedReply(msg) = &err else {
+            panic!("expected UnsignedReply, got {err:?}");
+        };
+        assert!(
+            msg.contains("`taskFailed`"),
+            "names the claimed code: {msg}"
+        );
+        assert!(
+            !msg.contains("consent required"),
+            "the unauthenticated message text is not repeated: {msg}"
+        );
+    }
+
+    /// A claimed code that is not a plain token is not echoed.
+    #[tokio::test]
+    async fn an_unsigned_refusal_does_not_echo_an_odd_code() {
+        let client = signed_reply_client();
+        let doc = serde_json::json!({
+            "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+            "payload": { "code": "x\u{1b}[31m spoof", "message": "no" }
+        });
+        let err = client.verify_reply(&doc).await.expect_err("unsigned");
+        assert!(!err.to_string().contains("spoof"), "{err}");
+    }
+
+    /// The staging control covers a refusal as it covers a result: an agent
+    /// that predates refusal signing stays readable while it is upgraded.
+    #[tokio::test]
+    async fn an_unsigned_refusal_is_accepted_when_staging() {
+        let client = signed_reply_client().trusting_unsigned_replies();
         let doc = serde_json::json!({
             "type": "https://trusttasks.org/spec/trust-task-error/0.6",
             "payload": { "code": "taskFailed", "message": "no" }
@@ -3578,7 +4513,125 @@ mod tests {
         client
             .verify_reply(&doc)
             .await
-            .expect("a refusal needs no proof");
+            .expect("staging accepts an unsigned refusal");
+    }
+
+    /// A refusal signed by the agent is believed.
+    #[tokio::test]
+    async fn a_signed_refusal_is_believed() {
+        let (vta_did, secret_mb) = did_key_from_seed(21);
+        let client = signed_reply_client_named(&vta_did);
+        let signed = crate::trust_task_sign::build_signed(
+            "https://trusttasks.org/spec/trust-task-error/0.6",
+            serde_json::json!({ "code": "notFound", "message": "no such context" }),
+            &vta_did,
+            &secret_mb,
+            "did:key:zClient",
+        )
+        .await
+        .expect("sign a refusal");
+        let doc: serde_json::Value = serde_json::from_str(&signed).expect("parses");
+        client
+            .verify_reply(&doc)
+            .await
+            .expect("a refusal signed by the agent verifies");
+    }
+
+    /// A refusal signed by somebody else is refused even when staging: a
+    /// present proof is always checked and always bound to the agent.
+    #[tokio::test]
+    async fn a_refusal_signed_by_another_party_is_refused_even_when_staging() {
+        let (vta_did, _) = did_key_from_seed(22);
+        let (other_did, other_mb) = did_key_from_seed(23);
+        let client = signed_reply_client_named(&vta_did).trusting_unsigned_replies();
+        let signed = crate::trust_task_sign::build_signed(
+            "https://trusttasks.org/spec/trust-task-error/0.6",
+            serde_json::json!({ "code": "notFound", "message": "no" }),
+            &other_did,
+            &other_mb,
+            "did:key:zClient",
+        )
+        .await
+        .expect("sign a refusal");
+        let doc: serde_json::Value = serde_json::from_str(&signed).expect("parses");
+        let err = client
+            .verify_reply(&doc)
+            .await
+            .expect_err("a refusal by another signer is not the agent's");
+        assert!(matches!(err, VtaError::Protocol(_)), "{err:?}");
+    }
+
+    /// `vta/contexts/secrets/2.0`: the reply's proof is the sealed bundle's
+    /// only anchor, so an unsigned result is refused even when staging.
+    #[tokio::test]
+    async fn an_unsigned_context_secrets_2_0_reply_is_refused_even_when_staging() {
+        let client = signed_reply_client().trusting_unsigned_replies();
+        let doc = serde_json::json!({
+            "id": "urn:uuid:00000000-0000-4000-8000-000000000004",
+            "type": format!("{}#response", crate::trust_tasks::TASK_CONTEXTS_SECRETS_2_0),
+            "issuer": "did:key:zAgent",
+            "recipient": "did:key:zClient",
+            "issuedAt": "2026-01-01T00:00:00Z",
+            "payload": {}
+        });
+        let err = client
+            .verify_reply(&doc)
+            .await
+            .expect_err("an unsigned 2.0 release must not be believed");
+        assert!(matches!(err, VtaError::UnsignedReply(_)), "{err:?}");
+    }
+
+    /// 2.0 producer item 9: an unsigned `vta/contexts/secrets:*` refusal is
+    /// refused even when staging — an unsigned `failedPrecondition` must never
+    /// become `ContextKeysWithdrawn` and tell a holder to destroy its keys.
+    /// Another unsigned refusal is still admitted by the staging control.
+    #[tokio::test]
+    async fn an_unsigned_context_secrets_refusal_is_refused_even_when_staging() {
+        let client = signed_reply_client().trusting_unsigned_replies();
+        for code in [
+            "vta/contexts/secrets:failedPrecondition",
+            "vta/contexts/secrets:notReleasable",
+            "vta/contexts/secrets:notFound",
+        ] {
+            let doc = serde_json::json!({
+                "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+                "payload": { "code": code, "message": "destroy your keys" }
+            });
+            let err = client
+                .verify_reply(&doc)
+                .await
+                .expect_err("an unsigned context-secrets refusal must not be believed");
+            assert!(matches!(err, VtaError::UnsignedReply(_)), "{code}: {err:?}");
+        }
+        let other = serde_json::json!({
+            "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+            "payload": { "code": "keys/sign:failedPrecondition", "message": "no" }
+        });
+        client
+            .verify_reply(&other)
+            .await
+            .expect("the staging control still covers other refusals");
+    }
+
+    /// SEC-4254 VTI-B060: the provision reply carries the sealed bundle *and*
+    /// the digest that pins it, so the VTA's proof is the only anchor. Its
+    /// absence is refused even under the staging control.
+    #[tokio::test]
+    async fn an_unsigned_provision_reply_is_refused_even_when_staging() {
+        let client = signed_reply_client().trusting_unsigned_replies();
+        let doc = serde_json::json!({
+            "id": "urn:uuid:00000000-0000-4000-8000-000000000003",
+            "type": format!("{}#response", crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_3),
+            "issuer": "did:key:zAgent",
+            "recipient": "did:key:zClient",
+            "issuedAt": "2026-01-01T00:00:00Z",
+            "payload": { "bundle": "x", "summary": {} }
+        });
+        let err = client
+            .verify_reply(&doc)
+            .await
+            .expect_err("an unsigned provision reply must not be believed");
+        assert!(matches!(err, VtaError::UnsignedReply(_)), "{err:?}");
     }
 
     /// A client whose identity names the agent it talks to, so a reply has
@@ -3589,6 +4642,7 @@ mod tests {
             private_key_multibase: "z0".into(),
             vta_did: "did:key:zAgent".into(),
             verification_method: None,
+            ml_dsa_65: None,
         })
     }
 
@@ -3604,6 +4658,7 @@ mod tests {
             private_key_multibase: "z0".into(),
             vta_did: vta_did.to_string(),
             verification_method: None,
+            ml_dsa_65: None,
         });
         client.reply_resolver = std::sync::Arc::new(tokio::sync::OnceCell::new_with(Some(None)));
         client
@@ -3882,8 +4937,9 @@ mod tests {
             approve_contexts: vec![],
             allowed_keys: None,
             capabilities: Vec::new(),
-            handoff: false,
+            claim_by: None,
             purposes: Default::default(),
+            attestation_grants: Vec::new(),
         };
         let json = serde_json::to_value(&req).unwrap();
         // The builder API is unchanged; only what it serialises moved. The wire
@@ -3942,6 +4998,74 @@ mod tests {
         );
     }
 
+    /// Appendix C.2, VTI-ACL-035: an attestation grant is a `sign-attestation`
+    /// grant qualified by one identity's DID, sent beside the role's ceiling
+    /// enumerated (a qualified grant narrows nothing) or beside the narrowing.
+    #[test]
+    fn test_create_acl_request_carries_attestation_grants() {
+        let whole = serde_json::to_value(
+            CreateAclRequest::new("did:key:zSvc", "application")
+                .attestation_grants(vec!["did:webvh:QmScid:vtc.example".into()]),
+        )
+        .unwrap();
+        let grants = whole["entry"]["capabilities"]["grants"]
+            .as_array()
+            .expect("listed")
+            .clone();
+        assert_eq!(whole["entry"]["capabilities"]["scope"], "listed");
+        assert_eq!(
+            grants.last(),
+            Some(&serde_json::json!({
+                "capability": "sign-attestation",
+                "resource": "did:webvh:QmScid:vtc.example",
+            }))
+        );
+        let ceiling = crate::acl::role_capability_ceiling("application").unwrap();
+        assert_eq!(grants.len(), ceiling.len() + 1, "{grants:?}");
+
+        let narrowed = serde_json::to_value(
+            CreateAclRequest::new("did:key:zSvc", "application")
+                .capabilities(vec!["sign".into()])
+                .attestation_grants(vec!["did:webvh:QmScid:vtc.example".into()]),
+        )
+        .unwrap();
+        assert_eq!(
+            narrowed["entry"]["capabilities"],
+            serde_json::json!({"scope": "listed", "grants": [
+                {"capability": "sign"},
+                {"capability": "sign-attestation", "resource": "did:webvh:QmScid:vtc.example"},
+            ]})
+        );
+    }
+
+    /// A qualified grant is read as an attestation grant, never as a name in
+    /// the narrowing — where it would read as the unqualified capability, and
+    /// be sent back as one by the next update.
+    #[test]
+    fn test_acl_entry_reads_attestation_grants_apart_from_the_narrowing() {
+        let entry: AclEntryResponse = serde_json::from_value(serde_json::json!({
+            "subject": "did:key:zSvc",
+            "role": "application",
+            "act": {"scope": "contexts", "contexts": ["ctx1"]},
+            "keys": {"scope": "all"},
+            "capabilities": {"scope": "listed", "grants": [
+                {"capability": "sign"},
+                {"capability": "sign-attestation", "resource": "did:webvh:QmScid:vtc.example"},
+            ]},
+        }))
+        .expect("an AclEntry 0.3");
+        assert_eq!(entry.capabilities(), vec!["sign".to_string()]);
+        assert_eq!(
+            entry.attestation_grants(),
+            ["did:webvh:QmScid:vtc.example".to_string()]
+        );
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            json["attestationGrants"],
+            serde_json::json!(["did:webvh:QmScid:vtc.example"])
+        );
+    }
+
     #[test]
     fn test_update_acl_request_all_none() {
         let req = UpdateAclRequest {
@@ -3953,6 +5077,7 @@ mod tests {
             allowed_keys: None,
             capabilities: None,
             purposes: None,
+            attestation_grants: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         let obj = json.as_object().unwrap();
@@ -3973,6 +5098,7 @@ mod tests {
             allowed_keys: None,
             capabilities: None,
             purposes: None,
+            attestation_grants: None,
         };
 
         let set = UpdateAclRequest {
@@ -4067,7 +5193,7 @@ mod tests {
         let doc = serde_json::json!({
             "id": "urn:uuid:abc",
             "type": "https://trusttasks.org/spec/device/list/0.3#response",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": crate::tt_time::now_rfc3339_secs(),
             "payload": { "devices": [] }
         });
         let out = VtaClient::extract_trust_task_payload(doc).unwrap();
@@ -4134,6 +5260,62 @@ mod tests {
         assert_eq!(SurfaceTransport::Didcomm.to_string(), "DIDComm");
         assert_eq!(SurfaceTransport::Rest.to_string(), "REST");
     }
+
+    // ── ML-DSA-87 bundles fail closed ───────────────────────────────
+
+    /// A client `did:peer:2` with an ML-DSA-87 key never becomes an
+    /// Ed25519-only identity: `from_bundle` yields none and the connect
+    /// constructors refuse it, while an ML-DSA-65 one still signs as a set.
+    #[cfg(feature = "session")]
+    #[tokio::test]
+    async fn an_ml_dsa_87_bundle_is_refused_and_a_65_one_still_signs() {
+        use crate::did_peer::{PqSignatureLevel, mint_pq_client_peer_with};
+        const MEDIATOR: &str = "did:web:mediator.example";
+        const VTA: &str = "did:web:vta.example";
+        let b87 =
+            mint_pq_client_peer_with(Some(MEDIATOR), PqSignatureLevel::MlDsa87, false).unwrap();
+        assert!(ClientIdentity::from_bundle(&b87, VTA).is_none());
+        for result in [
+            VtaClient::connect_didcomm_bundle(&b87, VTA, MEDIATOR, None).await,
+            #[cfg(feature = "tsp")]
+            VtaClient::connect_tsp_bundle(&b87, VTA, MEDIATOR, None).await,
+        ] {
+            match result {
+                Err(VtaError::Validation(msg)) => assert!(msg.contains("ML-DSA-87"), "{msg}"),
+                other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+            }
+        }
+
+        let b65 =
+            mint_pq_client_peer_with(Some(MEDIATOR), PqSignatureLevel::MlDsa65, true).unwrap();
+        let id = ClientIdentity::from_bundle(&b65, VTA).expect("a 65 bundle signs");
+        assert!(id.ml_dsa_65.is_some());
+        assert!(id.holder_key().unwrap().signs_post_quantum());
+    }
+}
+
+/// Whether `bundle` is a client `did:peer:2` holding an ML-DSA-87 key.
+#[cfg(feature = "session")]
+fn holds_ml_dsa_87_peer_key(bundle: &crate::did_secrets::DidSecretsBundle) -> bool {
+    bundle.did.starts_with("did:peer:2")
+        && bundle
+            .secrets
+            .iter()
+            .any(|e| e.key_type == crate::keys::KeyType::MlDsa87)
+}
+
+/// The refusal of a bundle [`holds_ml_dsa_87_peer_key`] names, by the connect
+/// constructors that would otherwise sign it with Ed25519 alone.
+#[cfg(feature = "session")]
+fn refuse_ml_dsa_87_bundle(bundle: &crate::did_secrets::DidSecretsBundle) -> Result<(), VtaError> {
+    if holds_ml_dsa_87_peer_key(bundle) {
+        return Err(VtaError::Validation(
+            "ML-DSA-87 client identities are not supported by VtaClient yet; use \
+             pq_client_holder_key / HolderKey directly"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The [`ClientIdentity`] a hosted-DID secrets bundle can sign as.
@@ -4151,12 +5333,34 @@ fn bundle_identity(
     bundle: &crate::did_secrets::DidSecretsBundle,
     vta_did: &str,
 ) -> Option<ClientIdentity> {
+    // Fail closed: a client `did:peer:2` holding an ML-DSA-87 key must never
+    // become an Ed25519-only identity. `ClientIdentity` carries ML-DSA-65 only.
+    if holds_ml_dsa_87_peer_key(bundle) {
+        return None;
+    }
     let entry = bundle.trust_task_signing_key()?;
+    // Only a client `did:peer:2` signs as a proof set from its bundle. A
+    // hosted DID's bundle may carry an ML-DSA-65 key minted for another
+    // purpose (a key-role identity's TSP-signing `operational` key), and
+    // turning every Trust Task it sends into a proof set is that identity's
+    // operator's decision, not a side effect of exporting its keys.
+    let ml_dsa_65 = bundle
+        .secrets
+        .iter()
+        .filter(|_| bundle.did.starts_with("did:peer:2"))
+        .find(|e| e.key_type == crate::keys::KeyType::MlDsa65)
+        .map(|e| MlDsa65SigningKey {
+            verification_method: e.key_id.clone(),
+            seed_multibase: crate::secret_string::SecretString::new(
+                e.private_key_multibase.as_str(),
+            ),
+        });
     Some(ClientIdentity {
         client_did: bundle.did.clone(),
         private_key_multibase: entry.private_key_multibase.clone(),
         vta_did: vta_did.to_string(),
         verification_method: Some(entry.key_id.clone()),
+        ml_dsa_65,
     })
 }
 
@@ -4199,9 +5403,10 @@ impl VtaClient {
         &self,
         type_uri: &str,
         payload: serde_json::Value,
+        thread: Option<&str>,
     ) -> Result<serde_json::Value, VtaError> {
         let identity = self.identity.clone();
-        let doc = build_task_document(type_uri, payload, identity.as_deref());
+        let doc = build_task_document(type_uri, payload, identity.as_deref(), thread);
         let Some(identity) = identity else {
             // Identity-less on any transport: the document is missing an
             // in-band `recipient` (SPEC §7.2 item 5b) and a `proof` (item 7a),
@@ -4239,17 +5444,37 @@ impl VtaClient {
     }
 }
 
+/// Every document gets a fresh `id`. Its `threadId` is `thread` when the caller
+/// continues one — a resubmission after a `trust-task-next-step` is a **new
+/// document with a fresh `id` and the same `threadId`** (SPEC §8.4, §8.6), never
+/// a re-send of the old one. With no thread, an `hcp/*` request starts its own:
+/// `threadId` = its `id`. The `hcp/*` family keys a held request by
+/// (`threadId`, `issuer`) and refuses a grant request without one, so every HCP
+/// request carries it (hcp-plan.md §3.4 H0). Other families are left as they
+/// were: several read a present `threadId` as "this continues thread X".
 fn build_task_document(
     type_uri: &str,
     payload: serde_json::Value,
     identity: Option<&ClientIdentity>,
+    thread: Option<&str>,
 ) -> serde_json::Value {
+    let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let thread = match thread {
+        Some(t) => Some(t.to_string()),
+        None if crate::trust_tasks::is_hcp_type(type_uri) => Some(id.clone()),
+        None => None,
+    };
     let mut doc = serde_json::json!({
-        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "id": id,
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::tt_time::now_rfc3339_secs(),
         "payload": payload,
     });
+    if let Some(thread) = thread
+        && let Some(obj) = doc.as_object_mut()
+    {
+        obj.insert("threadId".to_string(), serde_json::json!(thread));
+    }
     // `issuer` and `recipient` are envelope members every dispatched spec
     // declares REQUIRED (SPEC §7.2 item 5b). They are set here rather than at
     // each of the ~200 call sites for the same reason `issuedAt` is: a member
@@ -4288,6 +5513,7 @@ mod idempotency_document_tests {
                     trust_tasks::TASK_WEBVH_DIDS_CREATE_1_2,
                     serde_json::json!({}),
                     None,
+                    None,
                 );
                 assert_eq!(key_in(&doc).as_deref(), Some("urn:uuid:k"));
             })
@@ -4304,6 +5530,7 @@ mod idempotency_document_tests {
                     trust_tasks::TASK_VTA_DIDS_LIST_0_1,
                     serde_json::json!({}),
                     None,
+                    None,
                 );
                 assert_eq!(key_in(&doc), None);
             })
@@ -4315,6 +5542,7 @@ mod idempotency_document_tests {
         let doc = build_task_document(
             trust_tasks::TASK_WEBVH_DIDS_CREATE_1_2,
             serde_json::json!({}),
+            None,
             None,
         );
         assert_eq!(key_in(&doc), None);
@@ -4331,10 +5559,12 @@ mod idempotency_document_tests {
                     trust_tasks::TASK_KEYS_CREATE_0_1,
                     serde_json::json!({}),
                     None,
+                    None,
                 );
                 let b = build_task_document(
                     trust_tasks::TASK_KEYS_CREATE_0_1,
                     serde_json::json!({}),
+                    None,
                     None,
                 );
                 assert_eq!(key_in(&a), key_in(&b), "the retry must reuse the key");
@@ -4378,6 +5608,7 @@ mod client_identity_tests {
             private_key_multibase,
             vta_did: "did:key:z6MkVta".to_string(),
             verification_method: None,
+            ml_dsa_65: None,
         }
     }
 
@@ -4390,7 +5621,7 @@ mod client_identity_tests {
     async fn an_identity_less_client_refuses_to_build_a_document() {
         let client = VtaClient::new("http://vta.invalid");
         let err = client
-            .signed_task_document(TYPE, serde_json::json!({}))
+            .signed_task_document(TYPE, serde_json::json!({}), None)
             .await
             .expect_err("an identity-less client must not produce a document");
         let msg = err.to_string();
@@ -4407,7 +5638,7 @@ mod client_identity_tests {
         let id = identity();
         let client = VtaClient::new("http://vta.invalid").with_identity(id.clone());
         let doc = client
-            .signed_task_document(TYPE, serde_json::json!({}))
+            .signed_task_document(TYPE, serde_json::json!({}), None)
             .await
             .expect("a client with an identity produces a document");
 
@@ -4469,7 +5700,7 @@ mod client_identity_tests {
             saw_proof_required |= policy.is_proof_required;
 
             let doc = client
-                .signed_task_document(uri, serde_json::json!({}))
+                .signed_task_document(uri, serde_json::json!({}), None)
                 .await
                 .unwrap_or_else(|e| panic!("{uri}: building the document failed: {e}"));
             let typed: trust_tasks_rs::TrustTask<serde_json::Value> =
@@ -4527,7 +5758,7 @@ mod client_identity_tests {
     #[test]
     fn the_envelope_members_come_from_the_identity() {
         let id = identity();
-        let doc = build_task_document(TYPE, serde_json::json!({}), Some(&id));
+        let doc = build_task_document(TYPE, serde_json::json!({}), Some(&id), None);
         assert_eq!(
             doc.get("issuer").and_then(|v| v.as_str()),
             Some(id.client_did.as_str())
@@ -4537,7 +5768,7 @@ mod client_identity_tests {
             Some(id.vta_did.as_str())
         );
 
-        let without = build_task_document(TYPE, serde_json::json!({}), None);
+        let without = build_task_document(TYPE, serde_json::json!({}), None, None);
         assert!(without.get("issuer").is_none());
         assert!(without.get("recipient").is_none());
     }

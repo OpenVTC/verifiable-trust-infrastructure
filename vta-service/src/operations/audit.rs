@@ -27,13 +27,13 @@ const AUDIT_VERIFY_SCAN_BATCH_SIZE: usize = 500;
 /// tell which rows they had actually asked for.
 fn matches(params: &ListAuditLogsBody, entry: &AuditLogEntry) -> bool {
     if let Some(from) = params.from
-        && (entry.timestamp as i64) < from.timestamp()
+        && (entry.timestamp as i64) < crate::clock::unix_secs(from)
     {
         return false;
     }
     // Canonical: `to` is exclusive.
     if let Some(to) = params.to
-        && (entry.timestamp as i64) >= to.timestamp()
+        && (entry.timestamp as i64) >= crate::clock::unix_secs(to)
     {
         return false;
     }
@@ -78,8 +78,8 @@ fn cursor_binding(params: &ListAuditLogsBody, caller_did: &str) -> Vec<u8> {
         out.extend_from_slice(bytes);
     };
     field(Some(caller_did));
-    field(params.from.map(|t| t.to_rfc3339()).as_deref());
-    field(params.to.map(|t| t.to_rfc3339()).as_deref());
+    field(params.from.map(crate::clock::rfc3339_offset).as_deref());
+    field(params.to.map(crate::clock::rfc3339_offset).as_deref());
     field(params.action.as_deref());
     field(params.actor.as_deref());
     field(params.outcome.as_deref());
@@ -149,6 +149,23 @@ fn digest_multibase(digest: &[u8; 32]) -> String {
     let mut mh = vec![0x12, 0x20];
     mh.extend_from_slice(digest);
     multibase::encode(multibase::Base::Base58Btc, mh)
+}
+
+/// Put the signed-checkpoint verification under this VTA's `ext` member of a
+/// verify report. The canonical response is `additionalProperties: false` and
+/// has no checkpoint member, so `ext` is where it travels.
+pub fn attach_checkpoints(
+    report: &mut AuditChainReport,
+    checkpoints: vta_sdk::protocols::audit_management::verify::CheckpointReport,
+) {
+    let mut extra: VtaVerifyExt = report
+        .ext
+        .as_ref()
+        .and_then(|ext| ext.get(VTA_EXT_KEY))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    extra.checkpoints = Some(checkpoints);
+    report.ext = Some(serde_json::json!({ VTA_EXT_KEY: extra }));
 }
 
 /// Verify the audit log's chain, in storage order.
@@ -270,7 +287,7 @@ pub async fn verify_audit_chain(
 /// A reader that knows only one shape does not fail loudly — it skips what it
 /// cannot parse — so a reader that knew only the older shape would report a
 /// log that stops at the moment chaining began.
-fn read_row(value: &[u8]) -> Option<AuditLogEntry> {
+pub(crate) fn read_row(value: &[u8]) -> Option<AuditLogEntry> {
     if let Ok(row) = serde_json::from_slice::<AuditLogEntry>(value) {
         return Some(row);
     }
@@ -309,7 +326,7 @@ fn flatten(env: &vta_audit::VtaAuditEnvelope) -> AuditLogEntry {
 
     AuditLogEntry {
         id: env.event_id.to_string(),
-        timestamp: u64::try_from(env.timestamp.timestamp()).unwrap_or(0),
+        timestamp: u64::try_from(crate::clock::unix_secs(env.timestamp)).unwrap_or(0),
         action,
         actor: env.actor_did_plain.clone().unwrap_or_default(),
         // A DID-shaped resource travels in the envelope's hashed members, so
@@ -360,6 +377,33 @@ pub(crate) async fn successful_rows_on_channel(
                 && row.action == action
                 && row.outcome == "success"
                 && row.channel.as_deref() == Some(channel)
+            {
+                out.push(row);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every successful row of `action`, on any channel, still in the audit
+/// keyspace: the held-key guard's evidence of exports made before
+/// `webvh_store::mark_secrets_exported` existed. Rows pruned by retention, or
+/// written only to an external sink, are not seen.
+pub(crate) async fn successful_rows(
+    audit_ks: &KeyspaceHandle,
+    action: &str,
+) -> Result<Vec<AuditLogEntry>, AppError> {
+    let mut out = Vec::new();
+    let mut pages = audit_ks.scan_pager(ScanOpts::new("log:", MAX_LIMIT));
+    loop {
+        let pairs = pages.next_page().await?;
+        if pairs.is_empty() {
+            break;
+        }
+        for (_, value) in &pairs {
+            if let Some(row) = read_row(value)
+                && row.action == action
+                && row.outcome == "success"
             {
                 out.push(row);
             }
@@ -488,16 +532,11 @@ pub async fn update_retention(
         ));
     }
 
-    let (result, contents, path) = {
-        let mut config = config.write().await;
+    super::config::change_config(config, |config| {
         config.audit.retention_days = retention_days;
-        let result = RetentionResultBody { retention_days };
-        let contents = config.to_runtime_toml()?;
-        let path = config.config_path.clone();
-        (result, contents, path)
-    };
-
-    std::fs::write(&path, contents).map_err(AppError::Io)?;
+        Ok(())
+    })
+    .await?;
     tracing::info!(channel, retention_days, "audit retention updated");
     audit!(
         "audit.retention_update",
@@ -515,7 +554,7 @@ pub async fn update_retention(
         None,
     )
     .await;
-    Ok(result)
+    Ok(RetentionResultBody { retention_days })
 }
 
 #[cfg(test)]
@@ -529,7 +568,8 @@ pub(crate) mod verify_tests_support {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store");
+        .expect("store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         (
             store
                 .keyspace(crate::keyspaces::AUDIT)
@@ -598,6 +638,30 @@ mod verify_tests {
             "the opening entry and the event"
         );
         assert!(report.head.is_some());
+    }
+
+    /// The checkpoint report rides beside the chain report's own `ext`
+    /// members, and replaces none of them.
+    #[tokio::test]
+    async fn checkpoints_are_attached_beside_the_chain_report() {
+        use vta_sdk::protocols::audit_management::verify::{CheckpointReport, VtaVerifyExt};
+
+        let (audit_ks, key_ks, _dir) = keyspaces();
+        let sink = ChainedKeyspaceAuditSink::new(audit_ks.clone(), key_ks);
+        sink.record(&entry("acl.create")).await.expect("record");
+        let mut report = verify_audit_chain(&audit_ks).await.expect("verify");
+        let before: VtaVerifyExt =
+            serde_json::from_value(report.ext.clone().unwrap()[VTA_EXT_KEY].clone()).unwrap();
+
+        let mut cp = CheckpointReport::with_status("consistent");
+        cp.verified_checkpoints = 1;
+        attach_checkpoints(&mut report, cp.clone());
+
+        let after: VtaVerifyExt =
+            serde_json::from_value(report.ext.clone().unwrap()[VTA_EXT_KEY].clone()).unwrap();
+        assert_eq!(after.checkpoints, Some(cp));
+        assert_eq!(after.pre_chain_rows, before.pre_chain_rows);
+        assert_eq!(after.resumed_from_prune, before.resumed_from_prune);
     }
 
     /// The same row after the chain has opened is a different fact. Nothing

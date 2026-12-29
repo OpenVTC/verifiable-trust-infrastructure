@@ -14,8 +14,8 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use thiserror::Error;
 
 use vti_common::telemetry::{
@@ -27,30 +27,40 @@ use crate::auth::AuthClaims;
 #[derive(Debug, Clone)]
 pub struct ReportParams {
     /// Lower bound on event timestamp. `None` = no lower bound.
-    pub since: Option<DateTime<Utc>>,
+    pub since: Option<SystemTime>,
     /// Upper bound. `None` = no upper bound (defaults to "now").
-    pub until: Option<DateTime<Utc>>,
+    pub until: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct MediatorStats {
     pub mediator_did: String,
     pub inbound_count: u64,
-    pub first_seen: DateTime<Utc>,
-    pub last_seen: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub first_seen: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub last_seen: SystemTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SenderLastSeen {
     pub sender_did: String,
     pub last_seen_mediator: String,
-    pub last_seen_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub last_seen_at: SystemTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct MediatorReport {
-    pub since: Option<DateTime<Utc>>,
-    pub until: DateTime<Utc>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub since: Option<SystemTime>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub until: SystemTime,
     pub mediators: Vec<MediatorStats>,
     pub senders: Vec<SenderLastSeen>,
 }
@@ -87,7 +97,7 @@ pub async fn mediator_report(
     let (mediators, senders) = aggregate(&events);
     Ok(MediatorReport {
         since: params.since,
-        until: params.until.unwrap_or_else(Utc::now),
+        until: params.until.unwrap_or_else(crate::clock::now),
         mediators,
         senders,
     })
@@ -99,6 +109,7 @@ pub fn aggregate(events: &[TelemetryEvent]) -> (Vec<MediatorStats>, Vec<SenderLa
     let mut by_sender: HashMap<String, SenderLastSeen> = HashMap::new();
 
     for ev in events {
+        let at = ev.at;
         let Some(ref mediator) = ev.mediator_did else {
             continue;
         };
@@ -106,33 +117,33 @@ pub fn aggregate(events: &[TelemetryEvent]) -> (Vec<MediatorStats>, Vec<SenderLa
             .entry(mediator.clone())
             .and_modify(|s| {
                 s.inbound_count += 1;
-                if ev.at < s.first_seen {
-                    s.first_seen = ev.at;
+                if at < s.first_seen {
+                    s.first_seen = at;
                 }
-                if ev.at > s.last_seen {
-                    s.last_seen = ev.at;
+                if at > s.last_seen {
+                    s.last_seen = at;
                 }
             })
             .or_insert_with(|| MediatorStats {
                 mediator_did: mediator.clone(),
                 inbound_count: 1,
-                first_seen: ev.at,
-                last_seen: ev.at,
+                first_seen: at,
+                last_seen: at,
             });
 
         if let Some(ref sender) = ev.sender_did {
             by_sender
                 .entry(sender.clone())
                 .and_modify(|s| {
-                    if ev.at > s.last_seen_at {
-                        s.last_seen_at = ev.at;
+                    if at > s.last_seen_at {
+                        s.last_seen_at = at;
                         s.last_seen_mediator = mediator.clone();
                     }
                 })
                 .or_insert_with(|| SenderLastSeen {
                     sender_did: sender.clone(),
                     last_seen_mediator: mediator.clone(),
-                    last_seen_at: ev.at,
+                    last_seen_at: at,
                 });
         }
     }
@@ -147,11 +158,11 @@ pub fn aggregate(events: &[TelemetryEvent]) -> (Vec<MediatorStats>, Vec<SenderLa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+
     use std::sync::Arc;
     use vti_common::telemetry::RingBufferTelemetry;
 
-    fn evt(at: DateTime<Utc>, mediator: &str, sender: Option<&str>) -> TelemetryEvent {
+    fn evt(at: SystemTime, mediator: &str, sender: Option<&str>) -> TelemetryEvent {
         let mut e = TelemetryEvent::new(TelemetryKind::DidcommInbound).with_mediator(mediator);
         e.at = at;
         if let Some(s) = sender {
@@ -169,12 +180,16 @@ mod tests {
 
     #[test]
     fn aggregate_counts_per_mediator() {
-        let t0 = Utc::now();
+        let t0 = crate::clock::now();
         let events = vec![
             evt(t0, "did:m:A", Some("did:peer:alice")),
-            evt(t0 + Duration::seconds(60), "did:m:A", Some("did:peer:bob")),
             evt(
-                t0 + Duration::seconds(120),
+                t0 + std::time::Duration::from_secs(60),
+                "did:m:A",
+                Some("did:peer:bob"),
+            ),
+            evt(
+                t0 + std::time::Duration::from_secs(120),
                 "did:m:B",
                 Some("did:peer:alice"),
             ),
@@ -191,16 +206,16 @@ mod tests {
 
     #[test]
     fn aggregate_first_and_last_seen() {
-        let t0 = Utc::now();
+        let t0 = crate::clock::now();
         let events = vec![
-            evt(t0 + Duration::seconds(60), "did:m:A", None),
+            evt(t0 + std::time::Duration::from_secs(60), "did:m:A", None),
             evt(t0, "did:m:A", None),
-            evt(t0 + Duration::seconds(120), "did:m:A", None),
+            evt(t0 + std::time::Duration::from_secs(120), "did:m:A", None),
         ];
         let (m, _) = aggregate(&events);
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].first_seen, t0);
-        assert_eq!(m[0].last_seen, t0 + Duration::seconds(120));
+        assert_eq!(m[0].last_seen, t0 + std::time::Duration::from_secs(120));
     }
 
     #[test]
@@ -208,15 +223,19 @@ mod tests {
         // Spec criterion #9 substance: per-sender last-seen
         // mediator must reflect the most recent inbound, so the
         // operator can spot senders still using the prior mediator.
-        let t0 = Utc::now();
+        let t0 = crate::clock::now();
         let events = vec![
             evt(t0, "did:m:A", Some("did:peer:alice")),
             evt(
-                t0 + Duration::seconds(60),
+                t0 + std::time::Duration::from_secs(60),
                 "did:m:B",
                 Some("did:peer:alice"),
             ),
-            evt(t0 - Duration::seconds(60), "did:m:A", Some("did:peer:bob")),
+            evt(
+                t0 - std::time::Duration::from_secs(60),
+                "did:m:A",
+                Some("did:peer:bob"),
+            ),
         ];
         let (_m, senders) = aggregate(&events);
         let alice = senders
@@ -234,7 +253,7 @@ mod tests {
 
     #[test]
     fn aggregate_skips_events_without_mediator() {
-        let t0 = Utc::now();
+        let t0 = crate::clock::now();
         let mut bad = TelemetryEvent::new(TelemetryKind::DidcommInbound);
         bad.at = t0;
         let events = vec![bad, evt(t0, "did:m:A", None)];
@@ -246,19 +265,19 @@ mod tests {
     #[tokio::test]
     async fn mediator_report_round_trip() {
         let sink: SharedTelemetrySink = Arc::new(RingBufferTelemetry::with_capacity(64));
-        let t0 = Utc::now();
+        let t0 = crate::clock::now();
         sink.record(evt(t0, "did:m:A", Some("did:peer:alice")))
             .await
             .unwrap();
         sink.record(evt(
-            t0 + Duration::seconds(30),
+            t0 + std::time::Duration::from_secs(30),
             "did:m:A",
             Some("did:peer:bob"),
         ))
         .await
         .unwrap();
         sink.record(evt(
-            t0 + Duration::seconds(60),
+            t0 + std::time::Duration::from_secs(60),
             "did:m:B",
             Some("did:peer:alice"),
         ))
@@ -283,10 +302,14 @@ mod tests {
     #[tokio::test]
     async fn report_filters_by_since() {
         let sink: SharedTelemetrySink = Arc::new(RingBufferTelemetry::with_capacity(64));
-        let t0 = Utc::now();
-        sink.record(evt(t0 - Duration::seconds(120), "did:m:A", None))
-            .await
-            .unwrap();
+        let t0 = crate::clock::now();
+        sink.record(evt(
+            t0 - std::time::Duration::from_secs(120),
+            "did:m:A",
+            None,
+        ))
+        .await
+        .unwrap();
         sink.record(evt(t0, "did:m:B", None)).await.unwrap();
 
         let auth = AuthClaims::unsafe_local_cli_super_admin("test");
@@ -294,7 +317,7 @@ mod tests {
             &sink,
             &auth,
             ReportParams {
-                since: Some(t0 - Duration::seconds(60)),
+                since: Some(t0 - std::time::Duration::from_secs(60)),
                 until: None,
             },
         )

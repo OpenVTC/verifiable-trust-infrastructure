@@ -2,6 +2,211 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.69.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.68.0...vta-audit-v0.69.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
+## [0.68.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.67.0...vta-audit-v0.68.0) — 2026-12-27
+
+
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.66.0...vta-audit-v0.67.0) — 2026-12-26
+
+
+## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.65.0...vta-audit-v0.66.0) — 2026-12-23
+
+
+## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.64.0...vta-audit-v0.65.0) — 2026-12-20
+
+
+## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.62.0...vta-audit-v0.64.0) — 2026-12-18
+
+
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.61.0...vta-audit-v0.62.0) — 2026-12-17
+
+
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.59.0...vta-audit-v0.61.0) — 2026-12-16
+
+
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.58.0...vta-audit-v0.59.0) — 2026-12-15
+
+
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.57.0...vta-audit-v0.58.0) — 2026-12-14
+
+
+### Changed
+
+- Affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common ([#3282](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3282))
+
+* refactor!: affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common
+
+  Moves the did:webs stack to affinidi-did-webs 0.17 (affinidi-keri 0.11,
+  did-scid 0.8, affinidi-did-resolver-cache-sdk 0.11.1) and affinidi-vc 0.4,
+  and removes chrono from vta-sdk and vti-common, so a consumer of those two
+  (webvh-service, trust-registry) no longer needs the RUSTSEC-2026-0543 ignore
+  on VTI's account. Time is std `SystemTime` / `Duration` and the first-party
+  `affinidi-time` crate.
+
+  affinidi-tdk stays at 0.55: 0.56 changes only the optional did-webs / did-scid
+  dependencies VTI does not enable, and test-mediator 0.62 (a dev-dependency)
+  needs ^0.55, so 0.56 would put two affinidi-tdk copies in the graph. VTI takes
+  did-webs 0.17 directly; every crate above resolves to one copy, with no new
+  cargo-deny skip. deploy/nitro/enclave-proxy moves with it.
+
+  Wire formats are unchanged:
+  - Trust Task `issuedAt` / `expiresAt` and every `_secs` stamp keep whole
+    seconds with `Z`; serde timestamps keep chrono's form (`Z`, 0/3/6/9
+    fractional digits).
+  - Audit chain digests, checkpoint signatures, audit storage keys and the
+    audit-log `recordedAt` keep chrono's `to_rfc3339` form (`+00:00`), so
+    existing chains and checkpoints verify unchanged.
+  - Response bodies built with `json!` (chunked backup and HCP transfer,
+    room blob targets, website uploads, the MCP bridge's `retryAfter`) write
+    RFC 3339, never `SystemTime`'s own serde form.
+  - Expiry, freshness and window checks compare instants and refuse on
+    overflow (fail closed): card and statement windows, auth retry windows,
+    provisioning credential and request validity, the acceptance window,
+    presigned-URL reuse, idempotency grace.
+
+  Behaviour changes:
+  - Timestamps are parsed as strict RFC 3339: chrono's lenient forms (a space
+    for `T`) are refused. An HTTP-date `Retry-After` is read by a std parser
+    (IMF-fixdate and `+hhmm` offsets; RFC 850 and asctime forms are refused).
+  - A timestamp past year 9999 cannot be written: where a request states one,
+    it is refused (`BadIssuedAt`, `Validation`) instead of formatted as
+    `+10000-…`.
+  - `VtaError::Unavailable` / `RateLimited` and `TaskConsentError::Expired`
+    display their instant as RFC 3339 instead of chrono's `… UTC` form.
+  - provision/integration refuses a `vcValiditySeconds` that is not positive
+    rather than issuing an already-expired credential, and the VTA's
+    `--vc-validity-hours` refuses one that is not positive and finite.
+
+  Breaking API changes (vta-sdk, vti-common and the crates on them):
+  - Every `chrono::DateTime<Utc>` in a public type, field or signature is
+    `std::time::SystemTime`; every `chrono::Duration` is `std::time::Duration`.
+    This includes the SDK's wire and client types, `VtaError::Unavailable` /
+    `RateLimited` (`retry_after`), `TaskConsentError::Expired`,
+    `vetting::card::{MAX_CARD_VALIDITY, CLOCK_SKEW}`,
+    `vetting::max_statement_age` / `parse_iso8601_duration`,
+    `provision_integration::{DEFAULT_VALIDITY, VtaAuthorizationParams::with_validity}`,
+    `ProvisionRequestBuilder::validity`, `BootstrapRequest::sign`,
+    `verify_template_bootstrap`, vti-common's `trust_task::ACCEPTANCE_WINDOW`,
+    `AcceptanceWindow { max_age, clock_skew, expiry_horizon }`,
+    `acceptance::retain_until`, `IdempotencyStore::claim_retained`'s grace,
+    `blob_store` presigned requests, the telemetry filter and the backup
+    bundle records.
+  - `vta_sdk::tt_time`: `to_chrono`, `to_naive_date` and `to_rfc3339_date` are
+    gone; `to_timestamp` / `stamp` take `impl Into<SystemTime>`; new
+    `rfc3339_secs`, `stamp_secs`, `now_rfc3339_secs`, `rfc3339_offset`,
+    `now_rfc3339_offset`, `truncate_to_seconds` and `parse_http_date`.
+  - `vti_common::backup_transfer::sweeper::RETENTION_DURATION_HOURS` is `u64`.
+  - vta-sdk's `vetting` feature still pulls chrono through dtg-credentials 0.18,
+    whose API is chrono's; it is used only at that boundary. vti-common's
+    `policy` (regorus) and `blob-s3` / `blob-gcs` (object_store) features pull it
+    through those crates.
+  - vta-audit, vti-trust-task-server, vti-oob-server, vta-test-support and
+    vta-webvh drop chrono too. The other crates keep it internally and convert
+    at the SDK boundary.
+
+
+
+## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.56.0...vta-audit-v0.57.0) — 2026-12-13
+
+
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.55.0...vta-audit-v0.56.0) — 2026-12-12
+
+
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.54.0...vta-audit-v0.55.0) — 2026-12-08
+
+
+### Fixed
+
+- **audit**: No signature leaves without its audit row ([#3120](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3120))
+- **audit**: Log what each retention sweep removes ([#3113](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3113))
+
+The VTA's audit retention sweep ran every session_cleanup_interval and
+  threw away the count it returned: success was silent and a failure was a
+  bare "audit cleanup error". An operator asking whether pruning works had
+  to run pnm audit verify and read the watermark line. On the VTA Farm a
+  storage incident raised exactly that question.
+
+
+
+### Performance
+
+- **audit**: Checkpoint by reading only what was written since the last ([#3115](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3115))
+
+Every audit checkpoint tick (15 minutes by default) walked the whole
+  retained audit log to recount it, and loaded every checkpoint ever made
+  to find the last one. Both grow with time: on a busy VTA the log holds
+  ~150k rows at the default 28-day retention, and the checkpoints are never
+  pruned. Over vsock each walk is that many rows through the proxy.
+
+  emit_checkpoint now reads the newest checkpoint alone (latest_checkpoint,
+  one row from the end of the keyspace) and, when that checkpoint verifies
+  under this VTA's key, measures with measure_since: the rows newer than
+  its signed head, newest first, each checked to chain onto the next and the
+  oldest onto the head. The count is the checkpoint's plus the new rows.
+  Whenever that cannot be shown (an empty or pruned anchor, an anchor not
+  found or altered, a link that does not hold, a checkpoint under another
+  key) it walks the whole log as before.
+
+  What changes: a row removed below the last checkpoint's head is no longer
+  refused at emission. The signed count still exceeds what the log holds, so
+  audit/verify, which still walks the whole log, reports it as truncated
+  (VTI-AUD-004); a test holds that. Removal of the head itself, the tail
+  truncation case, still falls back and is refused as before.
+
+
+
+## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.53.0...vta-audit-v0.54.0) — 2026-12-06
+
+
+## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.52.0...vta-audit-v0.53.0) — 2026-12-06
+
+
+### Added
+
+- **vta-keyspaces**: Declare every VTA keyspace's key layout and attach it at store open ([#3068](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3068))
+
+* feat(vti-common): attach declared key layouts by keyspace name
+
+
+
+## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.51.0...vta-audit-v0.52.0) — 2026-12-05
+
+
+## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.50.0...vta-audit-v0.51.0) — 2026-12-04
+
+
+## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.49.0...vta-audit-v0.50.0) — 2026-12-03
+
+
+## [0.49.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.48.0...vta-audit-v0.49.0) — 2026-12-02
+
+
+### Added
+
+- **vta**: Sign checkpoints over the audit log's hash chain ([#3001](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3001))
+
+The VTA's audit log is a hash chain, and an unkeyed one: anyone who can
+  write the store can restamp it after an edit, or cut its tail and leave a
+  shorter chain that still verifies. The VTC already signs checkpoints over its
+  log ([#708](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/708)); the VTA did not. Every HCP event is a row of this log, so the HCP
+  audit log stood at HCP 8.7's `hash-chained` level.
+
+
+
+## [0.48.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.47.0...vta-audit-v0.48.0) — 2026-12-02
+
+
+## [0.47.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.46.0...vta-audit-v0.47.0) — 2026-12-01
+
+
+## [0.46.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.45.0...vta-audit-v0.46.0) — 2026-12-01
+
+
 ## [0.45.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.44.0...vta-audit-v0.45.0) — 2026-11-28
 
 

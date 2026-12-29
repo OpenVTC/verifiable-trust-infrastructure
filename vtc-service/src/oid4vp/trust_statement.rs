@@ -14,6 +14,7 @@
 //! query, and the swiyu Profile pairs it with `scope` in place of the DCQL
 //! query the VTC sends per criterion.
 
+use crate::clock;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
@@ -201,8 +202,8 @@ pub fn current(entries: &[Value], now: i64) -> (Vec<Value>, Vec<CheckedStatement
 
 /// `exp` for a person to read.
 pub fn timestamp(secs: i64) -> String {
-    chrono::DateTime::from_timestamp(secs, 0)
-        .map(|t| t.to_rfc3339())
+    clock::from_unix_secs(secs)
+        .map(clock::rfc3339_offset)
         .unwrap_or_else(|| secs.to_string())
 }
 

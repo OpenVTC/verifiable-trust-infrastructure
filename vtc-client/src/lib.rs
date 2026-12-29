@@ -40,6 +40,23 @@
 //! idempotency key and reply-proof verification. A second copy of that here
 //! would be a second thing to keep correct.
 //!
+//! ## HTTPS replies are verified
+//!
+//! A reply over HTTPS is believed only if its proof checks out ([`ReplyRefusal`]
+//! says how it can fail): every proof in it verifies, it was made with the
+//! `authentication` key of **this client's own community DID** (not another
+//! DID's), its `threadId` is the id of the document this client sent, and its
+//! cryptosuite is one of [`ACCEPTED_SUITES`] (`eddsa-jcs-2022`, or a set with
+//! `mldsa44-jcs-2024`, `mldsa65-jcs-2024` or `mldsa87-jcs-2024` in which every
+//! member must verify). Anything else is [`VtcError::UnverifiedReply`], a
+//! refusal rather than a degraded read, and an error reply that carries a proof
+//! is held to the same rule so a forged refusal cannot steer a fallback. An
+//! error reply with no proof (a proxy's page, the VTC's own rate limiter) is
+//! [`VtcError::HttpStatus`]: its status, with a body no refusal reader parses. The DID is resolved through the SDK's resolver
+//! ([`VtcClient::with_reply_resolver`] supplies another). Before this check
+//! existed, **HTTPS replies were not verified**; the session transports always
+//! were, by `VtaClient`.
+//!
 //! ## Any DID method can be the holder
 //!
 //! [`VtcClient::submit_join_as`] takes a [`HolderKey`] and so signs as any DID
@@ -83,7 +100,6 @@
 //! ([`VtcClient::submit_join`] / [`VtcClient::submit_join_as`], which sign
 //! their own document and need no token).
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Re-exported so a caller can name the holder key without also depending on
@@ -108,12 +124,16 @@ mod connect;
 pub mod elections;
 pub mod git_ns;
 pub mod members;
+mod reply;
 pub mod rooms;
 mod send;
 pub mod signin;
 pub mod step_up;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use connect::SessionIdentity;
+pub use reply::{ACCEPTED_SUITES, ReplyRefusal, UnsignedBody};
 pub use send::{VtcTransport, supported_type_uris};
 
 /// The Trust Task type URI of each admin verb this client sends as a signed
@@ -124,6 +144,7 @@ pub use send::{VtcTransport, supported_type_uris};
 /// string literals down the file.
 pub mod task {
     pub const MEMBERS_LIST: &str = "https://trusttasks.org/spec/vtc/members/list/0.2";
+    pub const MEMBERS_SHOW: &str = "https://trusttasks.org/spec/vtc/members/show/0.1";
     pub const MEMBERS_UPDATE: &str = "https://trusttasks.org/spec/vtc/members/update/0.1";
     pub const MEMBERS_ADMIN_REMOVE: &str =
         "https://trusttasks.org/spec/vtc/members/admin-remove/0.1";
@@ -328,8 +349,28 @@ pub enum VtcError {
     )]
     NotAuthenticated,
     /// The VTC returned a non-success HTTP status.
+    ///
+    /// Over HTTPS, `body` is a refusal document whose proof verified as the
+    /// community's (or this client's own description of a local failure);
+    /// a refusal with no proof is [`HttpStatus`](Self::HttpStatus) instead.
     #[error("VTC returned HTTP {status}: {body}")]
     Http { status: u16, body: String },
+    /// An HTTPS request was refused with a non-success status and a body that
+    /// is not a document the community signed: not JSON (a proxy's `502`), or
+    /// JSON with no proof (the VTC's own rate limiter's `429`, its
+    /// `client_address` `403` / `400`, which it cannot sign before admitting
+    /// the request).
+    ///
+    /// Only the status is believed. The body is kept for display and is never
+    /// read as a refusal: no code, step-up or `unsupportedType` is taken from
+    /// it, so whoever answers on the wire cannot steer a caller with it.
+    #[error("VTC returned HTTP {status} with an unsigned body (not read as its answer): {body}")]
+    HttpStatus {
+        /// The HTTP status.
+        status: u16,
+        /// The body, for display only.
+        body: UnsignedBody,
+    },
     /// A request URL could not be built.
     #[error("invalid request url: {0}")]
     Url(String),
@@ -431,6 +472,22 @@ pub enum VtcError {
         /// The `trust-task-error` document, serialized.
         document: String,
     },
+    /// A reply received over HTTPS was not believed: it carries no proof that
+    /// verifies as the community's DID, or it is not the answer to the request
+    /// that was sent. The reply was discarded; `reason` says which rule failed.
+    ///
+    /// Not a refusal by the community. A caller must not read it as "the
+    /// request did not happen": the community may have acted before the answer
+    /// was lost or altered, so check state before sending it again.
+    #[error("the reply from {vtc_did} (HTTP {status}) was not believed: {reason}")]
+    UnverifiedReply {
+        /// The community this client is bound to.
+        vtc_did: String,
+        /// The HTTP status the reply came with.
+        status: u16,
+        /// The rule the reply failed.
+        reason: ReplyRefusal,
+    },
     /// The operation was not refused: it needs other administrators'
     /// approval, and the VTC parked it in its action list
     /// (`trust-task-next-step/0.1`, VTI-APV-017). It completes itself when
@@ -443,6 +500,21 @@ pub enum VtcError {
         /// The VTC's own sentence, e.g. "Sent for approval — 1 of 2 …".
         message: String,
     },
+}
+
+impl VtcError {
+    /// The HTTP status of a refusal received over HTTPS: [`Self::Http`] (a
+    /// verified refusal, or a local decode failure) or [`Self::HttpStatus`]
+    /// (an unsigned one). `None` for every other error.
+    ///
+    /// For a caller that acts on the status alone (a `429` to wait on, a `403`
+    /// to explain), whichever of the two carried it.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Http { status, .. } | Self::HttpStatus { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
 }
 
 /// `trust-task-next-step/0.1` — what the VTC answers a parked operation with.
@@ -482,7 +554,8 @@ pub struct MemberRecord {
     pub role: String,
     #[serde(default)]
     pub label: Option<String>,
-    pub joined_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub joined_at: std::time::SystemTime,
     /// Index of the member's revocation slot in the community status list, when
     /// allocated.
     #[serde(default)]
@@ -525,7 +598,8 @@ pub struct JoinRequestSummary {
     pub applicant_did: String,
     /// Wire status: `"pending"`, `"approved"`, `"rejected"`, `"withdrawn"`.
     pub status: String,
-    pub submitted_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub submitted_at: std::time::SystemTime,
 }
 
 /// Outcome of approving or rejecting a join request.
@@ -766,7 +840,8 @@ pub struct VettingRevocation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// When the community recorded the notice.
-    pub recorded_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub recorded_at: std::time::SystemTime,
     /// `needsReview` when a current member was admitted on the statement, else
     /// `noAdmission`.
     pub review_state: String,
@@ -818,6 +893,9 @@ pub struct VtcClient {
     ///
     /// Never printed: `VtcClient`'s `Debug` reports only whether one is held.
     signer: Option<HolderKey>,
+    /// Where the keys a reply's proof names are resolved, when not the
+    /// process's shared resolver ([`with_reply_resolver`](Self::with_reply_resolver)).
+    reply_resolver: Option<vta_sdk::trust_task_proof::TrustTaskVmResolver>,
     /// A messaging session to the VTC, when this client has one.
     ///
     /// Present only on a client built by [`connect_didcomm`](Self::connect_didcomm)
@@ -903,6 +981,7 @@ impl VtcClient {
             base_url,
             vtc_did: vtc_did.to_string(),
             signer: Some(signer),
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -923,6 +1002,7 @@ impl VtcClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             vtc_did: vtc_did.to_string(),
             signer: Some(key),
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -947,6 +1027,7 @@ impl VtcClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             vtc_did: vtc_did.to_string(),
             signer: None,
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -1050,6 +1131,7 @@ impl VtcClient {
                 .to_string(),
             vtc_did: vtc_did.to_string(),
             signer,
+            reply_resolver: None,
             documents: Some(documents),
             session_did: Some(client_did.to_string()),
         }
@@ -1168,6 +1250,7 @@ impl VtcClient {
         declared: &[trust_tasks_rs::DeclaredErrorCode],
         max_bytes: usize,
     ) -> Result<serde_json::Value, VtcError> {
+        let request_id = reply::request_id_of_text(&doc)?;
         let resp = self
             .http
             .post(format!("{}/trust-tasks", self.base_url))
@@ -1183,20 +1266,18 @@ impl VtcClient {
                 body: e.to_string(),
             })?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
-        let response_doc: trust_tasks_rs::TrustTask<serde_json::Value> =
-            match serde_json::from_str(&text) {
-                Ok(d) => d,
-                Err(e) if (200..300).contains(&status) => {
-                    return Err(VtcError::Http {
-                        status,
-                        body: format!(
-                            "unexpected response (not a Trust Task document): {e}: {text}"
-                        ),
-                    });
-                }
-                Err(_) => return Err(VtcError::Http { status, body: text }),
-            };
-        if (200..300).contains(&status) {
+        // Before anything in the body is read: over HTTPS nothing else says the
+        // community wrote it (see `reply`).
+        let reply = self
+            .verify_https_reply(&request_id, status, &text)
+            .await?
+            .into_verified()?;
+        let response_doc = match reply.trust_task() {
+            Ok(d) => d,
+            Err(e) if reply.is_success() => return Err(e),
+            Err(_) => return Err(reply.into_refusal()),
+        };
+        if reply.is_success() {
             if let Some(parked) =
                 parked_from_next_step(&response_doc.type_uri.to_string(), &response_doc.payload)
             {
@@ -1205,9 +1286,9 @@ impl VtcClient {
             return Ok(response_doc.payload);
         }
         Err(document_error(
-            status,
+            reply.status(),
             &response_doc.payload,
-            text,
+            reply.text().to_string(),
             declared,
         ))
     }
@@ -1222,6 +1303,34 @@ impl VtcClient {
         }
         self.document_pages(task::MEMBERS_LIST, payload, "members/list")
             .await
+    }
+
+    /// One member by DID (`vtc/members/show/0.1`). Administrator. `None` is the
+    /// task's declared `vtc/members/show:notFound` (no member row, or no ACL
+    /// entry: the VTC uses one definition of "member" for show and list). Every
+    /// other failure, including `permissionDenied`, is an `Err`, so a caller
+    /// never reads "I may not ask" as "not a member".
+    ///
+    /// Sent through [`send_task`](Self::send_task), which types the declared
+    /// `notFound` on every transport (a session's `document` path would turn
+    /// it into an untyped session error).
+    pub async fn show_member(&self, did: &str) -> Result<Option<MemberRecord>, VtcError> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            member: MemberRecord,
+        }
+        let code = vti_specs::vtc::members::show::v0_1::error_codes::NOT_FOUND.code;
+        match self
+            .send_task(task::MEMBERS_SHOW, serde_json::json!({ "did": did }))
+            .await
+        {
+            Ok(payload) => {
+                let env: Envelope = decode_payload(payload, "members/show")?;
+                Ok(Some(env.member))
+            }
+            Err(VtcError::NotFound { code: got, .. }) if got == code => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// List join requests (the admin work queue), optionally filtered by
@@ -2270,26 +2379,66 @@ impl VtcClient {
         }
     }
 
-    /// Restore the community's state from a backup envelope. Unrestricted
+    /// Upload a backup envelope and preview or restore it, in one call:
+    /// [`upload_backup`](Self::upload_backup), then
+    /// [`finalize_backup_import`](Self::finalize_backup_import). Unrestricted
     /// administrator. **Over a DIDComm or TSP session only**, as
     /// [`export_backup`](Self::export_backup).
     ///
-    /// The envelope is uploaded with the `backup/*` chunked transfer
-    /// (`initiate-import`, `put-chunk` per chunk) and applied by
-    /// `finalize-import`, which carries the password. With `confirm` false
-    /// this is a preview: the VTC decrypts and counts the rows and changes
-    /// nothing. With `confirm` true it **replaces** the community's state, and
-    /// the reply's `status` is `committed`.
+    /// The VTC restores (`confirm` true) only after a step-up bound to the
+    /// uploaded bundle, which this call cannot answer: each call uploads
+    /// another. Use the two steps to restore.
     pub async fn import_backup(
         &self,
         backup: &serde_json::Value,
         password: &str,
         confirm: bool,
     ) -> Result<serde_json::Value, VtcError> {
-        use vti_specs::backup::{
-            finalize_import::v0_1 as finalize, initiate_import::v0_1 as initiate,
-            put_chunk::v0_1 as put_chunk,
-        };
+        let bundle_id = self.upload_backup(backup).await?;
+        self.finalize_backup_import(&bundle_id, password, confirm)
+            .await
+    }
+
+    /// Preview or restore an uploaded backup (`backup/finalize-import/0.1`).
+    ///
+    /// With `confirm` false this is a preview: the VTC decrypts and counts
+    /// the rows and changes nothing. With `confirm` true it **replaces** the
+    /// community's state, and the reply's `status` is `committed`.
+    ///
+    /// # Errors
+    /// A restore needs a passkey gesture bound to this bundle: the
+    /// [`VtcError::Refused`] that asks for it carries it
+    /// ([`git_ns::step_up_request`]). Once it is made, call this again with
+    /// the same `bundle_id`. [`VtcError::Parked`] when other administrators
+    /// have to approve: the restore runs when they have.
+    pub async fn finalize_backup_import(
+        &self,
+        bundle_id: &str,
+        password: &str,
+        confirm: bool,
+    ) -> Result<serde_json::Value, VtcError> {
+        use vti_specs::backup::finalize_import::v0_1 as finalize;
+        let type_uri = <finalize::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+        let payload = serde_json::json!({
+            "bundleId": bundle_id, "password": password, "confirm": confirm,
+        });
+        // The whole refusal is wanted, for the step-up in it.
+        #[cfg(feature = "didcomm")]
+        if self.documents.is_some() {
+            return self
+                .session_task(type_uri, payload, finalize::ERROR_CODES)
+                .await;
+        }
+        self.backup_document(type_uri, payload, finalize::ERROR_CODES)
+            .await
+    }
+
+    /// Upload a backup envelope with the `backup/*` chunked transfer
+    /// (`initiate-import`, `put-chunk` per chunk) and return its bundle id,
+    /// for [`finalize_backup_import`](Self::finalize_backup_import). The VTC
+    /// drops a bundle five minutes after its last use.
+    pub async fn upload_backup(&self, backup: &serde_json::Value) -> Result<String, VtcError> {
+        use vti_specs::backup::{initiate_import::v0_1 as initiate, put_chunk::v0_1 as put_chunk};
         let bytes = serde_json::to_vec(backup).map_err(|e| VtcError::Http {
             status: 0,
             body: format!("serialise the backup: {e}"),
@@ -2333,12 +2482,7 @@ impl VtcClient {
             )
             .await?;
         }
-        self.backup_document(
-            <finalize::Payload as trust_tasks_rs::Payload>::TYPE_URI,
-            serde_json::json!({ "bundleId": bundle_id, "password": password, "confirm": confirm }),
-            finalize::ERROR_CODES,
-        )
-        .await
+        Ok(bundle_id)
     }
 
     /// One `backup/*` document over this client's session, or a refusal when
@@ -2691,6 +2835,7 @@ mod tests {
             base_url: "https://vtc.example.com/v1".into(),
             vtc_did: "did:web:vtc.example.com".into(),
             signer: None,
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -2745,6 +2890,7 @@ mod tests {
             base_url: "https://vtc.example.com/v1".into(),
             vtc_did: "did:web:vtc.example.com".into(),
             signer: None,
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]
@@ -2762,6 +2908,43 @@ mod tests {
             client.remove_member("did:key:x", Some("reason")).await,
             Err(VtcError::NotAuthenticated)
         ));
+    }
+
+    /// The instants in a member row and a withdrawal row re-serialize as
+    /// chrono's serde wrote a `DateTime<Utc>`: `Z`, 0/3/6/9 fractional digits,
+    /// an offset spelling normalised to UTC.
+    #[test]
+    fn wire_instants_keep_the_form_chrono_wrote() {
+        for (sent, written) in [
+            ("2026-06-23T00:00:00Z", "2026-06-23T00:00:00Z"),
+            ("2026-06-23T00:00:00.123456Z", "2026-06-23T00:00:00.123456Z"),
+            ("2026-06-23T00:00:00.5Z", "2026-06-23T00:00:00.500Z"),
+            ("2026-06-23T02:00:00+02:00", "2026-06-23T00:00:00Z"),
+        ] {
+            let m: MemberRecord = serde_json::from_value(serde_json::json!({
+                "did": "did:key:z", "role": "member", "joinedAt": sent
+            }))
+            .unwrap();
+            assert_eq!(serde_json::to_value(&m).unwrap()["joinedAt"], written);
+
+            let row: VettingRevocation = serde_json::from_value(serde_json::json!({
+                "issuer": "did:key:zCarol",
+                "statementId": "urn:uuid:s1",
+                "statementDigestMultibase": "zDigest",
+                "recordedAt": sent,
+                "reviewState": "noAdmission",
+            }))
+            .unwrap();
+            assert_eq!(serde_json::to_value(&row).unwrap()["recordedAt"], written);
+        }
+        let member = serde_json::json!({
+            "did": "did:key:z", "role": "member", "label": null,
+            "joinedAt": "2026-06-23T00:00:00.250Z", "statusListIndex": null,
+            "currentVmcId": null, "personhood": false,
+            "joinedViaInvitation": false, "extensions": null
+        });
+        let m: MemberRecord = serde_json::from_value(member.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&m).unwrap(), member);
     }
 
     #[test]
@@ -2786,6 +2969,7 @@ mod tests {
             base_url: "https://vtc.example.com/v1".into(),
             vtc_did: "did:web:vtc.example.com".into(),
             signer: None,
+            reply_resolver: None,
             #[cfg(feature = "didcomm")]
             documents: None,
             #[cfg(feature = "didcomm")]

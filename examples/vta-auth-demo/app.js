@@ -407,7 +407,11 @@ els.enrolStart.addEventListener("click", async () => {
         userVerification: "preferred",
         residentKey: "preferred",
       },
-      attestation: "none",
+      // The VTA's attestation conveyance preference, from the challenge
+      // (`[webauthn.attestation] passkey_vm`, default "direct"). An older
+      // VTA sends none, and WebAuthn's default ("none") applies. It is a
+      // preference: the VTA verifies and records whatever comes back.
+      attestation: ceremony.attestation || "none",
     };
 
     const credential = await navigator.credentials.create({ publicKey });

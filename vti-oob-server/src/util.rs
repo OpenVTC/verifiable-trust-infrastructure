@@ -78,15 +78,19 @@ pub fn same_digest(a: &str, b: &str) -> bool {
 /// RFC 3339, so an integer is no longer one. An instant before the epoch reads
 /// as 0, which every caller compares as already past.
 pub fn epoch_of(v: &serde_json::Value) -> Option<u64> {
-    let t = chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok()?;
-    Some(u64::try_from(t.timestamp()).unwrap_or(0))
+    let t = affinidi_time::parse_rfc3339(v.as_str()?).ok()?;
+    Some(u64::try_from(affinidi_time::unix_seconds(t)).unwrap_or(0))
 }
 
 /// RFC 3339 at whole seconds, UTC.
+/// An epoch no RFC 3339 year can state is written as the epoch itself, an
+/// instant every caller reads as already past.
 pub fn rfc3339(epoch: u64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(epoch as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    i64::try_from(epoch)
+        .ok()
+        .and_then(affinidi_time::from_unix_seconds)
+        .and_then(|t| affinidi_time::format_rfc3339_secs(t).ok())
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
 }
 
 /// The network part compared for `sameNetwork`: the whole IPv4 address, or

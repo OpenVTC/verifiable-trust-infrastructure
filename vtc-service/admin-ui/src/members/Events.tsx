@@ -18,6 +18,7 @@ import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Accessibility as AccessibilityIcon,
+  Boxes,
   CalendarPlus,
   Check,
   Clock,
@@ -73,10 +74,20 @@ import {
   type ReportReason,
 } from "./events-api";
 import { DirectoryError } from "./directory-api";
+import { AttachmentsPanel, MeetingPanel, MyActions } from "./EventsMore";
+import { FeedbackPanel, ProgrammePanel } from "./EventsProgramme";
+import { HeldNotices } from "./HeldNotices";
+import type { ProgrammeKind } from "./wallet-notifications";
+import { bookHref } from "./events-more-api";
+import { resourcesHref } from "./resources-api";
 import { Crumbs } from "./member-card";
 import "./events.css";
 
-type Tab = "upcoming" | "mine" | "invited" | "month" | "attendance";
+/** The held notifications the events page shows: invitations the community's own list does not
+ *  already carry, polls, feedback forms and requests to speak. */
+const HELD_ON_EVENTS: readonly ProgrammeKind[] = ["event", "schedulingPoll", "eventFeedback", "eventSpeaker"];
+
+type Tab = "upcoming" | "mine" | "invited" | "month" | "attendance" | "actions";
 
 const EVENTS_KEY = ["events"] as const;
 
@@ -214,6 +225,14 @@ export function EventsPage() {
           Events you may come to in this community. Times are shown in your zone ({viewerZone()}); your own agent reminds
           you, never the community.
         </p>
+        <p>
+          <a className="btn btn-ghost btn-sm" href={bookHref}>
+            <CalendarPlus size={14} aria-hidden="true" /> Book a meeting with a member
+          </a>{" "}
+          <a className="btn btn-ghost btn-sm" href={resourcesHref}>
+            <Boxes size={14} aria-hidden="true" /> Book a room or equipment
+          </a>
+        </p>
       </section>
       <div className="ev-tabs" role="tablist" aria-label="Events">
         {(
@@ -223,6 +242,7 @@ export function EventsPage() {
             ["invited", "Invitations"],
             ["month", "Month"],
             ["attendance", "Attendance"],
+            ["actions", "Action items"],
           ] as const
         ).map(([id, label]) => (
           <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => setTab(id)}>
@@ -295,9 +315,19 @@ export function EventsPage() {
           </div>
         </section>
       )}
-      {tab === "invited" && <Invitations items={invited.data ?? []} pending={invited.isPending} error={invited.error} />}
+      {tab === "invited" && (
+        <>
+          <HeldNotices
+            kinds={HELD_ON_EVENTS}
+            exclude={new Set((invited.data ?? []).map((i) => i.invitation.eventId))}
+            title="Your agent was told"
+          />
+          <Invitations items={invited.data ?? []} pending={invited.isPending} error={invited.error} />
+        </>
+      )}
       {tab === "month" && <Month items={items} />}
       {tab === "attendance" && <Attendance calendars={calendars.data ?? []} />}
+      {tab === "actions" && <MyActions />}
     </main>
   );
 }
@@ -699,8 +729,15 @@ export function EventPage({ eventId, challenge }: { eventId: string; challenge?:
               {roster.isError && <p className="muted">{refusal(roster.error)}</p>}
               <ul>
                 {(roster.data ?? []).map((r) => (
-                  <li key={r.entryId}>
-                    <a href={`#/directory/${encodeURIComponent(r.entryId)}`}>{r.entryId}</a>{" "}
+                  <li key={r.entryId ?? r.registrantDid}>
+                    {r.entryId ? (
+                      <a href={`#/directory/${encodeURIComponent(r.entryId)}`}>{r.entryId}</a>
+                    ) : (
+                      // VTI-EVT-230: a persona, by its persona identifier — never the member.
+                      <span title={r.registrantDid}>
+                        <span className="muted">persona</span> <code>{r.registrantDid}</code>
+                      </span>
+                    )}{" "}
                     <span className="muted">
                       {r.status === "maybe" ? "maybe" : "going"}
                       {r.guests ? ` · +${r.guests}` : ""}
@@ -710,6 +747,10 @@ export function EventPage({ eventId, challenge }: { eventId: string; challenge?:
               </ul>
             </section>
           )}
+          {ev.kind === "meeting" && <MeetingPanel eventId={ev.eventId} />}
+          <ProgrammePanel ev={ev} mine={mine} />
+          <AttachmentsPanel ev={ev} mine={mine} />
+          <FeedbackPanel ev={ev} />
           <Announcements eventId={ev.eventId} />
           <ReportForm eventId={ev.eventId} />
         </div>

@@ -204,7 +204,7 @@ pub fn launch_editor(prior_doc: &Value) -> Result<Option<Value>, EditFlowError> 
         ))
     })?;
 
-    let edited = dialoguer::Editor::new()
+    let edited = dialoguer::Editor::default()
         .extension(".json")
         .edit(&pretty)
         .map_err(|e| EditFlowError::Prompt(format!("editor launch failed: {e}")))?;
@@ -278,8 +278,8 @@ pub struct EditFlags {
     pub document_file: Option<std::path::PathBuf>,
     /// Path to a JSON file containing a full `UpdateDidWebvhBody`.
     /// Mutually exclusive with the per-field flags below; useful for
-    /// power users who want witness changes (witness shape requires
-    /// multibase ids and is awkward to express on the command line).
+    /// scripted updates. A body naming witnesses is refused by the VTA:
+    /// they aren't supported yet.
     pub options_file: Option<std::path::PathBuf>,
     pub pre_rotation: Option<u32>,
     pub ttl: Option<u32>,
@@ -293,8 +293,8 @@ pub struct EditFlags {
 
 /// Build an [`UpdateDidWebvhBody`] from the non-interactive flag
 /// bundle. The operator either runs in interactive mode (no flags
-/// → editor + prompts), supplies a `--options-file` for full control
-/// (witnesses included), or uses the per-field flags below.
+/// → editor + prompts), supplies a `--options-file` for full control,
+/// or uses the per-field flags below.
 pub fn build_options_from_flags(flags: &EditFlags) -> Result<UpdateDidWebvhBody, EditFlowError> {
     if let Some(path) = &flags.options_file {
         let raw = std::fs::read_to_string(path).map_err(|e| EditFlowError::ReadOptions {
@@ -348,6 +348,10 @@ pub fn build_options_from_flags(flags: &EditFlags) -> Result<UpdateDidWebvhBody,
         expected_version_id: None,
         // `pnm did-mgmt dids scid-alias` sets this; the edit flow never does.
         scid_also_known_as: None,
+        xwing_key_agreement: None,
+        ml_kem_1024_key_agreement: None,
+        pq_hybrid_didcomm: None,
+        acknowledge_holder_break: None,
     })
 }
 

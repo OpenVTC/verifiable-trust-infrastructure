@@ -30,9 +30,10 @@ pub mod facilitators;
 #[cfg(feature = "voting")]
 pub mod ops;
 
-use std::collections::BTreeSet;
+use crate::clock;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vti_common::error::AppError;
@@ -93,9 +94,9 @@ impl TombstoneRetention {
 
     /// When a tombstone kept at `deleted_at` is removed; `None` for ever.
     #[must_use]
-    pub fn remove_at(self, deleted_at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn remove_at(self, deleted_at: SystemTime) -> Option<SystemTime> {
         match self {
-            Self::Days(d) => Some(deleted_at + chrono::Duration::days(i64::from(d))),
+            Self::Days(d) => Some(deleted_at + clock::days(i64::from(d))),
             Self::Forever(_) => None,
         }
     }
@@ -180,19 +181,38 @@ pub enum BoardAudience {
     Group {
         group_id: String,
     },
+    /// An event's registrants who are going, and its hosts (VTI-EVT-250): `vtc/boards` 0.2
+    /// only — a board read under 0.1 never carries it.
+    #[serde(rename_all = "camelCase")]
+    Event {
+        event_id: String,
+    },
+}
+
+impl BoardAudience {
+    /// The event it names, for an event's audience.
+    #[must_use]
+    pub fn event_id(&self) -> Option<&str> {
+        match self {
+            Self::Event { event_id } => Some(event_id),
+            _ => None,
+        }
+    }
 }
 
 /// `Window`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Window {
-    pub opens_at: DateTime<Utc>,
-    pub closes_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub opens_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub closes_at: SystemTime,
 }
 
 impl Window {
     #[must_use]
-    pub fn contains(&self, t: DateTime<Utc>) -> bool {
+    pub fn contains(&self, t: SystemTime) -> bool {
         self.opens_at <= t && t < self.closes_at
     }
 }
@@ -203,8 +223,10 @@ impl Window {
 pub struct Slot {
     pub slot_id: String,
     pub label: String,
-    pub starts_at: DateTime<Utc>,
-    pub ends_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub starts_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub ends_at: SystemTime,
 }
 
 /// One board (VTI-BRD-001).
@@ -231,7 +253,8 @@ pub struct Board {
     pub timetable: Vec<Slot>,
     /// The `ElectionTemplate`, as received and checked.
     pub template: Value,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     pub created_by: String,
 }
 
@@ -253,7 +276,8 @@ pub enum StoredIdeaState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Decision {
-    pub decided_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub decided_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -278,7 +302,8 @@ pub struct Decision {
 #[serde(rename_all = "camelCase")]
 pub struct Refusal {
     pub code: String,
-    pub refused_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub refused_at: SystemTime,
 }
 
 /// One idea (VTI-BRD-010).
@@ -299,12 +324,14 @@ pub struct Idea {
     pub topic: Option<String>,
     /// The proposer's directory entry, never their DID.
     pub proposer: String,
-    pub proposed_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub proposed_at: SystemTime,
     /// The election accepting it opened, and when.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub election_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accepted_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub accepted_at: Option<SystemTime>,
     /// The last acceptance's refusal, where the ballot box refused it at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
@@ -334,7 +361,8 @@ pub struct Note {
     /// `None` once erased (VTI-BRD-060).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     pub state: NoteState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_reason: Option<String>,
@@ -514,7 +542,21 @@ pub struct Who {
     pub active_member: bool,
     /// The groups they belong to, active.
     pub member_of: BTreeSet<String>,
+    /// Where they stand toward each event a board's audience names (VTI-EVT-250), read with the
+    /// rest of their standing.
+    pub events: BTreeMap<String, EventStanding>,
     entry: Option<VtcAclEntry>,
+}
+
+/// One caller's standing toward an event a board's audience names (VTI-EVT-250, 251).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventStanding {
+    /// They host it.
+    pub host: bool,
+    /// They hold a registration for it, by their membership, that is `going`.
+    pub going: bool,
+    /// The event's roster setting.
+    pub roster: crate::community_events::Roster,
 }
 
 impl Who {
@@ -523,13 +565,61 @@ impl Who {
     pub async fn read(state: &AppState, did: &str) -> Result<Self, AppError> {
         let g = crate::groups::Standing::read(state, did).await?;
         let entry = crate::acl::get_acl_entry(&state.acl_ks, did).await?;
+        let mut events = BTreeMap::new();
+        for board in all_boards(&state.boards_ks).await? {
+            let Some(event_id) = board.audience.event_id() else {
+                continue;
+            };
+            if events.contains_key(event_id) {
+                continue;
+            }
+            let Some(ev) = crate::community_events::get_event(&state.events_ks, event_id).await?
+            else {
+                continue;
+            };
+            let (host, going) = crate::community_events::attachments::standing(
+                state,
+                &ev,
+                did,
+                g.entry_id.as_deref(),
+            )
+            .await?;
+            let going = going && g.active_member;
+            events.insert(
+                event_id.to_string(),
+                EventStanding {
+                    host,
+                    going,
+                    roster: ev.roster,
+                },
+            );
+        }
         Ok(Self {
             did: did.to_string(),
             entry_id: g.entry_id,
             active_member: g.active_member,
             member_of: g.member_of,
+            events,
             entry,
         })
+    }
+
+    /// Their standing toward the event `board`'s audience names, if it names one.
+    #[must_use]
+    pub fn event_standing(&self, board: &Board) -> Option<&EventStanding> {
+        self.events.get(board.audience.event_id()?)
+    }
+
+    /// Whether they may post to `board` with its ordinary tasks: in its audience, and — on an
+    /// event whose roster is `anonymous` — never, since such a board takes a post only on proof
+    /// of a registration by its tag, never from a member's key (VTI-EVT-251, 252:
+    /// `vtc/boards/anonymous/*`).
+    #[must_use]
+    pub fn may_post(&self, board: &Board) -> bool {
+        self.in_audience(board)
+            && self
+                .event_standing(board)
+                .is_none_or(|e| e.roster != crate::community_events::Roster::Anonymous)
     }
 
     /// Holds `vtc.boards.manage` unqualified.
@@ -566,11 +656,17 @@ impl Who {
     /// In `board`'s audience now (VTI-BRD-003).
     #[must_use]
     pub fn in_audience(&self, board: &Board) -> bool {
-        self.active_member
-            && match &board.audience {
-                BoardAudience::Members => true,
-                BoardAudience::Group { group_id } => self.member_of.contains(group_id),
+        match &board.audience {
+            BoardAudience::Members => self.active_member,
+            BoardAudience::Group { group_id } => {
+                self.active_member && self.member_of.contains(group_id)
             }
+            // Its registrants going, and its hosts, as the records stand now (VTI-EVT-250).
+            BoardAudience::Event { event_id } => self
+                .events
+                .get(event_id)
+                .is_some_and(|e| e.host || (self.active_member && e.going)),
+        }
     }
 
     /// May see `board` at all (VTI-BRD-003).
@@ -597,13 +693,13 @@ pub struct IdeaView {
     pub opening: Option<Value>,
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// The latest board head's tree size, where the manifest's board is public and voting is open
 /// (VTI-BRD-033), with when the head was issued.
-fn ballots_on_board(rec: &ElectionRecord, now: DateTime<Utc>) -> Option<(u64, Value)> {
+fn ballots_on_board(rec: &ElectionRecord, now: SystemTime) -> Option<(u64, Value)> {
     if rec.state(now) != "voting" || rec.manifest["board"]["visibility"] != "public" {
         return None;
     }
@@ -612,7 +708,7 @@ fn ballots_on_board(rec: &ElectionRecord, now: DateTime<Utc>) -> Option<(u64, Va
 }
 
 /// The election as a board shows it (`IdeaElection`): never who took a ticket or cast a ballot.
-fn election_wire(rec: &ElectionRecord, now: DateTime<Utc>) -> Value {
+fn election_wire(rec: &ElectionRecord, now: SystemTime) -> Value {
     let result = rec
         .certified
         .as_ref()
@@ -648,7 +744,7 @@ pub async fn view(
     state: &AppState,
     idea: &Idea,
     facilitator: bool,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<IdeaView, AppError> {
     let rec = match &idea.election_id {
         Some(id) => crate::elections::store::get(state.elections.ks(), id).await?,
@@ -728,25 +824,75 @@ pub async fn is_opening(state: &AppState, idea: &Idea) -> Result<bool, AppError>
 
 // ─── authors ─────────────────────────────────────────────────────────────
 
+/// What an idea's `proposer` or a note's `author` starts with when it was posted by a tag on an
+/// anonymous event's board (VTI-EVT-252) — the same key an anonymous registration is kept under
+/// (`community_events::anonymity::ANON_PREFIX`). Such a post names nobody.
+pub const ANONYMOUS_AUTHOR: &str = "tag:";
+
 /// Projects authors as the directory shows them to one viewer (`Author`).
 pub struct Authors {
     viewer: Option<crate::directory::project::Viewer>,
     viewer_entry: Option<String>,
+    hiding: Hiding,
+}
+
+/// Whether a board shows its authors to one viewer (VTI-EVT-251).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hiding {
+    /// Shown as the directory shows them.
+    None,
+    /// An event whose roster is `hidden`, to a viewer who does not host it: without their
+    /// authors, but to the author themselves.
+    ButToTheAuthor,
+    /// An event whose roster is `anonymous` — or one this viewer cannot be placed against:
+    /// without their authors to everyone.
+    All,
 }
 
 impl Authors {
+    /// The authors of `board_id`'s ideas and notes as `who` may see them.
+    ///
     /// # Errors
     /// A store failure.
-    pub async fn for_viewer(state: &AppState, who: &Who) -> Result<Self, AppError> {
+    pub async fn for_viewer(state: &AppState, who: &Who, board_id: &str) -> Result<Self, AppError> {
+        use crate::community_events::Roster;
+        let hiding = match get_board(&state.boards_ks, board_id).await? {
+            Some(board) => match (board.audience.event_id(), who.event_standing(&board)) {
+                (None, _) => Hiding::None,
+                (Some(_), Some(e)) if e.roster == Roster::Visible => Hiding::None,
+                (Some(_), Some(e)) if e.roster == Roster::Hidden && e.host => Hiding::None,
+                (Some(_), Some(e)) if e.roster == Roster::Hidden => Hiding::ButToTheAuthor,
+                (Some(_), _) => Hiding::All,
+            },
+            None => Hiding::None,
+        };
         Ok(Self {
             viewer: Some(crate::directory::read::viewer(state, &who.did).await?),
             viewer_entry: who.entry_id.clone(),
+            hiding,
         })
     }
 
     /// `entry_id` as this viewer may see them. A departed member is `formerMember` with
-    /// nothing else (VTI-BRD-060).
+    /// nothing else (VTI-BRD-060). On an event's board whose roster is not `visible`, nobody
+    /// is named but to whom VTI-EVT-251 allows: `{}`, or `{ "you": true }` to the author.
     pub async fn author(&self, state: &AppState, entry_id: &str) -> Value {
+        // A post made by a tag (VTI-EVT-252) names nobody, to anyone — and never shows the tag.
+        if entry_id.starts_with(ANONYMOUS_AUTHOR) {
+            return json!({});
+        }
+        let own = self.viewer_entry.as_deref() == Some(entry_id);
+        match self.hiding {
+            Hiding::All => {
+                return if own {
+                    json!({ "you": true })
+                } else {
+                    json!({})
+                };
+            }
+            Hiding::ButToTheAuthor if !own => return json!({}),
+            _ => {}
+        }
         let card = crate::directory::cards::get(state.directory.ks(), entry_id)
             .await
             .ok()
@@ -788,7 +934,7 @@ impl Authors {
 /// A store failure.
 pub async fn board_wire(state: &AppState, board: &Board, who: &Who) -> Result<Value, AppError> {
     let facilitator = who.facilitates(&board.board_id);
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut counts = serde_json::Map::new();
     for idea in ideas_of(&state.boards_ks, &board.board_id).await? {
         if idea.state == StoredIdeaState::Withdrawn && !facilitator && !who.is(&idea.proposer) {
@@ -842,20 +988,21 @@ pub async fn board_wire(state: &AppState, board: &Board, who: &Who) -> Result<Va
         for e in ["opensAt", "closesAt"] {
             if let Some(t) = out[w][e]
                 .as_str()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
             {
-                out[w][e] = json!(stamp(t.with_timezone(&Utc)));
+                out[w][e] = json!(stamp(t));
             }
         }
     }
-    if let Some(slots) = out["timetable"].as_array_mut() {
+    // `get_mut`, not indexing: indexing would insert `timetable: null` into a board without one.
+    if let Some(slots) = out.get_mut("timetable").and_then(Value::as_array_mut) {
         for s in slots {
             for e in ["startsAt", "endsAt"] {
                 if let Some(t) = s[e]
                     .as_str()
-                    .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+                    .and_then(|v| affinidi_time::parse_rfc3339(v).ok())
                 {
-                    s[e] = json!(stamp(t.with_timezone(&Utc)));
+                    s[e] = json!(stamp(t));
                 }
             }
         }
@@ -874,7 +1021,7 @@ pub async fn idea_wire(
     authors: &Authors,
     note_count: usize,
 ) -> Result<Value, AppError> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let v = view(state, idea, facilitator, now).await?;
     let mut out = json!({
         "ideaId": idea.idea_id,

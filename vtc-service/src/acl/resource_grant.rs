@@ -40,7 +40,7 @@
 //! confers nothing over the repositories already in it: a creator owns what it
 //! creates by a separate `own` grant, never by the namespace qualifier. The
 //! grade is what keeps owner and maintainer apart for the forge roles and for
-//! the fixed rules of `git-ns/right/grant/0.4`, which this module does not
+//! the fixed rules of `git-ns/right/grant/0.5`, which this module does not
 //! re-implement: they run in `crate::git_ns::rules` over the same grants.
 //!
 //! Implication follows the rights model: `git.ns.admin` at a namespace implies
@@ -48,8 +48,8 @@
 //! `git.commit.sign` throughout it; `own` implies `maintain` and
 //! `git.commit.sign` on its repository; `maintain` implies `git.commit.sign`.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 use super::capability::{CapRef, Capability, ResourceQualifier};
 use crate::git_ns::model::{BreakGlassMark, Right, SingleAdminMark};
@@ -73,9 +73,11 @@ pub enum RepoGrade {
 pub struct GrantReview {
     /// The granter who no longer stands behind it.
     pub granter: String,
-    pub raised_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub raised_at: SystemTime,
     /// Withdrawn at this instant unless re-affirmed.
-    pub deadline: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub deadline: SystemTime,
 }
 
 /// One qualified capability held on an entry (`resourceGrants`).
@@ -91,9 +93,11 @@ pub struct ResourceGrant {
     /// (**VTI-ACL-072**) — the granter, or the community's own DID for a grant
     /// it made as itself (the bridge's service grant).
     pub delegated_by: String,
-    pub granted_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub granted_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub expires_at: Option<SystemTime>,
     /// The granter's free text. Shown only to those who govern the resource;
     /// never published and never audited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,7 +109,7 @@ pub struct ResourceGrant {
     #[serde(default)]
     pub granter_was_member: bool,
     /// Present exactly when the subject gave this to itself through
-    /// `git-ns/right/break-glass/0.2`.
+    /// `git-ns/right/break-glass/0.3`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub break_glass: Option<BreakGlassMark>,
     /// Open while the granter has departed and nobody has re-affirmed it.
@@ -115,6 +119,20 @@ pub struct ResourceGrant {
     /// single-administrator mode (VTI-APV-022, `git_ns::single_admin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_admin: Option<SingleAdminMark>,
+    /// The id of the entry `delegated_by` names — the appointer's or granter's
+    /// entry — so its departure finds this grant (**VTI-ACL-074**,
+    /// [`super::lineage`]). Absent on a grant written before it was recorded,
+    /// or delegated by no entry (the community's own DID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegator_entry: Option<String>,
+    /// Set while it is a suspended dependant of its departed delegator
+    /// (**VTI-ACL-075**, **VTI-VTC-055**): it confers nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension: Option<super::lineage::DepartureSuspension>,
+    /// Resolved at read, never stored: the recorded delegator is no longer
+    /// stored or is past its expiry, its departure not yet carried out.
+    #[serde(skip)]
+    pub delegator_departed: bool,
 }
 
 impl ResourceGrant {
@@ -158,19 +176,40 @@ impl ResourceGrant {
     }
 
     /// Lapsed: past its own `expiresAt`.
-    pub fn is_lapsed(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_lapsed(&self, now: SystemTime) -> bool {
         self.expires_at.is_some_and(|e| e <= now)
     }
 
     /// In effect now: not lapsed, and not a break-glass still waiting for its
     /// `effectiveAt`.
-    pub fn is_live(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_live(&self, now: SystemTime) -> bool {
         !self.is_lapsed(now)
             && self
                 .break_glass
                 .as_ref()
                 .and_then(|b| b.effective_at)
                 .is_none_or(|e| e <= now)
+    }
+
+    /// Whether this is an appointment to one resource instance — a group's
+    /// manager, a board's facilitator, an event's host, a meeting's chair or
+    /// secretary (**VTI-VTC-053**, [`super::appointment::Kind`]).
+    pub fn is_appointment(&self) -> bool {
+        super::appointment::Kind::ALL
+            .iter()
+            .any(|k| k.of(self).is_some())
+    }
+
+    /// Whether this grant stands now: in effect ([`Self::is_live`]), not a
+    /// suspended dependant of a departed delegator, not standing on one whose
+    /// departure is not yet carried out, and — for an appointment — not under
+    /// review for its appointer's loss of covering authority, during which it
+    /// confers nothing (**VTI-VTC-055**, **VTI-ACL-071**).
+    pub fn stands(&self, now: SystemTime) -> bool {
+        self.is_live(now)
+            && self.suspension.is_none()
+            && !self.delegator_departed
+            && !(self.review.is_some() && self.is_appointment())
     }
 
     /// Whether this grant, in effect, confers `cap` at `wanted` (`None` =
@@ -213,6 +252,11 @@ impl ResourceGrant {
             (Capability::EventsManage, _) => exact && cap == Capability::EventsManage,
             // Door staff for that event, nothing else (VTI-EVT-160).
             (Capability::EventsCheckIn, _) => exact && cap == Capability::EventsCheckIn,
+            // A meeting's chair or secretary for that meeting, nothing else (VTI-EVT-257).
+            (Capability::EventsChair, _) => exact && cap == Capability::EventsChair,
+            (Capability::EventsSecretary, _) => exact && cap == Capability::EventsSecretary,
+            // A resource's manager for that resource, nothing else (VTI-RES-002).
+            (Capability::ResourcesManage, _) => exact && cap == Capability::ResourcesManage,
             _ => false,
         }
     }
@@ -258,12 +302,12 @@ pub fn repo_id_of(q: &ResourceQualifier) -> Option<&str> {
 /// on its own live entry, the capability `right` is held as at a qualifier
 /// covering `at` — a grant may never be wider than what its granter holds.
 ///
-/// The fixed rules of `git-ns/right/grant/0.4` decide *which* holdings carry
+/// The fixed rules of `git-ns/right/grant/0.5` decide *which* holdings carry
 /// grant authority (a committer grants nothing, `git.repo.create` is not
 /// re-delegable); this is the floor under them, read from the ACL entry.
 pub fn granter_covers(granter: &super::VtcAclEntry, right: Right, at: &ResourceQualifier) -> bool {
     let (cap, grade) = capability_for(right);
-    let now = Utc::now();
+    let now = SystemTime::now();
     let epoch = vti_common::auth::session::now_epoch();
     if granter.is_expired(epoch) {
         return false;
@@ -417,7 +461,7 @@ mod tests {
             resource: q.parse().unwrap(),
             grade,
             delegated_by: "did:key:zG".into(),
-            granted_at: Utc::now(),
+            granted_at: SystemTime::now(),
             expires_at: None,
             reason: None,
             subject_was_member: true,
@@ -425,6 +469,9 @@ mod tests {
             break_glass: None,
             review: None,
             single_admin: None,
+            delegator_entry: None,
+            suspension: None,
+            delegator_departed: false,
         }
     }
 

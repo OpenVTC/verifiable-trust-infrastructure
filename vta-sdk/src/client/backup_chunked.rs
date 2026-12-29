@@ -397,7 +397,7 @@ impl VtaClient {
 }
 
 /// Check a manifest's internal consistency and decode its digests.
-fn verified_manifest<'a>(
+pub(super) fn verified_manifest<'a>(
     size: u64,
     chunk_size: u64,
     declared_count: u64,
@@ -429,7 +429,7 @@ fn verified_manifest<'a>(
     Ok(decoded)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     crate::hex::lower(&Sha256::digest(bytes))
 }
 

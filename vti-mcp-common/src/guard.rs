@@ -138,6 +138,7 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     ("keys/sign-jws", Risk::Sensitive),
     ("keys/sign-csr", Risk::Sensitive),
     ("keys/sign-document", Risk::Sensitive),
+    ("keys/sign-http-message", Risk::Sensitive),
     ("keys/derive-and-sign", Risk::Sensitive),
     ("keys/derive-and-sign-document", Risk::Sensitive),
     ("keys/import", Risk::Sensitive),
@@ -414,10 +415,99 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     // the confirmation the verbs `decline` and `hide` carry elsewhere.
     ("vtc/badges/mine/decline", Risk::Mutating),
     ("vtc/badges/mine/hide", Risk::Mutating),
+    // Events and scheduling. `cancel` is a mutation elsewhere (`auth/oob/cancel`,
+    // a parked action); here it ends an event every registrant was told of, or a
+    // booking the other party holds, and none has a task that undoes it: a
+    // host confirms it, as `delete`.
+    ("vtc/events/cancel", Risk::Destructive),
+    ("vtc/booking/bookings/cancel", Risk::Destructive),
+    ("vta/events/cancel", Risk::Destructive),
+    // `vtc/events/feedback/close`: ends a form its respondents were told of; no task
+    // reopens it (VTI-EVT-293).
+    ("vtc/events/feedback/close", Risk::Destructive),
+    // `vtc/events/feedback/enrol`: obtains, blind, the credential an anonymous form's
+    // answers are made with (VTI-EVT-295) — key material, approved per call.
+    ("vtc/events/feedback/enrol", Risk::Sensitive),
+    // `vtc/events/report`: a member files a report on an event with the
+    // community's administrators (VTI-EVT-081). The verb `report` reads
+    // elsewhere (`vta/attestation/config-report`); this one writes a record
+    // that names the reporter, so it is not `--read-only`.
+    ("vtc/events/report", Risk::Mutating),
+    // `vta/pcs/member/attest`: signs an events document as the principal's
+    // persona, or by a key made for it alone with an attestation from their
+    // class credential (VTI-EVT-213, 230). Key authority exercised — and it
+    // spends nothing, unlike the vetter's `vta/pcs/attest` the verb is placed for.
+    ("vta/pcs/member/attest", Risk::Sensitive),
+    // `vta/calendar/feeds/create`: the feed's address is returned once, and
+    // anyone holding it reads the principal's calendar (VTI-CAL-050, 051): a
+    // bearer capability, emitted.
+    ("vta/calendar/feeds/create", Risk::Sensitive),
+    // `vta/calendar/busy/share`: starts a standing disclosure of the
+    // principal's busy times to a booking page (VTI-CAL-060) — disclosure to a
+    // third party on the principal's behalf, approved per call.
+    ("vta/calendar/busy/share", Risk::Sensitive),
+    // `vta/calendar/connectors/create` and `update`: start (or widen) a standing
+    // disclosure of the principal's calendar to a third-party provider, and take a
+    // sealed password (VTI-CAL-103, 106) — approved per call, like `busy/share`. At 0.2
+    // they also open a device authorization whose user code admits whoever enters it to
+    // the grant (VTI-CAL-121), and take a sealed iCalendar address (VTI-CAL-124).
+    ("vta/calendar/connectors/create", Risk::Sensitive),
+    ("vta/calendar/connectors/update", Risk::Sensitive),
+    // `vta/calendar/connectors/authorize/complete`: relays the provider's code so the
+    // VTA keeps the grant the principal already gave in the browser (VTI-CAL-101).
+    // The verb is unclassified; the effect is a mutation.
+    ("vta/calendar/connectors/authorize/complete", Risk::Mutating),
+    // `vta/events/invited/show`: opens a person's invitation by reading the event from
+    // its host as the invited identifier — the host learns it was opened (VTI-PEV-033),
+    // so it is not the read its verb suggests. `vta/events/invited/list` reads only what
+    // the VTA holds, and stays `ReadOnly`; `respond` is `Mutating`, raised to
+    // `Destructive` for `answer: withdraw` by [`classify_call`].
+    ("vta/events/invited/show", Risk::Mutating),
+    // `vta/findtime/invited/show`: reads a person's request to find a time from its host as
+    // the invited identifier (VTI-PEV-061) — the host learns it was read. `invited/list`
+    // reads only the notifications held and stays `ReadOnly`.
+    ("vta/findtime/invited/show", Risk::Mutating),
+    // The Human Context Protocol's context plane (H1). No bridge carries
+    // `hcp/*` (`NEVER_BRIDGED`); each is classified for the census all the
+    // same. A client's report that it shared entries onward records an event:
+    // a write, whatever `report` reads as elsewhere.
+    ("hcp/shares/report", Risk::Mutating),
+    // A client's own grant, read.
+    ("hcp/grants/read-own", Risk::ReadOnly),
+    // A client gives up its grant for good (HCP 5.2.7).
+    ("hcp/grants/relinquish", Risk::Destructive),
+    // The next version of an entry; the prior one is kept.
+    ("hcp/entries/revise", Risk::Mutating),
+    // The person's whole context, every entry in every state (HCP 5.4.1): the
+    // most a provider releases in one document.
+    ("hcp/export", Risk::Sensitive),
+    // Chunked export and import (trust-tasks-tf #1486), classified as the
+    // backup family's chunks are. Initiating an export stages that whole
+    // context; each chunk retrieved releases part of it.
+    ("hcp/export/initiate", Risk::Sensitive),
+    ("hcp/transfer/get-chunk", Risk::Sensitive),
+    // An upload `finalize` imposes on the person's context: imported entries
+    // and standing rules, which may end grants.
+    ("hcp/import/initiate", Risk::Sensitive),
+    ("hcp/transfer/put-chunk", Risk::Sensitive),
+    ("hcp/import/finalize", Risk::Sensitive),
+    // Discards a transfer: its staged bytes are gone for good.
+    ("hcp/transfer/end", Risk::Destructive),
+    // C9: the person's election of persistence makes a grant last until
+    // revoked (HCP 6.1.4).
+    ("hcp/grants/elect", Risk::Sensitive),
+    // C9: a new access token under a held grant (HCP 13.4).
+    ("hcp/grants/renew", Risk::Mutating),
+    // Decides which device answers for the person: every later grant request
+    // is put to the Management Client it names (the suite's question 74).
+    ("hcp/management-client/set", Risk::Sensitive),
 ];
 
 /// Final-segment verbs that only ever read.
 const READ_VERBS: &[&str] = &[
+    // `vtc/events/feedback/results`: a closed form's counts and text answers, to its event's
+    // hosts (VTI-EVT-297); changes nothing.
+    "results",
     // `vta/calendar/export`: the calendar as iCalendar and the receipts kept; changes nothing.
     "export",
     // `rooms/changed`: a host's one-way signal; `rooms/keys/changed`: the VTA passing one
@@ -519,6 +609,8 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
     // them again, but "clear" names removal in general, so it is held to the stricter list.
     "clear",
     "delete",
+    // `hcp/entries/hard-delete`: erases an entry and every version for good (HCP 5.4.2).
+    "hard-delete",
     "purge",
     // `persona/attribute/purge-version`: destroys kept earlier values of an
     // attribute for good.
@@ -543,6 +635,12 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
     "rotate",
     "rotate-keys",
     "swap-key",
+    // `vta/dids/recover`: replaces a key-role identity's change authority with a
+    // custodian's recovery key; `vta/dids/upgrade`: raises an identity's assurance
+    // level with fresh keys for every role, retiring or revoking the old ones. Both
+    // move the identity's change authority, as `rotate-keys` does.
+    "recover",
+    "upgrade",
     "change-owner",
     "abort",
     "initiate-import",
@@ -585,6 +683,9 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
     // `vtc/elections/certify`: fixes the result for good.
     "close",
     "certify",
+    // `voting/election/ticket-count`: stated once and for good; a count below the crowd
+    // floor withholds the election's result for ever (VTI-VOT-066).
+    "ticket-count",
     // `vtc/groups/leave`, `vtc/networks/leave`, `vtn/memberships/leave`: ends
     // the caller's own membership.
     "leave",
@@ -619,8 +720,17 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
 /// to `Mutating` without consulting it, so a runtime miss is safe and a
 /// census miss is loud.
 const MUTATING_VERBS: &[&str] = &[
+    // `vta/contexts/secrets/adopted`: the holder of record reports it now uses the
+    // keys a change staged (VTI-KEY-226), which advances their state; nothing is
+    // destroyed by it, retirement stays a separate request.
+    "adopted",
     // `vta/calendar/sync`: reads the principal's communities now and rewrites the calendar.
     "sync",
+    // `vtc/booking/bookings/book` / `reschedule`: book a slot on a member's booking page, or
+    // move a booking to another (VTI-BKG-050 – 052). Each makes or moves an event; nothing is
+    // destroyed (a booking is ended by `cancel`).
+    "book",
+    "reschedule",
     // `vta/pcs/member/enrol-request` / `enrol-accept`: the member's agent asks a community for,
     // and accepts, a class credential for the period (VTI-EVT-212). It holds a blind credential
     // and discloses nothing beyond membership of the class; destroys nothing.
@@ -633,6 +743,17 @@ const MUTATING_VERBS: &[&str] = &[
     // series carrying its registrations (VTI-EVT-197). Nothing is deleted: the first series
     // keeps its earlier occurrences and the registrations are copied or moved, not dropped.
     "split",
+    // `vtc/events/meeting/motions/open`: the chair puts a question to a community election, a
+    // non-binding one whose roll is the members present (VTI-EVT-262). It creates the election
+    // and destroys nothing; the election's own rules decide it.
+    "open",
+    // `vtc/events/polls/answer`: a member answers a scheduling poll, replacing their own earlier
+    // answers (VTI-EVT-270). It changes only the caller's own answers and destroys nothing.
+    "answer",
+    // vtc/events/attachments/enter: a registrant asks into an event's opt-in room.
+    "enter",
+    // vtc/boards/anonymous/note: a note on an anonymous event's board.
+    "note",
     // `did-management/account/expiry-notice`: a DID host warns the VTA that its
     // self-registered account is about to be disabled, has been, or is about to be
     // purged; the VTA records it and renews.
@@ -678,6 +799,10 @@ const MUTATING_VERBS: &[&str] = &[
     "promote",
     // `persona/profile/reinstate`: makes a face wearable; binds nothing.
     "reinstate",
+    // `acl/suspended/re-establish`: lets a suspended dependant of a departed
+    // writer confer again under an eligible re-establisher (VTI-ACL-077). It
+    // restores what the entry held and removes nothing.
+    "re-establish",
     // Mints a KeyPackage and retains its private half. Consequential, but
     // what it emits is public by construction — hence Mutating rather than
     // Sensitive, unlike its siblings `welcome` and `open`.
@@ -724,6 +849,12 @@ const MUTATING_VERBS: &[&str] = &[
     "admin-register",
     "enable",
     "set",
+    // `hcp/entries/set-categories`: replaces an entry's categories; which grants reach it
+    // changes at once, but nothing is erased and a later call can set them back.
+    "set-categories",
+    // `hcp/entries/restrict-purposes`: sets or clears the person's own purpose limit on an
+    // entry. Narrows or restores disclosure; reversible.
+    "restrict-purposes",
     "set-wake",
     "set-default",
     "assign",
@@ -755,6 +886,9 @@ const MUTATING_VERBS: &[&str] = &[
     "derive-and-sign",
     "derive-and-sign-document",
     "release",
+    // `vtc/events/sessions/seats/reserve`: holds a seat in a session for the caller's
+    // registration (VTI-EVT-308).
+    "reserve",
     "proxy-login",
     "grant",
     "change-role",
@@ -821,6 +955,15 @@ const MUTATING_VERBS: &[&str] = &[
     // `hcp/grants/revoked`: a provider's revocation notice; the client stops using and
     // purges what it holds under the grant (HCP 6.2.3).
     "revoked",
+    // `hcp/grants/issued`: a provider pushes a grant to the site whose request
+    // it fetched; the site takes the grant and its token into use.
+    "issued",
+    // `hcp/grants/vta-answer`: a person's VTA names itself to the site whose code
+    // they scanned, which then asks it for a grant.
+    "vta-answer",
+    // `hcp/grants/fetch-request`: the provider fetches a site's grant request
+    // and holds it for the person's consent.
+    "fetch-request",
     // `vetting/session`, `witness/session`: opens a session with an
     // applicant; `witness/session/submit`, `vtc/join-requests/submit`,
     // `submit-receipt`, `supplement`: the applicant's side of a ceremony.
@@ -981,6 +1124,71 @@ pub fn classify(uri: &str) -> Risk {
     }
 }
 
+/// A payload member's value an escalation matches.
+#[derive(Clone, Copy)]
+enum Member {
+    /// The member is this string.
+    Is(&'static str),
+    /// The member is JSON `true`.
+    True,
+}
+
+impl Member {
+    fn matches(self, v: Option<&serde_json::Value>) -> bool {
+        match self {
+            Self::Is(want) => v.and_then(serde_json::Value::as_str) == Some(want),
+            Self::True => v.and_then(serde_json::Value::as_bool) == Some(true),
+        }
+    }
+}
+
+/// Operations whose risk depends on what the payload asks: `(slug, member, value, risk)` —
+/// a call to `slug` whose payload's `member` is `value` is `risk`, never less than
+/// [`classify`] gives the URI.
+const PAYLOAD_ESCALATIONS: &[(&str, &str, Member, Risk)] = &[
+    // `vta/events/invited/respond` with `answer: withdraw` gives up a place at a person's
+    // event (VTI-PEV-034) — as `vtc/events/registrations/withdraw` does at a community's,
+    // which is `Destructive`. Registering (`going`, `maybe`) stays `Mutating`.
+    (
+        "vta/events/invited/respond",
+        "answer",
+        Member::Is("withdraw"),
+        Risk::Destructive,
+    ),
+    // A persona read with `includeSensitive: true` returns card, passport and phone
+    // plaintext — secret material a prompt-injected agent should not read on a whim. The
+    // VTA's gate is the holder capability, which the owner's own session rightly holds;
+    // the agent bridge is where a session that is *not* the owner at the keyboard runs, so
+    // the sensitive tier is gated here: refused by `--read-only`, confirmed per call at
+    // `--confirm sensitive` (VTI-B031). Ordinary values stay `ReadOnly`.
+    (
+        "persona/attribute/list",
+        "includeSensitive",
+        Member::True,
+        Risk::Sensitive,
+    ),
+    (
+        "persona/attribute/get",
+        "includeSensitive",
+        Member::True,
+        Risk::Sensitive,
+    ),
+];
+
+/// Classify one call: [`classify`] for its URI, raised where [`PAYLOAD_ESCALATIONS`] says
+/// the payload makes it riskier. Never lower than the URI's own risk.
+pub fn classify_call(uri: &str, payload: &serde_json::Value) -> Risk {
+    let risk = classify(uri);
+    let Some(slug) = slug_of(uri) else {
+        return risk;
+    };
+    PAYLOAD_ESCALATIONS
+        .iter()
+        .filter(|(s, member, value, _)| *s == slug && value.matches(payload.get(*member)))
+        .map(|(_, _, _, r)| *r)
+        .fold(risk, |a, b| if b > a { b } else { a })
+}
+
 /// How much of the risky tail is put back in front of a human.
 ///
 /// Cumulative: each level confirms everything the level below it confirms.
@@ -1082,14 +1290,16 @@ pub struct Guard {
 /// keeps the token out of a model's context and out of every tool result
 /// (docs/05-design-notes/hcp.md §4.2, §9.4). A generic gateway such as
 /// `vta_call` takes its payload from the model, so it would put the token
-/// there. A dedicated HCP tool that holds the token itself is V1 work; until
-/// then the family is refused here, before `--allow` is read, so no operator
-/// flag can open it.
+/// there. The family is refused here, before `--allow` is read, so no operator
+/// flag opens it to a generic gateway. A dedicated tool that holds the token
+/// itself (`vta-mcp`'s `hcp_*` tools) is gated by
+/// [`Guard::decide_dedicated`] instead, which applies the rest of the policy.
 const NEVER_BRIDGED: &[(&str, &str)] = &[(
     "hcp/",
     "the Human Context Protocol (hcp/*) is never carried by a generic bridge: its access \
-     token must stay out of the model's context (HCP 10.5). Use an HCP client that holds \
-     the token itself",
+     token must stay out of the model's context (HCP 10.5). Use the bridge's dedicated HCP \
+     tools (vta-mcp's hcp_* tools: request access, then query, read, revise, withdraw, report \
+     a share, read or relinquish the grant by its handle), which hold the token themselves",
 )];
 
 /// Why `uri` is never bridged, or `None` when the risk rules decide it.
@@ -1105,12 +1315,41 @@ impl Guard {
     /// Decide one call. `uri` is the canonical Trust Task URI — for the
     /// convenience tools, the URI they wrap.
     pub fn decide(&self, uri: &str) -> Decision {
-        let risk = classify(uri);
-        let slug = slug_of(uri).unwrap_or(uri);
+        self.decide_at(uri, classify(uri))
+    }
 
+    /// [`decide`](Self::decide) for one call, its risk read from the payload too
+    /// ([`classify_call`]): what a host is asked to approve is what this call does.
+    pub fn decide_call(&self, uri: &str, payload: &serde_json::Value) -> Decision {
+        self.decide_at(uri, classify_call(uri, payload))
+    }
+
+    /// [`decide_call`](Self::decide_call) for a **dedicated** tool: one that
+    /// sends a [`never_bridged`] family's task itself and holds that family's
+    /// secret in this process, so the reason the family is refused to a
+    /// generic gateway does not apply (the HCP tools of `vta-mcp`, which keep
+    /// the access token out of the model's context, HCP 10.5).
+    ///
+    /// Every other rule still applies, in the same order: `--deny`, `--allow`,
+    /// `--read-only`, then the confirmation level. Never call this for a URI
+    /// the model chose: a generic gateway goes through
+    /// [`decide_call`](Self::decide_call), which refuses the family whatever
+    /// the flags.
+    pub fn decide_dedicated(&self, uri: &str, payload: &serde_json::Value) -> Decision {
+        self.decide_policy(uri, classify_call(uri, payload))
+    }
+
+    fn decide_at(&self, uri: &str, risk: Risk) -> Decision {
         if let Some(why) = never_bridged(uri) {
             return Decision::Deny(why.to_string());
         }
+        self.decide_policy(uri, risk)
+    }
+
+    /// The operator's policy for one call: `--deny`, `--allow`, `--read-only`,
+    /// then the confirmation level.
+    fn decide_policy(&self, uri: &str, risk: Risk) -> Decision {
+        let slug = slug_of(uri).unwrap_or(uri);
 
         if let Some(p) = self.deny.iter().find(|p| glob_match(p, slug)) {
             return Decision::Deny(format!(
@@ -1217,6 +1456,159 @@ mod tests {
         assert_eq!(classify(ACL_GRANT), Risk::Sensitive);
     }
 
+    /// Events, calendar and booking: the placements the verb alone would get
+    /// wrong, held so a reordering of the verb tables cannot undo them, and
+    /// every read in those families held to `ReadOnly` (a `--read-only`
+    /// assistant can answer "what's on my calendar" and nothing else).
+    #[test]
+    fn events_calendar_and_booking_are_placed_by_what_they_do() {
+        let at = |slug: &str| {
+            let uri = vti_specs::schema_index::type_uris()
+                .filter(|u| !u.contains('#'))
+                .find(|u| slug_of(u) == Some(slug))
+                .unwrap_or_else(|| panic!("{slug} is not pinned"));
+            classify(uri)
+        };
+        for slug in [
+            "vtc/events/cancel",
+            "vtc/booking/bookings/cancel",
+            "vta/events/cancel",
+            "vtc/events/delete",
+            "vtc/booking/pages/delete",
+            "vta/events/delete",
+            "vtc/events/registrations/withdraw",
+            "vta/calendar/feeds/revoke",
+            "vta/calendar/connectors/remove",
+            "vtc/events/feedback/close",
+        ] {
+            assert_eq!(at(slug), Risk::Destructive, "{slug}");
+        }
+        for slug in [
+            "vta/pcs/member/attest",
+            "vta/calendar/feeds/create",
+            "vta/calendar/busy/share",
+            "vta/calendar/connectors/create",
+            "vta/calendar/connectors/update",
+            "vtc/events/feedback/enrol",
+        ] {
+            assert_eq!(at(slug), Risk::Sensitive, "{slug}");
+        }
+        for slug in [
+            "vtc/events/report",
+            "vtc/events/registrations/register",
+            "vtc/booking/bookings/book",
+            "vtc/events/polls/answer",
+            "vtc/booking/pages/hosts/accept",
+            "vta/events/invited/show",
+            "vta/events/invited/respond",
+            "vta/findtime/create",
+            "vta/findtime/invited/show",
+            "vta/findtime/invited/answer",
+            "vta/findtime/settings/set",
+            "vta/calendar/connectors/authorize/complete",
+        ] {
+            assert_eq!(at(slug), Risk::Mutating, "{slug}");
+        }
+        for slug in [
+            "vtc/events/list",
+            "vtc/events/show",
+            "vtc/events/mine/list",
+            "vtc/booking/slots/list",
+            "vtc/booking/pages/show",
+            "vta/calendar/list",
+            "vta/calendar/export",
+            "vta/calendar/connectors/list",
+            "vta/calendar/connectors/show",
+            // What this VTA offers (VTI-CAL-125): configuration, never a secret.
+            "vta/calendar/connectors/providers/list",
+            "vta/events/list",
+            "vta/events/invited/list",
+            "vta/findtime/show",
+            "vta/findtime/list",
+            "vta/findtime/invited/list",
+            "vta/findtime/settings/show",
+        ] {
+            assert_eq!(at(slug), Risk::ReadOnly, "{slug}");
+        }
+        for slug in ["vta/findtime/close", "vta/findtime/delete"] {
+            assert_eq!(at(slug), Risk::Destructive, "{slug}");
+        }
+    }
+
+    /// VTI-B031: a persona read that asks for the sensitive tier is `Sensitive`, so a
+    /// read-only bridge refuses it and `--confirm sensitive` puts it before a human; the
+    /// same read without it stays `ReadOnly`.
+    #[test]
+    fn a_sensitive_persona_read_is_sensitive() {
+        for slug in ["persona/attribute/list", "persona/attribute/get"] {
+            let uri = vti_specs::schema_index::type_uris()
+                .filter(|u| !u.contains('#'))
+                .find(|u| slug_of(u) == Some(slug))
+                .unwrap_or_else(|| panic!("{slug} is pinned"));
+            assert_eq!(classify(uri), Risk::ReadOnly, "{slug}");
+            assert_eq!(
+                classify_call(uri, &serde_json::json!({ "includeSensitive": true })),
+                Risk::Sensitive,
+                "{slug}"
+            );
+            assert_eq!(
+                classify_call(
+                    uri,
+                    &serde_json::json!({ "includeValues": true, "includeSensitive": false })
+                ),
+                Risk::ReadOnly,
+                "{slug}"
+            );
+            let read_only = Guard {
+                read_only: true,
+                ..Guard::default()
+            };
+            assert!(matches!(
+                read_only.decide_call(uri, &serde_json::json!({ "includeSensitive": true })),
+                Decision::Deny(_)
+            ));
+        }
+    }
+
+    /// VTI-PEV-034: answering a person's invitation `withdraw` gives up a place, so a call
+    /// carrying it is gated as `Destructive`; registering stays `Mutating`, and a payload
+    /// never lowers what the URI is.
+    #[test]
+    fn a_payload_raises_a_call_never_lowers_it() {
+        let respond = vti_specs::schema_index::type_uris()
+            .filter(|u| !u.contains('#'))
+            .find(|u| slug_of(u) == Some("vta/events/invited/respond"))
+            .expect("vta/events/invited/respond is pinned");
+        assert_eq!(
+            classify_call(respond, &serde_json::json!({ "answer": "withdraw" })),
+            Risk::Destructive
+        );
+        assert_eq!(
+            classify_call(respond, &serde_json::json!({ "answer": "going" })),
+            Risk::Mutating
+        );
+        let cancel = vti_specs::schema_index::type_uris()
+            .filter(|u| !u.contains('#'))
+            .find(|u| slug_of(u) == Some("vta/events/cancel"))
+            .expect("vta/events/cancel is pinned");
+        assert_eq!(
+            classify_call(cancel, &serde_json::json!({ "answer": "going" })),
+            Risk::Destructive
+        );
+        let g = Guard {
+            confirm: ConfirmLevel::Destructive,
+            ..Guard::default()
+        };
+        assert!(matches!(
+            g.decide_call(respond, &serde_json::json!({ "answer": "withdraw" })),
+            Decision::Confirm(_)
+        ));
+        assert_eq!(
+            g.decide_call(respond, &serde_json::json!({ "answer": "maybe" })),
+            Decision::Allow
+        );
+    }
+
     #[test]
     fn preview_delete_is_a_read_not_a_delete() {
         // The verb ends in "delete" but the operation only reports what a
@@ -1291,7 +1683,7 @@ mod tests {
         let hcp: Vec<&str> = vti_specs::schema_index::type_uris()
             .filter(|u| !u.contains('#') && u.starts_with("https://trusttasks.org/spec/hcp/"))
             .collect();
-        assert_eq!(hcp.len(), 7, "the seven pinned hcp/* tasks");
+        assert_eq!(hcp.len(), 57, "the fifty-seven pinned hcp/* task versions");
         for uri in hcp {
             assert!(never_bridged(uri).is_some(), "{uri}");
             assert!(
@@ -1304,6 +1696,60 @@ mod tests {
             open.decide("https://trusttasks.org/spec/keys/list/0.2"),
             Decision::Allow
         );
+    }
+
+    /// The dedicated HCP tools are gated by the operator's policy like any
+    /// other tool — `--deny`, `--allow`, `--read-only`, the confirmation level —
+    /// and only the generic-gateway refusal is lifted for them.
+    #[test]
+    fn hcp_9_4_a_dedicated_tool_is_still_held_to_the_operators_policy() {
+        let request = "https://trusttasks.org/spec/hcp/grants/request/0.1";
+        let query = "https://trusttasks.org/spec/hcp/entries/query/0.1";
+        let none = serde_json::Value::Null;
+
+        let open = Guard {
+            confirm: ConfirmLevel::Never,
+            ..Guard::default()
+        };
+        assert_eq!(open.decide_dedicated(request, &none), Decision::Allow);
+        assert_eq!(open.decide_dedicated(query, &none), Decision::Allow);
+        // The generic path still refuses the same URIs.
+        assert!(matches!(
+            open.decide_call(request, &none),
+            Decision::Deny(_)
+        ));
+
+        let denied = Guard {
+            deny: vec!["hcp/*".into()],
+            confirm: ConfirmLevel::Never,
+            ..Guard::default()
+        };
+        assert!(matches!(
+            denied.decide_dedicated(query, &none),
+            Decision::Deny(_)
+        ));
+
+        let elsewhere = Guard {
+            allow: vec!["vta/memory/*".into()],
+            confirm: ConfirmLevel::Never,
+            ..Guard::default()
+        };
+        assert!(matches!(
+            elsewhere.decide_dedicated(query, &none),
+            Decision::Deny(_)
+        ));
+
+        // A read-only bridge may query under a grant but not ask for one.
+        let read_only = Guard {
+            read_only: true,
+            confirm: ConfirmLevel::Never,
+            ..Guard::default()
+        };
+        assert_eq!(read_only.decide_dedicated(query, &none), Decision::Allow);
+        assert!(matches!(
+            read_only.decide_dedicated(request, &none),
+            Decision::Deny(_)
+        ));
     }
 
     #[test]

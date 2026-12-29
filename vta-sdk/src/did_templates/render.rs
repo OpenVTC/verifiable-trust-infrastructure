@@ -67,25 +67,38 @@ pub(super) fn render(tpl: &DidTemplate, vars: &TemplateVars) -> Result<Value, Te
         }
     }
 
-    // Convention: a template that declares `SERVICE_SIGN_IN_PORTAL` (the
-    // `did-host-http*` built-ins) gets its `SignInPortal` entry derived from
-    // `URL` — `<origin>/login`, what a DID-hosting control plane serves and
+    // Convention: a template that declares `SERVICE_SIGN_IN_PORTAL` (every
+    // `did-host-*` built-in) gets its `SignInPortal` entry derived from `URL`
+    // — `<origin>/login`, what a DID-hosting control plane serves and
     // publishes for itself — so the callers that only ever set `URL`
     // (`build_webvh_provision_ask`) mint a DID wallets can sign in to. Only for
     // an https `URL`; otherwise the declared `null` default prunes the entry.
-    // A caller-supplied value, `null` included, always wins.
-    if tpl
-        .optional_vars
-        .contains_key(super::SIGN_IN_PORTAL_SERVICE_VAR)
-        && !vars.contains(super::SIGN_IN_PORTAL_SERVICE_VAR)
-        && let Some(url) = effective.get("URL").and_then(Value::as_str)
-    {
-        let did = effective
-            .get("DID")
-            .and_then(Value::as_str)
-            .unwrap_or("{DID}");
-        if let Ok(entry) = super::sign_in_portal_service(did, url) {
-            effective.insert(super::SIGN_IN_PORTAL_SERVICE_VAR.into(), entry);
+    // `SERVICE_TRUST_TASKS` (every `did-host-*` built-in) is derived the same
+    // way, as `<origin>/api` — the control plane's API is at the origin root
+    // whatever path `URL` carries — for an https or loopback-http `URL`. A caller-supplied value, `null`
+    // included, always wins.
+    let did = effective
+        .get("DID")
+        .and_then(Value::as_str)
+        .unwrap_or("{DID}")
+        .to_string();
+    let derived: [(&str, fn(&str, &str) -> Result<Value, TemplateError>); 2] = [
+        (
+            super::SIGN_IN_PORTAL_SERVICE_VAR,
+            super::sign_in_portal_service,
+        ),
+        (
+            super::TRUST_TASK_HTTPS_SERVICE_VAR,
+            super::trust_task_https_service,
+        ),
+    ];
+    for (var, build) in derived {
+        if tpl.optional_vars.contains_key(var)
+            && !vars.contains(var)
+            && let Some(url) = effective.get("URL").and_then(Value::as_str)
+            && let Ok(entry) = build(&did, url)
+        {
+            effective.insert(var.into(), entry);
         }
     }
 
@@ -103,6 +116,8 @@ pub(super) fn render(tpl: &DidTemplate, vars: &TemplateVars) -> Result<Value, Te
         missing.sort();
         return Err(TemplateError::MissingVars(missing.join(", ")));
     }
+
+    refuse_unused_witnesses(tpl, &effective)?;
 
     // Substitute.
     let rendered = substitute_value(&tpl.document, &effective);
@@ -130,6 +145,37 @@ pub(super) fn render(tpl: &DidTemplate, vars: &TemplateVars) -> Result<Value, Te
     }
 
     Ok(rendered)
+}
+
+/// Refuse a `WITNESSES` value the document does not use. The `room`,
+/// `vtc-group` and `vtc-event` built-ins declared it, and copies stored from
+/// them still do, but nothing reads it: no DID is created with witnesses yet.
+/// Ignoring it would leave the caller believing its log is witnessed.
+fn refuse_unused_witnesses(
+    tpl: &DidTemplate,
+    vars: &HashMap<String, Value>,
+) -> Result<(), TemplateError> {
+    let names_none = match vars.get(super::WITNESSES_VAR) {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(Value::Object(o)) => o.is_empty(),
+        Some(Value::String(s)) => matches!(s.trim(), "" | "[]" | "{}"),
+        Some(_) => false,
+    };
+    if names_none {
+        return Ok(());
+    }
+    let mut used = HashSet::new();
+    walk_placeholders(&tpl.document, &mut used);
+    if used.contains(super::WITNESSES_VAR) {
+        return Ok(());
+    }
+    Err(TemplateError::UnsupportedVar {
+        name: super::WITNESSES_VAR.into(),
+        reason: "witnesses aren't supported yet, and the DID would be created without them. \
+                 Leave it out"
+            .into(),
+    })
 }
 
 fn substitute_value(value: &Value, vars: &HashMap<String, Value>) -> Value {

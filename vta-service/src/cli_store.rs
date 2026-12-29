@@ -10,7 +10,6 @@
 //! callers never need to branch on the hardened flag.
 
 use crate::hardened_bootstrap::derive_storage_key;
-use crate::store::KeyspaceHandle;
 
 /// Derive the storage-encryption key for an offline CLI command.
 ///
@@ -24,9 +23,8 @@ use crate::store::KeyspaceHandle;
 pub async fn load_storage_key_for_cli(
     config: &crate::config::AppConfig,
 ) -> Result<Option<[u8; 32]>, Box<dyn std::error::Error>> {
-    if !config.hardened.enabled {
-        return Ok(None);
-    }
+    // A VTA's store is always encrypted (D8).
+    config.hardened.check()?;
     let seed_store = crate::keys::seed_store::create_seed_store(config)
         .map_err(|e| format!("hardened: failed to create seed store: {e}"))?;
     let seed = zeroize::Zeroizing::new(
@@ -70,7 +68,6 @@ pub struct CliStore {
     /// `&cs.store` to functions that explicitly require `&Store`; prefer
     /// the `Deref` impl (`&*cs` or just `&cs`) in new code.
     pub store: crate::store::Store,
-    enc_key: Option<[u8; 32]>,
     /// The audit sink break-glass rows are written through, built on first
     /// use. One per store, so successive rows share one chain head.
     audit: std::sync::OnceLock<vta_audit::SharedAuditSink>,
@@ -83,16 +80,6 @@ impl std::ops::Deref for CliStore {
     }
 }
 
-impl Drop for CliStore {
-    fn drop(&mut self) {
-        // Zeroize the storage-encryption key when the CLI command finishes so
-        // it does not linger in heap memory. Mirrors `HardenedBootSecrets::drop`.
-        if let Some(ref mut key) = self.enc_key {
-            zeroize::Zeroize::zeroize(key);
-        }
-    }
-}
-
 impl CliStore {
     /// Open the store and, if `hardened.enabled`, load the master seed from
     /// the configured backend and derive the storage-encryption key.
@@ -101,35 +88,54 @@ impl CliStore {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let enc_key = load_storage_key_for_cli(config).await?;
         let store = crate::store::Store::open(&config.store)
-            .map_err(|e| format!("failed to open store: {e}"))?;
-        Ok(Self::from_store(store, enc_key))
-    }
-
-    /// Construct a `CliStore` from an already-open `Store` and an optional
-    /// encryption key.  Use this when the store open needs a custom error
-    /// handler (e.g. `status.rs` which returns early if the daemon is
-    /// running) and the enc_key has been pre-loaded with
-    /// [`load_storage_key_for_cli`].
-    pub fn from_store(store: crate::store::Store, enc_key: Option<[u8; 32]>) -> Self {
-        Self {
-            store,
-            enc_key,
-            audit: std::sync::OnceLock::new(),
+            .map_err(|e| format!("failed to open store: {e}"))?
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        // `[hardened] enabled = false` is retired and ignored, but only a VTA
+        // start converts the plaintext store it left; reading one through
+        // encrypted handles would fail on every row.
+        if let Some(refusal) =
+            crate::config_migrate::unconverted_store_refusal(config, &store).await
+        {
+            return Err(refusal.into());
         }
+        // Read the store in the form the server left it (hidden keys once it
+        // has moved) and seal it under the key, as the daemon does.
+        if let Some(key) = enc_key {
+            vta_support::store_format::seal(&store, key)
+                .await
+                .map_err(|e| format!("failed to read the store's format: {e}"))?;
+        }
+        Ok(Self::from_store(store, None)?)
     }
 
-    /// The storage-encryption key, if hardened configuration is active.
-    /// Pass this to `build_app_state(…, enc_key, …)` for code paths that
-    /// use the full app-state builder instead of opening keyspaces directly.
-    pub fn enc_key(&self) -> Option<[u8; 32]> {
-        self.enc_key
+    /// Construct a `CliStore` from an already-open `Store`, sealing it under
+    /// `enc_key` when one is given (pre-loaded with
+    /// [`load_storage_key_for_cli`]). Use this when the store open needs a
+    /// custom error handler (e.g. `status.rs`, which returns early if the
+    /// daemon is running). The caller applies the store's format first
+    /// (`vta_support::store_format::apply`), as [`Self::open`] does; a store
+    /// the caller has already sealed takes `None`.
+    ///
+    /// The key is held by the store from here: keyspaces opened through the
+    /// `Deref` come out encrypted, and the `CliStore` keeps no copy.
+    pub fn from_store(
+        store: crate::store::Store,
+        enc_key: Option<[u8; 32]>,
+    ) -> Result<Self, vti_common::error::AppError> {
+        if let Some(key) = enc_key {
+            store.seal(key, vta_keyspaces::UNENCRYPTED)?;
+        }
+        Ok(Self {
+            store,
+            audit: std::sync::OnceLock::new(),
+        })
     }
 
     /// The sink break-glass rows go through: the chained sink, as the daemon
     /// writes, so a row made offline is as tamper-evident as one made online
     /// (VTI-AUD-004). The offline CLI holds the store exclusively, so this is
     /// the only writer of the chain while it runs.
-    fn audit_sink(&self) -> Result<vta_audit::SharedAuditSink, vti_common::error::AppError> {
+    pub fn audit_sink(&self) -> Result<vta_audit::SharedAuditSink, vti_common::error::AppError> {
         if let Some(sink) = self.audit.get() {
             return Ok(sink.clone());
         }
@@ -163,6 +169,55 @@ impl CliStore {
             context_id,
         )
         .await?;
+        Ok(())
+    }
+
+    /// [`audit_break_glass`](Self::audit_break_glass) with a detail — what was
+    /// decided and why — for a write whose row must say more than its action.
+    pub async fn audit_break_glass_with_detail(
+        &self,
+        action: &str,
+        resource: &str,
+        detail: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        vta_audit::record_with_detail(
+            &self.audit_sink()?,
+            action,
+            BREAK_GLASS_ACTOR,
+            Some(resource),
+            "committing",
+            Some(BREAK_GLASS_CHANNEL),
+            None,
+            Some(detail),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Refuse an ACL entry for `subject` when its key is a DID document's key
+    /// this VTA holds (VTI-KEY-021), as every online path does. Break-glass
+    /// authority does not change what a key is for: the refusal is audited
+    /// and the error names the fix.
+    pub async fn refuse_a_did_documents_key(
+        &self,
+        subject: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let keys_ks = self.keyspace(crate::keyspaces::KEYS)?;
+        let refused = crate::operations::acl_subject::refuse_a_did_documents_key(
+            &keys_ks,
+            &self.audit_sink()?,
+            BREAK_GLASS_ACTOR,
+            subject,
+            BREAK_GLASS_CHANNEL,
+        )
+        .await;
+        if let Err(e) = refused {
+            // Keep the refusal's row even though nothing else is written.
+            if let Err(persist) = self.persist().await {
+                tracing::warn!(error = %persist, "could not persist the refusal's audit row");
+            }
+            return Err(e.to_string().into());
+        }
         Ok(())
     }
 
@@ -205,20 +260,6 @@ impl CliStore {
             .into()),
         }
     }
-
-    /// Open a keyspace, wrapping it with AES-256-GCM encryption when
-    /// hardened configuration is active. Equivalent to:
-    /// ```rust,ignore
-    /// let ks = store.keyspace(name)?;
-    /// let ks = if let Some(key) = enc_key { ks.with_encryption(key) } else { ks };
-    /// ```
-    pub fn keyspace(&self, name: &str) -> Result<KeyspaceHandle, vti_common::error::AppError> {
-        let ks = self.store.keyspace(name)?;
-        Ok(match self.enc_key {
-            Some(key) => ks.with_encryption(key),
-            None => ks,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -236,8 +277,10 @@ mod tests {
         let config = vti_common::config::StoreConfig {
             data_dir: dir.path().to_path_buf(),
         };
-        let store = crate::store::Store::open(&config).expect("open store");
-        (CliStore::from_store(store, enc_key), dir)
+        let store = crate::store::Store::open(&config)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        (CliStore::from_store(store, enc_key).unwrap(), dir)
     }
 
     /// `from_store` with `None` enc_key → `keyspace()` returns a bare handle.
@@ -252,7 +295,7 @@ mod tests {
         ks.insert_raw("row", b"value".to_vec()).await.unwrap();
         let raw = cs
             .store
-            .keyspace(KS_TEST)
+            .unsealed_keyspace(KS_TEST)
             .unwrap()
             .get_raw("row")
             .await
@@ -274,7 +317,7 @@ mod tests {
         ks.insert_raw("row", b"sensitive".to_vec()).await.unwrap();
         let on_disk = cs
             .store
-            .keyspace(KS_SECRETS)
+            .unsealed_keyspace(KS_SECRETS)
             .unwrap()
             .get_raw("row")
             .await
@@ -294,8 +337,10 @@ mod tests {
         };
 
         {
-            let store = crate::store::Store::open(&config).expect("open");
-            let cs = CliStore::from_store(store, Some(enc_key));
+            let store = crate::store::Store::open(&config)
+                .expect("open")
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+            let cs = CliStore::from_store(store, Some(enc_key)).unwrap();
             cs.keyspace(KS_DATA)
                 .unwrap()
                 .insert_raw("key", b"secret".to_vec())
@@ -304,8 +349,10 @@ mod tests {
             cs.persist().await.unwrap();
         }
         {
-            let store = crate::store::Store::open(&config).expect("reopen");
-            let cs = CliStore::from_store(store, Some(enc_key));
+            let store = crate::store::Store::open(&config)
+                .expect("reopen")
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+            let cs = CliStore::from_store(store, Some(enc_key)).unwrap();
             let val = cs
                 .keyspace(KS_DATA)
                 .unwrap()
@@ -326,8 +373,10 @@ mod tests {
         };
 
         {
-            let store = crate::store::Store::open(&config).expect("open");
-            let cs = CliStore::from_store(store, Some([0x11u8; 32]));
+            let store = crate::store::Store::open(&config)
+                .expect("open")
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+            let cs = CliStore::from_store(store, Some([0x11u8; 32])).unwrap();
             cs.keyspace(KS_DATA)
                 .unwrap()
                 .insert_raw("row", b"secret".to_vec())
@@ -336,28 +385,30 @@ mod tests {
             cs.persist().await.unwrap();
         }
         {
-            let store = crate::store::Store::open(&config).expect("reopen");
-            let cs = CliStore::from_store(store, Some([0x22u8; 32]));
+            let store = crate::store::Store::open(&config)
+                .expect("reopen")
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+            let cs = CliStore::from_store(store, Some([0x22u8; 32])).unwrap();
             let result = cs.keyspace(KS_DATA).unwrap().get_raw("row").await;
             assert!(result.is_err(), "wrong key must fail AAD authentication");
         }
     }
 
-    /// `enc_key()` returns the key passed to `from_store`.
+    /// `from_store` seals the store under the key it is given, and only then.
     #[test]
-    fn cli_store_enc_key_accessor() {
+    fn from_store_seals_only_with_a_key() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = vti_common::config::StoreConfig {
             data_dir: dir.path().to_path_buf(),
         };
-        let store = crate::store::Store::open(&config).expect("open");
+        let store = crate::store::Store::open(&config)
+            .expect("open")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
 
-        let cs_none = CliStore::from_store(store.clone(), None);
-        assert!(cs_none.enc_key().is_none());
-
-        let key = [0x55u8; 32];
-        let cs_some = CliStore::from_store(store, Some(key));
-        assert_eq!(cs_some.enc_key(), Some(key));
+        let cs_none = CliStore::from_store(store.restarted(), None).unwrap();
+        assert!(!cs_none.is_sealed());
+        let cs_some = CliStore::from_store(store, Some([0x55u8; 32])).unwrap();
+        assert!(cs_some.is_sealed());
     }
 
     /// `Deref` to `Store` — `cs.persist()` works without going through `.store`.

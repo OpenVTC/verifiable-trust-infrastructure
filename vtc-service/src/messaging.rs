@@ -9,11 +9,12 @@ use affinidi_tdk::common::TDKSharedState;
 use affinidi_tdk::common::config::TDKConfig;
 use affinidi_tdk::messaging::config::ATMConfig;
 use affinidi_tdk::messaging::profiles::ATMProfile;
+use affinidi_tdk::messaging::protocols::message_pickup::UnprocessableMessage;
 use affinidi_tdk::messaging::{ATM, DidCommTransport};
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use affinidi_tdk::secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
 use futures_util::StreamExt;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tracing::{debug, error, info, warn};
 
 use serde_json::json;
@@ -35,9 +36,10 @@ use crate::trust_tasks::{JoinAuthCtx, TrustTaskOutcome, dispatch_trust_task_core
 /// (the delivery-layer cut-over, D2 P1a) we re-declare the two we act on.
 const TRUST_PING_TYPE: &str = "https://didcomm.org/trust-ping/2.0/ping";
 const TRUST_PONG_TYPE: &str = "https://didcomm.org/trust-ping/2.0/ping-response";
-/// The high-frequency message-pickup status heartbeat. Dispatched as a no-op
-/// (was the framework's `ignore_handler`) and never logged.
-const MESSAGE_PICKUP_STATUS_TYPE: &str = "https://didcomm.org/messagepickup/3.0/status";
+/// The message-pickup status. Dispatched as a no-op (was the framework's
+/// `ignore_handler`) and never logged; the mediator's resync signal is handed
+/// to the inbox watch on the way (see `dispatch`).
+const MESSAGE_PICKUP_STATUS_TYPE: &str = vti_common::inbox::PICKUP_STATUS_TYPE;
 
 // ─── inbox collection (VTI-50) ───────────────────────────────────────────
 //
@@ -110,11 +112,15 @@ pub struct VtcMessaging {
 /// ran with **messaging disabled** — an easy trap, since the only symptom is
 /// a single warn line and outbound `send_to_member` failing forever after.
 ///
-/// Resolution order: the document's first `authentication` relationship (then
-/// any bare `verificationMethod`) for signing, and its first `keyAgreement`
-/// for key agreement. The historical `#key-0`/`#key-1` convention remains the
-/// fallback when no resolver is configured or the DID can't be resolved, so
-/// the production `did:webvh` path is unchanged either way — a `did:webvh`
+/// Resolution order: by role (`vta_sdk::node_keys`) — a key-role document's
+/// `operational` and `messaging` keys and nothing else, a level-1 document's
+/// first `authentication` and first `keyAgreement` entries. The historical
+/// `#key-0`/`#key-1` convention is the fallback only where nothing says the
+/// VTC is a key-role identity: no local key-role ids, and no resolver, a DID
+/// that cannot be resolved, or a resolved level-1 document that lists no key
+/// at all. A resolved key-role document never falls back (its missing role is
+/// an error), and a key-role VTC's own bundle gives its ids locally (below).
+/// The production level-1 `did:webvh` path is unchanged either way — its
 /// document lists those exact ids, so resolution returns them anyway.
 ///
 /// A `did:webs` VTC — level 1 or a key-role identity — passes `key_roles`, the
@@ -122,21 +128,47 @@ pub struct VtcMessaging {
 /// — and they are used without resolving: local state, not an answer the host
 /// serving the document could shape, and no fallback to `#key-0` / `#key-1`,
 /// which such a document does not have.
+///
+/// The receive key is read apart from the sending key: a key-role VTC without
+/// a `messaging` key still signs, and [`VtcKeyIds::key_agreement`] names the
+/// missing role to every receive path, which never takes `#key-1` or another
+/// key in its place.
+///
+/// # Errors
+/// The VTC's resolved document separates its keys by role but gives no usable
+/// `operational` key, or its `keyRoles` / `keyAssurance` cannot be read
+/// ([`vta_sdk::node_keys::NodeKeyError`]). Nothing positional —
+/// `#key-0` included — is used in its place (VTI-KEY-081, VTI-VTA-009,
+/// VTI-KEY-234).
 pub(crate) async fn vtc_key_ids(
     did_resolver: Option<&DIDCacheClient>,
     vtc_did: &str,
     key_roles: Option<&vta_sdk::node_keys::NodeKeyIds>,
-) -> (String, Option<String>) {
+) -> Result<VtcKeyIds, vta_sdk::node_keys::NodeKeyError> {
+    use vta_sdk::node_keys::{NodeKeyError, NodeKeyIds};
     if let Some(ids) = key_roles {
-        return (ids.authentication.clone(), ids.key_agreement.clone());
+        // Local key-role ids (the bundle's): a key-role identity's receive key
+        // is its `messaging` key, never absent in silence.
+        let key_agreement = match &ids.key_agreement {
+            Some(ka) => Ok(Some(ka.clone())),
+            None if ids.attestation.is_empty() => Ok(None),
+            None => Err(NodeKeyError::NoMessagingKey(vtc_did.to_string())),
+        };
+        return Ok(VtcKeyIds {
+            authentication: ids.authentication.clone(),
+            key_agreement,
+        });
     }
     let conventional = || {
-        let ids = vta_sdk::node_keys::NodeKeyIds::conventional(vtc_did);
-        (ids.authentication, ids.key_agreement)
+        let ids = NodeKeyIds::conventional(vtc_did);
+        VtcKeyIds {
+            authentication: ids.authentication,
+            key_agreement: Ok(ids.key_agreement),
+        }
     };
 
     let Some(resolver) = did_resolver else {
-        return conventional();
+        return Ok(conventional());
     };
     let resolved = match resolver.resolve(vtc_did).await {
         Ok(r) => r,
@@ -146,21 +178,40 @@ pub(crate) async fn vtc_key_ids(
                 error = %e,
                 "could not resolve the VTC DID for its key ids — falling back to #key-0/#key-1",
             );
-            return conventional();
+            return Ok(conventional());
         }
     };
     // By relationship and role (`vta_sdk::node_keys`): DIDComm signs with the
     // authentication key and decrypts with the key agreement key.
-    let ids = serde_json::to_value(&resolved.doc)
-        .ok()
-        .and_then(|doc| vta_sdk::node_keys::NodeKeyIds::from_document(vtc_did, &doc).ok());
-    match ids {
-        Some(ids) => (ids.authentication, ids.key_agreement),
+    let Ok(doc) = serde_json::to_value(&resolved.doc) else {
+        return Ok(conventional());
+    };
+    match NodeKeyIds::operational_from_document(vtc_did, &doc) {
+        Ok(authentication) => Ok(VtcKeyIds {
+            authentication,
+            key_agreement: NodeKeyIds::messaging_from_document(vtc_did, &doc),
+        }),
         // A document with no usable verification method at all — keep the old
         // behaviour so the failure surfaces as the existing "signing secret
         // not found" warn rather than some new path.
-        None => conventional(),
+        Err(NodeKeyError::NoSigningKey(_)) => Ok(conventional()),
+        // A key-role identity without its operational key: never a position
+        // instead.
+        Err(e) => Err(e),
     }
+}
+
+/// The VTC's own key ids, as [`vtc_key_ids`] reads them.
+#[derive(Debug)]
+pub(crate) struct VtcKeyIds {
+    /// The key DIDComm and the mediator session authenticate with.
+    pub authentication: String,
+    /// The key the VTC receives with: `Ok(None)` only for a level-1 document
+    /// that lists none (the `#key-1` convention then applies), and
+    /// [`vta_sdk::node_keys::NodeKeyError::NoMessagingKey`] for a key-role
+    /// identity that binds no `messaging` key, which only a receive path
+    /// refuses on.
+    pub key_agreement: Result<Option<String>, vta_sdk::node_keys::NodeKeyError>,
 }
 
 /// Build the delivery-layer [`MessagingService`] over a `DidCommTransport`
@@ -180,7 +231,16 @@ async fn build_messaging(
     tsp_relationships_ks: KeyspaceHandle,
     did_resolver: Option<DIDCacheClient>,
     did_cache: &vti_common::config::DidCacheConfig,
-) -> Result<(Arc<MessagingService>, Arc<ATM>, Arc<ATMProfile>), String> {
+    receipt_policy: Arc<dyn affinidi_messaging_delivery::ReceiptPolicy>,
+) -> Result<
+    (
+        Arc<MessagingService>,
+        Arc<ATM>,
+        Arc<ATMProfile>,
+        Option<broadcast::Receiver<UnprocessableMessage>>,
+    ),
+    String,
+> {
     // One DID-document cache for the whole node. This TDK used to build its
     // own on the SDK defaults, so every DIDComm and TSP message on the mediator
     // socket was checked against a second cache — one the REST and Trust Task
@@ -235,6 +295,11 @@ async fn build_messaging(
     )
     .await
     .map_err(|e| format!("create ATM: {e}"))?;
+    // Subscribed before the websocket can deliver anything: the SDK reports a
+    // frame it could not unpack on a broadcast channel, which reaches only the
+    // receivers that exist when it is sent. Subscribed after the connect, every
+    // frame reported in between went uncounted (`unprocessable_seen`).
+    let unprocessable = atm.get_unprocessable_message_channel();
 
     let profile = ATMProfile::new(
         &atm,
@@ -274,19 +339,23 @@ async fn build_messaging(
         }
     };
     let outbox: Arc<dyn OutboxStore> = Arc::new(VtiOutboxStore::new(outbox_ks));
-    // Receipts are emitted for every message that asks for one, as the VTC's
-    // own DID (VTI-TRN-061); consumed ones settle the VTC's sends, only from
-    // the party each was addressed to (VTI-TRN-062). Clone transport + outbox
-    // before the constructor consumes them: the background loops need their
-    // own handles.
-    let service = Arc::new(MessagingService::with_receipts(
-        transport.clone(),
-        outbox.clone(),
-        Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
-            (*atm).clone(),
-            profile.clone(),
-        )),
-    ));
+    // Receipts go, as the VTC's own DID, only to a sender with standing that
+    // asks for one, charged to its bound (VTI-TRN-061,
+    // `notifications::inbox::VtcReceiptPolicy`); consumed ones settle the
+    // VTC's sends, only from the party each was addressed to (VTI-TRN-062).
+    // Clone transport + outbox before the constructor consumes them: the
+    // background loops need their own handles.
+    let service = Arc::new(
+        MessagingService::with_receipts(
+            transport.clone(),
+            outbox.clone(),
+            Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
+                (*atm).clone(),
+                profile.clone(),
+            )),
+        )
+        .with_receipt_policy(receipt_policy),
+    );
     // Durable outbox: drain sends due entries + retries; outbox-drain confirms
     // Delivered on recipient pickup; confirmation sweep settles expired entries.
     tokio::spawn(affinidi_messaging_delivery::drain_loop(
@@ -316,7 +385,7 @@ async fn build_messaging(
         std::time::Duration::from_secs(60 * 60),
         affinidi_messaging_delivery::reap::TERMINAL_RETENTION,
     ));
-    Ok((service, atm, profile))
+    Ok((service, atm, profile, unprocessable))
 }
 
 /// Enable the mediator websocket (bounded) and bind the [`DidCommTransport`]
@@ -390,8 +459,8 @@ pub async fn run_didcomm_service(
     state: AppState,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
-    let mediator_did = match &config.messaging {
-        Some(m) => m.mediator_did.clone(),
+    let (mediator_did, setup_acl) = match &config.messaging {
+        Some(m) => (m.mediator_did.clone(), m.setup_acl),
         None => {
             warn!("messaging not configured — inbound message handling disabled");
             let _ = shutdown_rx.changed().await;
@@ -477,8 +546,24 @@ pub async fn run_didcomm_service(
         .credential_signer
         .as_ref()
         .and_then(|s| s.key_role_ids().cloned());
+    // Messaging receives, so it needs the receive key as well as the
+    // authentication key.
     let (signing_id, ka_id) =
-        vtc_key_ids(state.did_resolver.as_ref(), vtc_did, key_roles.as_ref()).await;
+        match vtc_key_ids(state.did_resolver.as_ref(), vtc_did, key_roles.as_ref()).await {
+            Ok(VtcKeyIds {
+                authentication,
+                key_agreement: Ok(ka),
+            }) => (authentication, ka),
+            Ok(VtcKeyIds {
+                key_agreement: Err(e),
+                ..
+            })
+            | Err(e) => {
+                error!(%vtc_did, error = %e, "VTC key ids unreadable — messaging disabled");
+                let _ = shutdown_rx.changed().await;
+                return;
+            }
+        };
     let mut secrets = Vec::new();
     if let Some(s) = secrets_resolver.get_secret(&signing_id).await {
         secrets.push(s);
@@ -507,7 +592,7 @@ pub async fn run_didcomm_service(
     // delivery), and `build_messaging` tears its socket down on every failure,
     // so a retry never leaves a second one duelling for the mediator's slot.
     let mut attempt: u32 = 0;
-    let (service, atm, profile) = loop {
+    let (service, atm, profile, unprocessable) = loop {
         match build_messaging(
             secrets.clone(),
             vtc_did,
@@ -516,6 +601,7 @@ pub async fn run_didcomm_service(
             state.tsp_relationships_ks.clone(),
             state.did_resolver.clone(),
             &config.did_cache,
+            crate::notifications::inbox::VtcReceiptPolicy::shared(&state),
         )
         .await
         {
@@ -621,6 +707,15 @@ pub async fn run_didcomm_service(
         // Settle what has evidence and escalate what has none (VTI-TRN-042).
         let sweep_state = state.clone();
         tokio::spawn(async move {
+            // The sweep persists transport sightings beside the push records;
+            // read them back first, so stale rows are pruned after a restart.
+            if let Err(e) = sweep_state
+                .tsp_reach
+                .restore(&sweep_state.member_pushes_ks)
+                .await
+            {
+                warn!(error = %e, "could not restore transport sightings");
+            }
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             loop {
                 tick.tick().await;
@@ -630,6 +725,25 @@ pub async fn run_didcomm_service(
             }
         });
     }
+
+    // `[messaging] setup_acl`: open the VTC's own mediator account, over the
+    // transport the mediator's document says reaches it, on this listener's
+    // profile, and again after every reconnect (`vti_common::mediator_account`).
+    let account = if setup_acl {
+        use vti_common::mediator_account;
+        let arm = mediator_account::resolve_arm(state.did_resolver.as_ref(), &mediator_did).await;
+        Some(tokio::spawn(mediator_account::keep_open(
+            atm.clone(),
+            profile.clone(),
+            vtc_did.to_string(),
+            mediator_did.clone(),
+            arm,
+            service.primary_transport().map(|t| t.connection_state()),
+            "vtc",
+        )))
+    } else {
+        None
+    };
 
     // Collect what live delivery missed, without waiting for a reconnect
     // (VTI-50), and recover when nothing is being delivered at all.
@@ -650,7 +764,7 @@ pub async fn run_didcomm_service(
             vti_common::inbox::Escalation::Never,
         )),
     ));
-    let unprocessable = atm.get_unprocessable_message_channel().map(|rx| {
+    let unprocessable = unprocessable.map(|rx| {
         tokio::spawn(vti_common::inbox::run_unprocessable_report(
             rx,
             inbox.clone(),
@@ -697,6 +811,9 @@ pub async fn run_didcomm_service(
     .await;
 
     catch_up.abort();
+    if let Some(account) = account {
+        account.abort();
+    }
     if let Some(unprocessable) = unprocessable {
         unprocessable.abort();
     }
@@ -745,8 +862,7 @@ async fn run_inbound_loop<S, H, Fut>(
                 let ticket = sender_order
                     .admit(inbound.message.sender.as_deref(), frame_order(&inbound));
                 let work = handle(inbound);
-                tokio::spawn(async move {
-                    let _permit = permit;
+                spawn_holding(permit, async move {
                     // Held to the end of the handler: dropping a barrier's
                     // ticket releases the frames queued behind it.
                     ticket.ready().await;
@@ -760,6 +876,18 @@ async fn run_inbound_loop<S, H, Fut>(
             }
         }
     }
+}
+
+/// Run one frame's handler on its own task, holding `permit` until it ends —
+/// or until it gives the permit back before a deliberate wait
+/// ([`vti_common::inbound_slot::release`]): `auth/oob/prove` holds a refusal
+/// to a time floor (T15), and a burst of those must not pin the pool every
+/// other frame needs.
+fn spawn_holding<F>(permit: tokio::sync::OwnedSemaphorePermit, handler: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(vti_common::inbound_slot::hold(permit, handler));
 }
 
 /// How one inbound frame takes part in per-sender ordering: a TSP
@@ -845,11 +973,8 @@ async fn handle_inbound_frame(
         .to(to.clone())
         .thid(reply.thid)
         .finalize();
-    match atm
-        .pack_encrypted(&reply_msg, &to, Some(vtc_did), Some(vtc_did))
-        .await
-    {
-        Ok((packed, _)) => {
+    match vti_common::didcomm_pack::pack_authcrypt(atm, &reply_msg, &to, vtc_did).await {
+        Ok(packed) => {
             match service
                 .send(&to, packed.into_bytes(), Delivery::BestEffort)
                 .await
@@ -1331,12 +1456,28 @@ struct Reply {
 async fn dispatch(inbound: Inbound, state: &AppState) -> Option<Reply> {
     let msg: Message = serde_json::from_slice(&inbound.message.payload).ok()?;
 
-    // Message-pickup status heartbeat: dispatch silently (was `ignore_handler`)
-    // — no handler, no log line. The one that lands here answers a
-    // live-delivery-change, which already redelivers the inbox; acting on
-    // missed messages is `vti_common::inbox::run_inbox_watch`'s, whose status requests are
-    // answered to their own waiter and never reach this dispatcher.
+    // Message-pickup status: no handler, no reply. A threaded one answers a
+    // live-delivery-change, which already redelivers the inbox (the inbox
+    // watch's own status requests are answered to their waiter and never
+    // reach this dispatcher). An unthreaded one from our mediator is its
+    // resync signal — a live push it could not queue is waiting — handed to
+    // the inbox watch, which asks for redelivery now rather than at its next
+    // check (`vti_common::inbox::run_inbox_watch`).
     if msg.typ == MESSAGE_PICKUP_STATUS_TYPE {
+        if let Some(messaging) = state.didcomm.get() {
+            let sender = inbound
+                .message
+                .sender
+                .as_deref()
+                .filter(|_| inbound.message.verified);
+            messaging.inbox.note_mediator_status(
+                &msg.typ,
+                msg.thid.as_deref(),
+                &msg.body,
+                sender,
+                &messaging.profile,
+            );
+        }
         return None;
     }
 
@@ -1757,8 +1898,11 @@ pub(crate) fn parse_disposition(s: &str) -> Result<Disposition, String> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+    use crate::clock;
     use serde_json::json;
+    use std::time::SystemTime;
 
     // ── run_inbound_loop ────────────────────────────────────────────
 
@@ -1776,6 +1920,54 @@ mod tests {
             None,
             affinidi_messaging_core::InboundAck(id.into()),
         )
+    }
+
+    /// T15's floor must not pin the inbound pool (MAX_INFLIGHT_INBOUND): a
+    /// burst of held refusals — handlers that, as a refused `auth/oob/prove`
+    /// does, give their permit back (`inbound_slot::release`) and then hold
+    /// their answer — does not stall the frames after them. DIDComm, so no
+    /// per-sender ordering is involved.
+    #[tokio::test]
+    async fn held_refusals_do_not_block_other_inbound_frames() {
+        let burst = MAX_INFLIGHT_INBOUND * 4;
+        let mut frames: Vec<Inbound> = (0..burst)
+            .map(|i| {
+                frame(
+                    &format!("held-{i}"),
+                    &format!("did:key:z{i}"),
+                    Protocol::DIDComm,
+                )
+            })
+            .collect();
+        frames.push(frame("ordinary", "did:key:zOther", Protocol::DIDComm));
+        let stream = futures_util::stream::iter(frames).chain(futures_util::stream::pending());
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (release_held, held) = watch::channel(false);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_tx = Arc::new(std::sync::Mutex::new(Some(done_tx)));
+
+        let loop_task = tokio::spawn(async move {
+            run_inbound_loop(Box::pin(stream), &mut shutdown_rx, move |inbound| {
+                let mut held = held.clone();
+                let done_tx = done_tx.clone();
+                async move {
+                    if inbound.message.id == "ordinary" {
+                        let _ = done_tx.lock().unwrap().take().unwrap().send(());
+                    } else {
+                        assert!(vti_common::inbound_slot::release());
+                        let _ = held.changed().await;
+                    }
+                }
+            })
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("the frame after a burst of held refusals was handled at once")
+            .unwrap();
+        let _ = release_held.send(true);
+        loop_task.abort();
     }
 
     /// The deadlock this loop had: a handler that waits on a frame arriving
@@ -1940,7 +2132,7 @@ mod tests {
         let doc = json!({
             "id": "urn:uuid:reply",
             "type": "https://trusttasks.org/spec/registry/record/put/0.3#response",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": clock::secs(SystemTime::now()),
             "threadId": "urn:uuid:request",
             "payload": { "ok": true, "created": true },
         });
@@ -1973,7 +2165,7 @@ mod tests {
         let request = serde_json::to_vec(&json!({
             "id": "urn:uuid:req",
             "type": "https://trusttasks.org/spec/registry/record/query/0.3",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": clock::secs(SystemTime::now()),
             "payload": {},
         }))
         .unwrap();
@@ -1984,7 +2176,7 @@ mod tests {
         let unthreaded = serde_json::to_vec(&json!({
             "id": "urn:uuid:resp",
             "type": "https://trusttasks.org/spec/registry/record/put/0.3#response",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": clock::secs(SystemTime::now()),
             "payload": { "ok": true },
         }))
         .unwrap();
@@ -2003,7 +2195,7 @@ mod tests {
         let error = serde_json::to_vec(&json!({
             "id": "urn:uuid:err",
             "type": crate::trust_tasks::helpers::framework_error_type_uri().to_string(),
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": clock::secs(SystemTime::now()),
             "threadId": "urn:uuid:request",
             "payload": { "code": "permissionDenied" },
         }))
@@ -2058,7 +2250,7 @@ mod tests {
     /// profile ask and its git-ns view can be told apart in the log.
     #[test]
     fn the_request_log_names_the_enveloped_task() {
-        const VIEW: &str = "https://trusttasks.org/spec/git-ns/view/0.6";
+        const VIEW: &str = "https://trusttasks.org/spec/git-ns/view/0.7";
         let enveloped = Message::build(
             "m1".to_string(),
             vti_common::capability_client::TRUST_TASK_ENVELOPE_TYPE.to_string(),

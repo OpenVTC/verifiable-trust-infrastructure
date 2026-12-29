@@ -1,0 +1,892 @@
+//! Black-box capture of webauthn-rs 0.5.5 wire shapes, stored shapes and
+//! verification behaviour, through its public API only.
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD as B64};
+use ciborium::Value as C;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use webauthn_rs::prelude::*;
+
+const RP: &str = "vtc.example.com";
+const ORIGIN: &str = "https://vtc.example.com";
+
+enum Key {
+    Ed(ed25519_dalek::SigningKey),
+    P256(p256::ecdsa::SigningKey),
+    Rsa(aws_lc_rs::signature::RsaKeyPair),
+}
+
+impl Key {
+    fn ed(seed: u8) -> Self {
+        Key::Ed(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+    }
+    fn p256(seed: u8) -> Self {
+        Key::P256(p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap())
+    }
+    fn rsa() -> Self {
+        Key::Rsa(
+            aws_lc_rs::signature::RsaKeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap(),
+        )
+    }
+    fn cose(&self) -> Vec<u8> {
+        let m = match self {
+            Key::Ed(k) => C::Map(vec![
+                (C::Integer(1.into()), C::Integer(1.into())),
+                (C::Integer(3.into()), C::Integer((-8).into())),
+                (C::Integer((-1).into()), C::Integer(6.into())),
+                (
+                    C::Integer((-2).into()),
+                    C::Bytes(k.verifying_key().to_bytes().to_vec()),
+                ),
+            ]),
+            Key::P256(k) => {
+                let p = k.verifying_key().to_encoded_point(false);
+                C::Map(vec![
+                    (C::Integer(1.into()), C::Integer(2.into())),
+                    (C::Integer(3.into()), C::Integer((-7).into())),
+                    (C::Integer((-1).into()), C::Integer(1.into())),
+                    (C::Integer((-2).into()), C::Bytes(p.x().unwrap().to_vec())),
+                    (C::Integer((-3).into()), C::Bytes(p.y().unwrap().to_vec())),
+                ])
+            }
+            Key::Rsa(k) => {
+                use aws_lc_rs::signature::KeyPair;
+                let der = k.public_key().as_ref().to_vec();
+                let (n, e) = parse_rsa_pub(&der);
+                C::Map(vec![
+                    (C::Integer(1.into()), C::Integer(3.into())),
+                    (C::Integer(3.into()), C::Integer((-257).into())),
+                    (C::Integer((-1).into()), C::Bytes(n)),
+                    (C::Integer((-2).into()), C::Bytes(e)),
+                ])
+            }
+        };
+        cbor(&m)
+    }
+    fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        match self {
+            Key::Ed(k) => {
+                use ed25519_dalek::Signer;
+                k.sign(msg).to_bytes().to_vec()
+            }
+            Key::P256(k) => {
+                use p256::ecdsa::signature::Signer;
+                let s: p256::ecdsa::Signature = k.sign(msg);
+                s.to_der().as_bytes().to_vec()
+            }
+            Key::Rsa(k) => {
+                let rng = aws_lc_rs::rand::SystemRandom::new();
+                let mut sig = vec![0u8; k.public_modulus_len()];
+                k.sign(&aws_lc_rs::signature::RSA_PKCS1_SHA256, &rng, msg, &mut sig)
+                    .unwrap();
+                sig
+            }
+        }
+    }
+}
+
+/// Minimal DER RSAPublicKey (SEQUENCE { INTEGER n, INTEGER e }) parse.
+fn parse_rsa_pub(der: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    fn read_len(b: &[u8], i: &mut usize) -> usize {
+        let l = b[*i] as usize;
+        *i += 1;
+        if l < 0x80 {
+            l
+        } else {
+            let n = l & 0x7f;
+            let mut v = 0usize;
+            for _ in 0..n {
+                v = (v << 8) | b[*i] as usize;
+                *i += 1;
+            }
+            v
+        }
+    }
+    let mut i = 0;
+    assert_eq!(der[i], 0x30);
+    i += 1;
+    let _ = read_len(der, &mut i);
+    assert_eq!(der[i], 0x02);
+    i += 1;
+    let nl = read_len(der, &mut i);
+    let mut n = der[i..i + nl].to_vec();
+    i += nl;
+    assert_eq!(der[i], 0x02);
+    i += 1;
+    let el = read_len(der, &mut i);
+    let e = der[i..i + el].to_vec();
+    while n.first() == Some(&0) {
+        n.remove(0);
+    }
+    (n, e)
+}
+
+fn cbor(v: &C) -> Vec<u8> {
+    let mut out = Vec::new();
+    ciborium::into_writer(v, &mut out).unwrap();
+    out
+}
+
+#[derive(Clone)]
+struct ClientOpts {
+    ctype: String,
+    origin: String,
+    cross_origin: Option<Value>,
+    top_origin: Option<String>,
+    challenge_override: Option<Vec<u8>>,
+}
+impl ClientOpts {
+    fn create() -> Self {
+        Self {
+            ctype: "webauthn.create".into(),
+            origin: ORIGIN.into(),
+            cross_origin: Some(json!(false)),
+            top_origin: None,
+            challenge_override: None,
+        }
+    }
+    fn get() -> Self {
+        Self {
+            ctype: "webauthn.get".into(),
+            ..Self::create()
+        }
+    }
+}
+
+fn client_data(o: &ClientOpts, challenge: &[u8]) -> Vec<u8> {
+    let ch = o.challenge_override.clone().unwrap_or(challenge.to_vec());
+    let mut v = json!({"type": o.ctype, "challenge": B64.encode(ch), "origin": o.origin});
+    if let Some(c) = &o.cross_origin {
+        v["crossOrigin"] = c.clone();
+    }
+    if let Some(t) = &o.top_origin {
+        v["topOrigin"] = json!(t);
+    }
+    serde_json::to_vec(&v).unwrap()
+}
+
+#[derive(Clone)]
+struct RegOpts {
+    rp_id: String,
+    flags: u8,
+    counter: u32,
+    fmt: String,
+    att_stmt: Option<C>, // None = default per fmt
+    aaguid: [u8; 16],
+    raw_id_override: Option<Vec<u8>>,
+    id_override: Option<String>,
+    cose_override: Option<Vec<u8>>,
+    trailing: Vec<u8>,
+    transports: Option<Value>,
+    extra_top: Option<(String, Value)>,
+    packed_self: bool,
+}
+impl Default for RegOpts {
+    fn default() -> Self {
+        Self {
+            rp_id: RP.into(),
+            flags: 0x45,
+            counter: 0,
+            fmt: "none".into(),
+            att_stmt: None,
+            aaguid: [0; 16],
+            raw_id_override: None,
+            id_override: None,
+            cose_override: None,
+            trailing: vec![],
+            transports: None,
+            extra_top: None,
+            packed_self: false,
+        }
+    }
+}
+
+fn reg_json(
+    ccr: &CreationChallengeResponse,
+    key: &Key,
+    cred_id: &[u8],
+    c: &ClientOpts,
+    r: &RegOpts,
+) -> Value {
+    let cdj = client_data(c, ccr.public_key.challenge.as_ref());
+    let mut ad = Sha256::digest(r.rp_id.as_bytes()).to_vec();
+    ad.push(r.flags);
+    ad.extend_from_slice(&r.counter.to_be_bytes());
+    ad.extend_from_slice(&r.aaguid);
+    ad.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+    ad.extend_from_slice(cred_id);
+    ad.extend_from_slice(&r.cose_override.clone().unwrap_or_else(|| key.cose()));
+    ad.extend_from_slice(&r.trailing);
+    let att_stmt = match &r.att_stmt {
+        Some(s) => s.clone(),
+        None if r.packed_self => {
+            let msg = [&ad[..], &Sha256::digest(&cdj)[..]].concat();
+            let alg = match key {
+                Key::Ed(_) => -8,
+                Key::P256(_) => -7,
+                Key::Rsa(_) => -257,
+            };
+            C::Map(vec![
+                (C::Text("alg".into()), C::Integer(alg.into())),
+                (C::Text("sig".into()), C::Bytes(key.sign(&msg))),
+            ])
+        }
+        None => C::Map(vec![]),
+    };
+    let ao = cbor(&C::Map(vec![
+        (C::Text("fmt".into()), C::Text(r.fmt.clone())),
+        (C::Text("attStmt".into()), att_stmt),
+        (C::Text("authData".into()), C::Bytes(ad)),
+    ]));
+    let raw = r.raw_id_override.clone().unwrap_or(cred_id.to_vec());
+    let mut v = json!({
+        "id": r.id_override.clone().unwrap_or(B64.encode(&raw)),
+        "rawId": B64.encode(&raw),
+        "type": "public-key",
+        "response": {"attestationObject": B64.encode(ao), "clientDataJSON": B64.encode(cdj)},
+    });
+    if let Some(t) = &r.transports {
+        v["response"]["transports"] = t.clone();
+    }
+    if let Some((k, x)) = &r.extra_top {
+        v[k] = x.clone();
+    }
+    v
+}
+
+#[derive(Clone)]
+struct AssertOpts {
+    rp_id: String,
+    flags: u8,
+    counter: u32,
+    user_handle: Option<Value>,
+    corrupt_sig: bool,
+    raw_id_override: Option<Vec<u8>>,
+    id_override: Option<String>,
+    trailing: Vec<u8>,
+}
+impl Default for AssertOpts {
+    fn default() -> Self {
+        Self {
+            rp_id: RP.into(),
+            flags: 0x05,
+            counter: 1,
+            user_handle: None,
+            corrupt_sig: false,
+            raw_id_override: None,
+            id_override: None,
+            trailing: vec![],
+        }
+    }
+}
+
+fn assert_json(challenge: &[u8], key: &Key, cred_id: &[u8], c: &ClientOpts, a: &AssertOpts) -> Value {
+    let cdj = client_data(c, challenge);
+    let mut ad = Sha256::digest(a.rp_id.as_bytes()).to_vec();
+    ad.push(a.flags);
+    ad.extend_from_slice(&a.counter.to_be_bytes());
+    ad.extend_from_slice(&a.trailing);
+    let mut sig = key.sign(&[&ad[..], &Sha256::digest(&cdj)[..]].concat());
+    if a.corrupt_sig {
+        let n = sig.len();
+        sig[n - 1] ^= 0x01;
+    }
+    let raw = a.raw_id_override.clone().unwrap_or(cred_id.to_vec());
+    let mut v = json!({
+        "id": a.id_override.clone().unwrap_or(B64.encode(&raw)),
+        "rawId": B64.encode(&raw),
+        "type": "public-key",
+        "response": {
+            "authenticatorData": B64.encode(ad),
+            "clientDataJSON": B64.encode(cdj),
+            "signature": B64.encode(sig),
+        },
+    });
+    if let Some(h) = &a.user_handle {
+        v["response"]["userHandle"] = h.clone();
+    }
+    v
+}
+
+fn webauthn() -> Webauthn {
+    let url = url::Url::parse(ORIGIN).unwrap();
+    WebauthnBuilder::new(RP, &url)
+        .unwrap()
+        .rp_name("Verifiable Trust Infrastructure")
+        .build()
+        .unwrap()
+}
+
+fn with_algs(state: &PasskeyRegistration, algs: &[&str]) -> PasskeyRegistration {
+    let mut v = serde_json::to_value(state).unwrap();
+    *v.pointer_mut("/rs/credential_algorithms").unwrap() = json!(algs);
+    serde_json::from_value(v).unwrap()
+}
+
+fn with_challenge(state: &PasskeyAuthentication, ch: &[u8]) -> PasskeyAuthentication {
+    let mut v = serde_json::to_value(state).unwrap();
+    *v.pointer_mut("/ast/challenge").unwrap() = json!(B64.encode(ch));
+    serde_json::from_value(v).unwrap()
+}
+
+struct Out {
+    results: BTreeMap<String, String>,
+    fixtures: BTreeMap<String, Value>,
+}
+
+impl Out {
+    fn rec<T: std::fmt::Debug, E: std::fmt::Debug>(&mut self, name: &str, r: &Result<T, E>) {
+        let s = match r {
+            Ok(_) => "OK".to_string(),
+            Err(e) => format!("ERR {e:?}"),
+        };
+        println!("{name}: {s}");
+        self.results.insert(name.into(), s);
+    }
+}
+
+fn register(
+    w: &Webauthn,
+    key: &Key,
+    cred_id: &[u8],
+    algs: &[&str],
+    c: &ClientOpts,
+    r: &RegOpts,
+) -> Result<Passkey, String> {
+    let (ccr, st) = w
+        .start_passkey_registration(uuid::Uuid::from_u128(7), "n", "d", None)
+        .unwrap();
+    let st = with_algs(&st, algs);
+    let j = reg_json(&ccr, key, cred_id, c, r);
+    let cred: RegisterPublicKeyCredential =
+        serde_json::from_value(j).map_err(|e| format!("DESER {e}"))?;
+    w.finish_passkey_registration(&cred, &st)
+        .map_err(|e| format!("{e:?}"))
+}
+
+fn authenticate(
+    w: &Webauthn,
+    pk: &Passkey,
+    key: &Key,
+    c: &ClientOpts,
+    a: &AssertOpts,
+) -> Result<AuthenticationResult, String> {
+    let (rcr, st) = w.start_passkey_authentication(std::slice::from_ref(pk)).unwrap();
+    let j = assert_json(rcr.public_key.challenge.as_ref(), key, pk.cred_id().as_ref(), c, a);
+    let cred: PublicKeyCredential = serde_json::from_value(j).map_err(|e| format!("DESER {e}"))?;
+    w.finish_passkey_authentication(&cred, &st)
+        .map_err(|e| format!("{e:?}"))
+}
+
+fn main() {
+    let w = webauthn();
+    let mut o = Out {
+        results: BTreeMap::new(),
+        fixtures: BTreeMap::new(),
+    };
+    let all = ["ES256", "RS256", "EDDSA"];
+
+    // ---------------- Wire: creation options -----------------------------
+    let uid = uuid::Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10);
+    let (ccr, reg_state) = w
+        .start_passkey_registration(uid, "alice name", "Alice Display", None)
+        .unwrap();
+    o.fixtures
+        .insert("ccr_default".into(), serde_json::to_value(&ccr).unwrap());
+    o.fixtures.insert(
+        "reg_state_default".into(),
+        serde_json::to_value(&reg_state).unwrap(),
+    );
+    let excl: Vec<CredentialID> = vec![vec![1u8, 2, 3].into(), vec![0xffu8; 20].into()];
+    let (ccr_x, _) = w
+        .start_passkey_registration(uid, "alice name", "Alice Display", Some(excl))
+        .unwrap();
+    o.fixtures
+        .insert("ccr_exclude".into(), serde_json::to_value(&ccr_x).unwrap());
+    let (ccr_e, _) = w
+        .start_passkey_registration(uid, "alice name", "Alice Display", Some(vec![]))
+        .unwrap();
+    o.fixtures.insert(
+        "ccr_exclude_empty".into(),
+        serde_json::to_value(&ccr_e).unwrap(),
+    );
+
+    // ---------------- Register Ed25519 / ES256 / RS256 -------------------
+    let ed = Key::ed(9);
+    let p = Key::p256(11);
+    let rsa = Key::rsa();
+    let ed_id = vec![0xE1u8; 16];
+    let p_id = vec![0xE2u8; 32];
+    let rsa_id = vec![0xE3u8; 16];
+    let (ccr1, st1) = w
+        .start_passkey_registration(uid, "n", "d", None)
+        .unwrap();
+    let st1 = with_algs(&st1, &all);
+    let reg1 = reg_json(&ccr1, &ed, &ed_id, &ClientOpts::create(), &RegOpts::default());
+    o.fixtures.insert("reg_cred_ed_input".into(), reg1.clone());
+    let rc1: RegisterPublicKeyCredential = serde_json::from_value(reg1).unwrap();
+    o.fixtures.insert(
+        "reg_cred_ed_reserialized".into(),
+        serde_json::to_value(&rc1).unwrap(),
+    );
+    let pk_ed = w.finish_passkey_registration(&rc1, &st1).unwrap();
+    o.fixtures
+        .insert("passkey_ed25519".into(), serde_json::to_value(&pk_ed).unwrap());
+    println!("ed pubkey debug: {:?}", pk_ed.get_public_key());
+
+    let pk_p = register(&w, &p, &p_id, &all, &ClientOpts::create(), &RegOpts {
+        transports: Some(json!(["usb", "internal", "hybrid", "nfc", "ble", "smart-card", "bogus"])),
+        flags: 0x45 | 0x08 | 0x10,
+        ..Default::default()
+    });
+    o.rec("reg_es256_with_transports_be_bs", &pk_p);
+    let pk_p = pk_p.unwrap();
+    o.fixtures
+        .insert("passkey_es256_be_bs_transports".into(), serde_json::to_value(&pk_p).unwrap());
+    let pk_rsa = register(&w, &rsa, &rsa_id, &all, &ClientOpts::create(), &RegOpts::default());
+    o.rec("reg_rs256", &pk_rsa);
+    let pk_rsa = pk_rsa.unwrap();
+    o.fixtures
+        .insert("passkey_rs256".into(), serde_json::to_value(&pk_rsa).unwrap());
+
+    // Default algs (no EDDSA) refuse ed25519.
+    let r = register(&w, &ed, &ed_id, &["ES256", "RS256"], &ClientOpts::create(), &RegOpts::default());
+    o.rec("reg_ed_not_in_algs", &r);
+
+    // ---------------- Registration negatives -----------------------------
+    let base = RegOpts::default();
+    let cases: Vec<(&str, ClientOpts, RegOpts)> = vec![
+        ("reg_no_uv", ClientOpts::create(), RegOpts { flags: 0x41, ..base.clone() }),
+        ("reg_no_up", ClientOpts::create(), RegOpts { flags: 0x44, ..base.clone() }),
+        ("reg_no_up_no_uv", ClientOpts::create(), RegOpts { flags: 0x40, ..base.clone() }),
+        ("reg_no_at", ClientOpts::create(), RegOpts { flags: 0x05, ..base.clone() }),
+        ("reg_bs_without_be", ClientOpts::create(), RegOpts { flags: 0x45 | 0x10, ..base.clone() }),
+        ("reg_be_only", ClientOpts::create(), RegOpts { flags: 0x45 | 0x08, ..base.clone() }),
+        ("reg_wrong_rp", ClientOpts::create(), RegOpts { rp_id: "evil.example".into(), ..base.clone() }),
+        ("reg_wrong_type", ClientOpts { ctype: "webauthn.get".into(), ..ClientOpts::create() }, base.clone()),
+        ("reg_wrong_challenge", ClientOpts { challenge_override: Some(vec![1, 2, 3]), ..ClientOpts::create() }, base.clone()),
+        ("reg_wrong_origin", ClientOpts { origin: "https://evil.example".into(), ..ClientOpts::create() }, base.clone()),
+        ("reg_origin_trailing_slash", ClientOpts { origin: "https://vtc.example.com/".into(), ..ClientOpts::create() }, base.clone()),
+        ("reg_origin_port", ClientOpts { origin: "https://vtc.example.com:8443".into(), ..ClientOpts::create() }, base.clone()),
+        ("reg_origin_default_port", ClientOpts { origin: "https://vtc.example.com:443".into(), ..ClientOpts::create() }, base.clone()),
+        ("reg_origin_http", ClientOpts { origin: "http://vtc.example.com".into(), ..ClientOpts::create() }, base.clone()),
+        ("reg_origin_subdomain", ClientOpts { origin: "https://a.vtc.example.com".into(), ..ClientOpts::create() }, base.clone()),
+        ("reg_origin_uppercase", ClientOpts { origin: "https://VTC.example.com".into(), ..ClientOpts::create() }, base.clone()),
+        ("reg_cross_origin_true", ClientOpts { cross_origin: Some(json!(true)), ..ClientOpts::create() }, base.clone()),
+        ("reg_cross_origin_absent", ClientOpts { cross_origin: None, ..ClientOpts::create() }, base.clone()),
+        ("reg_top_origin_same", ClientOpts { top_origin: Some(ORIGIN.into()), ..ClientOpts::create() }, base.clone()),
+        ("reg_top_origin_other", ClientOpts { top_origin: Some("https://evil.example".into()), cross_origin: Some(json!(true)), ..ClientOpts::create() }, base.clone()),
+        ("reg_aaguid_nonzero_none", ClientOpts::create(), RegOpts { aaguid: [7; 16], ..base.clone() }),
+        ("reg_none_nonempty_attstmt", ClientOpts::create(), RegOpts { att_stmt: Some(C::Map(vec![(C::Text("x".into()), C::Integer(1.into()))])), ..base.clone() }),
+        ("reg_fmt_unknown", ClientOpts::create(), RegOpts { fmt: "foo".into(), ..base.clone() }),
+        ("reg_fmt_fido_u2f_empty", ClientOpts::create(), RegOpts { fmt: "fido-u2f".into(), ..base.clone() }),
+        ("reg_fmt_tpm_empty", ClientOpts::create(), RegOpts { fmt: "tpm".into(), ..base.clone() }),
+        ("reg_fmt_android_key_empty", ClientOpts::create(), RegOpts { fmt: "android-key".into(), ..base.clone() }),
+        ("reg_fmt_apple_empty", ClientOpts::create(), RegOpts { fmt: "apple".into(), ..base.clone() }),
+        ("reg_fmt_packed_self_valid", ClientOpts::create(), RegOpts { fmt: "packed".into(), packed_self: true, ..base.clone() }),
+        ("reg_fmt_packed_empty", ClientOpts::create(), RegOpts { fmt: "packed".into(), ..base.clone() }),
+        ("reg_fmt_packed_bad_sig", ClientOpts::create(), RegOpts { fmt: "packed".into(), att_stmt: Some(C::Map(vec![(C::Text("alg".into()), C::Integer((-8).into())), (C::Text("sig".into()), C::Bytes(vec![0; 64]))])), ..base.clone() }),
+        ("reg_fmt_packed_alg_mismatch", ClientOpts::create(), RegOpts { fmt: "packed".into(), att_stmt: Some(C::Map(vec![(C::Text("alg".into()), C::Integer((-7).into())), (C::Text("sig".into()), C::Bytes(vec![0; 64]))])), ..base.clone() }),
+        ("reg_fmt_packed_bogus_x5c", ClientOpts::create(), RegOpts { fmt: "packed".into(), att_stmt: Some(C::Map(vec![(C::Text("alg".into()), C::Integer((-7).into())), (C::Text("sig".into()), C::Bytes(vec![0; 64])), (C::Text("x5c".into()), C::Array(vec![C::Bytes(vec![0x30, 0x03, 0x02, 0x01, 0x00])]))])), ..base.clone() }),
+        ("reg_trailing_garbage", ClientOpts::create(), RegOpts { trailing: vec![0xff, 0x00], ..base.clone() }),
+        ("reg_ed_with_ext_flag_no_ext", ClientOpts::create(), RegOpts { flags: 0xC5, ..base.clone() }),
+        ("reg_ed_with_ext", ClientOpts::create(), RegOpts { flags: 0xC5, trailing: cbor(&C::Map(vec![(C::Text("credProtect".into()), C::Integer(2.into()))])), ..base.clone() }),
+        ("reg_ext_without_flag", ClientOpts::create(), RegOpts { trailing: cbor(&C::Map(vec![(C::Text("credProtect".into()), C::Integer(2.into()))])), ..base.clone() }),
+        ("reg_rawid_mismatch", ClientOpts::create(), RegOpts { raw_id_override: Some(vec![9; 16]), ..base.clone() }),
+        ("reg_id_mismatch", ClientOpts::create(), RegOpts { id_override: Some(B64.encode([9u8; 16])), ..base.clone() }),
+        ("reg_counter_nonzero", ClientOpts::create(), RegOpts { counter: 5, ..base.clone() }),
+        ("reg_with_clientExtensionResults", ClientOpts::create(), RegOpts { extra_top: Some(("clientExtensionResults".into(), json!({"credProps": {"rk": true}}))), ..base.clone() }),
+        ("reg_with_extensions_member", ClientOpts::create(), RegOpts { extra_top: Some(("extensions".into(), json!({"credProps": {"rk": true}}))), ..base.clone() }),
+        ("reg_with_authenticatorAttachment", ClientOpts::create(), RegOpts { extra_top: Some(("authenticatorAttachment".into(), json!("platform"))), ..base.clone() }),
+        ("reg_with_unknown_member", ClientOpts::create(), RegOpts { extra_top: Some(("bogusMember".into(), json!(1))), ..base.clone() }),
+        ("reg_transports_unknown_only", ClientOpts::create(), RegOpts { transports: Some(json!(["zzz"])), ..base.clone() }),
+        ("reg_cose_okp_alg_es256", ClientOpts::create(), RegOpts { cose_override: Some(cbor(&C::Map(vec![(C::Integer(1.into()), C::Integer(1.into())), (C::Integer(3.into()), C::Integer((-7).into())), (C::Integer((-1).into()), C::Integer(6.into())), (C::Integer((-2).into()), C::Bytes(vec![1; 32]))]))), ..base.clone() }),
+        ("reg_cose_ed448", ClientOpts::create(), RegOpts { cose_override: Some(cbor(&C::Map(vec![(C::Integer(1.into()), C::Integer(1.into())), (C::Integer(3.into()), C::Integer((-8).into())), (C::Integer((-1).into()), C::Integer(7.into())), (C::Integer((-2).into()), C::Bytes(vec![1; 57]))]))), ..base.clone() }),
+        ("reg_cose_ed_short_x", ClientOpts::create(), RegOpts { cose_override: Some(cbor(&C::Map(vec![(C::Integer(1.into()), C::Integer(1.into())), (C::Integer(3.into()), C::Integer((-8).into())), (C::Integer((-1).into()), C::Integer(6.into())), (C::Integer((-2).into()), C::Bytes(vec![1; 31]))]))), ..base.clone() }),
+        ("reg_cose_ed_no_kty", ClientOpts::create(), RegOpts { cose_override: Some(cbor(&C::Map(vec![(C::Integer(3.into()), C::Integer((-8).into())), (C::Integer((-1).into()), C::Integer(6.into())), (C::Integer((-2).into()), C::Bytes(vec![1; 32]))]))), ..base.clone() }),
+        ("reg_cose_ed_no_alg", ClientOpts::create(), RegOpts { cose_override: Some(cbor(&C::Map(vec![(C::Integer(1.into()), C::Integer(1.into())), (C::Integer((-1).into()), C::Integer(6.into())), (C::Integer((-2).into()), C::Bytes(vec![1; 32]))]))), ..base.clone() }),
+        ("reg_cose_truncated", ClientOpts::create(), RegOpts { cose_override: Some(vec![0xa4, 0x01, 0x01]), ..base.clone() }),
+    ];
+    for (name, c, r) in cases {
+        let res = register(&w, &ed, &ed_id, &all, &c, &r);
+        o.rec(name, &res);
+        if name == "reg_ed_with_ext" {
+            if let Ok(pk) = &res {
+                o.fixtures.insert("passkey_ed_credprotect_ext".into(), serde_json::to_value(pk).unwrap());
+            }
+        }
+        if name == "reg_fmt_packed_self_valid" {
+            if let Ok(pk) = &res {
+                o.fixtures.insert("passkey_ed_packed_self".into(), serde_json::to_value(pk).unwrap());
+            }
+        }
+        if name == "reg_counter_nonzero" {
+            if let Ok(pk) = &res {
+                o.fixtures.insert("passkey_ed_counter5".into(), serde_json::to_value(pk).unwrap());
+            }
+        }
+        if name == "reg_no_uv" {
+            if let Ok(pk) = &res {
+                o.fixtures.insert("passkey_ed_no_uv".into(), serde_json::to_value(pk).unwrap());
+            }
+        }
+    }
+    // packed self with P-256 and RS256
+    let r = register(&w, &p, &p_id, &all, &ClientOpts::create(), &RegOpts { fmt: "packed".into(), packed_self: true, ..Default::default() });
+    o.rec("reg_p256_packed_self_valid", &r);
+    let r = register(&w, &rsa, &rsa_id, &all, &ClientOpts::create(), &RegOpts { fmt: "packed".into(), packed_self: true, ..Default::default() });
+    o.rec("reg_rsa_packed_self_valid", &r);
+
+    // packed with a real attestation certificate (full attestation).
+    {
+        let att_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CountryName, "US");
+        dn.push(rcgen::DnType::OrganizationName, "Example");
+        dn.push(rcgen::DnType::OrganizationalUnitName, "Authenticator Attestation");
+        dn.push(rcgen::DnType::CommonName, "Example Attestation");
+        params.distinguished_name = dn;
+        params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        let cert = params.self_signed(&att_key).unwrap();
+        let der = cert.der().to_vec();
+        let pkcs8 = att_key.serialize_der();
+        let att_signer = aws_lc_rs::signature::EcdsaKeyPair::from_pkcs8(&aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8).unwrap();
+        let (ccr, st) = w.start_passkey_registration(uid, "n", "d", None).unwrap();
+        let st = with_algs(&st, &all);
+        // Build authData/cdj then sign with attestation key.
+        let c = ClientOpts::create();
+        let cdj = client_data(&c, ccr.public_key.challenge.as_ref());
+        let mut ad = Sha256::digest(RP.as_bytes()).to_vec();
+        ad.push(0x45);
+        ad.extend_from_slice(&0u32.to_be_bytes());
+        ad.extend_from_slice(&[3; 16]);
+        ad.extend_from_slice(&(ed_id.len() as u16).to_be_bytes());
+        ad.extend_from_slice(&ed_id);
+        ad.extend_from_slice(&ed.cose());
+        let msg = [&ad[..], &Sha256::digest(&cdj)[..]].concat();
+        let sig = att_signer.sign(&aws_lc_rs::rand::SystemRandom::new(), &msg).unwrap().as_ref().to_vec();
+        let ao = cbor(&C::Map(vec![
+            (C::Text("fmt".into()), C::Text("packed".into())),
+            (C::Text("attStmt".into()), C::Map(vec![
+                (C::Text("alg".into()), C::Integer((-7).into())),
+                (C::Text("sig".into()), C::Bytes(sig)),
+                (C::Text("x5c".into()), C::Array(vec![C::Bytes(der)])),
+            ])),
+            (C::Text("authData".into()), C::Bytes(ad)),
+        ]));
+        let j = json!({"id": B64.encode(&ed_id), "rawId": B64.encode(&ed_id), "type": "public-key",
+            "response": {"attestationObject": B64.encode(ao), "clientDataJSON": B64.encode(cdj)}});
+        let cred: RegisterPublicKeyCredential = serde_json::from_value(j).unwrap();
+        let r = w.finish_passkey_registration(&cred, &st);
+        o.rec("reg_packed_full_x5c_valid", &r);
+        if let Ok(pk) = &r {
+            o.fixtures.insert("passkey_ed_packed_x5c".into(), serde_json::to_value(pk).unwrap());
+        }
+    }
+
+    // credential id lengths
+    for len in [0usize, 1, 15, 16, 1023, 1024, 1025] {
+        let id = vec![0x5Au8; len];
+        let r = register(&w, &ed, &id, &all, &ClientOpts::create(), &RegOpts::default());
+        o.rec(&format!("reg_cred_id_len_{len}"), &r);
+    }
+    // exclude list contains the registering id
+    {
+        let (ccr, st) = w
+            .start_passkey_registration(uid, "n", "d", Some(vec![ed_id.clone().into()]))
+            .unwrap();
+        let st = with_algs(&st, &all);
+        let j = reg_json(&ccr, &ed, &ed_id, &ClientOpts::create(), &RegOpts::default());
+        let cred: RegisterPublicKeyCredential = serde_json::from_value(j).unwrap();
+        o.rec("reg_id_in_exclude_list", &w.finish_passkey_registration(&cred, &st));
+    }
+    // reuse registration state twice (server-side state reuse)
+    {
+        let (ccr, st) = w.start_passkey_registration(uid, "n", "d", None).unwrap();
+        let st = with_algs(&st, &all);
+        let j = reg_json(&ccr, &ed, &ed_id, &ClientOpts::create(), &RegOpts::default());
+        let cred: RegisterPublicKeyCredential = serde_json::from_value(j).unwrap();
+        o.rec("reg_state_first", &w.finish_passkey_registration(&cred, &st));
+        o.rec("reg_state_second_same", &w.finish_passkey_registration(&cred, &st));
+    }
+    // base64 variants on input
+    {
+        let (ccr, st) = w.start_passkey_registration(uid, "n", "d", None).unwrap();
+        let st = with_algs(&st, &all);
+        let mut j = reg_json(&ccr, &ed, &ed_id, &ClientOpts::create(), &RegOpts::default());
+        let ao = B64.decode(j["response"]["attestationObject"].as_str().unwrap()).unwrap();
+        let cd = B64.decode(j["response"]["clientDataJSON"].as_str().unwrap()).unwrap();
+        j["rawId"] = json!(STANDARD.encode(&ed_id));
+        j["response"]["attestationObject"] = json!(STANDARD.encode(&ao));
+        j["response"]["clientDataJSON"] = json!(URL_SAFE.encode(&cd));
+        let r: Result<RegisterPublicKeyCredential, _> = serde_json::from_value(j.clone());
+        o.rec("deser_reg_std_and_padded_b64", &r);
+        if let Ok(cred) = r {
+            o.rec("reg_std_and_padded_b64", &w.finish_passkey_registration(&cred, &st));
+        }
+        let mut j2 = j.clone();
+        j2["rawId"] = json!([1, 2, 3]);
+        let r: Result<RegisterPublicKeyCredential, _> = serde_json::from_value(j2);
+        o.rec("deser_reg_rawid_as_array", &r);
+        let mut j3 = j.clone();
+        j3["type"] = json!("other");
+        let r: Result<RegisterPublicKeyCredential, _> = serde_json::from_value(j3.clone());
+        o.rec("deser_reg_type_other", &r);
+        if let Ok(cred) = r {
+            let (ccr, st) = w.start_passkey_registration(uid, "n", "d", None).unwrap();
+            let st = with_algs(&st, &all);
+            let mut j4 = reg_json(&ccr, &ed, &ed_id, &ClientOpts::create(), &RegOpts::default());
+            j4["type"] = json!("other");
+            let cred2: RegisterPublicKeyCredential = serde_json::from_value(j4).unwrap();
+            let _ = cred;
+            o.rec("reg_type_other", &w.finish_passkey_registration(&cred2, &st));
+        }
+        let mut j5 = j.clone();
+        j5.as_object_mut().unwrap().remove("type");
+        o.rec("deser_reg_no_type", &serde_json::from_value::<RegisterPublicKeyCredential>(j5));
+        let mut j6 = j.clone();
+        j6.as_object_mut().unwrap().remove("id");
+        o.rec("deser_reg_no_id", &serde_json::from_value::<RegisterPublicKeyCredential>(j6));
+        let mut j7 = j.clone();
+        j7["response"]["transports"] = json!(null);
+        o.rec("deser_reg_transports_null", &serde_json::from_value::<RegisterPublicKeyCredential>(j7));
+    }
+
+    // ---------------- Wire: request options + auth state -----------------
+    let (rcr, ast) = w
+        .start_passkey_authentication(&[pk_ed.clone(), pk_p.clone()])
+        .unwrap();
+    o.fixtures
+        .insert("rcr_two".into(), serde_json::to_value(&rcr).unwrap());
+    o.fixtures
+        .insert("auth_state_two".into(), serde_json::to_value(&ast).unwrap());
+    o.rec("start_auth_empty", &w.start_passkey_authentication(&[]));
+
+    // happy assertions
+    let r = authenticate(&w, &pk_ed, &ed, &ClientOpts::get(), &AssertOpts::default());
+    o.rec("auth_ed_ok", &r);
+    if let Ok(ar) = &r {
+        println!("AuthenticationResult debug: {ar:?}");
+        println!(
+            "accessors: uv={} bs={} be={} counter={} needs_update={}",
+            ar.user_verified(), ar.backup_state(), ar.backup_eligible(), ar.counter(), ar.needs_update()
+        );
+        let mut pk2 = pk_ed.clone();
+        let upd = pk2.update_credential(ar);
+        println!("update_credential => {upd:?}");
+        o.fixtures.insert("passkey_ed25519_after_counter1".into(), serde_json::to_value(&pk2).unwrap());
+        // Counter regression on updated credential
+        let r2 = authenticate(&w, &pk2, &ed, &ClientOpts::get(), &AssertOpts { counter: 0, ..Default::default() });
+        o.rec("auth_counter_regress_to_0", &r2);
+        let r2 = authenticate(&w, &pk2, &ed, &ClientOpts::get(), &AssertOpts { counter: 1, ..Default::default() });
+        o.rec("auth_counter_equal_1", &r2);
+        let r2 = authenticate(&w, &pk2, &ed, &ClientOpts::get(), &AssertOpts { counter: 2, ..Default::default() });
+        o.rec("auth_counter_up_2", &r2);
+        if let Ok(ar2) = &r2 {
+            let mut pk3 = pk2.clone();
+            println!("update(2) => {:?}", pk3.update_credential(ar2));
+            println!("update(2) again => {:?}", pk3.update_credential(ar2));
+        }
+        // update with a result for another cred
+    }
+    let r = authenticate(&w, &pk_ed, &ed, &ClientOpts::get(), &AssertOpts { counter: 0, ..Default::default() });
+    o.rec("auth_counter_0_from_0", &r);
+    if let Ok(ar) = &r {
+        let mut pk2 = pk_ed.clone();
+        println!("update_credential(counter0) => {:?}", pk2.update_credential(ar));
+    }
+    o.rec("auth_p256_ok", &authenticate(&w, &pk_p, &p, &ClientOpts::get(), &AssertOpts { flags: 0x05 | 0x08 | 0x10, ..Default::default() }));
+    o.rec("auth_rsa_ok", &authenticate(&w, &pk_rsa, &rsa, &ClientOpts::get(), &AssertOpts::default()));
+    if let Ok(ar) = authenticate(&w, &pk_p, &p, &ClientOpts::get(), &AssertOpts { flags: 0x05 | 0x08, ..Default::default() }) {
+        let mut pk2 = pk_p.clone();
+        println!("p256 BS 1->0 result: bs={} be={}; update => {:?}", ar.backup_state(), ar.backup_eligible(), pk2.update_credential(&ar));
+        o.fixtures.insert("passkey_es256_after_bs_cleared".into(), serde_json::to_value(&pk2).unwrap());
+    }
+
+    let ab = AssertOpts::default();
+    let cases: Vec<(&str, ClientOpts, AssertOpts)> = vec![
+        ("auth_no_uv", ClientOpts::get(), AssertOpts { flags: 0x01, ..ab.clone() }),
+        ("auth_no_up", ClientOpts::get(), AssertOpts { flags: 0x04, ..ab.clone() }),
+        ("auth_no_flags", ClientOpts::get(), AssertOpts { flags: 0x00, ..ab.clone() }),
+        ("auth_be_set_was_not", ClientOpts::get(), AssertOpts { flags: 0x05 | 0x08, ..ab.clone() }),
+        ("auth_bs_without_be", ClientOpts::get(), AssertOpts { flags: 0x05 | 0x10, ..ab.clone() }),
+        ("auth_at_flag", ClientOpts::get(), AssertOpts { flags: 0x45, ..ab.clone() }),
+        ("auth_ed_flag_with_ext", ClientOpts::get(), AssertOpts { flags: 0x85, trailing: cbor(&C::Map(vec![(C::Text("x".into()), C::Integer(1.into()))])), ..ab.clone() }),
+        ("auth_ed_flag_no_ext", ClientOpts::get(), AssertOpts { flags: 0x85, ..ab.clone() }),
+        ("auth_trailing_no_ed", ClientOpts::get(), AssertOpts { trailing: vec![1, 2, 3], ..ab.clone() }),
+        ("auth_wrong_rp", ClientOpts::get(), AssertOpts { rp_id: "evil.example".into(), ..ab.clone() }),
+        ("auth_bad_sig", ClientOpts::get(), AssertOpts { corrupt_sig: true, ..ab.clone() }),
+        ("auth_wrong_type", ClientOpts { ctype: "webauthn.create".into(), ..ClientOpts::get() }, ab.clone()),
+        ("auth_wrong_challenge", ClientOpts { challenge_override: Some(vec![1; 32]), ..ClientOpts::get() }, ab.clone()),
+        ("auth_wrong_origin", ClientOpts { origin: "https://evil.example".into(), ..ClientOpts::get() }, ab.clone()),
+        ("auth_origin_trailing_slash", ClientOpts { origin: "https://vtc.example.com/".into(), ..ClientOpts::get() }, ab.clone()),
+        ("auth_origin_port", ClientOpts { origin: "https://vtc.example.com:8443".into(), ..ClientOpts::get() }, ab.clone()),
+        ("auth_origin_default_port", ClientOpts { origin: "https://vtc.example.com:443".into(), ..ClientOpts::get() }, ab.clone()),
+        ("auth_origin_subdomain", ClientOpts { origin: "https://a.vtc.example.com".into(), ..ClientOpts::get() }, ab.clone()),
+        ("auth_cross_origin_true", ClientOpts { cross_origin: Some(json!(true)), ..ClientOpts::get() }, ab.clone()),
+        ("auth_cross_origin_string", ClientOpts { cross_origin: Some(json!("true")), ..ClientOpts::get() }, ab.clone()),
+        ("auth_top_origin_other", ClientOpts { top_origin: Some("https://evil.example".into()), ..ClientOpts::get() }, ab.clone()),
+        ("auth_user_handle_null", ClientOpts::get(), AssertOpts { user_handle: Some(json!(null)), ..ab.clone() }),
+        ("auth_user_handle_random", ClientOpts::get(), AssertOpts { user_handle: Some(json!(B64.encode([9u8; 16]))), ..ab.clone() }),
+        ("auth_user_handle_correct", ClientOpts::get(), AssertOpts { user_handle: Some(json!(B64.encode(uuid::Uuid::from_u128(7).as_bytes()))), ..ab.clone() }),
+        ("auth_rawid_unknown", ClientOpts::get(), AssertOpts { raw_id_override: Some(vec![0x77; 16]), ..ab.clone() }),
+        ("auth_id_mismatch", ClientOpts::get(), AssertOpts { id_override: Some(B64.encode([0x77u8; 16])), ..ab.clone() }),
+    ];
+    for (name, c, a) in cases {
+        let r = authenticate(&w, &pk_ed, &ed, &c, &a);
+        o.rec(name, &r);
+        if let Ok(ar) = &r {
+            println!("  {name}: uv={} bs={} be={} counter={} needs_update={}", ar.user_verified(), ar.backup_state(), ar.backup_eligible(), ar.counter(), ar.needs_update());
+        }
+    }
+    // reuse auth state
+    {
+        let (rcr, st) = w.start_passkey_authentication(std::slice::from_ref(&pk_ed)).unwrap();
+        let j = assert_json(rcr.public_key.challenge.as_ref(), &ed, &ed_id, &ClientOpts::get(), &AssertOpts::default());
+        let cred: PublicKeyCredential = serde_json::from_value(j.clone()).unwrap();
+        o.fixtures.insert("assert_cred_input".into(), j);
+        o.fixtures.insert("assert_cred_reserialized".into(), serde_json::to_value(&cred).unwrap());
+        o.rec("auth_state_first", &w.finish_passkey_authentication(&cred, &st));
+        o.rec("auth_state_second_same", &w.finish_passkey_authentication(&cred, &st));
+        // Credential not in allow list: state only for pk_p, assert with ed
+        let (rcr2, st2) = w.start_passkey_authentication(std::slice::from_ref(&pk_p)).unwrap();
+        let j = assert_json(rcr2.public_key.challenge.as_ref(), &ed, &ed_id, &ClientOpts::get(), &AssertOpts::default());
+        let cred: PublicKeyCredential = serde_json::from_value(j).unwrap();
+        o.rec("auth_cred_not_allowed", &w.finish_passkey_authentication(&cred, &st2));
+        // Override challenge in state (the vtc trick).
+        let st3 = with_challenge(&st2, b"hello-challenge");
+        let j = assert_json(b"hello-challenge", &p, &p_id, &ClientOpts::get(), &AssertOpts::default());
+        let cred: PublicKeyCredential = serde_json::from_value(j).unwrap();
+        o.rec("auth_state_challenge_override", &w.finish_passkey_authentication(&cred, &st3));
+        // ed signature of wrong length
+        let mut j = assert_json(rcr.public_key.challenge.as_ref(), &ed, &ed_id, &ClientOpts::get(), &AssertOpts::default());
+        j["response"]["signature"] = json!(B64.encode([0u8; 63]));
+        let cred: PublicKeyCredential = serde_json::from_value(j).unwrap();
+        let (_, st4) = w.start_passkey_authentication(std::slice::from_ref(&pk_ed)).unwrap();
+        let _ = st4;
+        o.rec("auth_sig_short", &w.finish_passkey_authentication(&cred, &st));
+        // deser variants
+        let mut j = assert_json(b"x", &ed, &ed_id, &ClientOpts::get(), &AssertOpts::default());
+        j["extensions"] = json!({});
+        o.rec("deser_assert_with_extensions", &serde_json::from_value::<PublicKeyCredential>(j.clone()));
+        j["clientExtensionResults"] = json!({});
+        o.rec("deser_assert_with_cer", &serde_json::from_value::<PublicKeyCredential>(j.clone()));
+        let mut j2 = j.clone();
+        j2["response"]["authenticatorData"] = json!("!!!");
+        o.rec("deser_assert_bad_b64", &serde_json::from_value::<PublicKeyCredential>(j2));
+    }
+    // UV policy on authentication for a credential registered without UV
+    if let Some(v) = o.fixtures.get("passkey_ed_no_uv").cloned() {
+        let pk: Passkey = serde_json::from_value(v).unwrap();
+        o.rec("auth_noUVcred_no_uv", &authenticate(&w, &pk, &ed, &ClientOpts::get(), &AssertOpts { flags: 0x01, ..Default::default() }));
+        o.rec("auth_noUVcred_uv", &authenticate(&w, &pk, &ed, &ClientOpts::get(), &AssertOpts::default()));
+    }
+    // RCR when credential had transports
+    let (rcr_t, ast_t) = w.start_passkey_authentication(std::slice::from_ref(&pk_p)).unwrap();
+    o.fixtures.insert("rcr_transports".into(), serde_json::to_value(&rcr_t).unwrap());
+    o.fixtures.insert("auth_state_transports".into(), serde_json::to_value(&ast_t).unwrap());
+
+    // Deserialize hand-written legacy-looking passkey variants
+    for (name, v) in [
+        ("deser_passkey_extra_field", {
+            let mut v = serde_json::to_value(&pk_ed).unwrap();
+            v["cred"]["zzz"] = json!(1);
+            v
+        }),
+    ] {
+        o.rec(name, &serde_json::from_value::<Passkey>(v));
+    }
+
+
+    // ---- follow-up probes ----
+    {
+        let r = register(&w, &p, &p_id, &all, &ClientOpts::create(), &RegOpts { transports: Some(json!(["usb", "internal", "hybrid"])), ..Default::default() });
+        o.rec("reg_valid_transports", &r);
+        if let Ok(pk) = &r { o.fixtures.insert("passkey_es256_transports".into(), serde_json::to_value(pk).unwrap()); }
+        let (rcr, _) = w.start_passkey_authentication(std::slice::from_ref(r.as_ref().unwrap())).unwrap();
+        o.fixtures.insert("rcr_with_transports".into(), serde_json::to_value(&rcr).unwrap());
+        // exclude a different id
+        let (ccr, st) = w.start_passkey_registration(uid, "n", "d", Some(vec![vec![1u8; 16].into()])).unwrap();
+        let st = with_algs(&st, &all);
+        let j = reg_json(&ccr, &ed, &ed_id, &ClientOpts::create(), &RegOpts::default());
+        let cred: RegisterPublicKeyCredential = serde_json::from_value(j).unwrap();
+        o.rec("reg_exclude_other_id", &w.finish_passkey_registration(&cred, &st));
+        let (ccr, st) = w.start_passkey_registration(uid, "n", "d", Some(vec![ed_id.clone().into()])).unwrap();
+        o.fixtures.insert("reg_state_exclude".into(), serde_json::to_value(&st).unwrap());
+        let j = reg_json(&ccr, &p, &ed_id, &ClientOpts::create(), &RegOpts::default());
+        let cred: RegisterPublicKeyCredential = serde_json::from_value(j).unwrap();
+        o.rec("reg_es256_id_in_exclude_default_algs", &w.finish_passkey_registration(&cred, &st));
+        // BE upgrade persisted?
+        let ar = authenticate(&w, &pk_ed, &ed, &ClientOpts::get(), &AssertOpts { flags: 0x05 | 0x08, ..Default::default() }).unwrap();
+        let mut pk2 = pk_ed.clone();
+        println!("be-upgrade update => {:?}", pk2.update_credential(&ar));
+        o.fixtures.insert("passkey_ed_after_be_upgrade".into(), serde_json::to_value(&pk2).unwrap());
+        o.rec("auth_after_be_upgrade_be0", &authenticate(&w, &pk2, &ed, &ClientOpts::get(), &AssertOpts { flags: 0x05, counter: 5, ..Default::default() }));
+        // update_credential with foreign result
+        let mut pk3 = pk_p.clone();
+        println!("foreign update => {:?}", pk3.update_credential(&ar));
+        // needs_update when nothing changes
+        let ar0 = authenticate(&w, &pk_ed, &ed, &ClientOpts::get(), &AssertOpts { counter: 0, ..Default::default() }).unwrap();
+        println!("counter0 needs_update={}", ar0.needs_update());
+        // BS flip 0->1 on BE cred
+        let ar1 = authenticate(&w, &pk_p, &p, &ClientOpts::get(), &AssertOpts { flags: 0x05 | 0x08 | 0x10, counter: 0, ..Default::default() }).unwrap();
+        println!("p256 same flags counter0 needs_update={}", ar1.needs_update());
+        // packed x5c with p256 credential: alg in stmt != cred alg allowed?
+        // raw serialisation order
+        let (ccr, _) = w.start_passkey_registration(uid, "alice name", "Alice Display", Some(vec![vec![1u8;3].into()])).unwrap();
+        println!("RAW_CCR {}", serde_json::to_string(&ccr).unwrap());
+        let (rcr, ast) = w.start_passkey_authentication(std::slice::from_ref(&pk_p)).unwrap();
+        println!("RAW_RCR {}", serde_json::to_string(&rcr).unwrap());
+        println!("RAW_PASSKEY {}", serde_json::to_string(&pk_p).unwrap());
+        println!("RAW_AST {}", serde_json::to_string(&ast).unwrap());
+        // empty allow list
+        let (rcr, _) = w.start_passkey_authentication(&[]).unwrap();
+        println!("RAW_RCR_EMPTY {}", serde_json::to_string(&rcr).unwrap());
+        // Passkey deser with cred_id as array / std b64
+        let mut v = serde_json::to_value(&pk_ed).unwrap();
+        v["cred"]["cred_id"] = json!(ed_id.clone());
+        o.rec("deser_passkey_credid_array", &serde_json::from_value::<Passkey>(v));
+    }
+
+    // ---- golden vectors: registration + authentication as webauthn-rs 0.5.5 accepted them ----
+    {
+        let keys: Vec<(&str, Key, Vec<u8>, u8)> = vec![
+            ("ed25519", Key::ed(21), vec![0xA1u8; 16], 0x45),
+            ("es256", Key::p256(22), vec![0xA2u8; 32], 0x45 | 0x08 | 0x10),
+            ("rs256", Key::rsa(), vec![0xA3u8; 20], 0x45),
+        ];
+        for (name, key, id, flags) in keys {
+            let (ccr, st) = w.start_passkey_registration(uid, "golden", "Golden", None).unwrap();
+            let st = with_algs(&st, &all);
+            let reg = reg_json(&ccr, &key, &id, &ClientOpts::create(), &RegOpts { flags, ..Default::default() });
+            let cred: RegisterPublicKeyCredential = serde_json::from_value(reg.clone()).unwrap();
+            let pk = w.finish_passkey_registration(&cred, &st).unwrap();
+            let (rcr, ast) = w.start_passkey_authentication(std::slice::from_ref(&pk)).unwrap();
+            let challenge = rcr.public_key.challenge.as_ref().to_vec();
+            let a = assert_json(&challenge, &key, &id, &ClientOpts::get(), &AssertOpts { flags: (flags & !0x40), counter: 7, ..Default::default() });
+            let ac: PublicKeyCredential = serde_json::from_value(a.clone()).unwrap();
+            let ar = w.finish_passkey_authentication(&ac, &ast).unwrap();
+            let mut pk_after = pk.clone();
+            pk_after.update_credential(&ar);
+            o.fixtures.insert(format!("golden_{name}"), json!({
+                "rpId": RP, "origin": ORIGIN,
+                "creationOptions": serde_json::to_value(&ccr).unwrap(),
+                "registrationResponse": reg,
+                "passkey": serde_json::to_value(&pk).unwrap(),
+                "requestOptions": serde_json::to_value(&rcr).unwrap(),
+                "assertion": a,
+                "result": {"userVerified": ar.user_verified(), "backupState": ar.backup_state(), "backupEligible": ar.backup_eligible(), "counter": ar.counter(), "needsUpdate": ar.needs_update()},
+                "passkeyAfter": serde_json::to_value(&pk_after).unwrap(),
+            }));
+        }
+    }
+    let dir = std::path::Path::new("out");
+    std::fs::create_dir_all(dir).unwrap();
+    for (k, v) in &o.fixtures {
+        std::fs::write(dir.join(format!("{k}.json")), serde_json::to_string_pretty(v).unwrap()).unwrap();
+    }
+    std::fs::write(dir.join("results.json"), serde_json::to_string_pretty(&o.results).unwrap()).unwrap();
+}

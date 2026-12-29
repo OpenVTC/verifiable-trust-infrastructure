@@ -15,7 +15,7 @@ use super::ask::ProvisionAsk;
 use super::diagnostics::{DiagCheck, DiagStatus};
 use super::event::{AttemptOutcome, VtaEvent};
 use super::intent::{AdminCredentialReply, VtaReply};
-use super::result::{admin_rotation_response_to_reply, decode_nonce_b64url, response_to_result_v2};
+use super::result::{admin_rotation_response_to_reply, response_to_result_v2};
 
 /// Run the REST leg of the AdminOnly auth check.
 ///
@@ -170,6 +170,7 @@ pub(crate) async fn run_rest_attempt_full_setup(
             private_key_multibase: setup_privkey_mb.clone(),
             vta_did: vta_did.to_string(),
             verification_method: None,
+            ml_dsa_65: None,
         },
         token_result.access_token,
     )
@@ -237,16 +238,6 @@ pub(crate) async fn run_rest_attempt_full_setup(
             return AttemptOutcome::PostAuthFailure(format!("VP signing failed: {msg}"));
         }
     };
-    let nonce = match decode_nonce_b64url(&vp.nonce) {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = tx.send(VtaEvent::CheckDone(
-                DiagCheck::ProvisionIntegration,
-                DiagStatus::Failed(e.clone()),
-            ));
-            return AttemptOutcome::PostAuthFailure(format!("nonce decode failed: {e}"));
-        }
-    };
 
     // This process signed `vp` moments ago, so its serde rendering *is*
     // the signed bytes. A VP from anywhere else must travel as the raw
@@ -278,13 +269,14 @@ pub(crate) async fn run_rest_attempt_full_setup(
                 DiagCheck::ProvisionIntegration,
                 DiagStatus::Failed(msg.clone()),
             ));
+            let fix = super::grant::refusal_fix_suffix(&e, &setup_did, ask.holder);
             return AttemptOutcome::PostAuthFailure(format!(
-                "VTA rejected the REST provision request. ({msg})"
+                "VTA rejected the REST provision request. ({msg}){fix}"
             ));
         }
     };
 
-    let result = match response_to_result_v2(&seed, nonce, response) {
+    let result = match response_to_result_v2(&seed, &vp, response) {
         Ok(r) => r,
         Err(e) => {
             let msg = e.to_string();
@@ -381,6 +373,7 @@ pub(crate) async fn run_rest_attempt_admin_rotated(
             private_key_multibase: setup_privkey_mb.clone(),
             vta_did: vta_did.to_string(),
             verification_method: None,
+            ml_dsa_65: None,
         },
         token_result.access_token,
     )
@@ -448,16 +441,6 @@ pub(crate) async fn run_rest_attempt_admin_rotated(
             return AttemptOutcome::PostAuthFailure(format!("VP signing failed: {msg}"));
         }
     };
-    let nonce = match decode_nonce_b64url(&vp.nonce) {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = tx.send(VtaEvent::CheckDone(
-                DiagCheck::ProvisionIntegration,
-                DiagStatus::Failed(e.clone()),
-            ));
-            return AttemptOutcome::PostAuthFailure(format!("nonce decode failed: {e}"));
-        }
-    };
 
     // This process signed `vp` moments ago, so its serde rendering *is*
     // the signed bytes. A VP from anywhere else must travel as the raw
@@ -489,13 +472,14 @@ pub(crate) async fn run_rest_attempt_admin_rotated(
                 DiagCheck::ProvisionIntegration,
                 DiagStatus::Failed(msg.clone()),
             ));
+            let fix = super::grant::refusal_fix_suffix(&e, &setup_did, ask.holder);
             return AttemptOutcome::PostAuthFailure(format!(
-                "VTA rejected the REST AdminRotation request. ({msg})"
+                "VTA rejected the REST AdminRotation request. ({msg}){fix}"
             ));
         }
     };
 
-    let reply = match admin_rotation_response_to_reply(&seed, nonce, response) {
+    let reply = match admin_rotation_response_to_reply(&seed, &vp, response) {
         Ok(r) => r,
         Err(e) => {
             let msg = e.to_string();
@@ -564,7 +548,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/trust-tasks"))
             .and(body_partial_json(
-                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3}),
+                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "session": {
@@ -748,7 +732,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/trust-tasks"))
             .and(body_partial_json(
-                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3}),
+                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "session": {
@@ -985,7 +969,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/trust-tasks"))
             .and(body_partial_json(
-                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3}),
+                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "session": {

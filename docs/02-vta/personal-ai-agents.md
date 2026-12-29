@@ -110,6 +110,16 @@ above adds it. Set its role/context scope:
 pnm acl create --did <agent-did> --role member --contexts <ctx-id> --expires 30d
 ```
 
+**An agent provisioned from the `ai-agent` or `ai-agent-peer` template holds no
+signing capability.** Provision-integration writes its administrator entry with
+an explicit capability list: the admin role less `sign`, `sign-sshsig`,
+`sign-jws`, `sign-csr`, `sign-document` and `sign-trust-task`. The agent signs
+with the keys minted into its own bundle, never as the person through the VTA's
+signing oracle. Grant a signing capability back only for an agent that must
+(`pnm acl update <agent-did> --capabilities …`). A plain `application` entry
+keeps its signing capabilities: openvtc devices and the browser plugin sign as
+personas under that role.
+
 **Capabilities narrow what a role allows**, and both `pnm acl create` and
 `pnm acl update` set them. They can only narrow: every name must be one the role
 already carries, and one that is not is refused rather than dropped. Grant the
@@ -144,7 +154,12 @@ pnm acl update <agent-did> --capabilities-all
 the entry holds everything its role implies, and an agent that authenticates
 inside that window is authorized by what it found there.
 
-The gate reads the stored entry on every call, so a narrowing binds the agent's
+Every authenticated request is decided by the stored entry as it stands, never
+by what the agent's access token recorded at sign-in: the role, the contexts and
+the capabilities are read again on each call, and an entry that has been
+removed, has passed its `expiresAt`, or whose device is disabled or wiped
+refuses the request as unauthenticated (VTI-ACL-001, VTI-ACL-004). So a
+narrowing — of capabilities or of contexts — or a revoke binds the agent's
 **next request** rather than waiting for its token to expire. Pick the role
 whose derived set is the ceiling you want, then narrow within it.
 
@@ -256,8 +271,8 @@ on purpose as the **WebAuthn exception** to "every remote operation is a Trust
 Task": the browser driving the ceremony (the VTA's auth portal, or
 `examples/vta-auth-demo`) holds only the bearer passkey-login issued, with no DID
 key to sign a Trust Task. A client that does hold a DID key uses the
-`vta/passkey-vms/{enroll-challenge,enroll-submit,list,revoke}/0.1` Trust Tasks
-instead, over any transport.
+`vta/passkey-vms/*` Trust Tasks instead (`enroll-challenge/0.2`,
+`enroll-submit/0.2`, `list/0.1`, `revoke/0.1`), over any transport.
 
 ## Step 6 — Agent memory (optional, but the reason most agents want a VTA)
 

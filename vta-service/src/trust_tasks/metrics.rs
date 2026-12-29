@@ -158,7 +158,7 @@ fn parse_prometheus_snapshot(text: &str) -> Value {
         .collect();
 
     serde_json::json!({
-        "takenAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "takenAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "counters": counters,
         "gauges": gauges,
         "histograms": histograms,

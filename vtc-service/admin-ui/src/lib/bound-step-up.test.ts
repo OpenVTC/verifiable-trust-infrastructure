@@ -14,7 +14,10 @@ import {
   runStepUpCeremony,
   decodeStepUpRequest,
   encodeStepUpRequest,
+  stepUpHandoffOf,
+  stepUpLink,
   stepUpRequestOf,
+  STEP_UP_REQUESTS_SHOW,
   type StepUpRequest,
 } from "./bound-step-up";
 import type { SignedTrustTaskDocument } from "./console-key";
@@ -345,5 +348,44 @@ describe("answering with a step-up approver (approve-response 0.7)", () => {
     const refusal = { details: { stepUpRequest: { ...older, acceptableEvidence: ["webauthn"] } } };
     expect(stepUpRequestOf(refusal)).toBeNull();
     expect(stepUpRequestOf({ details: { stepUpRequest: REQUEST } })).toEqual(REQUEST);
+  });
+});
+
+describe("the step-up hand-off (VTI-LNK-125 – 131)", () => {
+  const HANDOFF = {
+    handle: "Hk2pQ9xV4mT7rW1sZ8yN3A",
+    expiresAt: "2026-10-08T12:03:20Z",
+    show: STEP_UP_REQUESTS_SHOW,
+  };
+  const NOW = 1_791_460_800; // 2026-10-08T12:00:00Z
+  const VTC = "did:webvh:Qm1:vtc.example.com";
+
+  it("reads a hand-off naming requests/show, and nothing else", () => {
+    expect(stepUpHandoffOf({ details: { stepUpHandoff: HANDOFF } })).toEqual(HANDOFF);
+    expect(
+      stepUpHandoffOf({ details: { stepUpHandoff: { ...HANDOFF, show: "https://evil.example/x" } } }),
+    ).toBeNull();
+    expect(stepUpHandoffOf({ details: { stepUpRequest: REQUEST } })).toBeNull();
+    expect(stepUpHandoffOf(null)).toBeNull();
+  });
+
+  it("vti_lnk_125: builds vtc-client's link, expiring with the hand-off and within 300 seconds", () => {
+    expect(stepUpLink(VTC, HANDOFF, NOW)).toEqual({
+      link:
+        `https://link.trustoverip.org/t#_from=${VTC}&_id=Hk2pQ9xV4mT7rW1sZ8yN3A` +
+        `&_exp=${NOW + 200}&_type=/vti/flow/step-up/0.1`,
+      expiresAt: NOW + 200,
+    });
+    expect(stepUpLink(VTC, { ...HANDOFF, expiresAt: "2026-10-08T13:00:00Z" }, NOW)?.expiresAt).toBe(
+      NOW + 300,
+    );
+    expect(stepUpLink(VTC, { ...HANDOFF, expiresAt: "2026-10-08T11:00:00Z" }, NOW)).toBeNull();
+  });
+
+  it("refuses a malformed handle, and percent-encodes the community DID's reserved characters", () => {
+    expect(stepUpLink(VTC, { ...HANDOFF, handle: "short&_from=x" }, NOW)).toBeNull();
+    expect(stepUpLink("did:web:a%3A8080#x", HANDOFF, NOW)?.link).toContain(
+      "_from=did:web:a%253A8080%23x&",
+    );
   });
 });

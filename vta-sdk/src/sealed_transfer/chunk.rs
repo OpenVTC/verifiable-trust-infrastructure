@@ -10,8 +10,14 @@ use serde::{Deserialize, Serialize};
 use super::bundle::ProducerAssertion;
 use super::error::SealedTransferError;
 
-/// The (current) only supported wire-format version.
+/// Wire-format version 1: the X25519 suite.
 pub const VERSION: u8 = 1;
+
+/// Wire-format version 2: the X-Wing (MLKEM768-X25519) suite.
+pub const VERSION_V2: u8 = 2;
+
+/// Wire-format version 3: the ML-KEM-1024 suite.
+pub const VERSION_V3: u8 = 3;
 
 /// Maximum payload bytes per chunk before we split. Sized to keep a
 /// single-chunk armored bundle reasonable to paste, while leaving room for
@@ -22,7 +28,11 @@ pub const VERSION: u8 = 1;
 pub const MAX_PAYLOAD_FRAGMENT: usize = 32 * 1024;
 
 /// Plaintext layout that gets sealed into a single HPKE ciphertext.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `payload_fragment` is a piece of the sealed payload's cleartext — private
+/// keys, for a key-bearing bundle — so it is zeroized when the chunk drops and
+/// `Debug` prints only its length.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ChunkPlaintext {
     pub version: u8,
     pub bundle_id: [u8; 16],
@@ -38,6 +48,29 @@ pub struct ChunkPlaintext {
     pub producer_assertion: Option<ProducerAssertion>,
     /// CBOR-encoded fragment of the full `SealedPayloadV1`.
     pub payload_fragment: Vec<u8>,
+}
+
+impl Drop for ChunkPlaintext {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.payload_fragment);
+    }
+}
+
+impl std::fmt::Debug for ChunkPlaintext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChunkPlaintext")
+            .field("version", &self.version)
+            .field("bundle_id", &self.bundle_id)
+            .field("chunk_index", &self.chunk_index)
+            .field("total_chunks", &self.total_chunks)
+            .field("producer_did", &self.producer_did)
+            .field("producer_assertion", &self.producer_assertion)
+            .field(
+                "payload_fragment",
+                &format_args!("<{} bytes redacted>", self.payload_fragment.len()),
+            )
+            .finish()
+    }
 }
 
 impl ChunkPlaintext {
@@ -75,7 +108,7 @@ pub fn reassemble(mut chunks: Vec<ChunkPlaintext>) -> Result<Vec<u8>, SealedTran
     }
     let bundle_id = chunks[0].bundle_id;
     let version = chunks[0].version;
-    if version != VERSION {
+    if !(VERSION..=VERSION_V3).contains(&version) {
         return Err(SealedTransferError::UnsupportedVersion(version));
     }
     for c in &chunks {
@@ -114,7 +147,9 @@ pub fn reassemble(mut chunks: Vec<ChunkPlaintext>) -> Result<Vec<u8>, SealedTran
             expected: total,
         });
     }
-    let mut out = Vec::new();
+    // Sized up front so the cleartext is never left behind in a buffer a
+    // reallocation abandoned; each fragment is zeroized as its chunk drops.
+    let mut out = Vec::with_capacity(chunks.iter().map(|c| c.payload_fragment.len()).sum());
     for c in chunks {
         out.extend_from_slice(&c.payload_fragment);
     }

@@ -30,9 +30,8 @@
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::Utc;
 use serde_json::Value;
-use trust_tasks_rs::{Proof, TrustTask};
+use trust_tasks_rs::{ProofOrSet, TrustTask};
 
 use crate::did_key::decode_private_key_multibase;
 
@@ -56,6 +55,11 @@ pub enum TrustTaskSignError {
     TypeUri(String),
     /// Serialising the document, or signing it, failed.
     Sign(String),
+    /// The document is a version of an approval task whose proof purpose this
+    /// build does not know
+    /// ([`crate::trust_task_proof::UnclassifiedVersion`]), so it is not signed
+    /// for either purpose (VTI-KEY-089).
+    UnclassifiedVersion(String),
 }
 
 impl std::fmt::Display for TrustTaskSignError {
@@ -74,17 +78,18 @@ impl std::fmt::Display for TrustTaskSignError {
             Self::BadPrivateKey(e) => write!(f, "decode holder private key: {e}"),
             Self::TypeUri(e) => write!(f, "Trust Task type URI parse: {e}"),
             Self::Sign(e) => write!(f, "sign Trust Task: {e}"),
+            Self::UnclassifiedVersion(e) => write!(f, "not signed: {e}"),
         }
     }
 }
 
 impl std::error::Error for TrustTaskSignError {}
 
-/// The `did:key:zXxx#zXxx` verification-method id the Data-Integrity resolver
-/// recognises for a `did:key` holder.
+/// The verification-method id the Data-Integrity resolver recognises for a
+/// `did:key` holder: `did:key:zXxx#zXxx`, or `did:key:uXxx#vm` for an ML-DSA
+/// key (w3c-ccg/did-key-spec#78).
 pub fn did_key_to_vm(did: &str) -> Option<String> {
-    let mb = did.strip_prefix("did:key:")?;
-    Some(format!("{did}#{mb}"))
+    vta_signing::did_key_vm(did)
 }
 
 /// An unsigned Trust Task addressed from `issuer` to `recipient`, with a fresh
@@ -108,7 +113,7 @@ pub fn build_unsigned(
     );
     doc.issuer = Some(issuer.to_string());
     doc.recipient = Some(recipient.to_string());
-    doc.issued_at = Some(Utc::now());
+    doc.issued_at = Some(crate::tt_time::stamp(affinidi_time::now()));
     Ok(doc)
 }
 
@@ -133,6 +138,27 @@ pub fn build_unsigned(
 pub struct HolderKey {
     verification_method: String,
     private_key_multibase: String,
+    /// The holder's ML-DSA key (65 or 87), when it signs post-quantum as
+    /// well: every proof is then a proof set, the classical key's and this
+    /// key's (`mldsa65-jcs-2024` or `mldsa87-jcs-2024`), both under the same
+    /// DID.
+    ml_dsa: Option<PqKey>,
+}
+
+/// The ML-DSA parameter set of a holder's post-quantum key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MlDsaLevel {
+    L65,
+    L87,
+}
+
+/// An ML-DSA signing key: its parameter set, the verification method it is
+/// listed under and its 32-byte seed, multibase-encoded.
+#[derive(Clone, PartialEq, Eq)]
+struct PqKey {
+    level: MlDsaLevel,
+    verification_method: String,
+    seed_multibase: crate::secret_string::SecretString,
 }
 
 /// Written by hand so the private key never reaches a log: a derived `Debug` would print it.
@@ -141,6 +167,13 @@ impl std::fmt::Debug for HolderKey {
         f.debug_struct("HolderKey")
             .field("verification_method", &self.verification_method)
             .field("private_key_multibase", &"<redacted>")
+            .field(
+                "ml_dsa",
+                &self
+                    .ml_dsa
+                    .as_ref()
+                    .map(|k| (k.level, &k.verification_method)),
+            )
             .finish()
     }
 }
@@ -168,7 +201,79 @@ impl HolderKey {
         Ok(Self {
             verification_method,
             private_key_multibase: private_key_multibase.into(),
+            ml_dsa: None,
         })
+    }
+
+    /// The same holder, also signing with its ML-DSA-65 key: every proof
+    /// becomes a proof set of the classical proof and an `mldsa65-jcs-2024`
+    /// one (framework SPEC §4.7.4), which a `pq` VTA requires of a request
+    /// that changes a posture or creates an identity (`vta/dids/_shared/0.5`
+    /// §21.5, `pqRequired`).
+    ///
+    /// `verification_method` must name a key of the same DID as the classical
+    /// one (VTI-KEY-103: one controller per set), so a `did:key` holder, whose
+    /// document has one key, cannot take one. `seed_multibase` is the key's
+    /// 32-byte seed.
+    pub fn with_ml_dsa_65(
+        self,
+        verification_method: impl Into<String>,
+        seed_multibase: impl Into<String>,
+    ) -> Result<Self, TrustTaskSignError> {
+        self.with_ml_dsa(
+            MlDsaLevel::L65,
+            verification_method.into(),
+            seed_multibase.into(),
+        )
+    }
+
+    /// As [`with_ml_dsa_65`](Self::with_ml_dsa_65), with an ML-DSA-87 key: the
+    /// set's second proof is `mldsa87-jcs-2024` (NIST level 5, CNSA 2.0).
+    /// `seed_multibase` is the key's 32-byte seed.
+    pub fn with_ml_dsa_87(
+        self,
+        verification_method: impl Into<String>,
+        seed_multibase: impl Into<String>,
+    ) -> Result<Self, TrustTaskSignError> {
+        self.with_ml_dsa(
+            MlDsaLevel::L87,
+            verification_method.into(),
+            seed_multibase.into(),
+        )
+    }
+
+    fn with_ml_dsa(
+        mut self,
+        level: MlDsaLevel,
+        verification_method: String,
+        seed_multibase: String,
+    ) -> Result<Self, TrustTaskSignError> {
+        let (did, fragment) = verification_method.split_once('#').ok_or_else(|| {
+            TrustTaskSignError::NotAVerificationMethod(verification_method.clone())
+        })?;
+        if did != self.holder_did() || fragment.is_empty() {
+            return Err(TrustTaskSignError::NotAVerificationMethod(
+                verification_method.clone(),
+            ));
+        }
+        if self.verification_method == verification_method {
+            return Err(TrustTaskSignError::NotAVerificationMethod(
+                verification_method.clone(),
+            ));
+        }
+        self.ml_dsa = Some(PqKey {
+            level,
+            verification_method,
+            seed_multibase: crate::secret_string::SecretString::new(seed_multibase),
+        });
+        Ok(self)
+    }
+
+    /// Whether this holder signs with an ML-DSA key (65 or 87) as well, so its proofs
+    /// are proof sets.
+    #[must_use]
+    pub fn signs_post_quantum(&self) -> bool {
+        self.ml_dsa.is_some()
     }
 
     /// A `did:key` holder, whose verification method is `<did>#<multibase>` and
@@ -182,6 +287,7 @@ impl HolderKey {
         Ok(Self {
             verification_method: vm,
             private_key_multibase: private_key_multibase.into(),
+            ml_dsa: None,
         })
     }
 
@@ -238,10 +344,14 @@ pub async fn sign_in_place(
 /// module docs for why that matters.
 ///
 /// The proof's `proofPurpose` is decided by the document's own `type`
-/// ([`crate::trust_task_proof::purpose_for_document_type`]), never a default
-/// this signer picks: `assertionMethod` only for the registry's attestation
-/// types (an approver's decision, a subject's confirmation), `authentication`
-/// for everything else (VTI-KEY-022, VTI-KEY-106). `doc.type_uri` is already a
+/// ([`crate::trust_task_proof::required_proof_purpose`]), never a default
+/// this signer picks: `assertionMethod` only for the versions of the
+/// registry's approval types that require it (an approver's decision, a
+/// subject's confirmation, before `auth/oob/grant/0.5`,
+/// `auth/step-up/approve-response/0.8` and `task-consent/decision/0.3`),
+/// `authentication` for everything else (VTI-KEY-022, VTI-KEY-089,
+/// VTI-KEY-106). A version of an approval type whose purpose this build does
+/// not know is refused ([`TrustTaskSignError::UnclassifiedVersion`]). `doc.type_uri` is already a
 /// parsed [`trust_tasks_rs::TypeUri`] — a document whose `type` did not parse
 /// as one cannot exist as a `TrustTask<Value>` in the first place, so there is
 /// no separate "not a type URI" case to refuse here; [`build_unsigned`] is
@@ -251,12 +361,13 @@ pub async fn sign_in_place_with(
     doc: &mut TrustTask<Value>,
     key: &HolderKey,
 ) -> Result<(), TrustTaskSignError> {
-    let purpose = crate::trust_task_proof::purpose_for_document_type(&doc.type_uri);
+    let purpose = crate::trust_task_proof::required_proof_purpose(&doc.type_uri)
+        .map_err(|e| TrustTaskSignError::UnclassifiedVersion(e.to_string()))?;
     let signing_doc =
         serde_json::to_value(&*doc).map_err(|e| TrustTaskSignError::Sign(e.to_string()))?;
     let proof_json = proof_over(signing_doc, key, purpose.as_str()).await?;
     doc.proof = Some(
-        serde_json::from_value::<Proof>(proof_json)
+        serde_json::from_value::<ProofOrSet>(proof_json)
             .map_err(|e| TrustTaskSignError::Sign(e.to_string()))?,
     );
     Ok(())
@@ -285,7 +396,8 @@ pub async fn sign_object_for_assertion(
 }
 
 /// The holder's Data Integrity proof over `signing_doc` (with any `proof`
-/// removed), as JSON.
+/// removed), as JSON: one proof object, or — for a holder with an ML-DSA
+/// key — the proof set of both, as an array.
 async fn proof_over(
     mut signing_doc: Value,
     key: &HolderKey,
@@ -308,12 +420,35 @@ async fn proof_over(
     if let Some(obj) = signing_doc.as_object_mut() {
         obj.remove("proof");
     }
+    if let Some(pq) = &key.ml_dsa {
+        let pq_seed = decode_private_key_multibase(pq.seed_multibase.expose())
+            .map_err(|e| TrustTaskSignError::BadPrivateKey(e.to_string()))?;
+        let pq_signer = match pq.level {
+            MlDsaLevel::L65 => {
+                Secret::generate_ml_dsa_65(Some(&pq.verification_method), Some(&pq_seed))
+            }
+            MlDsaLevel::L87 => {
+                Secret::generate_ml_dsa_87(Some(&pq.verification_method), Some(&pq_seed))
+            }
+        };
+        let signers: [&dyn affinidi_data_integrity::signer::Signer; 2] = [&signer, &pq_signer];
+        let proofs = DataIntegrityProof::sign_multi(
+            &signing_doc,
+            &signers,
+            SignOptions::new()
+                .with_proof_purpose(purpose)
+                .with_created(std::time::SystemTime::now()),
+        )
+        .await
+        .map_err(|e| TrustTaskSignError::Sign(e.to_string()))?;
+        return serde_json::to_value(&proofs).map_err(|e| TrustTaskSignError::Sign(e.to_string()));
+    }
     let di_proof = DataIntegrityProof::sign(
         &signing_doc,
         &signer,
         SignOptions::new()
             .with_proof_purpose(purpose)
-            .with_created(Utc::now()),
+            .with_created(std::time::SystemTime::now()),
     )
     .await
     .map_err(|e| TrustTaskSignError::Sign(e.to_string()))?;
@@ -539,7 +674,14 @@ mod tests {
         let (did, pk) = did_key_from_seed(0xc1);
         let mut doc = build_unsigned(TYPE, json!({}), &did, "did:key:z6MkVtc").unwrap();
         sign_in_place(&mut doc, &did, &pk).await.unwrap();
-        assert_eq!(doc.proof.as_ref().unwrap().proof_purpose, "authentication");
+        assert_eq!(
+            doc.proof
+                .as_ref()
+                .and_then(|p| p.as_single())
+                .unwrap()
+                .proof_purpose,
+            "authentication"
+        );
     }
 
     /// The registry's attestation types — an approver's decision, a step-up
@@ -556,7 +698,11 @@ mod tests {
             let mut doc = build_unsigned(uri, json!({}), &did, "did:key:z6MkVtc").unwrap();
             sign_in_place(&mut doc, &did, &pk).await.unwrap();
             assert_eq!(
-                doc.proof.as_ref().unwrap().proof_purpose,
+                doc.proof
+                    .as_ref()
+                    .and_then(|p| p.as_single())
+                    .unwrap()
+                    .proof_purpose,
                 "assertionMethod",
                 "{uri}"
             );

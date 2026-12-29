@@ -9,7 +9,6 @@
 //! The relationship DID is a `did:peer:2` over a key the VTA holds (the shape openvtc mints);
 //! the witness, the community and the wallet are `did:key`s held by the test. No network.
 
-use chrono::{TimeDelta, Utc};
 use dtg_credentials::{DTGCredential, IssuerScope};
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::{Value, json};
@@ -107,7 +106,7 @@ impl Witness {
             sender,
             document.as_bytes(),
             &TrustTaskVmResolver::did_key_only(),
-            Utc::now(),
+            affinidi_time::now(),
         )
         .await
         {
@@ -142,11 +141,12 @@ impl World {
             &state.keys_ks,
             &state.internal_ks,
             &state.contexts_ks,
-            &state.seed_store,
+            &state.key_engine,
             &state.audit_sink,
             &state.acl_ks,
             &super_admin_claims(),
             vta_service::operations::keys::CreateKeyParams {
+                owner_handle: None,
                 key_type: vta_service::keys::KeyType::Ed25519,
                 internal: true,
                 derivation_path: None,
@@ -210,7 +210,7 @@ impl World {
             self.relationship.clone(),
             IssuerScope::Pairwise,
             self.counterparty.clone(),
-            Utc::now() - TimeDelta::minutes(5),
+            affinidi_time::now() - std::time::Duration::from_secs(5 * 60),
             None,
         )
         .with_id(urn());
@@ -222,7 +222,7 @@ impl World {
                 internal_ks: &state.internal_ks,
                 contexts_ks: &state.contexts_ks,
                 acl_ks: &state.acl_ks,
-                seed_store: &state.seed_store,
+                engine: &state.key_engine,
                 audit: &state.audit_sink,
                 auth: &auth,
             },
@@ -246,7 +246,7 @@ impl World {
             community.did.clone(),
             dtg_credentials::IssuerScope::Public,
             self.relationship.clone(),
-            Utc::now() - TimeDelta::days(1),
+            affinidi_time::now() - std::time::Duration::from_secs(86_400),
             None,
             false,
         )
@@ -274,7 +274,7 @@ impl World {
                 status: CredentialStatus::Valid,
                 valid_from: None,
                 valid_until: None,
-                received_at: Utc::now().to_rfc3339(),
+                received_at: vta_sdk::tt_time::now_rfc3339_offset(),
                 source: None,
                 tags: Default::default(),
                 body: serde_json::to_vec(&vc).unwrap(),
@@ -301,7 +301,7 @@ impl World {
             vta_did: self.vta.vta_did().to_string(),
             // Whole seconds, `Z`: the proof's `created` is this string, and a verifier
             // re-serialises it; a fractional `+00:00` form signs bytes the VTA never sees.
-            issued_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            issued_at: vta_sdk::tt_time::now_rfc3339_secs(),
         };
         let request = build_witness_task(
             env,

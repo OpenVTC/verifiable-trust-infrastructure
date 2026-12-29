@@ -345,9 +345,7 @@ async fn writer_members(
     {
         out.insert(
             "writtenAt".into(),
-            serde_json::json!(
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            ),
+            serde_json::json!(vta_sdk::tt_time::now_rfc3339_secs()),
         );
     }
     Ok(out)

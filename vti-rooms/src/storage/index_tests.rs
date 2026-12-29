@@ -295,6 +295,57 @@ async fn a_head_is_not_cached_over_a_later_write() {
     assert_matches_scan(&records, id).await;
 }
 
+/// VTI-B158: a build whose listing a write has overtaken writes nothing. A reader with no
+/// record lock found a new room unindexed and listed its records; a writer then indexed
+/// the room and wrote one; the reader's build went on to remove that record's leaf and
+/// version rows as strays, and every later head left the record out.
+#[tokio::test]
+async fn a_build_overtaken_by_a_write_writes_nothing() {
+    let (_d, rooms, records) = open().await;
+    let id = "did:web:example.com:overtaken";
+    create_room(&rooms, &room(id)).await.unwrap();
+
+    let marker = index::claim(&records, id)
+        .await
+        .unwrap()
+        .expect("unindexed");
+    let listing = list_records(&records, id, None, None).await.unwrap();
+    // The writer finishes the build under the same marker, then writes.
+    put_record(&rooms, &records, id, record("k1", "x"), None, 1)
+        .await
+        .unwrap();
+
+    assert!(
+        !index::build_over(&records, id, marker, listing)
+            .await
+            .unwrap()
+    );
+    assert_matches_scan(&records, id).await;
+    assert_pages_match_scan(&records, id).await;
+}
+
+/// A build marker left behind (the builder stopped mid-build) is not an index: the next
+/// caller finishes the build, and reads answer what a scan answers.
+#[tokio::test]
+async fn an_interrupted_build_is_finished_by_the_next_caller() {
+    let (_d, rooms, records) = open().await;
+    let id = "did:web:example.com:interrupted";
+    create_room(&rooms, &room(id)).await.unwrap();
+    for (i, key) in ["k1", "k2", "k3"].iter().enumerate() {
+        put_record(&rooms, &records, id, record(key, "x"), None, i as u64)
+            .await
+            .unwrap();
+    }
+    index::purge(&records, id).await.unwrap();
+    index::claim(&records, id)
+        .await
+        .unwrap()
+        .expect("unindexed");
+
+    assert_matches_scan(&records, id).await;
+    assert_pages_match_scan(&records, id).await;
+}
+
 /// A record row rewritten around the index is caught up by `reindex_room`.
 #[tokio::test]
 async fn reindex_room_rebuilds_from_the_records() {

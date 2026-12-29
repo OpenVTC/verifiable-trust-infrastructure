@@ -17,6 +17,8 @@ mod onboard;
 mod pnm_profile;
 mod rooms;
 mod setup;
+#[cfg(test)]
+mod signed_replies;
 mod storage;
 mod vetting;
 mod vtc;
@@ -550,6 +552,10 @@ enum BootstrapCommands {
         /// Optional human-readable label visible to the operator.
         #[arg(long)]
         label: Option<String>,
+        /// The sealed-transfer suite to ask for: v2 (X-Wing, the default),
+        /// v3 (ML-KEM-1024, for a producer that seals it) or v1.
+        #[arg(long, value_enum, default_value_t)]
+        suite: vta_cli_common::sealed_consumer::SuiteArg,
     },
     /// Open an armored sealed bundle returned by the producer.
     ///
@@ -639,6 +645,27 @@ enum CommunityCommands {
     },
     /// Show current community info
     Status,
+    /// List the Trust Tasks the community's VTC serves, grouped by family,
+    /// with the versions served for each — or check for specific ones.
+    ///
+    /// Asks the VTC (`trust-task-discovery`), signed as this community
+    /// profile's identity and addressed to the VTC (`--vtc-did`, else the
+    /// profile's), over the transport `--transport` picks. The VTC answers
+    /// any caller its ACL knows.
+    ///
+    ///   cnm community tasks
+    ///   cnm community tasks --check rooms/owner/retire/0.1
+    ///   cnm community tasks --check vtc/groups/create
+    ///
+    /// Exits 3 if any check is not served.
+    Tasks {
+        /// A Trust Task to check for; repeatable. With a version
+        /// (`rooms/owner/retire/0.1`) it is served or missing; a bare slug
+        /// (`rooms/owner/retire`) reports every version served. The full
+        /// Type URI (`https://trusttasks.org/spec/…`) is accepted too.
+        #[arg(long = "check", value_name = "TYPE")]
+        check: Vec<String>,
+    },
     /// Send a DIDComm trust-ping to the community VTA
     Ping,
     /// Record the community's VTC DID in the active community profile
@@ -767,14 +794,23 @@ enum ContextCommands {
         /// Requires `--admin-did`.
         #[arg(long, requires = "admin_did")]
         admin_expires: Option<String>,
-        /// Mark the admin entry as a **one-time hand-off** (VTI-ACL-054): the
-        /// admin DID may roll over once, while the entry is live, to a long-term
-        /// admin DID the VTA mints for it (provision-integration with an admin
-        /// template). The long-term admin is bounded by your own authority, and
-        /// takes your expiry rather than this entry's. Without it, the rollover
-        /// is refused because the long-term admin would outlive this entry.
-        /// Requires `--admin-expires`.
-        #[arg(long, requires = "admin_expires")]
+        /// Make the admin entry a **bootstrap entry** with this claim deadline
+        /// (`claimBy`, VTI-CLT-014) — accepts `N[s|m|h|d|w]` (e.g. `1h`). The
+        /// admin DID must rotate the entry onto a long-term key (`acl/swap-key`)
+        /// before then, or the entry lapses; until it does, it writes no entry
+        /// for anyone else (VTI-ACL-053). The rotation keeps everything else,
+        /// `--admin-expires` included. Requires `--admin-did`.
+        #[arg(long, requires = "admin_did")]
+        admin_claim_by: Option<String>,
+        /// Deprecated: the one-time hand-off is withdrawn (VTI-ACL-054 – 058).
+        /// Read as `--admin-claim-by <the --admin-expires value>` with no
+        /// expiry. Use `--admin-claim-by`.
+        #[arg(
+            long,
+            hide = true,
+            requires = "admin_expires",
+            conflicts_with = "admin_claim_by"
+        )]
         admin_handoff: bool,
     },
     /// Update an existing context
@@ -907,6 +943,19 @@ enum AclCommands {
         /// only narrow, never widen. Omit for no filter.
         #[arg(long, value_delimiter = ',')]
         allowed_keys: Option<Vec<String>>,
+        /// Narrow the new entry to exactly these capabilities (comma-separated,
+        /// kebab-case: `vault-read`, `memory-read`, `room-present`, …).
+        ///
+        /// Set at creation so the entry is never briefly wider than intended.
+        /// Every name must be one the role already carries; one that is not is
+        /// refused by the VTA. Omit for everything the role implies.
+        #[arg(long, value_delimiter = ',')]
+        capabilities: Option<Vec<String>>,
+        /// Grant `service-owner` without asking (scripts). The notice of what
+        /// it reaches is still printed. Without a terminal, needed for such a
+        /// grant.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Update an ACL entry
     Update {
@@ -934,9 +983,24 @@ enum AclCommands {
         /// increase — the subject may again use every key in its contexts).
         #[arg(long)]
         allowed_keys_unrestricted: bool,
+        /// Narrow this entry to exactly these capabilities (comma-separated,
+        /// kebab-case). It can only narrow: every name must be one the entry's
+        /// role already carries. Omit to leave the narrowing unchanged.
+        #[arg(long, value_delimiter = ',', conflicts_with = "capabilities_all")]
+        capabilities: Option<Vec<String>>,
+        /// Remove the narrowing — the entry holds everything its role implies.
+        /// A privilege increase, and its own flag because an empty
+        /// `--capabilities` cannot mean both "nothing" and "not narrowed".
+        #[arg(long)]
+        capabilities_all: bool,
         /// Optional rationale, recorded in the audit log.
         #[arg(long)]
         reason: Option<String>,
+        /// Grant `service-owner` without asking (scripts). The notice of what
+        /// it reaches is still printed. Without a terminal, needed for such a
+        /// grant.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Delete an ACL entry (`revoke`, as on `cnm access`). Irreversible: asks
     /// first on a terminal, and without one needs `--yes`.
@@ -984,8 +1048,8 @@ enum AuthCredentialCommands {
 enum KeyCommands {
     /// Create a new key
     Create {
-        /// Key type: ed25519, x25519, p256, mldsa44 or mldsa65 (the last two are
-        /// post-quantum signing, FIPS 204)
+        /// Key type: ed25519, x25519, p256, mldsa44, mldsa65, mldsa87 (post-quantum
+        /// signing, FIPS 204) or mlkem1024 (post-quantum key agreement, FIPS 203)
         #[arg(long)]
         key_type: String,
         /// BIP-32 derivation path (auto-derived from context if omitted)
@@ -1023,6 +1087,11 @@ enum KeyCommands {
     Get {
         /// Key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// Reveal private key material (multibase)
         #[arg(long)]
         secret: bool,
@@ -1032,6 +1101,11 @@ enum KeyCommands {
     Revoke {
         /// Key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// Optional rationale, recorded in the audit log.
         #[arg(long)]
         reason: Option<String>,
@@ -1043,6 +1117,11 @@ enum KeyCommands {
     Rename {
         /// Current key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// New key ID
         new_key_id: String,
     },
@@ -1060,6 +1139,10 @@ enum KeyCommands {
         /// FILTER: only keys belonging to this context.
         #[arg(long)]
         context: Option<String>,
+        /// FILTER: only free-standing keys this owner (a DID) holds
+        /// (`keys/list/0.3`).
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
     },
     /// Export secret key material for one or more keys
     Secrets {
@@ -1229,14 +1312,19 @@ fn community_did_offline(
     })
 }
 
-/// `cnm bootstrap request --out <PATH> [--label <NAME>]`
+/// `cnm bootstrap request --out <PATH> [--label <NAME>] [--suite <v1|v2|v3>]`
 fn bootstrap_request(
     out: std::path::PathBuf,
     label: Option<String>,
+    suite: vta_cli_common::sealed_consumer::SuiteArg,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config_dir =
         config::config_dir().map_err(|e| format!("could not resolve config dir: {e}"))?;
-    let created = vta_cli_common::sealed_consumer::create_bootstrap_request(&config_dir, label)?;
+    let created = vta_cli_common::sealed_consumer::create_bootstrap_request_for(
+        &config_dir,
+        label,
+        suite.requested(),
+    )?;
     let json = serde_json::to_string_pretty(&created.request)?;
     std::fs::write(&out, json.as_bytes())?;
 
@@ -1246,6 +1334,7 @@ fn bootstrap_request(
     println!("  Bundle-Id:  {}", created.bundle_id_hex);
     println!("  Client DID: {client_did}");
     println!("  Seed saved: {}", created.secret_path.display());
+    println!("  Suite:      {}", suite.describe());
     println!();
     println!("Hand the request to the operator. They return an armored sealed bundle.");
     println!("Verify the SHA-256 digest they print to you out-of-band, then run:");
@@ -1569,6 +1658,7 @@ async fn main() {
                 cli.community.as_deref(),
                 cli.vtc_did.as_deref(),
                 url_override.as_deref(),
+                cli.transport.into(),
             )
             .await
         }
@@ -1636,28 +1726,39 @@ async fn main() {
                 admin_did,
                 admin_label,
                 admin_expires,
+                admin_claim_by,
                 admin_handoff,
             } => {
-                let expires_at = match admin_expires.as_deref() {
-                    Some(s) => match vta_cli_common::duration::duration_to_expires_at(s) {
-                        Ok(v) => Some(v),
-                        Err(e) => {
-                            eprintln!("Error: --admin-expires: {e}");
-                            std::process::exit(exit::USAGE);
-                        }
-                    },
-                    None => None,
+                let (expires_at, claim_by) = match vta_cli_common::duration::claim_window(
+                    admin_expires.as_deref(),
+                    admin_claim_by.as_deref(),
+                    admin_handoff,
+                    ("--admin-expires", "--admin-claim-by", "--admin-handoff"),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        std::process::exit(exit::USAGE);
+                    }
+                };
+                // The deprecated `--admin-handoff` moves `--admin-expires`
+                // onto the claim deadline.
+                let (expires_duration, claim_by_duration) = if admin_handoff {
+                    (None, admin_expires.clone())
+                } else {
+                    (admin_expires.clone(), admin_claim_by.clone())
                 };
                 let admin = contexts::AdminAclOptions {
                     did: admin_did,
                     label: admin_label,
                     expires_at,
-                    expires_duration: admin_expires.clone(),
+                    expires_duration,
                     // A community admin is not the holder of the agent's own
                     // identity; `pnm contexts create --admin-holder` is where
                     // that grant is made, deliberately.
                     holder: false,
-                    handoff: admin_handoff,
+                    claim_by,
+                    claim_by_duration,
                 };
                 contexts::cmd_context_create(&client, &id, &name, description, admin).await
             }
@@ -1733,6 +1834,8 @@ async fn main() {
                 contexts,
                 expires,
                 allowed_keys,
+                capabilities,
+                yes,
             } => match expires
                 .as_deref()
                 .map(vta_cli_common::duration::duration_to_expires_at)
@@ -1753,12 +1856,16 @@ async fn main() {
                         false,
                         Vec::new(),
                         allowed_keys,
-                        // cnm exposes no capability flags; `None` leaves the
-                        // entry holding everything its role implies.
+                        // `None` (no `--capabilities`) leaves the entry holding
+                        // everything its role implies.
+                        capabilities,
                         None,
-                        false,
                         // Nor purpose flags: `None` grants `any`.
                         None,
+                        // Nor attestation grants (`pnm acl create
+                        // --attestation-grant`).
+                        Vec::new(),
+                        yes,
                     )
                     .await
                 }
@@ -1771,12 +1878,16 @@ async fn main() {
                 contexts,
                 allowed_keys,
                 allowed_keys_unrestricted,
+                capabilities,
+                capabilities_all,
                 reason,
+                yes,
             } => {
                 // cnm exposes no approve-scope flags; pass `None` so the
                 // scope is left unchanged rather than silently cleared.
                 let allowed_keys =
                     acl::allowed_keys_from_flags(allowed_keys, allowed_keys_unrestricted);
+                let capabilities = acl::capabilities_from_flags(capabilities, capabilities_all);
                 acl::cmd_acl_update(
                     &client,
                     &did,
@@ -1787,17 +1898,19 @@ async fn main() {
                     None,
                     None,
                     allowed_keys,
-                    // cnm exposes no capability flags either; `None` leaves
-                    // any narrowing exactly as it is.
-                    None,
+                    // `None` (neither flag) leaves any narrowing as it is.
+                    capabilities,
                     // Purposes are left unchanged.
                     None,
+                    // Attestation grants are left unchanged.
+                    None,
                     reason.as_deref(),
+                    yes,
                 )
                 .await
             }
             AclCommands::Delete { did, reason, yes } => {
-                acl::cmd_acl_delete(&client, &did, reason.as_deref(), yes).await
+                acl::cmd_acl_delete(&client, &did, reason.as_deref(), None, yes).await
             }
         },
         Commands::AuthCredential { command } => match command {
@@ -1987,7 +2100,9 @@ async fn main() {
             }
         }
         Commands::Bootstrap { command } => match command {
-            BootstrapCommands::Request { out, label } => bootstrap_request(out, label),
+            BootstrapCommands::Request { out, label, suite } => {
+                bootstrap_request(out, label, suite)
+            }
             BootstrapCommands::Open {
                 bundle,
                 expect_digest,
@@ -2061,23 +2176,32 @@ async fn main() {
                     .await
                 }
             },
-            KeyCommands::Get { key_id, secret } => {
-                keys::cmd_key_get(&client, &key_id, secret).await
-            }
+            KeyCommands::Get {
+                key_id,
+                secret,
+                owner,
+            } => keys::cmd_key_get(&client, &key_id, owner.as_deref(), secret).await,
             KeyCommands::Revoke {
                 key_id,
+                owner,
                 reason,
                 yes,
-            } => keys::cmd_key_revoke(&client, &key_id, reason.as_deref(), yes).await,
-            KeyCommands::Rename { key_id, new_key_id } => {
-                keys::cmd_key_rename(&client, &key_id, &new_key_id).await
+            } => {
+                keys::cmd_key_revoke(&client, &key_id, owner.as_deref(), reason.as_deref(), yes)
+                    .await
             }
+            KeyCommands::Rename {
+                key_id,
+                owner,
+                new_key_id,
+            } => keys::cmd_key_rename(&client, &key_id, owner.as_deref(), &new_key_id).await,
             KeyCommands::List {
                 limit,
                 cursor,
                 status,
                 context,
-            } => keys::cmd_key_list(&client, cursor, limit, status, context).await,
+                owner,
+            } => keys::cmd_key_list(&client, cursor, limit, status, context, owner).await,
             KeyCommands::Secrets { key_ids, context } => {
                 keys::cmd_key_secrets(&client, key_ids, context).await
             }
@@ -2108,6 +2232,7 @@ async fn cmd_community(
     community_override: Option<&str>,
     vtc_did: Option<&str>,
     url: Option<&str>,
+    transport: vta_sdk::session::TransportChoice,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         CommunityCommands::List => {
@@ -2273,11 +2398,42 @@ async fn cmd_community(
             };
             setup::rotate_community(&slug, vtc_did, url).await
         }
+        CommunityCommands::Tasks { check } => {
+            cmd_community_tasks(
+                cnm_config,
+                community_override,
+                vtc_did,
+                url,
+                transport,
+                &check,
+            )
+            .await
+        }
         CommunityCommands::Ping => cmd_community_ping(cnm_config).await,
         CommunityCommands::SetVtc { did } => {
             cmd_community_set_vtc(cnm_config, community_override, did.trim()).await
         }
     }
+}
+
+/// `cnm community tasks` — what the community's VTC serves.
+async fn cmd_community_tasks(
+    cnm_config: &config::CnmConfig,
+    community_override: Option<&str>,
+    vtc_did: Option<&str>,
+    url: Option<&str>,
+    transport: vta_sdk::session::TransportChoice,
+    check: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    // A malformed check fails before anything is resolved or reached.
+    vta_cli_common::commands::tasks::validate_checks(check)?;
+    let (slug, profile) = resolve_community(community_override, cnm_config)?;
+    let did = vtc_did.or(profile.vtc_did.as_deref());
+    let target = vtc::resolve_target(did, url).await?;
+    let vtc = vtc::connect_for_tasks(&community_keyring_key(&slug), &target, transport).await?;
+    let outcome = vta_cli_common::commands::tasks::cmd_vtc_tasks(&vtc.client, check).await;
+    vtc.client.shutdown().await;
+    outcome
 }
 
 /// Whether `url` has no path beyond `/`.
@@ -2785,6 +2941,70 @@ mod tests {
         }
     }
 
+    /// VTI-B014: `cnm acl create` / `update` can narrow an entry's
+    /// capabilities, so an admin added through cnm need not hold everything
+    /// its role implies. `--capabilities-all` widens explicitly and cannot be
+    /// combined with a narrowing.
+    #[test]
+    fn acl_create_and_update_carry_capabilities() {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from([
+            "cnm",
+            "acl",
+            "create",
+            "did:key:z6Mk",
+            "--role",
+            "admin",
+            "--capabilities",
+            "vault-read,memory-read",
+        ])
+        .expect("create --capabilities parses");
+        match cli.command {
+            super::Commands::Acl {
+                command: super::AclCommands::Create { capabilities, .. },
+            } => assert_eq!(
+                capabilities,
+                Some(vec!["vault-read".to_string(), "memory-read".to_string()])
+            ),
+            _ => panic!("expected acl create"),
+        }
+        let cli = super::Cli::try_parse_from([
+            "cnm",
+            "acl",
+            "update",
+            "did:key:z6Mk",
+            "--capabilities",
+            "vault-read",
+        ])
+        .expect("update --capabilities parses");
+        match cli.command {
+            super::Commands::Acl {
+                command:
+                    super::AclCommands::Update {
+                        capabilities,
+                        capabilities_all,
+                        ..
+                    },
+            } => {
+                assert_eq!(capabilities, Some(vec!["vault-read".to_string()]));
+                assert!(!capabilities_all);
+            }
+            _ => panic!("expected acl update"),
+        }
+        assert!(
+            super::Cli::try_parse_from([
+                "cnm",
+                "acl",
+                "update",
+                "did:key:z6Mk",
+                "--capabilities",
+                "vault-read",
+                "--capabilities-all",
+            ])
+            .is_err()
+        );
+    }
+
     /// The shared 429 renderer prints `cnm config update --rate-limit-… <N>`;
     /// cnm must accept exactly those flags.
     #[test]
@@ -2881,6 +3101,7 @@ mod tests {
                 cursor: None,
                 status: None,
                 context: None,
+                owner: None,
             },
         };
         assert!(requires_auth(&cmd));
@@ -2933,6 +3154,39 @@ mod tests {
                 yes: false,
             }
         }));
+    }
+
+    /// `cnm community tasks` asks the VTC, not the VTA, so it needs no VTA
+    /// session; `--check` repeats.
+    #[test]
+    fn community_tasks_parses_repeated_checks_and_needs_no_vta_session() {
+        let cli = super::Cli::try_parse_from([
+            "cnm",
+            "community",
+            "tasks",
+            "--check",
+            "rooms/owner/retire/0.1",
+            "--check",
+            "vtc/groups/create",
+        ])
+        .unwrap();
+        assert!(!requires_auth(&cli.command));
+        let Commands::Community {
+            command: CommunityCommands::Tasks { check },
+        } = cli.command
+        else {
+            panic!("expected `community tasks`");
+        };
+        assert_eq!(check, ["rooms/owner/retire/0.1", "vtc/groups/create"]);
+
+        let cli = super::Cli::try_parse_from(["cnm", "community", "tasks"]).unwrap();
+        let Commands::Community {
+            command: CommunityCommands::Tasks { check },
+        } = cli.command
+        else {
+            panic!("expected `community tasks`");
+        };
+        assert!(check.is_empty());
     }
 
     /// `cnm access` administers the VTC, so it authenticates to the VTC and

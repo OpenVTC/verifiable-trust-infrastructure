@@ -22,6 +22,8 @@
 //!   current state. The holder was shown one thing; re-deriving could disclose
 //!   another.
 
+use std::time::SystemTime;
+
 use serde::{Deserialize, Serialize};
 use vti_common::error::AppError;
 
@@ -134,10 +136,12 @@ pub struct Preview {
     /// claims, so putting it there would put it on the wire, and this is an
     /// at-rest decision rather than something a verifier is owed.
     ///
-    /// Freezing it for the preview's lifetime is also the honest reading: a
-    /// preview is a snapshot of what the holder was shown, it is single-use,
-    /// and it expires in minutes. A holder who changes the override afterwards
-    /// previews again.
+    /// It is a floor, not the whole answer: presenting re-reads the current
+    /// release of the claims the preview would disclose and asks for an
+    /// approval when either says so
+    /// ([`PersonaStore::requires_step_up_now`], VTI-B049). A release tightened
+    /// to `stepUp` after the preview is enforced on it; one lowered after the
+    /// preview never relaxes it.
     ///
     /// `false` on a preview written before this field existed — which is what
     /// those previews enforced.
@@ -250,8 +254,10 @@ impl PersonaStore {
                 vec!["provenance".to_string()]
             },
             purpose: purpose.map(str::to_string),
-            expires_at: (chrono::Utc::now() + chrono::Duration::seconds(PREVIEW_TTL_SECONDS))
-                .to_rfc3339(),
+            expires_at: crate::time_fmt::rfc3339_offset(crate::time_fmt::shift(
+                SystemTime::now(),
+                PREVIEW_TTL_SECONDS,
+            )),
             step_up_required: Self::any_claim_requires_step_up(&included),
             approved_at: None,
         };
@@ -296,17 +302,39 @@ impl PersonaStore {
         Ok(true)
     }
 
-    /// Whether this preview would disclose anything the holder has to approve
-    /// afresh — any claim whose type resolves to [`ReleaseRequirement::StepUp`].
+    /// Whether this preview needed a fresh approval when it was built — any
+    /// claim whose type resolved to [`ReleaseRequirement::StepUp`].
     ///
-    /// Whether this preview needs a fresh approval before it may be presented.
-    ///
-    /// Reads the decision [`create_preview`](Self::create_preview) recorded.
-    /// See [`Preview::step_up_required`] for why it is stored rather than
-    /// re-derived here.
+    /// Reads the decision [`create_preview`](Self::create_preview) recorded,
+    /// and only that. Presenting asks [`Self::requires_step_up_now`], which
+    /// also reads the claims' current release.
     #[must_use]
     pub fn requires_step_up(preview: &Preview) -> bool {
         preview.step_up_required
+    }
+
+    /// Whether this preview needs a fresh approval **now**: the decision
+    /// recorded at preview time, or the current release of the claims it
+    /// would disclose, whichever is stricter (VTI-B049).
+    ///
+    /// The frozen flag alone let a claim the holder raised to `stepUp` after
+    /// the preview was built leave on that preview without an approval. Read
+    /// from the context's current copy (the override travels down at bind
+    /// time), so nothing above the boundary is read. Monotone by
+    /// construction: a release lowered after the preview never relaxes it.
+    pub async fn requires_step_up_now(&self, preview: &Preview) -> Result<bool, AppError> {
+        if preview.step_up_required {
+            return Ok(true);
+        }
+        let shown: std::collections::BTreeSet<&str> =
+            preview.claims.iter().map(|c| c.r#type.as_str()).collect();
+        let current: Vec<MaterialisedClaim> = self
+            .materialised_claims(&preview.context_id, &preview.persona_did)
+            .await?
+            .into_iter()
+            .filter(|m| shown.contains(m.r#type.as_str()))
+            .collect();
+        Ok(Self::any_claim_requires_step_up(&current))
     }
 
     /// Does any of these materialised claims need a fresh approval to leave?
@@ -342,8 +370,8 @@ impl PersonaStore {
         };
         self.ks.remove(key).await?;
 
-        let expired = chrono::DateTime::parse_from_rfc3339(&preview.expires_at)
-            .is_ok_and(|t| t < chrono::Utc::now());
+        let expired = crate::time_fmt::parse_rfc3339(&preview.expires_at)
+            .is_some_and(|t| t < SystemTime::now());
         if expired {
             // Refused rather than re-derived from current state: the holder was
             // shown one thing, and re-deriving could disclose another.
@@ -364,6 +392,15 @@ impl PersonaStore {
         durable: bool,
     ) -> Result<(String, DisclosureRecord), AppError> {
         let preview = self.consume_preview(preview_id).await?;
+
+        // Backstop for the caller's step-up gate, which runs on a peek before
+        // this consume: a release raised to `stepUp` in between is still
+        // refused here, never disclosed unapproved (VTI-B049).
+        if preview.approved_at.is_none() && self.requires_step_up_now(&preview).await? {
+            return Err(AppError::Conflict(
+                "a claim in this preview now needs a step-up approval; preview again".into(),
+            ));
+        }
 
         // Refuse whole rather than issue short. A verifier receiving fewer
         // claims than were approved cannot tell that from a holder who approved
@@ -584,7 +621,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         (
             dir,
             PersonaStore::new(store.keyspace(vta_keyspaces::PERSONA).unwrap(), [31u8; 32]),
@@ -718,6 +756,58 @@ mod tests {
             !PersonaStore::requires_step_up(&now_open),
             "the holder's own decision about their own pool was overruled"
         );
+    }
+
+    /// VTI-B049: a release raised to `stepUp` after the preview was built
+    /// gates that preview; the frozen flag alone let it leave unapproved.
+    #[tokio::test]
+    async fn a_release_raised_after_the_preview_still_gates_it() {
+        let (_d, s) = fresh().await;
+        let (p, id) = bound_returning_ids(&s, "name.display").await;
+        let preview = s
+            .create_preview("ctx", "did:persona:a", "did:verifier:v", None, None, None)
+            .await
+            .unwrap();
+        assert!(!s.requires_step_up_now(&preview).await.unwrap());
+
+        let mut a = s.get(&id).await.unwrap().unwrap();
+        a.release = Some(crate::claim_types::ReleaseRequirement::StepUp);
+        s.put(a, None).await.unwrap();
+        s.set_binding("ctx", "did:persona:a", Some(&p), vec![], None, None, None)
+            .await
+            .unwrap();
+
+        assert!(
+            !PersonaStore::requires_step_up(&preview),
+            "the frozen flag is what it was"
+        );
+        assert!(
+            s.requires_step_up_now(&preview).await.unwrap(),
+            "the current release must gate a preview built before it was raised"
+        );
+        let err = s
+            .present(&preview.preview_id, None, false)
+            .await
+            .expect_err("unapproved step-up claim must not be presented");
+        assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+    }
+
+    /// VTI-B049: lowering a release after the preview never relaxes it.
+    #[tokio::test]
+    async fn a_release_lowered_after_the_preview_does_not_relax_it() {
+        let (_d, s) = fresh().await;
+        let (p, id) = bound_returning_ids(&s, "payment.card").await;
+        let preview = s
+            .create_preview("ctx", "did:persona:a", "did:verifier:v", None, None, None)
+            .await
+            .unwrap();
+        let mut a = s.get(&id).await.unwrap().unwrap();
+        a.release = Some(crate::claim_types::ReleaseRequirement::Consent);
+        s.put(a, None).await.unwrap();
+        s.set_binding("ctx", "did:persona:a", Some(&p), vec![], None, None, None)
+            .await
+            .unwrap();
+        assert!(s.requires_step_up_now(&preview).await.unwrap());
     }
 
     /// A claim the verifier did not ask for does not gate the disclosure.
@@ -985,7 +1075,8 @@ mod tests {
             .unwrap();
 
         // Age it past its TTL.
-        pv.expires_at = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        pv.expires_at =
+            crate::time_fmt::rfc3339_offset(crate::time_fmt::shift(SystemTime::now(), -1));
         s.ks.insert(preview_key(&pv.preview_id), &pv).await.unwrap();
 
         let err = s.present(&pv.preview_id, None, false).await.unwrap_err();

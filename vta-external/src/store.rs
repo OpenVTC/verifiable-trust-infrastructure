@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 use tokio::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
-use vta_keys::seed_store::SeedStore;
+use vta_keys::engine::KeyEngine;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -109,7 +109,7 @@ pub async fn delete(
     accounts
         .insert_raw(
             retired_key(context, id),
-            chrono::Utc::now().to_rfc3339().into_bytes(),
+            vta_sdk::tt_time::now_rfc3339_offset().into_bytes(),
         )
         .await?;
     vta_keys::imported::delete_secret(secrets, &secret_key_id(context, id)).await?;
@@ -157,32 +157,62 @@ pub async fn purge_context(
     Ok(removed)
 }
 
+/// After a restore, which carries account records but not their secrets: an
+/// account whose record names a secret that is no longer stored forgets it and
+/// waits for setup again, so no read shows a fingerprint of a secret the VTA
+/// does not hold. Returns how many accounts changed. Idempotent; takes
+/// [`write_lock`] itself.
+///
+/// A record that cannot be read is skipped, not refused: a restore applies at
+/// boot, and one bad row must not stop every boot after it.
+pub async fn forget_secrets_after_restore(
+    accounts: &KeyspaceHandle,
+    secrets: &KeyspaceHandle,
+) -> Result<usize, AppError> {
+    let _guard = write_lock().await;
+    let mut changed = 0;
+    for (_, v) in accounts.prefix_iter_raw("acct:").await? {
+        let Ok(mut rec) = serde_json::from_slice::<AccountRecord>(&v) else {
+            continue;
+        };
+        if rec.secret.is_none() {
+            continue;
+        }
+        let row = format!("secret:{}", secret_key_id(&rec.context, &rec.id));
+        if secrets.get_raw(row).await?.is_some() {
+            continue;
+        }
+        rec.secret = None;
+        rec.provider_setup_required = true;
+        rec.updated_at = affinidi_time::now();
+        put(accounts, &rec).await?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
 /// Wrap and store an account's secret under the active seed generation.
 /// Returns the generation, which the record keeps so the secret opens under the
 /// generation that sealed it after a seed rotation.
 pub async fn store_secret(
     secrets: &KeyspaceHandle,
     keys: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     context: &str,
     id: &str,
     secret: &[u8],
 ) -> Result<u32, AppError> {
-    let seed_id = vta_keys::seeds::get_active_seed_id(keys)
-        .await
-        .map_err(|e| AppError::Internal(format!("active seed id: {e}")))?;
-    let seed = vta_keys::seeds::load_seed_bytes(keys, seed_store, Some(seed_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("load seed: {e}")))?;
-    vta_keys::imported::store_secret(
-        secrets,
-        keys,
-        &seed,
-        &secret_key_id(context, id),
-        SECRET_KEY_TYPE,
-        secret,
-    )
-    .await?;
+    let seed_id = engine.active_seed_id(keys).await?;
+    engine
+        .store_imported_secret_under(
+            secrets,
+            keys,
+            seed_id,
+            &secret_key_id(context, id),
+            SECRET_KEY_TYPE,
+            secret,
+        )
+        .await?;
     Ok(seed_id)
 }
 
@@ -191,7 +221,7 @@ pub async fn store_secret(
 pub async fn load_secret(
     secrets: &KeyspaceHandle,
     keys: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     context: &str,
     id: &str,
     seed_id: u32,
@@ -200,12 +230,9 @@ pub async fn load_secret(
     if secrets.get_raw(format!("secret:{key_id}")).await?.is_none() {
         return Ok(None);
     }
-    let seed = vta_keys::seeds::load_seed_bytes(keys, seed_store, Some(seed_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("load seed: {e}")))?;
-    let bytes = Zeroizing::new(
-        vta_keys::imported::load_secret(secrets, keys, &seed, &key_id, SECRET_KEY_TYPE).await?,
-    );
+    let bytes = engine
+        .imported_secret_under(secrets, keys, seed_id, &key_id, SECRET_KEY_TYPE)
+        .await?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| AppError::Internal("stored external secret is not UTF-8".into()))?;
     Ok(Some(Zeroizing::new(text.to_string())))

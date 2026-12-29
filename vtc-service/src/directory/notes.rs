@@ -21,10 +21,11 @@
 //! zero-padded so the rows sort oldest first) and `notes-departed:<entryId>`
 //! (when the kept notes of a departed member are erased).
 
+use crate::clock;
 use base64::Engine as _;
-use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
 
@@ -35,12 +36,17 @@ pub struct Note {
     pub note_id: String,
     pub entry_id: String,
     pub author: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     /// Absent on a redaction that says nothing of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub follow_up: Option<NaiveDate>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::clock::serde_date_option"
+    )]
+    pub follow_up: Option<jiff::civil::Date>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redacts: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,13 +69,13 @@ impl Note {
             "noteId": self.note_id,
             "entryId": self.entry_id,
             "author": self.author,
-            "createdAt": self.created_at,
+            "createdAt": clock::rfc3339(self.created_at),
         });
         if let (true, Some(t)) = (with_text, &self.text) {
             out["text"] = Value::String(t.clone());
         }
         if let Some(d) = self.follow_up {
-            out["followUp"] = Value::String(d.format("%Y-%m-%d").to_string());
+            out["followUp"] = Value::String(clock::format_date(d));
         }
         if let Some(r) = &self.redacts {
             out["redacts"] = Value::String(r.clone());
@@ -134,7 +140,7 @@ pub enum AppendError {
 #[derive(Debug, Clone, Default)]
 pub struct NewNote {
     pub text: Option<String>,
-    pub follow_up: Option<NaiveDate>,
+    pub follow_up: Option<jiff::civil::Date>,
     pub redacts: Option<String>,
 }
 
@@ -172,7 +178,7 @@ pub async fn append(
     author: &str,
     new: NewNote,
     note_id: String,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Result<Note, AppendError>, AppError> {
     if new.text.is_none() && new.redacts.is_none() {
         return Ok(Err(AppendError::Empty));
@@ -229,7 +235,7 @@ pub async fn on_departure(
     entry_id: &str,
     purge: bool,
     retention_days: u32,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     let _guard = super::WRITE_LOCK.lock().await;
     let notes = all_for(ks, entry_id).await?;
@@ -242,8 +248,11 @@ pub async fn on_departure(
             batch.remove(k);
         }
     } else {
-        let until = now + chrono::Duration::days(i64::from(retention_days));
-        batch.insert_raw(departed_key(entry_id), until.to_rfc3339().into_bytes());
+        let until = now + clock::days(i64::from(retention_days));
+        batch.insert_raw(
+            departed_key(entry_id),
+            clock::rfc3339_offset(until).into_bytes(),
+        );
     }
     ks.apply_batch(batch).await?;
     super::changed();
@@ -252,14 +261,14 @@ pub async fn on_departure(
 
 /// Erase the kept notes of every departed member whose retention has passed.
 /// Returns the entries whose notes were erased.
-pub async fn sweep_departed(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn sweep_departed(ks: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
     let _guard = super::WRITE_LOCK.lock().await;
     let mut erased = 0;
     for (key, raw) in ks.prefix_iter_raw(b"notes-departed:".to_vec()).await? {
         let due = String::from_utf8(raw)
             .ok()
-            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-            .is_none_or(|t| t.with_timezone(&Utc) <= now);
+            .and_then(|s| affinidi_time::parse_rfc3339(&s).ok())
+            .is_none_or(|t| t <= now);
         if !due {
             continue;
         }
@@ -292,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn vti_dir_031_a_note_is_never_altered_only_redacted() {
         let ks = super::super::tests::scratch().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         let first = append(
             &ks,
             ENTRY,
@@ -369,7 +378,7 @@ mod tests {
     #[tokio::test]
     async fn notes_follow_the_departure_disposition() {
         let ks = super::super::tests::scratch().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         append(
             &ks,
             "dir_purgedpurgedpurged",
@@ -417,7 +426,7 @@ mod tests {
             0,
             "kept for the retention period"
         );
-        let later = now + chrono::Duration::days(31);
+        let later = now + clock::days(31);
         assert_eq!(sweep_departed(&ks, later).await.unwrap(), 1);
         assert!(
             all_for(&ks, "dir_keptkeptkeptkeptkept")

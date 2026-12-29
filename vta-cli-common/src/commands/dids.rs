@@ -64,28 +64,30 @@ fn columns(show_names: bool) -> (Vec<&'static str>, Vec<Constraint>) {
 }
 
 fn created(v: &str, full: bool) -> String {
-    chrono::DateTime::parse_from_rfc3339(v)
-        .map(|t| {
-            t.with_timezone(&chrono::Local)
-                .format(if full {
-                    "%Y-%m-%d %H:%M:%S %:z"
-                } else {
-                    "%Y-%m-%d %H:%M"
-                })
-                .to_string()
-        })
+    use crate::time_fmt::{Layout, format_local};
+    affinidi_time::parse_rfc3339(v)
+        .map(|t| format_local(t, if full { Layout::Full } else { Layout::Minute }))
         .unwrap_or_else(|_| v.to_string())
 }
 
 /// `dids list` — every identity the caller may see, read to the end.
 pub async fn cmd_dids_list(client: &VtaClient, filter: &DidListFilter) -> CmdResult {
-    let dids = client.list_dids(filter).await?;
+    let listing = client.list_dids_report(filter).await?;
+    let (dids, unreadable) = (listing.dids, listing.unreadable);
     if is_json_output() {
-        print_json(&serde_json::json!({ "dids": dids }))?;
+        let mut out = serde_json::json!({ "dids": dids });
+        if !unreadable.is_empty() {
+            out["unreadable"] = serde_json::to_value(&unreadable)?;
+        }
+        print_json(&out)?;
+        return Ok(());
+    }
+    if dids.is_empty() && unreadable.is_empty() {
+        println!("No DIDs found.");
         return Ok(());
     }
     if dids.is_empty() {
-        println!("No DIDs found.");
+        print_unreadable(&unreadable);
         return Ok(());
     }
     let rows: Vec<Entry> = dids
@@ -163,7 +165,28 @@ pub async fn cmd_dids_list(client: &VtaClient, filter: &DidListFilter) -> CmdRes
         );
     print_widget(table, rows.len() as u16 + 4);
     crate::render::print_truncation_hint();
+    print_unreadable(&unreadable);
     Ok(())
+}
+
+/// The identities the VTA holds but could not summarise, because their
+/// document's `keyAssurance` cannot be read: named, never dropped silently.
+fn print_unreadable(unreadable: &[vta_sdk::client::UnreadableDid]) {
+    if unreadable.is_empty() {
+        return;
+    }
+    eprintln!(
+        "\nWarning: {} DID(s) held by the VTA have an unreadable key assurance level:",
+        unreadable.len()
+    );
+    for u in unreadable {
+        eprintln!("  {}", u.did);
+        eprintln!("    Method:  {}", u.method);
+        if let Some(c) = &u.context_id {
+            eprintln!("    Context: {c}");
+        }
+        eprintln!("    Level:   unreadable ({})", u.problem);
+    }
 }
 
 /// `dids get <did>` — one identity's summary, whatever its method.
@@ -249,6 +272,21 @@ pub async fn cmd_dids_methods_list(client: &VtaClient) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Created` keeps chrono's layouts (`%Y-%m-%d %H:%M:%S %:z` in full,
+    /// `%Y-%m-%d %H:%M` in the table), in local time — UTC in unit tests — and a value that is not RFC 3339 verbatim.
+    #[test]
+    fn created_keeps_chronos_layouts() {
+        assert_eq!(
+            created("2026-04-20T15:32:17.5+08:00", true),
+            "2026-04-20 07:32:17 +00:00"
+        );
+        assert_eq!(
+            created("2026-04-20T15:32:17+08:00", false),
+            "2026-04-20 07:32"
+        );
+        assert_eq!(created("last tuesday", true), "last tuesday");
+    }
 
     /// The header and the widths must describe the same columns. They are
     /// separate lists in ratatui, and a short widths list silently drops the

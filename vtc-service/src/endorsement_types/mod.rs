@@ -30,10 +30,11 @@
 pub(crate) mod ops;
 pub mod storage;
 
-use chrono::{DateTime, Utc};
+use crate::clock;
 use dtg_credentials::PredicateAcceptList;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -110,7 +111,7 @@ pub async fn seed_defaults(ks: &KeyspaceHandle) -> Result<usize, AppError> {
     if ks.get_raw(SEEDED_MARKER.to_vec()).await?.is_some() {
         return Ok(0);
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut added = 0;
     for iri in DEFAULT_ACCEPTED_PREDICATES {
         if type_exists(ks, iri).await? {
@@ -131,8 +132,11 @@ pub async fn seed_defaults(ks: &KeyspaceHandle) -> Result<usize, AppError> {
         .await?;
         added += 1;
     }
-    ks.insert_raw(SEEDED_MARKER.to_vec(), now.to_rfc3339().into_bytes())
-        .await?;
+    ks.insert_raw(
+        SEEDED_MARKER.to_vec(),
+        clock::rfc3339_offset(now).into_bytes(),
+    )
+    .await?;
     Ok(added)
 }
 
@@ -165,7 +169,9 @@ pub struct EndorsementType {
     /// Free-form description shown in admin UIs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: SystemTime,
     /// Admin DID that registered the type. Carried for
     /// audit correlation against the
     /// `EndorsementTypeRegistered` envelope.

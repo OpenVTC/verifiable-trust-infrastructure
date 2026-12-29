@@ -345,7 +345,14 @@ fn run_npm_preserving_lockfile(admin_ui: &Path) {
     let before = std::fs::read(&lockfile).ok();
     let mtime = std::fs::metadata(&lockfile).and_then(|m| m.modified()).ok();
 
-    run_npm(admin_ui, &["install", "--no-audit", "--no-fund"]);
+    // `--ignore-scripts` (SEC-4254 VTI-B122): a dependency's install script
+    // would otherwise run on every machine that `cargo build`s this crate.
+    // Nothing the bundle needs has one; the only package in the lockfile that
+    // does is `fsevents`, an optional macOS file watcher the build never uses.
+    run_npm(
+        admin_ui,
+        &["install", "--ignore-scripts", "--no-audit", "--no-fund"],
+    );
 
     let (Some(before), Some(mtime)) = (before, mtime) else {
         LockfileVerdict::NotRun.record();

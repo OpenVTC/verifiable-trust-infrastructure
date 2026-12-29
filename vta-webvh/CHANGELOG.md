@@ -2,6 +2,220 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.70.0...vta-webvh-v0.71.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
+## [0.70.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.69.0...vta-webvh-v0.70.0) — 2026-12-27
+
+
+## [0.69.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.68.0...vta-webvh-v0.69.0) — 2026-12-26
+
+
+## [0.68.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.67.0...vta-webvh-v0.68.0) — 2026-12-23
+
+
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.66.0...vta-webvh-v0.67.0) — 2026-12-20
+
+
+### Added
+
+- **vta-service**: Refuse key changes that strand a holder outside the VTA (VTI-KEY-230, VTI-KEY-231, VTI-KEY-233) ([#3425](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3425))
+
+The interim held-key guard from the did-key-change lifecycle design note
+  ([#3422](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3422)). Every break-before-make key change on a DID whose keys a holder
+  outside this VTA uses now checks that holder first, at the preview and
+  again at the apply:
+
+  - vta/dids/upgrade (all pinned versions), vta/dids/posture/set lowering
+    (any retired key), vta/dids/keys/retire (by request), webvh
+    rotate-keys/1.0 and a webvh update dropping or replacing a key:
+    vta/dids:heldElsewhere (vta/webvh:heldElsewhere for the webvh tasks,
+    SPEC 8.5) unless acknowledged with
+    ext["org.openvtc.holder-break"] = {"acknowledge": true}; each
+    acknowledged use is audited (did.keys.holder_break) with security_alert.
+  - vta/dids/keys/revoke: allowed online only while the role keeps another
+    key of the revoked key's type in force (VTI-KEY-182); the last one (and
+    a raise with previousKeys: revoke) is vta/dids:lastKeyOfRole, no online
+    override (VTI-KEY-230).
+  - The VTA's configured mediator DID: vta/dids:wouldStrandTransport /
+    vta/webvh:wouldStrandTransport, no online override (VTI-KEY-231).
+
+  Held means: the provisioned: marker, a new durable secrets_exported:
+  marker written on every release of a DID's secrets
+  (build_did_secrets_bundle), a key.secret_export audit row naming one of
+  its keys (releases before the marker), or the configured mediator DID.
+  The VTA's own identity and attestation/update keys (never exported) are
+  not guarded.
+
+  The pinned task versions declare none of the codes, so each refusal is
+  the existing conflict (taskFailed, details.reason: conflict, read by the
+  SDK as VtaError::Conflict) with the code as the first word of the
+  message; pnm/cnm print the fix. The typed acknowledgeHolderBreak member is
+  read too, for the next task versions (dtgwg-trust-tasks-tf).
+
+
+
+## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.64.0...vta-webvh-v0.66.0) — 2026-12-18
+
+
+## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.63.0...vta-webvh-v0.64.0) — 2026-12-17
+
+
+## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.61.0...vta-webvh-v0.63.0) — 2026-12-16
+
+
+### Added
+
+- **vta-service**: Raise the VTA's own identity to key assurance level 2 in place (VTI-KEY-147, VTI-KEY-125, VTI-KEY-150, VTI-KEY-196) ([#3342](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3342))
+
+vta/dids/upgrade/1.3 raises the VTA's own did:webvh or did:scid to key
+  assurance level 2 in place, opt-in and without a restart (VTI-KEY-147,
+  VTI-KEY-125, VTI-KEY-150). Before the publish a permanent raise marker is set
+  and the level-1 keys (#key-0, #key-1, #sealed-transfer-0) are marked out of
+  force; while the raise is in flight the own keys are refused and only the
+  publish and an unsigned public-log read-back reach the host. The activation
+  batch revokes the level-1 records and writes the role records and bindings,
+  then the in-process switch moves every signer to the new ids. The own
+  ML-KEM-1024 key is carried into the messaging role. A raise the host took but
+  never confirmed is held and settled from the public log, republished with
+  backoff, never withdrawn automatically; plans discard withdraws it only on a
+  recorded read of the pre-raise log at least 600 s after the last publish, and
+  a late landing is switched in. Once raised, boot refuses an unreadable own
+  document. A failed switch withdraws keys (refused at every door, including
+  the key store) and retires only material a successful read proves dropped.
+  keys/add refuses the own identity except an ML-KEM-1024 key.
+
+
+
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.60.0...vta-webvh-v0.61.0) — 2026-12-15
+
+
+## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.59.0...vta-webvh-v0.60.0) — 2026-12-14
+
+
+### Changed
+
+- Affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common ([#3282](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3282))
+
+* refactor!: affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common
+
+  Moves the did:webs stack to affinidi-did-webs 0.17 (affinidi-keri 0.11,
+  did-scid 0.8, affinidi-did-resolver-cache-sdk 0.11.1) and affinidi-vc 0.4,
+  and removes chrono from vta-sdk and vti-common, so a consumer of those two
+  (webvh-service, trust-registry) no longer needs the RUSTSEC-2026-0543 ignore
+  on VTI's account. Time is std `SystemTime` / `Duration` and the first-party
+  `affinidi-time` crate.
+
+  affinidi-tdk stays at 0.55: 0.56 changes only the optional did-webs / did-scid
+  dependencies VTI does not enable, and test-mediator 0.62 (a dev-dependency)
+  needs ^0.55, so 0.56 would put two affinidi-tdk copies in the graph. VTI takes
+  did-webs 0.17 directly; every crate above resolves to one copy, with no new
+  cargo-deny skip. deploy/nitro/enclave-proxy moves with it.
+
+  Wire formats are unchanged:
+  - Trust Task `issuedAt` / `expiresAt` and every `_secs` stamp keep whole
+    seconds with `Z`; serde timestamps keep chrono's form (`Z`, 0/3/6/9
+    fractional digits).
+  - Audit chain digests, checkpoint signatures, audit storage keys and the
+    audit-log `recordedAt` keep chrono's `to_rfc3339` form (`+00:00`), so
+    existing chains and checkpoints verify unchanged.
+  - Response bodies built with `json!` (chunked backup and HCP transfer,
+    room blob targets, website uploads, the MCP bridge's `retryAfter`) write
+    RFC 3339, never `SystemTime`'s own serde form.
+  - Expiry, freshness and window checks compare instants and refuse on
+    overflow (fail closed): card and statement windows, auth retry windows,
+    provisioning credential and request validity, the acceptance window,
+    presigned-URL reuse, idempotency grace.
+
+  Behaviour changes:
+  - Timestamps are parsed as strict RFC 3339: chrono's lenient forms (a space
+    for `T`) are refused. An HTTP-date `Retry-After` is read by a std parser
+    (IMF-fixdate and `+hhmm` offsets; RFC 850 and asctime forms are refused).
+  - A timestamp past year 9999 cannot be written: where a request states one,
+    it is refused (`BadIssuedAt`, `Validation`) instead of formatted as
+    `+10000-…`.
+  - `VtaError::Unavailable` / `RateLimited` and `TaskConsentError::Expired`
+    display their instant as RFC 3339 instead of chrono's `… UTC` form.
+  - provision/integration refuses a `vcValiditySeconds` that is not positive
+    rather than issuing an already-expired credential, and the VTA's
+    `--vc-validity-hours` refuses one that is not positive and finite.
+
+  Breaking API changes (vta-sdk, vti-common and the crates on them):
+  - Every `chrono::DateTime<Utc>` in a public type, field or signature is
+    `std::time::SystemTime`; every `chrono::Duration` is `std::time::Duration`.
+    This includes the SDK's wire and client types, `VtaError::Unavailable` /
+    `RateLimited` (`retry_after`), `TaskConsentError::Expired`,
+    `vetting::card::{MAX_CARD_VALIDITY, CLOCK_SKEW}`,
+    `vetting::max_statement_age` / `parse_iso8601_duration`,
+    `provision_integration::{DEFAULT_VALIDITY, VtaAuthorizationParams::with_validity}`,
+    `ProvisionRequestBuilder::validity`, `BootstrapRequest::sign`,
+    `verify_template_bootstrap`, vti-common's `trust_task::ACCEPTANCE_WINDOW`,
+    `AcceptanceWindow { max_age, clock_skew, expiry_horizon }`,
+    `acceptance::retain_until`, `IdempotencyStore::claim_retained`'s grace,
+    `blob_store` presigned requests, the telemetry filter and the backup
+    bundle records.
+  - `vta_sdk::tt_time`: `to_chrono`, `to_naive_date` and `to_rfc3339_date` are
+    gone; `to_timestamp` / `stamp` take `impl Into<SystemTime>`; new
+    `rfc3339_secs`, `stamp_secs`, `now_rfc3339_secs`, `rfc3339_offset`,
+    `now_rfc3339_offset`, `truncate_to_seconds` and `parse_http_date`.
+  - `vti_common::backup_transfer::sweeper::RETENTION_DURATION_HOURS` is `u64`.
+  - vta-sdk's `vetting` feature still pulls chrono through dtg-credentials 0.18,
+    whose API is chrono's; it is used only at that boundary. vti-common's
+    `policy` (regorus) and `blob-s3` / `blob-gcs` (object_store) features pull it
+    through those crates.
+  - vta-audit, vti-trust-task-server, vti-oob-server, vta-test-support and
+    vta-webvh drop chrono too. The other crates keep it internally and convert
+    at the SDK boundary.
+
+
+
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.58.0...vta-webvh-v0.59.0) — 2026-12-13
+
+
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.57.0...vta-webvh-v0.58.0) — 2026-12-12
+
+
+## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.56.0...vta-webvh-v0.57.0) — 2026-12-08
+
+
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.55.0...vta-webvh-v0.56.0) — 2026-12-06
+
+
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.54.0...vta-webvh-v0.55.0) — 2026-12-06
+
+
+### Added
+
+- **vta-keyspaces**: Declare every VTA keyspace's key layout and attach it at store open ([#3068](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3068))
+
+* feat(vti-common): attach declared key layouts by keyspace name
+
+
+
+## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.53.0...vta-webvh-v0.54.0) — 2026-12-05
+
+
+## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.52.0...vta-webvh-v0.53.0) — 2026-12-04
+
+
+## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.51.0...vta-webvh-v0.52.0) — 2026-12-03
+
+
+## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.50.0...vta-webvh-v0.51.0) — 2026-12-02
+
+
+## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.49.0...vta-webvh-v0.50.0) — 2026-12-02
+
+
+## [0.49.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.48.0...vta-webvh-v0.49.0) — 2026-12-01
+
+
+## [0.48.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.47.0...vta-webvh-v0.48.0) — 2026-12-01
+
+
 ## [0.47.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.46.0...vta-webvh-v0.47.0) — 2026-11-28
 
 

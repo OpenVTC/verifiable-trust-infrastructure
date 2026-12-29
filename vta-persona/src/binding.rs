@@ -21,6 +21,8 @@
 //! nothing there leads anywhere else — the rest of the pool is not merely
 //! forbidden to them, it is absent.
 
+use std::time::SystemTime;
+
 use serde::{Deserialize, Serialize};
 use vti_common::error::AppError;
 
@@ -77,13 +79,13 @@ pub(crate) struct BindingRecord {
 
 impl BindingRecord {
     /// Whether this binding's `until` has passed at `now`.
-    pub(crate) fn lapsed_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+    pub(crate) fn lapsed_at(&self, now: SystemTime) -> bool {
         self.binding.profile_id.is_some()
             && self
                 .binding
                 .until
                 .as_deref()
-                .and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok())
+                .and_then(crate::time_fmt::parse_rfc3339)
                 .is_some_and(|u| u <= now)
     }
 
@@ -95,7 +97,7 @@ impl BindingRecord {
     /// on an interval. Making the lapse a property of the read rather than of
     /// the sweep means no reader can forget it: they all decode through here.
     /// The version is kept, so a conditional write still sees the row it read.
-    pub(crate) fn into_read(mut self, now: chrono::DateTime<chrono::Utc>) -> Self {
+    pub(crate) fn into_read(mut self, now: SystemTime) -> Self {
         if self.lapsed_at(now) {
             self.binding.profile_id = None;
             self.binding.until = None;
@@ -110,7 +112,7 @@ impl BindingRecord {
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         serde_json::from_slice::<Self>(bytes)
             .ok()
-            .map(|r| r.into_read(chrono::Utc::now()))
+            .map(|r| r.into_read(SystemTime::now()))
     }
 }
 
@@ -121,8 +123,8 @@ pub(crate) fn until_refusal(until: Option<&str>, wears_a_face: bool) -> Option<S
     if !wears_a_face {
         return Some("an `until` ends a face being worn; a cleared binding has none".into());
     }
-    match chrono::DateTime::parse_from_rfc3339(until) {
-        Ok(t) if t > chrono::Utc::now() => None,
+    match affinidi_time::parse_rfc3339(until) {
+        Ok(t) if t > SystemTime::now() => None,
         Ok(_) => Some(format!("until {until} is not in the future")),
         Err(e) => Some(format!("until {until} is not an RFC 3339 date-time: {e}")),
     }
@@ -324,7 +326,7 @@ impl PersonaStore {
             .ks
             .get::<BindingRecord>(storage::binding_key(context_id, persona_did))
             .await?
-            .map(|r| r.into_read(chrono::Utc::now())))
+            .map(|r| r.into_read(SystemTime::now())))
     }
 
     /// What a context-scoped caller may learn. Never the claim values.
@@ -575,6 +577,67 @@ impl PersonaStore {
         self.push_profile_locked(profile_id).await
     }
 
+    /// Bring every bound projection back in line with the pool, rewriting
+    /// only the ones that disagree. Returns how many were repaired.
+    ///
+    /// The repair for a crash between an attribute write and its push
+    /// ([`Self::push_profile_locked`]): the two are separate keyspace writes,
+    /// so a crash between them leaves bound contexts serving the old value
+    /// with nothing to notice it (VTI-B050). Run once at boot; idempotent,
+    /// and a no-op on a consistent store.
+    ///
+    /// Pool faces only: a context-local face is authored in its context and
+    /// has no pool state to drift from. One face that cannot be resolved is
+    /// logged and skipped, so it cannot hold every other projection stale.
+    pub async fn reconcile_projections(&self) -> Result<usize, AppError> {
+        let _guard = self.write_lock.lock().await;
+        let rows = self.ks.prefix_iter_raw(b"pb:".to_vec()).await?;
+        let mut resolved: std::collections::HashMap<String, Option<Vec<MaterialisedClaim>>> =
+            std::collections::HashMap::new();
+        let mut repaired = 0usize;
+        for (k, v) in rows {
+            let Some(mut record) = BindingRecord::decode(&v) else {
+                continue;
+            };
+            let Some(profile_id) = record.binding.profile_id.clone() else {
+                continue;
+            };
+            if !resolved.contains_key(&profile_id) {
+                let claims = match self.get_profile(&profile_id).await? {
+                    None => None,
+                    Some(_) => match self.materialise(&profile_id).await {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            tracing::warn!(
+                                %profile_id, error = %e,
+                                "persona projection reconcile: face could not be resolved; \
+                                 its bindings keep their current copy"
+                            );
+                            None
+                        }
+                    },
+                };
+                resolved.insert(profile_id.clone(), claims);
+            }
+            let Some(Some(claims)) = resolved.get(&profile_id) else {
+                continue;
+            };
+            if &record.claims != claims {
+                record.claims = claims.clone();
+                // Only over the row as it was read. Request handlers hold
+                // their own store's lock, not this one, so a push that lands
+                // between the read and this write is newer than what was
+                // resolved here and must not be overwritten with it.
+                let mut batch = vti_common::store::Batch::new();
+                batch.require_unchanged(k.clone(), v).insert(k, &record)?;
+                if self.ks.apply_batch(batch).await?.is_applied() {
+                    repaired += 1;
+                }
+            }
+        }
+        Ok(repaired)
+    }
+
     /// The push itself. **Caller must hold `write_lock`.**
     ///
     /// Split out because the writes that need it already hold the lock, and
@@ -588,7 +651,35 @@ impl PersonaStore {
     /// and the holder would have no way to tell, because the console reads the
     /// pool while the verifier is shown the copy.
     pub(crate) async fn push_profile_locked(&self, profile_id: &str) -> Result<usize, AppError> {
-        let claims = self.materialise(profile_id).await?;
+        self.push_profiles_locked([profile_id]).await
+    }
+
+    /// Push several profiles in **one** scan of the binding rows. **Caller
+    /// must hold `write_lock`.**
+    ///
+    /// Bindings are keyed by context, not by profile, so finding a profile's
+    /// bindings walks every `pb:` row. Pushing k profiles one at a time walked
+    /// them k times, all under the store-wide write lock: an attribute edit or
+    /// cascade delete touching k profiles cost k × bindings (VTI-B170,
+    /// VTI-B172). Here each profile is materialised once and the rows are
+    /// walked once, so the cost is k materialisations plus one pass. Dropping
+    /// the pass itself needs a by-profile index of the bindings, which is a
+    /// new key family and a migration — not worth it for a cost only the
+    /// holder can cause on their own store.
+    pub(crate) async fn push_profiles_locked<'a>(
+        &self,
+        profile_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<usize, AppError> {
+        let mut claims: std::collections::HashMap<&'a str, Vec<MaterialisedClaim>> =
+            std::collections::HashMap::new();
+        for profile_id in profile_ids {
+            if !claims.contains_key(profile_id) {
+                claims.insert(profile_id, self.materialise(profile_id).await?);
+            }
+        }
+        if claims.is_empty() {
+            return Ok(0);
+        }
 
         let mut refreshed = 0usize;
         let rows = self.ks.prefix_iter_raw(b"pb:".to_vec()).await?;
@@ -596,10 +687,15 @@ impl PersonaStore {
             let Some(mut record) = BindingRecord::decode(&v) else {
                 continue;
             };
-            if record.binding.profile_id.as_deref() != Some(profile_id) {
+            let Some(fresh) = record
+                .binding
+                .profile_id
+                .as_deref()
+                .and_then(|p| claims.get(p))
+            else {
                 continue;
-            }
-            record.claims = claims.clone();
+            };
+            record.claims = fresh.clone();
             self.ks.insert(k, &record).await?;
             refreshed += 1;
         }
@@ -660,11 +756,9 @@ impl PersonaStore {
         &self,
         attribute_id: &str,
     ) -> Result<usize, AppError> {
-        let mut refreshed = 0usize;
-        for profile_id in self.referring_profiles(attribute_id).await? {
-            refreshed += self.push_profile_locked(&profile_id).await?;
-        }
-        Ok(refreshed)
+        let referring = self.referring_profiles(attribute_id).await?;
+        self.push_profiles_locked(referring.iter().map(String::as_str))
+            .await
     }
 }
 
@@ -682,7 +776,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(vta_keyspaces::PERSONA).unwrap();
         (dir, PersonaStore::new(ks, [11u8; 32]))
     }
@@ -716,6 +811,36 @@ mod tests {
     /// breaks a naive `split(':')`: an implementation taking a fixed element
     /// returns `"did"` as the context id, which is not obviously wrong when
     /// read and is completely wrong when acted on.
+    /// VTI-B050: a crash between the attribute write and its push leaves the
+    /// bound copy stale; the boot reconcile repairs it, and only it.
+    #[tokio::test]
+    async fn reconcile_repairs_a_projection_a_crash_left_stale() {
+        let (_d, s) = fresh().await;
+        let (attribute_id, profile) = pool_profile(&s, "+1 555 0100").await;
+        s.set_binding("ctx", "did:p", Some(&profile), vec![], None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(s.reconcile_projections().await.unwrap(), 0, "consistent");
+
+        // The pool write lands and the push does not: what `put` does, cut
+        // short where a crash would cut it.
+        let mut a = s.get(&attribute_id).await.unwrap().unwrap();
+        a.value = Some(serde_json::json!("+1 555 0199"));
+        s.ks.insert(
+            storage::attribute_key(&attribute_id),
+            &crate::store::Slot::Live(a),
+        )
+        .await
+        .unwrap();
+        let stale = s.materialised_claims("ctx", "did:p").await.unwrap();
+        assert_eq!(stale[0].value, Some(serde_json::json!("+1 555 0100")));
+
+        assert_eq!(s.reconcile_projections().await.unwrap(), 1);
+        let now = s.materialised_claims("ctx", "did:p").await.unwrap();
+        assert_eq!(now[0].value, Some(serde_json::json!("+1 555 0199")));
+        assert_eq!(s.reconcile_projections().await.unwrap(), 0, "idempotent");
+    }
+
     /// A record with a fingerprint and one type, for the currency tests.
     fn disclosed(s: &PersonaStore, value: Option<&str>) -> crate::DisclosureRecord {
         crate::new_disclosure(
@@ -729,6 +854,72 @@ mod tests {
                     .map(|v| crate::correlation::blind(&s.correlation_key, &serde_json::json!(v))),
             }],
         )
+    }
+
+    /// VTI-B170 / VTI-B172: an edit reaching several profiles refreshes every
+    /// binding of each in one pass, leaves an unrelated binding alone, and a
+    /// cascade delete does the same.
+    #[tokio::test]
+    async fn vti_b170_shared_attribute_pushes_every_referring_binding_once() {
+        let (_d, s) = fresh().await;
+        let (attr, p1) = pool_profile(&s, "+61 400").await;
+        let p2 = new_profile(
+            "Home",
+            vec![ProfileEntry::Ref {
+                slot: None,
+                r#ref: attr.clone(),
+            }],
+        );
+        s.put_profile(p2.clone(), None).await.unwrap();
+        let (_other_attr, other) = pool_profile(&s, "+61 111").await;
+
+        for (ctx, profile) in [
+            ("c1", &p1),
+            ("c2", &p1),
+            ("c3", &p2.profile_id),
+            ("c4", &other),
+        ] {
+            s.set_binding(ctx, "did:p", Some(profile), vec![], None, None, None)
+                .await
+                .unwrap();
+        }
+
+        let mut a = s.get(&attr).await.unwrap().unwrap();
+        a.value = Some(serde_json::json!("+61 999"));
+        s.put(a, None).await.unwrap();
+
+        let value = |claims: Vec<MaterialisedClaim>| claims[0].value.clone();
+        for ctx in ["c1", "c2", "c3"] {
+            assert_eq!(
+                value(s.materialised_claims(ctx, "did:p").await.unwrap()),
+                Some(serde_json::json!("+61 999")),
+                "{ctx} follows the edit"
+            );
+        }
+        assert_eq!(
+            value(s.materialised_claims("c4", "did:p").await.unwrap()),
+            Some(serde_json::json!("+61 111")),
+            "an unrelated binding is untouched"
+        );
+
+        {
+            let _guard = s.write_lock.lock().await;
+            assert_eq!(
+                s.push_profiles_locked([p1.as_str(), p2.profile_id.as_str(), p1.as_str()])
+                    .await
+                    .unwrap(),
+                3,
+                "a repeated profile is materialised and counted once"
+            );
+        }
+
+        s.delete(&attr, true).await.unwrap();
+        for ctx in ["c1", "c2", "c3"] {
+            assert!(
+                s.materialised_claims(ctx, "did:p").await.unwrap()[0].stale,
+                "{ctx} is told the deleted claim is stale"
+            );
+        }
     }
 
     #[tokio::test]

@@ -4,14 +4,14 @@ A VTA keeps its principal's **contacts**: what a peer disclosed, filed per
 relationship (`persona/contact/*`). It also keeps what the principal thinks of
 them — a **star**, a **petname**, the principal's own **lists**, and a link to the
 community **directory entry** a contact was met through. These are the
-*annotations* of `persona/contact/put/1.2`, and the lists are
+*annotations* of `persona/contact/put/1.3`, and the lists are
 `persona/contact/lists/*` (`put/1.1`, the rest `1.0`).
 
 ## What is where
 
 | Task | What it does |
 |---|---|
-| `persona/contact/put/1.2` | File a disclosure, and/or change annotations. Naming `contactId` and no document only annotates: no revision is appended, `rev` does not move |
+| `persona/contact/put/1.3` | File a disclosure, and/or change annotations. Naming `contactId` and no document only annotates: no revision is appended, `rev` does not move. `subjectDid` admits 4,096 characters, so a peer with a post-quantum (ML-DSA) `did:key` can be filed; `1.2`, still served, admits 2,048 |
 | `persona/contact/get/1.1` | A contact with its current annotations, with any revision |
 | `persona/contact/list/1.1` | Summaries — `starred` always, `petname`, `lists`, `directoryRef`, the contact's own `displayName` — filtered by persona, `changedSince`, `starred`, `listId` or `directoryVtcDid`, paged by a cursor bound to the filters |
 | `persona/contact/lists/put/1.1`, `persona/contact/lists/{list,show,delete}/1.0` | The principal's lists ("Mentors"): a name unique in the context, an optional colour, an order; deleting one takes it off every contact in the same write |

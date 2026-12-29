@@ -892,12 +892,22 @@ audience, and `redeem` issues only the session the record says, after
 checking it is the one signed into step 1.
 
 The console's gate is the ACL role, read now, by the same check passkey login
-makes. A DID that is a member but not an administrator can still prove it
-holds its DID, and is then told **"This identity isn't an administrator of
-this community."**: `prove` (or `respond`, or `redeem` if the entry changed
-in between) declines the request, and `redeem` answers `declined` with
-`details.reason: "notAnAdmin"`. No session of either kind is issued, and the
-request is spent. A DID the community does not know at all is refused before
+makes, and it is decided only **after the person approves**. A DID that is a
+member but not an administrator passes `prove` like any member and is shown
+step 2 — the requester, its location and the `sameNetwork` signal — before it
+decides. If it declines, or never answers, the console sees only a plain
+decline or an expiry. If it approves, `respond` (or `redeem`, if the entry
+changed in between) declines the request, and `redeem/0.7` answers
+`{ "state": "declined", "reason": "notAdministrator" }`, which the console shows as **"This
+identity is not an administrator of this community."** No session of either
+kind is issued, and the request is spent. Refusing at `prove` instead would
+let anyone who relays a console sign-in code to a chosen person learn that
+they are a member but not an administrator, without their approval
+(VTI-OPS-035, `auth/oob/redeem/0.7` service item 3b). A page still on
+`redeem/0.2` gets the reason in `details.reason`, which 0.2 does not declare:
+the divergence recorded in the specification's Appendix F until 0.2 is
+retired. The wallet's own
+`notAuthorized` answers never carry a reason. A DID the community does not know at all is refused before
 anything is resolved, as on the portal. Each step is audited as
 `AdminWalletSignIn`.
 
@@ -1099,7 +1109,41 @@ hands the page the DID, host and flow, and refuses with the fix when
 the host breaks those rules.
 
 The exchange is the **key grant** of `auth/oob/*`, every step a signed
-Trust Task document on `POST /v1/trust-tasks`:
+Trust Task document on `POST /v1/trust-tasks`.
+
+**Which versions.** The browser's tasks are `request/0.2`, `redeem/0.7`
+and `cancel/0.1`; `redeem/0.2` is still served for pages loaded before the
+move. Under 0.7 "not yet" is a `trust-task-next-step/0.1` asking the page to
+poll again, and a declined or cancelled request is a response, not an
+error. The wallet's come in two exchanges, which differ in how
+the VTC signs step 1 and step 2:
+
+| Exchange | Wallet sends | Step 1 and step 2 signed | Served at |
+|---|---|---|---|
+| Operational | `claim/0.4`, `prove/0.6` (carrying `identify/0.2`), `respond/0.4` (carrying `grant/0.4`) | for `authentication`, addressed to the wallet's lock key `K_a`, by the community's `operational` key (level 2 or 3) or its one key (level 1) | every key assurance level |
+| Attested | `claim/0.2`, `prove/0.3` (carrying `identify/0.1`), `respond/0.3` (carrying `grant/0.3`) | for `assertionMethod` by the community's one key | level 1 only |
+
+A community at key assurance level 2 or 3 holds no `attestation` key in
+the service process, and VTI-KEY-087 forbids it to serve a version whose
+specification requires those responses under `assertionMethod`: it answers
+`claim/0.2`, `prove/0.3` and `respond/0.3` with `unsupportedVersion`,
+naming the versions it serves (`claim/0.4`, `prove/0.6`, `respond/0.4`),
+and changes nothing. A wallet that predates the operational exchange still
+signs in to a level-1 community. A sign-in the wallet began with
+`claim/0.2` while the community was at level 1 cannot finish once the
+community reads its level as 2 (the level is cached for up to five minutes,
+`LEVEL_CACHE_TTL`, so for that long after the DID moves to level 2 the
+attested exchange is still served): its next attested step is refused, a
+`prove/0.6` or `respond/0.4` as its next step ends it, anything else is
+refused, and it expires. It is never accepted; the wallet starts sign-in
+again. The `respond` and `cancel`
+replies are signed as the request's steps were, or for `authentication` at
+level 2 or 3. A wallet verifies the operational exchange's replies against
+the community's `authentication` keys and takes step 2 as evidence to
+itself only — never as the community's attestation that the identity is a
+member (VTI-KEY-088). The VTA is never asked to sign a sign-in reply.
+`purpose` is always `login`; the 4-digit `deviceEnrol` of the newer
+versions is a VTA's to serve, not a community's.
 
 1. The browser generates a non-extractable WebCrypto Ed25519 key `K_b`
    and signs `auth/oob/request`. Accepted only from the portal's own
@@ -1107,8 +1151,9 @@ Trust Task document on `POST /v1/trust-tasks`:
 2. The wallet, which knows this community, signs `auth/oob/claim` with a
    throwaway key `K_a` (`parentThreadId` = the request id, VTI-LNK-054).
    The first claim locks the request; the VTC answers step 1 (community,
-   portal origin, purpose, decision deadline) signed with its
-   `assertionMethod` key. A claim starts a fresh 120 s decision window.
+   portal origin, purpose, decision deadline), signed as the claim's
+   version requires (see *Which versions* above). A claim starts a fresh
+   120 s decision window.
 3. The browser's long poll (`auth/oob/redeem`, 25 s, one open poll per
    request) now shows **"Your number is 47"** — only to the holder of
    `K_b`. The number's element carries `data-oob-request-id` and
@@ -1121,13 +1166,14 @@ Trust Task document on `POST /v1/trust-tasks`:
    VTC checks the DID against the ACL **before** resolving anything, then
    the proof, then the number, and answers step 2 (the requester's
    browser, OS, approximate location and whether it is on the phone's
-   network — never an address), again signed for `assertionMethod`. Any
-   failure — a non-member, a bad signature, a wrong number — ends the
-   request.
+   network — never an address), signed like step 1. Any failure — a
+   non-member, a bad signature, a wrong number — ends the request.
 5. The member approves; their VTA signs `auth/oob/grant` for
    `assertionMethod` (after a user-verification gesture on the device),
-   naming `K_b`, `K_a`, the origin, `notAfter` and the digest of step 2.
-   The wallet sends it in `auth/oob/respond`.
+   naming `K_b`, `K_a`, the origin, `sessionEndsAt` and the digest of step
+   2 — `grant/0.3` after `prove/0.3`, `grant/0.4` (which adds `purpose`)
+   after `prove/0.6`. The wallet sends it in `auth/oob/respond` of the
+   matching version; any other is refused and ends the request.
 6. The browser's next poll redeems: the VTC creates a member session
    bound to `K_b` (`amr = ["did","oob","uv"]`, ending no later than the
    grant's `notAfter`), sets the usual portal cookies, and the page asks
@@ -1158,7 +1204,8 @@ Every document the portal then signs with the browser's sign-in key and
 the community accepts as the member's — a directory read, a card edit, a
 group join, a repository view — is audited as `MemberPortalKeyUsed`
 against the member, naming the key (`startKeyDid`), the grant that delegated
-to it (`grantId`, the `id` of the approved `auth/oob/grant/0.3`), the
+to it (`grantId`, the `id` of the approved `auth/oob/grant/0.3` or
+`grant/0.4`), the
 task type and the document's id (grant 0.2 consumer item 7). The row is
 written before the document takes effect, and a community without an
 audit writer refuses the document rather than accept it unaudited. The
@@ -1279,7 +1326,7 @@ namespace, with who gave each and any expiry; on the repositories they
 own or administer, what every other member holds there, with the
 granter's reason; every repository the community governs, with its
 owners; and the forge accounts linked to them. The page reads
-`git-ns/view/0.6` and `git-ns/account/link-status/0.1`, signed by the
+`git-ns/view/0.7` and `git-ns/account/link-status/0.1`, signed by the
 portal's sign-in key: a wallet sign-in offers `git-ns/view` and
 `git-ns/account/link-status` in its `signingScope` beside the directory
 and groups, and nothing else under `git-ns`. The view is the member's

@@ -45,9 +45,10 @@
 //!
 //! Two one-time conversions run automatically at boot, in this order:
 //!
-//! 1. **Store**: rows written before `[hardened] enabled = true` are converted
-//!    to `VAE1` ([`migrate_store_to_encrypted`]). Without this the flag makes
-//!    every pre-existing row unreadable, including the ACL keyspace.
+//! 1. **Store**: rows written before `[hardened] enabled = true`, and rows from
+//!    before key hiding, are moved to encrypted values under hidden keys
+//!    ([`migrate_store`]). Without this the flag makes every pre-existing row
+//!    unreadable, including the ACL keyspace.
 //! 2. **JWT key**: a key held under the retired `bootstrap:hardened:jwt_ciphertext`
 //!    seal is opened, rewritten into the encrypted `KEYS` keyspace, and the two
 //!    legacy rows deleted. The key itself is carried across unchanged, so live
@@ -65,7 +66,7 @@ use zeroize::Zeroizing;
 use crate::store::{KeyspaceHandle, Store};
 
 /// Keyspaces deliberately left **unencrypted** by the storage layer, and so
-/// excluded from [`migrate_store_to_encrypted`].
+/// excluded from [`migrate_store`].
 ///
 /// `bootstrap` is the only one. `server::run` opens it bare (see the
 /// "unencrypted, KMS-protected" call site in `server.rs`) because its contents
@@ -77,7 +78,7 @@ use crate::store::{KeyspaceHandle, Store};
 /// through a *bare* handle, so wrapping it in a `VAE1` envelope would make the
 /// next boot's [`aes_gcm_open`] fail on what looks like a tampered ciphertext —
 /// i.e. an unbootable VTA whose error message points at the wrong cause.
-pub const MIGRATION_EXCLUDED_KEYSPACES: &[&str] = &[vta_keyspaces::BOOTSTRAP];
+pub const MIGRATION_EXCLUDED_KEYSPACES: &[&str] = vta_keyspaces::UNENCRYPTED;
 
 /// `KEYS`-keyspace row holding the JWT signing key.
 ///
@@ -100,6 +101,82 @@ pub const LEGACY_JWT_CT_KEY: &str = "hardened:jwt_ciphertext";
 /// value to its `(keyspace, key)` location, which is strictly stronger. Deleted
 /// alongside [`LEGACY_JWT_CT_KEY`] during the one-time move.
 pub const LEGACY_JWT_FINGERPRINT_KEY: &str = "hardened:jwt_fingerprint";
+
+/// Environment variable that lets a hardened VTA start on a seed backend that
+/// keeps the master seed in clear (the plaintext seed file, or `[secrets] seed`
+/// inlined in `config.toml`). For local development and tests only.
+pub const ALLOW_INSECURE_SEED_BACKEND_ENV: &str = "VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND";
+
+/// Which cleartext seed backend, if any, `secrets` resolves to.
+///
+/// Mirrors the factory's resolution order (`vti_secrets::create_seed_store`):
+/// an explicit `backend` wins; otherwise an inlined `seed` selects config-seed;
+/// otherwise, with no cloud selector set and no keyring compiled in, the
+/// factory falls through to the plaintext file.
+pub fn insecure_seed_backend(secrets: &vti_secrets::SecretsConfig) -> Option<&'static str> {
+    use vti_secrets::SecretBackend;
+    match secrets.backend {
+        Some(SecretBackend::Plaintext) => return Some("the plaintext seed file"),
+        Some(SecretBackend::ConfigSeed) => return Some("[secrets] seed inlined in config.toml"),
+        Some(_) => return None,
+        None => {}
+    }
+    if secrets.seed.is_some() {
+        return Some("[secrets] seed inlined in config.toml");
+    }
+    let any_selector = secrets.aws_secret_name.is_some()
+        || secrets.gcp_project.is_some()
+        || secrets.azure_vault_url.is_some()
+        || secrets.vault_addr.is_some()
+        || secrets.k8s_secret_name.is_some()
+        || secrets.encrypted_file.is_some();
+    if !any_selector && !cfg!(feature = "keyring") {
+        return Some("the plaintext seed file");
+    }
+    None
+}
+
+/// Refuse hardened configuration over a cleartext seed backend (SEC-4254).
+///
+/// The storage key and the JWT signing key are both derived from the master
+/// seed. With the seed in a plaintext file beside the store, or inlined in
+/// `config.toml`, anyone who can read that one file re-derives both, decrypts
+/// the whole store and forges any token: hardened mode would be providing no
+/// protection while claiming to. This used to be a log warning; it is now a
+/// startup refusal, with [`ALLOW_INSECURE_SEED_BACKEND_ENV`]` = 1` as the
+/// explicit development opt-in.
+pub fn check_seed_backend(config: &crate::config::AppConfig) -> Result<(), String> {
+    if !config.hardened.enabled {
+        return Ok(());
+    }
+    let allow = std::env::var(ALLOW_INSECURE_SEED_BACKEND_ENV).is_ok_and(|v| v == "1");
+    check_seed_backend_with(&config.secrets, allow)
+}
+
+fn check_seed_backend_with(
+    secrets: &vti_secrets::SecretsConfig,
+    allow_insecure: bool,
+) -> Result<(), String> {
+    let Some(which) = insecure_seed_backend(secrets) else {
+        return Ok(());
+    };
+    if allow_insecure {
+        tracing::warn!(
+            "SECURITY: hardened.enabled = true over {which}, allowed by \
+             {ALLOW_INSECURE_SEED_BACKEND_ENV}=1. Anyone who can read it re-derives the \
+             storage-encryption key and the JWT signing key; at-rest encryption is providing \
+             no protection. Development only."
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "hardened.enabled = true but the master seed is kept in {which}. The storage-encryption \
+         key and the JWT signing key are both derived from that seed, so anyone who can read it \
+         decrypts the whole store and forges any token. Move the seed to a secret-store backend \
+         (OS keyring, encrypted_file, aws, gcp, azure, vault, kubernetes), or for local \
+         development only set {ALLOW_INSECURE_SEED_BACKEND_ENV}=1"
+    ))
+}
 
 /// HKDF `info` for the storage-encryption key.
 ///
@@ -269,75 +346,24 @@ pub async fn load_or_generate_jwt_key(
     Ok(key)
 }
 
-/// Convert any still-plaintext rows in the encrypted keyspaces to the `VAE1`
-/// format, so a VTA that ran before `[hardened] enabled = true` stays readable.
+/// Move the store to its current on-disk form — encrypted values and hidden
+/// keys — and turn key hiding on for every encrypted handle opened from
+/// `store` afterwards ([`vta_support::store_format::migrate`]).
 ///
-/// # Why this has to exist
+/// Rows written before `[hardened] enabled = true` (plaintext) and rows from
+/// before key hiding (`VAE1` under a clear key) are both moved; rows already
+/// moved are left alone, so the steady-state cost on every later boot is one
+/// scan per keyspace and zero writes. Each row moves in one batch with the
+/// deletion of its old form, so an interrupted run leaves no row in two
+/// forms and the next boot completes it. `bootstrap` is never moved (see
+/// [`MIGRATION_EXCLUDED_KEYSPACES`]).
 ///
-/// The store is deliberately **fail-closed**: `KeyspaceHandle`'s decrypt path
-/// has no lenient "maybe it's plaintext" fallback, because that would reopen
-/// the cut-and-paste downgrade hole the `VAE1` AAD binding closes. The
-/// consequence is that flipping `hardened.enabled` on a VTA that already has
-/// data makes *every* pre-existing row fail to read — including the ACL
-/// keyspace, which locks the operator out of their own VTA. The data is intact
-/// but unreachable through the only handle the daemon will open.
-///
-/// So the flag cannot be a pure config change; something has to convert the
-/// existing rows. This runs that conversion at boot, before `server::run` opens
-/// anything, mirroring what `vtc-service` already does for its own at-rest
-/// encryption.
-///
-/// # Properties
-///
-/// - **Idempotent.** `migrate_to_encrypted` skips rows already in `VAE1`
-///   format, so the steady-state cost on every subsequent boot is one prefix
-///   scan per keyspace and zero writes.
-/// - **Crash-safe.** An interrupted run leaves a mix of encrypted and plaintext
-///   rows, which the next boot completes. There is no half-converted state that
-///   needs manual repair.
-/// - **Bare handles only.** Each keyspace is opened without encryption, which
-///   is what `migrate_to_encrypted` requires — it reads raw bytes, decides per
-///   row, and writes back through an encrypted handle.
-/// - **Skips `bootstrap`**, for the reason on [`MIGRATION_EXCLUDED_KEYSPACES`].
-///
-/// Returns the total number of rows converted (0 on a fresh install, and on
-/// every boot after the first migrating one).
-pub async fn migrate_store_to_encrypted(
+/// Returns the total number of rows moved.
+pub async fn migrate_store(
     store: &Store,
     key: [u8; 32],
 ) -> Result<usize, vti_common::error::AppError> {
-    let mut total = 0usize;
-
-    for name in vta_keyspaces::ALL {
-        if MIGRATION_EXCLUDED_KEYSPACES.contains(name) {
-            continue;
-        }
-        // Bare handle: migrate_to_encrypted refuses an already-encrypted one,
-        // and needs raw reads to tell converted rows from legacy ones.
-        let bare = store.keyspace(name)?;
-        let migrated = bare.migrate_to_encrypted(key).await?;
-        if migrated > 0 {
-            tracing::info!(
-                keyspace = %name,
-                rows = migrated,
-                "hardened: converted plaintext rows to encrypted storage"
-            );
-            total += migrated;
-        }
-    }
-
-    if total > 0 {
-        // The conversion is the only thing standing between this boot and an
-        // unreadable store; make it durable before anything else runs.
-        store.persist().await?;
-        tracing::warn!(
-            rows = total,
-            "hardened: migrated a pre-existing plaintext store to encrypted at rest — \
-             this is a one-time conversion; take a backup if you have not already"
-        );
-    }
-
-    Ok(total)
+    vta_support::store_format::migrate(store, key).await
 }
 
 /// Transient secrets derived from the master seed during hardened-mode daemon
@@ -350,15 +376,11 @@ pub struct HardenedBootSecrets {
     /// AES-256-GCM storage-encryption key — pass to `server::run` as
     /// `storage_encryption_key`.
     pub storage_key: [u8; 32],
-    /// Random JWT signing key — encode to base64 and inject into
-    /// `config.auth.jwt_signing_key` in memory.
-    pub jwt_key: [u8; 32],
 }
 
 impl Drop for HardenedBootSecrets {
     fn drop(&mut self) {
         self.storage_key.zeroize();
-        self.jwt_key.zeroize();
     }
 }
 
@@ -373,9 +395,9 @@ impl Drop for HardenedBootSecrets {
 ///    through an *encrypted* handle on the `KEYS` keyspace — against an
 ///    unmigrated store that read would fail on the first legacy row.
 /// 3. Load (or generate, or carry over from the legacy layout) the JWT signing
-///    key.
+///    key into the encrypted `KEYS` row, where `server` reads it.
 ///
-/// Returns [`HardenedBootSecrets`], whose `Drop` zeroizes both keys.
+/// Returns [`HardenedBootSecrets`], whose `Drop` zeroizes the storage key.
 pub async fn load_boot_secrets(
     config: &crate::config::AppConfig,
     seed_store: &dyn crate::keys::seed_store::SeedStore,
@@ -394,15 +416,19 @@ pub async fn load_boot_secrets(
     // seed is zeroized here when Zeroizing<Vec<u8>> drops.
     drop(seed);
 
-    // Step 2 — before any encrypted read.
-    migrate_store_to_encrypted(store, storage_key)
+    // Step 2 — before any encrypted read. Turns key hiding on for `store`.
+    migrate_store(store, storage_key)
         .await
         .map_err(|e| format!("hardened: store migration failed: {e}"))?;
 
+    // The store holds the key from here; `server::run` seals it with the
+    // same key again, a no-op.
+    store
+        .seal(storage_key, vta_keyspaces::UNENCRYPTED)
+        .map_err(|e| format!("hardened: seal the store: {e}"))?;
     let keys_ks = store
         .keyspace(vta_keyspaces::KEYS)
-        .map_err(|e| format!("hardened: open KEYS keyspace: {e}"))?
-        .with_encryption(storage_key);
+        .map_err(|e| format!("hardened: open KEYS keyspace: {e}"))?;
     // Bare on purpose: the legacy row predates VAE1 and the keyspace is never
     // migrated. See MIGRATION_EXCLUDED_KEYSPACES.
     let bootstrap_ks = store
@@ -416,9 +442,12 @@ pub async fn load_boot_secrets(
         .flatten()
         .is_some();
 
-    let jwt_key = load_or_generate_jwt_key(&keys_ks, &bootstrap_ks, &storage_key)
+    // Established here, read by `server` from the row: the key itself is not
+    // handed back, so no caller can park it in config (design note §5.8.4).
+    let mut jwt_key = load_or_generate_jwt_key(&keys_ks, &bootstrap_ks, &storage_key)
         .await
         .map_err(|e| format!("{e}"))?;
+    jwt_key.zeroize();
 
     if existed {
         tracing::info!("hardened: JWT signing key loaded from the encrypted KEYS keyspace");
@@ -429,15 +458,171 @@ pub async fn load_boot_secrets(
         );
     }
 
-    Ok(HardenedBootSecrets {
-        storage_key,
-        jwt_key,
-    })
+    Ok(HardenedBootSecrets { storage_key })
+}
+
+/// Delete every stored JWT signing-key row, current and legacy, and record
+/// the rotation in the audit log; returns the rows removed (none when there
+/// was nothing to rotate, and then nothing is audited).
+///
+/// Behind `vta hardened rotate-jwt`. Removing the key invalidates every
+/// session at the next boot, so it is a write of authority and gets a
+/// break-glass audit row like the other offline CLI writes (VTI-B068).
+/// Before this it reported only to stderr, and nothing showed when the key
+/// was rotated. If the row cannot be written, the removed rows are put back
+/// and the command fails, so the rotation never lands without its record.
+///
+/// The caller persists the store.
+pub async fn clear_jwt_signing_key(
+    cs: &crate::cli_store::CliStore,
+) -> Result<Vec<&'static str>, Box<dyn std::error::Error>> {
+    let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
+    // Legacy rows, if this VTA has not yet booted since the key moved.
+    let bootstrap_ks = cs.keyspace(crate::keyspaces::BOOTSTRAP)?;
+
+    let rows: [(&vti_common::store::KeyspaceHandle, &str, &'static str); 3] = [
+        (&keys_ks, HARDENED_JWT_KEY, "keys/hardened:jwt_key"),
+        // Cleared too, so rotating never leaves a stale row that the next
+        // boot would "carry over" as if it were the current key.
+        (
+            &bootstrap_ks,
+            LEGACY_JWT_CT_KEY,
+            "bootstrap/hardened:jwt_ciphertext (legacy)",
+        ),
+        (
+            &bootstrap_ks,
+            LEGACY_JWT_FINGERPRINT_KEY,
+            "bootstrap/hardened:jwt_fingerprint (legacy)",
+        ),
+    ];
+
+    let mut taken: Vec<(vti_common::store::KeyspaceHandle, &'static str, Vec<u8>)> = Vec::new();
+    let mut removed = Vec::new();
+    for (ks, key, label) in rows {
+        if let Some(value) = ks.get_raw(key).await? {
+            ks.remove(key).await?;
+            taken.push((ks.clone(), key, value));
+            removed.push(label);
+        }
+    }
+    if removed.is_empty() {
+        return Ok(removed);
+    }
+
+    cs.audit_or_undo(
+        "hardened.jwt.rotate",
+        &removed.join(", "),
+        None,
+        || async move {
+            for (ks, key, value) in taken {
+                ks.insert_raw(key, value).await?;
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod seed_backend_tests {
+    use super::*;
+    use vti_secrets::{SecretBackend, SecretsConfig};
+
+    #[test]
+    fn hardened_refuses_a_cleartext_seed_backend_without_the_opt_in() {
+        let mut plain = SecretsConfig::default();
+        plain.backend = Some(SecretBackend::Plaintext);
+        let err = check_seed_backend_with(&plain, false).unwrap_err();
+        assert!(err.contains(ALLOW_INSECURE_SEED_BACKEND_ENV), "{err}");
+
+        let mut inline = SecretsConfig::default();
+        inline.seed = Some("00".into());
+        assert!(check_seed_backend_with(&inline, false).is_err());
+
+        let mut explicit_seed = SecretsConfig::default();
+        explicit_seed.backend = Some(SecretBackend::ConfigSeed);
+        assert!(check_seed_backend_with(&explicit_seed, false).is_err());
+    }
+
+    #[test]
+    fn the_opt_in_and_a_real_backend_both_pass() {
+        let mut plain = SecretsConfig::default();
+        plain.backend = Some(SecretBackend::Plaintext);
+        check_seed_backend_with(&plain, true).unwrap();
+
+        let mut aws = SecretsConfig::default();
+        aws.backend = Some(SecretBackend::Aws);
+        aws.seed = Some("ignored".into());
+        check_seed_backend_with(&aws, false).unwrap();
+
+        let mut vault = SecretsConfig::default();
+        vault.vault_addr = Some("https://vault".into());
+        check_seed_backend_with(&vault, false).unwrap();
+    }
+
+    #[test]
+    fn the_implicit_default_is_cleartext_only_without_keyring() {
+        let none = SecretsConfig::default();
+        assert_eq!(
+            insecure_seed_backend(&none).is_some(),
+            !cfg!(feature = "keyring")
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VTI-B068: rotating the JWT key removes every key row and leaves a
+    /// break-glass row in the audit chain; with nothing stored it does nothing.
+    #[tokio::test]
+    async fn rotating_the_jwt_key_is_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        let cs = crate::cli_store::CliStore::from_store(store, None).unwrap();
+
+        assert!(clear_jwt_signing_key(&cs).await.unwrap().is_empty());
+        let audit_ks = cs.keyspace(crate::keyspaces::AUDIT).unwrap();
+        assert!(audit_ks.prefix_iter_raw("log:").await.unwrap().is_empty());
+
+        let keys_ks = cs.keyspace(crate::keyspaces::KEYS).unwrap();
+        let bootstrap_ks = cs.keyspace(crate::keyspaces::BOOTSTRAP).unwrap();
+        keys_ks
+            .insert_raw(HARDENED_JWT_KEY, vec![1u8; 32])
+            .await
+            .unwrap();
+        bootstrap_ks
+            .insert_raw(LEGACY_JWT_FINGERPRINT_KEY, vec![2u8; 32])
+            .await
+            .unwrap();
+
+        let removed = clear_jwt_signing_key(&cs).await.unwrap();
+        assert_eq!(removed.len(), 2, "{removed:?}");
+        assert!(keys_ks.get_raw(HARDENED_JWT_KEY).await.unwrap().is_none());
+        assert!(
+            bootstrap_ks
+                .get_raw(LEGACY_JWT_FINGERPRINT_KEY)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let text: String = audit_ks
+            .prefix_iter_raw("log:")
+            .await
+            .unwrap()
+            .iter()
+            .map(|(_, raw)| String::from_utf8_lossy(raw).into_owned())
+            .collect();
+        assert!(text.contains("hardened.jwt.rotate"), "{text}");
+        assert!(text.contains(crate::cli_store::BREAK_GLASS_ACTOR), "{text}");
+    }
 
     /// Derivation is deterministic: same inputs → same output.
     #[test]
@@ -523,7 +708,9 @@ mod tests {
         let config = vti_common::config::StoreConfig {
             data_dir: dir.path().to_path_buf(),
         };
-        let store = crate::store::Store::open(&config).expect("open store");
+        let store = crate::store::Store::open(&config)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         (store, dir)
     }
 
@@ -626,12 +813,12 @@ mod tests {
 
         let bare = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let envelope = bare.get_raw(HARDENED_JWT_KEY).await.unwrap().unwrap();
-        bare.insert_raw("hardened:jwt_key_copy", envelope)
+        bare.insert_raw("tee:did_log", envelope)
             .await
             .expect("cut-and-paste the envelope to another row");
 
         assert!(
-            keys_ks.get_raw("hardened:jwt_key_copy").await.is_err(),
+            keys_ks.get_raw("tee:did_log").await.is_err(),
             "a relocated envelope must not decrypt — that is the AAD binding"
         );
     }
@@ -742,7 +929,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // migrate_store_to_encrypted — the flip-the-flag-on-an-existing-VTA path.
+    // migrate_store — the flip-the-flag-on-an-existing-VTA path.
     // -----------------------------------------------------------------------
 
     /// The core guarantee: rows written before hardened mode was enabled stay
@@ -756,7 +943,7 @@ mod tests {
         // Pre-hardened VTA: plaintext row via a bare handle.
         let bare_acl = store.keyspace(crate::keyspaces::ACL).expect("acl");
         bare_acl
-            .insert_raw("did:key:zLegacy", b"legacy-plaintext".to_vec())
+            .insert_raw("acl:did:key:zLegacy", b"legacy-plaintext".to_vec())
             .await
             .expect("write legacy row");
 
@@ -766,21 +953,25 @@ mod tests {
             .expect("acl")
             .with_encryption(key);
         assert!(
-            enc_acl.get_raw("did:key:zLegacy").await.is_err(),
+            enc_acl.get_raw("acl:did:key:zLegacy").await.is_err(),
             "a legacy plaintext row must NOT be silently readable through an \
              encrypted handle — that would be the downgrade hole"
         );
 
-        let migrated = migrate_store_to_encrypted(&store, key)
-            .await
-            .expect("migration");
+        let migrated = migrate_store(&store, key).await.expect("migration");
         assert!(
             migrated >= 1,
             "expected at least the ACL row, got {migrated}"
         );
 
+        // A handle opened after the migration hides its keys.
+        let enc_acl = store
+            .keyspace(crate::keyspaces::ACL)
+            .expect("acl")
+            .with_encryption(key);
+        assert!(enc_acl.hides_keys());
         let value = enc_acl
-            .get_raw("did:key:zLegacy")
+            .get_raw("acl:did:key:zLegacy")
             .await
             .expect("read after migration")
             .expect("row present");
@@ -797,24 +988,20 @@ mod tests {
         store
             .keyspace(crate::keyspaces::ACL)
             .expect("acl")
-            .insert_raw("k", b"v".to_vec())
+            .insert_raw("acl:k", b"v".to_vec())
             .await
             .expect("seed row");
 
-        let first = migrate_store_to_encrypted(&store, key)
-            .await
-            .expect("first");
+        let first = migrate_store(&store, key).await.expect("first");
         assert!(first >= 1);
-        let second = migrate_store_to_encrypted(&store, key)
-            .await
-            .expect("second");
+        let second = migrate_store(&store, key).await.expect("second");
         assert_eq!(second, 0, "already-encrypted rows must be skipped");
 
         let value = store
             .keyspace(crate::keyspaces::ACL)
             .expect("acl")
             .with_encryption(key)
-            .get_raw("k")
+            .get_raw("acl:k")
             .await
             .expect("read")
             .expect("present");
@@ -830,7 +1017,7 @@ mod tests {
     async fn migration_leaves_bootstrap_keyspace_bare() {
         let (store, _dir) = temp_bootstrap_ks();
         let storage_key = [0x93u8; 32];
-        let (keys_ks, bs_ks) = jwt_handles(&store, storage_key);
+        let (_, bs_ks) = jwt_handles(&store, storage_key);
 
         // A parent-readable row, and a legacy sealed JWT row.
         bs_ks
@@ -846,9 +1033,8 @@ mod tests {
             .await
             .expect("write legacy ciphertext");
 
-        migrate_store_to_encrypted(&store, storage_key)
-            .await
-            .expect("migration");
+        migrate_store(&store, storage_key).await.expect("migration");
+        let (keys_ks, bs_ks) = jwt_handles(&store, storage_key);
 
         // Still plaintext for a reader with no storage key.
         assert_eq!(

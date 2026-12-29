@@ -2,6 +2,138 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.57.0...vta-external-v0.58.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
+## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.56.0...vta-external-v0.57.0) — 2026-12-27
+
+
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.55.0...vta-external-v0.56.0) — 2026-12-26
+
+
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.54.0...vta-external-v0.55.0) — 2026-12-23
+
+
+## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.53.0...vta-external-v0.54.0) — 2026-12-20
+
+
+## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.51.0...vta-external-v0.53.0) — 2026-12-18
+
+
+## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.50.0...vta-external-v0.51.0) — 2026-12-17
+
+
+## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.48.0...vta-external-v0.50.0) — 2026-12-16
+
+
+## [0.48.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.47.0...vta-external-v0.48.0) — 2026-12-15
+
+
+## [0.47.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.46.0...vta-external-v0.47.0) — 2026-12-14
+
+
+## [0.46.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.45.0...vta-external-v0.46.0) — 2026-12-13
+
+
+## [0.45.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.44.0...vta-external-v0.45.0) — 2026-12-12
+
+
+### Added
+
+- **external**: Credentials/issue 0.4 seals v2 to a published X-Wing key-agreement method ([#3187](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3187))
+
+Implements trustoverip/dtgwg-trust-tasks-tf#1519 (keys/_shared/0.2
+  CONVENTIONS §7, external/credentials/issue/0.4), pinned from that PR's
+  branch until it merges.
+
+  - vta_sdk::sealed_transfer::xwing_vm parses and emits
+    XWingKeyAgreementKey2026 (z + base58btc of the raw 1216-byte key) and
+    finds it in a DID document by type, never by #id; a method that fails
+    §7.2 is an error, so a sender cannot downgrade to X25519.
+  - The X-Wing key is derived from the DID's X25519 key-agreement secret
+    (derive_xwing_keypair_for_key_agreement): no new secret is stored or
+    delivered.
+  - The VTA serves issue/0.4: v2 to a published X-Wing method, else v1;
+    noKeyAgreement with neither; responseTooLarge sized for the version
+    sealed. 0.3 is still served and still seals v1.
+  - The SDK and the VTC send 0.4 and fall back to 0.3 at a VTA without it;
+    a consumer publishing an X-Wing key refuses a v1 answer.
+  - DID templates gain an opt-in keyAgreement slot with algorithms
+    ["xwing"], rendered from the ka slot's secret. No built-in declares it.
+
+
+
+## [0.44.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.43.0...vta-external-v0.44.0) — 2026-12-08
+
+
+### Changed
+
+- **vta-external**: Sealed secrets open through the key engine ([#3131](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3131))
+
+Slice 4 of the key engine (post-quantum design note, section 5.8.1). Three
+  subsystems loaded the seed themselves only to wrap and unwrap secrets
+  under the imported-secret KEK. Each now asks the engine, which never hands
+  out the seed. Those subsystems are the PCS engine state, the calendar
+  connectors' OAuth tokens and CalDAV passwords, and external accounts'
+  secrets.
+
+  - KeyEngine gains imported_secret_under and store_imported_secret_under.
+    Both are pinned to a named seed generation, so a secret still opens
+    under the generation that sealed it after a seed rotation.
+  - vta_external::store::{store_secret, load_secret} take &KeyEngine in place
+    of &dyn SeedStore. This is a breaking change to a published crate.
+
+  The key custody census loses its entries for vta-external/src/store.rs,
+  operations/calendar_connectors/mod.rs and operations/pcs.rs.
+
+
+
+### Fixed
+
+- **vta-external**: A restored account reports its secret unset ([#3152](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3152))
+
+* fix(vta-external): a restored account reports its secret unset
+
+  External-account secrets are excluded from backups, but the account
+  record kept the secret's fingerprint and setAt, so `external get`
+  showed a secret the VTA no longer held while `probe` reported it unset.
+
+  The restore boot now forgets the secret on each restored account whose
+  secret is not stored and sets providerSetupRequired, as
+  docs/02-vta/external-accounts.md describes.
+
+
+
+## [0.43.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.42.0...vta-external-v0.43.0) — 2026-12-06
+
+
+## [0.42.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.41.0...vta-external-v0.42.0) — 2026-12-06
+
+
+## [0.41.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.40.0...vta-external-v0.41.0) — 2026-12-05
+
+
+## [0.40.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.39.0...vta-external-v0.40.0) — 2026-12-04
+
+
+## [0.39.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.38.0...vta-external-v0.39.0) — 2026-12-03
+
+
+## [0.38.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.37.0...vta-external-v0.38.0) — 2026-12-02
+
+
+## [0.37.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.36.0...vta-external-v0.37.0) — 2026-12-02
+
+
+## [0.36.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.35.0...vta-external-v0.36.0) — 2026-12-01
+
+
+## [0.35.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.34.0...vta-external-v0.35.0) — 2026-12-01
+
+
 ## [0.34.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-external-v0.33.0...vta-external-v0.34.0) — 2026-11-28
 
 

@@ -14,7 +14,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -32,7 +31,8 @@ pub type SharedTelemetrySink = Arc<dyn TelemetrySink>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TelemetryEvent {
-    pub at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub at: std::time::SystemTime,
     pub kind: TelemetryKind,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub mediator_did: Option<String>,
@@ -47,7 +47,7 @@ pub struct TelemetryEvent {
 impl TelemetryEvent {
     pub fn new(kind: TelemetryKind) -> Self {
         Self {
-            at: Utc::now(),
+            at: affinidi_time::now(),
             kind,
             mediator_did: None,
             sender_did: None,
@@ -112,8 +112,8 @@ pub enum TelemetryKind {
 
 #[derive(Debug, Clone, Default)]
 pub struct TelemetryFilter {
-    pub since: Option<DateTime<Utc>>,
-    pub until: Option<DateTime<Utc>>,
+    pub since: Option<std::time::SystemTime>,
+    pub until: Option<std::time::SystemTime>,
     pub kinds: Option<HashSet<TelemetryKind>>,
     pub mediator_did: Option<String>,
     pub sender_did: Option<String>,
@@ -124,12 +124,12 @@ impl TelemetryFilter {
         Self::default()
     }
 
-    pub fn since(mut self, t: DateTime<Utc>) -> Self {
+    pub fn since(mut self, t: std::time::SystemTime) -> Self {
         self.since = Some(t);
         self
     }
 
-    pub fn until(mut self, t: DateTime<Utc>) -> Self {
+    pub fn until(mut self, t: std::time::SystemTime) -> Self {
         self.until = Some(t);
         self
     }

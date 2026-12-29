@@ -30,6 +30,47 @@ pub enum SealedTransferError {
     #[error("unsupported version: {0}")]
     UnsupportedVersion(u8),
 
+    /// A consumer that asked for one suite was handed a bundle under an older
+    /// one: opening it would let a relay downgrade the transfer.
+    #[error(
+        "sealed-transfer downgrade refused: asked for a version {asked} bundle, got version {got}"
+    )]
+    Downgrade { asked: u8, got: u8 },
+
+    /// A producer whose floor is above the suite a recipient offers refuses
+    /// to seal rather than sealing under a weaker one.
+    #[error(
+        "sealed-transfer suite below this producer's minimum: version {got}, minimum {minimum}"
+    )]
+    BelowMinimumVersion { minimum: u8, got: u8 },
+
+    /// A v1 (X25519) open was handed a v2 (X-Wing) bundle: only an X-Wing
+    /// secret opens it. Says only what the bundle is, never what a request
+    /// asked for — a published-key recipient made no request, and a consumer
+    /// that asked for v1 and got v2 was sealed to some other key.
+    #[error(
+        "this bundle is sealed with the post-quantum suite (version 2, X-Wing), and an X25519 \
+         (version 1) secret does not open it. Open it with an X-Wing secret: open_bundle_v2, \
+         or open_bundle_by_version with the X-Wing secret; for the answer to your own request, \
+         open_requested_bundle(seed, RequestedSuite::V2, ..) or \
+         SignedEphemeralRequest::open_bundle. If your request asked for version 1, this \
+         bundle was not sealed to it"
+    )]
+    PostQuantumBundle,
+
+    /// A v1 (X25519) open was handed a v3 (ML-KEM-1024) bundle: only an
+    /// ML-KEM-1024 secret opens it. As [`Self::PostQuantumBundle`], it says
+    /// only what the bundle is.
+    #[error(
+        "this bundle is sealed with the post-quantum suite (version 3, ML-KEM-1024), and an \
+         X25519 (version 1) secret does not open it. Open it with an ML-KEM-1024 secret: \
+         open_bundle_v3, or open_bundle_by_version with the ML-KEM-1024 secret; for the answer \
+         to your own request, open_requested_bundle(seed, RequestedSuite::V3, ..) or \
+         SignedEphemeralRequest::open_bundle. If your request asked for version 1, this bundle \
+         was not sealed to it"
+    )]
+    MlKem1024Bundle,
+
     #[error("missing chunk(s) for bundle: have {have}, expected {expected}")]
     MissingChunks { have: usize, expected: usize },
 

@@ -111,10 +111,16 @@ export type SigningStatus =
   /** This browser holds no key. */
   | { state: "no-key" }
   /**
-   * This browser holds a key the VTC does not accept: never enrolled, expired,
-   * revoked, or dropped by a restore (delegations are not backed up).
+   * This browser holds a key the VTC does not recognise: it refused the key as
+   * speaking for no identity, or its listing does not name it. Most often a
+   * key left from an earlier install at the same address (the key store is
+   * per origin), but the VTC answers a lapsed, revoked or restore-dropped
+   * delegation the same way, so this says only "not known here" — never that
+   * the key was revoked.
    */
-  | { state: "not-enrolled"; consoleDid: string }
+  | { state: "unrecognised"; consoleDid: string }
+  /** The VTC lists this browser's key, but no longer as active: expired or revoked. */
+  | { state: "lapsed"; consoleDid: string; revokedAt: string | null; expiresAt: string }
   /** This browser's key acts for a different identity — another admin used it. */
   | { state: "other-identity"; consoleDid: string; identityDid: string }
   /** Enrolled and active for this identity. */
@@ -130,7 +136,8 @@ export type SigningStatus =
  * Ask the VTC whether this browser's key acts for `identity`.
  *
  * One signed read, and only when there is a key to ask about. A key the VTC
- * does not recognise is answered `not-enrolled`; any other failure — the
+ * does not recognise is answered `unrecognised`, one it lists as inactive
+ * `lapsed`; any other failure — the
  * network, a 5xx, a rate limit, the browser's key store — is thrown, because
  * none of them is evidence the key stopped working and the operator must not
  * be sent to re-enrol on the strength of one.
@@ -144,11 +151,19 @@ export async function signingStatus(identity: string): Promise<SigningStatus> {
     keys = (await postSignedRead<{ signingKeys: SigningKey[] }>(TASK_SIGNING_KEY_LIST, {}))
       .signingKeys;
   } catch (e) {
-    if (isUnrecognisedSigner(e)) return { state: "not-enrolled", consoleDid: held.consoleDid };
+    if (isUnrecognisedSigner(e)) return { state: "unrecognised", consoleDid: held.consoleDid };
     throw e;
   }
   const mine = keys.find((k) => k.signingKeyDid === held.consoleDid);
-  if (!mine || !mine.active) return { state: "not-enrolled", consoleDid: held.consoleDid };
+  if (!mine) return { state: "unrecognised", consoleDid: held.consoleDid };
+  if (!mine.active) {
+    return {
+      state: "lapsed",
+      consoleDid: held.consoleDid,
+      revokedAt: mine.revokedAt ?? null,
+      expiresAt: mine.expiresAt,
+    };
+  }
   if (mine.identityDid !== identity) {
     return { state: "other-identity", consoleDid: held.consoleDid, identityDid: mine.identityDid };
   }
@@ -172,6 +187,14 @@ export interface EnrolOptions {
   evidence?: EnrolEvidence;
   /** An active key of this identity to revoke in the same step (at the cap). */
   replaces?: string;
+  /**
+   * The key this browser holds, when the VTC's listing showed it enrolled and
+   * active (a renewal, or another administrator's key left in this browser).
+   * Only then is it revoked once the new key is adopted: a key the VTC did not
+   * recognise, or listed as inactive, has no live delegation to withdraw, and
+   * revoking it is only ever answered `notFound`.
+   */
+  revokePrevious?: string;
 }
 
 /**
@@ -235,9 +258,10 @@ export interface Enrolment {
  * Always a fresh key (see `mintConsoleKey`): the VTC never enrols a key twice,
  * so the key a lapsed or revoked delegation named is dead for good. The new
  * key is stored only once the VTC has enrolled it, so a cancelled or failed
- * ceremony leaves this browser as it was. The key it replaces, if it was ours
- * and still active, is revoked afterwards, so a renewal does not leave a live
- * delegation behind for a key this browser no longer holds.
+ * ceremony leaves this browser as it was. The key it replaces is revoked
+ * afterwards when the caller saw it active (`revokePrevious`), so a renewal
+ * does not leave a live delegation behind for a key this browser no longer
+ * holds.
  */
 export async function enrolThisBrowser(
   label: string | undefined,
@@ -295,8 +319,13 @@ export async function enrolThisBrowser(
     ).catch(() => undefined);
     throw e;
   }
-  if (previous && previous.consoleDid !== key.consoleDid) {
-    // Best-effort: `notFound` when it was never enrolled, or not ours.
+  if (
+    previous &&
+    previous.consoleDid !== key.consoleDid &&
+    options.revokePrevious === previous.consoleDid
+  ) {
+    // Best-effort: `notFound` if it lapsed meanwhile, or is another
+    // administrator's key and this identity may not revoke it.
     await postSignedTrustTask<unknown>(TASK_SIGNING_KEY_REVOKE, {
       signingKeyDid: previous.consoleDid,
     }).catch(() => undefined);

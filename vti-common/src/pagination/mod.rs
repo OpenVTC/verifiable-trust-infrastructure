@@ -94,6 +94,23 @@ pub const DEFAULT_LIMIT: usize = 50;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// A caller's requested page size, made safe to use: `default` when absent,
+/// otherwise clamped into `[MIN_LIMIT, max]`.
+///
+/// For every list surface whose wire `limit` is wider than the page the
+/// service is willing to build (`u64`, `u32`). The Trust Task list
+/// specifications let a responder impose its own ceiling and return fewer, so
+/// clamping, not refusing, is the shape. Saturates rather than wraps: a `limit`
+/// of `u64::MAX` is a request for `max`, never for a whole keyspace in one
+/// response (CWE-770).
+#[must_use]
+pub fn clamp_limit<N: TryInto<usize>>(requested: Option<N>, default: usize, max: usize) -> usize {
+    let max = max.max(MIN_LIMIT);
+    requested
+        .map_or(default, |n| n.try_into().unwrap_or(usize::MAX))
+        .clamp(MIN_LIMIT, max)
+}
+
 // ---------------------------------------------------------------------------
 // Query params + response wrapper
 // ---------------------------------------------------------------------------
@@ -443,6 +460,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_limit_defaults_and_saturates() {
+        assert_eq!(clamp_limit::<u64>(None, 50, 200), 50);
+        assert_eq!(clamp_limit(Some(0u64), 50, 200), MIN_LIMIT);
+        assert_eq!(clamp_limit(Some(7u32), 50, 200), 7);
+        assert_eq!(clamp_limit(Some(u64::MAX), 50, 200), 200);
+        assert_eq!(clamp_limit(Some(usize::MAX), 50, 200), 200);
+    }
 
     const KEY_A: [u8; 32] = [0xAA; 32];
     const KEY_B: [u8; 32] = [0xBB; 32];

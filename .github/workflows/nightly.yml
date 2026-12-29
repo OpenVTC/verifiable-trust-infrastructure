@@ -14,10 +14,12 @@ name: Nightly
 # answers `run=true` for any non-PR event), so a skipped job here is one that
 # is PR-only by design, never a filtered one.
 #
-# The ref is moved with the release token (.github/actions/release-token: the
-# release GitHub App when configured, else RELEASE_PLZ_TOKEN), not GITHUB_TOKEN: a push made with
-# GITHUB_TOKEN triggers no workflows, and the push to nightly is what runs
-# ci.yml and docker.yml on it.
+# The ref is moved with the release token (.github/actions/release-token:
+# RELEASE_PLZ_TOKEN, or the optional GitHub App), not GITHUB_TOKEN: a push made
+# with GITHUB_TOKEN triggers no workflows, and the push to nightly is what runs
+# ci.yml and docker.yml on it. The token is a secret of the `release-bot`
+# environment (main only), never a repository secret, which any writer's pull
+# request could read (SEC-4254).
 on:
   schedule:
     - cron: "0 2 * * *"
@@ -35,6 +37,7 @@ jobs:
     name: Advance nightly to the last green main
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: release-bot
     permissions:
       contents: read
       actions: read

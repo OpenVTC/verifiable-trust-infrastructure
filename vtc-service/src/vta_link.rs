@@ -26,7 +26,11 @@
 //! Each document is signed with the VTC's operational key, and a reply is
 //! accepted only when its own proof verifies as the VTA ([`PendingReplies`]).
 //! One request, one attempt: the caller owns the retry, so a lost reply is an
-//! error, not a resend.
+//! error, not a resend. Each exchange runs under one total deadline
+//! (VTI-TRN-050) and its outcome is recorded in the link's health
+//! ([`health`]), which diagnostics and the action list report.
+
+pub mod health;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +54,7 @@ pub struct VtaLink {
     vta_did: String,
     peers: PeerTasks,
     reply_timeout: Duration,
+    health: Option<Arc<health::VtaLinkHealth>>,
 }
 
 impl VtaLink {
@@ -69,7 +74,15 @@ impl VtaLink {
                 resolver: Some(resolver),
             },
             reply_timeout: REPLY_TIMEOUT,
+            health: None,
         }
+    }
+
+    /// Record every exchange's outcome in `health`.
+    #[must_use]
+    pub fn with_health(mut self, health: Arc<health::VtaLinkHealth>) -> Self {
+        self.health = Some(health);
+        self
     }
 
     /// The VTA this link reaches.
@@ -78,17 +91,26 @@ impl VtaLink {
     }
 
     /// Sign one document of `type_uri` to the VTA, send it over the best
-    /// transport both sides advertise, and await the VTA's signed reply for up
-    /// to `timeout`.
+    /// transport both sides advertise, and await the VTA's signed reply:
+    /// all of it within `timeout` (VTI-TRN-050). The outcome is recorded in
+    /// the link's health.
     pub async fn exchange(
         &self,
         type_uri: &str,
         payload: &Value,
         timeout: Duration,
     ) -> Result<TrustTask<Value>, PeerError> {
-        self.peers
+        // The deadline is the exchange's own, so its timeout path (the
+        // waiter abandoned, the D4 relationship repair) always runs; an
+        // outer timer of the same length would pre-empt it.
+        let outcome = self
+            .peers
             .exchange(&self.vta_did, type_uri, payload, timeout)
-            .await
+            .await;
+        if let Some(h) = &self.health {
+            h.observe(type_uri, &outcome);
+        }
+        outcome
     }
 
     /// [`Self::exchange`] for a caller that reports in [`AppError`].
@@ -122,10 +144,16 @@ fn sign_jws_answer(reply: &TrustTask<Value>, key_id: &str) -> Result<String, App
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let hint = if code == "permissionDenied" {
-            " — grant this VTC's DID `sign-jws` in the key's context at the VTA"
-        } else {
-            ""
+        let hint = match code {
+            "permissionDenied" => {
+                " — grant this VTC's DID `sign-jws` in the key's context at the VTA"
+            }
+            // A key another DID created lives in that DID's namespace: name
+            // its owner (`pnm keys show` prints it) when attaching.
+            "keys:notFound" => {
+                " — if another DID created this key, re-attach the identity with                  `vtc oid4vp attach --vta-key-owner <the owner DID pnm keys show prints>`"
+            }
+            _ => "",
         };
         return Err(AppError::Internal(format!(
             "the VTA refused keys/sign-jws for key {key_id}: {code} {message}{hint}"
@@ -162,6 +190,7 @@ impl crate::oid4vp::VtaJwsSigner for VtaLink {
     async fn sign_jws(
         &self,
         key_id: &str,
+        key_owner: Option<&str>,
         header: Map<String, Value>,
         claims: Map<String, Value>,
     ) -> Result<String, AppError> {
@@ -169,9 +198,17 @@ impl crate::oid4vp::VtaJwsSigner for VtaLink {
         if !header.is_empty() {
             payload["header"] = Value::Object(header);
         }
-        let reply = self
-            .round_trip(vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_1, payload)
-            .await?;
+        // A key another DID owns is named with its owner, which only
+        // `keys/sign-jws/0.2` can carry (VTI-B084). A bare name stays on 0.1,
+        // which a VTA from before owner namespaces also serves.
+        let type_uri = match key_owner {
+            Some(owner) => {
+                payload["keyOwner"] = Value::String(owner.to_string());
+                vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_2
+            }
+            None => vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_1,
+        };
+        let reply = self.round_trip(type_uri, payload).await?;
         sign_jws_answer(&reply, key_id)
     }
 }

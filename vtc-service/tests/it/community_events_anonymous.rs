@@ -10,10 +10,11 @@
 #![cfg(feature = "vetting-pcs")]
 
 use axum::http::StatusCode;
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::TrustTask;
 use vtc_service::acl::VtcRole;
+use vtc_service::clock;
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
 use vti_vetting_pcs::events::{Binding, MemberEngine};
@@ -39,6 +40,7 @@ const ANON_REGISTER_ERR_NOT_ANONYMOUS: &str =
     e::anonymous::register::v0_1::error_codes::NOT_ANONYMOUS.code;
 const ANON_REGISTER_ERR_ATTESTATION_INVALID: &str =
     e::anonymous::register::v0_1::error_codes::ATTESTATION_INVALID.code;
+const ANON_REGISTER_ERR_NOT_FOUND: &str = e::anonymous::register::v0_1::error_codes::NOT_FOUND.code;
 const ANON_REGISTER_ERR_CLASS_NOT_IN_AUDIENCE: &str =
     e::anonymous::register::v0_1::error_codes::CLASS_NOT_IN_AUDIENCE.code;
 const ANON_REGISTER_ERR_ATTESTATION_REPLAYED: &str =
@@ -135,9 +137,19 @@ const SPEC: &str = "https://trusttasks.org/spec/";
 const NOWHERE: &str = "1999-01-01T00:00:00";
 
 fn uri(task: &str) -> String {
+    // A board task (`boards/anonymous/*`, `boards/show`), at the version the tests speak.
+    if let Some(board) = task.strip_prefix("boards/") {
+        let v = if board.starts_with("anonymous/") {
+            "0.1"
+        } else {
+            "0.2"
+        };
+        return format!("{SPEC}vtc/boards/{board}/{v}");
+    }
     let v = match task {
-        "create" | "update" | "show" | "list" | "publish" | "cancel" => "0.4",
-        "registrations/register" | "registrations/list" | "registrations/decide" => "0.3",
+        "show" | "list" => "0.5",
+        "create" | "update" | "publish" | "cancel" | "registrations/list" => "0.4",
+        "registrations/register" | "registrations/decide" | "mine/list" => "0.3",
         "checkin/challenge" => "0.2",
         _ => "0.1",
     };
@@ -150,12 +162,12 @@ fn tt_error_code(doc: &Value) -> &str {
         .unwrap_or_default()
 }
 
-fn stamp(t: chrono::DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
-fn local(t: chrono::DateTime<Utc>) -> String {
-    t.format("%Y-%m-%dT%H:%M:%S").to_string()
+fn local(t: SystemTime) -> String {
+    clock::local_secs(t)
 }
 
 // ─── fixtures ────────────────────────────────────────────────────────────
@@ -246,7 +258,7 @@ async fn holder(tv: &TestVtc, seed: u8) -> Holder {
         .as_str()
         .unwrap()
         .to_string();
-    let credential = engine.accept(&key, &label, &pre, &blinding).unwrap();
+    let credential = engine.accept(&key, &label, &pre, blinding).unwrap();
     Holder {
         party,
         engine,
@@ -287,15 +299,15 @@ async fn shown(tv: &TestVtc, who: &Party, id: &str) -> Value {
 }
 
 fn when_in(days: i64) -> Value {
-    json!({ "start": local(Utc::now() + Duration::days(days)), "timeZone": "Etc/UTC", "duration": "PT1H" })
+    json!({ "start": local(clock::shift_days(SystemTime::now(), days)), "timeZone": "Etc/UTC", "duration": "PT1H" })
 }
 
 fn running() -> Value {
-    json!({ "start": local(Utc::now() - Duration::minutes(30)), "timeZone": "Etc/UTC", "duration": "PT2H" })
+    json!({ "start": local(SystemTime::now() - clock::minutes(30)), "timeZone": "Etc/UTC", "duration": "PT2H" })
 }
 
 fn open_until(days: i64) -> Value {
-    json!({ "mode": "open", "closesAt": stamp(Utc::now() + Duration::days(days)) })
+    json!({ "mode": "open", "closesAt": stamp(clock::shift_days(SystemTime::now(), days)) })
 }
 
 /// What a tampered attestation changes.
@@ -510,7 +522,7 @@ async fn vti_evt_212_classes_are_issued_once_per_class_and_period() {
     let pre = payload(&doc)["preCredentials"][0]["preCredential"]
         .as_str()
         .unwrap();
-    engine.accept(&key, &label, pre, &blinding).unwrap();
+    engine.accept(&key, &label, pre, blinding).unwrap();
 
     // Once per class and period.
     let (again, _) = engine.enrol_request(&key, &label, &mut rng).unwrap();
@@ -688,6 +700,18 @@ async fn vti_evt_213_anonymous_register_reprove_withdraw_and_replay() {
         "{doc}"
     );
 
+    // An event nobody may see answers as one that does not exist (VTI-EVT-023).
+    let (_, doc) = anon(
+        &tv,
+        &hs[1],
+        "anonymous/register",
+        &ev,
+        json!({ "eventId": "evt_NoSuchEventAnywhere0001", "status": "going" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(tt_error_code(&doc), ANON_REGISTER_ERR_NOT_FOUND, "{doc}");
+
     // Capacity counts tags (VTI-EVT-031).
     for h in &hs[1..4] {
         let (status, doc) = anon(
@@ -862,7 +886,7 @@ async fn vti_evt_216_anonymous_registration_keeps_the_event_rules() {
     let later = published(
         &tv,
         &chair,
-        json!({ "title": "Later", "when": when_in(9), "roster": "anonymous", "registration": { "mode": "open", "opensAt": stamp(Utc::now() + Duration::days(5)) } }),
+        json!({ "title": "Later", "when": when_in(9), "roster": "anonymous", "registration": { "mode": "open", "opensAt": stamp(SystemTime::now() + clock::days(5)) } }),
     )
     .await;
     let ev = shown(&tv, &chair, &later).await;
@@ -912,7 +936,7 @@ async fn vti_evt_216_anonymous_registration_keeps_the_event_rules() {
     );
 
     // A series registered by occurrence.
-    let start = Utc::now() + Duration::days(2);
+    let start = SystemTime::now() + clock::days(2);
     let series = published(
         &tv,
         &chair,
@@ -926,7 +950,7 @@ async fn vti_evt_216_anonymous_registration_keeps_the_event_rules() {
     )
     .await;
     let ev = shown(&tv, &chair, &series).await;
-    let second = local(start + Duration::weeks(1));
+    let second = local(start + 7 * clock::days(1));
     let (status, doc) = call(
         &tv,
         &chair,
@@ -1436,6 +1460,123 @@ async fn vti_evt_230_persona_registration() {
     );
 }
 
+/// VTI-EVT-230 (the roster half), VTI-EVT-053: on a `visible` roster a persona registration is
+/// named by its persona identifier, never by the member's entry, and is not folded into
+/// `othersGoing`, which counts only partners' members and guests (VTI-EVT-134, VTI-EVT-153).
+#[tokio::test]
+async fn vti_evt_230_a_visible_roster_names_a_persona_by_its_identifier() {
+    let tv = community(true).await;
+    let chair = admin(&tv).await;
+    let hs = holders(&tv, 2).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Show and tell", "when": when_in(3), "roster": "visible", "registration": { "mode": "open" } }),
+    )
+    .await;
+    let ev = shown(&tv, &chair, &id).await;
+
+    // hs[0] registers under a persona; hs[1] registers as themselves.
+    let persona = Party::new();
+    let (status, doc) = as_persona(
+        &tv,
+        &hs[0],
+        &persona,
+        "personas/register",
+        &ev,
+        json!({ "eventId": id, "status": "going" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let (status, doc) = call(
+        &tv,
+        &hs[1].party,
+        &uri("registrations/register"),
+        json!({ "eventId": id, "status": "going" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let own_entry = payload(&doc)["registration"]["entryId"]
+        .as_str()
+        .expect("a member's registration names their entry")
+        .to_string();
+
+    let type_uri = uri("registrations/list");
+    let (status, doc) = call(&tv, &hs[1].party, &type_uri, json!({ "eventId": id })).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_conforms(&type_uri, &doc);
+    let body = payload(&doc);
+    assert_eq!(body["view"], "roster", "{doc}");
+    let roster = body["roster"].as_array().expect("a roster");
+    assert_eq!(roster.len(), 2, "{doc}");
+    // Those named by `entryId` first, then personas by `registrantDid`.
+    assert_eq!(roster[0]["entryId"], own_entry.as_str(), "{doc}");
+    assert!(roster[0].get("registrantDid").is_none(), "{doc}");
+    assert_eq!(roster[1]["registrantDid"], persona.did.as_str(), "{doc}");
+    assert!(roster[1].get("entryId").is_none(), "{doc}");
+    // Nothing on the roster leads to the persona's member.
+    let text = doc.to_string();
+    assert!(!text.contains(hs[0].party.did.as_str()), "{doc}");
+    assert_eq!(body["othersGoing"], 0, "{doc}");
+}
+
+/// VTI-EVT-233: `mine/list` signed as a persona identifier answers that persona's registrations
+/// alone, naming nothing of the member; the member's own read does not carry them; a signer
+/// holding no persona registration is refused as a stranger is.
+#[tokio::test]
+async fn vti_evt_233_a_persona_reads_its_own_registrations() {
+    let tv = community(true).await;
+    let chair = admin(&tv).await;
+    let hs = holders(&tv, 1).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Quiet evening", "when": when_in(3), "registration": { "mode": "open" } }),
+    )
+    .await;
+    let ev = shown(&tv, &chair, &id).await;
+    let persona = Party::new();
+    let (status, doc) = as_persona(
+        &tv,
+        &hs[0],
+        &persona,
+        "personas/register",
+        &ev,
+        json!({ "eventId": id, "status": "going" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+
+    // The persona reads its own registration, and nothing names the member.
+    let (status, doc) = call(&tv, &persona, &uri("mine/list"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let items = payload(&doc)["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{doc}");
+    assert_eq!(
+        items[0]["registration"]["registrantDid"],
+        persona.did.as_str(),
+        "{doc}"
+    );
+    assert_eq!(items[0]["event"]["eventId"], id.as_str(), "{doc}");
+    assert!(!doc.to_string().contains(hs[0].party.did.as_str()), "{doc}");
+
+    // The member's own read carries only the member's own registrations.
+    let (status, doc) = call(&tv, &hs[0].party, &uri("mine/list"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert!(
+        payload(&doc)["items"].as_array().unwrap().is_empty(),
+        "{doc}"
+    );
+
+    // A signer with no persona registration is refused, as any stranger is.
+    let stranger = Party::new();
+    let (status, doc) = call(&tv, &stranger, &uri("mine/list"), json!({})).await;
+    assert_ne!(status, StatusCode::OK, "{doc}");
+    assert!(payload(&doc).get("items").is_none(), "{doc}");
+}
+
 /// VTI-EVT-230 with the registration rules of `register` (VTI-EVT-030 – 038, 194, 196): a persona
 /// registration is held to every one of them.
 #[tokio::test]
@@ -1473,7 +1614,7 @@ async fn vti_evt_232_persona_registration_keeps_the_event_rules() {
     )
     .await;
     assert_eq!(tt_error_code(&doc), PERSONA_ERR_NOT_OPEN, "{doc}");
-    let doc = persona_on(&tv, h, &chair, json!({ "title": "Later", "when": when_in(9), "registration": { "mode": "open", "opensAt": stamp(Utc::now() + Duration::days(5)) } }), going.clone()).await;
+    let doc = persona_on(&tv, h, &chair, json!({ "title": "Later", "when": when_in(9), "registration": { "mode": "open", "opensAt": stamp(SystemTime::now() + clock::days(5)) } }), going.clone()).await;
     assert_eq!(tt_error_code(&doc), PERSONA_ERR_WINDOW_CLOSED, "{doc}");
     let doc = persona_on(&tv, h, &chair, json!({ "title": "Asks", "when": when_in(3), "registration": { "mode": "open", "questions": [{ "questionId": "diet", "label": "Diet?", "kind": "text", "required": true }] } }), going.clone()).await;
     assert_eq!(tt_error_code(&doc), PERSONA_ERR_ANSWERS_INVALID, "{doc}");
@@ -1584,7 +1725,7 @@ async fn vti_evt_232_persona_registration_keeps_the_event_rules() {
     assert_eq!(tt_error_code(&doc), PERSONA_ERR_EVENT_CANCELLED, "{doc}");
 
     // By occurrence on a series.
-    let start = Utc::now() + Duration::days(2);
+    let start = SystemTime::now() + clock::days(2);
     let series = published(
         &tv,
         &chair,
@@ -1597,7 +1738,7 @@ async fn vti_evt_232_persona_registration_keeps_the_event_rules() {
     )
     .await;
     let ev = shown(&tv, &chair, &series).await;
-    let second = local(start + Duration::weeks(1));
+    let second = local(start + 7 * clock::days(1));
     let (status, doc) = call(
         &tv,
         &chair,
@@ -1626,5 +1767,973 @@ async fn vti_evt_232_persona_registration_keeps_the_event_rules() {
         )
         .await;
         assert_eq!(tt_error_code(&doc), code, "{doc}");
+    }
+}
+
+// ─── an anonymous event's board (VTI-EVT-251, 252) ──────────────────────
+
+use vti_specs::vtc::boards::anonymous as ba;
+
+const BOARD_ANON_PROPOSE_ERR_NOT_FOUND: &str = ba::propose::v0_1::error_codes::NOT_FOUND.code;
+const BOARD_ANON_PROPOSE_ERR_NOT_ANONYMOUS: &str =
+    ba::propose::v0_1::error_codes::NOT_ANONYMOUS.code;
+const BOARD_ANON_PROPOSE_ERR_ATTESTATION_INVALID: &str =
+    ba::propose::v0_1::error_codes::ATTESTATION_INVALID.code;
+const BOARD_ANON_PROPOSE_ERR_ATTESTATION_REPLAYED: &str =
+    ba::propose::v0_1::error_codes::ATTESTATION_REPLAYED.code;
+const BOARD_ANON_PROPOSE_ERR_NOT_GOING: &str = ba::propose::v0_1::error_codes::NOT_GOING.code;
+const BOARD_ANON_PROPOSE_ERR_PROPOSALS_CLOSED: &str =
+    ba::propose::v0_1::error_codes::PROPOSALS_CLOSED.code;
+const BOARD_ANON_PROPOSE_ERR_LIMIT_REACHED: &str =
+    ba::propose::v0_1::error_codes::LIMIT_REACHED.code;
+const BOARD_ANON_PROPOSE_ERR_TOPIC_UNKNOWN: &str =
+    ba::propose::v0_1::error_codes::TOPIC_UNKNOWN.code;
+const BOARD_ANON_PROPOSE_ERR_FORMAT_UNKNOWN: &str =
+    ba::propose::v0_1::error_codes::FORMAT_UNKNOWN.code;
+const BOARD_ANON_NOTE_ERR_NOT_FOUND: &str = ba::note::v0_1::error_codes::NOT_FOUND.code;
+const BOARD_ANON_NOTE_ERR_NOT_ANONYMOUS: &str = ba::note::v0_1::error_codes::NOT_ANONYMOUS.code;
+const BOARD_ANON_NOTE_ERR_ATTESTATION_INVALID: &str =
+    ba::note::v0_1::error_codes::ATTESTATION_INVALID.code;
+const BOARD_ANON_NOTE_ERR_ATTESTATION_REPLAYED: &str =
+    ba::note::v0_1::error_codes::ATTESTATION_REPLAYED.code;
+const BOARD_ANON_NOTE_ERR_NOT_GOING: &str = ba::note::v0_1::error_codes::NOT_GOING.code;
+const BOARD_ANON_NOTE_ERR_IDEA_NOT_FOUND: &str = ba::note::v0_1::error_codes::IDEA_NOT_FOUND.code;
+const BOARD_ANON_NOTE_ERR_BOARD_CLOSED: &str = ba::note::v0_1::error_codes::BOARD_CLOSED.code;
+const BOARD_ANON_NOTE_ERR_IDEA_WITHDRAWN: &str = ba::note::v0_1::error_codes::IDEA_WITHDRAWN.code;
+const BOARD_ANON_NOTE_ERR_RATE_LIMITED: &str = ba::note::v0_1::error_codes::RATE_LIMITED.code;
+const BOARD_ANON_WITHDRAW_ERR_NOT_FOUND: &str = ba::withdraw::v0_1::error_codes::NOT_FOUND.code;
+const BOARD_ANON_WITHDRAW_ERR_NOT_ANONYMOUS: &str =
+    ba::withdraw::v0_1::error_codes::NOT_ANONYMOUS.code;
+const BOARD_ANON_WITHDRAW_ERR_ATTESTATION_INVALID: &str =
+    ba::withdraw::v0_1::error_codes::ATTESTATION_INVALID.code;
+const BOARD_ANON_WITHDRAW_ERR_ATTESTATION_REPLAYED: &str =
+    ba::withdraw::v0_1::error_codes::ATTESTATION_REPLAYED.code;
+const BOARD_ANON_WITHDRAW_ERR_IDEA_NOT_FOUND: &str =
+    ba::withdraw::v0_1::error_codes::IDEA_NOT_FOUND.code;
+const BOARD_ANON_WITHDRAW_ERR_NOTE_NOT_FOUND: &str =
+    ba::withdraw::v0_1::error_codes::NOTE_NOT_FOUND.code;
+const BOARD_ANON_WITHDRAW_ERR_NOT_AUTHOR: &str = ba::withdraw::v0_1::error_codes::NOT_AUTHOR.code;
+const BOARD_ANON_WITHDRAW_ERR_NOT_PROPOSED: &str =
+    ba::withdraw::v0_1::error_codes::NOT_PROPOSED.code;
+const BOARD_ANON_WITHDRAW_ERR_ALREADY_WITHDRAWN: &str =
+    ba::withdraw::v0_1::error_codes::ALREADY_WITHDRAWN.code;
+
+/// A board stored directly, whose audience is `event_id`, open for proposals now unless `open`
+/// is false.
+async fn board_of(
+    tv: &TestVtc,
+    event_id: &str,
+    status: vtc_service::boards::BoardStatus,
+    open: bool,
+    topics: Vec<String>,
+    max: Option<u32>,
+) -> String {
+    use vtc_service::boards::{Board, BoardAudience, Window};
+    let now = SystemTime::now();
+    let proposals = if open {
+        Window {
+            opens_at: now - clock::hours(1),
+            closes_at: now + clock::days(3),
+        }
+    } else {
+        Window {
+            opens_at: now - clock::days(3),
+            closes_at: now - clock::days(2),
+        }
+    };
+    let board = Board {
+        board_id: vtc_service::boards::new_board_id(),
+        title: "Topics for the circle".into(),
+        description: None,
+        status,
+        audience: BoardAudience::Event {
+            event_id: event_id.into(),
+        },
+        proposals,
+        voting: Window {
+            opens_at: now + clock::days(4),
+            closes_at: now + clock::days(5),
+        },
+        formats: topics.clone(),
+        topics,
+        max_ideas_per_member: max,
+        selection_rule: None,
+        timetable: Vec::new(),
+        template: json!({
+            "questions": [{ "key": "ask", "type": "choice", "text": "Take this topic?",
+                "options": [{ "key": "yes", "label": "Yes" }, { "key": "no", "label": "No" }],
+                "minSelections": 1, "maxSelections": 1, "optional": false }],
+            "secrecy": "open", "revote": "replace",
+            "board": { "visibility": "public", "auditors": [] },
+            "ballotBox": "did:example:ballot-box", "allowEarlyClose": true,
+            "resultsBeforeClose": false, "textReleaseThreshold": 10
+        }),
+        created_at: now,
+        created_by: "did:key:z6MkBoardCreator".into(),
+    };
+    vtc_service::boards::put_board(&tv.state.boards_ks, &board)
+        .await
+        .unwrap();
+    board.board_id
+}
+
+/// `h` registers for `ev` anonymously, going; the tag.
+async fn anon_going(tv: &TestVtc, h: &Holder, ev: &Value) -> String {
+    let (status, doc) = anon(
+        tv,
+        h,
+        "anonymous/register",
+        ev,
+        json!({ "eventId": ev["eventId"], "status": "going" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    payload(&doc)["tag"].as_str().unwrap().to_string()
+}
+
+/// VTI-EVT-251, 252: on an anonymous event's board a registrant going proposes, notes and
+/// withdraws by a fresh attestation, held to the board's limits by their tag, shown without an
+/// author to everyone, the hosts included — and never from a key the community knows.
+#[tokio::test]
+async fn vti_evt_252_an_anonymous_events_board_takes_posts_by_tag() {
+    let tv = community(true).await;
+    let chair = admin(&tv).await;
+    let hs = holders(&tv, 10).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Quiet circle", "when": when_in(3), "roster": "anonymous" }),
+    )
+    .await;
+    let ev = shown(&tv, &chair, &id).await;
+    let board = board_of(
+        &tv,
+        &id,
+        vtc_service::boards::BoardStatus::Open,
+        true,
+        Vec::new(),
+        Some(1),
+    )
+    .await;
+    let tag = anon_going(&tv, &hs[0], &ev).await;
+
+    // Proposed by the tag, shown with no author.
+    let (status, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": board, "title": "Coping with the holidays", "description": "What helps when the season is hard." }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let idea = payload(&doc)["idea"]["ideaId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(payload(&doc)["idea"]["proposer"], json!({}), "{doc}");
+    let stored = vtc_service::boards::get_idea(&tv.state.boards_ks, &idea)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.proposer,
+        format!("tag:{tag}"),
+        "kept by its tag alone"
+    );
+
+    // The board's limit is counted per tag.
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": board, "title": "Another", "description": "A second idea." }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_PROPOSE_ERR_LIMIT_REACHED,
+        "{doc}"
+    );
+    // A tag no registration going holds.
+    let (_, doc) = anon(
+        &tv,
+        &hs[1],
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": board, "title": "Not going", "description": "x" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_PROPOSE_ERR_NOT_GOING,
+        "{doc}"
+    );
+    let (_, doc) = anon(
+        &tv,
+        &hs[1],
+        "boards/anonymous/note",
+        &ev,
+        json!({ "boardId": board, "text": "Not going" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(tt_error_code(&doc), BOARD_ANON_NOTE_ERR_NOT_GOING, "{doc}");
+    // Never from a key the community knows (VTI-EVT-252).
+    let doc = attested(
+        &tv,
+        &hs[0],
+        &hs[0].party,
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": board, "title": "Mine", "description": "x" }),
+        Tamper::None,
+    )
+    .await;
+    let (status, doc) = send(&tv, &hs[0].party, doc).await;
+    assert_ne!(status, StatusCode::OK, "{doc}");
+    assert!(payload(&doc).get("idea").is_none(), "{doc}");
+
+    // A note on it, by the tag.
+    let (status, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/note",
+        &ev,
+        json!({ "boardId": board, "ideaId": idea, "text": "Walks help." }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(payload(&doc)["note"]["author"], json!({}), "{doc}");
+    let note = payload(&doc)["note"]["noteId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The hosts see neither an author nor the tag (VTI-EVT-251, 252).
+    let (status, doc) = call(
+        &tv,
+        &chair,
+        &uri("boards/show"),
+        json!({ "boardId": board }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(payload(&doc)["ideas"][0]["proposer"], json!({}), "{doc}");
+    assert!(
+        !doc.to_string().contains(&tag),
+        "the tag is never shown: {doc}"
+    );
+
+    // Another tag is not the author.
+    let tag2 = anon_going(&tv, &hs[2], &ev).await;
+    assert_ne!(tag, tag2);
+    let (_, doc) = anon(
+        &tv,
+        &hs[2],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "ideaId": idea }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_WITHDRAW_ERR_NOT_AUTHOR,
+        "{doc}"
+    );
+    // The author withdraws the note, then the idea.
+    let (status, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "noteId": note }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(payload(&doc)["note"]["state"], "withdrawn", "{doc}");
+    assert_eq!(payload(&doc)["note"]["author"], json!({}), "{doc}");
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "noteId": note }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_WITHDRAW_ERR_ALREADY_WITHDRAWN,
+        "{doc}"
+    );
+    let (status, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "ideaId": idea }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(payload(&doc)["idea"]["state"], "withdrawn", "{doc}");
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "ideaId": idea }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_WITHDRAW_ERR_NOT_PROPOSED,
+        "{doc}"
+    );
+    // A note on the withdrawn idea: its proposer is told; anyone else finds no idea.
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/note",
+        &ev,
+        json!({ "boardId": board, "ideaId": idea, "text": "Still here?" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_NOTE_ERR_IDEA_WITHDRAWN,
+        "{doc}"
+    );
+    let (_, doc) = anon(
+        &tv,
+        &hs[2],
+        "boards/anonymous/note",
+        &ev,
+        json!({ "boardId": board, "ideaId": idea, "text": "Still here?" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_NOTE_ERR_IDEA_NOT_FOUND,
+        "{doc}"
+    );
+    // Withdraw names a post made by a tag on this board.
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "ideaId": "ida_NoSuchIdeaAAAAAAAAAA" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_WITHDRAW_ERR_IDEA_NOT_FOUND,
+        "{doc}"
+    );
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "noteId": "bnt_NoSuchNoteAAAAAAAAAA" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_WITHDRAW_ERR_NOTE_NOT_FOUND,
+        "{doc}"
+    );
+
+    // Notes are bounded per tag (VTI-BRD-020).
+    let mut limited = None;
+    for i in 0..12 {
+        let (status, doc) = anon(
+            &tv,
+            &hs[2],
+            "boards/anonymous/note",
+            &ev,
+            json!({ "boardId": board, "text": format!("Note {i}") }),
+            Tamper::None,
+        )
+        .await;
+        if status != StatusCode::OK {
+            limited = Some(doc);
+            break;
+        }
+    }
+    let doc = limited.expect("a tag adding notes quickly is bounded");
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_NOTE_ERR_RATE_LIMITED,
+        "{doc}"
+    );
+}
+
+/// VTI-EVT-252: the anonymous board tasks' refusals before and around the attestation — an
+/// unknown board, an event that is not anonymous, an attestation that does not verify or was
+/// carried before, a board closed to proposals or notes, and a topic or format it does not state.
+#[tokio::test]
+async fn vti_evt_252_anonymous_board_refusals() {
+    use vtc_service::boards::BoardStatus;
+    let tv = community(true).await;
+    let chair = admin(&tv).await;
+    let hs = holders(&tv, 10).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Quiet circle", "when": when_in(3), "roster": "anonymous" }),
+    )
+    .await;
+    let ev = shown(&tv, &chair, &id).await;
+    let board = board_of(&tv, &id, BoardStatus::Open, true, Vec::new(), None).await;
+    anon_going(&tv, &hs[0], &ev).await;
+
+    // No such board.
+    let nowhere = "brd_NoSuchBoardAAAAAAAAAA";
+    for (task, body, code) in [
+        (
+            "boards/anonymous/propose",
+            json!({ "boardId": nowhere, "title": "t", "description": "d" }),
+            BOARD_ANON_PROPOSE_ERR_NOT_FOUND,
+        ),
+        (
+            "boards/anonymous/note",
+            json!({ "boardId": nowhere, "text": "t" }),
+            BOARD_ANON_NOTE_ERR_NOT_FOUND,
+        ),
+        (
+            "boards/anonymous/withdraw",
+            json!({ "boardId": nowhere, "noteId": "bnt_NoSuchNoteAAAAAAAAAA" }),
+            BOARD_ANON_WITHDRAW_ERR_NOT_FOUND,
+        ),
+    ] {
+        let (_, doc) = anon(&tv, &hs[0], task, &ev, body, Tamper::None).await;
+        assert_eq!(tt_error_code(&doc), code, "{doc}");
+    }
+
+    // An event that is not anonymous: post with the board's ordinary tasks.
+    let visible = published(
+        &tv,
+        &chair,
+        json!({ "title": "Open evening", "when": when_in(3) }),
+    )
+    .await;
+    let visible_ev = shown(&tv, &chair, &visible).await;
+    let open_board = board_of(&tv, &visible, BoardStatus::Open, true, Vec::new(), None).await;
+    for (task, body, code) in [
+        (
+            "boards/anonymous/propose",
+            json!({ "boardId": open_board, "title": "t", "description": "d" }),
+            BOARD_ANON_PROPOSE_ERR_NOT_ANONYMOUS,
+        ),
+        (
+            "boards/anonymous/note",
+            json!({ "boardId": open_board, "text": "t" }),
+            BOARD_ANON_NOTE_ERR_NOT_ANONYMOUS,
+        ),
+        (
+            "boards/anonymous/withdraw",
+            json!({ "boardId": open_board, "noteId": "bnt_NoSuchNoteAAAAAAAAAA" }),
+            BOARD_ANON_WITHDRAW_ERR_NOT_ANONYMOUS,
+        ),
+    ] {
+        let (_, doc) = anon(&tv, &hs[0], task, &visible_ev, body, Tamper::None).await;
+        assert_eq!(tt_error_code(&doc), code, "{doc}");
+    }
+
+    // Attestations that do not verify: bound to another document, or under a class the
+    // audience does not name.
+    for tamper in [Tamper::OtherDocument, Tamper::OtherClass] {
+        for (task, body, code) in [
+            (
+                "boards/anonymous/propose",
+                json!({ "boardId": board, "title": "t", "description": "d" }),
+                BOARD_ANON_PROPOSE_ERR_ATTESTATION_INVALID,
+            ),
+            (
+                "boards/anonymous/note",
+                json!({ "boardId": board, "text": "t" }),
+                BOARD_ANON_NOTE_ERR_ATTESTATION_INVALID,
+            ),
+            (
+                "boards/anonymous/withdraw",
+                json!({ "boardId": board, "noteId": "bnt_NoSuchNoteAAAAAAAAAA" }),
+                BOARD_ANON_WITHDRAW_ERR_ATTESTATION_INVALID,
+            ),
+        ] {
+            let (_, doc) = anon(&tv, &hs[0], task, &ev, body, tamper).await;
+            assert_eq!(tt_error_code(&doc), code, "{doc}");
+        }
+    }
+
+    // Carried before: refused once for a later reason, the same attestation resent with a
+    // corrected payload is refused as replayed.
+    let topical = board_of(
+        &tv,
+        &id,
+        BoardStatus::Open,
+        true,
+        vec!["grief".into()],
+        None,
+    )
+    .await;
+    for (task, first_body, field, value, first_code, code) in [
+        (
+            "boards/anonymous/propose",
+            json!({ "boardId": topical, "title": "t", "description": "d", "topic": "nothing", "format": "grief" }),
+            "title",
+            "corrected",
+            BOARD_ANON_PROPOSE_ERR_TOPIC_UNKNOWN,
+            BOARD_ANON_PROPOSE_ERR_ATTESTATION_REPLAYED,
+        ),
+        (
+            "boards/anonymous/note",
+            json!({ "boardId": board, "text": "t", "ideaId": "ida_NoSuchIdeaAAAAAAAAAA" }),
+            "text",
+            "corrected",
+            BOARD_ANON_NOTE_ERR_IDEA_NOT_FOUND,
+            BOARD_ANON_NOTE_ERR_ATTESTATION_REPLAYED,
+        ),
+        (
+            "boards/anonymous/withdraw",
+            json!({ "boardId": board, "noteId": "bnt_NoSuchNoteAAAAAAAAAA" }),
+            "noteId",
+            "bnt_AnotherMissingNoteAAA",
+            BOARD_ANON_WITHDRAW_ERR_NOTE_NOT_FOUND,
+            BOARD_ANON_WITHDRAW_ERR_ATTESTATION_REPLAYED,
+        ),
+    ] {
+        let signer = Party::new();
+        let first = attested(&tv, &hs[0], &signer, task, &ev, first_body, Tamper::None).await;
+        let mut corrected = first.clone();
+        corrected.payload[field] = json!(value);
+        let (_, doc) = send(&tv, &signer, first).await;
+        assert_eq!(tt_error_code(&doc), first_code, "{doc}");
+        let (_, doc) = send(&tv, &signer, corrected).await;
+        assert_eq!(tt_error_code(&doc), code, "{doc}");
+    }
+
+    // Closed to proposals; closed to notes; a topic or a format the board does not state.
+    let closed = board_of(&tv, &id, BoardStatus::Open, false, Vec::new(), None).await;
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": closed, "title": "t", "description": "d" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_PROPOSE_ERR_PROPOSALS_CLOSED,
+        "{doc}"
+    );
+    let shut = board_of(&tv, &id, BoardStatus::Closed, true, Vec::new(), None).await;
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/note",
+        &ev,
+        json!({ "boardId": shut, "text": "t" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_NOTE_ERR_BOARD_CLOSED,
+        "{doc}"
+    );
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": topical, "title": "t", "description": "d", "topic": "other", "format": "grief" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_PROPOSE_ERR_TOPIC_UNKNOWN,
+        "{doc}"
+    );
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": topical, "title": "t", "description": "d", "topic": "grief", "format": "other" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_PROPOSE_ERR_FORMAT_UNKNOWN,
+        "{doc}"
+    );
+}
+
+// ─── seats in an anonymous event's sessions (VTI-EVT-309, 310) ──────────
+
+use vti_specs::vtc::events::sessions::seats::anonymous as sa;
+
+const SEAT_ANON_RESERVE_ERR_EVENTS_OFF: &str = sa::reserve::v0_1::error_codes::EVENTS_OFF.code;
+const SEAT_ANON_RESERVE_ERR_NOT_FOUND: &str = sa::reserve::v0_1::error_codes::NOT_FOUND.code;
+const SEAT_ANON_RESERVE_ERR_NOT_ANONYMOUS: &str =
+    sa::reserve::v0_1::error_codes::NOT_ANONYMOUS.code;
+const SEAT_ANON_RESERVE_ERR_ATTESTATION_INVALID: &str =
+    sa::reserve::v0_1::error_codes::ATTESTATION_INVALID.code;
+const SEAT_ANON_RESERVE_ERR_CLASS_NOT_IN_AUDIENCE: &str =
+    sa::reserve::v0_1::error_codes::CLASS_NOT_IN_AUDIENCE.code;
+const SEAT_ANON_RESERVE_ERR_ATTESTATION_REPLAYED: &str =
+    sa::reserve::v0_1::error_codes::ATTESTATION_REPLAYED.code;
+const SEAT_ANON_RESERVE_ERR_SIGNER_KNOWN: &str = sa::reserve::v0_1::error_codes::SIGNER_KNOWN.code;
+const SEAT_ANON_RESERVE_ERR_NOT_GOING: &str = sa::reserve::v0_1::error_codes::NOT_GOING.code;
+const SEAT_ANON_RESERVE_ERR_SESSION_CANCELLED: &str =
+    sa::reserve::v0_1::error_codes::SESSION_CANCELLED.code;
+const SEAT_ANON_RESERVE_ERR_NO_SEATS: &str = sa::reserve::v0_1::error_codes::NO_SEATS.code;
+const SEAT_ANON_RESERVE_ERR_SESSION_FULL: &str = sa::reserve::v0_1::error_codes::SESSION_FULL.code;
+const SEAT_ANON_RESERVE_ERR_SEAT_OVERLAP: &str = sa::reserve::v0_1::error_codes::SEAT_OVERLAP.code;
+const SEAT_ANON_RESERVE_ERR_SESSION_ENDED: &str =
+    sa::reserve::v0_1::error_codes::SESSION_ENDED.code;
+const SEAT_ANON_RELEASE_ERR_EVENTS_OFF: &str = sa::release::v0_1::error_codes::EVENTS_OFF.code;
+const SEAT_ANON_RELEASE_ERR_NOT_FOUND: &str = sa::release::v0_1::error_codes::NOT_FOUND.code;
+const SEAT_ANON_RELEASE_ERR_NOT_ANONYMOUS: &str =
+    sa::release::v0_1::error_codes::NOT_ANONYMOUS.code;
+const SEAT_ANON_RELEASE_ERR_ATTESTATION_INVALID: &str =
+    sa::release::v0_1::error_codes::ATTESTATION_INVALID.code;
+const SEAT_ANON_RELEASE_ERR_CLASS_NOT_IN_AUDIENCE: &str =
+    sa::release::v0_1::error_codes::CLASS_NOT_IN_AUDIENCE.code;
+const SEAT_ANON_RELEASE_ERR_ATTESTATION_REPLAYED: &str =
+    sa::release::v0_1::error_codes::ATTESTATION_REPLAYED.code;
+const SEAT_ANON_RELEASE_ERR_SIGNER_KNOWN: &str = sa::release::v0_1::error_codes::SIGNER_KNOWN.code;
+
+/// A session of `event`, made by its host: `body` overrides the defaults (the first hour, no
+/// seats).
+async fn programme_session(tv: &TestVtc, host: &Party, event: &str, body: Value) -> String {
+    let mut b = json!({ "eventId": event, "title": "Talk", "startsAfterMinutes": 0,
+                        "durationMinutes": 60 });
+    for (k, v) in body.as_object().into_iter().flatten() {
+        b[k] = v.clone();
+    }
+    let (status, doc) = call(tv, host, &uri("sessions/create"), b).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    payload(&doc)["session"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// `h` asks for `task` on `session` anonymously.
+async fn seat(tv: &TestVtc, h: &Holder, task: &str, ev: &Value, session: &str) -> Value {
+    anon(
+        tv,
+        h,
+        task,
+        ev,
+        json!({ "sessionId": session }),
+        Tamper::None,
+    )
+    .await
+    .1
+}
+
+/// VTI-EVT-309, 310: on an anonymous event a registrant going reserves and releases a seat by a
+/// fresh attestation carrying their registration's tag, under the same seat rules as an
+/// identified registrant; the hosts see a count and never which registration holds a seat.
+#[tokio::test]
+async fn vti_evt_309_an_anonymous_registrant_holds_a_seat_by_tag() {
+    let tv = community(true).await;
+    let chair = admin(&tv).await;
+    let hs = holders(&tv, 10).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Quiet summit", "when": when_in(3), "roster": "anonymous" }),
+    )
+    .await;
+    let ev = shown(&tv, &chair, &id).await;
+    let one = programme_session(&tv, &chair, &id, json!({ "capacity": 1 })).await;
+    let overlapping = programme_session(
+        &tv,
+        &chair,
+        &id,
+        json!({ "title": "Workshop", "durationMinutes": 30, "capacity": 5 }),
+    )
+    .await;
+    let open = programme_session(&tv, &chair, &id, json!({ "title": "Plenary" })).await;
+    let tag = anon_going(&tv, &hs[0], &ev).await;
+    anon_going(&tv, &hs[1], &ev).await;
+
+    // Reserved by the tag; a repeat changes nothing.
+    let doc = seat(&tv, &hs[0], "sessions/seats/anonymous/reserve", &ev, &one).await;
+    assert_eq!(payload(&doc)["changed"], json!(true), "{doc}");
+    assert_eq!(
+        payload(&doc)["session"]["seats"]["mine"],
+        json!(true),
+        "{doc}"
+    );
+    let doc = seat(&tv, &hs[0], "sessions/seats/anonymous/reserve", &ev, &one).await;
+    assert_eq!(payload(&doc)["changed"], json!(false), "{doc}");
+
+    // The hosts see a count, and nothing that says which registration holds the seat.
+    let (status, shown_to_host) = call(
+        &tv,
+        &chair,
+        &uri("sessions/show"),
+        json!({ "sessionId": one }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown_to_host}");
+    let seats = &payload(&shown_to_host)["session"]["seats"];
+    assert_eq!(seats["taken"], json!({ "exact": 1 }), "{shown_to_host}");
+    assert!(seats.get("holders").is_none(), "{shown_to_host}");
+    assert!(
+        !shown_to_host.to_string().contains(&tag),
+        "the tag is never shown"
+    );
+
+    // The seat rules, as for an identified registrant (VTI-EVT-308).
+    let doc = seat(&tv, &hs[1], "sessions/seats/anonymous/reserve", &ev, &one).await;
+    assert_eq!(
+        tt_error_code(&doc),
+        SEAT_ANON_RESERVE_ERR_SESSION_FULL,
+        "{doc}"
+    );
+    let doc = seat(
+        &tv,
+        &hs[0],
+        "sessions/seats/anonymous/reserve",
+        &ev,
+        &overlapping,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        SEAT_ANON_RESERVE_ERR_SEAT_OVERLAP,
+        "{doc}"
+    );
+    let doc = seat(&tv, &hs[1], "sessions/seats/anonymous/reserve", &ev, &open).await;
+    assert_eq!(tt_error_code(&doc), SEAT_ANON_RESERVE_ERR_NO_SEATS, "{doc}");
+    // A tag no registration going holds.
+    let doc = seat(
+        &tv,
+        &hs[2],
+        "sessions/seats/anonymous/reserve",
+        &ev,
+        &overlapping,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        SEAT_ANON_RESERVE_ERR_NOT_GOING,
+        "{doc}"
+    );
+
+    // Released by the same tag; releasing again changes nothing.
+    let doc = seat(&tv, &hs[0], "sessions/seats/anonymous/release", &ev, &one).await;
+    assert_eq!(payload(&doc)["changed"], json!(true), "{doc}");
+    let doc = seat(&tv, &hs[0], "sessions/seats/anonymous/release", &ev, &one).await;
+    assert_eq!(payload(&doc)["changed"], json!(false), "{doc}");
+    let doc = seat(&tv, &hs[1], "sessions/seats/anonymous/reserve", &ev, &one).await;
+    assert_eq!(
+        payload(&doc)["changed"],
+        json!(true),
+        "the seat is free again: {doc}"
+    );
+
+    // A cancelled session takes no seat.
+    let (status, doc) = call(
+        &tv,
+        &chair,
+        &uri("sessions/remove"),
+        json!({ "sessionId": overlapping }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let doc = seat(
+        &tv,
+        &hs[1],
+        "sessions/seats/anonymous/reserve",
+        &ev,
+        &overlapping,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        SEAT_ANON_RESERVE_ERR_SESSION_CANCELLED,
+        "{doc}"
+    );
+
+    // An ended session takes no seat.
+    let ended = programme_session(
+        &tv,
+        &chair,
+        &id,
+        json!({ "title": "Breakfast", "capacity": 4 }),
+    )
+    .await;
+    let mut stored = vtc_service::community_events::get_event(&tv.state.events_ks, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    stored.when = serde_json::from_value(json!({
+        "start": local(SystemTime::now() - clock::hours(4)), "timeZone": "Etc/UTC", "duration": "PT8H"
+    }))
+    .unwrap();
+    vtc_service::community_events::put_event(&tv.state.events_ks, &stored)
+        .await
+        .unwrap();
+    let doc = seat(&tv, &hs[1], "sessions/seats/anonymous/reserve", &ev, &ended).await;
+    assert_eq!(
+        tt_error_code(&doc),
+        SEAT_ANON_RESERVE_ERR_SESSION_ENDED,
+        "{doc}"
+    );
+}
+
+/// VTI-EVT-309: each refusal the anonymous seat tasks declare before the seat rules — the
+/// session, the roster, the attestation and its signer, events off.
+#[tokio::test]
+async fn vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit() {
+    let tv = community(true).await;
+    let chair = admin(&tv).await;
+    let hs = holders(&tv, 10).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Quiet summit", "when": when_in(3), "roster": "anonymous" }),
+    )
+    .await;
+    let ev = shown(&tv, &chair, &id).await;
+    let s = programme_session(&tv, &chair, &id, json!({ "capacity": 5 })).await;
+    anon_going(&tv, &hs[0], &ev).await;
+    let visible = published(
+        &tv,
+        &chair,
+        json!({ "title": "Open summit", "when": when_in(3), "roster": "visible" }),
+    )
+    .await;
+    let visible_session = programme_session(&tv, &chair, &visible, json!({ "capacity": 5 })).await;
+
+    for (task, codes) in [
+        (
+            "sessions/seats/anonymous/reserve",
+            [
+                SEAT_ANON_RESERVE_ERR_NOT_FOUND,
+                SEAT_ANON_RESERVE_ERR_NOT_ANONYMOUS,
+                SEAT_ANON_RESERVE_ERR_ATTESTATION_INVALID,
+                SEAT_ANON_RESERVE_ERR_CLASS_NOT_IN_AUDIENCE,
+                SEAT_ANON_RESERVE_ERR_ATTESTATION_REPLAYED,
+                SEAT_ANON_RESERVE_ERR_SIGNER_KNOWN,
+                SEAT_ANON_RESERVE_ERR_EVENTS_OFF,
+            ],
+        ),
+        (
+            "sessions/seats/anonymous/release",
+            [
+                SEAT_ANON_RELEASE_ERR_NOT_FOUND,
+                SEAT_ANON_RELEASE_ERR_NOT_ANONYMOUS,
+                SEAT_ANON_RELEASE_ERR_ATTESTATION_INVALID,
+                SEAT_ANON_RELEASE_ERR_CLASS_NOT_IN_AUDIENCE,
+                SEAT_ANON_RELEASE_ERR_ATTESTATION_REPLAYED,
+                SEAT_ANON_RELEASE_ERR_SIGNER_KNOWN,
+                SEAT_ANON_RELEASE_ERR_EVENTS_OFF,
+            ],
+        ),
+    ] {
+        let [
+            not_found,
+            not_anonymous,
+            invalid,
+            class,
+            replayed,
+            known,
+            events_off,
+        ] = codes;
+        let doc = seat(&tv, &hs[0], task, &ev, "ses_NoSuchSessionHere01").await;
+        assert_eq!(tt_error_code(&doc), not_found, "{task}: {doc}");
+        let doc = seat(&tv, &hs[0], task, &ev, &visible_session).await;
+        assert_eq!(tt_error_code(&doc), not_anonymous, "{task}: {doc}");
+        let (_, doc) = anon(
+            &tv,
+            &hs[0],
+            task,
+            &ev,
+            json!({ "sessionId": s }),
+            Tamper::OtherDocument,
+        )
+        .await;
+        assert_eq!(tt_error_code(&doc), invalid, "{task}: {doc}");
+        let (_, doc) = anon(
+            &tv,
+            &hs[0],
+            task,
+            &ev,
+            json!({ "sessionId": s }),
+            Tamper::OtherClass,
+        )
+        .await;
+        assert_eq!(tt_error_code(&doc), class, "{task}: {doc}");
+        // The same attestation, carried twice.
+        let signer = Party::new();
+        let once = attested(
+            &tv,
+            &hs[0],
+            &signer,
+            task,
+            &ev,
+            json!({ "sessionId": s }),
+            Tamper::None,
+        )
+        .await;
+        let (status, doc) = send(&tv, &signer, once.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{task}: {doc}");
+        // Past the duplicate-execution record (VTI-OPS-025), as a redelivery after it lapsed
+        // would be: the attestation's own record still refuses it (VTI-EVT-214).
+        for key in tv
+            .state
+            .accepted_ids_ks
+            .prefix_keys(Vec::new())
+            .await
+            .unwrap()
+        {
+            tv.state.accepted_ids_ks.remove(key).await.unwrap();
+        }
+        let (_, doc) = send(&tv, &signer, once).await;
+        assert_eq!(tt_error_code(&doc), replayed, "{task}: {doc}");
+        // Signed by a key the community knows: a member's own.
+        let (_, doc) = as_persona(
+            &tv,
+            &hs[0],
+            &hs[3].party,
+            task,
+            &ev,
+            json!({ "sessionId": s }),
+            Tamper::None,
+        )
+        .await;
+        assert_eq!(tt_error_code(&doc), known, "{task}: {doc}");
+        // Events off.
+        tv.state.config.write().await.events.enabled = false;
+        let doc = seat(&tv, &hs[0], task, &ev, &s).await;
+        assert_eq!(tt_error_code(&doc), events_off, "{task}: {doc}");
+        tv.state.config.write().await.events.enabled = true;
     }
 }

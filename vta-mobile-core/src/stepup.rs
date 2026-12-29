@@ -15,7 +15,6 @@
 //! ([`crate::proof::APPROVAL_PROOF_PURPOSE`]): it is the human approver's own
 //! answer, not an operational request.
 
-use chrono::DateTime;
 use trust_tasks_rs::TrustTask;
 use vti_specs::auth::step_up::approve_response::v0_7 as approve_response;
 
@@ -154,11 +153,10 @@ fn assemble_doc(
     decision: approve_response::PayloadDecision,
     denied_reason: Option<String>,
 ) -> Result<TrustTask<approve_response::Payload>, FfiError> {
-    let issued_at = DateTime::parse_from_rfc3339(&draft.issued_at)
-        .map_err(|e| FfiError::InvalidInput {
+    let issued_at =
+        affinidi_time::parse_rfc3339(&draft.issued_at).map_err(|e| FfiError::InvalidInput {
             reason: format!("issued_at is not an RFC 3339 timestamp: {e}"),
-        })?
-        .with_timezone(&chrono::Utc);
+        })?;
 
     let payload: approve_response::Payload = approve_response::Payload::builder()
         .subject(approve_response::PayloadSubject::try_from(draft.subject.clone()).map_err(conv)?)
@@ -187,7 +185,12 @@ fn assemble_doc(
     let mut doc = TrustTask::for_payload(draft.id.clone(), payload);
     doc.issuer = Some(draft.issuer_did.clone());
     doc.recipient = Some(draft.recipient_did.clone());
-    doc.issued_at = Some(issued_at);
+    doc.issued_at =
+        Some(
+            vta_sdk::tt_time::to_timestamp(issued_at).map_err(|e| FfiError::InvalidInput {
+                reason: format!("issued_at cannot be written as RFC 3339: {e}"),
+            })?,
+        );
     Ok(doc)
 }
 

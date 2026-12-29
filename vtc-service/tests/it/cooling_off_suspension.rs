@@ -20,6 +20,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_audit::{AuditEvent, AuditSeverity};
 use vti_rooms_dtg::test_support::Party;
 
@@ -88,6 +89,7 @@ async fn admin(fix: &Fixture) -> Party {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -786,7 +788,7 @@ async fn land_now_on_open_cooling_off() {
 // ─── the git projection during a cooling-off (§8.2) ───────────────────────
 
 const GIT_BIND: &str = "https://trusttasks.org/spec/git-ns/namespace/bind/0.2";
-const GIT_GRANT: &str = "https://trusttasks.org/spec/git-ns/right/grant/0.4";
+const GIT_GRANT: &str = "https://trusttasks.org/spec/git-ns/right/grant/0.5";
 const ADMIN_REMOVE: &str = "https://trusttasks.org/spec/vtc/members/admin-remove/0.1";
 
 /// A removal policy that allows every removal, tombstoning the member.
@@ -806,9 +808,9 @@ async fn allow_every_removal(fix: &Fixture) {
             purpose: PolicyPurpose::Removal,
             rego_source: src.into(),
             sha256: sha,
-            activated_at: Some(chrono::Utc::now()),
+            activated_at: Some(SystemTime::now()),
             author_did: "did:key:test".into(),
-            created_at: chrono::Utc::now(),
+            created_at: SystemTime::now(),
             version: 99,
             name: None,
             description: None,

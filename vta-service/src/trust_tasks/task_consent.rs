@@ -1,5 +1,11 @@
-//! Inbound `task-consent/decision/0.2` — an approver signs off on a specific
-//! privileged task execution, bound to the payload digest they were shown.
+//! Inbound `task-consent/decision/0.2` and `0.3` — an approver signs off on a
+//! specific privileged task execution, bound to the payload digest they were
+//! shown. 0.3 is 0.2 with the decision's proof made for `authentication` (the
+//! version an approver at key level 2 or 3 signs with its `operational` key,
+//! VTI-KEY-089, VTI-KEY-234) and a `pin` evidence kind; this VTA verifies no
+//! evidence kind on a decision it executes, `pin` included — it holds no PIN
+//! verifier outside the vault (`vault/sign-trust-task/0.4`) — so a decision
+//! carrying any is refused (`evidenceInvalid`, decision/0.3 consumer item 7).
 //!
 //! This is the decision half of the PDP's `requireConsent` flow (the gate mints
 //! the pending request and wakes approvers). The approver's authority is the
@@ -26,6 +32,38 @@ const GRANT_TTL_SECS: u64 = 600;
 // rather than a bool, so a missing or falsy value can never read as assent:
 // silence, timeouts and dismissals are denials.
 use vti_specs::task_consent::decision::v0_2 as decision;
+use vti_specs::task_consent::decision::v0_3 as decision_v0_3;
+
+/// Read a decision of either served version: the payload as 0.2's generated
+/// type, and whether it carried `evidence`.
+///
+/// 0.3's payload schema is 0.2's plus the `pin` evidence kind; the versions
+/// otherwise differ only in the relationship the proof is verified under,
+/// which the approval verifier reads from the document's own type. A 0.3
+/// payload is parsed as 0.3's generated type first, so it is held to its own
+/// schema, and read as 0.2's without its `evidence` — which this VTA refuses
+/// in any kind, so nothing it would act on is lost.
+fn read_decision(doc: &TrustTask<Value>) -> Result<(decision::Payload, bool), TrustTaskOutcome> {
+    if doc.type_uri.bare().to_string() != vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_3 {
+        let payload: decision::Payload = parse_payload(doc)?;
+        let evidence = payload.evidence.is_some();
+        return Ok((payload, evidence));
+    }
+    let v0_3: decision_v0_3::Payload = parse_payload(doc)?;
+    let mut without_evidence = doc.payload.clone();
+    if let Some(obj) = without_evidence.as_object_mut() {
+        obj.remove("evidence");
+    }
+    let payload = serde_json::from_value(without_evidence).map_err(|e| {
+        reject_with(
+            doc,
+            RejectReason::MalformedRequest {
+                reason: format!("payload parse: {e}"),
+            },
+        )
+    })?;
+    Ok((payload, v0_3.evidence.is_some()))
+}
 
 fn now_secs() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -65,25 +103,58 @@ async fn compute_delegated_contexts(
     let Some(ctx) = pending.subject_context.as_deref() else {
         return Vec::new();
     };
+    if count_conferrers(state, &pending.approvals, ctx, now).await >= pending.min_approvals {
+        vec![ctx.to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// How many of `approvers` hold authority to confer `ctx` *now*, against live
+/// ACL state.
+async fn count_conferrers(state: &AppState, approvers: &[String], ctx: &str, now: u64) -> u32 {
     let mut conferrers = 0u32;
-    for approver in &pending.approvals {
+    for approver in approvers {
         // A DID absent from the ACL (or expired) confers nothing — a random
         // approver device cannot grant authority.
         let Ok(Some(entry)) = get_acl_entry(&state.acl_ks, approver).await else {
             continue;
         };
-        if entry.is_expired(now) {
+        if !vti_common::acl::entry_stands(&state.acl_ks, &entry, now).await {
             continue;
         }
         if crate::operations::acl::acl_entry_can_confer(&entry, ctx) {
             conferrers += 1;
         }
     }
-    if conferrers >= pending.min_approvals {
-        vec![ctx.to_string()]
-    } else {
-        Vec::new()
+    conferrers
+}
+
+/// The delegated contexts a grant may still confer at the moment it is
+/// consumed (VTI-B108).
+///
+/// [`compute_delegated_contexts`] attenuates at grant time, but the grant is
+/// consumed minutes later: an approver whose admin or approve authority over
+/// the context was removed in between must not still widen the requester's
+/// authority. Each context is re-counted against live ACL state, over the
+/// approvers still valid for the current policy, and kept only if at least
+/// `min_approvals` of them can still confer it. A context dropped here is not a
+/// refusal of the task: execution then runs on the requester's own authority,
+/// which is what fails it.
+pub(super) async fn reconfirm_delegated_contexts(
+    state: &AppState,
+    approvers: &[String],
+    delegated: Vec<String>,
+    min_approvals: u32,
+    now: u64,
+) -> Vec<String> {
+    let mut kept = Vec::with_capacity(delegated.len());
+    for ctx in delegated {
+        if count_conferrers(state, approvers, &ctx, now).await >= min_approvals.max(1) {
+            kept.push(ctx);
+        }
     }
+    kept
 }
 
 /// The pending was read but is gone by the time the decision is recorded — it
@@ -120,17 +191,19 @@ pub(super) async fn handle_decision(
     _auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let payload: decision::Payload = match parse_payload(&doc) {
+    let (payload, carries_evidence) = match read_decision(&doc) {
         Ok(p) => p,
         Err(o) => return o,
     };
 
     // Authority is the proof: verify it and take the *proven* signer DID.
     //
-    // A decision is the approver's attestation, so the proof must be made for
-    // `assertionMethod` with a key listed under the approver's
-    // `assertionMethod` (the did-hosting RP's `verify_approval` holds decisions
-    // to the same rule). One made for `authentication` is refused.
+    // The proof must be made for the relationship the decision's version
+    // names, with a key listed there: `assertionMethod` on 0.2 (the
+    // did-hosting RP's `verify_approval` holds decisions to the same rule),
+    // `authentication` on 0.3 (VTI-KEY-089). The other is refused, and from an
+    // approver that separates its keys by role only its `operational` key is
+    // accepted (VTI-KEY-234).
     //
     // Over the document as received (VTI-45), which the spine recorded.
     let approver =
@@ -246,6 +319,17 @@ pub(super) async fn handle_decision(
     // member's phone, `oob_sign_in::remote_approval`) names that approver and
     // no set: only its decision counts, whatever any policy set says.
     let members = match &pending.bound_approver {
+        // A held HCP grant request is put to the primary, and any key on the
+        // person's Management Client list may answer it (the suite's
+        // `hcp/management-client/set`, "Changing the list"); with no list
+        // to read, the bound approver alone.
+        #[cfg(feature = "hcp")]
+        Some(bound) if pending.approver_set == super::hcp::HCP_APPROVER_SET => {
+            match super::hcp::enrolled(state).await {
+                Ok(e) => e.listed.iter().map(ToString::to_string).collect(),
+                Err(_) => vec![bound.clone()],
+            }
+        }
         Some(bound) => vec![bound.clone()],
         None => {
             match super::policy_gate::approver_set_members(state, &pending.approver_set).await {
@@ -274,6 +358,48 @@ pub(super) async fn handle_decision(
             },
         );
     }
+    // VTI-APV-006: on a request a policy raised, the approver's approve
+    // authority must cover where the operation reaches — approve scope `all`
+    // where it reaches every context or none. A request bound to one approver
+    // was raised by the node for that approver, not by a consent rule.
+    if pending.bound_approver.is_none() {
+        let reach = pending
+            .approval_reach
+            .clone()
+            .unwrap_or_else(consent::ApprovalReach::everything);
+        if !super::policy_gate::holds_approve_authority(state, &approver, &reach, now_secs()).await
+        {
+            crate::audit::record_consent(
+                &state.audit_sink,
+                "consent.decision",
+                &approver,
+                &pending.type_uri,
+                "denied:approve_scope_insufficient",
+                Some(&format!(
+                    "reachAll={}; contexts={}",
+                    reach.all,
+                    reach.contexts.join(",")
+                )),
+            )
+            .await;
+            return reject_with(
+                &doc,
+                RejectReason::PermissionDenied {
+                    reason: if reach.all {
+                        "the operation reaches every context of the node, and only approve \
+                         scope `all` may approve it"
+                            .into()
+                    } else {
+                        format!(
+                            "the signer's approve authority does not cover every context the \
+                             operation reaches ({})",
+                            reach.contexts.join(", ")
+                        )
+                    },
+                },
+            );
+        }
+    }
     // A requester can't approve their own task when the policy excludes them.
     if pending.exclude_requester && approver == pending.requester_did {
         crate::audit::record_consent(
@@ -294,11 +420,13 @@ pub(super) async fn handle_decision(
     }
 
     // `evidence` is a factor on top of the proof, and present evidence MUST be
-    // verified (`task-consent/decision/0.2`, consumer step 7). This VTA
-    // verifies no evidence kind, so a decision carrying one is refused rather
-    // than accepted with the factor unchecked: recording it would let the
-    // decision document claim an assurance nobody established.
-    if payload.evidence.is_some() {
+    // verified (`task-consent/decision/0.2` and `0.3`, consumer step 7). This
+    // VTA verifies no evidence kind, so a decision carrying one is refused
+    // rather than accepted with the factor unchecked: recording it would let
+    // the decision document claim an assurance nobody established. That
+    // includes 0.3's `pin`, accepted only by an executor holding a PIN
+    // verifier for the signer, which this gate does not.
+    if carries_evidence {
         crate::audit::record_consent(
             &state.audit_sink,
             "consent.decision",
@@ -343,9 +471,56 @@ pub(super) async fn handle_decision(
             Some(&format!("digest={}", pending.digest)),
         )
         .await;
+        // A held `hcp/grants/request` ends at a decline (hcp.md §5.2).
+        #[cfg(feature = "hcp")]
+        super::hcp::consent_decided(state, &pending, &approver, false).await;
         return success_response(
             &doc,
             json!({ "status": "denied", "payloadDigest": payload.payload_digest }),
+        );
+    }
+
+    // A remote UV key change (`operations::uv_key_change`): the approval is
+    // not a grant this VTA mints but the phone's own signed decision, which
+    // the browser's next heartbeat presents and which is verified again there
+    // (signer, digest, recipient, freshness) and spent once. Kept whole, as
+    // received, for exactly this device and this request.
+    if pending.approver_set == crate::operations::uv_key_change::UV_KEY_CHANGE_APPROVER_SET
+        && pending.bound_approver.is_some()
+    {
+        // The request's challenge *is* the digest of the new key; a decision
+        // that does not echo it as both is not for this change.
+        if *payload.challenge != *payload.payload_digest.as_str() {
+            return reject_with(
+                &doc,
+                RejectReason::PermissionDenied {
+                    reason: "challenge does not match the pending request".into(),
+                },
+            );
+        }
+        let received = super::received::document_as_received(&doc);
+        let keep_until = now + crate::operations::uv_key_change::DECISION_KEEP_SECS;
+        match consent::approve_bound_pending_with_decision(
+            ks, &pending, &approver, received, keep_until,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => return pending_vanished(state, &doc, &approver, &pending.type_uri).await,
+            Err(e) => return app_error_to_reject(&doc, e),
+        }
+        crate::audit::record_consent(
+            &state.audit_sink,
+            "consent.decision",
+            &approver,
+            &pending.type_uri,
+            "success:approve",
+            Some(&format!("digest={}; uv-key-change", pending.digest)),
+        )
+        .await;
+        return success_response(
+            &doc,
+            json!({ "status": "granted", "payloadDigest": payload.payload_digest }),
         );
     }
 
@@ -375,6 +550,7 @@ pub(super) async fn handle_decision(
             state_pin: updated.state_pin.clone(),
             guards: updated.guards.clone(),
             delegated_contexts,
+            approval_reach: updated.approval_reach.clone(),
             granted_at: now,
             expires_at: now + GRANT_TTL_SECS,
         };
@@ -416,6 +592,10 @@ pub(super) async fn handle_decision(
             )),
         )
         .await;
+        // A held `hcp/grants/request`: the approval registers its client
+        // (hcp.md §5.2, decision 10).
+        #[cfg(feature = "hcp")]
+        super::hcp::consent_decided(state, &updated, &approver, true).await;
         // Nudge the requester that a grant is ready, so it re-submits at once
         // instead of polling. Best-effort — the grant is already durable; a lost
         // notice only costs the requester a poll cycle.
@@ -462,18 +642,40 @@ pub(super) async fn handle_decision(
     )
 }
 
+/// `vta_hcp::policy::APPROVAL_COLLECT_WINDOW` is this grant's life: the HCP
+/// provider forgets a hold on the assumption that an approval is collected
+/// within it (`vta_hcp::request::remembered_until`).
+#[cfg(all(test, feature = "hcp"))]
+#[test]
+fn hcp_approval_collect_window_is_the_consent_grants_life() {
+    assert_eq!(
+        vta_hcp::policy::APPROVAL_COLLECT_WINDOW,
+        std::time::Duration::from_secs(GRANT_TTL_SECS)
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::acl::Role;
     use crate::test_support::{build_signing_test_app_state, seed_acl_entry};
 
+    /// A least-privilege approver (VTI-ACL-041): no act authority, approve
+    /// scope as given.
+    async fn enrol_approver(state: &AppState, did: &str, scope: vta_sdk::acl::ApproveScope) {
+        let mut entry = crate::acl::AclEntry::new(did, Role::Monitor, "test");
+        entry.approve_scope = scope;
+        crate::acl::store_acl_entry(&state.acl_ks, &entry)
+            .await
+            .unwrap();
+    }
+
     /// The reported failure, end to end.
     ///
-    /// An approver enrolled in the VTA's `approver_set` but **not** in its ACL —
-    /// which is the whole point of a least-privilege approver: it may confer a
-    /// context and act in none, so it has no reason to hold an ACL entry — signs
-    /// a decision and submits it on an intrinsic-sender transport. Before the
+    /// A least-privilege approver enrolled in the VTA's `approver_set` — an ACL
+    /// entry with no act authority and an approve scope (VTI-ACL-041), which is
+    /// what lets its approval count (VTI-APV-006) — signs a decision and submits
+    /// it on an intrinsic-sender transport. Before the
     /// ceremony carve-out the transport gate refused it before dispatch, so the
     /// grant never appeared: the human approved, the wallet sent, the VTA
     /// discarded it, the requester re-submitted into a pending that could never
@@ -497,13 +699,8 @@ mod tests {
         let pub_mb = secret.get_public_keymultibase().expect("approver pubkey");
         let approver = format!("did:key:{pub_mb}");
         secret.id = format!("{approver}#{pub_mb}");
-        assert!(
-            crate::acl::get_acl_entry(&state.acl_ks, &approver)
-                .await
-                .unwrap()
-                .is_none(),
-            "the point of this test is that the approver holds no ACL entry"
-        );
+        // Approve authority and nothing else: no act scope, no context.
+        enrol_approver(&state, &approver, vta_sdk::acl::ApproveScope::All).await;
 
         // …but it IS a member of the set the policy names.
         //
@@ -521,7 +718,7 @@ mod tests {
                 "webvh-approvers".to_string(),
                 vec![approver.clone()],
             )]),
-            &chrono::Utc::now().to_rfc3339(),
+            &vta_sdk::tt_time::now_rfc3339_offset(),
         )
         .await
         .expect("seed the approver set into the declarative row");
@@ -555,6 +752,7 @@ mod tests {
                 subject_context: None,
                 requester_authorized: true,
                 bound_approver: None,
+                approval_reach: None,
                 created_at: now,
                 expires_at: now + 900,
             },
@@ -569,7 +767,7 @@ mod tests {
             "type": vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2,
             "issuer": approver,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {
                 "challenge": challenge,
                 "payloadDigest": wire_digest,
@@ -593,7 +791,7 @@ mod tests {
         // `Forbidden("DID not in ACL: …")` and the decision died here.
         let auth = crate::messaging::auth::auth_for_trust_task_envelope(&state, &approver, &body)
             .await
-            .expect("an unenrolled approver must get past the transport gate");
+            .expect("a least-privilege approver must get past the transport gate");
         assert_eq!(auth.role, Role::Monitor, "…on a claim that confers nothing");
 
         let outcome = crate::trust_tasks::dispatch_trust_task_core(
@@ -651,8 +849,7 @@ mod tests {
                     "type": vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2,
                     "issuer": approver,
                     "recipient": vta_did,
-                    "issuedAt": chrono::Utc::now()
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                     "payload": {
                         "challenge": "9c1f4b7a2e6d80f35a4c9b1e7d2f6083",
                         "payloadDigest": "zQmSK9pGKFnmc77pqyNAPJyPKt8rMqctngfg3vwuMArwGYZ",
@@ -725,7 +922,7 @@ mod tests {
             &state.policy_ks,
             &[],
             &std::collections::HashMap::from([("ops".to_string(), vec![approver.clone()])]),
-            &chrono::Utc::now().to_rfc3339(),
+            &vta_sdk::tt_time::now_rfc3339_offset(),
         )
         .await
         .unwrap();
@@ -753,19 +950,39 @@ mod tests {
                 subject_context: None,
                 requester_authorized: true,
                 bound_approver: None,
+                approval_reach: None,
                 created_at: now,
                 expires_at: now + 900,
             },
         )
         .await
         .unwrap();
+        enrol_approver(&state, &approver, vta_sdk::acl::ApproveScope::All).await;
         let vta_did = state.config.read().await.vta_did.clone().unwrap();
         let claims = crate::test_support::super_admin_claims();
 
         let mut replies = Vec::new();
-        for extra in [
-            json!({ "actionId": "act-1" }),
-            json!({ "evidence": { "kind": "approverSigned", "statement": {} } }),
+        // decision/0.3 consumer item 7: `pin` is accepted only by an executor
+        // holding a PIN verifier for the signer, which this gate does not —
+        // so a 0.3 decision carrying one, signed for `authentication`
+        // (VTI-KEY-089), is refused `evidenceInvalid` like any other kind.
+        let pin = json!({ "evidence": { "kind": "pin", "proof": "A".repeat(86) } });
+        for (extra, type_uri, purpose) in [
+            (
+                json!({ "actionId": "act-1" }),
+                vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2,
+                "assertionMethod",
+            ),
+            (
+                json!({ "evidence": { "kind": "approverSigned", "statement": {} } }),
+                vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2,
+                "assertionMethod",
+            ),
+            (
+                pin,
+                vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_3,
+                "authentication",
+            ),
         ] {
             let mut payload = json!({
                 "challenge": challenge,
@@ -777,16 +994,16 @@ mod tests {
             }
             let mut doc = json!({
                 "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-                "type": vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2,
+                "type": type_uri,
                 "issuer": approver,
                 "recipient": vta_did,
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                 "payload": payload,
             });
             let proof = DataIntegrityProof::sign(
                 &doc,
                 &secret,
-                SignOptions::new().with_proof_purpose("assertionMethod"),
+                SignOptions::new().with_proof_purpose(purpose),
             )
             .await
             .expect("sign the decision");
@@ -805,11 +1022,53 @@ mod tests {
             "{}",
             replies[1]
         );
+        assert!(
+            replies[2].contains("task-consent/decision:evidenceInvalid"),
+            "{}",
+            replies[2]
+        );
         let pending = consent::pending_by_wire_digest(&state.task_consent_ks, &wire_digest, now)
             .await
             .unwrap()
             .expect("the pending is still open");
         assert!(pending.approvals.is_empty(), "nothing was recorded");
+    }
+
+    /// VTI-APV-006 at the decision: an approver whose approve scope does not
+    /// cover every context the operation reaches is refused, and approve scope
+    /// `all` is needed where it reaches every context.
+    #[tokio::test]
+    async fn vti_apv_006_an_approval_needs_approve_authority_over_the_reach() {
+        use vta_sdk::acl::ApproveScope;
+        let (state, _dir) = build_signing_test_app_state().await;
+        let now = now_secs();
+        let reach = |contexts: &[&str], all: bool| consent::ApprovalReach {
+            contexts: contexts.iter().map(|c| c.to_string()).collect(),
+            all,
+        };
+        enrol_approver(
+            &state,
+            "did:key:zAcme",
+            ApproveScope::Contexts(vec!["acme".into()]),
+        )
+        .await;
+        enrol_approver(&state, "did:key:zAll", ApproveScope::All).await;
+        seed_acl_entry(&state.acl_ks, "did:key:zSuper", Role::Admin, vec![]).await;
+        let holds = |did: &'static str, r: consent::ApprovalReach| {
+            let state = &state;
+            async move { super::super::policy_gate::holds_approve_authority(state, did, &r, now).await }
+        };
+        assert!(holds("did:key:zAcme", reach(&["acme", "acme/eng"], false)).await);
+        assert!(!holds("did:key:zAcme", reach(&["acme", "globex"], false)).await);
+        assert!(!holds("did:key:zAcme", reach(&["acme"], true)).await);
+        assert!(holds("did:key:zAll", reach(&["acme", "globex"], false)).await);
+        assert!(holds("did:key:zAll", reach(&[], true)).await);
+        // An administrator with unrestricted act scope but no approve scope
+        // does not hold approve scope `all`.
+        assert!(holds("did:key:zSuper", reach(&["acme"], false)).await);
+        assert!(!holds("did:key:zSuper", reach(&[], true)).await);
+        // No ACL entry, no authority.
+        assert!(!holds("did:key:zStranger", reach(&["acme"], false)).await);
     }
 
     const OPENVTC: &str = "openvtc";
@@ -836,6 +1095,7 @@ mod tests {
             subject_context: Some(OPENVTC.into()),
             requester_authorized: false,
             bound_approver: None,
+            approval_reach: None,
             created_at: 0,
             expires_at: u64::MAX,
         }

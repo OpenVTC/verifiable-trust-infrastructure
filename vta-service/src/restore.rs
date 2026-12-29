@@ -17,7 +17,7 @@ use vta_backup::{
 };
 use vta_sdk::protocols::backup_management::types::BackupEnvironment;
 use vti_common::error::AppError;
-use vti_common::store::Store;
+use vti_common::store::{KeyPurpose, Store};
 
 use crate::config::AppConfig;
 use crate::server::AppState;
@@ -35,16 +35,22 @@ pub fn environment_of(storage_key: Option<[u8; 32]>, in_enclave: bool) -> Backup
     }
 }
 
-/// The key the persona correlation index is blinded under. Derived from the
-/// at-rest key (all-zero input on a plain store), domain-separated so the
-/// compromise of one does not hand over the other.
+/// The key the persona correlation index is blinded under: derived by the
+/// store from its storage key for that one purpose
+/// ([`KeyPurpose::PersonaCorrelation`]), over an all-zero key on a plain
+/// store, so the compromise of one does not hand over the other.
 #[must_use]
-pub fn persona_correlation_key(storage_key: Option<[u8; 32]>) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(b"vta-persona/correlation-index/v1");
-    h.update(storage_key.unwrap_or([0u8; 32]));
-    h.finalize().into()
+pub fn persona_correlation_key(store: &Store) -> [u8; 32] {
+    match store.derived_key(KeyPurpose::PersonaCorrelation) {
+        Some(key) => *key,
+        None => {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(b"vta-persona/correlation-index/v1");
+            h.update([0u8; 32]);
+            h.finalize().into()
+        }
+    }
 }
 
 // ── Boot ────────────────────────────────────────────────────────────────
@@ -65,29 +71,61 @@ pub async fn apply_pending_restore(
     seed: &[u8],
     config: &mut AppConfig,
 ) -> Result<Option<RestoreProvenance>, AppError> {
-    let target = BackupTarget {
-        store,
-        storage_key,
-        environment,
-    };
+    // The stage was written by a server reading the store's current form:
+    // read it, and restore into it, in that form (hidden keys once moved).
+    if let Some(key) = storage_key {
+        vta_support::store_format::apply(store).await?;
+        // The store holds the key from here: the restore, and everything the
+        // boot opens after it, gets encrypted handles without it.
+        store.seal(key, crate::hardened_bootstrap::MIGRATION_EXCLUDED_KEYSPACES)?;
+    }
+    let target = BackupTarget { store, environment };
     let ready = match vta_backup::restore::load_pending(&target, seed).await? {
         PendingRestore::None | PendingRestore::Discarded { .. } => return Ok(None),
         PendingRestore::Ready(ready) => ready,
     };
+    // Hard-deleted HCP entries: carry their ids across the wipe, so a backup
+    // taken before a hard delete cannot bring the entry back (HCP 5.4.2).
+    #[cfg(feature = "hcp")]
+    crate::operations::hcp::carry_erased_across_restore(
+        |name| target.keyspace(name),
+        &target.bootstrap()?,
+    )
+    .await?;
     let applied = ready.apply(&target, config).await?;
     // Derived indexes, rebuilt before the stage is dropped: a crash here must
     // re-run the restore rather than leave the indexes empty for good.
     vta_persona::PersonaStore::new(
         target.keyspace(crate::keyspaces::PERSONA)?,
-        persona_correlation_key(storage_key),
+        persona_correlation_key(store),
     )
     .rebuild_blinded_indexes()
+    .await?;
+    // External-account secrets are not in a backup: a restored account must
+    // not still show the fingerprint of one, and waits for setup again.
+    vta_external::store::forget_secrets_after_restore(
+        &target.keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS)?,
+        &target.keyspace(crate::keyspaces::EXTERNAL_SECRETS)?,
+    )
     .await?;
     // The HCP read index is never backed up: rebuild it from the restored
     // audit chain (docs/05-design-notes/hcp.md §7, §10).
     #[cfg(feature = "hcp")]
     crate::operations::hcp::rebuild_index_after_restore(|name| target.keyspace(name)).await?;
+    // A restored grant is never live: end them all, so a revocation made after
+    // the backup was taken survives the restore (hcp.md §10).
+    #[cfg(feature = "hcp")]
+    crate::operations::hcp::end_grants_after_restore(|name| target.keyspace(name)).await?;
+    // A hard delete made after the backup was taken stays made.
+    #[cfg(feature = "hcp")]
+    crate::operations::hcp::erase_entries_after_restore(
+        |name| target.keyspace(name),
+        &target.bootstrap()?,
+    )
+    .await?;
     ready.finish(&target).await?;
+    #[cfg(feature = "hcp")]
+    crate::operations::hcp::clear_erased_carry(&target.bootstrap()?).await?;
     info!(
         restore_id = %applied.provenance.restore_id,
         source_did = applied.provenance.source_did.as_deref().unwrap_or("unknown"),
@@ -118,7 +156,7 @@ pub async fn audit_restore_once(state: &AppState) -> Result<(), AppError> {
         p.source_environment
             .map_or_else(|| "unknown".to_string(), |e| e.to_string()),
         p.target_environment,
-        p.staged_at.to_rfc3339(),
+        crate::clock::rfc3339_offset(p.staged_at),
         if p.internal_keys_lost.is_empty() {
             String::new()
         } else {
@@ -197,8 +235,8 @@ pub fn reexec() -> ! {
 /// What a backup or restore needs from a running VTA, whichever transport's
 /// state the request arrived on.
 pub struct BackupAccess<'a> {
+    /// The running VTA's store, sealed under its storage key unless plain.
     pub store: &'a Store,
-    pub storage_key: Option<[u8; 32]>,
     pub in_enclave: bool,
     pub seed_store: &'a dyn crate::keys::seed_store::SeedStore,
     pub config: &'a tokio::sync::RwLock<AppConfig>,
@@ -210,8 +248,7 @@ impl<'a> BackupAccess<'a> {
     pub fn target(&self) -> BackupTarget<'a> {
         BackupTarget {
             store: self.store,
-            storage_key: self.storage_key,
-            environment: environment_of(self.storage_key, self.in_enclave),
+            environment: environment_of(self.store.is_sealed().then_some([0; 32]), self.in_enclave),
         }
     }
 
@@ -490,7 +527,8 @@ mod tests {
             let store = Store::open(&vti_common::config::StoreConfig {
                 data_dir: dir.path().into(),
             })
-            .unwrap();
+            .unwrap()
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
             (dir, store)
         };
         let source_seed = [0x11u8; 32];
@@ -500,7 +538,7 @@ mod tests {
         // two attributes — reuse the correlation index exists to see.
         let persona = vta_persona::PersonaStore::new(
             source.keyspace(crate::keyspaces::PERSONA).unwrap(),
-            persona_correlation_key(None),
+            persona_correlation_key(&source),
         );
         let phone = |v: &str| {
             vta_persona::store::new_attribute(
@@ -520,7 +558,6 @@ mod tests {
         let envelope = vta_backup::ops::export_backup(
             &BackupTarget {
                 store: &source,
-                storage_key: None,
                 environment: BackupEnvironment::Plain,
             },
             &seed_store,
@@ -537,9 +574,17 @@ mod tests {
         let (td, target) = open();
         let target_seed_store = vta_backup_test_seed(&[0x22u8; 32]);
         let key_for = |seed: &[u8]| *crate::hardened_bootstrap::derive_storage_key(seed, "salt");
+        // The running VTA's view of the store: sealed under its own key. The
+        // boot below sees the same database afresh, as a restarted process.
+        let running = target.restarted();
+        running
+            .seal(
+                key_for(&[0x22u8; 32]),
+                crate::hardened_bootstrap::MIGRATION_EXCLUDED_KEYSPACES,
+            )
+            .unwrap();
         let before = BackupTarget {
-            store: &target,
-            storage_key: Some(key_for(&[0x22u8; 32])),
+            store: &running,
             environment: BackupEnvironment::Hardened,
         };
         let mut config: AppConfig = toml::from_str("").unwrap();
@@ -555,6 +600,7 @@ mod tests {
                 },
                 auth: &crate::test_support::super_admin_claims(),
                 replace_identity: false,
+                move_identity: false,
             },
         )
         .await
@@ -584,12 +630,13 @@ mod tests {
             Some("did:example:restored")
         );
 
+        assert!(
+            target.is_sealed(),
+            "the boot sealed the store under {key:?}"
+        );
         let restored = vta_persona::PersonaStore::new(
-            target
-                .keyspace(crate::keyspaces::PERSONA)
-                .unwrap()
-                .with_encryption(key),
-            persona_correlation_key(storage_key),
+            target.keyspace(crate::keyspaces::PERSONA).unwrap(),
+            persona_correlation_key(&target),
         );
         assert_eq!(
             restored
@@ -645,11 +692,347 @@ mod tests {
         }
     }
 
+    /// A memory item's recorded writer — on a live version and on a tombstone —
+    /// survives a backup and restore (hcp-memory-one-store §9 phase 1).
+    #[tokio::test]
+    async fn a_restore_keeps_each_memory_item_s_writer() {
+        use crate::operations::{app_state, memory};
+
+        let open = || {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&vti_common::config::StoreConfig {
+                data_dir: dir.path().into(),
+            })
+            .unwrap()
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+            (dir, store)
+        };
+        let seed = [0x44u8; 32];
+        let (_sd, source) = open();
+        let mem = source.keyspace(crate::keyspaces::MEMORY).unwrap();
+        let locks = Default::default();
+        memory::put_by(&mem, &locks, "ctx", "kept", "v", None, "did:key:zAgent")
+            .await
+            .unwrap();
+        memory::put_by(&mem, &locks, "ctx", "gone", "v", None, "did:key:zAgent")
+            .await
+            .unwrap();
+        memory::delete_by(&mem, &locks, "ctx", "gone", None, "did:key:zPerson")
+            .await
+            .unwrap();
+
+        let mut config: AppConfig = toml::from_str("").unwrap();
+        config.vta_did = Some("did:example:same".into());
+        let seed_store = vta_backup_test_seed(&seed);
+        let envelope = vta_backup::ops::export_backup(
+            &BackupTarget {
+                store: &source,
+                environment: BackupEnvironment::Plain,
+            },
+            &seed_store,
+            &config,
+            &crate::test_support::super_admin_claims(),
+            "restore-glue-password",
+            false,
+        )
+        .await
+        .unwrap();
+        let payload = vta_backup::ops::decrypt_backup(&envelope, "restore-glue-password").unwrap();
+
+        let (td, target) = open();
+        let before = BackupTarget {
+            store: &target,
+            environment: BackupEnvironment::Plain,
+        };
+        config.config_path = td.path().join("config.toml");
+        let config_lock = tokio::sync::RwLock::new(config);
+        vta_backup::ops::stage_import(
+            payload,
+            vta_backup::ops::StageRequest {
+                target: &before,
+                config: &config_lock,
+                committer: &SeedStoreCommitter {
+                    seed_store: &seed_store,
+                },
+                auth: &crate::test_support::super_admin_claims(),
+                replace_identity: false,
+                move_identity: false,
+            },
+        )
+        .await
+        .unwrap();
+        let mut config = config_lock.into_inner();
+        apply_pending_restore(&target, None, BackupEnvironment::Plain, &seed, &mut config)
+            .await
+            .unwrap()
+            .expect("a committed restore is applied");
+
+        let restored = target.keyspace(crate::keyspaces::MEMORY).unwrap();
+        let writer = |key: &'static str| {
+            let ks = restored.clone();
+            async move {
+                app_state::stored_writer(&ks, "ctx", memory::NAMESPACE, key)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(writer("kept").await, Some(Some("did:key:zAgent".into())));
+        assert_eq!(writer("gone").await, Some(Some("did:key:zPerson".into())));
+    }
+
+    fn external_account(id: &str, secret: bool) -> vta_external::model::AccountRecord {
+        let now = crate::clock::now();
+        vta_external::model::AccountRecord {
+            id: id.into(),
+            label: id.into(),
+            context: "ctx".into(),
+            settings: serde_json::json!({ "model": "s3-static-presign" }),
+            state: vta_external::model::AccountState::Active,
+            public_material: None,
+            secret: secret.then(|| vta_external::model::SecretInfo {
+                fingerprint: "zQmBeforeTheBackup".into(),
+                set_at: now,
+                seed_id: 0,
+            }),
+            bindings: Vec::new(),
+            // As after a probe that cleared it: the restore must set it again.
+            provider_setup_required: false,
+            last_probe: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// External-account secrets are not in a backup, so a restored account
+    /// reports its secret unset — no fingerprint — and waits for setup again.
+    #[tokio::test]
+    async fn a_restored_external_account_shows_no_secret_it_does_not_hold() {
+        use vta_external::store;
+
+        let open = || {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&vti_common::config::StoreConfig {
+                data_dir: dir.path().into(),
+            })
+            .unwrap()
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+            (dir, store)
+        };
+        let seed = [0x55u8; 32];
+        let (_sd, source) = open();
+        let accounts = source
+            .keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS)
+            .unwrap();
+        assert!(
+            store::insert_new(&accounts, &external_account("with-secret", true))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store::insert_new(&accounts, &external_account("no-secret", false))
+                .await
+                .unwrap()
+        );
+
+        let mut config: AppConfig = toml::from_str("").unwrap();
+        config.vta_did = Some("did:example:same".into());
+        let seed_store = vta_backup_test_seed(&seed);
+        let envelope = vta_backup::ops::export_backup(
+            &BackupTarget {
+                store: &source,
+                environment: BackupEnvironment::Plain,
+            },
+            &seed_store,
+            &config,
+            &crate::test_support::super_admin_claims(),
+            "restore-glue-password",
+            false,
+        )
+        .await
+        .unwrap();
+        let payload = vta_backup::ops::decrypt_backup(&envelope, "restore-glue-password").unwrap();
+
+        let (td, target) = open();
+        config.config_path = td.path().join("config.toml");
+        let config_lock = tokio::sync::RwLock::new(config);
+        vta_backup::ops::stage_import(
+            payload,
+            vta_backup::ops::StageRequest {
+                target: &BackupTarget {
+                    store: &target,
+                    environment: BackupEnvironment::Plain,
+                },
+                config: &config_lock,
+                committer: &SeedStoreCommitter {
+                    seed_store: &seed_store,
+                },
+                auth: &crate::test_support::super_admin_claims(),
+                replace_identity: false,
+                move_identity: false,
+            },
+        )
+        .await
+        .unwrap();
+        let mut config = config_lock.into_inner();
+        apply_pending_restore(&target, None, BackupEnvironment::Plain, &seed, &mut config)
+            .await
+            .unwrap()
+            .expect("a committed restore is applied");
+
+        let restored = target
+            .keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS)
+            .unwrap();
+        let rec = store::get(&restored, "ctx", "with-secret")
+            .await
+            .unwrap()
+            .expect("the account itself is restored");
+        assert!(rec.secret.is_none());
+        assert!(rec.provider_setup_required);
+        assert!(
+            rec.to_wire(&[]).get("secret").is_none(),
+            "a read shows no fingerprint"
+        );
+        let untouched = store::get(&restored, "ctx", "no-secret")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !untouched.provider_setup_required,
+            "an account with no secret recorded is left as it was"
+        );
+    }
+
+    /// Only a secret that is no longer stored is forgotten.
+    #[tokio::test]
+    async fn an_external_secret_still_stored_is_kept() {
+        use vta_external::store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let st = Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().into(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        let accounts = st.keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS).unwrap();
+        let secrets = st.keyspace(crate::keyspaces::EXTERNAL_SECRETS).unwrap();
+        let rec = external_account("held", true);
+        store::insert_new(&accounts, &rec).await.unwrap();
+        secrets
+            .insert_raw("secret:external:ctx:held", b"wrapped".to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store::forget_secrets_after_restore(&accounts, &secrets)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store::get(&accounts, "ctx", "held").await.unwrap(),
+            Some(rec)
+        );
+    }
+
     #[test]
     fn restore_row_names_match_the_hardened_bootstrap_s() {
         assert_eq!(
             vta_backup::restore::HARDENED_JWT_KEY,
             crate::hardened_bootstrap::HARDENED_JWT_KEY
+        );
+    }
+
+    /// HCP 5.4.2 through a real restore: an entry erased after the backup was
+    /// taken stays erased once that backup is restored, and the carry the
+    /// restore keeps in `bootstrap` is gone afterwards.
+    #[cfg(feature = "hcp")]
+    #[tokio::test]
+    async fn a_restore_does_not_bring_back_an_entry_erased_after_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().into(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        let seed = [0x33u8; 32];
+        let target = BackupTarget {
+            store: &store,
+            environment: BackupEnvironment::Plain,
+        };
+        let entries = store.keyspace(crate::keyspaces::HCP_ENTRIES).unwrap();
+        entries
+            .insert("entry:e-erased", &serde_json::json!({ "held": "before" }))
+            .await
+            .unwrap();
+        entries
+            .insert("entry:e-kept", &serde_json::json!({ "held": "before" }))
+            .await
+            .unwrap();
+
+        // The backup holds both entries and no marker.
+        let mut config: AppConfig = toml::from_str("").unwrap();
+        config.vta_did = Some("did:example:same".into());
+        let seed_store = vta_backup_test_seed(&seed);
+        let envelope = vta_backup::ops::export_backup(
+            &target,
+            &seed_store,
+            &config,
+            &crate::test_support::super_admin_claims(),
+            "restore-glue-password",
+            false,
+        )
+        .await
+        .unwrap();
+        let payload = vta_backup::ops::decrypt_backup(&envelope, "restore-glue-password").unwrap();
+
+        // After the backup: a hard delete leaves no row and its marker.
+        entries.remove("entry:e-erased").await.unwrap();
+        entries
+            .insert("erased:e-erased", &crate::clock::now())
+            .await
+            .unwrap();
+
+        config.config_path = dir.path().join("config.toml");
+        let config_lock = tokio::sync::RwLock::new(config);
+        vta_backup::ops::stage_import(
+            payload,
+            vta_backup::ops::StageRequest {
+                target: &target,
+                config: &config_lock,
+                committer: &SeedStoreCommitter {
+                    seed_store: &seed_store,
+                },
+                auth: &crate::test_support::super_admin_claims(),
+                replace_identity: false,
+                move_identity: false,
+            },
+        )
+        .await
+        .unwrap();
+        let mut config = config_lock.into_inner();
+        apply_pending_restore(&store, None, BackupEnvironment::Plain, &seed, &mut config)
+            .await
+            .unwrap()
+            .expect("a committed restore is applied");
+
+        assert!(
+            entries.get_raw("entry:e-erased").await.unwrap().is_none(),
+            "the backup's copy of the erased entry was dropped again"
+        );
+        assert!(entries.get_raw("erased:e-erased").await.unwrap().is_some());
+        assert!(
+            entries.get_raw("entry:e-kept").await.unwrap().is_some(),
+            "an entry nobody erased is restored as it was"
+        );
+        assert!(
+            target
+                .bootstrap()
+                .unwrap()
+                .get_raw("hcp:erased-carry")
+                .await
+                .unwrap()
+                .is_none(),
+            "the carry goes with the finished restore"
         );
     }
 }

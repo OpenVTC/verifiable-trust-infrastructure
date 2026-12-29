@@ -149,7 +149,10 @@ pub const RELAYS_ONWARD: &[&str] = &[
     trust_tasks::TASK_WEBVH_DIDS_DELETE_1_0,
     trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0,
     trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
+    trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4,
     trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
+    trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5,
+    trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
     trust_tasks::TASK_WEBVH_DIDS_REGISTER_WITH_SERVER_1_0,
     // Agent names live on the hosting server, so every verb is a round trip —
     // including the two reads.
@@ -172,14 +175,21 @@ pub const RELAYS_ONWARD: &[&str] = &[
     // Admission advances the room's epoch at its host (and may first ask it which
     // epoch it is at).
     trust_tasks::TASK_ROOMS_OWNER_GROUP_ADD_0_3,
+    trust_tasks::TASK_ROOMS_OWNER_GROUP_ADD_0_4,
     // So does removal — on an attributed room after delivering the room's revocation list
     // there.
     trust_tasks::TASK_ROOMS_OWNER_GROUP_REMOVE_0_4,
+    trust_tasks::TASK_ROOMS_OWNER_GROUP_REMOVE_0_5,
     // Withdrawal delivers the room's list to every host serving it (and first asks them
     // for a later one).
     trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_1,
+    trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2,
+    // Retirement signs a final list, delivers it to up to eight hosts, and signs and
+    // publishes the identifier's deactivation.
+    trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1,
     // And renewal.
     trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_2,
+    trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_3,
     trust_tasks::TASK_ROOMS_KEYS_BACKFILL_0_2,
     trust_tasks::TASK_ROOMS_KEYS_READ_0_1,
     // Up to 32 host requests, each with its checks, and a repair.
@@ -188,10 +198,13 @@ pub const RELAYS_ONWARD: &[&str] = &[
     trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_4,
     trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_5,
     trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_6,
+    trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_7,
     // The profile walk fetches one location per epoch down to where it finds one, and a
     // write lists, seals and puts — each a call to the room's host.
     trust_tasks::TASK_ROOMS_KEYS_PROFILE_READ_0_1,
+    trust_tasks::TASK_ROOMS_KEYS_PROFILE_READ_0_2,
     trust_tasks::TASK_ROOMS_KEYS_PROFILE_WRITE_0_1,
+    trust_tasks::TASK_ROOMS_KEYS_PROFILE_WRITE_0_2,
     // ── Vault ───────────────────────────────────────────────────────────
     // A `password` entry logs in to the third-party site and waits on it. The
     // `did-self-issued` driver mints locally, but the URI cannot say which.
@@ -206,6 +219,8 @@ pub const RELAYS_ONWARD: &[&str] = &[
     // A template naming a `WEBVH_SERVER` mints through the very same
     // server-managed path as `dids/create`.
     trust_tasks::TASK_PROVISION_INTEGRATION_0_3,
+    trust_tasks::TASK_PROVISION_INTEGRATION_0_4,
+    trust_tasks::TASK_PROVISION_INTEGRATION_0_5,
 ];
 
 /// Whether the VTA may answer `type_uri` by waiting on a third party.

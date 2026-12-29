@@ -2,6 +2,24 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.8.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vtn-v0.7.0...vti-specs-vtn-v0.8.0) — 2026-12-18
+
+
+## [0.7.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vtn-v0.6.3...vti-specs-vtn-v0.7.0) — 2026-12-17
+
+
+## [0.6.3](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vtn-v0.6.2...vti-specs-vtn-v0.6.3) — 2026-12-16
+
+
+## [0.6.2](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vtn-v0.6.1...vti-specs-vtn-v0.6.2) — 2026-12-13
+
+
+## [0.6.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vtn-v0.6.0...vti-specs-vtn-v0.6.1) — 2026-12-08
+
+
+## [0.6.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vtn-v0.5.0...vti-specs-vtn-v0.6.0) — 2026-12-01
+
+
 ## [0.5.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vtn-v0.4.1...vti-specs-vtn-v0.5.0) — 2026-11-28
 
 

@@ -13,8 +13,6 @@
 //! already validated at submit time so the only failure modes
 //! here are auth + duplicate-membership. Reject flips the status and
 //! records the operator's reason.
-
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tracing::{info, warn};
@@ -280,7 +278,7 @@ async fn reject_pending(
     req.decision = Some(JoinDecision {
         code: ADMIN_REJECT_CODE.to_string(),
         reason: (!reason.is_empty()).then(|| reason.clone()),
-        decided_at: Utc::now(),
+        decided_at: vti_rooms::clock::now(),
     });
     store_join_request(&state.join_requests_ks, &req).await?;
 

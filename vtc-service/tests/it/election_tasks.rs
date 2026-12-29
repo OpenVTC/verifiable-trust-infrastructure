@@ -13,9 +13,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use vtc_service::acl::VtcRole;
 use vtc_service::elections::link::{BallotBoxChannel, BoxAnswer, LinkError};
@@ -53,7 +54,7 @@ const CANCEL_ERR_NOT_OPEN: &str = el::cancel::v0_1::error_codes::NOT_OPEN.code;
 const CANCEL_ERR_BALLOT_BOX_UNAVAILABLE: &str =
     el::cancel::v0_1::error_codes::BALLOT_BOX_UNAVAILABLE.code;
 const CANCEL_ERR_BALLOT_BOX_REFUSED: &str = el::cancel::v0_1::error_codes::BALLOT_BOX_REFUSED.code;
-const SHOW_ERR_ELECTION_UNKNOWN: &str = el::show::v0_6::error_codes::ELECTION_UNKNOWN.code;
+const SHOW_ERR_ELECTION_UNKNOWN: &str = el::show::v0_7::error_codes::ELECTION_UNKNOWN.code;
 const ISSUE_ERR_ELECTION_UNKNOWN: &str =
     el::tickets::issue::v0_3::error_codes::ELECTION_UNKNOWN.code;
 const ISSUE_ERR_NOT_OPEN: &str = el::tickets::issue::v0_3::error_codes::NOT_OPEN.code;
@@ -99,13 +100,13 @@ fn ballot_box_accepted_ids() -> (
     (dir, store, ks)
 }
 
-/// The current version of each `vtc/elections/*` task: create at 0.5 and show at 0.6 (the
-/// voting/_shared/0.4 manifest), list at 0.5, tickets/issue at 0.3, the rest at 0.1.
+/// The current version of each `vtc/elections/*` task: create at 0.5 and show at 0.7 (the
+/// voting/_shared/0.4 manifest), list at 0.6, tickets/issue at 0.3, the rest at 0.1.
 fn uri(task: &str) -> String {
     let version = match task {
         "create" => "0.5",
-        "show" => "0.6",
-        "list" => "0.5",
+        "show" => "0.7",
+        "list" => "0.6",
         "tickets/issue" => "0.3",
         _ => "0.1",
     };
@@ -151,6 +152,12 @@ struct InProcessBox {
     register_0_2_only: AtomicBool,
     /// The `voting/election/register` versions the community sent, in order.
     registered_at: Mutex<Vec<String>>,
+    /// Act on `voting/election/close` and `voting/election/cancel`, and lose the answer.
+    lose_end_answer: AtomicBool,
+    /// Hold every `voting/election/close` that arrives until this is notified.
+    hold_close: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// How many `voting/election/close` requests arrived.
+    closes: AtomicI64,
 }
 
 impl InProcessBox {
@@ -164,11 +171,14 @@ impl InProcessBox {
             signer: Mutex::new(None),
             register_0_2_only: AtomicBool::new(false),
             registered_at: Mutex::new(Vec::new()),
+            lose_end_answer: AtomicBool::new(false),
+            hold_close: Mutex::new(None),
+            closes: AtomicI64::new(0),
         })
     }
 
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now() + Duration::seconds(self.ahead.load(Ordering::SeqCst))
+    fn now(&self) -> SystemTime {
+        clock::add_secs(SystemTime::now(), self.ahead.load(Ordering::SeqCst))
     }
 
     fn set_tamper(&self, t: Tamper) {
@@ -189,7 +199,7 @@ impl InProcessBox {
     }
 
     /// Every entry, tampered as set, and the root over them.
-    fn entries(&self, bb: &mut BallotBox, sel: &Value, now: DateTime<Utc>) -> Vec<Value> {
+    fn entries(&self, bb: &mut BallotBox, sel: &Value, now: SystemTime) -> Vec<Value> {
         let mut read = sel.clone();
         read["from"] = json!(0);
         read["limit"] = json!(1000);
@@ -262,6 +272,13 @@ impl BallotBoxChannel for InProcessBox {
                 });
             }
         }
+        if slug == "voting/election/close" {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            let hold = self.hold_close.lock().unwrap().clone();
+            if let Some(hold) = hold {
+                hold.notified().await;
+            }
+        }
         if self.refuse.load(Ordering::SeqCst) {
             return Ok(BoxAnswer::Refused {
                 code: format!("{slug}:refused"),
@@ -283,7 +300,7 @@ impl BallotBoxChannel for InProcessBox {
                 "type": type_uri,
                 "issuer": signer,
                 "recipient": BOX,
-                "issuedAt": stamp(Utc::now()),
+                "issuedAt": stamp(SystemTime::now()),
                 "payload": payload,
             });
             key.sign_operational_doc(&mut doc).await.unwrap();
@@ -309,6 +326,16 @@ impl BallotBoxChannel for InProcessBox {
                 bb.trustees_authorize(signer, authorization.as_ref().unwrap(), now)
             }
             "voting/election/close" => bb.close(signer, payload, now),
+            "voting/election/show" => bb.show_at(
+                match version {
+                    "0.2" => ElectionVersion::V0_2,
+                    "0.3" => ElectionVersion::V0_3,
+                    _ => ElectionVersion::V0_4,
+                },
+                Caller::Did(signer),
+                payload,
+                now,
+            ),
             "voting/election/cancel" => bb.cancel(signer, payload, now),
             "voting/board/head" => bb
                 .board_head(Caller::Did(signer), payload, now)
@@ -337,6 +364,11 @@ impl BallotBoxChannel for InProcessBox {
             }),
             other => panic!("the community sent {other}"),
         };
+        if matches!(slug, "voting/election/close" | "voting/election/cancel")
+            && self.lose_end_answer.load(Ordering::SeqCst)
+        {
+            return Err(LinkError::Unavailable("no reply".into()));
+        }
         Ok(match out {
             Ok(p) => BoxAnswer::Success {
                 document: json!({ "type": format!("{type_uri}#response"), "payload": p }),
@@ -401,13 +433,13 @@ async fn keyed_community(bx: Arc<InProcessBox>) -> (TestVtc, String) {
     (tv, p.did)
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// A manifest whose ticket issuance is open now and voting open for an hour.
 fn manifest(id: &str, binding: bool) -> Value {
-    let now = Utc::now();
+    let now = SystemTime::now();
     json!({
         "electionId": id,
         "community": TEST_VTC_DID,
@@ -419,9 +451,9 @@ fn manifest(id: &str, binding: bool) -> Value {
         }],
         "secrecy": "open",
         "roll": { "rule": "members" },
-        "registrationOpensAt": stamp(now - Duration::hours(1)),
-        "votingOpensAt": stamp(now - Duration::minutes(1)),
-        "votingClosesAt": stamp(now + Duration::hours(1)),
+        "registrationOpensAt": stamp(now - clock::hours(1)),
+        "votingOpensAt": stamp(now - clock::minutes(1)),
+        "votingClosesAt": stamp(now + clock::hours(1)),
         "revote": "replace",
         "board": { "visibility": "public", "auditors": [AUDITOR] },
         "ballotBox": BOX,
@@ -489,8 +521,8 @@ fn ask(b: &Ballot, voter: &Voter, label: &str) -> (Value, vti_voting::voter::Tic
             "manifestDigest": b.digest,
             "request": {
                 "label": label,
-                "id": vti_voting::scheme::point_text(voter.id()).unwrap(),
-                "request": serde_json::to_value(&request).unwrap(),
+                "id": vti_voting::scheme::point_text(&voter.id(&b.params).unwrap()).unwrap(),
+                "request": vti_vetting_pcs::issuer::request_value(&request).unwrap(),
             }
         }),
         blinding,
@@ -507,7 +539,7 @@ async fn take_ticket(tv: &TestVtc, party: &Party, b: &Ballot) -> (Voter, Ticket)
     let pre =
         vti_vetting_pcs::scheme::dec(payload(&issued)["preCredential"].as_str().unwrap()).unwrap();
     let ticket = voter
-        .accept_ticket(&b.params, &b.election, &pre, &blinding)
+        .accept_ticket(&b.params, &b.election, &pre, blinding)
         .expect("the pre-credential unblinds into a ticket");
     (voter, ticket)
 }
@@ -578,7 +610,7 @@ async fn an_election_is_created_registered_shown_and_a_member_takes_a_ticket_bli
             &b.params,
             &b.election,
             &vti_vetting_pcs::scheme::dec(&pre).unwrap(),
-            &blinding,
+            blinding,
         )
         .expect("the pre-credential unblinds into a ticket");
 
@@ -725,8 +757,8 @@ async fn a_creation_is_refused_for_each_rule_it_breaks() {
     );
 
     let mut past = manifest("past", false);
-    past["votingClosesAt"] = json!(stamp(Utc::now() - Duration::seconds(1)));
-    past["votingOpensAt"] = json!(stamp(Utc::now() - Duration::seconds(2)));
+    past["votingClosesAt"] = json!(stamp(SystemTime::now() - clock::seconds(1)));
+    past["votingOpensAt"] = json!(stamp(SystemTime::now() - clock::seconds(2)));
     let (_, doc) = create(&tv, &chair, past).await;
     assert_eq!(tt_error_code(&doc), CREATE_ERR_INVALID_MANIFEST, "{doc}");
     assert!(payload(&doc)["details"]["reason"].is_string(), "{doc}");
@@ -860,10 +892,10 @@ async fn a_restore_closes_ticket_issuance_on_an_election_that_was_issuing() {
     let (status, doc) = create(&tv, &chair, manifest("agm", false)).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
     let mut later = manifest("later", false);
-    let now = Utc::now();
-    later["registrationOpensAt"] = json!(stamp(now + Duration::days(1)));
-    later["votingOpensAt"] = json!(stamp(now + Duration::days(2)));
-    later["votingClosesAt"] = json!(stamp(now + Duration::days(3)));
+    let now = SystemTime::now();
+    later["registrationOpensAt"] = json!(stamp(now + clock::days(1)));
+    later["votingOpensAt"] = json!(stamp(now + clock::days(2)));
+    later["votingClosesAt"] = json!(stamp(now + clock::days(3)));
     let (status, doc) = create(&tv, &chair, later).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
 
@@ -923,7 +955,7 @@ async fn close_and_cancel_are_refused_for_each_rule_they_break() {
 
     // Not yet voting.
     let mut later = manifest("later", false);
-    later["votingOpensAt"] = json!(stamp(Utc::now() + Duration::minutes(30)));
+    later["votingOpensAt"] = json!(stamp(SystemTime::now() + clock::minutes(30)));
     create(&tv, &chair, later).await;
     let (_, doc) = call(&tv, &chair, &uri("close"), close("later")).await;
     assert_eq!(tt_error_code(&doc), CLOSE_ERR_NOT_OPEN, "{doc}");
@@ -955,6 +987,243 @@ async fn close_and_cancel_are_refused_for_each_rule_they_break() {
     assert_eq!(status, StatusCode::OK, "{doc}");
     let (_, doc) = call(&tv, &chair, &uri("cancel"), close("agm")).await;
     assert_eq!(tt_error_code(&doc), CANCEL_ERR_NOT_OPEN, "{doc}");
+}
+
+/// A community with one election open for voting, its chair and a member, and that member's view
+/// of the election.
+async fn voting_open(bx: &Arc<InProcessBox>) -> (TestVtc, Party, Party, Ballot) {
+    let tv = community(bx.clone()).await;
+    let chair = admin(&tv).await;
+    let (status, doc) = create(&tv, &chair, manifest("agm", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let bob = member(&tv).await;
+    let b = read_election(&tv, &bob, "agm").await;
+    (tv, chair, bob, b)
+}
+
+async fn close_agm(tv: &TestVtc, chair: &Party) -> (StatusCode, Value) {
+    call(tv, chair, &uri("close"), json!({ "electionId": "agm" })).await
+}
+
+/// `party` asks for a ticket and is told the election is not open.
+async fn refused_a_ticket(tv: &TestVtc, party: &Party, b: &Ballot) {
+    let voter = Voter::generate(&b.params, &mut vti_voting::rand::rngs::OsRng).unwrap();
+    let (body, _) = ask(b, &voter, "voter/agm");
+    let (_, doc) = call(tv, party, &uri("tickets/issue"), body).await;
+    assert_eq!(tt_error_code(&doc), ISSUE_ERR_NOT_OPEN, "{doc}");
+}
+
+/// VTI-VOT-024, close item 4: the ballot box closed and its answer was lost. Nobody is given a
+/// ticket they could never use, whether or not the box can be reached; the state is on the
+/// record, so the sweeper finds the close out by itself, a restart later or not.
+#[tokio::test]
+async fn a_close_whose_answer_was_lost_is_found_out_by_the_sweeper() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    bx.lose_end_answer.store(true, Ordering::SeqCst);
+    let (_, doc) = close_agm(&tv, &chair).await;
+    assert_eq!(
+        tt_error_code(&doc),
+        CLOSE_ERR_BALLOT_BOX_UNAVAILABLE,
+        "{doc}"
+    );
+    refused_a_ticket(&tv, &bob, &b).await;
+
+    // Unreachable: nothing is concluded, however long it lasts.
+    bx.up.store(false, Ordering::SeqCst);
+    let now = SystemTime::now();
+    sweep(&tv, now + clock::minutes(5)).await;
+    sweep(&tv, now + clock::minutes(40)).await;
+    refused_a_ticket(&tv, &bob, &b).await;
+    assert!(record(&tv, "agm").await.close_in_flight);
+
+    // Reachable again: the close is recorded, with the final head, and not sent a second time.
+    bx.up.store(true, Ordering::SeqCst);
+    sweep(&tv, now + clock::minutes(41)).await;
+    let rec = record(&tv, "agm").await;
+    assert_eq!(
+        rec.standing,
+        vtc_service::elections::store::Standing::Closed
+    );
+    assert!(!rec.close_in_flight && rec.final_checkpoint);
+    assert_eq!(bx.closes.load(Ordering::SeqCst), 1);
+    refused_a_ticket(&tv, &bob, &b).await;
+}
+
+/// The administrator asks again after a lost answer: the ballot box refuses the repeat
+/// `notOpen`, and the community reads that it had closed and answers as the first would have.
+#[tokio::test]
+async fn a_repeated_close_after_a_lost_answer_records_the_close() {
+    let bx = InProcessBox::new();
+    let (tv, chair, _, _) = voting_open(&bx).await;
+    bx.lose_end_answer.store(true, Ordering::SeqCst);
+    close_agm(&tv, &chair).await;
+    bx.lose_end_answer.store(false, Ordering::SeqCst);
+    let (status, doc) = close_agm(&tv, &chair).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let rec = record(&tv, "agm").await;
+    assert_eq!(
+        rec.standing,
+        vtc_service::elections::store::Standing::Closed
+    );
+    assert!(rec.final_checkpoint);
+}
+
+/// The close never reached the ballot box. Issuing resumes, but only once the box says voting is
+/// open and the close sent to it is too old for it to accept any more.
+#[tokio::test]
+async fn issuing_resumes_once_an_unanswered_close_can_no_longer_take_effect() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    bx.up.store(false, Ordering::SeqCst);
+    close_agm(&tv, &chair).await;
+    bx.up.store(true, Ordering::SeqCst);
+    let now = SystemTime::now();
+    sweep(&tv, now + clock::minutes(5)).await;
+    refused_a_ticket(&tv, &bob, &b).await;
+    sweep(&tv, now + clock::minutes(15)).await;
+    assert!(!record(&tv, "agm").await.close_in_flight);
+    take_ticket(&tv, &bob, &b).await;
+}
+
+/// The community cancelled after a close that was never answered, and lost that answer too: what
+/// the sweeper finds is the cancellation, never a close.
+#[tokio::test]
+async fn a_cancellation_found_while_a_close_is_unanswered_is_recorded_as_one() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    bx.up.store(false, Ordering::SeqCst);
+    close_agm(&tv, &chair).await;
+    bx.up.store(true, Ordering::SeqCst);
+    bx.lose_end_answer.store(true, Ordering::SeqCst);
+    let body = json!({ "electionId": "agm", "reason": "test" });
+    let (_, doc) = call(&tv, &chair, &uri("cancel"), body).await;
+    assert_eq!(
+        tt_error_code(&doc),
+        CANCEL_ERR_BALLOT_BOX_UNAVAILABLE,
+        "{doc}"
+    );
+    sweep(&tv, SystemTime::now() + clock::minutes(5)).await;
+    assert_eq!(
+        record(&tv, "agm").await.standing,
+        vtc_service::elections::store::Standing::Cancelled
+    );
+    refused_a_ticket(&tv, &bob, &b).await;
+}
+
+/// The ballot box refused the close and says voting is open: issuing resumes at once. While it
+/// cannot be asked, it does not.
+#[tokio::test]
+async fn a_refused_close_resumes_issuing_only_when_voting_is_known_open() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    // Refuses everything, the read of its state too.
+    bx.refuse.store(true, Ordering::SeqCst);
+    let (_, doc) = close_agm(&tv, &chair).await;
+    assert_eq!(tt_error_code(&doc), CLOSE_ERR_BALLOT_BOX_REFUSED, "{doc}");
+    refused_a_ticket(&tv, &bob, &b).await;
+    bx.refuse.store(false, Ordering::SeqCst);
+    sweep(&tv, SystemTime::now() + clock::minutes(15)).await;
+    take_ticket(&tv, &bob, &b).await;
+}
+
+/// A close to a box this community no longer trusts is never sent, so it stops nothing.
+#[tokio::test]
+async fn a_close_that_was_never_sent_does_not_stop_issuing() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    tv.state.config.write().await.voting = VotingConfig::default();
+    let (_, doc) = close_agm(&tv, &chair).await;
+    assert_eq!(
+        tt_error_code(&doc),
+        CLOSE_ERR_BALLOT_BOX_UNAVAILABLE,
+        "{doc}"
+    );
+    assert_eq!(bx.closes.load(Ordering::SeqCst), 0);
+    take_ticket(&tv, &bob, &b).await;
+}
+
+/// Close item 4: a close waits for a ticket being issued, so none is recorded once it is sent;
+/// and it does not hold issuing up while the ballot box answers — a request is refused at once.
+#[tokio::test]
+async fn no_ticket_is_issued_during_a_close_and_none_waits_for_the_ballot_box() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *bx.hold_close.lock().unwrap() = Some(hold.clone());
+    // The critical section a ticket is issued in, taken as a rotation takes it.
+    let issuing = tv
+        .state
+        .elections
+        .carry_tickets("did:key:zNobody", "did:key:zNobodyElse")
+        .await
+        .unwrap();
+    let short = std::time::Duration::from_millis(300);
+    let closing = close_agm(&tv, &chair);
+    tokio::pin!(closing);
+    assert!(tokio::time::timeout(short, &mut closing).await.is_err());
+    assert_eq!(
+        bx.closes.load(Ordering::SeqCst),
+        0,
+        "sent while a ticket was being issued"
+    );
+    drop(issuing);
+    for _ in 0..40 {
+        assert!(tokio::time::timeout(short, &mut closing).await.is_err());
+        if bx.closes.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+    }
+    assert_eq!(bx.closes.load(Ordering::SeqCst), 1);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        refused_a_ticket(&tv, &bob, &b),
+    )
+    .await
+    .expect("answered while the ballot box is still closing");
+    hold.notify_one();
+    let (status, doc) = closing.await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+}
+
+/// The count of tickets issued comes from the tickets: one whose count never reached the
+/// election's record is counted, and one a rotation copied to a new DID is counted once — for
+/// the manager who reads it and for certification (VTI-VOT-072).
+#[tokio::test]
+async fn vti_vot_072_every_ticket_issued_is_counted_once() {
+    let bx = InProcessBox::new();
+    let (tv, chair, bob, b) = voting_open(&bx).await;
+    let (voter, ticket) = take_ticket(&tv, &bob, &b).await;
+    bx.cast(cast_for(&b, &voter, &ticket, "alice"), "agm");
+    // As a failure between the ticket's write and the count's leaves it.
+    backdate(&tv, "agm", |r| r.tickets_issued = 0).await;
+    let count = async || {
+        payload(
+            &call(&tv, &chair, &uri("show"), json!({ "electionId": "agm" }))
+                .await
+                .1,
+        )["ticketsIssued"]
+            .clone()
+    };
+    assert_eq!(count().await, 1);
+    drop(
+        tv.state
+            .elections
+            .carry_tickets(&bob.did, "did:key:zBobsNewDid")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(count().await, 1);
+
+    bx.ahead.store(2 * 3600, Ordering::SeqCst);
+    let (status, doc) = call(
+        &tv,
+        &chair,
+        &uri("certify"),
+        json!({ "electionId": "agm", "auditAttestations": [] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
 }
 
 #[tokio::test]
@@ -990,10 +1259,277 @@ async fn an_unanswered_registration_is_delivered_again_until_the_ballot_box_answ
 
     // The sweeper is the one retry owner; once the ballot box answers, it is registered.
     bx.up.store(true, Ordering::SeqCst);
-    vtc_service::elections::sweeper::pass(&tv.state, Utc::now() + Duration::hours(2))
+    vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now() + clock::hours(2))
         .await
         .unwrap();
     let (_, shown) = call(&tv, &chair, &uri("show"), json!({ "electionId": "later" })).await;
+    assert_eq!(payload(&shown)["state"], "voting", "{shown}");
+}
+
+// ─── the ballot box's health ─────────────────────────────────────────────
+
+const ACTIONS_LIST: &str = "https://trusttasks.org/spec/vtc/admin/actions/list/0.3";
+const KIND_BALLOT_BOX_REVIEW: &str = "elections.ballotBox.review";
+
+/// The ballot-box reviews in `view` of `who`'s action list.
+async fn box_items(tv: &TestVtc, who: &Party, view: &str) -> Vec<Value> {
+    let (_, r) = call(tv, who, ACTIONS_LIST, json!({ "view": view })).await;
+    r["payload"]["actions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{r}"))
+        .iter()
+        .filter(|a| a["kind"] == KIND_BALLOT_BOX_REVIEW)
+        .cloned()
+        .collect()
+}
+
+async fn record(tv: &TestVtc, id: &str) -> vtc_service::elections::store::ElectionRecord {
+    vtc_service::elections::store::get(tv.state.elections.ks(), id)
+        .await
+        .unwrap()
+        .expect("the election's record")
+}
+
+/// Rewrite the record, as time passing would: the action list reads the wall clock.
+async fn backdate(
+    tv: &TestVtc,
+    id: &str,
+    change: impl FnOnce(&mut vtc_service::elections::store::ElectionRecord),
+) {
+    vtc_service::elections::store::update(tv.state.elections.ks(), id, change)
+        .await
+        .unwrap()
+        .expect("the election's record");
+}
+
+/// The ballot box loses every election it held, as one whose journal was lost does.
+fn lose_journal(bx: &InProcessBox) -> BallotBox {
+    std::mem::replace(&mut *bx.bb.lock().unwrap(), BallotBox::new(BOX))
+}
+
+async fn sweep(tv: &TestVtc, at: SystemTime) {
+    vtc_service::elections::sweeper::pass(&tv.state, at)
+        .await
+        .unwrap();
+    vtc_service::admin_actions::sweep_once(&tv.state)
+        .await
+        .unwrap();
+}
+
+async fn action_id(item: &Value) -> String {
+    item["actionId"].as_str().expect("an action id").to_string()
+}
+
+#[tokio::test]
+async fn a_ballot_box_that_lost_an_election_before_voting_opens_is_sent_it_again() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let chair = admin(&tv).await;
+    let now = SystemTime::now();
+    let mut m = manifest("later-vote", false);
+    m["votingOpensAt"] = json!(stamp(now + clock::hours(2)));
+    m["votingClosesAt"] = json!(stamp(now + clock::hours(3)));
+    let (status, doc) = create(&tv, &chair, m).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(
+        record(&tv, "later-vote").await.standing,
+        vtc_service::elections::store::Standing::Registered
+    );
+
+    // No head is read before voting opens: a probe finds the loss, and since nothing can have
+    // been cast or kept, the registration is delivered again.
+    lose_journal(&bx);
+    sweep(&tv, now).await;
+    assert_eq!(
+        record(&tv, "later-vote").await.standing,
+        vtc_service::elections::store::Standing::PendingRegistration
+    );
+    sweep(&tv, now).await;
+    let rec = record(&tv, "later-vote").await;
+    assert_eq!(
+        rec.standing,
+        vtc_service::elections::store::Standing::Registered
+    );
+    assert!(rec.box_contact.unwrap().unknown_since.is_none());
+    bx.bb
+        .lock()
+        .unwrap()
+        .board_head(
+            Caller::Did(TEST_VTC_DID),
+            &json!({ "community": TEST_VTC_DID, "electionId": "later-vote" }),
+            SystemTime::now(),
+        )
+        .expect("the ballot box holds the election again");
+    assert!(box_items(&tv, &chair, "waitingForMe").await.is_empty());
+}
+
+#[tokio::test]
+async fn vti_vot_051_a_lost_election_with_a_head_kept_is_left_to_an_administrator() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let chair = admin(&tv).await;
+    let (status, doc) = create(&tv, &chair, manifest("kept-head", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let now = SystemTime::now();
+    sweep(&tv, now).await;
+    assert_eq!(record(&tv, "kept-head").await.checkpoints.len(), 1);
+
+    // A head was kept: a new board would not be the board voters cast on, so the community
+    // does not register it again — an administrator is asked.
+    let held = lose_journal(&bx);
+    sweep(&tv, now + clock::hours(7)).await;
+    let rec = record(&tv, "kept-head").await;
+    assert_eq!(
+        rec.standing,
+        vtc_service::elections::store::Standing::Registered
+    );
+    assert!(rec.box_contact.unwrap().unknown_since.is_some());
+    let items = box_items(&tv, &chair, "waitingForMe").await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    let id = action_id(&items[0]).await;
+
+    // Asking again while the box still holds nothing leaves the item open.
+    crate::common::second_party::decide(&tv, &chair, &id, "approve").await;
+    assert_eq!(box_items(&tv, &chair, "waitingForMe").await.len(), 1);
+    sweep(&tv, now + clock::hours(7)).await;
+    assert_eq!(
+        box_items(&tv, &chair, "waitingForMe").await.len(),
+        1,
+        "one item for the one loss"
+    );
+
+    // Its journal restored, the box answers again and the item is done.
+    *bx.bb.lock().unwrap() = held;
+    let (status, decided) = crate::common::second_party::decide(&tv, &chair, &id, "approve").await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert!(box_items(&tv, &chair, "waitingForMe").await.is_empty());
+    assert!(
+        record(&tv, "kept-head")
+            .await
+            .box_contact
+            .unwrap()
+            .unknown_since
+            .is_none()
+    );
+}
+
+/// `quiet-box` as `who` reads it with `task`.
+async fn shown(tv: &TestVtc, who: &Party, task: &str) -> Value {
+    let (status, doc) = call(tv, who, task, json!({ "electionId": "quiet-box" })).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    payload(&doc).clone()
+}
+
+#[tokio::test]
+async fn a_ballot_box_unanswering_for_a_day_is_shown_to_an_administrator_until_it_answers() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let chair = admin(&tv).await;
+    let (status, doc) = create(&tv, &chair, manifest("quiet-box", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let now = SystemTime::now();
+    sweep(&tv, now).await;
+
+    bx.up.store(false, Ordering::SeqCst);
+    sweep(&tv, now + clock::hours(7)).await;
+    let contact = record(&tv, "quiet-box").await.box_contact.unwrap();
+    assert!(contact.failing_since.is_some() && contact.failures >= 1);
+    // Not yet a day: nobody is asked.
+    assert!(box_items(&tv, &chair, "waitingForMe").await.is_empty());
+
+    backdate(&tv, "quiet-box", |r| {
+        let c = r.box_contact.as_mut().unwrap();
+        c.failing_since = Some(SystemTime::now() - clock::hours(25));
+    })
+    .await;
+    sweep(&tv, now + clock::hours(7)).await;
+    let items = box_items(&tv, &chair, "waitingForMe").await;
+    assert_eq!(items.len(), 1, "{items:?}");
+
+    // show/0.7 and list/0.6 say so to a manager (items 9 – 10; list item 7), and to nobody else.
+    let box_view = shown(&tv, &chair, &uri("show")).await["ballotBox"].clone();
+    assert_eq!(box_view["attention"]["reason"], "unreachable", "{box_view}");
+    assert!(box_view["failures"].as_u64().unwrap() >= 1);
+    assert!(box_view.get("failingSince").is_some() && box_view.get("lastAnsweredAt").is_some());
+    let (_, listed) = call(&tv, &chair, &uri("list"), json!({})).await;
+    assert_eq!(
+        payload(&listed)["elections"][0]["ballotBoxAttention"],
+        "unreachable"
+    );
+    // show/0.6 and list/0.5 carry neither, even to a manager.
+    let old = shown(&tv, &chair, &format!("{SPEC}vtc/elections/show/0.6")).await;
+    assert!(old.get("ballotBox").is_none(), "{old}");
+    let (_, listed) = call(
+        &tv,
+        &chair,
+        &format!("{SPEC}vtc/elections/list/0.5"),
+        json!({}),
+    )
+    .await;
+    assert!(
+        payload(&listed)["elections"][0]
+            .get("ballotBoxAttention")
+            .is_none()
+    );
+    // A member never sees it.
+    let voter = member(&tv).await;
+    let theirs = shown(&tv, &voter, &uri("show")).await;
+    assert!(theirs.get("ballotBox").is_none() && theirs.get("ticketsIssued").is_none());
+    let (_, listed) = call(&tv, &voter, &uri("list"), json!({})).await;
+    assert!(
+        payload(&listed)["elections"][0]
+            .get("ballotBoxAttention")
+            .is_none()
+    );
+
+    // The box answers again: the item closes by itself.
+    bx.up.store(true, Ordering::SeqCst);
+    sweep(&tv, now + clock::hours(7)).await;
+    assert!(box_items(&tv, &chair, "waitingForMe").await.is_empty());
+    let box_view = shown(&tv, &chair, &uri("show")).await["ballotBox"].clone();
+    assert!(box_view.get("attention").is_none() && box_view.get("failingSince").is_none());
+    assert!(
+        record(&tv, "quiet-box")
+            .await
+            .box_contact
+            .unwrap()
+            .failing_since
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_registration_unanswered_for_a_day_is_delivered_when_an_administrator_asks() {
+    let bx = InProcessBox::new();
+    bx.up.store(false, Ordering::SeqCst);
+    let tv = community(bx.clone()).await;
+    let chair = admin(&tv).await;
+    let (status, doc) = create(&tv, &chair, manifest("never-heard", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(payload(&doc)["state"], "pendingRegistration");
+
+    backdate(&tv, "never-heard", |r| {
+        r.created_at = SystemTime::now() - clock::hours(25);
+    })
+    .await;
+    vtc_service::admin_actions::sweep_once(&tv.state)
+        .await
+        .unwrap();
+    let items = box_items(&tv, &chair, "waitingForMe").await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    let id = action_id(&items[0]).await;
+
+    bx.up.store(true, Ordering::SeqCst);
+    let (status, decided) = crate::common::second_party::decide(&tv, &chair, &id, "approve").await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert!(box_items(&tv, &chair, "waitingForMe").await.is_empty());
+    let (_, shown) = call(
+        &tv,
+        &chair,
+        &uri("show"),
+        json!({ "electionId": "never-heard" }),
+    )
+    .await;
     assert_eq!(payload(&shown)["state"], "voting", "{shown}");
 }
 
@@ -1098,13 +1634,13 @@ async fn a_board_with_more_ballots_than_tickets_is_not_certified() {
     let pre = reg
         .issue_ticket(
             &b.election,
-            ghost.id(),
+            &ghost.id(&b.params).unwrap(),
             &req,
             &mut vti_voting::rand::rngs::OsRng,
         )
         .unwrap();
     let ghost_ticket = ghost
-        .accept_ticket(&b.params, &b.election, &pre, &st)
+        .accept_ticket(&b.params, &b.election, &pre, st)
         .unwrap();
     bx.cast(cast_for(&b, &ghost, &ghost_ticket, "bob"), "agm");
 
@@ -1329,13 +1865,13 @@ async fn a_sealed_election_is_created_decrypted_by_its_trustees_and_certified() 
     assert!(payload(&shown).get("electionKey").is_none(), "not read yet");
     // A key formed from dealings no trustee signed is never shown.
     bx.set_tamper(Tamper::UnsignedStep);
-    vtc_service::elections::sweeper::pass(&tv.state, Utc::now())
+    vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now())
         .await
         .unwrap();
     let (_, shown) = call(&tv, &alice, &uri("show"), json!({ "electionId": "sealed" })).await;
     assert!(payload(&shown).get("electionKey").is_none(), "{shown}");
     bx.set_tamper(Tamper::None);
-    vtc_service::elections::sweeper::pass(&tv.state, Utc::now())
+    vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now())
         .await
         .unwrap();
     let (_, shown) = call(&tv, &alice, &uri("show"), json!({ "electionId": "sealed" })).await;
@@ -1399,7 +1935,7 @@ async fn a_sealed_election_is_created_decrypted_by_its_trustees_and_certified() 
             .get("authorization")
             .is_none()
     );
-    vtc_service::elections::sweeper::pass(&tv.state, Utc::now() + Duration::hours(2))
+    vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now() + clock::hours(2))
         .await
         .unwrap();
     assert!(
@@ -1550,7 +2086,7 @@ async fn an_open_election_runs_against_a_real_ballot_box_over_a_mediator() {
     m["community"] = json!(community);
     m["ballotBox"] = json!(box_did);
     m["board"]["auditors"] = json!([]);
-    m["votingOpensAt"] = json!(stamp(Utc::now() + Duration::seconds(4)));
+    m["votingOpensAt"] = json!(stamp(SystemTime::now() + clock::seconds(4)));
 
     // Registered over the mediator: until the ballot box's session is up, the create stays
     // pending and the sweeper redelivers it.
@@ -1568,7 +2104,7 @@ async fn an_open_election_runs_against_a_real_ballot_box_over_a_mediator() {
             "never registered: {shown}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        vtc_service::elections::sweeper::pass(&tv.state, Utc::now())
+        vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now())
             .await
             .unwrap();
     }
@@ -1586,7 +2122,7 @@ async fn an_open_election_runs_against_a_real_ballot_box_over_a_mediator() {
         "type": "https://trusttasks.org/spec/voting/ballot/cast/0.1",
         "issuer": one_time.did,
         "recipient": box_did,
-        "issuedAt": stamp(Utc::now()),
+        "issuedAt": stamp(SystemTime::now()),
         "payload": { "community": community, "electionId": "e2e", "cast": cast },
     }))
     .unwrap();
@@ -1781,7 +2317,7 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     m["community"] = json!(community);
     m["ballotBox"] = json!(box_did);
     m["board"]["auditors"] = json!([]);
-    let opens = Utc::now() + Duration::seconds(8);
+    let opens = SystemTime::now() + clock::seconds(8);
     m["votingOpensAt"] = json!(stamp(opens));
     let (status, doc) = create(tv, &chair, m).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
@@ -1802,7 +2338,7 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
             "never registered: {shown}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        vtc_service::elections::sweeper::pass(&tv.state, Utc::now())
+        vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now())
             .await
             .unwrap();
     }
@@ -1828,7 +2364,7 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     assert_eq!(payload(&listed)["ticketsIssued"], 1, "{listed}");
 
     // 2. Once voting opens, the vote: built in the VTA, cast at the ballot box's HTTPS door.
-    let wait = (opens - Utc::now()).num_milliseconds().max(0) as u64 + 1_000;
+    let wait = clock::millis_between(opens, SystemTime::now()).max(0) as u64 + 1_000;
     tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
     cmd_vote(
         &client,
@@ -1946,14 +2482,14 @@ fn credential_manifest(id: &str, community: &str, member_of: &str) -> Value {
 /// `credentialStatus` where given.
 async fn membership_credential(issuer: &Party, subject: &str, status: Option<Value>) -> Value {
     use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut vc = json!({
         "@context": ["https://www.w3.org/ns/credentials/v2"],
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": ["VerifiableCredential", "MembershipCredential"],
         "issuer": issuer.did,
-        "validFrom": stamp(now - Duration::hours(1)),
-        "validUntil": stamp(now + Duration::days(1)),
+        "validFrom": stamp(now - clock::hours(1)),
+        "validUntil": stamp(now + clock::days(1)),
         "credentialSubject": { "id": subject },
     });
     if let Some(s) = status {
@@ -2205,7 +2741,7 @@ async fn vti_vot_025_a_late_joiner_claims_with_the_communitys_credential() {
         .await
         .unwrap()
         .unwrap();
-    rec.removed_at = Some(Utc::now());
+    rec.removed_at = Some(SystemTime::now());
     vtc_service::members::store_member(&tv.state.members_ks, &rec)
         .await
         .unwrap();
@@ -2436,7 +2972,7 @@ async fn vti_vot_029_a_deleted_groups_election_is_shown_to_managers_only() {
     )
     .await
     .unwrap();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let g: vtc_service::groups::Group = serde_json::from_value(json!({
         "groupId": "grp_eng",
         "groupDid": group.did,
@@ -2446,10 +2982,10 @@ async fn vti_vot_029_a_deleted_groups_election_is_shown_to_managers_only() {
         "visibility": "members",
         "showMembers": "members",
         "issuesCredentials": true,
-        "authority": { "credentialId": "urn:uuid:a", "validUntil": now + Duration::days(30),
+        "authority": { "credentialId": "urn:uuid:a", "validUntil": clock::rfc3339(now + clock::days(30)),
                        "statusListIndex": slot },
-        "createdAt": now,
-        "updatedAt": now,
+        "createdAt": vtc_service::clock::rfc3339(now),
+        "updatedAt": vtc_service::clock::rfc3339(now),
     }))
     .unwrap();
     vtc_service::groups::put(ks, &g).await.unwrap();

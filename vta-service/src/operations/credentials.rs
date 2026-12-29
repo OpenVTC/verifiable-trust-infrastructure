@@ -8,21 +8,27 @@
 //!
 //! ## Issuer key
 //!
-//! The VTA issues as its own DID. The issuer signing key is `{vta_did}#key-0`
+//! The VTA issues as its own DID. A key-role VTA (level 2 or 3) signs through
+//! `operations::did_attest`, the one door an `attestation` key signs through
+//! (VTI-VTA-009): the caller must itself hold `sign-attestation` for the VTA's
+//! own identity, and the artefact is parsed, signed with every active
+//! attestation key and recorded there. At level 1 the issuer signing key is
+//! `{vta_did}#key-0`
 //! — the same VC-issuance key the provision-integration flow uses
-//! (`operations::provision_integration::vta_keys::load_vta_vc_issuance_secret`).
-//! It's loaded via [`crate::operations::keys::get_key_secret_internal`] under an
-//! [`InternalAuthority`] (route handlers can't construct one, so the elevation
-//! is reachable only from the operations layer), then the VC is signed with a
-//! `eddsa-jcs-2022` Data-Integrity proof (`proofPurpose = "assertionMethod"`),
+//! (`operations::provision_integration::vta_keys::load_vta_vc_issuance_signer`).
+//! It's held in custody through [`crate::operations::keys::get_key_signer_internal`]
+//! under an [`InternalAuthority`] (route handlers can't construct one, so the
+//! elevation is reachable only from the operations layer), and the VC is signed
+//! by it — the private key is never read out — with an `eddsa-jcs-2022`
+//! Data-Integrity proof (`proofPurpose = "assertionMethod"`),
 //! mirroring `vault::consent::sign_with` and
 //! `provision_integration::credential::issue_vta_authorization_credential`.
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::error::AppError;
 use crate::operations::internal_authority::InternalAuthority;
@@ -89,7 +95,9 @@ pub struct IssueParams<'a> {
 /// step-up gate, the capability check, and the audit record.
 pub async fn issue_credential(
     state: &AppState,
+    auth: &crate::auth::AuthClaims,
     params: IssueParams<'_>,
+    origin_id: Option<&str>,
 ) -> Result<IssuedCredentialRecord, AppError> {
     // Validate claims up front: a VC with no subject claims is almost certainly
     // an operator error, and `deny_unknown_fields` already rejected typos.
@@ -113,10 +121,8 @@ pub async fn issue_credential(
             AppError::Internal("VTA DID not configured; cannot issue".to_string())
         })?;
 
-    let issuer_secret = load_vta_issuer_secret(state, &vta_did, "credentials-issue").await?;
-
-    let now = Utc::now();
-    let expires = now + Duration::seconds(params.validity_seconds as i64);
+    let now = crate::clock::now();
+    let expires = crate::clock::add(now, std::time::Duration::from_secs(params.validity_seconds));
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
 
     // Build the unsigned VC. `credentialSubject` = the caller's claims with
@@ -140,11 +146,56 @@ pub async fn issue_credential(
         "credentialSubject": Value::Object(subject),
     });
 
+    // A key-role VTA signs through its attestation door, from this caller,
+    // which must itself hold `sign-attestation` for the VTA's own identity
+    // (vta/dids/attest/0.1, *The VTA's own identity*; VTI-VTA-009): parsed,
+    // signed with every active attestation key, and recorded. At level 1 the
+    // identity has no `attestation` role and the task does not apply
+    // (VTI-KEY-195), so the signing key signs as before.
+    let deps = crate::operations::did_attest::AttestDeps::from_state(state).await;
+    if crate::operations::did_attest::is_key_role_identity(&deps, &vta_did).await {
+        let Value::Object(document) = vc else {
+            unreachable!("the credential is built as an object");
+        };
+        let attested = crate::operations::did_attest::attest(
+            &deps,
+            auth,
+            &vta_did,
+            vti_specs::vta::dids::attest::v0_1::ArtefactKind::Credential,
+            document,
+            Some(crate::operations::did_attest::Originating {
+                task: vta_sdk::trust_tasks::TASK_VTA_CREDENTIALS_ISSUE_0_2,
+                id: origin_id,
+            }),
+            "credentials-issue",
+        )
+        .await
+        .map_err(|r| match r {
+            // The operator's way past it: `credentials/issue` is already
+            // super-admin only, so the caller's own entry has been narrowed past
+            // `sign-attestation`.
+            crate::operations::did_attest::AttestRefusal::NotFound
+            | crate::operations::did_attest::AttestRefusal::PermissionDenied(_) => {
+                AppError::Forbidden(format!(
+                    "this VTA's own identity ({vta_did}) is at key assurance level 2 or 3, so \
+                     issuing a credential as it needs sign-attestation for it \
+                     (vta/dids/attest/0.1, VTI-VTA-009), which {} does not hold. Have a \
+                     super-admin restore the capability: `pnm acl update {} \
+                     --capabilities-all`",
+                    auth.did, auth.did
+                ))
+            }
+            other => other.into_app_error(),
+        })?;
+        return store_issued(state, id, params.holder, attested.document, now, expires).await;
+    }
+
+    let issuer = load_vta_issuer_signer(state, &vta_did, "credentials-issue").await?;
     // Sign with the VTA issuer key (eddsa-jcs-2022, assertionMethod) — same
     // suite/purpose as `vault::consent` and the provision-integration issuer.
     let proof = DataIntegrityProof::sign(
         &vc,
-        &issuer_secret,
+        &issuer,
         SignOptions::new()
             .with_proof_purpose("assertionMethod")
             .with_cryptosuite(CryptoSuite::EddsaJcs2022),
@@ -157,16 +208,27 @@ pub async fn issue_credential(
             .map_err(|e| AppError::Internal(format!("serialize issued-credential proof: {e}")))?,
     );
 
+    store_issued(state, id, params.holder, vc, now, expires).await
+}
+
+/// Store a signed credential as issued.
+async fn store_issued(
+    state: &AppState,
+    id: String,
+    holder: &str,
+    credential: Value,
+    now: SystemTime,
+    expires: SystemTime,
+) -> Result<IssuedCredentialRecord, AppError> {
     let record = IssuedCredentialRecord {
-        id: id.clone(),
-        holder: params.holder.to_string(),
-        credential: vc,
+        id,
+        holder: holder.to_string(),
+        credential,
         issued_at: rfc3339(now),
         expires_at: rfc3339(expires),
         revoked_at: None,
         revocation_reason: None,
     };
-
     store_put(&state.issued_credentials_ks, &record).await?;
     Ok(record)
 }
@@ -194,7 +256,7 @@ pub async fn revoke_credential(
         )));
     }
 
-    let revoked_at = rfc3339(Utc::now());
+    let revoked_at = rfc3339(crate::clock::now());
     record.revoked_at = Some(revoked_at.clone());
     record.revocation_reason = reason.map(str::to_string);
     store_put(&state.issued_credentials_ks, &record).await?;
@@ -220,29 +282,27 @@ pub(crate) fn vta_signing_vm(vta_did: &str) -> String {
     }
 }
 
-/// Load the VTA's `{vta_did}#key-0` VC-issuance key as a signing `Secret`.
-///
-/// Mirrors `provision_integration::vta_keys::load_vta_vc_issuance_secret`: an
-/// [`InternalAuthority`]-gated `get_key_secret_internal`, then reconstruct the
-/// `Secret` from the multibase private key with `id` =
-/// the signing method this VTA's own document lists ([`crate::self_keys`]), so
-/// the Data-Integrity proof's `verificationMethod` is a method it publishes.
-pub(crate) async fn load_vta_issuer_secret(
-    state: &AppState,
+/// The VTA's VC-issuance key (the signing method its own document lists), held
+/// in custody: a Data Integrity signer naming that method, that signs and is
+/// never read out.
+pub(crate) async fn load_vta_issuer_signer<'a>(
+    state: &'a AppState,
     vta_did: &str,
     purpose: &'static str,
-) -> Result<Secret, AppError> {
+) -> Result<crate::operations::keys::InternalKeySigner<'a>, AppError> {
     let self_keys = crate::self_keys::self_keys_from_state(state, vta_did).await;
-    load_vta_issuer_secret_from_store(
+    let signer = crate::operations::keys::get_key_signer_internal(
         &state.keys_ks,
         &state.imported_ks,
         &state.contexts_ks,
-        &*state.seed_store,
+        &state.key_engine,
         &state.audit_sink,
-        &self_keys.signing,
+        InternalAuthority::new(purpose),
+        &self_keys.signing.record_id,
         purpose,
     )
-    .await
+    .await?;
+    Ok(signer.with_verification_method(self_keys.signing.vm_id))
 }
 
 /// This VTA's authentication key (the `operational` key of a key-role
@@ -259,7 +319,7 @@ pub(crate) async fn load_vta_operational_secret(
         &state.keys_ks,
         &state.imported_ks,
         &state.contexts_ks,
-        &*state.seed_store,
+        &state.key_engine,
         &state.audit_sink,
         &self_keys.authentication,
         purpose,
@@ -267,13 +327,13 @@ pub(crate) async fn load_vta_operational_secret(
     .await
 }
 
-/// [`load_vta_issuer_secret`] over the keyspaces themselves, for the offline
-/// CLI, which opens the store directly and has no `AppState`.
+/// One of this VTA's own keys as a `Secret`, over the keyspaces themselves, for
+/// the offline CLI, which opens the store directly and has no `AppState`.
 pub async fn load_vta_issuer_secret_from_store(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &dyn crate::keys::seed_store::SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     key: &crate::self_keys::SelfKey,
     purpose: &'static str,
@@ -287,7 +347,7 @@ pub async fn load_vta_issuer_secret_from_store(
         keys_ks,
         imported_ks,
         contexts_ks,
-        seed_store,
+        engine,
         audit,
         authority,
         &key_id,
@@ -317,8 +377,8 @@ async fn store_get(
 }
 
 /// RFC 3339 with a `Z` suffix (UTC), matching the workspace's VC timestamps.
-fn rfc3339(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(dt: SystemTime) -> String {
+    crate::clock::rfc3339_secs(dt)
 }
 
 // ─── Listing what this agent has issued ──────────────────────────────────────
@@ -335,7 +395,7 @@ fn rfc3339(dt: DateTime<Utc>) -> String {
 /// The projection happens in one place so "a summary never carries the
 /// credential" is enforced here rather than remembered at each call site. The
 /// `credential` field of [`IssuedCredentialRecord`] is not read.
-fn summarise(record: &IssuedCredentialRecord, now: DateTime<Utc>) -> IssuedCredentialSummary {
+fn summarise(record: &IssuedCredentialRecord, now: SystemTime) -> IssuedCredentialSummary {
     IssuedCredentialSummary {
         credential_id: record.id.clone(),
         holder: record.holder.clone(),
@@ -374,12 +434,12 @@ fn credential_type_of(credential: &Value) -> Option<String> {
 /// than as expired: guessing "expired" from an unreadable timestamp would
 /// report a live credential as dead, and the failure should be visible as a
 /// credential that never expires rather than one that silently did.
-fn status_of(record: &IssuedCredentialRecord, now: DateTime<Utc>) -> IssuedCredentialStatus {
+fn status_of(record: &IssuedCredentialRecord, now: SystemTime) -> IssuedCredentialStatus {
     if record.is_revoked() {
         return IssuedCredentialStatus::Revoked;
     }
-    match DateTime::parse_from_rfc3339(&record.expires_at) {
-        Ok(expires) if expires.with_timezone(&Utc) <= now => IssuedCredentialStatus::Expired,
+    match affinidi_time::parse_rfc3339(&record.expires_at) {
+        Ok(expires) if expires <= now => IssuedCredentialStatus::Expired,
         _ => IssuedCredentialStatus::Active,
     }
 }
@@ -404,7 +464,7 @@ pub async fn list_issued(
     state: &AppState,
     filter: &ListCredentialsBody,
 ) -> Result<ListCredentialsResponse, AppError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let limit = filter
         .limit
         .map_or(LIST_PAGE_DEFAULT, |n| (n as usize).min(LIST_PAGE_MAX))
@@ -497,10 +557,8 @@ mod list_tests {
         }
     }
 
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn now() -> SystemTime {
+        affinidi_time::parse_rfc3339("2026-06-01T00:00:00Z").unwrap()
     }
 
     #[test]

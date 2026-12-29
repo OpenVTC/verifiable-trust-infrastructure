@@ -1,5 +1,6 @@
 pub mod admin_bootstrap;
 pub mod anchor;
+pub mod clock_sync;
 mod detect;
 pub mod did_autogen;
 pub mod kms_bootstrap;

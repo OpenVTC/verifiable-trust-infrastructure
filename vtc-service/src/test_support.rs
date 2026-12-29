@@ -22,7 +22,9 @@
 
 pub mod response_conformance;
 
+use crate::clock;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
@@ -71,6 +73,7 @@ pub fn oid4vp_test_identity(id: &str, seed: u8) -> crate::oid4vp::VerifierIdenti
                 .expect("private key multibase"),
         ),
         vta_key_id: None,
+        vta_key_owner: None,
         x5c: None,
         verifier_info: None,
         installed_at: 0,
@@ -89,7 +92,7 @@ pub fn oid4vp_test_eudi_identity(id: &str, seed: u8) -> crate::oid4vp::VerifierI
     let checked = crate::oid4vp::x509::check_chain(
         &record,
         format!("{leaf}{ca}").as_bytes(),
-        chrono::Utc::now().timestamp(),
+        clock::unix_secs(SystemTime::now()),
     )
     .expect("the test chain is accepted");
     record.x5c = Some(checked.x5c);
@@ -136,8 +139,12 @@ pub struct TestVtcBuilder {
     with_did_resolver: bool,
     storage_auth: crate::config::StorageAuthHostConfig,
     credential_signer: Option<Arc<LocalSigner>>,
+    /// Key assurance levels: level 1 for every identity unless a test sets one.
+    issuance: crate::credentials::IssuanceContext,
     install_signer: Option<Arc<InstallTokenSigner>>,
     public_url: Option<String>,
+    /// The attestation trust store the relying party verifies against.
+    attestation_trust: Option<Arc<vti_passkey::AttestationTrustStore>>,
     supervisor: Option<SupervisorKind>,
     /// Messaging (ATM) handle wired into `AppState.atm` — lets the DIDComm
     /// credential-delivery push send over a (test) mediator.
@@ -195,8 +202,12 @@ impl Default for TestVtcBuilder {
             with_did_resolver: false,
             storage_auth: Default::default(),
             credential_signer: None,
+            issuance: crate::credentials::IssuanceContext::fixed(
+                vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey,
+            ),
             install_signer: None,
             public_url: None,
+            attestation_trust: None,
             supervisor: None,
             atm: None,
             messaging_mediator: None,
@@ -348,6 +359,13 @@ impl TestVtcBuilder {
         self
     }
 
+    /// How each identity's key assurance level is read, and how the VTA's
+    /// attestations are verified — level 1 everywhere unless set.
+    pub fn with_issuance(mut self, issuance: crate::credentials::IssuanceContext) -> Self {
+        self.issuance = issuance;
+        self
+    }
+
     /// Inject a specific [`InstallTokenSigner`] — overriding the one
     /// [`with_signers`](Self::with_signers) would derive. Use when a test
     /// mints install tokens with a signer it holds and the route must
@@ -361,6 +379,17 @@ impl TestVtcBuilder {
     /// (passkey/install routes need it).
     pub fn with_public_url(mut self, url: impl Into<String>) -> Self {
         self.public_url = Some(url.into());
+        self
+    }
+
+    /// Verify passkey attestation against `trust` (configured roots or test
+    /// FIDO metadata) — with [`Self::with_public_url`], which builds the
+    /// relying party. Without it, no trust is configured.
+    pub fn with_attestation_trust(
+        mut self,
+        trust: Arc<vti_passkey::AttestationTrustStore>,
+    ) -> Self {
+        self.attestation_trust = Some(trust);
         self
     }
 
@@ -727,10 +756,12 @@ impl TestVtcBuilder {
         }
 
         let webauthn = match &self.public_url {
-            Some(url) => match vti_common::auth::passkey::build_webauthn(url) {
-                Ok(w) => Some(Arc::new(w)),
-                Err(e) => panic!("build_webauthn({url}): {e}"),
-            },
+            Some(url) => {
+                match vti_passkey::build_webauthn_with_trust(url, self.attestation_trust.clone()) {
+                    Ok(w) => Some(Arc::new(w)),
+                    Err(e) => panic!("build_webauthn({url}): {e}"),
+                }
+            }
             None => None,
         };
 
@@ -934,6 +965,9 @@ impl TestVtcBuilder {
             public_url: self.public_url,
             install_signer,
             credential_signer,
+            issuance: self.issuance.clone(),
+            status_list_publication: Default::default(),
+            vta_link_health: Default::default(),
             install_store,
             audit_writer,
             shutdown_tx: watch::channel(false).0,
@@ -1022,6 +1056,53 @@ impl TestVtc {
         self._dir.path()
     }
 
+    /// A resolver that knows this VTC's own DID document, for a client that
+    /// verifies the proofs on the VTC's replies
+    /// (`vtc_client::VtcClient::with_reply_resolver`).
+    ///
+    /// The test VTC's DID is not published anywhere, so nothing else can say
+    /// which key signs its replies: the document lists the signer's
+    /// authentication key under `authentication`, as a real VTC's does, and is
+    /// seeded into a resolver that fetches nothing. Needs
+    /// [`with_signers`](TestVtcBuilder::with_signers), or there is no key to
+    /// list.
+    pub async fn reply_resolver(&self) -> vta_sdk::trust_task_proof::TrustTaskVmResolver {
+        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+        let signer = self
+            .state
+            .credential_signer
+            .as_deref()
+            .expect("a test VTC that signs its replies: build it with `with_signers(true)`");
+        let did = signer.issuer_did().to_string();
+        let method = signer.authentication_method_id().to_string();
+        let public: [u8; 32] = signer
+            .authentication_public_bytes()
+            .try_into()
+            .expect("an Ed25519 authentication key");
+        let document = serde_json::json!({
+            "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
+            "id": did,
+            "verificationMethod": [{
+                "id": method,
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": vta_sdk::did_key::ed25519_multibase_pubkey(&public),
+            }],
+            "authentication": [method],
+            "assertionMethod": [method],
+        });
+        let mut cache = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .expect("a DID resolver");
+        cache
+            .add_did_document(
+                &did,
+                serde_json::from_value(document).expect("a DID document"),
+            )
+            .await;
+        vta_sdk::trust_task_proof::TrustTaskVmResolver::new(cache)
+    }
+
     /// Mint a bearer token for `did` with `role`, creating the backing
     /// `Authenticated` session row so the `AuthClaims` extractor (which
     /// re-checks session state on every request) accepts it.
@@ -1055,6 +1136,7 @@ impl TestVtc {
                     resource_grants: Vec::new(),
                     group_grants: Vec::new(),
                     label_set_by_subject: false,
+                    lineage: Default::default(),
                     suspension: None,
                 },
             )
@@ -1266,6 +1348,7 @@ pub fn seeded_acl_entry(
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     }
 }
@@ -1303,7 +1386,7 @@ mod transport_harness {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use affinidi_messaging_test_mediator::{TestMediator, TestMediatorHandle};
+    use affinidi_messaging_test_mediator::{AccessListModeType, TestMediator, TestMediatorHandle};
     use affinidi_tdk::common::TDKSharedState;
     use affinidi_tdk::common::config::TDKConfig;
     use affinidi_tdk::didcomm::Message;
@@ -1336,7 +1419,7 @@ mod transport_harness {
             "id": format!("urn:uuid:{}", Uuid::new_v4()),
             "issuer": issuer,
             "recipient": recipient,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": crate::clock::secs(std::time::SystemTime::now()),
             "expiresAt": "2099-01-01T00:00:00Z",
             "payload": payload,
         })
@@ -1618,6 +1701,12 @@ mod transport_harness {
         /// [`try_request`](Self::try_request) call so a clean rejection is
         /// *returned* (classified) instead of aborting the run.
         panic_on_problem_report: AtomicBool,
+        /// When set, `send` packs `authcrypt(sign(plaintext))`,
+        /// as peers built on affinidi-messaging-sdk 0.57 – 0.59 did before
+        /// `vti_common::didcomm_pack`. Off by default: the harness packs as
+        /// production does. Exists so a test can show the VTC still accepts
+        /// the older form (DIDComm v2.1: receivers MAY accept it).
+        sign_then_encrypt: AtomicBool,
     }
 
     impl TestJoinClient {
@@ -1654,6 +1743,7 @@ mod transport_harness {
                 signing_secret,
                 inbox: Mutex::new(VecDeque::new()),
                 panic_on_problem_report: AtomicBool::new(true),
+                sign_then_encrypt: AtomicBool::new(false),
             }
         }
 
@@ -1661,6 +1751,13 @@ mod transport_harness {
         /// the VTC sees as the join applicant.
         pub fn did(&self) -> &str {
             &self.did
+        }
+
+        /// Pack every later message as `authcrypt(sign(plaintext))`, the form
+        /// an older peer sends (affinidi-messaging-sdk 0.57 – 0.59 with a
+        /// signer named), instead of authcrypt only.
+        pub fn send_sign_then_encrypt(&self, on: bool) {
+            self.sign_then_encrypt.store(on, Ordering::SeqCst);
         }
 
         /// Stop this applicant's mediator websocket and the ATM behind it.
@@ -1723,7 +1820,7 @@ mod transport_harness {
             obj.insert("recipient".into(), json!(to));
             obj.insert(
                 "issuedAt".into(),
-                json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                json!(crate::clock::secs(std::time::SystemTime::now())),
             );
             obj.remove("proof");
             // `authentication`, not the `assertionMethod` of
@@ -1734,7 +1831,7 @@ mod transport_harness {
                 &self.signing_secret,
                 affinidi_data_integrity::SignOptions::new()
                     .with_proof_purpose("authentication")
-                    .with_created(chrono::Utc::now()),
+                    .with_created(std::time::SystemTime::now()),
             )
             .await
             .expect("sign the reply as this peer");
@@ -1847,7 +1944,7 @@ mod transport_harness {
             let header = json!({ "typ": "openid4vci-proof+jwt", "alg": "EdDSA",
                                  "kid": self.signing_secret.id });
             let payload = json!({ "iss": self.did, "aud": issuer,
-                                  "iat": chrono::Utc::now().timestamp(),
+                                  "iat": crate::clock::unix_secs(std::time::SystemTime::now()),
                                   "nonce": pre_authorized_code });
             let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).expect("header"));
             let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("payload"));
@@ -2116,11 +2213,25 @@ mod transport_harness {
         }
 
         async fn send(&self, msg: &Message, to: &str) {
-            let (jwe, _) = self
-                .atm
-                .pack_encrypted(msg, to, Some(&self.did), Some(&self.did))
-                .await
-                .expect("pack_encrypted");
+            let jwe = if self.sign_then_encrypt.load(Ordering::SeqCst) {
+                let (jwe, meta) = self
+                    .atm
+                    .pack_encrypted(msg, to, Some(&self.did), Some(&self.did))
+                    .await
+                    .expect("pack sign-then-encrypt");
+                // Proof the older-peer path really signs: without a signing
+                // key the SDK would refuse rather than send unsigned, but say
+                // so here rather than rely on it.
+                assert!(
+                    meta.sign_by_kid.is_some(),
+                    "the sign-then-encrypt harness packed an unsigned message"
+                );
+                jwe
+            } else {
+                vti_common::didcomm_pack::pack_authcrypt(&self.atm, msg, to, &self.did)
+                    .await
+                    .expect("pack authcrypt")
+            };
             self.atm
                 .forward_and_send_message(
                     &self.profile,
@@ -2534,13 +2645,13 @@ mod transport_harness {
                     .await
                     .expect("bind the TSP peer's transport"),
             );
-            let service = Arc::new(MessagingService::with_receipts(
+            // No receipts: since delivery 0.4 a service sends one only under an
+            // installed `ReceiptPolicy` (VTI-TRN-061), and no test here waits
+            // on this peer confirming what the VTC pushes. Built plainly, so
+            // that is stated rather than implied by a packer that never runs.
+            let service = Arc::new(MessagingService::new(
                 transport,
                 Arc::new(InMemoryOutboxStore::default()),
-                Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
-                    (*atm).clone(),
-                    profile.clone(),
-                )),
             ));
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let mut stream = service.subscribe();
@@ -2690,7 +2801,14 @@ mod transport_harness {
         /// messaging wired), and a connected applicant. Returns once everything
         /// is bound and the dispatch loop is running.
         pub async fn start() -> MockVtcTransport {
-            MockVtcTransport::start_inner(false, None).await
+            MockVtcTransport::start_inner(false, None, None).await
+        }
+
+        /// As [`start`](Self::start), with the VTC's mediator account closed the
+        /// way an explicit-allow `global_acl_default` leaves it, and
+        /// `[messaging] setup_acl` as given.
+        pub async fn start_with_closed_account(setup_acl: bool) -> MockVtcTransport {
+            MockVtcTransport::start_inner(false, None, Some(setup_acl)).await
         }
 
         /// As [`start`](Self::start), with community elections on: `[voting]` as given, and
@@ -2700,7 +2818,7 @@ mod transport_harness {
         pub async fn start_with_elections(
             voting: crate::elections::VotingConfig,
         ) -> MockVtcTransport {
-            MockVtcTransport::start_inner(false, Some(voting)).await
+            MockVtcTransport::start_inner(false, Some(voting), None).await
         }
 
         /// As [`start`](Self::start), but the VTC's DID additionally advertises
@@ -2713,12 +2831,15 @@ mod transport_harness {
         /// [`TestJoinClient::send_tsp`] for the sending half.
         #[cfg(feature = "tsp")]
         pub async fn start_with_tsp() -> MockVtcTransport {
-            MockVtcTransport::start_inner(true, None).await
+            MockVtcTransport::start_inner(true, None, None).await
         }
 
+        /// `closed_account`: `Some(setup_acl)` closes the VTC's mediator account
+        /// before its listener connects (see [`start_with_closed_account`](Self::start_with_closed_account)).
         async fn start_inner(
             advertise_tsp: bool,
             voting: Option<crate::elections::VotingConfig>,
+            closed_account: Option<bool>,
         ) -> MockVtcTransport {
             // Transport identities. The applicant's is generated up front so it
             // can be registered LOCAL on the mediator (needed to open inbound).
@@ -2826,7 +2947,26 @@ mod transport_harness {
             // running", was swallowed by the best-effort `warn!` on the
             // delivery path, and no issued credential ever reached the holder.
             let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-            let config = vtc.state.config.read().await.clone();
+            let mut config = vtc.state.config.read().await.clone();
+            if let Some(setup_acl) = closed_account {
+                // Closed, with self-change left on so the VTC can reopen it.
+                let mut closed = affinidi_messaging_test_mediator::acl::allow_all();
+                closed
+                    .set_access_list_mode(AccessListModeType::ExplicitAllow, true, true)
+                    .expect("set the access-list mode");
+                closed
+                    .set_receive_forwarded(false, true, true)
+                    .expect("refuse forwarded messages");
+                mediator
+                    .set_acl(&vtc_did, closed)
+                    .await
+                    .expect("close the VTC's mediator account");
+                config
+                    .messaging
+                    .as_mut()
+                    .expect("the harness configures messaging")
+                    .setup_acl = setup_acl;
+            }
             let state = vtc.state.clone();
             let listener_did = vtc_did.clone();
             let loop_handle = tokio::spawn(async move {
@@ -2933,6 +3073,19 @@ mod transport_harness {
         /// The shared mediator's DID.
         pub fn mediator_did(&self) -> &str {
             self.mediator.did()
+        }
+
+        /// Whether the mediator lets messages be forwarded to the VTC: its
+        /// account is in explicit-deny mode and receives forwards.
+        pub async fn vtc_account_open(&self) -> bool {
+            let acl = self
+                .mediator
+                .get_acl(&self.vtc_did)
+                .await
+                .expect("read the VTC's mediator ACL")
+                .expect("the VTC has a mediator account");
+            acl.get_access_list_mode().0 == AccessListModeType::ExplicitDeny
+                && acl.get_receive_forwarded().0
         }
 
         /// Register `did` as a local account on the shared mediator, so a

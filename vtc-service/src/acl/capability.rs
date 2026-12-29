@@ -153,11 +153,23 @@ pub enum Capability {
     /// recording check-ins for that event and seeing the names its hosts see, and nothing
     /// else. Not conferring: a check-in grants nothing (VTI-EVT-002).
     EventsCheckIn,
+    /// A meeting's chair (VTI-EVT-257): qualified `event:<eventId>`, held by appointment
+    /// from the meeting's hosts — the agenda, the motions, the minutes' approval. Not
+    /// conferring: nothing a meeting records confers authority (VTI-EVT-002).
+    EventsChair,
+    /// A meeting's secretary (VTI-EVT-257): qualified `event:<eventId>`, held by appointment
+    /// from the meeting's hosts — the agenda, the minutes and the action items. Not conferring.
+    EventsSecretary,
+    /// The community's bookable resources (`vtc/resources/*`, VTI-RES-002): unqualified,
+    /// creating resources and managing every one; qualified `resource:<resourceId>`, managing
+    /// that one — changing and retiring it and deciding and reading its bookings. Not
+    /// conferring: a booking grants nothing (VTI-EVT-002).
+    ResourcesManage,
 }
 
 impl Capability {
     /// Every capability, in registry order.
-    pub const ALL: [Capability; 32] = [
+    pub const ALL: [Capability; 35] = [
         Capability::RolesAssign,
         Capability::ApprovalsAdmin,
         Capability::PolicyAdmin,
@@ -190,6 +202,9 @@ impl Capability {
         Capability::GitRepoManage,
         Capability::GitCommitSign,
         Capability::EventsCheckIn,
+        Capability::EventsChair,
+        Capability::EventsSecretary,
+        Capability::ResourcesManage,
     ];
 
     /// The registry identifier (`acl/_shared/0.2` `Capability` grammar).
@@ -227,6 +242,9 @@ impl Capability {
             Capability::GitRepoManage => "git.repo.manage",
             Capability::GitCommitSign => "git.commit.sign",
             Capability::EventsCheckIn => "vtc.events.checkin",
+            Capability::EventsChair => "vtc.events.chair",
+            Capability::EventsSecretary => "vtc.events.secretary",
+            Capability::ResourcesManage => "vtc.resources.manage",
         }
     }
 
@@ -283,7 +301,10 @@ impl Capability {
             }
             Capability::BoardsManage => matches!(resource, Q::Board(_)),
             Capability::EventsManage => matches!(resource, Q::Group(_) | Q::Event(_)),
-            Capability::EventsCheckIn => matches!(resource, Q::Event(_)),
+            Capability::EventsCheckIn | Capability::EventsChair | Capability::EventsSecretary => {
+                matches!(resource, Q::Event(_))
+            }
+            Capability::ResourcesManage => matches!(resource, Q::Resource(_)),
             Capability::GitRepoManage | Capability::GitCommitSign => {
                 matches!(resource, Q::GitNs(_) | Q::GitRepo(_))
             }
@@ -349,6 +370,8 @@ pub enum ResourceQualifier {
     Board(String),
     /// `event:<eventId>` — one community event (VTI-EVT-070).
     Event(String),
+    /// `resource:<resourceId>` — one bookable resource (VTI-RES-002).
+    Resource(String),
 }
 
 impl ResourceQualifier {
@@ -380,6 +403,7 @@ impl fmt::Display for ResourceQualifier {
             ResourceQualifier::Group(v) => write!(f, "group:{v}"),
             ResourceQualifier::Board(v) => write!(f, "board:{v}"),
             ResourceQualifier::Event(v) => write!(f, "event:{v}"),
+            ResourceQualifier::Resource(v) => write!(f, "resource:{v}"),
         }
     }
 }
@@ -390,7 +414,7 @@ impl FromStr for ResourceQualifier {
         let bad = |why: &str| {
             AppError::Validation(format!(
                 "resource qualifier '{s}' {why} — expected git-ns:<namespace>, \
-                 git-repo:<repository-id>, policy:<purpose>, criterion:<id>, group:<id>, board:<id> or event:<id>"
+                 git-repo:<repository-id>, policy:<purpose>, criterion:<id>, group:<id>, board:<id>, event:<id> or resource:<id>"
             ))
         };
         let (kind, value) = s.split_once(':').ok_or_else(|| bad("has no kind"))?;
@@ -404,6 +428,7 @@ impl FromStr for ResourceQualifier {
             "group" => Ok(ResourceQualifier::Group(value.to_string())),
             "board" => Ok(ResourceQualifier::Board(value.to_string())),
             "event" => Ok(ResourceQualifier::Event(value.to_string())),
+            "resource" => Ok(ResourceQualifier::Resource(value.to_string())),
             "policy" => serde_json::from_value::<PolicyPurpose>(serde_json::Value::String(
                 value.to_string(),
             ))

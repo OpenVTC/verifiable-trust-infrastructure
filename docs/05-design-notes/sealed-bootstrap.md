@@ -68,10 +68,52 @@ sealed_transfer/
 
 ### Cryptography
 
-- HPKE (RFC 9180), suite `0x0020, 0x0001, 0x0003`:
-  - KEM: DHKEM(X25519, HKDF-SHA256)
-  - KDF: HKDF-SHA256
-  - AEAD: ChaCha20-Poly1305
+- HPKE (RFC 9180), three suites, each its own protocol (own info string,
+  own wire version, never negotiated):
+  - **v1** — `0x0020, 0x0001, 0x0003`: DHKEM(X25519, HKDF-SHA256),
+    HKDF-SHA256, ChaCha20-Poly1305; info `vta-sealed-transfer/v1`.
+  - **v2** — `0x647a, 0x0001, 0x0003`: X-Wing (MLKEM768-X25519),
+    HKDF-SHA256, ChaCha20-Poly1305; info `vta-sealed-transfer/v2`. Hybrid, so
+    a bundle recorded today stays confidential against a later quantum
+    computer, and X25519 still holds if ML-KEM falls
+    (`post-quantum-vta.md` §5.3).
+  - **v3** — `0x0042, 0x0002, 0x0002`: ML-KEM-1024, HKDF-SHA384,
+    AES-256-GCM; info `vta-sealed-transfer/v3`. It uses the CNSA 2.0
+    parameter sets throughout.
+- **Which suite**: the consumer's request decides. A version 2
+  `BootstrapRequest` carries `kem_key` — the X-Wing encapsulation key derived
+  from the consumer's Ed25519 seed, 1216 bytes, too large for a `did:key` — and
+  `kem_key_proof`, the `client_did` key's signature over
+  `vta-sealed-transfer/v2/kem-key-binding\0 || Ed25519 key || nonce || kem_key`.
+  `BootstrapRequest::recipient()` checks the binding and returns the
+  `Recipient` a producer seals to with `seal_payload_to`; the armor's
+  `Version` header (1 or 2) is in every chunk's AAD.
+- **No downgrade**: a consumer that asked for v2 opens with `open_bundle_v2`,
+  which refuses a v1 bundle (`SealedTransferError::Downgrade`) — otherwise
+  whoever relays the request could strip `kem_key` and have it sealed under
+  X25519 alone.
+- **The request names the opener**: a consumer opens its own request's bundle
+  with `open_requested_bundle(seed, suite, ..)`, where `suite` is the
+  `RequestedSuite` the request asked for (`requested_suite()` on either
+  request type, or on `SignedEphemeralRequest`, whose `open_bundle` does the
+  same), persisted beside the seed as `"v1"` / `"v2"`. It derives the X25519
+  or X-Wing secret from the seed, so the consumer cannot pick the wrong suite.
+  The v1-only `open_bundle`, and `open_bundle_by_version` given no X-Wing
+  secret, refuse a v2 bundle with `SealedTransferError::PostQuantumBundle`,
+  which says the bundle is sealed with the post-quantum suite and names the
+  way to open it.
+- **A missing persisted suite is never v1**: a later phase that finds no
+  suite beside the seed (a seed stored before the suite was) must not default
+  to `RequestedSuite::V1` — that reopens the downgrade. It may recover the
+  suite only from the signed request, after the request's proof verifies, its
+  holder is the seed's own `did:key`, and any `kemKey` it carries equals the
+  seed's X-Wing key (`derive_xwing_keypair`); otherwise the open is refused.
+  `RequestedSuite` deserialises only `"v1"` / `"v2"`, so a later suite name
+  fails closed; it has no fallback variant.
+- A v2 `DidSigned` assertion signs
+  `vta-sealed-transfer/v2\0 || client X25519 key || SHA-256(kem_key) || bundle_id`
+  (`verify::did_signed_message_v2`); the ML-DSA-65 member of its proof set
+  follows once producers hold post-quantum keys.
 - Chunk headers (version, bundle-id, chunk index, total chunks, digest algo) are bound as AEAD AAD — a MITM cannot reshuffle or truncate chunks without detection.
 - CRC24 trailing checksum (OpenPGP-style) for early corruption detection on pasted text.
 
@@ -298,9 +340,9 @@ Response: { version: 2, vtaDid, adminDid, expiresAt, producerDid,
    then the carve-out (`410`). Both refusals precede the carve-out check.
 3. Attest first (`user_data = SHA256(client_pub ‖ nonce ‖ producer_pub)`,
    unchanged), then write the ACL entry for the **claim DID** — `Admin`,
-   unrestricted, `expires_at = now + 24h` (VTI-CLT-014), carrying a hand-off
-   marker (VTI-ACL-054) whose granter is the VTA DID acting as the first-boot
-   authority and whose bound is an unrestricted, permanent admin — then claim
+   unrestricted, no expiry, `claimBy = now + 24h` (the bootstrap TTL;
+   VTI-CLT-014, VTI-ACL-059), written by the VTA DID acting as the first-boot
+   authority — then claim
    the sentinel with `insert_raw_if_absent`, `persist()`, reseal the integrity
    manifest, and only then answer. Same ordering and durability as before.
 4. The client verifies the acknowledgement (`FirstBootAck::verify`: same claim
@@ -309,16 +351,17 @@ Response: { version: 2, vtaDid, adminDid, expiresAt, producerDid,
    pinned image is the anchor, and `connect` takes `--expect-pcr0` or the
    warned `--no-verify-pcr0`.
 5. The client mints its long-term `did:key`, persists it, and — authenticated
-   as the claim DID — exercises the hand-off onto it with `acl/grant` carrying
-   `ext["org.openvtc"].handoffRollover: true` (VTI-CLT-017). The successor is
-   bounded by the marker, so it is permanent. It then authenticates as the new
-   key and destroys the claim key (VTI-CLT-034).
+   as the claim DID — rotates the entry onto it with `acl/swap-key`
+   (VTI-CLT-025 – 030), which clears `claimBy` and keeps everything else, so
+   the long-term entry is permanent. It then authenticates as the new key and
+   destroys the claim key (VTI-CLT-033 – 036).
 
-Why a hand-off and not `acl/swap-key`: a rotation preserves expiry exactly
+Why `claimBy` and not a short expiry: a rotation preserves expiry exactly
 (VTI-CLT-029, `acl/swap-key` step 6), so rotating off an expiring bootstrap
-entry yields an expiring long-term administrator, and on a TEE VTA nobody could
-lift it. The hand-off marker is the spec's mechanism for exactly this (rationale
-to VTI-ACL-054 – 058).
+entry would yield an expiring long-term administrator, and on a TEE VTA nobody
+could lift it. The short window is therefore the claim deadline, which the
+rotation clears, not `expiresAt`. (This replaces the withdrawn one-time
+hand-off marker and its `acl/grant` rollover, VTI-ACL-054 – 058, VTI-CLT-017.)
 
 **Why the quote need not cover the VTA DID.** The image only quotes after
 checking that the signed `vtaDid` is its own, and the client signs one DID per
@@ -331,8 +374,8 @@ run the genuine image under its own DID with the (public) claim DID configured
 — which is the identity pinning `--vta-did` adds and `--vta-url` was always
 documented to give up.
 
-**Recovery.** If `connect` dies between the acknowledgement and the hand-off,
-re-running it gets `410`; `pnm` resumes the hand-off when this slug already
+**Recovery.** If `connect` dies between the acknowledgement and the rotation,
+re-running it gets `410`; `pnm` resumes the rotation when this slug already
 registers that VTA DID (written only after a verified, pinned acknowledgement)
 and the claim key is still in the keyring. A long-term key staged by the
 interrupted run is reused, so a commit whose response was lost is confirmed

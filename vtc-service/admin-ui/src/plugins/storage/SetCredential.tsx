@@ -1,7 +1,8 @@
 // Setting a `sealed` config's credential (`vtc/storage/credentials/set/0.3`).
 //
-// The credential is sealed in this browser to the community — HPKE to the X25519
-// form of the community DID's key (`lib/sealed-transfer.ts`) — before it leaves the
+// The credential is sealed in this browser to the community — v3 to its ML-KEM-1024
+// key, else v1 to the X25519 form of its DID's key (`lib/sealed-transfer.ts`) —
+// before it leaves the
 // page, as the specification requires of a producer. Only the sealed block and its
 // digest are sent; no transport, relay, log or approver between here and the
 // community can read it, and the community never returns it.

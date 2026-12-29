@@ -32,7 +32,6 @@
 //! `push/provision` and `push/wake` are *not* device operations (they are
 //! VTA→gateway and trigger→gateway respectively), so they are not built here.
 
-use chrono::DateTime;
 use trust_tasks_rs::{Payload, TrustTask};
 use vti_specs::device::set_wake::v0_2 as set_wake;
 use vti_specs::push::register::v0_2 as register;
@@ -151,6 +150,7 @@ pub struct SetWakeOutcome {
 /// provision this handle's allowlist (the device conveys the handle there next
 /// via [`build_device_set_wake`]).
 #[uniffi::export]
+#[allow(deprecated)] // 0.3 adds `selfControl`; the push gateway serves 0.2 until it moves
 pub fn build_push_register(
     env: PushEnvelope,
     registration: PushRegistration,
@@ -169,6 +169,7 @@ pub fn build_push_register(
 /// Parse a `push/register/0.2#response` — the opaque [`WakeHandle`] the gateway
 /// issued for the registered token.
 #[uniffi::export]
+#[allow(deprecated)] // 0.3 adds `selfControl`; the push gateway serves 0.2 until it moves
 pub fn parse_push_register_response(json: String) -> Result<WakeHandle, FfiError> {
     let doc: TrustTask<register::Response> = serde_json::from_str(&json).map_err(decode)?;
     Ok(WakeHandle {
@@ -279,15 +280,19 @@ fn to_wire_registration(reg: PushRegistration) -> Result<register::PushRegistrat
 
 /// Build the request envelope (issuer/recipient/issuedAt) for a push payload.
 fn envelope_doc<P: Payload>(env: &PushEnvelope, payload: P) -> Result<TrustTask<P>, FfiError> {
-    let issued_at = DateTime::parse_from_rfc3339(&env.issued_at)
-        .map_err(|e| FfiError::InvalidInput {
+    let issued_at =
+        affinidi_time::parse_rfc3339(&env.issued_at).map_err(|e| FfiError::InvalidInput {
             reason: format!("issued_at is not an RFC 3339 timestamp: {e}"),
-        })?
-        .with_timezone(&chrono::Utc);
+        })?;
     let mut doc = TrustTask::for_payload(env.id.clone(), payload);
     doc.issuer = env.issuer.clone();
     doc.recipient = env.recipient.clone();
-    doc.issued_at = Some(issued_at);
+    doc.issued_at =
+        Some(
+            vta_sdk::tt_time::to_timestamp(issued_at).map_err(|e| FfiError::InvalidInput {
+                reason: format!("issued_at cannot be written as RFC 3339: {e}"),
+            })?,
+        );
     Ok(doc)
 }
 

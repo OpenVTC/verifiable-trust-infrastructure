@@ -1560,12 +1560,28 @@ fn a_caller_may_omit_or_override_the_sign_in_portal() {
     assert_eq!(sign_in_portal_entries(&doc), vec![&custom]);
 }
 
+/// The built-ins for a node with no hosting endpoint: both wallet sign-in
+/// entries come from `URL`, and only when one is supplied.
+const DID_HOST_MESSAGING_TEMPLATES: [&str; 2] = ["did-host-didcomm", "did-host-tsp"];
+
+fn services_of_type<'a>(doc: &'a Value, ty: &str) -> Vec<&'a Value> {
+    doc["service"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["type"] == ty)
+        .collect()
+}
+
 #[test]
 fn templates_without_a_login_page_get_no_sign_in_portal() {
-    // Witness / watcher / mediator nodes serve no `/login`; deriving the
-    // entry is opt-in by declaring the variable, which they do not.
+    // Mediator, agent and other non-hosting nodes serve no `/login`; deriving
+    // the entry is opt-in by declaring the variable, which they do not.
     for name in BUILTIN_NAMES {
-        if DID_HOST_HTTP_TEMPLATES.contains(name) || *name == "vtc-host" {
+        if DID_HOST_HTTP_TEMPLATES.contains(name)
+            || DID_HOST_MESSAGING_TEMPLATES.contains(name)
+            || *name == "vtc-host"
+        {
             continue;
         }
         let tpl = load_embedded(name).unwrap();
@@ -1573,14 +1589,154 @@ fn templates_without_a_login_page_get_no_sign_in_portal() {
             !tpl.optional_vars.contains_key(SIGN_IN_PORTAL_SERVICE_VAR),
             "`{name}` declares {SIGN_IN_PORTAL_SERVICE_VAR}"
         );
+        assert!(
+            !tpl.optional_vars.contains_key(TRUST_TASK_HTTPS_SERVICE_VAR),
+            "`{name}` declares {TRUST_TASK_HTTPS_SERVICE_VAR}"
+        );
     }
+}
+
+/// Every `did-host-*` built-in mints a DID a wallet can sign in to: given an
+/// https public URL, its document lists `TrustTaskHTTPS` at `<origin>/api` and
+/// `SignInPortal` at `<origin>/login`, exactly what DID hosting's own
+/// readiness check (`did-hosting-control`'s `sign_in_readiness`) expects —
+/// the `dids-orbis.ic3.dev` case, minted from `did-host-didcomm` without them.
+#[test]
+fn every_did_host_template_advertises_wallet_sign_in_for_an_https_url() {
+    for name in BUILTIN_NAMES.iter().filter(|n| n.starts_with("did-host-")) {
+        let tpl = load_embedded(name).unwrap();
+        let mut vars = did_host_http_tsp_fixture_vars();
+        vars.insert_string("URL", "https://dids-orbis.ic3.dev");
+        let doc = tpl.render(&vars).unwrap();
+        assert_eq!(
+            services_of_type(&doc, "TrustTaskHTTPS"),
+            vec![&json!({
+                "id": "did:webvh:QmTEST:example.com#trust-tasks",
+                "type": "TrustTaskHTTPS",
+                "serviceEndpoint": "https://dids-orbis.ic3.dev/api",
+            })],
+            "`{name}`: {doc}"
+        );
+        assert_eq!(
+            sign_in_portal_entries(&doc),
+            vec![&json!({
+                "id": "did:webvh:QmTEST:example.com#sign-in-portal",
+                "type": "SignInPortal",
+                "serviceEndpoint": "https://dids-orbis.ic3.dev/login",
+            })],
+            "`{name}`: {doc}"
+        );
+    }
+}
+
+/// A node minted at a path serves its control plane at the origin root, so
+/// the Trust-Task base is `<origin>/api`, never `<URL>/api` — what DID
+/// hosting's readiness check expects, so the DID is right at mint time.
+#[test]
+fn every_did_host_template_puts_the_trust_task_base_on_the_url_origin() {
+    for name in BUILTIN_NAMES.iter().filter(|n| n.starts_with("did-host-")) {
+        let mut vars = did_host_http_tsp_fixture_vars();
+        vars.insert_string("URL", "https://host.example.com:8443/dids/node");
+        let doc = load_embedded(name).unwrap().render(&vars).unwrap();
+        let tt = services_of_type(&doc, "TrustTaskHTTPS");
+        assert_eq!(tt.len(), 1, "`{name}`: {doc}");
+        assert_eq!(
+            tt[0]["serviceEndpoint"], "https://host.example.com:8443/api",
+            "`{name}`"
+        );
+        assert_eq!(
+            sign_in_portal_entries(&doc)[0]["serviceEndpoint"],
+            "https://host.example.com:8443/login",
+            "`{name}`"
+        );
+        // WebVHHosting, where present, keeps the full URL.
+        for hosting in services_of_type(&doc, "WebVHHosting") {
+            assert_eq!(
+                hosting["serviceEndpoint"]["uri"],
+                "https://host.example.com:8443/dids/node"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_messaging_did_host_template_derives_from_the_url_origin_and_appends() {
+    for name in DID_HOST_MESSAGING_TEMPLATES {
+        let mut vars = did_host_didcomm_fixture_vars();
+        // A node minted at a path still serves its console at the origin.
+        vars.insert_string("URL", "https://host.example.com:8443/dids/node");
+        let doc = load_embedded(name).unwrap().render(&vars).unwrap();
+        let services = doc["service"].as_array().unwrap();
+        let n = services.len();
+        // The transports keep their canonical order; the sign-in entries come
+        // after them, where the upgrade step appends them to an existing DID.
+        assert_eq!(services[0]["type"], "TSPTransport", "`{name}`");
+        assert_eq!(services[n - 2]["type"], "TrustTaskHTTPS", "`{name}`");
+        assert_eq!(
+            services[n - 2]["serviceEndpoint"],
+            "https://host.example.com:8443/api"
+        );
+        assert_eq!(services[n - 1]["type"], "SignInPortal", "`{name}`");
+        assert_eq!(
+            services[n - 1]["serviceEndpoint"],
+            "https://host.example.com:8443/login"
+        );
+    }
+}
+
+#[test]
+fn a_plain_http_url_gets_no_portal_on_a_messaging_did_host_template() {
+    for name in DID_HOST_MESSAGING_TEMPLATES {
+        let tpl = load_embedded(name).unwrap();
+        // Loopback http: a local development node keeps its Trust-Task base.
+        let mut vars = did_host_didcomm_fixture_vars();
+        vars.insert_string("URL", "http://localhost:8530");
+        let doc = tpl.render(&vars).unwrap();
+        assert!(sign_in_portal_entries(&doc).is_empty(), "`{name}`: {doc}");
+        assert_eq!(
+            services_of_type(&doc, "TrustTaskHTTPS")[0]["serviceEndpoint"],
+            "http://localhost:8530/api",
+            "`{name}`"
+        );
+        // Plain http off loopback: neither.
+        let mut vars = did_host_didcomm_fixture_vars();
+        vars.insert_string("URL", "http://host.example.com");
+        let doc = tpl.render(&vars).unwrap();
+        assert!(sign_in_portal_entries(&doc).is_empty(), "`{name}`: {doc}");
+        assert!(
+            services_of_type(&doc, "TrustTaskHTTPS").is_empty(),
+            "`{name}`: {doc}"
+        );
+    }
+}
+
+#[test]
+fn a_messaging_did_host_template_without_a_url_is_unchanged() {
+    // A witness or watcher minted against a hosting server (`WEBVH_SERVER`)
+    // with no `URL` serves no console and gets neither entry.
+    for name in DID_HOST_MESSAGING_TEMPLATES {
+        let mut vars = did_host_didcomm_fixture_vars();
+        vars.insert_string("WEBVH_SERVER", "prod");
+        let doc = load_embedded(name).unwrap().render(&vars).unwrap();
+        assert!(sign_in_portal_entries(&doc).is_empty(), "`{name}`: {doc}");
+        assert!(
+            services_of_type(&doc, "TrustTaskHTTPS").is_empty(),
+            "`{name}`: {doc}"
+        );
+    }
+}
+
+#[test]
+fn a_caller_may_omit_the_derived_entries_on_a_messaging_did_host_template() {
     let mut vars = did_host_didcomm_fixture_vars();
     vars.insert_string("URL", "https://host.example.com");
+    vars.insert(SIGN_IN_PORTAL_SERVICE_VAR, Value::Null);
+    vars.insert(TRUST_TASK_HTTPS_SERVICE_VAR, Value::Null);
     let doc = load_embedded("did-host-didcomm")
         .unwrap()
         .render(&vars)
         .unwrap();
-    assert!(sign_in_portal_entries(&doc).is_empty(), "{doc}");
+    assert_eq!(doc["service"].as_array().unwrap().len(), 2, "{doc}");
 }
 
 #[test]
@@ -1977,6 +2133,52 @@ fn a_slot_cannot_name_an_algorithm_that_cannot_serve_its_purpose() {
     })))
     .expect_err("ML-DSA cannot agree a key");
     assert!(err.to_string().contains("cannot serve"), "got: {err}");
+}
+
+/// A signing slot takes every key type that signs and refuses every one that
+/// does not, whatever else it is good for.
+#[test]
+fn a_signing_slot_takes_exactly_the_key_types_that_sign() {
+    use crate::keys::KeyType;
+
+    // No wildcard: a new key type does not compile here until it is classified
+    // and, so that the loop below reaches it, added to `all`.
+    let signs = |key_type: &KeyType| match key_type {
+        KeyType::Ed25519
+        | KeyType::P256
+        | KeyType::MlDsa44
+        | KeyType::MlDsa65
+        | KeyType::MlDsa87 => true,
+        KeyType::X25519 | KeyType::MlKem1024 | KeyType::MlKem768X25519 | KeyType::MlKem1024P384 => {
+            false
+        }
+    };
+    let all = [
+        KeyType::Ed25519,
+        KeyType::P256,
+        KeyType::MlDsa44,
+        KeyType::MlDsa65,
+        KeyType::MlDsa87,
+        KeyType::X25519,
+        KeyType::MlKem1024,
+        KeyType::MlKem768X25519,
+        KeyType::MlKem1024P384,
+    ];
+    for key_type in all {
+        let name = serde_json::to_value(&key_type).unwrap();
+        // Alone, and as a fallback behind an algorithm that does sign.
+        for algorithms in [json!([name]), json!(["ed25519", name])] {
+            let result = DidTemplate::from_json(v2_template(json!({
+                "signing": { "purpose": "signing", "algorithms": algorithms },
+            })));
+            if signs(&key_type) {
+                result.unwrap_or_else(|e| panic!("{name} signs, but was refused: {e}"));
+            } else {
+                let err = result.expect_err("a key type that cannot sign is refused");
+                assert!(err.to_string().contains("cannot serve"), "{name}: {err}");
+            }
+        }
+    }
 }
 
 /// An algorithm this build does not know is named, not ignored.
@@ -2627,4 +2829,172 @@ fn trust_registry_prunes_every_transport_it_is_not_given() {
         assert_eq!(services.len(), 1, "only {kept} was supplied");
         assert_eq!(services[0]["type"], expected_type);
     }
+}
+
+// ── No published sealed-transfer key ────────────────────────────────────────
+
+fn pq_ka_template(keys: Value, document: Value) -> Value {
+    json!({
+        "schemaVersion": 2,
+        "name": "pq-ka",
+        "kind": "integration",
+        "keys": keys,
+        "document": document,
+    })
+}
+
+/// `xwing` is no algorithm any more: VTI publishes no X-Wing key, derived or
+/// minted (`vta/webvh/dids/update/1.4`, `xwingKeyNotOffered`).
+#[test]
+fn an_xwing_slot_is_refused() {
+    let mut doc = ml_kem_document();
+    doc["verificationMethod"][2]["type"] = json!("XWingKeyAgreementKey2026");
+    assert!(
+        DidTemplate::from_json(pq_ka_template(
+            json!({
+                "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+                "ka": { "purpose": "keyAgreement", "algorithms": ["x25519"] },
+                "pq-ka": { "purpose": "keyAgreement", "algorithms": ["xwing"] },
+            }),
+            doc,
+        ))
+        .is_err()
+    );
+}
+
+/// No built-in publishes a key for sealed transfers — neither an X-Wing key
+/// nor an ML-KEM-1024 sealed-transfer one. A community, the party a VTA seals
+/// short-lived storage credentials to, names a fresh key in each
+/// `external/credentials/issue/0.5` request instead, so `vtc-host` lists only
+/// its X25519 key under `keyAgreement`.
+#[test]
+fn no_builtin_publishes_a_sealing_key() {
+    for name in crate::did_templates::BUILTIN_NAMES {
+        let tpl = crate::did_templates::load_embedded(name).unwrap();
+        let text = tpl.document.to_string();
+        for term in ["XWingKeyAgreementKey2026", "MlKem1024SealedTransferKey2026"] {
+            assert!(!text.contains(term), "built-in `{name}` names {term}");
+        }
+        assert!(
+            tpl.key_slots()
+                .values()
+                .all(|s| s.algorithms.iter().all(|a| a != "xwing")),
+            "built-in `{name}`"
+        );
+    }
+    let tpl = crate::did_templates::load_embedded("vtc-host").unwrap();
+    let mut vars = TemplateVars::new();
+    for (k, v) in [
+        ("DID", "did:webvh:QmS:vtc.example"),
+        ("SIGNING_KEY_MB", "z6MkSigning"),
+        ("KA_KEY_MB", "z6LSKa"),
+        ("PQ_SIGNING_KEY_MB", "zPq"),
+        ("URL", "https://vtc.example"),
+    ] {
+        vars.insert_string(k, v);
+    }
+    let doc = tpl.render(&vars).unwrap();
+    assert_eq!(
+        doc["keyAgreement"],
+        json!(["did:webvh:QmS:vtc.example#key-1"])
+    );
+    assert_eq!(doc["verificationMethod"].as_array().unwrap().len(), 3);
+}
+
+// ── ML-KEM-1024 key-agreement slots (`keys/_shared/0.4`) ─────────────────────
+
+fn ml_kem_document() -> Value {
+    json!({
+        "id": "{DID}",
+        "verificationMethod": [
+            { "id": "{DID}#key-0", "type": "Multikey", "controller": "{DID}",
+              "publicKeyMultibase": "{SIGNING_KEY_MB}" },
+            { "id": "{DID}#key-1", "type": "Multikey", "controller": "{DID}",
+              "publicKeyMultibase": "{KA_KEY_MB}" },
+            { "id": "{DID}#key-2", "type": "Multikey", "controller": "{DID}",
+              "publicKeyMultibase": "{PQ_KA_KEY_MB}" },
+        ],
+        "keyAgreement": ["{DID}#key-1", "{DID}#key-2"],
+    })
+}
+
+/// An ML-KEM-1024 key agrees keys in a second slot beside the X25519 `ka`
+/// one; it never takes the `ka` slot and never signs.
+#[test]
+fn an_ml_kem_1024_slot_is_a_second_key_agreement_slot_only() {
+    let keys = |ka: &str, pq_purpose: &str| {
+        json!({
+            "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+            "ka": { "purpose": "keyAgreement", "algorithms": [ka] },
+            "pq-ka": { "purpose": pq_purpose, "algorithms": ["mlkem1024"] },
+        })
+    };
+    DidTemplate::from_json(pq_ka_template(
+        keys("x25519", "keyAgreement"),
+        ml_kem_document(),
+    ))
+    .expect("an ML-KEM-1024 slot beside the X25519 one is valid");
+
+    for (ka, pq_purpose) in [("mlkem1024", "keyAgreement"), ("x25519", "signing")] {
+        let err = DidTemplate::from_json(pq_ka_template(keys(ka, pq_purpose), ml_kem_document()))
+            .expect_err("ML-KEM-1024 in the ka slot or a signing slot");
+        assert!(err.to_string().contains("cannot serve"), "{err}");
+    }
+}
+
+/// Witnesses aren't supported yet: a value the document would silently drop is
+/// refused, in the three built-ins that once declared it and in a stored copy
+/// that still does. An empty value names none, and is what a stored copy's
+/// default is.
+#[test]
+fn a_witnesses_value_no_document_uses_is_refused() {
+    for name in ["room", "vtc-group", "vtc-event"] {
+        let tpl = load_embedded(name).unwrap();
+        assert!(!tpl.optional_vars.contains_key("WITNESSES"), "{name}");
+        let mut stored = tpl.clone();
+        stored.optional_vars.insert("WITNESSES".into(), json!([]));
+        for tpl in [tpl, stored] {
+            let mut vars = ambient_vars();
+            vars.insert_string("KA_KEY_MB", "z6LSka");
+            for required in tpl.required_vars.clone() {
+                vars.insert_string(required, "did:example:value");
+            }
+            tpl.render(&vars).expect("no WITNESSES");
+            for none in [json!([]), json!(null), json!({}), json!("")] {
+                vars.insert("WITNESSES", none.clone());
+                tpl.render(&vars)
+                    .unwrap_or_else(|e| panic!("{name}: {none} names no witness: {e}"));
+            }
+            for some in [
+                json!(["did:key:z6MkWitness"]),
+                json!("did:key:z6MkWitness"),
+                json!({ "threshold": 1, "witnesses": [{ "id": "z6MkWitness" }] }),
+            ] {
+                vars.insert("WITNESSES", some);
+                let err = tpl.render(&vars).expect_err(name).to_string();
+                assert!(
+                    err.contains("WITNESSES") && err.contains("aren't supported yet"),
+                    "{name}: {err}"
+                );
+            }
+        }
+    }
+}
+
+/// A template of one's own that writes `{WITNESSES}` into its document uses
+/// the value, so it is not refused.
+#[test]
+fn a_witnesses_variable_a_document_uses_is_rendered() {
+    let tpl = DidTemplate::from_json(json!({
+        "schemaVersion": 1,
+        "name": "own",
+        "kind": "own",
+        "methods": ["webvh"],
+        "requiredVars": ["WITNESSES"],
+        "document": { "id": "{DID}", "seenBy": "{WITNESSES}" }
+    }))
+    .unwrap();
+    let mut vars = ambient_vars();
+    vars.insert("WITNESSES", json!(["a"]));
+    assert_eq!(tpl.render(&vars).unwrap()["seenBy"], json!(["a"]));
 }

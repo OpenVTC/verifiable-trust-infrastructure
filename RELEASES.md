@@ -32,8 +32,8 @@ set when the previous release goes GA.
 | Banyan | — | — | — | 2026-06-22 (`Banyan`) | — | end of life |
 | Cypress | — | — | 2026-08-02 | 2026-08-18 (`Cypress`) | — | end of life |
 | Dogwood | — | — | 2026-08-29 | 2026-08-30 | `VTI-Dogwood-R1` 2026-09-01 | end of life — no branch (below) |
-| Eucalyptus | `release/eucalyptus` | standard | 2026-09-17 | 2026-10-07 | — | supported (N-1) |
-| Fig | `release/fig` | standard | 2026-11-25 (`VTI-Fig-RC-0`) | 2026-11-27 (`VTI-Fig`) | — | **supported (N)** |
+| Eucalyptus | `release/eucalyptus` | standard | 2026-09-17 | 2026-10-07 | — | end of life — 2026-12-22, ahead of Ginkgo's GA |
+| Fig | `release/fig` | standard | 2026-11-25 (`VTI-Fig-RC-0`) | 2026-11-27 (`VTI-Fig`) | `VTI-Fig-R1` 2026-11-30 (member portal room chat) | **supported (N)** |
 | Ginkgo | — | — | TBD | 2026-12-25 – 2027-01-08 (Fig GA + 4–6 weeks) | — | in development on `main` |
 
 Aspen to Eucalyptus went out as tags on `main`, before release branches
@@ -81,21 +81,31 @@ The tags keep the convention every release before this tooling used
   make one.
 
 "Supported" means fixes for security problems and for defects that break a
-deployment are backported and released. Features never are.
+deployment are backported and released. Features may be too: a named release is
+what keeps the repositories it spans in step, so when work that several of them
+depend on lands after the cut, it goes out as a point release of the current
+named release rather than waiting for the next one (VTI-Fig-R1 took the member
+portal's room chat this way).
 
 ## What goes on a release branch
 
-**Fix on `main` first, then backport.** Label the merged PR
+**Land on `main` first, then backport.** Label the merged PR
 `backport release/<name>` (one label per target branch); `backport.yml` opens the
 cherry-pick as a PR on that branch, as a draft carrying the conflict if it does
-not apply cleanly. Only fix on the release branch directly when the code there
-no longer exists on `main`: a maintainer adds the `release-direct` label to that
-PR, and its description says why.
+not apply cleanly. A PR made on the release branch by hand carries the
+`release-direct` label, added by a maintainer, and its description says why:
+when the code there no longer exists on `main`, or when a run of merged PRs that
+build on one another goes over as one PR of `git cherry-pick -x` commits (it
+names each PR it carries) rather than as a chain of backports each waiting on
+the last.
 
-A release branch takes fixes, security changes and docs. It never takes a
-feature, and it **cannot** take a breaking change to a published crate:
-`prepare-release-branch.py` runs `cargo semver-checks --release-type patch` and
-refuses. Rework the fix to keep the API, or leave it on `main`.
+A release branch takes fixes, security changes, docs and — when the
+maintainers decide a named release needs it — features. It **cannot** take a
+breaking change to a published crate: `prepare-release-branch.py` runs
+`cargo semver-checks --release-type patch` and refuses on any major-level
+failure. Minor-level failures (an addition, a new `#[deprecated]`) are allowed
+and listed in the prep PR. Rework the change to keep the API, or leave it on
+`main`.
 
 The `branch rules` check (`check-branch-rules.py`) holds all of this: a PR into
 `release/**` is a bot backport, a prep PR or labelled `release-direct`; only the
@@ -180,10 +190,14 @@ These are settings, not files, so they are not in this PR:
 
 - **Ruleset on `release/**`:** require a PR, require the CI jobs and
   `branch rules`, block force pushes and deletion.
-- **Ruleset on `main`:** require a PR, and require `branch rules`. Allow `RELEASE_PLZ_TOKEN`'s identity to create the
-  branch (`cut-release.py`).
+- **Ruleset on `main`:** require a PR, and require `branch rules`. Allow the
+  release manager, who runs `cut-release.py`, to create the branch.
 - **Ruleset on `nightly`:** block force pushes and deletion; only
-  `RELEASE_PLZ_TOKEN`'s identity may update it.
-- **`RELEASE_PLZ_TOKEN`** needs contents, pull-requests and actions (read)
-  permission. Pushes and PRs made with `GITHUB_TOKEN` trigger no workflows, so
-  nightly, backports and prep PRs all use it.
+  `RELEASE_PLZ_TOKEN`'s identity (the admin role) may update it.
+- **`RELEASE_PLZ_TOKEN`**, a fine-grained PAT (contents, pull-requests and
+  workflows write, actions read, this repository only), or the optional
+  release GitHub App. Pushes and PRs made with `GITHUB_TOKEN` trigger no
+  workflows, so nightly, backports and prep PRs all use it. It is a secret of
+  the `release` and `release-bot` environments, never of the repository
+  (RELEASING.md, "Setup this depends on"), so *Prepare a named release* runs
+  in `release` and waits for its reviewer.

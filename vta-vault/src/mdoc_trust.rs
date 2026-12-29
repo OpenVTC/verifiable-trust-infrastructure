@@ -52,7 +52,7 @@
 //! has not configured trust anchors cannot receive mdocs at all, which is the
 //! safe direction for a check whose entire purpose is deciding what to trust.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use x509_parser::prelude::*;
 
@@ -154,7 +154,7 @@ impl IacaTrustAnchors {
     pub fn resolve_issuer_key(
         &self,
         issuer_auth: &coset::CoseSign1,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Vec<u8>, AppError> {
         if self.anchors.is_empty() {
             return Err(AppError::Validation(
@@ -170,12 +170,12 @@ impl IacaTrustAnchors {
 
         // Validity window, before any signature work — an expired DS is a
         // cheaper and more specific rejection than a failed chain.
-        let now_asn1 = ASN1Time::from_timestamp(now.timestamp())
+        let now_asn1 = ASN1Time::from_timestamp(crate::time_fmt::unix_seconds(now))
             .map_err(|e| AppError::Internal(format!("clock conversion: {e}")))?;
         if !leaf.validity().is_valid_at(now_asn1) {
             return Err(AppError::Validation(format!(
                 "mdoc Document Signer certificate is not valid at {} (validity {} .. {})",
-                now.to_rfc3339(),
+                crate::time_fmt::rfc3339_offset(now),
                 leaf.validity().not_before,
                 leaf.validity().not_after
             )));
@@ -397,8 +397,8 @@ mod tests {
         sign1
     }
 
-    fn now() -> DateTime<Utc> {
-        Utc::now()
+    fn now() -> SystemTime {
+        SystemTime::now()
     }
 
     #[test]

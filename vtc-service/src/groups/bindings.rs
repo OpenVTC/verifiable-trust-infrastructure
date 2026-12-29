@@ -34,20 +34,26 @@
 //!   with the same actions, valid `validFor` from now, which the member collects
 //!   from `vtc/rooms/offers/list/0.3` (bindings/add item 6).
 //!
+//! An event's hosts bind a room the same way (`vtc/events/attachments/add`, VTI-EVT-240): each
+//! such attachment is read here as a binding of group `event:<eventId>`, covering the event's
+//! registrants it admits ([`crate::community_events::attachments`]).
+//!
 //! A VTA that does not answer is retried on a capped, jittered backoff kept in
 //! memory: a restart retries at once, which a reconciler whose every step is
 //! idempotent may do.
 
+use crate::clock;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
+use crate::community_events::attachments::EVENT_SOURCE_PREFIX;
 use crate::rooms::community::{DepartureCause, MemberRecord, OwnedRoom, Renewal};
 use crate::server::AppState;
 
@@ -69,7 +75,8 @@ pub struct Binding {
     /// `active` or `removing` (`pending` is never written: no binding this
     /// community serves is held for consent).
     pub state: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     pub created_by: String,
     pub reason: String,
     /// For a `grants` or `role` binding, the administrator whose authority it
@@ -89,7 +96,7 @@ impl Binding {
             "bindingId": self.binding_id,
             "binding": self.binding,
             "state": self.state,
-            "createdAt": self.created_at,
+            "createdAt": crate::clock::rfc3339(self.created_at),
             "createdBy": self.created_by,
         })
     }
@@ -105,7 +112,7 @@ impl Binding {
 pub struct RoomBinding {
     pub room_id: String,
     pub actions: Vec<String>,
-    pub valid_for: chrono::Duration,
+    pub valid_for: Duration,
 }
 
 impl RoomBinding {
@@ -128,13 +135,13 @@ impl RoomBinding {
                 .iter()
                 .filter_map(|a| a.as_str().map(str::to_string))
                 .collect(),
-            valid_for: chrono::Duration::days(days),
+            valid_for: clock::days(days),
         })
     }
 
     /// How long before an admission's expiry it is renewed: a third of its life.
-    pub fn renew_within(&self) -> chrono::Duration {
-        (self.valid_for / 3).max(chrono::Duration::hours(1))
+    pub fn renew_within(&self) -> Duration {
+        (self.valid_for / 3).max(clock::hours(1))
     }
 }
 
@@ -248,7 +255,7 @@ pub fn spawn(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) 
                 _ = WAKE.notified() => {}
             }
             wait = TICK;
-            if let Err(e) = reconcile(&state, Utc::now()).await {
+            if let Err(e) = reconcile(&state, SystemTime::now()).await {
                 tracing::warn!(error = %e, "group binding reconciliation failed");
             }
         }
@@ -256,10 +263,10 @@ pub fn spawn(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) 
 }
 
 /// The retry schedule of each step that asks the VTA, by step.
-static RETRIES: LazyLock<Mutex<HashMap<String, (u32, DateTime<Utc>)>>> =
+static RETRIES: LazyLock<Mutex<HashMap<String, (u32, SystemTime)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn due(step: &str, now: DateTime<Utc>) -> bool {
+fn due(step: &str, now: SystemTime) -> bool {
     RETRIES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -267,7 +274,7 @@ fn due(step: &str, now: DateTime<Utc>) -> bool {
         .is_none_or(|(_, next)| *next <= now)
 }
 
-fn failed(step: &str, now: DateTime<Utc>) -> u32 {
+fn failed(step: &str, now: SystemTime) -> u32 {
     use rand::RngExt as _;
     let mut map = RETRIES.lock().unwrap_or_else(|p| p.into_inner());
     let attempts = map.get(step).map_or(0, |(a, _)| *a) + 1;
@@ -279,7 +286,7 @@ fn failed(step: &str, now: DateTime<Utc>) -> u32 {
     let secs = half + rand::rng().random_range(0..=ceiling - half);
     map.insert(
         step.to_string(),
-        (attempts, now + chrono::Duration::seconds(secs as i64)),
+        (attempts, now + clock::seconds(secs as i64)),
     );
     attempts
 }
@@ -291,14 +298,12 @@ fn succeeded(step: &str) {
         .remove(step);
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
-fn parse(t: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(t)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+fn parse(t: &str) -> Option<SystemTime> {
+    affinidi_time::parse_rfc3339(t).ok()
 }
 
 /// What a pass did.
@@ -342,21 +347,23 @@ async fn members_of(state: &AppState, group_id: &str) -> Result<BTreeSet<String>
 
 /// One pass at `now`: the room bindings' offers, withdrawals and renewals,
 /// then every member's group grants (`super::authority`).
-pub async fn reconcile(state: &AppState, now: DateTime<Utc>) -> Result<Report, AppError> {
+pub async fn reconcile(state: &AppState, now: SystemTime) -> Result<Report, AppError> {
     let report = reconcile_rooms(state, now).await?;
     super::authority::provision_all(state).await?;
     Ok(report)
 }
 
 /// The room bindings' part of [`reconcile`].
-async fn reconcile_rooms(state: &AppState, now: DateTime<Utc>) -> Result<Report, AppError> {
+async fn reconcile_rooms(state: &AppState, now: SystemTime) -> Result<Report, AppError> {
     let mut report = Report::default();
     let ks = state.directory.ks();
-    let bindings: Vec<Binding> = all(ks)
+    let mut bindings: Vec<Binding> = all(ks)
         .await?
         .into_iter()
         .filter(|b| b.room().is_some())
         .collect();
+    // A room bound to an event's roster is a source as a group's binding is (VTI-EVT-240).
+    bindings.extend(crate::community_events::attachments::room_bindings(state, now).await?);
     if bindings.is_empty() {
         return Ok(report);
     }
@@ -375,7 +382,16 @@ async fn reconcile_rooms(state: &AppState, now: DateTime<Utc>) -> Result<Report,
     let mut covered: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut groups_seen: HashMap<String, BTreeSet<String>> = HashMap::new();
     for b in &bindings {
-        if b.state != Binding::ACTIVE || super::get(ks, &b.group_id).await?.is_none() {
+        if b.state != Binding::ACTIVE {
+            continue;
+        }
+        if b.group_id.starts_with(EVENT_SOURCE_PREFIX) {
+            let members =
+                crate::community_events::attachments::room_members(state, &b.binding_id).await?;
+            covered.insert(b.binding_id.clone(), members);
+            continue;
+        }
+        if super::get(ks, &b.group_id).await?.is_none() {
             continue;
         }
         let members = match groups_seen.get(&b.group_id) {
@@ -445,7 +461,11 @@ async fn reconcile_rooms(state: &AppState, now: DateTime<Utc>) -> Result<Report,
             .iter()
             .any(|r| r.state != MemberRecord::REMOVED && r.sources.contains(&b.binding_id));
         if !named {
-            delete(ks, &b.group_id, &b.binding_id).await?;
+            if b.group_id.starts_with(EVENT_SOURCE_PREFIX) {
+                crate::community_events::attachments::forget_removed(state, &b.binding_id).await?;
+            } else {
+                delete(ks, &b.group_id, &b.binding_id).await?;
+            }
             report.deleted.push(b.binding_id.clone());
         }
     }
@@ -463,7 +483,7 @@ async fn offer_or_cover(
     rb: &RoomBinding,
     room: &OwnedRoom,
     did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     report: &mut Report,
 ) -> Result<(), AppError> {
     let rooms = &state.community_rooms;
@@ -531,7 +551,11 @@ async fn offer_or_cover(
     let mut row = crate::trust_tasks::community_room_tasks::change("memberOffered", room);
     row.member = Some(did.to_string());
     row.actions = rb.actions.clone();
-    row.reason = Some(format!("Group room binding {}.", b.binding_id));
+    row.reason = Some(if b.group_id.starts_with(EVENT_SOURCE_PREFIX) {
+        format!("Event room binding {}.", b.binding_id)
+    } else {
+        format!("Group room binding {}.", b.binding_id)
+    });
     crate::trust_tasks::community_room_tasks::audit(state, actor, row).await;
     report.offered.push((rb.room_id.clone(), did.to_string()));
     Ok(())
@@ -545,7 +569,7 @@ async fn settle_sources(
     record: MemberRecord,
     covered: &HashMap<String, BTreeSet<String>>,
     by_id: &HashMap<&str, &Binding>,
-    now: DateTime<Utc>,
+    now: SystemTime,
     report: &mut Report,
 ) -> Result<(), AppError> {
     if record.sources.is_empty() {
@@ -612,7 +636,7 @@ async fn settle_sources(
     let Some(until) = parse(&record.valid_until) else {
         return Ok(());
     };
-    if until - now > rb.renew_within() {
+    if clock::since(until, now) > rb.renew_within() {
         return Ok(());
     }
     let step = format!("renew:{}:{}", record.room_id, record.member);
@@ -679,8 +703,8 @@ mod tests {
             "validFor": "P30D",
         }))
         .unwrap();
-        assert_eq!(rb.valid_for, chrono::Duration::days(30));
-        assert_eq!(rb.renew_within(), chrono::Duration::days(10));
+        assert_eq!(rb.valid_for, clock::days(30));
+        assert_eq!(rb.renew_within(), clock::days(10));
         assert!(RoomBinding::from_spec(&json!({ "kind": "grants", "grants": [] })).is_none());
     }
 

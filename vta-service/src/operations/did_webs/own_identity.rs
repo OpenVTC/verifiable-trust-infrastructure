@@ -108,7 +108,7 @@ pub async fn create_own_identity(
         .into());
     }
 
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     crate::webvh_store::store_server(
         deps.webvh_ks,
         &vta_sdk::webvh::WebvhServerRecord {

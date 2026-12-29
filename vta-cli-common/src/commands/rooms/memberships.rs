@@ -150,7 +150,8 @@ pub async fn cmd_rooms_memberships(
         let room_access = r.room_access.as_ref().map(ToString::to_string);
         let purge_at = r
             .purge_at
-            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            .as_ref()
+            .map(|t| crate::time_fmt::display_rfc3339_secs(t.system_time()));
         let condition = room_condition(&room_state, room_access.as_deref(), purge_at.as_deref());
         println!(
             "{room_id}  {}  [{}]  {}  {}{}",

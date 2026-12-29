@@ -41,7 +41,7 @@ import {
   generateSessionKey,
   keepSessionKeyForPortal,
   missingDidServices,
-  NOT_AN_ADMIN,
+  NOT_ADMINISTRATOR,
   retryAfterMs,
   OobError,
   openRequest,
@@ -61,7 +61,7 @@ type Phase =
   | { kind: "lapsed" }
   | { kind: "claimed"; requestId: string; matchNumber: string }
   | { kind: "confirm"; result: RedeemResult }
-  | { kind: "ended"; reason: "declined" | "cancelled" | "expired" | "notAnAdmin" }
+  | { kind: "ended"; reason: "declined" | "cancelled" | "expired" | "notAdministrator" }
   | { kind: "error"; message: string };
 
 /** Tries for the config on page load, and for a code request a rate limit
@@ -136,8 +136,8 @@ const MIN_CODE_LIFE_MS = 10_000;
 /** What an ended sign-in says. */
 function endedMessage(reason: Extract<Phase, { kind: "ended" }>["reason"]): string {
   switch (reason) {
-    case "notAnAdmin":
-      return "This identity isn't an administrator of this community.";
+    case "notAdministrator":
+      return "This identity is not an administrator of this community.";
     case "declined":
       return "The sign-in was declined.";
     case "cancelled":
@@ -283,8 +283,29 @@ export function WalletSignIn({
         const ctl = new AbortController();
         abortRef.current = ctl;
         try {
-          const result = await redeemOnce(cfg, requestId, ctl.signal);
+          const outcome = await redeemOnce(cfg, requestId, ctl.signal);
           if (runRef.current !== run) return;
+          if (outcome.kind === "pending") {
+            if (outcome.matchNumber !== undefined) {
+              claimed = true;
+              setPhase({ kind: "claimed", requestId, matchNumber: outcome.matchNumber });
+            }
+            continue;
+          }
+          if (outcome.kind === "declined" || outcome.kind === "cancelled") {
+            forgetSessionKey();
+            setPhase({
+              kind: "ended",
+              reason:
+                outcome.kind === "cancelled"
+                  ? "cancelled"
+                  : outcome.reason === NOT_ADMINISTRATOR
+                    ? "notAdministrator"
+                    : "declined",
+            });
+            return;
+          }
+          const result = outcome.result;
           if (result.audience !== audience) {
             // Never carry on with a session this page did not ask for.
             forgetSessionKey();
@@ -308,30 +329,10 @@ export function WalletSignIn({
             continue;
           }
           switch (e.code) {
-            case "pending": {
-              const n = e.details.matchNumber;
-              if (typeof n === "string") {
-                claimed = true;
-                setPhase({ kind: "claimed", requestId, matchNumber: n });
-              }
-              continue;
-            }
             case "rateLimited":
               // Wait out the limit, then poll the same request again.
               await sleep(retryAfterMs(e));
               continue;
-            case "declined":
-              forgetSessionKey();
-              setPhase({
-                kind: "ended",
-                reason:
-                  e.details.reason === NOT_AN_ADMIN
-                    ? "notAnAdmin"
-                    : e.details.state === "cancelled"
-                      ? "cancelled"
-                      : "declined",
-              });
-              return;
             case "requestExpired":
             case "requestNotFound":
               if (!claimed) {
@@ -570,7 +571,7 @@ export function WalletSignIn({
       {phase.kind === "ended" && (
         <div className="alert" role="alert">
           <p className="alert-title">{endedMessage(phase.reason)}</p>
-          {phase.reason === "notAnAdmin" && (
+          {phase.reason === "notAdministrator" && (
             <p>
               The console admits identities this community's ACL holds as administrators. If
               you hold more than one identity, approve with the one that administers it.

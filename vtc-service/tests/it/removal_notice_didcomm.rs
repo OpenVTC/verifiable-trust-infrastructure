@@ -18,6 +18,7 @@
 #![cfg(feature = "transport-harness")]
 
 use std::time::Duration;
+use vtc_service::clock;
 
 use serde_json::Value;
 
@@ -69,6 +70,7 @@ async fn seed_member(mock: &MockVtcTransport, did: &str, role: VtcRole) {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -129,12 +131,12 @@ async fn an_admin_removal_reaches_the_member_signed() {
     let at = |member: &str| {
         doc.get(member)
             .and_then(Value::as_str)
-            .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
+            .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
             .unwrap_or_else(|| panic!("the notice states its {member}"))
     };
     assert_eq!(
-        at("expiresAt") - at("issuedAt"),
-        chrono::TimeDelta::days(30),
+        clock::since(at("expiresAt"), at("issuedAt")),
+        clock::days(30),
         "the expiry is the close of the thirty-day delivery window"
     );
 
@@ -189,9 +191,28 @@ async fn a_purge_says_it_was_a_purge() {
 
     seed_member(&mock, &member_did, VtcRole::Member).await;
 
-    purge_member(&mock.vtc.state, super_admin, &member_did)
-        .await
-        .expect("purge succeeds");
+    // Every purge takes the actor's gesture, bound to the document (VTI-B126).
+    const PURGE: &str = "https://trusttasks.org/spec/vtc/members/purge/0.1";
+    let payload = serde_json::json!({ "did": member_did });
+    vtc_service::acl::bound_step_up::record_mark_for_test(
+        &mock.vtc.state,
+        super_admin,
+        PURGE,
+        &payload,
+    )
+    .await
+    .unwrap();
+    purge_member(
+        &mock.vtc.state,
+        super_admin,
+        &member_did,
+        vtc_service::acl::admin_consent::Operation {
+            type_uri: PURGE,
+            payload: &payload,
+        },
+    )
+    .await
+    .expect("purge succeeds");
 
     let doc = member
         .next_trust_task(Duration::from_secs(30))

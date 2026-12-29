@@ -1,0 +1,143 @@
+{
+  "assertion": {
+    "id": "oaGhoaGhoaGhoaGhoaGhoQ",
+    "rawId": "oaGhoaGhoaGhoaGhoaGhoQ",
+    "response": {
+      "authenticatorData": "VduyfkyGrjhV4Fi0rr9tv9CeKc5GRQxGYYQgM1-gP3QFAAAABw",
+      "clientDataJSON": "eyJjaGFsbGVuZ2UiOiJGU2RoLWpObnJROTZuQmtqUHFqUUVIanlDbTJKaUpTNThuazdtdmRqTEVjIiwiY3Jvc3NPcmlnaW4iOmZhbHNlLCJvcmlnaW4iOiJodHRwczovL3Z0Yy5leGFtcGxlLmNvbSIsInR5cGUiOiJ3ZWJhdXRobi5nZXQifQ",
+      "signature": "lgfK3bp0lynbwwgQJlkQGALo-uQQ5YjFK66P4no2FmEyye0hejM6lyVnEtQTs9TV3UEWdtC1O4dJFekwQ6DGBg"
+    },
+    "type": "public-key"
+  },
+  "creationOptions": {
+    "publicKey": {
+      "attestation": "none",
+      "authenticatorSelection": {
+        "requireResidentKey": false,
+        "residentKey": "discouraged",
+        "userVerification": "required"
+      },
+      "challenge": "epp5US_LNkyeU4Nh58JPjpXQ8mR9oxrZs7BHk9lgVAQ",
+      "extensions": {
+        "credProps": true,
+        "credentialProtectionPolicy": "userVerificationRequired",
+        "enforceCredentialProtectionPolicy": false,
+        "uvm": true
+      },
+      "pubKeyCredParams": [
+        {
+          "alg": -7,
+          "type": "public-key"
+        },
+        {
+          "alg": -257,
+          "type": "public-key"
+        }
+      ],
+      "rp": {
+        "id": "vtc.example.com",
+        "name": "Verifiable Trust Infrastructure"
+      },
+      "timeout": 300000,
+      "user": {
+        "displayName": "Golden",
+        "id": "AQIDBAUGBwgJCgsMDQ4PEA",
+        "name": "golden"
+      }
+    }
+  },
+  "origin": "https://vtc.example.com",
+  "passkey": {
+    "cred": {
+      "attestation": {
+        "data": "None",
+        "metadata": "None"
+      },
+      "attestation_format": "none",
+      "backup_eligible": false,
+      "backup_state": false,
+      "counter": 0,
+      "cred": {
+        "key": {
+          "EC_OKP": {
+            "curve": "ED25519",
+            "x": "1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No"
+          }
+        },
+        "type_": "EDDSA"
+      },
+      "cred_id": "oaGhoaGhoaGhoaGhoaGhoQ",
+      "extensions": {
+        "appid": "NotRequested",
+        "cred_props": "Ignored",
+        "cred_protect": "Ignored",
+        "hmac_create_secret": "NotRequested"
+      },
+      "registration_policy": "required",
+      "transports": null,
+      "user_verified": true
+    }
+  },
+  "passkeyAfter": {
+    "cred": {
+      "attestation": {
+        "data": "None",
+        "metadata": "None"
+      },
+      "attestation_format": "none",
+      "backup_eligible": false,
+      "backup_state": false,
+      "counter": 7,
+      "cred": {
+        "key": {
+          "EC_OKP": {
+            "curve": "ED25519",
+            "x": "1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No"
+          }
+        },
+        "type_": "EDDSA"
+      },
+      "cred_id": "oaGhoaGhoaGhoaGhoaGhoQ",
+      "extensions": {
+        "appid": "NotRequested",
+        "cred_props": "Ignored",
+        "cred_protect": "Ignored",
+        "hmac_create_secret": "NotRequested"
+      },
+      "registration_policy": "required",
+      "transports": null,
+      "user_verified": true
+    }
+  },
+  "registrationResponse": {
+    "id": "oaGhoaGhoaGhoaGhoaGhoQ",
+    "rawId": "oaGhoaGhoaGhoaGhoaGhoQ",
+    "response": {
+      "attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVhxVduyfkyGrjhV4Fi0rr9tv9CeKc5GRQxGYYQgM1-gP3RFAAAAAAAAAAAAAAAAAAAAAAAAAAAAEKGhoaGhoaGhoaGhoaGhoaGkAQEDJyAGIVgg1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No",
+      "clientDataJSON": "eyJjaGFsbGVuZ2UiOiJlcHA1VVNfTE5reWVVNE5oNThKUGpwWFE4bVI5b3hyWnM3QkhrOWxnVkFRIiwiY3Jvc3NPcmlnaW4iOmZhbHNlLCJvcmlnaW4iOiJodHRwczovL3Z0Yy5leGFtcGxlLmNvbSIsInR5cGUiOiJ3ZWJhdXRobi5jcmVhdGUifQ"
+    },
+    "type": "public-key"
+  },
+  "requestOptions": {
+    "publicKey": {
+      "allowCredentials": [
+        {
+          "id": "oaGhoaGhoaGhoaGhoaGhoQ",
+          "type": "public-key"
+        }
+      ],
+      "challenge": "FSdh-jNnrQ96nBkjPqjQEHjyCm2JiJS58nk7mvdjLEc",
+      "rpId": "vtc.example.com",
+      "timeout": 300000,
+      "userVerification": "required"
+    }
+  },
+  "result": {
+    "backupEligible": false,
+    "backupState": false,
+    "counter": 7,
+    "needsUpdate": true,
+    "userVerified": true
+  },
+  "rpId": "vtc.example.com"
+}

@@ -35,6 +35,7 @@ pub mod roll;
 pub mod sweeper;
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -83,7 +84,8 @@ pub struct Elections {
     #[cfg(feature = "voting")]
     registrar: tokio::sync::OnceCell<Arc<vti_voting::registrar::Registrar>>,
     /// Ticket issuance for one election is one critical section (tickets/issue item 8), and a
-    /// rotation carrying a member's tickets to a new DID is inside it too.
+    /// rotation carrying a member's tickets to a new DID is inside it too. An early close stops
+    /// issuance inside it, so no ticket is being issued once the close is sent.
     issue_lock: tokio::sync::Mutex<()>,
 }
 
@@ -130,7 +132,7 @@ impl Elections {
     /// A store failure; the elections closed before it stay closed.
     pub async fn close_issuance_after_restore(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: SystemTime,
     ) -> Result<Vec<String>, crate::error::AppError> {
         let _guard = self.issue_lock.lock().await;
         let mut closed = Vec::new();

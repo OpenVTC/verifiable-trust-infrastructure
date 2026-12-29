@@ -6,8 +6,8 @@ use affinidi_openid4vci::issuer::{
     create_credential_offer, create_credential_response, validate_credential_request,
 };
 use affinidi_openid4vci::{CredentialOffer, CredentialRequest, CredentialResponse};
-use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use vta_sdk::jws::JwsKey;
 use vti_common::error::AppError;
 
@@ -84,7 +84,7 @@ fn verify_with_key(
     parts: ProofParts<'_>,
     key: &JwsKey,
     expected_aud: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<ProvenHolderProof, AppError> {
     let payload = key.verify_compact(parts.jwt).map_err(|e| match e {
         vta_sdk::jws::JwsError::BadSignature => {
@@ -103,7 +103,7 @@ fn verify_with_key(
         .get("iat")
         .and_then(Value::as_i64)
         .ok_or_else(|| AppError::Validation("key-binding proof has no numeric `iat`".into()))?;
-    let now_secs = now.timestamp();
+    let now_secs = affinidi_time::unix_seconds(now);
     if iat > now_secs + PROOF_FUTURE_SKEW_SECS {
         return Err(AppError::Validation(
             "key-binding proof `iat` is in the future".into(),
@@ -136,7 +136,7 @@ fn verify_with_key(
 pub fn verify_oid4vci_proof(
     proof_jwt: &str,
     expected_aud: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<ProvenHolderProof, AppError> {
     let parts = proof_parts(proof_jwt)?;
     if !parts.holder_did.starts_with("did:key:") {
@@ -162,7 +162,7 @@ pub fn verify_oid4vci_proof(
 pub async fn verify_oid4vci_proof_resolved(
     proof_jwt: &str,
     expected_aud: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     resolver: &crate::credentials::vm_resolver::DidVmResolver,
 ) -> Result<ProvenHolderProof, AppError> {
     let parts = proof_parts(proof_jwt)?;
@@ -191,7 +191,7 @@ pub async fn issue_on_request(
     credential: Value,
     expected_holder_did: &str,
     issuer_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     resolver: &crate::credentials::vm_resolver::DidVmResolver,
 ) -> Result<CredentialResponse, AppError> {
     // Structural validation (format present, vct/doctype for the format,

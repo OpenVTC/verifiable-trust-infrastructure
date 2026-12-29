@@ -13,8 +13,8 @@ the VTA and VTC service crates:
   a local fjall embedded database or a vsock-proxied backend (for TEE enclaves).
   Both variants support transparent AES-256-GCM encryption via `.with_encryption()`.
 - **Auth infrastructure** -- JWT encoding/decoding (EdDSA / Ed25519), session
-  management, and axum `FromRequestParts` extractors (`AuthClaims`, `ManageAuth`,
-  `AdminAuth`, `SuperAdminAuth`).
+  management, and axum `FromRequestParts` extractors (`AuthClaims`,
+  `AdminAuth`, `StepUpAuth`).
 - **ACL** -- `AclEntry`, `Role`, CRUD operations, and validation.
 - **Error types** -- `AppError` enum with `IntoResponse` for consistent HTTP
   error handling.

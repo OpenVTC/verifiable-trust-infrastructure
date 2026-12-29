@@ -23,8 +23,6 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::AppConfig;
@@ -39,6 +37,19 @@ pub struct EmbeddedVta {
     rest_addr: SocketAddr,
     shutdown: CancellationToken,
     thread: Option<JoinHandle<Result<(), AppError>>>,
+    /// The running service's store, seed store, config and at-rest key, kept
+    /// so the host can take a backup in-process ([`EmbeddedVta::export_backup`],
+    /// which needs `setup` for its local-operator claim).
+    #[cfg(feature = "setup")]
+    backup: BackupHandles,
+}
+
+/// What [`EmbeddedVta::export_backup`] reads.
+#[cfg(feature = "setup")]
+struct BackupHandles {
+    store: Store,
+    seed_store: Arc<dyn SeedStore>,
+    config: AppConfig,
 }
 
 impl EmbeddedVta {
@@ -74,13 +85,25 @@ impl EmbeddedVta {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(AppError::Io)?;
         let rest_addr = listener.local_addr().map_err(AppError::Io)?;
 
-        let store = Store::open_with(&config.store, &config.fjall)?;
+        let store = Store::open_with(&config.store, &config.fjall)?
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let seed_store: Arc<dyn SeedStore> = match seed_store {
             Some(s) => s,
             None => Arc::from(create_seed_store(&config)?),
         };
 
         let storage_encryption_key = prepare_boot(&mut config, &store, &*seed_store).await?;
+        // Sealed here, not only in the server thread, so a backup taken the
+        // moment this returns already reads through the sealed store.
+        if let Some(key) = storage_encryption_key {
+            store.seal(key, crate::hardened_bootstrap::MIGRATION_EXCLUDED_KEYSPACES)?;
+        }
+        #[cfg(feature = "setup")]
+        let backup = BackupHandles {
+            store: store.clone(),
+            seed_store: seed_store.clone(),
+            config: config.clone(),
+        };
 
         let shutdown = CancellationToken::new();
         let options = RunOptions {
@@ -112,7 +135,47 @@ impl EmbeddedVta {
             rest_addr,
             shutdown,
             thread: Some(thread),
+            #[cfg(feature = "setup")]
+            backup,
         })
+    }
+
+    /// Take an encrypted backup of the running VTA — the whole agent — for a
+    /// move to a hosted VTA.
+    ///
+    /// Over Trust Tasks a backup export is refused on a hop-by-hop transport,
+    /// because the password would exist in plaintext wherever TLS terminates.
+    /// Here there is no transport: the host application runs this VTA in its
+    /// own process, holds its store and seed, and is its operator — the same
+    /// trust model as the `vta` binary's offline commands — so it exports
+    /// directly. Returns the `.vtabak` bytes.
+    #[cfg(feature = "setup")]
+    pub async fn export_backup(
+        &self,
+        password: &str,
+        include_audit: bool,
+    ) -> Result<Vec<u8>, AppError> {
+        use vta_sdk::protocols::backup_management::types::BackupEnvironment;
+        let handles = &self.backup;
+        let target = vta_backup::BackupTarget {
+            store: &handles.store,
+            environment: if handles.store.is_sealed() {
+                BackupEnvironment::Hardened
+            } else {
+                BackupEnvironment::Plain
+            },
+        };
+        let auth = vti_common::auth::AuthClaims::unsafe_local_cli_super_admin("embedded-export");
+        let envelope = vta_backup::ops::export_backup(
+            &target,
+            &*handles.seed_store,
+            &handles.config,
+            &auth,
+            password,
+            include_audit,
+        )
+        .await?;
+        serde_json::to_vec_pretty(&envelope).map_err(AppError::from)
     }
 
     /// The loopback port REST listens on.
@@ -182,13 +245,13 @@ async fn prepare_boot(
         let _ = storage_key;
     }
 
-    if !config.hardened.enabled {
-        return Ok(None);
-    }
+    // A VTA's store is always encrypted (D8).
+    config.hardened.check().map_err(AppError::Config)?;
     let boot = crate::hardened_bootstrap::load_boot_secrets(config, seed_store, store)
         .await
         .map_err(|e| AppError::Internal(format!("hardened boot: {e}")))?;
     store.persist().await?;
-    config.auth.jwt_signing_key = Some(BASE64.encode(boot.jwt_key));
+    // The session-token key stays in the encrypted KEYS row, where `server`
+    // reads it: config never holds it.
     Ok(Some(boot.storage_key))
 }

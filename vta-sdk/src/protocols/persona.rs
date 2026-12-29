@@ -451,7 +451,7 @@ pub struct PersonaProfileDeleteBody {
 // Bindings — context-scoped. `persona/binding/*`
 // ---------------------------------------------------------------------------
 
-/// `spec/persona/binding/set/1.0` — assign a profile to a persona DID within
+/// `spec/persona/binding/set/1.1` (and 1.0) — assign a profile to a persona DID within
 /// one context.
 ///
 /// This is the push across the boundary: the profile is resolved
@@ -489,7 +489,7 @@ pub struct PersonaBindingSetBody {
     pub ext: Option<Value>,
 }
 
-/// `spec/persona/binding/get/1.0` — what one persona DID presents in one
+/// `spec/persona/binding/get/1.1` (and 1.0) — what one persona DID presents in one
 /// context.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -592,7 +592,7 @@ pub struct LocalInlineValue {
     pub label: Option<String>,
 }
 
-/// `spec/persona/contact/put/1.2` — record what a peer disclosed.
+/// `spec/persona/contact/put/1.3` (and 1.2) — record what a peer disclosed.
 ///
 /// A new revision rather than an overwrite: the previous one is retained while
 /// anything still references it, so "what did they tell me in March" survives
@@ -681,7 +681,7 @@ pub struct PersonaContactDeleteBody {
 // Disclosure — context-scoped. `persona/disclosure/*`
 // ---------------------------------------------------------------------------
 
-/// `spec/persona/disclosure/preview/1.0` — what would this disclosure reveal?
+/// `spec/persona/disclosure/preview/1.1` (and 1.0) — what would this disclosure reveal?
 ///
 /// Signs nothing and sends nothing. The first of two calls that cannot be
 /// collapsed: the `previewId` it returns is what
@@ -740,7 +740,7 @@ pub struct PersonaDisclosurePresentBody {
     pub ext: Option<Value>,
 }
 
-/// `spec/persona/disclosure/history/1.0` — what was disclosed, to whom, when.
+/// `spec/persona/disclosure/history/1.1` (and 1.0) — what was disclosed, to whom, when.
 ///
 /// The record the holder needs to answer "what does this verifier already
 /// know", which is also what makes a later preview rankable.
@@ -893,7 +893,7 @@ pub struct PersonaLocalProfileDeleteBody {
     pub ext: Option<Value>,
 }
 
-/// `spec/persona/local/binding/set/1.0` — bind a persona DID to a
+/// `spec/persona/local/binding/set/1.1` (and 1.0) — bind a persona DID to a
 /// **context-local** profile.
 ///
 /// The counterpart to [`PersonaBindingSetBody`] for an identity that never

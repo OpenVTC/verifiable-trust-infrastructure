@@ -21,6 +21,13 @@ pub struct CreateKeyParams {
     pub mnemonic: Option<String>,
     pub label: Option<String>,
     pub context_id: Option<String>,
+    /// The owner namespace the key is created in (`keys/_shared/0.2`
+    /// CONVENTIONS §6.2, VTI-B084): the handle of the **authenticated** caller,
+    /// from `vta_keys::owner::ensure_handle`. The key is stored at
+    /// `<handle>/<name>` and `keys:alreadyExists` answers only a name taken in
+    /// that namespace. `None` creates in the VTA's own namespace under the bare
+    /// name, as every path that mints a key on the VTA's own account does.
+    pub owner_handle: Option<String>,
 }
 
 pub struct ListKeysParams {
@@ -29,6 +36,28 @@ pub struct ListKeysParams {
     pub limit: Option<u64>,
     pub status: Option<KeyStatus>,
     pub context_id: Option<String>,
+    /// `keys/list/0.3`: only keys in this owner namespace (a handle).
+    pub owner_handle: Option<String>,
+}
+
+/// Where a key named `name` is stored, and whether that name is already taken
+/// in its namespace. With an owner handle, the namespaced slot — taken if it
+/// or the owner's legacy bare slot holds a key; without one, the bare name.
+async fn claim_slot(
+    keys_ks: &KeyspaceHandle,
+    owner_handle: Option<&str>,
+    name: &str,
+) -> Result<(String, bool), AppError> {
+    match owner_handle {
+        Some(handle) => Ok((
+            vta_keys::owner::storage_id(handle, name),
+            vta_keys::owner::name_taken(keys_ks, handle, name).await?,
+        )),
+        None => Ok((
+            name.to_string(),
+            keys_ks.get_raw(keys::store_key(name)).await?.is_some(),
+        )),
+    }
 }
 
 /// Mint a non-extractable internal key.
@@ -56,12 +85,12 @@ pub(super) async fn create_internal_key(
         )
     })?;
 
-    if keys_ks
-        .get::<KeyRecord>(keys::store_key(&key_id))
-        .await?
-        .is_some()
-    {
-        return Err(AppError::Conflict(format!("key `{key_id}` already exists")));
+    let name = key_id;
+    let (key_id, taken) = claim_slot(keys_ks, params.owner_handle.as_deref(), &name).await?;
+    // A cheap early refusal, so a taken id does not mint a secret first. Not the
+    // guard: the conditional writes below are (VTI-B083).
+    if taken {
+        return Err(AppError::Conflict(format!("key `{name}` already exists")));
     }
 
     let key_type = params.key_type.clone();
@@ -69,8 +98,10 @@ pub(super) async fn create_internal_key(
     let public = vta_keys::internal::generate(internal_ks, &key_id, key_type.clone()).await?;
     let public_key = encode_public_multibase(&key_type, &public);
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let record = KeyRecord {
+        owner: None,
+        owner_handle: params.owner_handle.clone(),
         key_id: key_id.clone(),
         // Deliberately not a BIP-32 path. It names the origin instead, so a
         // reader of the record cannot mistake it for something re-derivable.
@@ -84,10 +115,24 @@ pub(super) async fn create_internal_key(
         // No seed is involved, so there is no seed generation to pin to.
         seed_id: None,
         origin: keys::KeyOrigin::Internal,
+        purpose: Some(vta_sdk::keys::KeyPurpose::FreeStanding),
         created_at: now,
         updated_at: now,
     };
-    keys_ks.insert(keys::store_key(&key_id), &record).await?;
+    // Conditional, as the derived path's write is: a plain insert let a
+    // concurrent create of the same id overwrite this record (VTI-B083). The
+    // secret's own insert is conditional too, so a racer that got this far
+    // holds the only secret stored under the id — and if a derived key took the
+    // record id meanwhile, that secret is this call's alone to discard.
+    if !keys_ks
+        .insert_if_absent(keys::store_key(&key_id), &record)
+        .await?
+    {
+        if let Err(e) = vta_keys::internal::delete(internal_ks, &key_id).await {
+            tracing::warn!(key_id = %key_id, error = %e, "could not discard an internal secret whose record lost a create race");
+        }
+        return Err(AppError::Conflict(format!("key `{name}` already exists")));
+    }
 
     audit::record_best_effort(
         audit,
@@ -102,6 +147,7 @@ pub(super) async fn create_internal_key(
 
     Ok(CreateKeyResultBody {
         key_id,
+        owner: None,
         key_type,
         derivation_path: "internal".to_string(),
         public_key,
@@ -116,7 +162,7 @@ pub async fn create_key(
     keys_ks: &KeyspaceHandle,
     internal_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     acl_ks: &KeyspaceHandle,
     auth: &AuthClaims,
@@ -187,6 +233,19 @@ pub async fn create_key(
                 channel,
             )
             .await?;
+            // The retired-path check first: it compares parsed paths, so a
+            // re-spelled retired path is refused and audited as the custody
+            // refusal it is, not merely as malformed (#3253 review).
+            crate::operations::key_custody::refuse_retired_path(
+                keys_ks,
+                auth,
+                &path,
+                context_id.as_deref(),
+                audit,
+                channel,
+            )
+            .await?;
+            crate::operations::key_custody::require_canonical_path(&path)?;
             path
         }
         _ => {
@@ -208,59 +267,27 @@ pub async fn create_key(
         ));
     }
 
-    let active_id = get_active_seed_id(keys_ks)
-        .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
-    let seed = load_seed_bytes(keys_ks, &**seed_store, Some(active_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
-    let bip32 = vti_common::slip10::ExtendedSigningKey::from_seed(&seed)
-        .map_err(|e| key_derivation_error(format!("failed to create BIP-32 root key: {e}")))?;
+    let active_id = engine.active_seed_id(keys_ks).await?;
+    let public_key = engine
+        .public_key_at(keys_ks, active_id, &derivation_path, &params.key_type)
+        .await?;
 
-    let public_key = match params.key_type {
-        KeyType::Ed25519 => {
-            let s = bip32.derive_ed25519(&derivation_path)?;
-            s.get_public_keymultibase()?
-        }
-        KeyType::X25519 => {
-            let s = bip32.derive_x25519(&derivation_path)?;
-            s.get_public_keymultibase()?
-        }
-        KeyType::P256 => {
-            let p256_secret = bip32.derive_p256(&derivation_path)?;
-            let verifying_key = p256_secret.secret_key.public_key();
-            let encoded = verifying_key.to_sec1_point(true);
-            // Multicodec-prefixed (`p256-pub`), exactly as key custody encodes
-            // the same key when it is exported — so the record, the export and
-            // any DID document built from the record all publish one form, and
-            // a verifier can read the algorithm off the key (VTI-KEY-012). The
-            // bare SEC1 point stored here before named no algorithm at all.
-            encode_public_multibase(&KeyType::P256, encoded.as_bytes())
-        }
-        KeyType::MlDsa44 => {
-            let s = bip32.derive_ml_dsa_44(&derivation_path)?;
-            s.get_public_keymultibase()?
-        }
-        KeyType::MlDsa65 => {
-            let s = bip32.derive_ml_dsa_65(&derivation_path)?;
-            s.get_public_keymultibase()?
-        }
-        // `KeyType` is `#[non_exhaustive]`, so this arm is required. It refuses
-        // rather than falling back, because every branch above derives through a
-        // scheme-specific SLIP-0010 path and there is no generic one — a
-        // wildcard could only mint a key of some *other* algorithm wearing this
-        // label.
-        other => {
-            return Err(AppError::Validation(format!(
-                "key derivation does not support {other} yet"
-            )));
-        }
+    let now = crate::clock::now();
+    let name = params.key_id.unwrap_or_else(|| derivation_path.clone());
+    let (key_id, taken) = claim_slot(keys_ks, params.owner_handle.as_deref(), &name).await?;
+    let taken_refusal = || {
+        AppError::Conflict(format!(
+            "key {name} already exists — choose a different key_id, \
+             or rename the existing key first"
+        ))
     };
-
-    let now = Utc::now();
-    let key_id = params.key_id.unwrap_or_else(|| derivation_path.clone());
+    if taken {
+        return Err(taken_refusal());
+    }
 
     let record = KeyRecord {
+        owner: None,
+        owner_handle: params.owner_handle.clone(),
         key_id: key_id.clone(),
         derivation_path: derivation_path.clone(),
         key_type: params.key_type.clone(),
@@ -271,6 +298,7 @@ pub async fn create_key(
         exportable: None,
         seed_id: Some(active_id),
         origin: keys::KeyOrigin::Derived,
+        purpose: Some(vta_sdk::keys::KeyPurpose::FreeStanding),
         created_at: now,
         updated_at: now,
     };
@@ -279,10 +307,7 @@ pub async fn create_key(
         .insert_if_absent(keys::store_key(&key_id), &record)
         .await?
     {
-        return Err(AppError::Conflict(format!(
-            "key {key_id} already exists — choose a different key_id, \
-             or rename the existing key first"
-        )));
+        return Err(taken_refusal());
     }
 
     info!(channel, key_id = %key_id, key_type = ?params.key_type, path = %derivation_path, "key created");
@@ -305,6 +330,7 @@ pub async fn create_key(
 
     Ok(CreateKeyResultBody {
         key_id,
+        owner: None,
         key_type: params.key_type,
         derivation_path,
         public_key,
@@ -322,12 +348,19 @@ pub struct ImportKeyParams {
     pub private_key_bytes: Vec<u8>,
     pub label: Option<String>,
     pub context_id: Option<String>,
+    /// The owner namespace the key is created in (`keys/_shared/0.2`
+    /// CONVENTIONS §6.2, VTI-B084): the handle of the **authenticated** caller,
+    /// from `vta_keys::owner::ensure_handle`. The key is stored at
+    /// `<handle>/<name>` and `keys:alreadyExists` answers only a name taken in
+    /// that namespace. `None` creates in the VTA's own namespace under the bare
+    /// name, as every path that mints a key on the VTA's own account does.
+    pub owner_handle: Option<String>,
 }
 
 pub async fn import_key(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     params: ImportKeyParams,
@@ -401,24 +434,83 @@ pub async fn import_key(
         }
     };
 
-    let now = Utc::now();
-    let key_id = params
-        .label
-        .clone()
-        .unwrap_or_else(|| format!("imported-{}-{}", key_type_str, now.format("%Y%m%d%H%M%S")));
+    // A retired key's material is used for nothing, imported or not
+    // (VTI-KEY-125, #3253 review).
+    if let Err(e) = crate::operations::key_custody::refuse_retired_material(
+        keys_ks,
+        auth,
+        &public_key,
+        &params.key_type,
+        context_id.as_deref(),
+        audit,
+        channel,
+    )
+    .await
+    {
+        private_bytes.zeroize();
+        return Err(e);
+    }
+    // Nor is the material of a key-role identity's active role key: a key
+    // serves one role of one identity and its material is reused by no other
+    // record (VTI-KEY-071). A second record of it outside the identity would
+    // reach the key from another context, and would be what a revocation for
+    // compromise must chase (#3279 review, M1).
+    if let Err(e) = crate::operations::key_custody::refuse_bound_material(
+        keys_ks,
+        auth,
+        &public_key,
+        &params.key_type,
+        context_id.as_deref(),
+        audit,
+        channel,
+    )
+    .await
+    {
+        private_bytes.zeroize();
+        return Err(e);
+    }
+
+    let now = crate::clock::now();
+    let name = params.label.clone().unwrap_or_else(|| {
+        // `%Y%m%d%H%M%S`: the digits of the whole-second RFC 3339 form.
+        let stamp: String = crate::clock::rfc3339_secs(now)
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        format!("imported-{key_type_str}-{stamp}")
+    });
 
     // A caller-supplied label becomes the key_id, so it must pass the
     // same identifier validation as create_key's key_id (the generated
     // fallback id is already in the allowed class).
     if params.label.is_some() {
-        vti_common::identifier::validate_identifier("label (used as key_id)", &key_id)
+        vti_common::identifier::validate_identifier("label (used as key_id)", &name)
             .inspect_err(|_| private_bytes.zeroize())?;
+    }
+    let (key_id, taken) = match claim_slot(keys_ks, params.owner_handle.as_deref(), &name).await {
+        Ok(slot) => slot,
+        Err(e) => {
+            private_bytes.zeroize();
+            return Err(e);
+        }
+    };
+    let taken_refusal = || {
+        AppError::Conflict(format!(
+            "key {name} already exists — choose a different label, \
+             or rename the existing key first"
+        ))
+    };
+    if taken {
+        private_bytes.zeroize();
+        return Err(taken_refusal());
     }
 
     // Claim the key record FIRST: insert_if_absent makes the record the
     // lock on the key_id, so a duplicate import fails here — before it
     // could overwrite the winner's secret ciphertext in store_secret.
     let record = KeyRecord {
+        owner: None,
+        owner_handle: params.owner_handle.clone(),
         key_id: key_id.clone(),
         derivation_path: String::new(),
         key_type: params.key_type.clone(),
@@ -429,6 +521,7 @@ pub async fn import_key(
         seed_id: None,
         exportable: None,
         origin: KeyOrigin::Imported,
+        purpose: Some(vta_sdk::keys::KeyPurpose::FreeStanding),
         created_at: now,
         updated_at: now,
     };
@@ -437,31 +530,16 @@ pub async fn import_key(
         .await?
     {
         private_bytes.zeroize();
-        return Err(AppError::Conflict(format!(
-            "key {key_id} already exists — choose a different label, \
-             or rename the existing key first"
-        )));
+        return Err(taken_refusal());
     }
 
     // Encrypt and store the secret; if any step fails, compensate by
     // removing the record we just claimed so no secret-less record is
     // left behind.
     let stored: Result<(), AppError> = async {
-        let active_id = get_active_seed_id(keys_ks)
+        engine
+            .store_imported_secret(imported_ks, keys_ks, &key_id, key_type_str, &private_bytes)
             .await
-            .map_err(|e| AppError::Internal(format!("{e}")))?;
-        let seed = load_seed_bytes(keys_ks, &**seed_store, Some(active_id))
-            .await
-            .map_err(|e| AppError::Internal(format!("{e}")))?;
-        imported::store_secret(
-            imported_ks,
-            keys_ks,
-            &seed,
-            &key_id,
-            key_type_str,
-            &private_bytes,
-        )
-        .await
     }
     .await;
 
@@ -470,6 +548,32 @@ pub async fn import_key(
 
     if let Err(e) = stored {
         let _ = keys_ks.remove(keys::store_key(&key_id)).await;
+        return Err(e);
+    }
+
+    // Asked again now the record is stored: a retirement of another record
+    // of this material that landed after the first check (its pending mark,
+    // or its record's status) is seen here, and the import undone, secret
+    // first, rather than leave the retired secret active under a new id
+    // (VTI-KEY-125). A retirement landing after this second check finds this
+    // record: an active record of the material outside the identity is
+    // foreign to it, so the retiring change is refused before its entry is
+    // held, or, met only after publication, alerted
+    // (`role_keys::removal_scope`).
+    #[cfg(test)]
+    crate::operations::key_custody::test_hooks::pause("import-recheck", &key_id).await;
+    if let Err(e) = crate::operations::key_custody::refuse_retired_material(
+        keys_ks,
+        auth,
+        &public_key,
+        &params.key_type,
+        context_id.as_deref(),
+        audit,
+        channel,
+    )
+    .await
+    {
+        undo_import(keys_ks, imported_ks, &record).await;
         return Err(e);
     }
 
@@ -493,6 +597,7 @@ pub async fn import_key(
 
     Ok(CreateKeyResultBody {
         key_id,
+        owner: None,
         key_type: params.key_type,
         derivation_path: String::new(),
         public_key,
@@ -501,6 +606,124 @@ pub async fn import_key(
         origin: KeyOrigin::Imported,
         created_at: now,
     })
+}
+
+/// Undo an import whose material turned out to be retired (#3268 review):
+/// the record is removed only while it is exactly the one this import wrote,
+/// then the secret it names. A record changed meanwhile is never removed blind
+/// — that could erase a concurrent revocation or another key's record — but
+/// it is not left `active` either: whatever record now holds this import
+/// (found by its material and creation time, so a rename is followed) is
+/// revoked, conditional on it as read, and alerted. Errors are logged, never
+/// returned: the caller always answers with the refusal.
+async fn undo_import(keys_ks: &KeyspaceHandle, imported_ks: &KeyspaceHandle, record: &KeyRecord) {
+    let key_id = record.key_id.as_str();
+    let removed = match crate::operations::key_custody::record_as_read(keys_ks, record).await {
+        Ok(as_read) => {
+            #[cfg(test)]
+            crate::operations::key_custody::test_hooks::pause("import-undo", key_id).await;
+            let store_key = keys::store_key(key_id);
+            let mut batch = vti_common::store::Batch::new();
+            batch.require_unchanged(store_key.clone(), as_read);
+            batch.remove(store_key);
+            keys_ks
+                .apply_batch(batch)
+                .await
+                .map(|outcome| outcome.is_applied())
+        }
+        Err(_) => Ok(false),
+    };
+    match removed {
+        Ok(true) => {
+            if let Err(e) = imported::delete_secret(imported_ks, key_id).await {
+                tracing::error!(
+                    security_alert = true,
+                    key_id,
+                    error = %e,
+                    "the secret of an undone import of retired key material could not be \
+                     deleted; no record names it"
+                );
+            }
+        }
+        Ok(false) => revoke_moved_import(keys_ks, record).await,
+        Err(e) => {
+            tracing::error!(
+                security_alert = true,
+                key_id,
+                error = %e,
+                "an import of retired key material could not be undone"
+            );
+            revoke_moved_import(keys_ks, record).await;
+        }
+    }
+}
+
+/// The import's record changed before it could be undone (renamed, relabelled,
+/// revoked): revoke whatever active record now holds it, conditional on that
+/// record as read, so the retired material is never left in force
+/// (VTI-KEY-125). Up to three attempts per record against further changes.
+async fn revoke_moved_import(keys_ks: &KeyspaceHandle, imported: &KeyRecord) {
+    let pairs = match keys_ks.prefix_iter_raw("key:").await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(
+                security_alert = true,
+                key_id = %imported.key_id,
+                error = %e,
+                "an import of retired key material changed before it could be undone and its \
+                 records could not be read; revoke it by hand"
+            );
+            return;
+        }
+    };
+    for (_, raw) in pairs {
+        let Ok(found) = serde_json::from_slice::<KeyRecord>(&raw) else {
+            continue;
+        };
+        if found.public_key != imported.public_key
+            || found.created_at != imported.created_at
+            || found.status != KeyStatus::Active
+        {
+            continue;
+        }
+        let mut revoked = false;
+        for _ in 0..3 {
+            let Ok(Some(current)) = keys_ks
+                .get::<KeyRecord>(keys::store_key(&found.key_id))
+                .await
+            else {
+                break;
+            };
+            if current.status != KeyStatus::Active {
+                revoked = true;
+                break;
+            }
+            let Ok(as_read) =
+                crate::operations::key_custody::record_as_read(keys_ks, &current).await
+            else {
+                continue;
+            };
+            let mut next = current.clone();
+            next.status = KeyStatus::Revoked;
+            next.updated_at = crate::clock::now();
+            if crate::operations::key_custody::rewrite_record_as_read(keys_ks, as_read, &next)
+                .await
+                .is_ok()
+            {
+                revoked = true;
+                break;
+            }
+        }
+        tracing::error!(
+            security_alert = true,
+            key_id = %found.key_id,
+            imported_as = %imported.key_id,
+            revoked,
+            "an import of retired key material changed before it could be undone; the record \
+             now holding it was revoked{}",
+            if revoked { "" } else { " — NOT: revoke it by hand" }
+        );
+    }
 }
 
 pub async fn get_key(
@@ -515,16 +738,20 @@ pub async fn get_key(
     // both REST and DIDComm callers hit it.
     auth.require_read()?;
 
-    let record: KeyRecord = keys_ks
-        .get(keys::store_key(key_id))
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
+    // "Absent" and "outside your scope" answer identically, so `keys/show` is
+    // no existence oracle for key ids in contexts the caller cannot reach.
+    let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
 
-    // The guarantee, enforced before any authorization check so it cannot be
-    // reasoned around: an internal key is never exported, to anybody, at any
-    // role. Admin is not a bypass — the whole point of the origin is that no
-    // caller has this power, so treating it as a permission question would be
-    // the wrong shape.
+    // The guarantee, enforced before any role check so it cannot be reasoned
+    // around: an internal key is never exported, to anybody, at any role.
+    // Admin is not a bypass — the whole point of the origin is that no caller
+    // has this power, so treating it as a permission question would be the
+    // wrong shape. It runs after the scope check only so that it does not
+    // confirm, to a caller outside the key's scope, that the id exists.
     if record.origin == KeyOrigin::Internal {
         return Err(AppError::Forbidden(format!(
             "key `{key_id}` is an internal key: its material is generated from the \
@@ -532,14 +759,6 @@ pub async fn get_key(
              exported by any surface. Use the signing oracle instead — and note \
              that an internal key cannot be recovered if lost"
         )));
-    }
-
-    if let Some(ref ctx) = record.context_id {
-        auth.require_context(ctx)?;
-    } else if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only super admin can access keys without a context".into(),
-        ));
     }
 
     info!(channel, key_id = %key_id, "key retrieved");
@@ -557,9 +776,10 @@ pub async fn list_keys(
     // filter, not an authorization gate; the gate is here.
     auth.require_read()?;
 
-    // Keyset pagination (`keys/list/0.2`): records in `key_id` order, a page
-    // resuming strictly after the last id the previous one returned, under the
-    // filters its cursor was minted for. A cursor this VTA did not issue for
+    // Keyset pagination (`keys/list/0.2`): records in storage order — the
+    // specification's "custodian's own order" — a page resuming strictly after
+    // the row of the last id the previous one returned, under the filters its
+    // cursor was minted for. A cursor this VTA did not issue for
     // these filters is refused rather than guessed at.
     let filters = list_cursor_filters(&params);
     let after = match params.cursor.as_deref() {
@@ -572,13 +792,22 @@ pub async fn list_keys(
         })?),
         None => None,
     };
-    let limit = usize::try_from(params.limit.unwrap_or(50)).unwrap_or(usize::MAX);
+    // `keys/list/0.2` lets the responder impose its own ceiling: a `limit` of
+    // `u64::MAX` is a request for one full page, not the whole key directory.
+    let limit = vti_common::pagination::clamp_limit(
+        params.limit,
+        vti_common::pagination::DEFAULT_LIMIT,
+        vti_common::pagination::MAX_LIMIT,
+    );
 
-    // Rows are `key:{key_id}`, so storage order is `key_id` order: a page is a
-    // range read from the cursor that stops once one more record than the page
-    // passes the filters (#2627) — not every key record decoded and sorted per
+    // A page is a range read from the cursor's row that stops once one more
+    // record than the page passes the filters (#2627) — not every key record decoded and sorted per
     // page, which made walking the list quadratic and, over vsock, one frame
-    // that stops fitting.
+    // that stops fitting. Nothing here compares key ids: storage order is
+    // `key_id` order only while keys are stored in clear, and a store that
+    // hides its keys (post-quantum-vta design note, §5.1.1) orders rows by
+    // token. The store resumes after the cursor's row in whatever order it
+    // keeps, so paging stays exact either way.
     let mut opts = ScanOpts::new("key:", LIST_SCAN_PAGE);
     if let Some(after) = &after {
         opts = opts.after(format!("key:{after}"));
@@ -616,17 +845,27 @@ pub async fn list_keys(
             {
                 continue;
             }
+            if let Some(ref handle) = params.owner_handle
+                && vta_keys::owner::record_handle(&record) != Some(handle.as_str())
+            {
+                continue;
+            }
             if !auth.is_super_admin() {
                 match record.context_id {
                     Some(ref ctx) if auth.has_context_access(ctx) => {}
                     _ => continue,
                 }
             }
-            // The row's key names the id the cursor resumes after; a record whose
-            // `key_id` disagreed with its row would otherwise be served out of order.
-            if let Some(after) = &after
-                && record.key_id <= *after
-            {
+            // The cursor names a record by its `key_id` and resumes after that
+            // id's row, so a record whose `key_id` disagrees with its row would
+            // resume the next page somewhere else. Refuse to serve one.
+            if key.as_slice() != vta_keys::store_key(&record.key_id).as_bytes() {
+                skipped += 1;
+                tracing::warn!(
+                    key = %String::from_utf8_lossy(&key),
+                    key_id = %record.key_id,
+                    "skipping key row whose record names another key id in list_keys"
+                );
                 continue;
             }
             records.push(record);
@@ -639,7 +878,6 @@ pub async fn list_keys(
         tracing::warn!(channel, skipped, "list_keys skipped corrupt rows");
     }
 
-    records.sort_by(|a, b| a.key_id.cmp(&b.key_id));
     let more = records.len() > limit;
     records.truncate(limit);
     let next_cursor = more
@@ -661,7 +899,17 @@ pub(super) fn list_cursor_filters(params: &ListKeysParams) -> String {
         .as_ref()
         .and_then(|s| serde_json::to_value(s).ok())
         .unwrap_or(serde_json::Value::Null);
-    serde_json::json!({ "status": status, "contextId": params.context_id }).to_string()
+    // `owner` only when set, so a cursor minted before `keys/list/0.3` still
+    // opens under the filters it was given.
+    match &params.owner_handle {
+        Some(owner) => serde_json::json!({
+            "status": status,
+            "contextId": params.context_id,
+            "owner": owner,
+        })
+        .to_string(),
+        None => serde_json::json!({ "status": status, "contextId": params.context_id }).to_string(),
+    }
 }
 
 pub(super) fn list_filter_digest(filters: &str) -> String {
@@ -694,6 +942,91 @@ pub(super) fn open_list_cursor(cursor: &str, filters: &str) -> Option<String> {
     String::from_utf8(raw).ok().filter(|s| !s.is_empty())
 }
 
+/// The error of [`rename_key`]: a request `keys/rename/0.2` refuses with
+/// `keys:invalidArgument` (consumer item 3a), typed so the Trust-Task door
+/// names that code, or any other error.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum KeyRenameError {
+    /// `keys:invalidArgument`: the key belongs to a DID document the VTA
+    /// maintains, or `newKeyId` is a DID URL. The message says what to do
+    /// instead.
+    InvalidArgument(String),
+    Other(AppError),
+}
+
+impl From<AppError> for KeyRenameError {
+    fn from(e: AppError) -> Self {
+        Self::Other(e)
+    }
+}
+
+impl From<KeyRenameError> for AppError {
+    /// For a door with no code to carry (`keys/rename/0.1`): a validation
+    /// error with the same message.
+    fn from(e: KeyRenameError) -> Self {
+        match e {
+            KeyRenameError::InvalidArgument(message) => AppError::Validation(message),
+            KeyRenameError::Other(e) => e,
+        }
+    }
+}
+
+/// Refuse to rename a key of a DID document the VTA holds — a verification
+/// method or an update key (VTI-KEY-021) — audited once, here, so every
+/// transport and any offline caller share the refusal.
+///
+/// Such a key is named by its DID URL (`keys/_shared/0.2` CONVENTIONS §6.1),
+/// and the VTA finds a DID's keys by those ids: a `#key-0` renamed to a bare
+/// name is a key its own DID no longer finds, and a record whose id no longer
+/// says what it is for. The recorded purpose decides; a record written before
+/// purposes existed is read by its id ([`KeyRecord::effective_purpose`]): a DID
+/// URL other than a `did:key`'s own.
+async fn refuse_renaming_a_did_documents_key(
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    record: &KeyRecord,
+    channel: &str,
+) -> Result<(), KeyRenameError> {
+    let Some(purpose) = record
+        .effective_purpose()
+        .filter(|p| p.is_bound_to_a_did_document())
+    else {
+        return Ok(());
+    };
+    let key_id = record.key_id.as_str();
+    let reason = format!(
+        "key {key_id} is a key of a DID document ({purpose}) and keeps the DID URL it is \
+         published under: the DID finds its own keys by those ids, so it is never renamed. \
+         Address it by that DID URL (`pnm keys list` shows it). If its record no longer \
+         carries its DID URL, `pnm did-mgmt dids realign-keys <did>` names it after the \
+         DID's published document again; to replace the key itself, rotate the DID's keys"
+    );
+    tracing::warn!(
+        audit = true,
+        security_alert = true,
+        actor = %auth.did,
+        key_id,
+        %purpose,
+        channel,
+        "key rename refused: the key belongs to a DID document",
+    );
+    audit::record_with_detail_best_effort(
+        audit,
+        "key.rename",
+        &auth.did,
+        Some(key_id),
+        "denied",
+        Some(channel),
+        record.context_id.as_deref(),
+        Some(&reason),
+    )
+    .await;
+    Err(KeyRenameError::InvalidArgument(reason))
+}
+
+/// Rename a key (`keys/rename`): [`rename_key_typed`], with a refusal
+/// `keys/rename/0.2` answers `keys:invalidArgument` as a validation error.
 pub async fn rename_key(
     keys_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
@@ -702,47 +1035,104 @@ pub async fn rename_key(
     new_key_id: &str,
     channel: &str,
 ) -> Result<RenameKeyResultBody, AppError> {
+    rename_key_typed(keys_ks, audit, auth, key_id, new_key_id, channel)
+        .await
+        .map_err(AppError::from)
+}
+
+/// Rename a key, keeping the refusals `keys/rename/0.2` item 3a answers
+/// `keys:invalidArgument` typed — what the `keys/rename` handler calls. They
+/// come in the order that item needs: a `newKeyId` that is a DID URL before
+/// any lookup; a key out of the caller's scope answered as absent; and only
+/// then a DID document's key, so the code never tells a caller that a key it
+/// cannot reach exists.
+pub async fn rename_key_typed(
+    keys_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    new_key_id: &str,
+    channel: &str,
+) -> Result<RenameKeyResultBody, KeyRenameError> {
+    // A rename never gives a key a DID URL (CONVENTIONS §6.1): a free-standing
+    // key may not have one, and a DID document's key is never renamed.
+    if vta_keys::owner::is_did_url(new_key_id) {
+        return Err(KeyRenameError::InvalidArgument(format!(
+            "newKeyId {new_key_id} is a DID URL, and a rename never gives a key one: a \
+             free-standing key is not named by a DID URL, and a DID document's key keeps the \
+             one it is published under. Choose a name without the `did:` prefix and `#` \
+             fragment"
+        )));
+    }
     // Same identifier class as create_key's key_id: rename must not be
     // a back door into VM-shaped or namespace-colliding names.
     vti_common::identifier::validate_identifier("new_key_id", new_key_id)?;
 
+    // Absent and out-of-scope answer alike (no existence oracle).
+    let mut record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
+
+    refuse_renaming_a_did_documents_key(audit, auth, &record, channel).await?;
+
     let old_store_key = keys::store_key(key_id);
+    // The move below is conditional on these bytes: a retirement or
+    // revocation landing meanwhile is never carried to the new id as
+    // `active` (VTI-KEY-125).
+    let as_read = crate::operations::key_custody::record_as_read(keys_ks, &record).await?;
 
-    let mut record: KeyRecord = keys_ks
-        .get(old_store_key.clone())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
-
-    if let Some(ref ctx) = record.context_id {
-        auth.require_context(ctx)?;
-    } else if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only super admin can rename keys without a context".into(),
-        ));
-    }
-
-    let new_store_key = keys::store_key(new_key_id);
-    record.key_id = new_key_id.to_string();
-    record.updated_at = Utc::now();
-
-    if !keys_ks.swap(old_store_key, new_store_key, &record).await? {
-        return Err(AppError::Conflict(format!(
+    // The new name is taken, and kept, in the key's own namespace
+    // (`keys/rename/0.2`): a free-standing key moves to `<handle>/<new>` —
+    // a key written before owner namespaces leaves its legacy bare slot — and
+    // only a name taken in that namespace refuses the rename.
+    let taken_refusal = || {
+        KeyRenameError::Other(AppError::Conflict(format!(
             "key {new_key_id} already exists"
-        )));
+        )))
+    };
+    let new_storage_id = match vta_keys::owner::record_handle(&record) {
+        Some(handle) => {
+            let handle = handle.to_string();
+            if vta_keys::owner::name_taken(keys_ks, &handle, new_key_id).await? {
+                return Err(taken_refusal());
+            }
+            record.owner_handle = Some(handle.clone());
+            vta_keys::owner::storage_id(&handle, new_key_id)
+        }
+        None => new_key_id.to_string(),
+    };
+    let new_store_key = keys::store_key(&new_storage_id);
+    record.key_id = new_storage_id.clone();
+    record.updated_at = crate::clock::now();
+
+    match keys_ks
+        .move_if_unchanged(old_store_key, as_read, new_store_key, &record)
+        .await?
+    {
+        vti_common::store::MoveOutcome::Moved => {}
+        vti_common::store::MoveOutcome::TargetExists => return Err(taken_refusal()),
+        vti_common::store::MoveOutcome::SourceMissing
+        | vti_common::store::MoveOutcome::SourceChanged => {
+            return Err(KeyRenameError::Other(AppError::Conflict(format!(
+                "key {key_id} changed while it was being renamed; try again"
+            ))));
+        }
     }
 
     info!(channel, old_id = %key_id, new_id = %new_key_id, "key renamed");
     audit!(
         "key.rename",
         actor = &auth.did,
-        resource = new_key_id,
+        resource = &new_storage_id,
         outcome = "success"
     );
     audit::record_best_effort(
         audit,
         "key.rename",
         &auth.did,
-        Some(new_key_id),
+        Some(&new_storage_id),
         "success",
         Some(channel),
         record.context_id.as_deref(),
@@ -763,37 +1153,87 @@ pub async fn revoke_key(
     key_id: &str,
     reason: Option<&str>,
     channel: &str,
-) -> Result<RevokeKeyResultBody, AppError> {
+) -> Result<RevokeKeyResultBody, KeyOpError> {
+    // Absent and out-of-scope answer alike (no existence oracle).
+    let mut record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
     let store_key = keys::store_key(key_id);
 
-    let mut record: KeyRecord = keys_ks
-        .get(store_key.clone())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
-
-    if let Some(ref ctx) = record.context_id {
-        auth.require_context(ctx)?;
-    } else if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only super admin can revoke keys without a context".into(),
+    // A key published in a role of an identity is withdrawn with the document,
+    // never under it (CONVENTIONS §5.5 item 3). A refusing binding — one
+    // naming no identity (a did:webs role key boot could not bind, or a row
+    // this build cannot read) — serves no role, and no document task can
+    // withdraw it: it is revoked here, so a compromise of it is recorded and a
+    // later boot that could bind it finds it revoked (VTI-KEY-125).
+    if let Some(b) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await?
+        && !b.did.is_empty()
+    {
+        audit::record_with_detail_best_effort(
+            audit,
+            "key.revoke",
+            &auth.did,
+            Some(key_id),
+            "denied",
+            Some(channel),
+            record.context_id.as_deref(),
+            Some("boundToIdentifier"),
+        )
+        .await;
+        return Err(KeyOpError::Refused(
+            KeyBoundRefusal::BoundToIdentifier,
+            format!(
+                "key `{key_id}` serves the `{}` role of {}; withdraw it with \
+                 vta/dids/keys/revoke, which changes the document and custody together",
+                b.role, b.did
+            ),
         ));
     }
 
     if record.status == KeyStatus::Revoked {
-        return Err(AppError::Conflict(format!(
-            "key {key_id} is already revoked"
-        )));
+        return Err(AppError::Conflict(format!("key {key_id} is already revoked")).into());
     }
-
-    // Secure deletion for imported keys: destroy the encrypted secret
-    if record.origin == KeyOrigin::Imported {
-        imported::delete_secret(imported_ks, key_id).await?;
-    }
+    // The revocation is written only over the record as read: written blind
+    // after a concurrent rename moved it, it would leave a revoked record
+    // under the old id and the key active under the new one (VTI-KEY-125).
+    let as_read = crate::operations::key_custody::record_as_read(keys_ks, &record).await?;
 
     record.status = KeyStatus::Revoked;
-    record.updated_at = Utc::now();
+    record.updated_at = crate::clock::now();
 
-    keys_ks.insert(store_key, &record).await?;
+    // The revocation first, conditional on the record as read; then the
+    // secret. The other order left, when the write lost its race, an `active`
+    // record whose secret was gone — still found by public key, and its
+    // material importable again (#3268 review).
+    #[cfg(test)]
+    crate::operations::key_custody::test_hooks::pause("revoke", key_id).await;
+    let mut batch = vti_common::store::Batch::new();
+    batch.require_unchanged(store_key.clone(), as_read);
+    batch.insert(store_key, &record)?;
+    if !keys_ks.apply_batch(batch).await?.is_applied() {
+        return Err(AppError::Conflict(format!(
+            "key {key_id} changed while it was being revoked; try again"
+        ))
+        .into());
+    }
+
+    // Secure deletion for imported keys: destroy the encrypted secret. The
+    // record is already revoked, so a failure here leaves a secret no door
+    // releases — alerted, and the revocation still answered and audited as
+    // done: it is, and a retry would only meet "already revoked" (#3268
+    // review).
+    if record.origin == KeyOrigin::Imported
+        && let Err(e) = imported::delete_secret(imported_ks, key_id).await
+    {
+        tracing::error!(
+            security_alert = true,
+            key_id = %key_id,
+            error = %e,
+            "key revoked, but its imported secret could not be destroyed; no door releases it"
+        );
+    }
 
     info!(channel, key_id = %key_id, "key revoked");
     audit!(
@@ -904,11 +1344,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &auth,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -926,11 +1367,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &auth,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/2'/0'/7'".into()),
@@ -969,11 +1411,12 @@ mod tests {
                 &h.keys_ks,
                 &h.internal_ks,
                 &h.contexts_ks,
-                &h.seed_store,
+                &h.engine,
                 &h.audit,
                 &h.acl_ks,
                 &auth,
                 CreateKeyParams {
+                    owner_handle: None,
                     internal: false,
                     key_type: KeyType::Ed25519,
                     derivation_path: None,
@@ -998,10 +1441,11 @@ mod tests {
         let first = import_key(
             &h.keys_ks,
             &h.imported_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &auth,
             ImportKeyParams {
+                owner_handle: None,
                 key_type: KeyType::Ed25519,
                 private_key_bytes: vec![0x11u8; 32],
                 label: Some("shared-name".into()),
@@ -1015,10 +1459,11 @@ mod tests {
         let err = import_key(
             &h.keys_ks,
             &h.imported_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &auth,
             ImportKeyParams {
+                owner_handle: None,
                 key_type: KeyType::Ed25519,
                 private_key_bytes: vec![0x22u8; 32],
                 label: Some("shared-name".into()),
@@ -1039,14 +1484,11 @@ mod tests {
             .unwrap()
             .expect("first import's record still present");
         assert_eq!(record.public_key, first.public_key);
-        let active_id = get_active_seed_id(&h.keys_ks).await.unwrap();
-        let seed = load_seed_bytes(&h.keys_ks, &*h.seed_store, Some(active_id))
+        let secret = h
+            .engine
+            .imported_secret(&h.imported_ks, &h.keys_ks, "shared-name", "ed25519")
             .await
-            .unwrap();
-        let secret =
-            imported::load_secret(&h.imported_ks, &h.keys_ks, &seed, "shared-name", "ed25519")
-                .await
-                .expect("first import's secret still decryptable");
+            .expect("first import's secret still decryptable");
         assert_eq!(secret.as_slice(), &[0x11u8; 32]);
     }
 
@@ -1061,11 +1503,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &auth,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1079,7 +1522,9 @@ mod tests {
         .await
         .expect("create succeeds");
 
-        let err = rename_key(
+        // `keys/rename/0.2` item 3a: a DID-URL `newKeyId` is the declared
+        // `keys:invalidArgument`, decided before the key is looked up.
+        let err = rename_key_typed(
             &h.keys_ks,
             &h.audit,
             &auth,
@@ -1089,11 +1534,231 @@ mod tests {
         )
         .await
         .expect_err("VM-shaped rename target must be rejected");
-        assert!(matches!(err, AppError::Validation(_)), "got {err:?}");
+        assert!(
+            matches!(&err, KeyRenameError::InvalidArgument(m) if m.contains("DID URL")),
+            "got {err:?}"
+        );
+        let err = rename_key_typed(
+            &h.keys_ks,
+            &h.audit,
+            &auth,
+            "no-such-key",
+            "did:web:example.com#key-0",
+            "test",
+        )
+        .await
+        .expect_err("a DID-URL target is refused whatever key it names");
+        assert!(
+            matches!(err, KeyRenameError::InvalidArgument(_)),
+            "got {err:?}"
+        );
+        // Any other unusable name is still the identifier gate's.
+        let err = rename_key_typed(&h.keys_ks, &h.audit, &auth, "plain-key", "a/b", "test")
+            .await
+            .expect_err("a separator-shaped name must be rejected");
+        assert!(
+            matches!(err, KeyRenameError::Other(AppError::Validation(_))),
+            "got {err:?}"
+        );
 
         let still_there: Option<KeyRecord> =
             h.keys_ks.get(keys::store_key("plain-key")).await.unwrap();
         assert!(still_there.is_some(), "record must remain at the old id");
+    }
+
+    /// VTI-KEY-021: `keys/create` records a free-standing key, whatever the
+    /// caller asks, and a free-standing key keeps that purpose — and stays
+    /// renamable — through a rename.
+    #[tokio::test]
+    async fn vti_key_021_purpose_is_set_at_creation_and_survives_a_rename() {
+        use vta_sdk::keys::KeyPurpose;
+        let h = TestHarness::new().await;
+        let created = mint_derived(&h, "plain-purpose").await;
+        assert_eq!(created.purpose, Some(KeyPurpose::FreeStanding));
+
+        rename_key(
+            &h.keys_ks,
+            &h.audit,
+            &h.super_admin_auth(),
+            "plain-purpose",
+            "still-free-standing",
+            "test",
+        )
+        .await
+        .expect("a free-standing key is renamed");
+        let renamed: KeyRecord = h
+            .keys_ks
+            .get(keys::store_key(&vta_keys::owner::storage_id(
+                vta_keys::owner::VTA_HANDLE,
+                "still-free-standing",
+            )))
+            .await
+            .unwrap()
+            .expect("the renamed record");
+        assert_eq!(renamed.purpose, Some(KeyPurpose::FreeStanding));
+        assert!(!renamed.is_bound_to_a_did_document());
+    }
+
+    /// Store a key record at `key_id` with `purpose` — `None` writes a record
+    /// as it was stored before purposes existed.
+    async fn plant_purposed(
+        h: &TestHarness,
+        key_id: &str,
+        purpose: Option<vta_sdk::keys::KeyPurpose>,
+    ) {
+        vta_keys::save_key_record(
+            &h.keys_ks,
+            key_id,
+            "m/26'/2'/0'/7'",
+            KeyType::Ed25519,
+            "z6MkPlantedKey",
+            key_id,
+            Some("test-ctx"),
+            None,
+            purpose.unwrap_or(vta_sdk::keys::KeyPurpose::FreeStanding),
+        )
+        .await
+        .unwrap();
+        if purpose.is_none() {
+            let mut legacy: KeyRecord = h
+                .keys_ks
+                .get(keys::store_key(key_id))
+                .await
+                .unwrap()
+                .expect("planted");
+            legacy.purpose = None;
+            h.keys_ks
+                .insert(keys::store_key(key_id), &legacy)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Rename `key_id` with an audit sink that keeps its rows, returning the
+    /// outcome and the rows.
+    async fn rename_recorded(
+        h: &TestHarness,
+        key_id: &str,
+        new_key_id: &str,
+    ) -> (
+        Result<RenameKeyResultBody, KeyRenameError>,
+        Vec<vta_sdk::protocols::audit_management::list::AuditLogEntry>,
+    ) {
+        let sink = recording_sink(false);
+        let audit: vta_audit::SharedAuditSink = sink.clone();
+        let out = rename_key_typed(
+            &h.keys_ks,
+            &audit,
+            &h.super_admin_auth(),
+            key_id,
+            new_key_id,
+            "test",
+        )
+        .await;
+        let rows = sink.rows.lock().await.clone();
+        (out, rows)
+    }
+
+    /// The refusal of renaming `key_id`, a key of a DID document: refused in
+    /// the operation as `keys:invalidArgument` (`keys/rename/0.2` item 3a),
+    /// with the fix in the message, one `denied` audit row, and the record
+    /// left where it was.
+    async fn assert_rename_refused(h: &TestHarness, key_id: &str) {
+        let (out, rows) = rename_recorded(h, key_id, "a-bare-name").await;
+        let err = out.expect_err("a DID document's key must not be renamed");
+        assert!(
+            matches!(&err, KeyRenameError::InvalidArgument(m)
+                if m.contains(key_id) && m.contains("realign-keys")),
+            "{key_id}: {err:?}"
+        );
+        assert_eq!(rows.len(), 1, "{key_id}: one audit row: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.action, "key.rename");
+        assert_eq!(row.outcome, "denied");
+        assert_eq!(row.resource.as_deref(), Some(key_id));
+        assert!(
+            row.detail.as_deref().is_some_and(|d| d.contains(key_id)),
+            "{row:?}"
+        );
+        assert!(
+            h.keys_ks
+                .get::<KeyRecord>(keys::store_key(key_id))
+                .await
+                .unwrap()
+                .is_some(),
+            "{key_id}: the record stays at its DID URL"
+        );
+        assert!(
+            h.keys_ks
+                .get::<KeyRecord>(keys::store_key("a-bare-name"))
+                .await
+                .unwrap()
+                .is_none(),
+            "{key_id}: nothing lands at the new name"
+        );
+    }
+
+    /// VTI-KEY-021, CONVENTIONS §6.1: a DID's verification-method key is named
+    /// by its DID URL, and the DID finds it by that id — never renamed.
+    #[tokio::test]
+    async fn vti_key_021_a_did_verification_method_key_is_never_renamed() {
+        let h = TestHarness::new().await;
+        let vm_id = "did:webvh:QmScid:example.com#key-0";
+        plant_purposed(
+            &h,
+            vm_id,
+            Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod),
+        )
+        .await;
+        assert_rename_refused(&h, vm_id).await;
+    }
+
+    /// VTI-KEY-021: a DID's update key (a `did:webvh` pre-rotation key) is
+    /// refused the same way.
+    #[tokio::test]
+    async fn vti_key_021_a_did_update_key_is_never_renamed() {
+        let h = TestHarness::new().await;
+        let update_id = "did:webvh:QmScid:example.com#pre-rotation-0";
+        plant_purposed(&h, update_id, Some(vta_sdk::keys::KeyPurpose::DidUpdate)).await;
+        assert_rename_refused(&h, update_id).await;
+    }
+
+    /// A record written before purposes existed and not yet backfilled is
+    /// read by its id: a DID URL other than a `did:key`'s own is a key of that
+    /// DID, and is refused.
+    #[tokio::test]
+    async fn vti_key_021_a_legacy_unmarked_did_url_record_is_never_renamed() {
+        let h = TestHarness::new().await;
+        let vm_id = "did:webs:example.com:EAbc#EKeyZero";
+        plant_purposed(&h, vm_id, None).await;
+        assert_rename_refused(&h, vm_id).await;
+    }
+
+    /// An administrator's credential (a `did:key`'s own key), marked or from
+    /// before purposes, and a free-standing key are not a DID document's keys:
+    /// each is still renamed, and the rename is audited as a success.
+    #[tokio::test]
+    async fn vti_key_021_keys_of_no_did_document_are_still_renamed() {
+        let h = TestHarness::new().await;
+        let admin = "did:key:z6MkAdminCred#z6MkAdminCred";
+        let legacy_did_key = "did:key:z6MkLegacy#z6MkLegacy";
+        plant_purposed(&h, admin, Some(vta_sdk::keys::KeyPurpose::AdminCredential)).await;
+        plant_purposed(&h, legacy_did_key, None).await;
+        mint_derived(&h, "free-standing").await;
+
+        for (from, to) in [
+            (admin, "admin-credential"),
+            (legacy_did_key, "legacy-did-key"),
+            ("free-standing", "free-standing-2"),
+        ] {
+            let (out, rows) = rename_recorded(&h, from, to).await;
+            assert_eq!(out.expect("renamed").key_id, to, "{from}");
+            assert!(
+                rows.iter()
+                    .any(|r| r.action == "key.rename" && r.outcome == "success"),
+                "{from}: {rows:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1104,10 +1769,11 @@ mod tests {
         let err = import_key(
             &h.keys_ks,
             &h.imported_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &auth,
             ImportKeyParams {
+                owner_handle: None,
                 key_type: KeyType::Ed25519,
                 private_key_bytes: vec![0x11u8; 32],
                 label: Some("evil:label".into()),
@@ -1129,11 +1795,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &auth,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1165,11 +1832,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &auth,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::P256,
                 derivation_path: None,
@@ -1206,11 +1874,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1250,6 +1919,7 @@ mod tests {
             &h.keys_ks,
             &monitor,
             ListKeysParams {
+                owner_handle: None,
                 status: None,
                 context_id: None,
                 cursor: None,
@@ -1279,5 +1949,78 @@ mod tests {
         get_key(&h.keys_ks, &reader, &key.key_id, "test")
             .await
             .expect("reader-role caller can get_key");
+    }
+
+    /// `keys/list` pages in storage order and resumes after the cursor's row,
+    /// so it never compares key ids (post-quantum-vta design note, §5.1.1):
+    /// every record is served exactly once across pages, and a row whose
+    /// record names another key id is not served at all.
+    #[tokio::test]
+    async fn list_keys_pages_in_storage_order_and_skips_misfiled_rows() {
+        let h = TestHarness::new().await;
+        let admin = h.super_admin_auth();
+        let mut created = Vec::new();
+        for i in 0..5 {
+            let key = create_key(
+                &h.keys_ks,
+                &h.internal_ks,
+                &h.contexts_ks,
+                &h.engine,
+                &h.audit,
+                &h.acl_ks,
+                &admin,
+                CreateKeyParams {
+                    owner_handle: None,
+                    internal: false,
+                    key_type: KeyType::Ed25519,
+                    derivation_path: None,
+                    key_id: Some(format!("page-key-{i}")),
+                    mnemonic: None,
+                    label: None,
+                    context_id: Some("test-ctx".into()),
+                },
+                "test",
+            )
+            .await
+            .expect("create key");
+            created.push(key);
+        }
+        // A record filed under another key id's row.
+        let mut misfiled = created[0].clone();
+        misfiled.key_id = "page-key-elsewhere".into();
+        h.keys_ks
+            .insert(keys::store_key("page-key-misfiled"), &misfiled)
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = list_keys(
+                &h.keys_ks,
+                &admin,
+                ListKeysParams {
+                    owner_handle: None,
+                    status: None,
+                    context_id: Some("test-ctx".into()),
+                    cursor: cursor.take(),
+                    limit: Some(2),
+                },
+                "test",
+            )
+            .await
+            .expect("list page");
+            assert!(page.keys.len() <= 2);
+            seen.extend(page.keys.into_iter().map(|k| k.key_id));
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        let mut want: Vec<String> = created.into_iter().map(|k| k.key_id).collect();
+        let mut got = seen.clone();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want, "every record once, none misfiled: {seen:?}");
     }
 }

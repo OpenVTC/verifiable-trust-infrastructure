@@ -12,6 +12,7 @@ use super::{
     DidTemplate, RESERVED_VARS, SCHEMA_VERSION_MAX, SCHEMA_VERSION_MIN, TemplateError,
     render::walk_placeholders,
 };
+use crate::keys::QuantumPosture;
 
 pub(super) fn validate(tpl: &DidTemplate) -> Result<(), TemplateError> {
     check_schema_version(tpl)?;
@@ -23,6 +24,95 @@ pub(super) fn validate(tpl: &DidTemplate) -> Result<(), TemplateError> {
     check_document_has_id_placeholder(&tpl.document)?;
     check_placeholders_declared(tpl)?;
     check_key_slots(tpl)?;
+    check_key_roles(tpl)?;
+    Ok(())
+}
+
+/// A key-role template (`schemaVersion` 3; CONVENTIONS §4 item 1): a
+/// non-empty `keyRoles` layout, one per role, no `keys` block, and a document
+/// with no key member and no key placeholder. Any other template carries no
+/// `keyRoles`.
+fn check_key_roles(tpl: &DidTemplate) -> Result<(), TemplateError> {
+    if !tpl.is_key_role() {
+        if tpl.key_roles.is_some() {
+            return Err(TemplateError::Invalid(format!(
+                "`keyRoles` requires schemaVersion {}, but this template declares {}",
+                super::SCHEMA_VERSION_KEY_ROLES,
+                tpl.schema_version
+            )));
+        }
+        // A single-key template renders a single-key identity: its document
+        // declares no key roles and no assurance level. Either would claim a
+        // custody the single-key create path does not give; a key-role
+        // identity is created by `vta/dids/create` from a schemaVersion 3
+        // template (VTI-KEY-195, VTI-KEY-197).
+        if let Value::Object(members) = &tpl.document
+            && let Some(member) = ["keyRoles", "keyAssurance"]
+                .iter()
+                .find(|m| members.contains_key(**m))
+        {
+            return Err(TemplateError::Invalid(format!(
+                "a schemaVersion {} template's document declares no `{member}`: a key-role \
+                 identity comes from a schemaVersion {} template through vta/dids/create",
+                tpl.schema_version,
+                super::SCHEMA_VERSION_KEY_ROLES
+            )));
+        }
+        return Ok(());
+    }
+    if tpl.keys.is_some() {
+        return Err(TemplateError::Invalid(
+            "a key-role template (schemaVersion 3) carries `keyRoles`, never `keys`".into(),
+        ));
+    }
+    let Some(layouts) = tpl.key_roles.as_ref().filter(|l| !l.is_empty()) else {
+        return Err(TemplateError::Invalid(
+            "a key-role template (schemaVersion 3) requires a non-empty `keyRoles` layout".into(),
+        ));
+    };
+    let mut roles = HashSet::new();
+    for layout in layouts {
+        let role = layout.role.to_string();
+        if !roles.insert(role.clone()) {
+            return Err(TemplateError::Invalid(format!(
+                "`keyRoles` lists role '{role}' twice; a template carries one layout per role"
+            )));
+        }
+        if layout.algorithms.is_empty() {
+            return Err(TemplateError::Invalid(format!(
+                "`keyRoles` layout '{role}' names no algorithm"
+            )));
+        }
+        let mut seen = HashSet::new();
+        for algorithm in &layout.algorithms {
+            if !seen.insert(algorithm.to_string()) {
+                return Err(TemplateError::Invalid(format!(
+                    "`keyRoles` layout '{role}' names '{algorithm}' twice"
+                )));
+            }
+        }
+    }
+    if let Value::Object(members) = &tpl.document
+        && let Some(member) = super::KEY_MEMBERS
+            .iter()
+            .find(|m| members.contains_key(**m))
+    {
+        return Err(TemplateError::Invalid(format!(
+            "a key-role template's document carries no key member, and this one has \
+             `{member}`: the VTA renders every key member from `keyRoles`"
+        )));
+    }
+    let mut used = HashSet::new();
+    walk_placeholders(&tpl.document, &mut used);
+    if let Some(var) = used
+        .iter()
+        .find(|v| v.ends_with("_KEY_MB") || v.ends_with("_KEY_JWK"))
+    {
+        return Err(TemplateError::Invalid(format!(
+            "a key-role template's document names no key, and this one uses `{{{var}}}`: the \
+             VTA renders every key member from `keyRoles`"
+        )));
+    }
     Ok(())
 }
 
@@ -81,11 +171,21 @@ fn check_key_slots(tpl: &DidTemplate) -> Result<(), TemplateError> {
             // A signing algorithm cannot agree a key and vice versa. Caught
             // here because the alternative is a DID document that looks
             // well-formed and whose `keyAgreement` entry nothing can use.
+            // ML-KEM-1024 only in a second key-agreement slot: the `ka` slot
+            // stays X25519, so a classical sender still has a key to use.
             let usable = match spec.purpose {
-                super::KeyPurpose::Signing => !matches!(key_type, crate::keys::KeyType::X25519),
-                super::KeyPurpose::KeyAgreement => {
-                    matches!(key_type, crate::keys::KeyType::X25519)
-                }
+                // Only what signs. `posture` and this match have no wildcard,
+                // so a new key type must be classified before it can be named.
+                super::KeyPurpose::Signing => match key_type.posture() {
+                    QuantumPosture::ClassicalSigning | QuantumPosture::PostQuantumSigning => true,
+                    QuantumPosture::ClassicalKeyAgreement
+                    | QuantumPosture::PostQuantumKeyAgreement => false,
+                },
+                super::KeyPurpose::KeyAgreement => match key_type {
+                    crate::keys::KeyType::X25519 => true,
+                    crate::keys::KeyType::MlKem1024 => slot != super::SLOT_KA,
+                    _ => false,
+                },
             };
             if !usable {
                 return Err(TemplateError::Invalid(format!(

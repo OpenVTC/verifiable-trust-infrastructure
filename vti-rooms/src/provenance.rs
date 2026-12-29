@@ -26,7 +26,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use vti_specs_rooms::rooms::records::put::v0_5 as spec;
+// 0.6's members are 0.5's: the current schema is the one a member is held to.
+use vti_specs_rooms::rooms::records::put::v0_6 as spec;
 
 /// The five members, as they are spelled on the wire.
 pub const MEMBERS: [&str; 5] = ["basis", "confidence", "evidence", "validFor", "validUntil"];
@@ -154,19 +155,18 @@ pub fn basis(object: &Map<String, Value>) -> Option<RecordBasis> {
 }
 
 /// When `object`'s author stops standing behind it as current, if they said.
-pub fn valid_until(object: &Map<String, Value>) -> Option<chrono::DateTime<chrono::Utc>> {
+pub fn valid_until(object: &Map<String, Value>) -> Option<std::time::SystemTime> {
     object
         .get("validUntil")
         .and_then(Value::as_str)
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&chrono::Utc))
+        .and_then(crate::clock::parse_rfc3339)
 }
 
 /// Whether `object` has expired at `now`: its `validUntil` is **at or before** `now`
 /// (`SealedRecordBody`, *Expiry*). A reader leaves an expired record out of a default
 /// listing, search, browse or recall, and shows it only when asked for expired records,
 /// marked as such. Expiry hides; it never deletes.
-pub fn is_expired(object: &Map<String, Value>, now: chrono::DateTime<chrono::Utc>) -> bool {
+pub fn is_expired(object: &Map<String, Value>, now: std::time::SystemTime) -> bool {
     valid_until(object).is_some_and(|until| until <= now)
 }
 
@@ -244,9 +244,7 @@ mod tests {
 
     #[test]
     fn expiry_is_at_or_before_now() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-10-22T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = crate::clock::parse_rfc3339("2026-10-22T00:00:00Z").unwrap();
         assert!(is_expired(
             &obj(json!({ "validUntil": "2026-10-22T00:00:00Z" })),
             now

@@ -3,14 +3,14 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 /// Enforce W3C VCDM v2 temporal validity (`validFrom` / `validUntil`, RFC-3339).
-pub(super) fn check_w3c_temporal(vc: &Value, now: DateTime<Utc>) -> Result<(), AppError> {
+pub(super) fn check_w3c_temporal(vc: &Value, now: SystemTime) -> Result<(), AppError> {
     if let Some(vf) = vc.get("validFrom").and_then(Value::as_str) {
-        let vf = DateTime::parse_from_rfc3339(vf)
+        let vf = affinidi_time::parse_rfc3339(vf)
             .map_err(|e| AppError::Validation(format!("DI VC `validFrom` is not RFC-3339: {e}")))?;
         if now < vf {
             return Err(AppError::Validation(
@@ -19,7 +19,7 @@ pub(super) fn check_w3c_temporal(vc: &Value, now: DateTime<Utc>) -> Result<(), A
         }
     }
     if let Some(vu) = vc.get("validUntil").and_then(Value::as_str) {
-        let vu = DateTime::parse_from_rfc3339(vu).map_err(|e| {
+        let vu = affinidi_time::parse_rfc3339(vu).map_err(|e| {
             AppError::Validation(format!("DI VC `validUntil` is not RFC-3339: {e}"))
         })?;
         if now > vu {
@@ -32,8 +32,8 @@ pub(super) fn check_w3c_temporal(vc: &Value, now: DateTime<Utc>) -> Result<(), A
 }
 
 /// Enforce temporal validity over the presentation's protected claims.
-pub(super) fn check_temporal(claims: &Value, now: DateTime<Utc>) -> Result<(), AppError> {
-    let now_s = now.timestamp();
+pub(super) fn check_temporal(claims: &Value, now: SystemTime) -> Result<(), AppError> {
+    let now_s = affinidi_time::unix_seconds(now);
     if let Some(nbf) = claims.get("nbf").and_then(Value::as_i64)
         && now_s < nbf
     {

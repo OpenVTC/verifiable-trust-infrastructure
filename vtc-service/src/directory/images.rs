@@ -20,10 +20,11 @@
 //! Rows in the `directory` keyspace: `img:<sha256>` (the bytes),
 //! `imgmeta:<sha256>` ([`Stored`]) and `upload:<owner>:<sha256>` ([`Upload`]).
 
+use crate::clock;
 use std::collections::BTreeSet;
 use std::io::Cursor;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Duration, Utc};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,7 +43,7 @@ pub const MAX_IMAGE_BYTES: usize = 262_144;
 pub const MAX_DIMENSION: u32 = 512;
 
 /// How long an upload no card holds is kept (`images/upload` item 4).
-pub const UPLOAD_HOLD: Duration = Duration::hours(24);
+pub const UPLOAD_HOLD: Duration = clock::hours(24);
 
 /// The media types a `CardBlobRef` admits.
 pub const MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/avif"];
@@ -246,7 +247,8 @@ impl Owner {
 pub struct Stored {
     pub media_type: String,
     pub size: usize,
-    pub stored_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub stored_at: SystemTime,
 }
 
 /// `upload:<owner>:<sha256>`: the writer's hold on a picture no card has
@@ -254,7 +256,8 @@ pub struct Stored {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Upload {
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
 }
 
 fn img_key(sha: &str) -> Vec<u8> {
@@ -275,8 +278,8 @@ pub async fn store(
     ks: &KeyspaceHandle,
     owner: &Owner,
     encoded: &Encoded,
-    now: DateTime<Utc>,
-) -> Result<(Value, DateTime<Utc>), AppError> {
+    now: SystemTime,
+) -> Result<(Value, SystemTime), AppError> {
     let sha = encoded.sha256();
     let expires_at = now + UPLOAD_HOLD;
     let _guard = super::WRITE_LOCK.lock().await;
@@ -302,7 +305,7 @@ pub async fn may_reference(
     ks: &KeyspaceHandle,
     owner: &Owner,
     sha: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     let Some(upload) = ks.get::<Upload>(upload_key(owner, sha)).await? else {
         return Ok(false);
@@ -334,7 +337,7 @@ pub fn held_by<'a>(values: impl IntoIterator<Item = &'a Value>) -> BTreeSet<Stri
 
 /// Erase every lapsed hold, and every picture neither a card nor a live hold
 /// keeps (`images/upload` item 6). Returns how many pictures were erased.
-pub async fn collect(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn collect(ks: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
     let mut kept: BTreeSet<String> = BTreeSet::new();
     for card in cards::all(ks).await? {
         kept.extend(held_by(card.values.values()));
@@ -348,7 +351,7 @@ pub async fn collect(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, A
 pub async fn collect_except(
     ks: &KeyspaceHandle,
     kept: &BTreeSet<String>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, AppError> {
     let _guard = super::WRITE_LOCK.lock().await;
     let mut kept: BTreeSet<String> = kept.clone();
@@ -579,7 +582,7 @@ mod tests {
     #[tokio::test]
     async fn only_its_uploader_may_use_a_picture_and_an_unheld_one_is_erased() {
         let ks = super::super::tests::scratch().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         let enc = reencode(&png(8, 8, 255), "image/png").unwrap();
         let carol = Owner::Member("dir_carol".into());
         let (blob, expires) = store(&ks, &carol, &enc, now).await.unwrap();
@@ -595,7 +598,7 @@ mod tests {
 
         // Held: kept. Lapsed and on no card: erased.
         assert_eq!(collect(&ks, now).await.unwrap(), 0);
-        let later = now + UPLOAD_HOLD + Duration::seconds(1);
+        let later = now + UPLOAD_HOLD + clock::seconds(1);
         assert!(!may_reference(&ks, &carol, &sha, later).await.unwrap());
         assert_eq!(collect(&ks, later).await.unwrap(), 1);
         assert!(get(&ks, &sha).await.unwrap().is_none());
@@ -604,7 +607,7 @@ mod tests {
     #[tokio::test]
     async fn a_picture_on_a_card_outlives_its_hold() {
         let ks = super::super::tests::scratch().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         let enc = reencode(&png(8, 8, 255), "image/png").unwrap();
         let card = cards::ensure(&ks, "did:example:carol", &Default::default(), None)
             .await
@@ -620,7 +623,7 @@ mod tests {
             widens: true,
         };
         assert!(cards::commit(&ks, &card, &applied).await.unwrap());
-        let later = now + UPLOAD_HOLD + Duration::hours(1);
+        let later = now + UPLOAD_HOLD + clock::hours(1);
         assert_eq!(collect(&ks, later).await.unwrap(), 0);
         assert!(
             get(&ks, blob["sha256"].as_str().unwrap())

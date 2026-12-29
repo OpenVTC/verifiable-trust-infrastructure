@@ -47,7 +47,7 @@ use serde_json::{Value, json};
 use vta_sdk::agent_session::AgentSession;
 use vta_sdk::error::VtaError;
 use vta_sdk::protocols::key_management::sign::SignAlgorithm;
-use vti_mcp_common::guard::{Decision, Guard, Risk, classify, never_bridged};
+use vti_mcp_common::guard::{Decision, Guard, Risk, classify, glob_match, never_bridged, slug_of};
 use vti_mcp_common::observability::{CallRecord, Recorder, redact_call};
 use vti_mcp_common::tool_error::{CallFailure, ToolError};
 
@@ -151,10 +151,10 @@ fn to_tool(e: VtaError) -> ToolError {
             retry_after, url, ..
         } => ToolError::new("rateLimited", message)
             .with_next("wait before trying again; do not loop.")
-            .with_details(json!({ "retryAfter": retry_after, "url": url })),
+            .with_details(json!({ "retryAfter": retry_after.and_then(|t| affinidi_time::format_rfc3339(t).ok()), "url": url })),
         VtaError::Unavailable { retry_after } => ToolError::new("unavailable", message)
             .with_next("the VTA is busy with this request or temporarily down; try again later.")
-            .with_details(json!({ "retryAfter": retry_after })),
+            .with_details(json!({ "retryAfter": retry_after.and_then(|t| affinidi_time::format_rfc3339(t).ok()) })),
         VtaError::Rejected { code, details, .. } => ToolError::new("rejected", message)
             .with_next(
                 "the VTA refused the operation with the code in details; read it before \
@@ -170,6 +170,11 @@ fn to_tool(e: VtaError) -> ToolError {
         }
         VtaError::Server { .. } => ToolError::new("serverError", message)
             .with_next("the VTA failed internally; its operator's logs say why. Retry later."),
+        VtaError::UnsignedReply(_) => ToolError::new("unverifiedReply", message).with_next(
+            "the VTA's answer carried no proof, so it was not believed; whether the request took \
+             effect is unknown. Check the bridge is pointed at the VTA you meant, and its state \
+             before retrying a change.",
+        ),
         VtaError::Protocol(_) | VtaError::Serialization(_) => ToolError::new("protocol", message)
             .with_next(
                 "the request or the VTA's answer did not have the expected shape. Check the \
@@ -199,6 +204,93 @@ fn family_of(type_uri: &str) -> Option<&str> {
         .split('.')
         .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         .then_some(family)
+}
+
+/// Exactly the set `vta_call` can invoke, sorted — ALL_URIS minus the
+/// REST-routed (pre-login auth + attestation) operations, and minus the
+/// families no bridge carries (`hcp/*`, refused by the guard whatever the
+/// flags).
+fn dispatchable_uris() -> Vec<&'static str> {
+    let mut uris = vta_sdk::trust_tasks::dispatch_routed_uris();
+    uris.retain(|uri| never_bridged(uri).is_none());
+    uris.sort_unstable();
+    uris
+}
+
+/// A version's components, for ordering `0.10` after `0.9`.
+fn version_key(type_uri: &str) -> Vec<u64> {
+    type_uri
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .map(|n| n.parse().unwrap_or(0))
+        .collect()
+}
+
+/// Whether `uri` is the newest version of its task that `vta_call` can reach
+/// — the one an assistant should send. An older one stays dispatchable for
+/// clients that still send it (the migration window), never as the default.
+fn is_latest(uri: &str, dispatchable: &[&str]) -> bool {
+    let Some(family) = family_of(uri) else {
+        return true;
+    };
+    let mine = version_key(uri);
+    !dispatchable
+        .iter()
+        .any(|other| family_of(other) == Some(family) && version_key(other) > mine)
+}
+
+/// What an operation is for, in a few words an assistant can search: the
+/// families this bridge's users ask for by name. Everything else is labelled
+/// by its slug's first segments.
+fn family_label(slug: &str) -> String {
+    const NAMED: &[(&str, &str)] = &[
+        (
+            "vta/calendar/",
+            "calendar: the principal's calendar across communities",
+        ),
+        (
+            "vta/events/",
+            "hosted events: events the principal hosts as a persona",
+        ),
+        (
+            "vta/findtime/",
+            "find a time: ask contacts when they are free, or answer a contact's request",
+        ),
+        (
+            "vta/pcs/member/",
+            "anonymous and persona event registration (PCS)",
+        ),
+        (
+            "vta/pcs/",
+            "predicate credentials: hidden vetting and voting",
+        ),
+    ];
+    if let Some((_, label)) = NAMED.iter().find(|(prefix, _)| slug.starts_with(prefix)) {
+        return (*label).to_string();
+    }
+    let mut parts = slug.split('/');
+    match (parts.next(), parts.next()) {
+        (Some("vta"), Some(second)) => format!("vta/{second}"),
+        (Some(first), _) => first.to_string(),
+        _ => slug.to_string(),
+    }
+}
+
+/// The pinned specification's own description of the request — never a
+/// hand-written one. `None` for an unpinnable framework specification.
+fn spec_description(uri: &str) -> Option<String> {
+    let entry = vta_sdk::specs::schema_index::entry(uri)?;
+    let schema: Value = serde_json::from_str(entry.schema?).ok()?;
+    let text = schema.get("description")?.as_str()?;
+    // The framework's closing sentence names the outer document's members —
+    // true of every task and no help in choosing one.
+    let text = text
+        .split(" The outer document members are owned by the framework")
+        .next()
+        .unwrap_or(text);
+    Some(text.trim().to_string())
 }
 
 /// Check `operation` against what the VTA said it serves (#2594).
@@ -278,7 +370,8 @@ pub struct SignParams {
     pub key_id: String,
     /// The UTF-8 text to sign. Its bytes are signed as-is.
     pub text: String,
-    /// Signature algorithm: `EdDSA` (default) or `ES256`.
+    /// Signature algorithm, the one the key's type fixes: `EdDSA` (default),
+    /// `ES256`, `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87`.
     #[serde(default)]
     pub algorithm: Option<String>,
 }
@@ -313,6 +406,15 @@ pub struct DeviceHeartbeatParams {
     pub platform: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct ListOperationsParams {
+    /// Slug-glob patterns, ORed: `vta/calendar/*` for the principal's
+    /// calendar, `vta/events/*` for events the VTA hosts, `vault/*`, or an
+    /// exact slug (`vta/calendar/list`). Omit for everything.
+    #[serde(default)]
+    pub patterns: Vec<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VtaCallParams {
     /// The Trust Task operation URI to invoke (from `vta_list_operations`),
@@ -322,6 +424,51 @@ pub struct VtaCallParams {
     /// operations that take no parameters.
     #[serde(default)]
     pub payload: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct HcpRequestAccessParams {
+    /// The `hcp/grants/request/0.3` payload: `access`, an array of
+    /// authorization details, each `{ type, actions, categories, purposes }`
+    /// (`actions` from `read`/`write`/`provenance`; each purpose `{ code,
+    /// description }`); optionally `expiresIn` (seconds), `grantType`
+    /// (`temporary`, or `persistent` to ask the person for a grant they renew
+    /// rather than re-approve), `requestingParty`, `subjectHint`. Never a token.
+    pub request: Value,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct HcpHandleParams {
+    /// The grant handle `hcp_request_access` returned (`hcp-…`).
+    pub handle: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct HcpUnderGrantParams {
+    /// The grant handle `hcp_request_access` returned (`hcp-…`).
+    pub handle: String,
+    /// The task's payload as its specification defines it, without
+    /// `accessToken` (the bridge adds the grant's own).
+    pub request: Value,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct HcpQueryParams {
+    /// The grant handle `hcp_request_access` returned (`hcp-…`).
+    pub handle: String,
+    /// What you want to know about the person, in their terms.
+    pub query: String,
+    /// The purpose IRI the query is for; the grant must name it.
+    pub purpose: String,
+    /// Narrow to these categories, each within the grant.
+    #[serde(default)]
+    pub categories: Option<Vec<String>>,
+    /// At most this many entries (the VTA caps it at 20).
+    #[serde(default, rename = "maxEntries")]
+    pub max_entries: Option<u64>,
+    /// A sentence saying what the answer will be used for.
+    #[serde(default, rename = "purposeDescription")]
+    pub purpose_description: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -423,6 +570,10 @@ pub struct VtaMcp {
     started: Arc<str>,
     /// What the VTA said it serves, once asked — see [`VtaMcp::served`].
     served: Arc<tokio::sync::RwLock<Option<Arc<Vec<String>>>>>,
+    /// The HCP Context Client behind the `hcp_*` tools, when configured. It
+    /// runs under its own identity, independent of the bridge's VTA session,
+    /// so it works in degraded mode too (`crate::hcp`).
+    hcp: Option<Arc<crate::hcp::HcpClient>>,
 }
 
 /// One in-flight guarded call. Created by [`VtaMcp::begin`], consumed by
@@ -516,6 +667,33 @@ impl CallGuard {
     }
 }
 
+/// What the operator is asked before a grant of `service-owner` goes out
+/// (VTI-CTX-045 item 3), the same as `pnm acl create`/`update` show.
+const SERVICE_GRANT_PROMPT: &str = "Grant service-owner? This entry will administer its service \
+     root and every context beneath it, including contexts created later, without further \
+     approval (VTI-CTX-040). It can create contexts there and write its sub-services' entries, \
+     never key-export or the administrator role (VTI-CTX-041). With a release capability it can \
+     take the messaging keys of the DIDs of every context in reach: whoever holds them can read \
+     what is sent to those DIDs and send as them (VTI-CTX-044, VTI-KEY-152).";
+
+/// Whether `vta_call` is about to send an `acl/grant` or `acl/update` that
+/// names `service-owner` anywhere in its payload. Read loosely on purpose: a
+/// false positive asks once more, a false negative would grant unasked.
+fn grants_service_owner(operation: &str, payload: &serde_json::Value) -> bool {
+    fn names(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::String(s) => s == "service-owner",
+            serde_json::Value::Array(a) => a.iter().any(names),
+            serde_json::Value::Object(o) => o.values().any(names),
+            _ => false,
+        }
+    }
+    matches!(
+        vti_mcp_common::guard::slug_of(operation),
+        Some("acl/grant" | "acl/update")
+    ) && names(payload)
+}
+
 #[tool_router]
 impl VtaMcp {
     /// A connected bridge.
@@ -535,6 +713,7 @@ impl VtaMcp {
             recorder,
             started: vti_mcp_common::observability::now_rfc3339().into(),
             served: Arc::default(),
+            hcp: None,
         }
     }
 
@@ -562,7 +741,19 @@ impl VtaMcp {
             recorder,
             started: vti_mcp_common::observability::now_rfc3339().into(),
             served: Arc::default(),
+            hcp: None,
         }
+    }
+
+    /// Attach the HCP Context Client the `hcp_*` tools use.
+    pub fn with_hcp(mut self, hcp: Option<Arc<crate::hcp::HcpClient>>) -> Self {
+        self.hcp = hcp;
+        self
+    }
+
+    /// The HCP client, or the error the `hcp_*` tools give without one.
+    fn hcp_client(&self) -> Result<Arc<crate::hcp::HcpClient>, ToolError> {
+        self.hcp.clone().ok_or_else(crate::hcp::not_configured)
     }
 
     /// The VTA client behind the session — every tool that talks to the VTA
@@ -628,9 +819,48 @@ impl VtaMcp {
         args: Value,
         peer: &Peer<RoleServer>,
     ) -> Result<CallGuard, Box<Result<CallToolResult, McpError>>> {
+        self.begin_with(tool, operation, args, peer, false).await
+    }
+
+    /// [`begin`](Self::begin) for a **dedicated** HCP tool, which sends its
+    /// `hcp/*` task itself and holds the access token in this process: the
+    /// guard's refusal of `hcp/*` to a generic gateway does not apply, every
+    /// other rule of the operator's policy does
+    /// ([`Guard::decide_dedicated`](vti_mcp_common::guard::Guard::decide_dedicated)).
+    /// `operation` is fixed by the tool, never chosen by the model.
+    async fn begin_dedicated(
+        &self,
+        tool: &'static str,
+        operation: &'static str,
+        args: Value,
+        peer: &Peer<RoleServer>,
+    ) -> Result<CallGuard, Box<Result<CallToolResult, McpError>>> {
+        self.begin_with(tool, Some(operation), args, peer, true)
+            .await
+    }
+
+    async fn begin_with(
+        &self,
+        tool: &'static str,
+        operation: Option<&str>,
+        args: Value,
+        peer: &Peer<RoleServer>,
+        dedicated: bool,
+    ) -> Result<CallGuard, Box<Result<CallToolResult, McpError>>> {
         let seq = self.recorder.next_seq();
-        let risk = operation.map_or(Risk::ReadOnly, classify);
-        let decision = operation.map_or(Decision::Allow, |uri| self.guard.decide(uri));
+        // A call's risk is read from its payload too, where the operation's depends on it
+        // (`vta/events/invited/respond` with `answer: withdraw`).
+        let payload = args.get("payload").cloned().unwrap_or(Value::Null);
+        let risk = operation.map_or(Risk::ReadOnly, |uri| {
+            vti_mcp_common::guard::classify_call(uri, &payload)
+        });
+        let decision = operation.map_or(Decision::Allow, |uri| {
+            if dedicated {
+                self.guard.decide_dedicated(uri, &payload)
+            } else {
+                self.guard.decide_call(uri, &payload)
+            }
+        });
 
         let guard = CallGuard {
             seq,
@@ -836,14 +1066,23 @@ impl VtaMcp {
         let algorithm = match p.algorithm.as_deref() {
             Some("ES256") | Some("es256") => SignAlgorithm::ES256,
             Some("EdDSA") | Some("eddsa") | None => SignAlgorithm::EdDSA,
+            Some("ML-DSA-44") => SignAlgorithm::MlDsa44,
+            Some("ML-DSA-65") => SignAlgorithm::MlDsa65,
+            Some("ML-DSA-87") => SignAlgorithm::MlDsa87,
             Some(other) => {
                 return call.refuse(
                     "error",
                     ToolError::new(
                         "invalidArguments",
-                        format!("unknown algorithm '{other}' (expected EdDSA or ES256)"),
+                        format!(
+                            "unknown algorithm '{other}' (expected EdDSA, ES256, ML-DSA-44, \
+                             ML-DSA-65 or ML-DSA-87)"
+                        ),
                     )
-                    .with_next("pass algorithm EdDSA or ES256, or omit it for EdDSA."),
+                    .with_next(
+                        "pass the algorithm the key's type signs with (EdDSA, ES256, ML-DSA-44, \
+                         ML-DSA-65 or ML-DSA-87), or omit it for EdDSA.",
+                    ),
                 );
             }
         };
@@ -1027,12 +1266,18 @@ impl VtaMcp {
     }
 
     #[tool(
-        description = "List every VTA operation reachable via `vta_call` — the catalog of \
+        description = "List the VTA operations reachable via `vta_call` — the catalog of \
                        dispatcher-routed Trust Task URIs (contexts, keys, acl, did-management, \
-                       webvh, did-templates, device, vault, seeds, audit, backup, discovery, …), \
-                       each with the risk class this bridge assigns it and whether its local \
-                       policy would allow, confirm or refuse it. Pre-login auth and attestation \
-                       are excluded (handled by the bridge itself / not vta_call-able).",
+                       webvh, did-templates, device, vault, seeds, audit, backup, discovery, \
+                       the principal's calendar `vta/calendar/*`, events the principal hosts \
+                       `vta/events/*`, the PCS engine `vta/pcs/*`, …), each with its \
+                       description from the pinned specification, whether it is the newest \
+                       version the VTA dispatches (`latest`), the risk class this bridge assigns \
+                       it and whether its local policy would allow, confirm or refuse it. \
+                       Narrow with slug globs: `vta/calendar/*` answers \"what's on my \
+                       calendar\" (`vta/calendar/list`), `vta/events/*` \"host an event\". \
+                       Pre-login auth and attestation are excluded (handled by the bridge \
+                       itself / not vta_call-able).",
         annotations(
             title = "List VTA operations",
             read_only_hint = true,
@@ -1043,38 +1288,64 @@ impl VtaMcp {
     )]
     async fn vta_list_operations(
         &self,
+        Parameters(p): Parameters<ListOperationsParams>,
         peer: Peer<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let call = match self
-            .begin("vta_list_operations", None, json!({}), &peer)
+            .begin(
+                "vta_list_operations",
+                None,
+                json!({ "patterns": p.patterns }),
+                &peer,
+            )
             .await
         {
             Ok(call) => call,
             Err(refused) => return *refused,
         };
-        call.finish(Ok::<_, ToolError>(self.operations_catalog()))
+        let patterns: Vec<&str> = p.patterns.iter().map(String::as_str).collect();
+        call.finish(Ok::<_, ToolError>(self.operations_catalog_for(&patterns)))
     }
 
-    /// The catalog `vta_call` can reach, annotated with this bridge's own view
-    /// of each entry. Shared with the `vta://operations` resource.
+    /// The whole catalog `vta_call` can reach. Shared with the
+    /// `vta://operations` resource.
     fn operations_catalog(&self) -> Value {
-        // Exactly the set `vta_call` can invoke — ALL_URIS minus the REST-routed
-        // (pre-login auth + attestation) operations, and minus the families no
-        // bridge carries (`hcp/*`, refused by the guard whatever the flags).
-        let mut uris = vta_sdk::trust_tasks::dispatch_routed_uris();
-        uris.retain(|uri| never_bridged(uri).is_none());
-        uris.sort_unstable();
+        self.operations_catalog_for(&[])
+    }
+
+    /// The catalog `vta_call` can reach, narrowed to slugs matching any of
+    /// `patterns` (all of it when empty), annotated with this bridge's own view
+    /// of each entry.
+    fn operations_catalog_for(&self, patterns: &[&str]) -> Value {
+        let uris = dispatchable_uris();
         let operations: Vec<Value> = uris
-            .into_iter()
+            .iter()
+            .filter(|uri| {
+                patterns.is_empty()
+                    || slug_of(uri).is_some_and(|slug| patterns.iter().any(|p| glob_match(p, slug)))
+            })
             .map(|uri| {
-                json!({
+                let mut entry = json!({
                     "operation": uri,
                     "risk": classify(uri).label(),
                     "policy": self.guard.decide(uri).label(),
-                })
+                    "latest": is_latest(uri, &uris),
+                });
+                if let Some(slug) = slug_of(uri) {
+                    entry["slug"] = json!(slug);
+                    entry["family"] = json!(family_label(slug));
+                }
+                if let Some(description) = spec_description(uri) {
+                    entry["description"] = json!(description);
+                }
+                entry
             })
             .collect();
-        json!({ "policy": self.guard.summary(), "operations": operations })
+        json!({
+            "policy": self.guard.summary(),
+            "count": operations.len(),
+            "operations": operations,
+        })
     }
 
     #[tool(
@@ -1110,6 +1381,33 @@ impl VtaMcp {
             Ok(call) => call,
             Err(refused) => return *refused,
         };
+        // VTI-CTX-045 item 3: a grant of `service-owner` (with or without a
+        // release capability beside it) is confirmed by the human every time,
+        // showing what it reaches — whatever `--confirm` says, since the
+        // local policy may have allowed `acl/*` outright. A host that cannot
+        // ask is refused, never waved through.
+        if grants_service_owner(&p.operation, &payload) {
+            match self.confirm(&peer, SERVICE_GRANT_PROMPT).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return call.refuse(
+                        "declined",
+                        ToolError::refused_locally(
+                            "declined",
+                            "granting service-owner was declined by the operator; nothing was \
+                             sent.",
+                            "vta_status",
+                        ),
+                    );
+                }
+                Err(reason) => {
+                    return call.refuse(
+                        "denied",
+                        ToolError::refused_locally("denied", reason, "vta_status"),
+                    );
+                }
+            }
+        }
         // Not served → say so now, rather than send it and wait out the reply
         // timeout. Unknown (discovery refused or unreachable) → the VTA answers.
         if let Some(served) = self.served().await
@@ -1239,6 +1537,373 @@ impl VtaMcp {
     }
 
     #[tool(
+        description = "Ask the person, through their VTA, for access to part of their \
+                       personal context (Human Context Protocol, hcp/grants/request). The person \
+                       decides on their own device, so the first answer is usually `pending` with \
+                       `retryAfterSeconds`: tell the person, then call hcp_access_status with the \
+                       returned handle. Returns a grant handle; the access token stays inside \
+                       this bridge and is never shown to you.",
+        annotations(
+            title = "Request access to the person's context",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_request_access(
+        &self,
+        Parameters(p): Parameters<HcpRequestAccessParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_request_access",
+                crate::hcp::REQUEST,
+                json!({ "payload": p.request }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.request_access(p.request).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Where a request for access to the person's context stands, by its grant \
+                       handle: `pending` (with retryAfterSeconds), `granted` (with the grant's \
+                       scope and expiry), `expired`, or `ended` (declined, refused or revoked). \
+                       A pending request is re-asked once retryAfterSeconds has passed. Never \
+                       returns the access token.",
+        annotations(
+            title = "Access request status",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_access_status(
+        &self,
+        Parameters(p): Parameters<HcpHandleParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_access_status",
+                crate::hcp::REQUEST,
+                json!({ "handle": p.handle }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.access_status(&p.handle).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Query the person's personal context under a grant (Human Context \
+                       Protocol, hcp/entries/query), by its grant handle, for a purpose the \
+                       grant names. Returns the disclosed entries (each with a use limit), the \
+                       directives the person set, and how the result was minimised. Use what it \
+                       returns only for the stated purpose and only until each entry's \
+                       useUntil.",
+        annotations(
+            title = "Query the person's context",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_query(
+        &self,
+        Parameters(p): Parameters<HcpQueryParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_query",
+                crate::hcp::QUERY,
+                json!({ "handle": p.handle, "purpose": p.purpose, "query": p.query }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let mut args = crate::hcp::QueryArgs::new(p.query, p.purpose);
+        args.categories = p.categories;
+        args.max_entries = p.max_entries;
+        args.purpose_description = p.purpose_description;
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.query(&p.handle, args).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Read one entry of the person's context under a grant (Human Context \
+                       Protocol, hcp/entries/get/0.3), by its grant handle. `request` is the \
+                       task's payload without a token: `entryId` or `ref`, `purpose` (one the \
+                       grant names), optionally `version` and `purposeDescription`. Use what it \
+                       returns only for that purpose. Never shows the access token.",
+        annotations(
+            title = "Read one context entry",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_get_entry(
+        &self,
+        Parameters(p): Parameters<HcpUnderGrantParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_get_entry",
+                crate::hcp::ENTRIES_GET,
+                json!({ "handle": p.handle, "payload": p.request }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.get_entry(&p.handle, p.request).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Write the next version of an entry of the person's context under a grant \
+                       (hcp/entries/revise/0.3), by its grant handle. `request` is the task's \
+                       payload without a token: `entryId` or `ref`, `expectedVersion` (the \
+                       current version), `content`, `reason`, `purpose`, optionally `assertion` \
+                       and `evidence`. A stale version is refused versionConflict. Never shows \
+                       the access token.",
+        annotations(
+            title = "Revise a context entry",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_revise_entry(
+        &self,
+        Parameters(p): Parameters<HcpUnderGrantParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_revise_entry",
+                crate::hcp::ENTRIES_REVISE,
+                json!({ "handle": p.handle, "payload": p.request }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.revise_entry(&p.handle, p.request).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Withdraw an entry of the person's context under a grant \
+                       (hcp/entries/withdraw/0.3), by its grant handle. `request` is the task's \
+                       payload without a token: `entryId` or `ref`, `reason`, `purpose`. A \
+                       repeat withdrawal answers the same. Never shows the access token.",
+        annotations(
+            title = "Withdraw a context entry",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_withdraw_entry(
+        &self,
+        Parameters(p): Parameters<HcpUnderGrantParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_withdraw_entry",
+                crate::hcp::ENTRIES_WITHDRAW,
+                json!({ "handle": p.handle, "payload": p.request }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.withdraw_entry(&p.handle, p.request).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Report that you told an organization what entries of the person's context \
+                       said (hcp/shares/report/0.1), under the grant you read them with. \
+                       `request` is the task's payload without a token: `recipient` { domain, \
+                       name }, `refs` (each entry's `ref`), `purpose`, `sharedAt` (RFC 3339). \
+                       Report every onward share the grant permits. Never shows the access token.",
+        annotations(
+            title = "Report an onward share",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_report_share(
+        &self,
+        Parameters(p): Parameters<HcpUnderGrantParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_report_share",
+                crate::hcp::SHARES_REPORT,
+                json!({ "handle": p.handle, "payload": p.request }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.report_share(&p.handle, p.request).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Read the grant a handle stands for as the person's VTA holds it now, and \
+                       the directives the person set for it (hcp/grants/read-own/0.1). Never \
+                       shows the access token.",
+        annotations(
+            title = "Read a context grant",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_read_grant(
+        &self,
+        Parameters(p): Parameters<HcpHandleParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_read_grant",
+                crate::hcp::GRANTS_READ_OWN,
+                json!({ "handle": p.handle }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.read_grant(&p.handle).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Give up the grant a handle stands for, for good \
+                       (hcp/grants/relinquish/0.1): the bridge forgets its token and the handle \
+                       ends. Use it when the task the grant was for is done.",
+        annotations(
+            title = "Relinquish a context grant",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_relinquish(
+        &self,
+        Parameters(p): Parameters<HcpHandleParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_relinquish",
+                crate::hcp::GRANTS_RELINQUISH,
+                json!({ "handle": p.handle }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.relinquish(&p.handle).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "List the grant handles this bridge holds for the person's context and \
+                       the state of each. Local: asks the VTA nothing, and never shows a token.",
+        annotations(
+            title = "List context grants",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_list_grants(&self, peer: Peer<RoleServer>) -> Result<CallToolResult, McpError> {
+        let call = match self.begin("hcp_list_grants", None, json!({}), &peer).await {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => Ok(hcp.list().await),
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
         description = "Report what this bridge is: which identity it authenticated as, which \
                        transports it is using, its local operation policy, how many calls it has \
                        served, and the most recent ones. Ask this first when a VTA tool fails or \
@@ -1290,6 +1955,7 @@ impl VtaMcp {
                 "did": h.did,
                 "verificationMethod": format!("{}#{}", h.did, h.vm_fragment),
             })),
+            "hcp": self.hcp.as_ref().map(|h| json!({ "clientDid": h.did() })),
             "calls": self.recorder.counters().snapshot(),
             "auditLog": self.recorder.audit_path().map(|p| p.display().to_string()),
             "recentCalls": self.recorder.recent(recent),
@@ -1390,6 +2056,29 @@ impl ServerHandler for VtaMcp {
 
 #[cfg(test)]
 mod tests {
+    /// VTI-CTX-045 item 3: which `vta_call`s must be confirmed by the human.
+    #[test]
+    fn a_service_owner_grant_is_recognised_wherever_the_payload_names_it() {
+        use serde_json::json;
+        const GRANT: &str = "https://trusttasks.org/spec/acl/grant/0.3";
+        const UPDATE: &str = "https://trusttasks.org/spec/acl/update/0.3";
+        let named = json!({ "entry": { "capabilities": { "listed": [
+            { "name": "service-owner", "additive": true }
+        ] } } });
+        assert!(super::grants_service_owner(GRANT, &named));
+        assert!(super::grants_service_owner(
+            UPDATE,
+            &json!({ "capabilities": ["service-owner"] })
+        ));
+        assert!(!super::grants_service_owner(
+            GRANT,
+            &json!({ "capabilities": ["sign"] })
+        ));
+        assert!(!super::grants_service_owner(
+            "https://trusttasks.org/spec/acl/list/0.3",
+            &named
+        ));
+    }
     use super::*;
     use vti_mcp_common::guard::ConfirmLevel;
 
@@ -1440,6 +2129,16 @@ mod tests {
             "resolve_did",
             "issue_vp",
             "vta_status",
+            "hcp_request_access",
+            "hcp_access_status",
+            "hcp_query",
+            "hcp_list_grants",
+            "hcp_get_entry",
+            "hcp_revise_entry",
+            "hcp_withdraw_entry",
+            "hcp_report_share",
+            "hcp_read_grant",
+            "hcp_relinquish",
         ];
         let have: Vec<String> = router
             .list_all()
@@ -1469,6 +2168,16 @@ mod tests {
         ("resolve_did", None),
         ("issue_vp", Some(wire::KEYS_SIGN)),
         ("vta_status", None),
+        ("hcp_request_access", Some(crate::hcp::REQUEST)),
+        ("hcp_access_status", Some(crate::hcp::REQUEST)),
+        ("hcp_query", Some(crate::hcp::QUERY)),
+        ("hcp_list_grants", None),
+        ("hcp_get_entry", Some(crate::hcp::ENTRIES_GET)),
+        ("hcp_revise_entry", Some(crate::hcp::ENTRIES_REVISE)),
+        ("hcp_withdraw_entry", Some(crate::hcp::ENTRIES_WITHDRAW)),
+        ("hcp_report_share", Some(crate::hcp::SHARES_REPORT)),
+        ("hcp_read_grant", Some(crate::hcp::GRANTS_READ_OWN)),
+        ("hcp_relinquish", Some(crate::hcp::GRANTS_RELINQUISH)),
     ];
 
     /// Hosts render `readOnlyHint` and some gate on it, so a mutating tool
@@ -1612,6 +2321,55 @@ mod tests {
         assert!(
             ops.iter()
                 .any(|o| o["policy"] == json!("deny") && o["risk"] == json!("destructive"))
+        );
+    }
+
+    /// "What's on my calendar?" is answerable from the catalog: the calendar
+    /// family narrows by glob, each entry carries the specification's own
+    /// description, and exactly one version of each task is `latest` — the
+    /// one to send (`vta/calendar/list/0.4`, not 0.3 or the migration-window 0.1).
+    #[test]
+    fn the_catalog_narrows_to_the_calendar_and_marks_the_version_to_send() {
+        let catalog = bridge().operations_catalog_for(&["vta/calendar/*"]);
+        let ops = catalog["operations"].as_array().unwrap();
+        assert!(!ops.is_empty());
+        for op in ops {
+            assert!(
+                op["slug"].as_str().unwrap().starts_with("vta/calendar/"),
+                "{op}"
+            );
+            assert!(
+                op["description"].as_str().is_some_and(|d| !d.is_empty()),
+                "{op}"
+            );
+            assert!(
+                op["family"].as_str().unwrap().starts_with("calendar"),
+                "{op}"
+            );
+        }
+        let list = |v: &str| {
+            ops.iter()
+                .find(|o| {
+                    o["operation"].as_str()
+                        == Some(&format!(
+                            "https://trusttasks.org/spec/vta/calendar/list/{v}"
+                        ))
+                })
+                .unwrap_or_else(|| panic!("vta/calendar/list/{v} missing"))
+                .clone()
+        };
+        assert_eq!(list("0.4")["latest"], json!(true));
+        assert_eq!(list("0.3")["latest"], json!(false));
+        assert_eq!(list("0.1")["latest"], json!(false));
+        // Glob narrowing is by slug: a `vta/events/*` pattern brings nothing of
+        // the calendar back.
+        let hosted = bridge().operations_catalog_for(&["vta/events/*"]);
+        assert!(
+            hosted["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|o| o["slug"].as_str().unwrap().starts_with("vta/events/"))
         );
     }
 

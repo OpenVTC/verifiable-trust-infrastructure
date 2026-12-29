@@ -18,7 +18,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask};
 
@@ -27,7 +26,26 @@ use trust_tasks_rs::{RejectReason, TrustTask};
 ///
 /// The spine never claims such a document — it requires `issuedAt` — so this
 /// only keeps a durable record from growing without bound if a caller does.
-pub const FALLBACK_RETENTION_SECS: i64 = 11 * 60;
+pub const FALLBACK_RETENTION_SECS: u64 = 11 * 60;
+
+/// Why a document whose `id` is not a usable identifier is refused. Names the
+/// rule, never echoes the value.
+pub(crate) const INVALID_ID_REASON: &str = "the document `id` must be 1 to 256 bytes of printable \
+                                           ASCII with no whitespace (a UUID URN is recommended)";
+
+/// Refuse `id` unless it is a usable identifier — the guard every
+/// [`AcceptedIdStore`] in this crate applies before its record is touched.
+pub(crate) fn check_document_id(id: &str) -> Result<(), AcceptedIdsError> {
+    if vti_common::trust_task::acceptance::is_acceptable_document_id(id) {
+        Ok(())
+    } else {
+        tracing::warn!(
+            id_len = id.len(),
+            "refusing to record a document whose id is not a usable identifier"
+        );
+        Err(AcceptedIdsError::InvalidId)
+    }
+}
 
 /// What the record says about a document offered for execution.
 pub enum Acceptance {
@@ -59,6 +77,12 @@ pub enum AcceptedIdsError {
     /// The document cannot be canonicalised, so it has no content identity to
     /// key a record by. Not retryable — the document is the problem.
     NotDigestible(String),
+    /// The document's `id` is not a usable identifier
+    /// ([`vti_common::trust_task::acceptance::is_acceptable_document_id`]:
+    /// empty, over 256 bytes, or not printable ASCII), so it cannot key a
+    /// record. Refused before the store sees it — an empty key panics the
+    /// store (SEC-4254). Not retryable: `malformedRequest`.
+    InvalidId,
     /// The record could not be consulted or written. **Fail closed**, as the
     /// retryable `unavailable`. Carries no detail: the store's failure is
     /// logged where it arises, not named on the wire.
@@ -73,6 +97,9 @@ impl AcceptedIdsError {
                 reason: format!(
                     "cannot canonicalise the document to key its replay record: {reason}"
                 ),
+            },
+            Self::InvalidId => RejectReason::MalformedRequest {
+                reason: INVALID_ID_REASON.to_string(),
             },
             Self::Unavailable => RejectReason::Unavailable { retry_after: None },
         }
@@ -123,15 +150,15 @@ pub trait AcceptedIdStore: Send + Sync {
     async fn claim(
         &self,
         doc: &TrustTask<Value>,
-        retain_until: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
+        retain_until: Option<std::time::SystemTime>,
+        now: std::time::SystemTime,
     ) -> Result<Acceptance, AcceptedIdsError>;
 }
 
 #[derive(Debug, Clone)]
 struct Record {
     digest: String,
-    retain_until: DateTime<Utc>,
+    retain_until: std::time::SystemTime,
     response: Option<Value>,
     completed: bool,
 }
@@ -169,15 +196,16 @@ impl AcceptedIdStore for InMemoryAcceptedIds {
     async fn claim(
         &self,
         doc: &TrustTask<Value>,
-        retain_until: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
+        retain_until: Option<std::time::SystemTime>,
+        now: std::time::SystemTime,
     ) -> Result<Acceptance, AcceptedIdsError> {
+        check_document_id(&doc.id)?;
         let digest = trust_tasks_rs::document_digest(doc)
             .map_err(|e| AcceptedIdsError::NotDigestible(e.to_string()))?
             .as_str()
             .to_string();
-        let retain_until =
-            retain_until.unwrap_or_else(|| now + TimeDelta::seconds(FALLBACK_RETENTION_SECS));
+        let retain_until = retain_until
+            .unwrap_or_else(|| now + std::time::Duration::from_secs(FALLBACK_RETENTION_SECS));
         let mut records = self
             .records
             .lock()
@@ -237,5 +265,23 @@ impl ClaimSettle for InMemoryClaim {
         {
             records.remove(&self.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_in_memory_record_refuses_an_unusable_id() {
+        let ids = InMemoryAcceptedIds::new();
+        let doc = TrustTask::new(
+            "",
+            trust_tasks_rs::TypeUri::canonical("test/ping", 0, 1).unwrap(),
+            Value::Null,
+        );
+        let refused = ids.claim(&doc, None, affinidi_time::now()).await;
+        assert!(matches!(refused, Err(AcceptedIdsError::InvalidId)));
+        assert!(ids.is_empty());
     }
 }

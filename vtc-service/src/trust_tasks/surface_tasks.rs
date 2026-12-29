@@ -37,6 +37,7 @@
 use super::routing::{Routes, on};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::{Payload, RejectReason, TrustTask};
 use uuid::Uuid;
 use vti_specs::vtc::community::{
@@ -345,11 +346,11 @@ fn page_with<T: Serialize>(
             }
         },
     };
-    let limit = doc
-        .payload
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map_or(DEFAULT_PAGE, |l| (l as usize).clamp(1, MAX_PAGE));
+    let limit = vti_common::pagination::clamp_limit(
+        doc.payload.get("limit").and_then(Value::as_u64),
+        DEFAULT_PAGE,
+        MAX_PAGE,
+    );
     let end = start.saturating_add(limit).min(items.len());
     let next = (end < items.len()).then(|| format!("o{end}"));
     let slice: Vec<&T> = items[start..end].iter().collect();
@@ -447,7 +448,7 @@ async fn handle_theme_show(state: &AppState, doc: TrustTask<Value>) -> TrustTask
     match crate::community::theme::shown_stylesheet(&state.community_ks).await {
         Ok(Some(t)) => success_response(
             &doc,
-            json!({ "stylesheet": t.stylesheet, "updatedAt": t.updated_at }),
+            json!({ "stylesheet": t.stylesheet, "updatedAt": crate::clock::rfc3339(t.updated_at) }),
         ),
         Ok(None) => success_response(&doc, json!({ "stylesheet": "" })),
         Err(e) => app_error_to_reject(&doc, &e),
@@ -488,7 +489,7 @@ async fn handle_theme_update(
         Ok(u) => {
             let mut body = json!({ "stylesheet": u.stylesheet, "stored": u.stored });
             if let Some(at) = u.updated_at {
-                body["updatedAt"] = json!(at);
+                body["updatedAt"] = json!(crate::clock::rfc3339(at));
             }
             success_response(&doc, body)
         }
@@ -549,7 +550,7 @@ async fn handle_logo_show(state: &AppState, doc: TrustTask<Value>) -> TrustTaskO
     let built: Result<logo_show::Response, _> = logo_show::Response::builder()
         .logo(logo)
         .data(data)
-        .updated_at(snapshot.updated_at)
+        .updated_at(snapshot.updated_at.map(vta_sdk::tt_time::stamp))
         .try_into();
     match built {
         Ok(response) => success_response(&doc, response),
@@ -616,7 +617,7 @@ async fn handle_logo_update(
             let built: Result<logo_update::Response, _> = logo_update::Response::builder()
                 .logo(logo)
                 .stored(u.stored)
-                .updated_at(u.updated_at)
+                .updated_at(u.updated_at.map(vta_sdk::tt_time::stamp))
                 .try_into();
             match built {
                 Ok(response) => success_response(&doc, response),
@@ -810,7 +811,8 @@ pub(crate) struct SchemaSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) description: Option<String>,
     pub(crate) has_credential_schema: bool,
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub(crate) created_at: SystemTime,
     pub(crate) created_by_did: String,
 }
 
@@ -992,7 +994,7 @@ async fn handle_accepts_register(
                     format!(
                         "vetting.statementType `{}` is not a registered endorsement type — \
                          register it with vtc/endorsement-types/register first",
-                        vetting.statement_type
+                        vetting.statement_type.as_str()
                     ),
                 );
             }
@@ -1475,9 +1477,36 @@ async fn handle_rooms_list(
         Ok(l) => l,
         Err(reject) => return reject,
     };
-    match crate::routes::rooms::hosted_rooms(state).await {
-        Ok(mut rooms) => {
-            rooms.sort_by(|a, b| a.room_id.cmp(&b.room_id));
+    // Keyset-paged in the store (VTI-B157): a page reads the rooms it returns,
+    // not every room this host stores decoded and sorted per call.
+    let after = match doc.payload.get("cursor").and_then(Value::as_str) {
+        None => None,
+        Some(c) => match open_rooms_cursor(c) {
+            Some(id) => Some(id),
+            None => {
+                return reject_with(
+                    &doc,
+                    RejectReason::MalformedRequest {
+                        reason: "cursor is not one this listing issued".into(),
+                    },
+                );
+            }
+        },
+    };
+    let limit = vti_common::pagination::clamp_limit(
+        doc.payload.get("limit").and_then(Value::as_u64),
+        DEFAULT_PAGE,
+        MAX_PAGE,
+    );
+    let now = crate::routes::rooms::now_secs();
+    let page = vti_rooms::storage::list_rooms_page(&state.rooms_ks, after.as_deref(), limit, |r| {
+        lifecycle
+            .as_deref()
+            .is_none_or(|l| r.lifecycle(now).as_str() == l)
+    })
+    .await;
+    match page {
+        Ok((rooms, next)) => {
             // Whether this community takes room files, so the console can say how to
             // turn them on (a `[rooms.files]` section) rather than show uploads that
             // would be refused — and, when it does, the defaults its configuration
@@ -1503,15 +1532,54 @@ async fn handle_rooms_list(
                 json!({ "enabled": false })
             };
             let ext = json!({ "org.openvtc": { "roomFiles": room_files } });
-            page_with(
-                &doc,
-                rooms
-                    .into_iter()
-                    .filter(|r| lifecycle.as_deref().is_none_or(|l| r.lifecycle == l))
-                    .collect(),
-                Some(ext),
-            )
+            let items: Vec<_> = rooms
+                .into_iter()
+                .map(|r| crate::routes::rooms::hosted(r, now))
+                .collect();
+            let mut body = json!({ "items": items, "ext": ext });
+            if let Some(next) = next {
+                body["nextCursor"] = Value::String(rooms_cursor(&next));
+            }
+            success_response(&doc, body)
         }
         Err(e) => app_error_to_reject(&doc, &e),
+    }
+}
+
+/// The `vtc/rooms/list` cursor naming the room a page resumes after.
+fn rooms_cursor(room_id: &str) -> String {
+    use base64::Engine;
+    format!(
+        "k{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(room_id)
+    )
+}
+
+/// The room id a [`rooms_cursor`] names, or `None` for one this listing did
+/// not issue.
+fn open_rooms_cursor(cursor: &str) -> Option<String> {
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor.strip_prefix('k')?)
+        .ok()?;
+    String::from_utf8(raw).ok().filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod rooms_cursor_tests {
+    use super::*;
+
+    /// The `vtc/rooms/list` keyset cursor round-trips, and one this listing
+    /// did not issue — including the retired offset form — opens to nothing.
+    #[test]
+    fn a_rooms_cursor_round_trips_and_a_foreign_one_does_not_open() {
+        let c = rooms_cursor("room:with/odd chars");
+        assert_eq!(
+            open_rooms_cursor(&c).as_deref(),
+            Some("room:with/odd chars")
+        );
+        for foreign in ["o50", "k", "k!!!", "", "zabc"] {
+            assert!(open_rooms_cursor(foreign).is_none(), "{foreign}");
+        }
     }
 }

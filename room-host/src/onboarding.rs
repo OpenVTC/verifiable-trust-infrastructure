@@ -91,6 +91,7 @@ pub fn enrol(data_dir: &Path, vta_did: &str) -> anyhow::Result<Enrolment> {
 /// is at a terminal, and the difference between "grant this DID" and a line they can paste is
 /// most of whether this gets done correctly.
 pub fn grant_instructions(ephemeral_did: &str, vta_did: &str) -> String {
+    let ephemeral_did = &shell_arg(ephemeral_did);
     format!(
         "This host is not yet enrolled with {vta_did}.\n\
          \n\
@@ -240,6 +241,7 @@ async fn diagnose_contextless_did(
 
 /// The text of that guidance, split out so it can be read by a test.
 fn contextless_did_help(context: &str, vta_did: &str) -> String {
+    let context = &shell_arg(context);
     format!(
         "Context `{context}` on {vta_did} has no DID, so there is no identity for this host \
          to serve as.\n\
@@ -265,22 +267,56 @@ fn contextless_did_help(context: &str, vta_did: &str) -> String {
     )
 }
 
+/// `value` as one word an operator can paste into a POSIX shell (SEC-4254 VTI-B165).
+///
+/// The commands above are printed to be pasted, so a value spliced into one must not be
+/// able to end it and start another. A value made only of characters no shell treats
+/// specially — every DID and every ordinary context name — is printed as it is, so the
+/// usual command reads as before; anything else is single-quoted. Control characters are
+/// replaced, not quoted: they would act on the terminal the instructions are printed to.
+fn shell_arg(value: &str) -> String {
+    let value: String = value
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ":._-/@%+=,".contains(c));
+    if plain {
+        value
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
 /// Turn the VTA's bundle into the secrets a resolver takes.
+///
+/// Each entry goes through `vta_sdk::did_key::secret_from_entry`, the one rule
+/// for a released entry. The `mlkem768x25519` TSP key a `hybrid` or `pq`
+/// posture publishes has no multicodec, so `Secret::from_multibase` refused it,
+/// and with it the whole identity; it loads from its bare seed now. Every key
+/// keeps the verification method the VTA's bundle names, so the key the host
+/// holds and the method a counterparty resolves are the same one by
+/// construction.
 fn to_secrets(
     bundle: &vta_sdk::did_secrets::DidSecretsBundle,
 ) -> anyhow::Result<Vec<affinidi_secrets_resolver::secrets::Secret>> {
     bundle
         .secrets
         .iter()
+        // No loader for MLKEM1024-P384 yet: skip it so one such entry does not
+        // fail the whole identity.
+        .filter(|entry| {
+            let skip = entry.key_type == vta_sdk::keys::KeyType::MlKem1024P384;
+            if skip {
+                tracing::warn!(key_id = %entry.key_id, "skipping an mlkem1024p384 secret: no loader yet");
+            }
+            !skip
+        })
         .map(|entry| {
-            // `(private, kid)` — the private key first, and the verification method it is
-            // published under second. The VTA's bundle names both, so the key the host holds
-            // and the method a counterparty resolves are the same one by construction.
-            affinidi_secrets_resolver::secrets::Secret::from_multibase(
-                &entry.private_key_multibase,
-                Some(&entry.key_id),
-            )
-            .map_err(|e| anyhow::anyhow!("`{}` is not a usable key: {e}", entry.key_id))
+            vta_sdk::did_key::secret_from_entry(entry)
+                .map_err(|e| anyhow::anyhow!("`{}` is not a usable key: {e}", entry.key_id))
         })
         .collect()
 }
@@ -359,6 +395,34 @@ mod tests {
         assert!(!told.contains("--role application"), "{told}");
     }
 
+    /// SEC-4254 VTI-B165: a context name or DID that a shell would read as more than one
+    /// word is printed quoted, so pasting the command cannot run anything else; ordinary
+    /// values are printed unchanged.
+    #[test]
+    fn interpolated_values_cannot_break_out_of_the_pasteable_command() {
+        assert_eq!(shell_arg("rooms"), "rooms");
+        assert_eq!(
+            shell_arg("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"),
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+        );
+        assert_eq!(shell_arg("a;touch /tmp/x"), "'a;touch /tmp/x'");
+        assert_eq!(shell_arg("it's"), "'it'\\''s'");
+        assert_eq!(shell_arg("$(id)"), "'$(id)'");
+        assert_eq!(shell_arg(""), "''");
+        assert_eq!(shell_arg("a\u{1b}[2Jb"), "'a?[2Jb'");
+
+        let rendered = contextless_did_help("x; rm -rf ~", "did:webvh:example:vta");
+        assert!(
+            rendered.contains("pnm did-mgmt dids create --context 'x; rm -rf ~' --server"),
+            "{rendered}"
+        );
+        let told = grant_instructions("did:key:z$(id)", "did:webvh:example:vta");
+        assert!(
+            told.contains("--did 'did:key:z$(id)' --role admin"),
+            "{told}"
+        );
+    }
+
     /// The instructions are the deliverable, so they get read here rather than
     /// only in an incident. Escapes in a multi-line format string are easy to
     /// get subtly wrong, and a mangled command is worse than none — an operator
@@ -393,5 +457,67 @@ mod tests {
             cmd_line.trim_end().ends_with('\\'),
             "the command wraps, so its first line must end in a continuation: {cmd_line:?}"
         );
+    }
+
+    /// The identity fetched for a `hybrid` host DID carries its `mlkem768x25519` TSP key
+    /// as a bare base64url seed. It loads as the key the DID publishes, under the id the
+    /// bundle names, beside the classical keys — where it used to fail the whole identity.
+    #[test]
+    fn the_hybrid_tsp_key_loads_with_the_identity() {
+        use affinidi_secrets_resolver::secrets::{KeyType, Secret};
+        use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+
+        let did = "did:webvh:QmAbc:example.com:host";
+        let ed = Secret::generate_ed25519(None, Some(&[3u8; 32]));
+        let published = Secret::generate_mlkem768_x25519(None, Some(&[4u8; 32]))
+            .get_public_keymultibase()
+            .unwrap();
+        let bundle = DidSecretsBundle {
+            did: did.to_string(),
+            secrets: vec![
+                SecretEntry {
+                    key_id: format!("{did}#key-0"),
+                    key_type: vta_sdk::keys::KeyType::Ed25519,
+                    private_key_multibase: ed.get_private_keymultibase().unwrap(),
+                },
+                SecretEntry {
+                    key_id: format!("{did}#tsp-kem-0"),
+                    key_type: vta_sdk::keys::KeyType::MlKem768X25519,
+                    private_key_multibase: multibase::encode(multibase::Base::Base64Url, [4u8; 32]),
+                },
+            ],
+        };
+        let secrets = to_secrets(&bundle).expect("the identity loads");
+        assert_eq!(secrets.len(), 2);
+        assert_eq!(secrets[1].id, format!("{did}#tsp-kem-0"));
+        assert_eq!(secrets[1].get_key_type(), KeyType::MlKem768X25519);
+        assert_eq!(secrets[1].get_public_keymultibase().unwrap(), published);
+    }
+
+    #[test]
+    fn an_mlkem1024p384_entry_does_not_fail_the_identity() {
+        use affinidi_secrets_resolver::secrets::Secret;
+        use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+
+        let did = "did:webvh:QmAbc:example.com:host";
+        let ed = Secret::generate_ed25519(None, Some(&[3u8; 32]));
+        let bundle = DidSecretsBundle {
+            did: did.to_string(),
+            secrets: vec![
+                SecretEntry {
+                    key_id: format!("{did}#key-0"),
+                    key_type: vta_sdk::keys::KeyType::Ed25519,
+                    private_key_multibase: ed.get_private_keymultibase().unwrap(),
+                },
+                SecretEntry {
+                    key_id: format!("{did}#kem-0"),
+                    key_type: vta_sdk::keys::KeyType::MlKem1024P384,
+                    private_key_multibase: multibase::encode(multibase::Base::Base64Url, [6u8; 32]),
+                },
+            ],
+        };
+        let secrets = to_secrets(&bundle).expect("the identity loads");
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0].id, format!("{did}#key-0"));
     }
 }

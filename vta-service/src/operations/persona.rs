@@ -90,6 +90,17 @@ impl<'a> PersonaStores<'a> {
             webs_ks: &state.webs_ks,
         }
     }
+
+    /// The same stores again, for a holder that keeps one and hands it on.
+    pub fn reborrow(&self) -> Self {
+        Self {
+            keys_ks: self.keys_ks,
+            #[cfg(feature = "webvh")]
+            webvh_ks: self.webvh_ks,
+            #[cfg(feature = "webs")]
+            webs_ks: self.webs_ks,
+        }
+    }
 }
 
 /// The verification relationship a persona's key is wanted for.
@@ -575,7 +586,7 @@ pub(crate) mod test_fixture {
         internal_ks: &KeyspaceHandle,
         contexts_ks: &KeyspaceHandle,
         acl_ks: &KeyspaceHandle,
-        seed: &std::sync::Arc<dyn vti_secrets::SeedStore>,
+        engine: &crate::keys::engine::KeyEngine,
         audit: &vta_audit::SharedAuditSink,
         context: &str,
         key_id: &str,
@@ -584,11 +595,12 @@ pub(crate) mod test_fixture {
             keys_ks,
             internal_ks,
             contexts_ks,
-            seed,
+            engine,
             audit,
             acl_ks,
             &crate::test_support::super_admin_claims(),
             crate::operations::keys::CreateKeyParams {
+                owner_handle: None,
                 key_type: vta_keys::KeyType::Ed25519,
                 internal: true,
                 derivation_path: None,
@@ -613,7 +625,7 @@ pub(crate) mod test_fixture {
         internal_ks: &KeyspaceHandle,
         contexts_ks: &KeyspaceHandle,
         acl_ks: &KeyspaceHandle,
-        seed: &std::sync::Arc<dyn vti_secrets::SeedStore>,
+        engine: &crate::keys::engine::KeyEngine,
         audit: &vta_audit::SharedAuditSink,
         context: &str,
         key_id: &str,
@@ -623,7 +635,7 @@ pub(crate) mod test_fixture {
             internal_ks,
             contexts_ks,
             acl_ks,
-            seed,
+            engine,
             audit,
             context,
             key_id,
@@ -659,34 +671,23 @@ pub(crate) mod test_fixture {
         contexts_ks: &KeyspaceHandle,
         acl_ks: &KeyspaceHandle,
         webvh_ks: &KeyspaceHandle,
-        seed: &std::sync::Arc<dyn vti_secrets::SeedStore>,
+        engine: &crate::keys::engine::KeyEngine,
         audit: &vta_audit::SharedAuditSink,
         context: &str,
         key_id: &str,
     ) -> Persona {
-        use didwebvh_rs::create::{CreateDIDConfig, create_did};
-        use didwebvh_rs::parameters::Parameters as WebVHParameters;
-
         let raw = mint_key(
             keys_ks,
             internal_ks,
             contexts_ks,
             acl_ks,
-            seed,
+            engine,
             audit,
             context,
             key_id,
         )
         .await;
         let published = vta_sdk::did_key::ed25519_multibase_pubkey(&raw);
-
-        // The log's own update key is separate from the persona's signing key.
-        let mut update = affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(
-            None,
-            Some(&[9u8; 32]),
-        );
-        let update_pub = update.get_public_keymultibase().expect("update key");
-        update.id = format!("did:key:{update_pub}#{update_pub}");
         let document = serde_json::json!({
             "@context": ["https://www.w3.org/ns/did/v1"],
             "id": "{DID}",
@@ -697,6 +698,139 @@ pub(crate) mod test_fixture {
             "authentication": ["{DID}#key-1"],
             "assertionMethod": ["{DID}#key-1"],
         });
+        let (did, document) = publish_webvh(webvh_ks, context, key_id, document).await;
+        Persona {
+            did,
+            key_id: key_id.into(),
+            public_key: raw,
+            document,
+        }
+    }
+
+    /// A **key-role-shaped** `did:webvh` persona in `context` (VTI-KEY-072): its operational
+    /// key, `#key-1` (record `key_id`), listed under `authentication` alone, and a separate
+    /// attestation key, `#key-2` (record `{key_id}-attestation`), under `assertionMethod`
+    /// alone. The persona returned names the operational key.
+    #[cfg(feature = "webvh")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn key_role_webvh_persona(
+        keys_ks: &KeyspaceHandle,
+        internal_ks: &KeyspaceHandle,
+        contexts_ks: &KeyspaceHandle,
+        acl_ks: &KeyspaceHandle,
+        webvh_ks: &KeyspaceHandle,
+        engine: &crate::keys::engine::KeyEngine,
+        audit: &vta_audit::SharedAuditSink,
+        context: &str,
+        key_id: &str,
+    ) -> Persona {
+        let operational = mint_key(
+            keys_ks,
+            internal_ks,
+            contexts_ks,
+            acl_ks,
+            engine,
+            audit,
+            context,
+            key_id,
+        )
+        .await;
+        let attestation = mint_key(
+            keys_ks,
+            internal_ks,
+            contexts_ks,
+            acl_ks,
+            engine,
+            audit,
+            context,
+            &format!("{key_id}-attestation"),
+        )
+        .await;
+        let document = serde_json::json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": "{DID}",
+            "verificationMethod": [
+                { "id": "{DID}#key-1", "type": "Multikey", "controller": "{DID}",
+                  "publicKeyMultibase": vta_sdk::did_key::ed25519_multibase_pubkey(&operational) },
+                { "id": "{DID}#key-2", "type": "Multikey", "controller": "{DID}",
+                  "publicKeyMultibase": vta_sdk::did_key::ed25519_multibase_pubkey(&attestation) },
+            ],
+            "authentication": ["{DID}#key-1"],
+            "assertionMethod": ["{DID}#key-2"],
+        });
+        let (did, document) = publish_webvh(webvh_ks, context, key_id, document).await;
+        Persona {
+            did,
+            key_id: key_id.into(),
+            public_key: operational,
+            document,
+        }
+    }
+
+    /// A `did:webvh` persona in `context` whose one key, `#key-1`, is listed under
+    /// `assertionMethod` alone — as an operator-uploaded template may shape one. It can
+    /// attest, and it can sign no request (VTI-KEY-081).
+    #[cfg(feature = "webvh")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn assertion_only_webvh_persona(
+        keys_ks: &KeyspaceHandle,
+        internal_ks: &KeyspaceHandle,
+        contexts_ks: &KeyspaceHandle,
+        acl_ks: &KeyspaceHandle,
+        webvh_ks: &KeyspaceHandle,
+        engine: &crate::keys::engine::KeyEngine,
+        audit: &vta_audit::SharedAuditSink,
+        context: &str,
+        key_id: &str,
+    ) -> Persona {
+        let key = mint_key(
+            keys_ks,
+            internal_ks,
+            contexts_ks,
+            acl_ks,
+            engine,
+            audit,
+            context,
+            key_id,
+        )
+        .await;
+        let document = serde_json::json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": "{DID}",
+            "verificationMethod": [
+                { "id": "{DID}#key-1", "type": "Multikey", "controller": "{DID}",
+                  "publicKeyMultibase": vta_sdk::did_key::ed25519_multibase_pubkey(&key) },
+            ],
+            "assertionMethod": ["{DID}#key-1"],
+        });
+        let (did, document) = publish_webvh(webvh_ks, context, key_id, document).await;
+        Persona {
+            did,
+            key_id: key_id.into(),
+            public_key: key,
+            document,
+        }
+    }
+
+    /// Publish `document` (with `{DID}` placeholders) as a `did:webvh` log this agent holds
+    /// in `context`, and return the DID and its current document.
+    #[cfg(feature = "webvh")]
+    async fn publish_webvh(
+        webvh_ks: &KeyspaceHandle,
+        context: &str,
+        key_id: &str,
+        document: Value,
+    ) -> (String, Value) {
+        use didwebvh_rs::create::{CreateDIDConfig, create_did};
+        use didwebvh_rs::parameters::Parameters as WebVHParameters;
+
+        // The log's own update key is separate from the persona's signing key.
+        let mut update = affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(
+            None,
+            Some(&[9u8; 32]),
+        );
+        let update_pub = update.get_public_keymultibase().expect("update key");
+        update.id = format!("did:key:{update_pub}#{update_pub}");
         let cfg = CreateDIDConfig::builder()
             .address(format!(
                 "https://example.invalid/{context}/{key_id}/did.jsonl"
@@ -715,7 +849,7 @@ pub(crate) mod test_fixture {
         crate::webvh_store::store_did_log(webvh_ks, &did, &log)
             .await
             .expect("store log");
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         crate::webvh_store::store_did(
             webvh_ks,
             &vta_sdk::webvh::WebvhDidRecord {
@@ -736,12 +870,7 @@ pub(crate) mod test_fixture {
         .expect("store did record");
         let document = crate::operations::protocol::document::current_document_from_log(&log)
             .expect("the published document");
-        Persona {
-            did,
-            key_id: key_id.into(),
-            public_key: raw,
-            document,
-        }
+        (did, document)
     }
 }
 
@@ -752,7 +881,7 @@ mod tests {
 
     struct Fixture {
         ts: crate::test_support::TestStore,
-        seed: std::sync::Arc<dyn vti_secrets::SeedStore>,
+        engine: crate::keys::engine::KeyEngine,
     }
 
     impl Fixture {
@@ -765,7 +894,9 @@ mod tests {
             }
             Self {
                 ts,
-                seed: std::sync::Arc::new(crate::test_support::TestSeedStore(vec![7u8; 32])),
+                engine: crate::keys::engine::KeyEngine::new(std::sync::Arc::new(
+                    crate::test_support::TestSeedStore(vec![7u8; 32]),
+                )),
             }
         }
 
@@ -785,7 +916,7 @@ mod tests {
                 &self.ts.internal_ks,
                 &self.ts.contexts_ks,
                 &self.ts.acl_ks,
-                &self.seed,
+                &self.engine,
                 &self.ts.audit,
                 context,
                 key_id,
@@ -801,7 +932,7 @@ mod tests {
                 &self.ts.contexts_ks,
                 &self.ts.acl_ks,
                 &self.ts.webvh_ks,
-                &self.seed,
+                &self.engine,
                 &self.ts.audit,
                 context,
                 key_id,

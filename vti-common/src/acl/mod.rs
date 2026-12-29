@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -210,6 +210,17 @@ pub enum Capability {
     ///
     /// Derived by every role that derives `Sign`.
     SignDocument,
+    /// HTTP message signing — `keys/sign-http-message/0.1`: an RFC 9421
+    /// signature over an HTTP request or response (an agent identifying itself
+    /// to a site, a webhook, a client authenticating to an API by key) from a
+    /// key that never leaves the VTA. Registered upstream as `signHttpMessage`.
+    /// The VTA checks every covered component and builds the signature base
+    /// itself, so a holder obtains an HTTP message signature that names its
+    /// origin, and nothing else; `sign` is not accepted in its place, for the
+    /// reason given on [`Capability::SignJws`].
+    ///
+    /// Derived by every role that derives `Sign`.
+    SignHttpMessage,
     /// Mutating the **archival lifecycle** of a stored credential — the
     /// `vault/credentials/{archive,unarchive,delete,restore,purge}/0.1`
     /// tasks. Distinct from `VaultWrite` (which gates `vault/credentials/
@@ -415,6 +426,223 @@ pub enum Capability {
     /// inserted before another shifts its implicit discriminant, which is a
     /// breaking change to a published enum.
     ContextCreate,
+    /// Signing an **attestation artefact** as an identity this VTA holds, with
+    /// that identity's `attestation` keys — `vta/dids/attest/0.1`, and every
+    /// artefact the VTA issues as an identity as the effect of another task
+    /// (`vta/credentials/issue`, the provisioning authorization credential).
+    ///
+    /// Registered as `sign-attestation` in the specification's capability
+    /// registry (Appendix C.2). A constrained signing capability (VTI-VTA-007):
+    /// no other signing capability satisfies it and it satisfies none, and the
+    /// operation it gates is the only path by which an `attestation` key signs
+    /// (VTI-VTA-009).
+    ///
+    /// Two role ceilings contain it (VTI-ACL-030):
+    ///
+    /// - [`Role::Admin`] **implies** it, for the identities within the entry's
+    ///   act scope — and for the VTA's own identity only with unrestricted act
+    ///   scope. So it is in the admin role's derived set.
+    /// - [`Role::Initiator`] and [`Role::Application`] hold it **only** by an
+    ///   explicit grant qualified by the DID of one identity (VTI-ACL-035,
+    ///   VTI-ACL-111), stored as an [`AttestationGrant`] on
+    ///   [`AclEntry::attestation_grants`], never in [`AclEntry::capabilities`].
+    ///   It is therefore in neither role's derived set: an unqualified grant is
+    ///   outside the ceiling and refused when written (VTI-ACL-031), and an
+    ///   entry holding either role's whole ceiling holds it for no identity.
+    ///   [`Role::Reader`] and [`Role::Monitor`] cannot hold it at all.
+    ///
+    /// Appended last for the reason [`Capability::PcsTrustee`] gives.
+    SignAttestation,
+    /// Releasing, through `vta/contexts/secrets`, the private keys of the DID
+    /// recorded on the **one** context the entry's act scope names, without
+    /// `key-export` and whatever the entry's role (VTI-CTX-030 – VTI-CTX-036).
+    ///
+    /// Registered as `context-secrets-release` *(additive)* in the
+    /// specification's capability registry (Appendix C). The holder is the
+    /// process that fetches a context DID's keys at every start for the service
+    /// that operates as that DID — the narrowest grant that lets it do so,
+    /// because `key-export` reaches every key in the entry's act scope and the
+    /// `administrator` role that implies it can rewrite entries.
+    ///
+    /// - **Never implied** (VTI-CTX-030): no role derives it, `context-create`
+    ///   does not, having created the context does not, and it satisfies no
+    ///   other operation (`keys/export-secret`, provisioning). It is in
+    ///   [`ADDITIVE_CAPABILITIES`], so it is held only where it was granted by
+    ///   name, and granting it needs unrestricted act authority
+    ///   ([`validate_additive_capability_grant`], VTI-CTX-032).
+    /// - **Bound to its entry and to exactly one context** (VTI-CTX-031): held
+    ///   only on an entry whose act scope is a list of exactly one context —
+    ///   every write of an entry is refused that would leave it held otherwise
+    ///   ([`validate_context_secrets_release_scope`]); a rotation moves the
+    ///   entry and so the capability; no separately written entry holds it
+    ///   without its own grant — not a hand-off rollover's successor
+    ///   ([`is_carried_by_handoff`]), not an administrator's replacement
+    ///   (VTI-CTX-031 item 4); and an entry removed takes it with it.
+    ///
+    /// What it releases, and the refusals, are `vta-service`'s
+    /// `operations::context_secrets_release`.
+    ///
+    /// Appended last for the reason [`Capability::PcsTrustee`] gives.
+    ContextSecretsRelease,
+    /// Releasing, through `vta/contexts/secrets` 2.0, the private `messaging`
+    /// keys alone of the DID recorded on a context the entry reaches — never a
+    /// key that signs (VTI-CTX-044, VTI-CTX-045).
+    ///
+    /// Registered as `context-messaging-release` *(additive)* in Appendix C.
+    /// For a service that decrypts the traffic of a context's DID while it
+    /// signs as that DID through the VTA (VTI-VTA-002). Bound exactly as
+    /// [`Capability::ContextSecretsRelease`] is (VTI-CTX-044 applies VTI-CTX-031
+    /// to it): additive, granted by name under unrestricted act authority,
+    /// held only by an entry acting in one context (outside a service), never
+    /// carried by a hand-off, and every change to a holding entry held to the
+    /// grant's authority. See [`RELEASE_CAPABILITIES`].
+    ///
+    /// Appended last for the reason [`Capability::PcsTrustee`] gives.
+    ContextMessagingRelease,
+    /// Owning a **service**: the subtree beneath the one context the entry's
+    /// act scope names, its **service root** (VTI-CTX-039 – VTI-CTX-042).
+    ///
+    /// Registered as `service-owner` *(additive)* in Appendix C. Confers, over
+    /// the service root and every descendant (its reach, VTI-CTX-040), and over
+    /// nothing else: creating contexts beneath its reach without
+    /// `context-create`, writing its sub-services' entries (delegations,
+    /// VTI-CTX-042, marked [`AclEntry::sub_service`]) and modifying or removing
+    /// other entries whose reach lies wholly within its own (VTI-CTX-041).
+    ///
+    /// - **Never implied**: in [`ADDITIVE_CAPABILITIES`], granted by name under
+    ///   unrestricted act authority, or carried by a sub-service delegation
+    ///   from a service owner that holds it (VTI-CTX-042 item 2).
+    /// - **Never beside administration** (VTI-CTX-039 item 2): refused on an
+    ///   entry whose act scope is `all`, `none` or several contexts, whose role
+    ///   is `administrator`, or whose effective set holds `key-export`
+    ///   ([`validate_service_owner_entry`]).
+    /// - **Bound to its entry** as the release capabilities are (VTI-CTX-039
+    ///   item 3): see [`ENTRY_BOUND_CAPABILITIES`].
+    ///
+    /// Appended last for the reason [`Capability::PcsTrustee`] gives.
+    ServiceOwner,
+    /// Setting, on a context in a service's reach that has no primary DID, a
+    /// `did:webvh` or `did:scid` identity the node creates for that context in
+    /// the same operation as the context's primary DID (VTI-CTX-043).
+    ///
+    /// Registered as `context-did-create` *(additive)* in Appendix C. Without
+    /// it a gateway's per-agent context needs an administrator to name its
+    /// durable DID; with it the service names one, and only one it cannot
+    /// choose the keys of:
+    ///
+    /// - held only by a service owner or a sub-service, by a grant that named
+    ///   it or a delegation that carried it (item 1) — on any other entry it
+    ///   confers nothing, and a sub-service holds it only while every writer
+    ///   up to the service root still does
+    ///   ([`service::chain_holds`]);
+    /// - only for an identity the node mints in that operation, every key
+    ///   derived under the context's own base, never a named or existing one
+    ///   (item 2), with `messaging` keys distinct from every key that signs
+    ///   (item 3);
+    /// - audited as setting a primary DID (item 4).
+    ///
+    /// Changing or clearing that primary DID, and deactivating the identity,
+    /// stay administrative (VTI-CTX-028). Bound to its entry
+    /// ([`ENTRY_BOUND_CAPABILITIES`]) and delegable within a service
+    /// ([`service::DELEGABLE_IN_SERVICE`]). What it allows is `vta-service`'s
+    /// `operations::dids::primary::context_did_create_entry`.
+    ///
+    /// Appended last for the reason [`Capability::PcsTrustee`] gives.
+    ContextDidCreate,
+}
+
+/// An explicit grant of [`Capability::SignAttestation`] to an
+/// [`Role::Initiator`] or [`Role::Application`] entry, qualified by the DID of
+/// the one identity it covers (VTI-ACL-035, VTI-ACL-111; Appendix C.2;
+/// `vta/dids/attest/0.1` *Authorization*).
+///
+/// A grant does not make its identity reachable: the grantee's act scope must
+/// still reach the context the identity belongs to. It is delegated authority
+/// bounded by its **writer** (VTI-ACL-112): the *entry* that wrote it, named by
+/// [`AclEntry::entry_id`] in [`Self::writer_entry`] and followed through that
+/// entry's rotation — never the writer's subject. Each use
+/// re-reads the writing entry and honours the grant only while it is live and
+/// still holds `sign-attestation` for the identity. A grant with no writing
+/// entry ([`Self::writer_entry`] `None`) is never honoured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AttestationGrant {
+    /// The identity the grant covers, exactly as written (a DID, never a DID
+    /// URL).
+    pub did: String,
+    /// The subject DID the writing entry had when it wrote the grant. A record
+    /// of who wrote it, and a hint for finding the writing entry: never the
+    /// writer itself, which is [`Self::writer_entry`] (VTI-ACL-112).
+    pub granted_by: String,
+    /// Unix-epoch seconds at which it was written.
+    pub granted_at: u64,
+    /// The [`AclEntry::entry_id`] of the entry that wrote the grant
+    /// (VTI-ACL-112). `None` on a grant with no writing entry — an offline
+    /// writer's, or a row written before writers were recorded as entries that
+    /// the boot migration could not bind ([`bind_attestation_grant_writers`]):
+    /// such a grant is never honoured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_entry: Option<String>,
+    /// Whether the grant's writer is settled as *no entry*. `false` only on a
+    /// row written before writers were recorded as entries and not yet seen by
+    /// the boot migration, which binds it or settles it here, once — so a
+    /// writer's subject enrolled again later can never bind it (VTI-ACL-112).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writer_unbound: bool,
+    /// Set while the grant is suspended because its writer departed and no
+    /// adopting entry took it over (VTI-ACL-075 item 2): it is never honoured
+    /// until it is re-established ([`reestablish_if_unchanged`]), and it is
+    /// withdrawn at its deadline (VTI-ACL-078).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension: Option<Suspension>,
+}
+
+impl AttestationGrant {
+    /// A grant covering `did`, written now by `granted_by`, with **no writing
+    /// entry**: never honoured until it names one ([`Self::written_by_entry`]).
+    pub fn new(did: impl Into<String>, granted_by: impl Into<String>) -> Self {
+        Self {
+            did: did.into(),
+            granted_by: granted_by.into(),
+            granted_at: crate::auth::session::now_epoch(),
+            writer_entry: None,
+            writer_unbound: true,
+            suspension: None,
+        }
+    }
+
+    /// A grant covering `did`, written now by the stored entry `writer`
+    /// (VTI-ACL-112). A writer whose row carries no [`AclEntry::entry_id`]
+    /// yields a grant with no writing entry, never honoured.
+    pub fn written_by_entry(did: impl Into<String>, writer: &AclEntry) -> Self {
+        let mut grant = Self::new(did, writer.did.clone());
+        if let Some(id) = &writer.entry_id {
+            grant.writer_entry = Some(id.clone());
+            grant.writer_unbound = false;
+        }
+        grant
+    }
+
+    /// Override `granted_at` (tests, replay).
+    pub fn with_granted_at(mut self, granted_at: u64) -> Self {
+        self.granted_at = granted_at;
+        self
+    }
+
+    /// A grant as a row written before writers were recorded as entries reads:
+    /// a writer's subject and no writing entry, not yet settled by the boot
+    /// migration (tests).
+    #[cfg(test)]
+    pub fn legacy(did: impl Into<String>, granted_by: impl Into<String>, granted_at: u64) -> Self {
+        Self {
+            did: did.into(),
+            granted_by: granted_by.into(),
+            granted_at,
+            writer_entry: None,
+            writer_unbound: false,
+            suspension: None,
+        }
+    }
 }
 
 /// Capabilities that no role derives, and that an entry therefore holds only
@@ -424,13 +652,165 @@ pub enum Capability {
 /// "a role is an upper bound on its entries", so each has to be argued for
 /// individually and be visible in one place to a reviewer asking what can exceed
 /// a role.
-pub const ADDITIVE_CAPABILITIES: &[Capability] =
-    &[Capability::PersonaHolder, Capability::ContextCreate];
+pub const ADDITIVE_CAPABILITIES: &[Capability] = &[
+    Capability::PersonaHolder,
+    Capability::ContextCreate,
+    Capability::ContextSecretsRelease,
+    Capability::ContextMessagingRelease,
+    Capability::ServiceOwner,
+    Capability::ContextDidCreate,
+];
+
+/// The capabilities that release a context DID's keys without `key-export`
+/// (VTI-CTX-030, VTI-CTX-044). Each is bound to its entry and its context in
+/// the same way (VTI-CTX-031): the scope check, the change authority, the
+/// hand-off exclusion and the holder-of-record lifecycle treat them alike.
+pub const RELEASE_CAPABILITIES: &[Capability] = &[
+    Capability::ContextSecretsRelease,
+    Capability::ContextMessagingRelease,
+];
+
+/// Whether `entry`'s stored list names a release capability
+/// ([`RELEASE_CAPABILITIES`]). The list, not [`effective_capabilities`]: they
+/// are additive, so held exactly where the list names them.
+#[must_use]
+pub fn holds_release_capability(entry: &AclEntry) -> bool {
+    entry
+        .capabilities
+        .iter()
+        .any(|c| RELEASE_CAPABILITIES.contains(c))
+}
+
+/// The capabilities bound to the entry that holds them (VTI-CTX-031 items 2 to
+/// 5, applied to `service-owner` by VTI-CTX-039 item 3): a rotation moves them,
+/// no separately written entry holds one except by a grant of its own (never a
+/// hand-off's successor), they do not revive once the entry is removed, and a
+/// change to the entry's act scope, expiry, `stepUp` or key narrowing removes
+/// them in the same write or is made under the grant's authority.
+pub const ENTRY_BOUND_CAPABILITIES: &[Capability] = &[
+    Capability::ContextSecretsRelease,
+    Capability::ContextMessagingRelease,
+    Capability::ServiceOwner,
+    Capability::ContextDidCreate,
+];
+
+/// Whether `entry`'s stored list names an [`ENTRY_BOUND_CAPABILITIES`] member.
+#[must_use]
+pub fn holds_entry_bound_capability(entry: &AclEntry) -> bool {
+    entry
+        .capabilities
+        .iter()
+        .any(|c| ENTRY_BOUND_CAPABILITIES.contains(c))
+}
+
+/// Whether `entry`'s stored list names [`Capability::ServiceOwner`]. The list,
+/// not [`effective_capabilities`]: it is additive. Whether the entry *stands*
+/// as a service owner is [`service::delegation_stands`]'s question too.
+#[must_use]
+pub fn holds_service_owner(entry: &AclEntry) -> bool {
+    entry.capabilities.contains(&Capability::ServiceOwner)
+}
 
 /// Whether `cap` is granted on its own rather than derived from a role.
 #[must_use]
 pub fn is_additive(cap: Capability) -> bool {
     ADDITIVE_CAPABILITIES.contains(&cap)
+}
+
+/// Refuse an entry that would hold [`Capability::ServiceOwner`] where
+/// VTI-CTX-039 item 2 forbids it: an act scope other than exactly one context,
+/// the `administrator` role, or `key-export` in its effective set. A write that
+/// removes the capability in the same change is not refused: the entry it
+/// writes no longer holds it.
+pub fn validate_service_owner_entry(entry: &AclEntry) -> Result<(), AppError> {
+    if !holds_service_owner(entry) {
+        return Ok(());
+    }
+    if entry.role == Role::Admin {
+        return Err(AppError::Validation(format!(
+            "`service-owner` is never held by an administrator (VTI-CTX-039 item 2); the entry \
+             for {} has the administrator role. Give it another role, or remove the capability \
+             in the same change",
+            entry.did
+        )));
+    }
+    if effective_capabilities(&entry.role, &entry.capabilities).contains(&Capability::KeyExport) {
+        return Err(AppError::Validation(format!(
+            "`service-owner` is never held beside `key-export` (VTI-CTX-039 item 2); the entry \
+             for {} would hold both. Remove one of them in the same change",
+            entry.did
+        )));
+    }
+    match entry.act_scope() {
+        ActScope::Contexts(cs) if cs.len() == 1 => Ok(()),
+        other => Err(AppError::Validation(format!(
+            "`service-owner` is held only by an entry whose act scope is exactly one context, \
+             its service root (VTI-CTX-039 item 2); the entry for {} would act in {}. Name the \
+             one context, or remove the capability in the same change",
+            entry.did,
+            match other {
+                ActScope::All => "every context".to_string(),
+                ActScope::None => "no context".to_string(),
+                ActScope::Contexts(cs) => format!("{} contexts", cs.len()),
+            }
+        ))),
+    }
+}
+
+/// Whether a hand-off rollover (VTI-ACL-054) may carry `cap` from the marked
+/// entry to its successor: the additive capabilities, which no role re-derives,
+/// except the release capabilities ([`RELEASE_CAPABILITIES`]).
+///
+/// A rollover writes a different entry, and VTI-CTX-031 item 4 binds that
+/// capability to the entry that holds it: it is never carried to a successor,
+/// whatever the granter's recorded authority. The successor that needs it asks
+/// for a grant of its own.
+#[must_use]
+pub fn is_carried_by_handoff(cap: Capability) -> bool {
+    is_additive(cap) && !ENTRY_BOUND_CAPABILITIES.contains(&cap)
+}
+
+/// Refuse an entry that would hold [`Capability::ContextSecretsRelease`] with
+/// an act scope other than a list of exactly one context (VTI-CTX-031 item 1).
+///
+/// Called by every write of an entry in this module — create, replace, move
+/// (rotation and hand-off), store — so a grant to an entry whose act scope is
+/// `all`, `none` or several contexts is refused when it is written, and so is a
+/// later change that would leave the holder with such a scope. A write that
+/// removes the capability in the same change is not refused: the entry it
+/// writes no longer holds it.
+///
+/// Reads the stored list, not [`effective_capabilities`]: the capability is
+/// additive, so it is held exactly where the list names it.
+pub fn validate_context_secrets_release_scope(entry: &AclEntry) -> Result<(), AppError> {
+    // Every write of an entry reaches this check, so the service-owner rules
+    // (VTI-CTX-039 item 2) are held here too.
+    validate_service_owner_entry(entry)?;
+    let Some(held) = entry
+        .capabilities
+        .iter()
+        .find(|c| RELEASE_CAPABILITIES.contains(c))
+    else {
+        return Ok(());
+    };
+    let name = serde_json::to_value(held)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "a release capability".to_string());
+    match entry.act_scope() {
+        ActScope::Contexts(cs) if cs.len() == 1 => Ok(()),
+        other => Err(AppError::Validation(format!(
+            "`{name}` is held only by an entry whose act scope is exactly one \
+             context (VTI-CTX-031, VTI-CTX-044); the entry for {} would act in {}. Name the one \
+             context, or remove the capability in the same change",
+            entry.did,
+            match other {
+                ActScope::All => "every context".to_string(),
+                ActScope::None => "no context".to_string(),
+                ActScope::Contexts(cs) => format!("{} contexts", cs.len()),
+            }
+        ))),
+    }
 }
 
 /// Returns true if `role` is granted `cap` by the default capability mapping.
@@ -524,10 +904,50 @@ pub fn capabilities_beyond_role(role: &Role, requested: &[Capability]) -> Vec<Ca
         .collect()
 }
 
+/// The capabilities that sign with a key the VTA holds — the generic oracle and
+/// every narrow signing grant. An agent provisioned for a person is granted none
+/// of them ([`without_persona_signing`]): its keys are its own, and a delegate
+/// must not sign as the person whose personas its scope reaches.
+pub const PERSONA_SIGNING_CAPABILITIES: [Capability; 8] = [
+    Capability::Sign,
+    Capability::SignSshsig,
+    Capability::SignJws,
+    Capability::SignCsr,
+    Capability::SignDocument,
+    Capability::SignHttpMessage,
+    Capability::SignTrustTask,
+    // An agent's administrator entry signs no identity's attestation artefacts
+    // either: the seal of an identity in its scope is not its to use.
+    Capability::SignAttestation,
+];
+
+/// `explicit`, a stored capability narrowing for `role`, with every
+/// [`PERSONA_SIGNING_CAPABILITIES`] member removed. An empty `explicit` means the
+/// role's whole ceiling, so it starts from that. `None` when nothing would be
+/// left: an empty list is the role's ceiling, never "no capabilities", so the
+/// caller must refuse rather than store it.
+pub fn without_persona_signing(role: &Role, explicit: &[Capability]) -> Option<Vec<Capability>> {
+    let from: Vec<Capability> = if explicit.is_empty() {
+        derived_capabilities_for_role(role)
+    } else {
+        explicit.to_vec()
+    };
+    let kept: Vec<Capability> = from
+        .into_iter()
+        .filter(|c| !PERSONA_SIGNING_CAPABILITIES.contains(c))
+        .collect();
+    (!kept.is_empty()).then_some(kept)
+}
+
 /// Default capability set inferred from a role for entries that pre-date
 /// the explicit `capabilities` field. Keeps existing behaviour byte-identical
 /// — a pre-Phase-3 Admin still has every capability without any data
 /// migration required.
+///
+/// That read-time derivation is also the hazard (VTI-B141): **adding** a
+/// capability here grants it to every stored entry of the role that has no
+/// explicit list, with no per-row record. `role_default_capabilities_are_pinned`
+/// fails on any change, so a widening is a deliberate, reviewed decision.
 pub fn derived_capabilities_for_role(role: &Role) -> Vec<Capability> {
     match role {
         Role::Admin => vec![
@@ -547,6 +967,7 @@ pub fn derived_capabilities_for_role(role: &Role) -> Vec<Capability> {
             Capability::SignJws,
             Capability::SignCsr,
             Capability::SignDocument,
+            Capability::SignHttpMessage,
             Capability::SignTrustTask,
             Capability::KeyMint,
             Capability::KeyExport,
@@ -558,6 +979,12 @@ pub fn derived_capabilities_for_role(role: &Role) -> Vec<Capability> {
             Capability::PcsTrustee,
             Capability::WitnessRequest,
             Capability::CredentialPresent,
+            // Implied by the administrator role within its act scope (Appendix
+            // C.2): issuing a node's credentials is part of administering it.
+            // For the VTA's own identity only unrestricted act scope implies
+            // it; the gate (`vta-service`'s `operations::attestation`) holds
+            // that, never this list.
+            Capability::SignAttestation,
         ],
         Role::Initiator => vec![
             Capability::VaultRead,
@@ -575,6 +1002,7 @@ pub fn derived_capabilities_for_role(role: &Role) -> Vec<Capability> {
             Capability::SignJws,
             Capability::SignCsr,
             Capability::SignDocument,
+            Capability::SignHttpMessage,
             Capability::SignTrustTask,
             Capability::KeyMint,
             Capability::ExternalAuthUse,
@@ -614,6 +1042,7 @@ pub fn derived_capabilities_for_role(role: &Role) -> Vec<Capability> {
             Capability::SignJws,
             Capability::SignCsr,
             Capability::SignDocument,
+            Capability::SignHttpMessage,
             Capability::SignTrustTask,
             Capability::MemoryRead,
             Capability::MemoryWrite,
@@ -906,6 +1335,26 @@ pub struct AclEntry {
     /// this default).
     #[serde(default)]
     pub expires_at: Option<u64>,
+    /// Bootstrap claim deadline (`claimBy`, VTI-ACL-002, VTI-CLT-014), in
+    /// Unix-epoch seconds: the instant by which the subject must rotate the
+    /// entry onto an identifier its client minted (`acl/swap-key`,
+    /// VTI-CLT-025). Distinct from [`Self::expires_at`], the grant's
+    /// steady-state life, which the rotation preserves; the rotation clears
+    /// this (VTI-CLT-029).
+    ///
+    /// While it is set the entry writes no entry for any other subject
+    /// (VTI-ACL-053), and past it, uncleared, the entry confers nothing
+    /// (VTI-ACL-004) — a lapse, not a revocation (VTI-ACL-083). Set only by the
+    /// writer at creation; no update moves or clears it. `None` on an entry
+    /// with no claim window: one already rotated, one written before this
+    /// field existed, or one its writer decided will not rotate.
+    #[serde(
+        default,
+        rename = "claimBy",
+        alias = "claim_by",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub claim_by: Option<u64>,
     /// Consumer kind: Companion (user-driven) vs Service (headless). New in
     /// M1 (vault-credential-manager design). `#[serde(default)]` ⇒ pre-M1
     /// rows deserialise as `Service { Daemon }`.
@@ -982,14 +1431,6 @@ pub struct AclEntry {
     /// `acl/_shared/0.1/acl-entry#allowedKeys`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_keys: Option<BTreeSet<String>>,
-    /// One-time hand-off marker (VTI-ACL-054). `Some` lets this entry's
-    /// subject roll over, once and while the entry is live, to a successor
-    /// bounded by [`HandOff::bound`] instead of by this entry's own expiry.
-    ///
-    /// Set only by the granter at creation; no update or rotation writes or
-    /// carries it. Rows written before this field existed have no marker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff: Option<HandOff>,
     /// What this entry's subject may use the content it reads **for**
     /// (VTI-ACL-100 – 110): `any`, or a non-empty list. Checked on every
     /// purpose-bound operation (VTI-ACL-102), through [`PurposeScope::admit`].
@@ -1000,40 +1441,90 @@ pub struct AclEntry {
     /// node serves anything (VTI-ACL-101), so the row then says so itself.
     #[serde(default)]
     pub purposes: PurposeScope,
-}
-
-/// A granter's one-time hand-off decision, recorded on the entry it marks
-/// (VTI-ACL-054).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HandOff {
-    /// The granter that set the marker.
-    pub granted_by: String,
-    /// Unix-epoch seconds at which the marker was set.
-    pub granted_at: u64,
-    /// The granter's authority when the marker was set. A successor may not
-    /// exceed it on any axis (VTI-ACL-055).
-    pub bound: HandOffBound,
-}
-
-/// The granter's authority as it stood when a hand-off was marked: the role and
-/// act scope it acted with, and its stored entry's narrowing.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HandOffBound {
-    pub role: Role,
-    /// Read like [`AclEntry::allowed_contexts`]: empty is unrestricted for an
-    /// admin.
-    #[serde(default)]
-    pub allowed_contexts: Vec<String>,
-    #[serde(default)]
-    pub capabilities: Vec<Capability>,
-    #[serde(default)]
-    pub approve_scope: ApproveScope,
+    /// The rooms this entry's subject may present or act in as the person
+    /// (`rooms/keys/present`, `rooms/keys/act` and the member tasks that sign as
+    /// a persona). `None` = every room its persona reach allows (rows written
+    /// before this field existed read here). **`Some(∅)` = no room** — the
+    /// narrowest grant, never a wildcard (the `allowed_contexts` lesson). Read
+    /// through [`AclEntry::may_present_in`], never by testing emptiness. Carried
+    /// on the wire as `ext["org.openvtc.rooms"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_keys: Option<BTreeSet<String>>,
-    /// The granter's expiry. `None` only when the granter's entry was
-    /// permanent.
-    #[serde(default)]
-    pub expires_at: Option<u64>,
+    pub presentation_rooms: Option<BTreeSet<String>>,
+    /// When this entry's reach into a room in [`Self::presentation_rooms`] ends,
+    /// as Unix-epoch seconds, for the rooms that have an end. At and after it
+    /// the room is out of scope, as if it were not listed; before it, a
+    /// presentation leaf minted for the room expires no later than it. Keys are
+    /// always rooms in [`Self::presentation_rooms`]; a room with no key has no
+    /// end. Carried on the wire as `{ "roomId", "until" }` items of
+    /// `ext["org.openvtc.rooms"]`. Rows written before this field existed read
+    /// as "no end time".
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presentation_room_until: BTreeMap<String, u64>,
+    /// A cap, in seconds, on the lifetime of each room presentation leaf
+    /// minted for this entry. It only ever shortens the VTA's own leaf
+    /// lifetime, so a withdrawal (a narrowed room list, a removed entry) binds
+    /// an already issued leaf sooner. `None` = no cap of its own. Carried on
+    /// the wire as `ext["org.openvtc.presentation-lifetime-secs"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_lifetime_secs: Option<u64>,
+    /// The explicit, DID-qualified grants of [`Capability::SignAttestation`]
+    /// this entry holds — an [`Role::Initiator`] or [`Role::Application`]
+    /// entry's only way to hold it (Appendix C.2, VTI-ACL-035, VTI-ACL-111).
+    /// Empty on every other role. Carried on the wire as
+    /// `{ "capability": "sign-attestation", "resource": "<did>" }` grants. Rows
+    /// written before this field existed hold none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attestation_grants: Vec<AttestationGrant>,
+    /// This entry's identity as a **writer** (VTI-ACL-112): assigned when the
+    /// entry is created, carried unchanged through its rotation (VTI-ACL-052
+    /// item 1), and never given to any other entry. A grant names its writer by
+    /// this, never by subject, so an entry removed and its subject enrolled
+    /// again is a different writer, and the removed entry's grants stay dead.
+    /// An entry renewed after it expired takes a new one for the same reason.
+    ///
+    /// Not on the wire. `None` only on a row written before this field existed,
+    /// until the boot migration ([`bind_attestation_grant_writers`]) assigns it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    /// The [`Self::entry_id`] of the entry that wrote this one (VTI-ACL-074):
+    /// the record by which the dependants of any entry are found when it
+    /// departs. A rotation keeps the writing entry's `entryId`, so the record
+    /// follows it; only a transfer or a re-establishment (VTI-ACL-075,
+    /// VTI-ACL-077) changes it, never an amendment by another writer.
+    ///
+    /// `None` where no stored entry wrote it: the first administrator, an
+    /// entry written offline, and a row written before writers were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_entry: Option<String>,
+    /// The subject [`Self::writer_entry`] had when it last became this
+    /// entry's writer: where the writer is looked for first at each use
+    /// ([`writer_departed`]). A hint only — the writer is identified by its
+    /// entry id, and found by a scan once it has rotated away from this
+    /// subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_subject: Option<String>,
+    /// Set while the entry is suspended because its writer departed and no
+    /// adopting entry took it over (VTI-ACL-075 item 2). A suspended entry
+    /// confers **no authority on any axis** ([`Self::confers_authority`]) until
+    /// it is re-established, and it is withdrawn at its deadline
+    /// (VTI-ACL-077, VTI-ACL-078). Set and cleared only by
+    /// [`depart_acl_entry_if_unchanged`] and [`reestablish_if_unchanged`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension: Option<Suspension>,
+    /// Whether a service owner wrote this entry as a **sub-service** delegation
+    /// (VTI-CTX-042): act scope exactly one context, a strict descendant of
+    /// the writer's, recorded in [`Self::writer_entry`]. Such an entry confers
+    /// its authority only while that writer stands as a service owner whose
+    /// reach holds it ([`service::delegation_stands`]), and its additive
+    /// capabilities were carried without unrestricted act authority (VTI-CTX-042
+    /// item 2). Set only by a service owner's write; not on the wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sub_service: bool,
+}
+
+/// A fresh, never-reused [`AclEntry::entry_id`].
+pub fn new_entry_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 impl AclEntry {
@@ -1054,6 +1545,7 @@ impl AclEntry {
             created_at: crate::auth::session::now_epoch(),
             created_by: created_by.into(),
             expires_at: None,
+            claim_by: None,
             kind: ConsumerKind::default(),
             capabilities: Vec::new(),
             device: None,
@@ -1062,9 +1554,53 @@ impl AclEntry {
             step_up_require: None,
             approve_scope: ApproveScope::None,
             allowed_keys: None,
-            handoff: None,
             purposes: PurposeScope::Any,
+            presentation_rooms: None,
+            presentation_room_until: BTreeMap::new(),
+            presentation_lifetime_secs: None,
+            attestation_grants: Vec::new(),
+            entry_id: Some(new_entry_id()),
+            writer_entry: None,
+            writer_subject: None,
+            suspension: None,
+            sub_service: false,
         }
+    }
+
+    /// The explicit grant of [`Capability::SignAttestation`] this entry holds
+    /// for `did`, if any. A grant read here is not yet authority: the gate also
+    /// checks the entry's role, its act scope's reach, and its writing entry's
+    /// live authority (VTI-ACL-112).
+    pub fn attestation_grant_for(&self, did: &str) -> Option<&AttestationGrant> {
+        self.attestation_grants.iter().find(|g| g.did == did)
+    }
+
+    /// Whether this entry may present or act in `room_id` as the person, now.
+    /// `None` = every room; `Some(set)` = only the rooms named, so an empty set
+    /// is no room at all; a named room whose end time has passed is out of
+    /// scope, like one not named.
+    pub fn may_present_in(&self, room_id: &str) -> bool {
+        self.may_present_in_at(room_id, crate::auth::session::now_epoch())
+    }
+
+    /// [`Self::may_present_in`] at `now` (Unix-epoch seconds). The end time is
+    /// exclusive: at `until` the room is already out of scope.
+    pub fn may_present_in_at(&self, room_id: &str, now: u64) -> bool {
+        match &self.presentation_rooms {
+            None => true,
+            Some(rooms) => {
+                rooms.contains(room_id)
+                    && self
+                        .presentation_room_until
+                        .get(room_id)
+                        .is_none_or(|until| now < *until)
+            }
+        }
+    }
+
+    /// When this entry's reach into `room_id` ends, if it has an end time.
+    pub fn presentation_room_until(&self, room_id: &str) -> Option<u64> {
+        self.presentation_room_until.get(room_id).copied()
     }
 
     /// Set the purposes (VTI-ACL-100). Defaults to `any`.
@@ -1092,16 +1628,32 @@ impl AclEntry {
         self
     }
 
-    /// Set the one-time hand-off marker (VTI-ACL-054).
-    pub fn with_handoff(mut self, handoff: Option<HandOff>) -> Self {
-        self.handoff = handoff;
-        self
-    }
-
     /// Set the optional expiry (unix seconds). `None` is permanent.
     pub fn with_expires_at(mut self, expires_at: Option<u64>) -> Self {
         self.expires_at = expires_at;
         self
+    }
+
+    /// Set the bootstrap claim deadline (`claimBy`, VTI-CLT-014), unix
+    /// seconds. `None` is an entry with no claim window.
+    pub fn with_claim_by(mut self, claim_by: Option<u64>) -> Self {
+        self.claim_by = claim_by;
+        self
+    }
+
+    /// Whether this entry is an unclaimed bootstrap entry: it still carries a
+    /// `claimBy` deadline its subject has not cleared by rotation
+    /// (VTI-CLT-014, VTI-CLT-025). Such an entry writes no entry for any
+    /// subject but its own (VTI-ACL-053).
+    pub fn is_unclaimed(&self) -> bool {
+        self.claim_by.is_some()
+    }
+
+    /// Whether this entry has lapsed at its `claimBy` deadline without being
+    /// rotated (VTI-ACL-004). A lapse is a removal, not a revocation
+    /// (VTI-ACL-083): it leaves no revocation record.
+    pub fn is_past_claim_by(&self, now_unix: u64) -> bool {
+        self.claim_by.is_some_and(|deadline| now_unix >= deadline)
     }
 
     /// Set the consumer kind (Companion vs Service).
@@ -1185,13 +1737,40 @@ impl AclEntry {
         self
     }
 
-    /// Returns true if this entry has passed its configured `expires_at`.
-    /// Permanent entries (no `expires_at`) never expire.
+    /// Returns true if this entry confers no authority at `now_unix` because
+    /// of its time bounds (VTI-ACL-004): it has passed its `expires_at`, or it
+    /// is an unrotated bootstrap entry past its `claimBy` deadline. Permanent
+    /// entries (no `expires_at`, no `claimBy`) never expire.
+    ///
+    /// Every authorization decision reads this, so the claim deadline is
+    /// evaluated at each decision and not only when a session is established.
     pub fn is_expired(&self, now_unix: u64) -> bool {
-        match self.expires_at {
+        let past_expiry = match self.expires_at {
             Some(deadline) => now_unix >= deadline,
             None => false,
-        }
+        };
+        past_expiry || self.is_past_claim_by(now_unix)
+    }
+
+    /// Whether this entry is suspended because its writer departed
+    /// (VTI-ACL-075 item 2).
+    pub fn is_suspended(&self) -> bool {
+        self.suspension.is_some()
+    }
+
+    /// Whether this entry confers any authority at `now_unix`: it is neither
+    /// expired (VTI-ACL-004) nor suspended (VTI-ACL-075). Every authorization
+    /// decision that reads a stored entry asks this, never [`Self::is_expired`]
+    /// alone.
+    pub fn confers_authority(&self, now_unix: u64) -> bool {
+        !self.is_expired(now_unix) && !self.is_suspended()
+    }
+
+    /// Record `writer` as the entry that wrote this one (VTI-ACL-074).
+    pub fn written_by(mut self, writer: &AclEntry) -> Self {
+        self.writer_entry = writer.entry_id.clone();
+        self.writer_subject = writer.entry_id.as_ref().map(|_| writer.did.clone());
+        self
     }
 
     /// Strong validator string suitable for the `ETag` response
@@ -1218,6 +1797,35 @@ fn acl_key(did: &str) -> String {
     format!("acl:{did}")
 }
 
+mod creator_record;
+mod departure;
+mod revocation;
+mod secrets_holder;
+pub mod service;
+pub use creator_record::{
+    CREATOR_RECORD_PREFIX, CreatorRecord, creator_record_key, get_creator_record_with_bytes,
+    list_creator_records, record_context_creator_if_unchanged, record_migrated_creator_if_absent,
+    reestablish_creator_record_if_unchanged, remove_creator_record, withdraw_due_creator_records,
+};
+pub use departure::{
+    DEPARTURE_EVENT_PREFIX, Departure, DepartureEvent, DepartureEventKind, DepartureKind,
+    Dependant, DependantKind, DependantOutcome, Outcome, REVIEW_PERIOD_SECS, Reestablish,
+    Suspension, SuspensionCause, Target, acl_dependants_of, clear_departure_event,
+    depart_acl_entry_if_unchanged, entry_stands, list_departure_events, reestablish_if_unchanged,
+    withdraw_after, withdraw_due_grants_if_unchanged, writer_departed,
+};
+pub use revocation::{
+    REVOCATION_PREFIX, Reach, RevocationEvent, RevocationRecord, get_revocation_record,
+    get_revocation_record_with_bytes, lift_revocation_record_if_unchanged, list_revocation_records,
+    revoke_acl_entry_if_unchanged, subject_revoked, undo_revocation,
+};
+pub use secrets_holder::{
+    CAPABILITY_REMOVAL_PREFIX, CapabilityRemoval, ConfirmedKeys, HOLDER_GENERATION_PREFIX,
+    SECRETS_HOLDER_PREFIX, SecretsHolder, clear_capability_removal, confirm_secrets_holder,
+    is_secrets_holder, list_capability_removals, list_secrets_holders, mark_secrets_holder,
+    remove_secrets_holders_of_entry, secrets_holders,
+};
+
 /// Retrieve an ACL entry by DID.
 pub async fn get_acl_entry(acl: &KeyspaceHandle, did: &str) -> Result<Option<AclEntry>, AppError> {
     acl.get(acl_key(did)).await
@@ -1237,47 +1845,425 @@ pub async fn get_acl_entry_with_bytes(
 
 /// Replace the entry for `old_did` with `successor` in one atomic step, only if
 /// `old_did`'s row still holds exactly `expected` and `successor.did` has no
-/// entry. See [`crate::store::KeyspaceHandle::move_if_unchanged`].
+/// entry — a rotation (VTI-CLT-025).
+///
+/// Refused with [`AppError::SubjectRevoked`] where `successor.did` holds a
+/// revocation record its entry would reach (VTI-ACL-086); the record is
+/// required unchanged in the same batch, so a revocation landing meanwhile is
+/// re-judged rather than missed. A successor that holds a live entry stays
+/// [`MoveOutcome::TargetExists`](crate::store::MoveOutcome::TargetExists).
 pub async fn move_acl_entry_if_unchanged(
     acl: &KeyspaceHandle,
     old_did: &str,
     expected: Vec<u8>,
     successor: &AclEntry,
 ) -> Result<crate::store::MoveOutcome, AppError> {
-    let outcome = acl
-        .move_if_unchanged(
-            acl_key(old_did),
-            expected,
-            acl_key(&successor.did),
-            successor,
-        )
-        .await?;
-    if outcome == crate::store::MoveOutcome::Moved {
-        crate::integrity::reseal_if_active().await?;
+    use crate::store::{BatchOutcome, MoveOutcome};
+    validate_context_secrets_release_scope(successor)?;
+    for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
+        let record = get_revocation_record_with_bytes(acl, &successor.did).await?;
+        let read = record.as_ref().map(|(_, b)| b.clone());
+        if record.is_some_and(|(r, _)| r.bars(successor, None)) {
+            if acl.get_raw(acl_key(&successor.did)).await?.is_some() {
+                return Ok(MoveOutcome::TargetExists);
+            }
+            return Err(subject_revoked(&successor.did));
+        }
+        let mut batch = Batch::new();
+        batch.require_unchanged(acl_key(old_did), expected.clone());
+        batch.require_absent(acl_key(&successor.did));
+        revocation::require_record_as_read(&mut batch, &successor.did, read);
+        batch.remove(acl_key(old_did));
+        batch.insert(acl_key(&successor.did), successor)?;
+        let previous: AclEntry = serde_json::from_slice(&expected)?;
+        let withdrawn =
+            secrets_holder::withdraw_in_batch(acl, &mut batch, Some(&previous), Some(successor))
+                .await?;
+        match acl.apply_batch(batch).await? {
+            BatchOutcome::Applied => {
+                secrets_holder::alert_withdrawn(&withdrawn);
+                crate::integrity::reseal_if_active().await?;
+                return Ok(MoveOutcome::Moved);
+            }
+            BatchOutcome::Refused { check: 0 } => {
+                return Ok(if acl.get_raw(acl_key(old_did)).await?.is_some() {
+                    MoveOutcome::SourceChanged
+                } else {
+                    MoveOutcome::SourceMissing
+                });
+            }
+            BatchOutcome::Refused { check: 1 } => return Ok(MoveOutcome::TargetExists),
+            // The successor's record changed meanwhile: judge it again.
+            BatchOutcome::Refused { .. } => continue,
+        }
     }
-    Ok(outcome)
+    Err(AclWriteRetry::attempts().exhausted(&successor.did))
+}
+
+/// Why [`create_acl_entry_if_absent`] wrote nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateRefused {
+    /// `entry.did` already has an entry.
+    Exists,
+    /// The granter's own row is no longer the one its authority was checked
+    /// against.
+    GranterChanged,
+}
+// A revocation record barring `entry.did` (VTI-ACL-086) is not a variant
+// here: it is `Err(AppError::SubjectRevoked)`, so that adding it broke no
+// exhaustive match of this public enum, and so that every caller that
+// propagates errors refuses it without a change.
+
+/// Create `entry` in one conditional write: only if `entry.did` has no entry,
+/// and — when `granter` is given as `(did, bytes)` from
+/// [`get_acl_entry_with_bytes`] — only while the granter's row is still exactly
+/// those bytes. The authority a create is bounded by is then the authority the
+/// granter holds when it lands: a demotion or revoke between the check and the
+/// write refuses the create instead of letting it exceed what is left, and two
+/// creates of one DID cannot both pass an absence check and both write.
+pub async fn create_acl_entry_if_absent(
+    acl: &KeyspaceHandle,
+    entry: &AclEntry,
+    granter: Option<(&str, Vec<u8>)>,
+) -> Result<Result<(), CreateRefused>, AppError> {
+    validate_context_secrets_release_scope(entry)?;
+    for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
+        // VTI-ACL-086: a revoked subject is not enrolled again within the
+        // scope it was revoked from. A live entry is still `Exists` first, so
+        // the conflict a caller already handles is unchanged.
+        let record = get_revocation_record_with_bytes(acl, &entry.did).await?;
+        let read = record.as_ref().map(|(_, b)| b.clone());
+        if record.is_some_and(|(r, _)| r.bars(entry, None)) {
+            if acl.get_raw(acl_key(&entry.did)).await?.is_some() {
+                return Ok(Err(CreateRefused::Exists));
+            }
+            return Err(subject_revoked(&entry.did));
+        }
+        let mut batch = Batch::new();
+        batch.require_absent(acl_key(&entry.did));
+        let granter_check = granter.as_ref().map(|(did, bytes)| {
+            batch.require_unchanged(acl_key(did), bytes.clone());
+        });
+        revocation::require_record_as_read(&mut batch, &entry.did, read);
+        let record_check = 1 + usize::from(granter_check.is_some());
+        batch.insert(acl_key(&entry.did), entry)?;
+        let withdrawn =
+            secrets_holder::withdraw_in_batch(acl, &mut batch, None, Some(entry)).await?;
+        match acl.apply_batch(batch).await? {
+            crate::store::BatchOutcome::Applied => {
+                secrets_holder::alert_withdrawn(&withdrawn);
+                crate::integrity::reseal_if_active().await?; // P0.2a
+                return Ok(Ok(()));
+            }
+            crate::store::BatchOutcome::Refused { check: 0 } => {
+                return Ok(Err(CreateRefused::Exists));
+            }
+            // The record changed meanwhile, or a delivery marked a holder of
+            // a stale row this create clears (VTI-CTX-032): judge it again.
+            crate::store::BatchOutcome::Refused { check }
+                if check == record_check || withdrawn.lost_race(check) =>
+            {
+                continue;
+            }
+            crate::store::BatchOutcome::Refused { .. } => {
+                return Ok(Err(CreateRefused::GranterChanged));
+            }
+        }
+    }
+    Err(AclWriteRetry::attempts().exhausted(&entry.did))
+}
+
+/// How many times [`modify_acl_entry`] reads, changes and conditionally writes
+/// an entry before it gives up with [`AppError::Conflict`].
+pub const ACL_ENTRY_WRITE_ATTEMPTS: usize = 8;
+
+/// How long a privilege-reducing write keeps retrying a lost race before it
+/// gives up ([`AclWriteRetry::privilege_reducing`]).
+pub const PRIVILEGE_REDUCING_WRITE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long an ACL read-modify-write keeps re-reading and re-applying after
+/// losing a race, before it fails closed with [`AppError::Conflict`].
+#[derive(Debug, Clone, Copy)]
+pub struct AclWriteRetry {
+    started: std::time::Instant,
+    attempts: usize,
+    budget: Option<std::time::Duration>,
+}
+
+impl AclWriteRetry {
+    /// [`ACL_ENTRY_WRITE_ATTEMPTS`] attempts.
+    pub fn attempts() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            attempts: 0,
+            budget: None,
+        }
+    }
+
+    /// For a write that takes authority away (a disable, a wipe, a narrowing,
+    /// a revoke): at least [`ACL_ENTRY_WRITE_ATTEMPTS`] attempts, and further
+    /// ones until [`PRIVILEGE_REDUCING_WRITE_BUDGET`] has passed, so a stream
+    /// of other writes to the entry cannot hold it off.
+    pub fn privilege_reducing() -> Self {
+        Self {
+            budget: Some(PRIVILEGE_REDUCING_WRITE_BUDGET),
+            ..Self::attempts()
+        }
+    }
+
+    /// Count an attempt; whether there may be another after it.
+    pub fn another(&mut self) -> bool {
+        self.attempts += 1;
+        self.attempts < ACL_ENTRY_WRITE_ATTEMPTS
+            || self.budget.is_some_and(|b| self.started.elapsed() < b)
+    }
+
+    /// The refusal once no attempt is left: nothing was written.
+    pub fn exhausted(&self, did: &str) -> AppError {
+        AppError::Conflict(format!(
+            "the ACL entry for {did} kept changing while it was being updated; nothing was \
+             written — re-read it and retry"
+        ))
+    }
+}
+
+/// One in-process lock per DID, so read-modify-writes of an entry made by this
+/// process take turns instead of racing each other. Writers in another process
+/// (an offline CLI, a second node on a shared store) are not held by it; the
+/// compare-and-set every write still makes is what keeps them from losing one
+/// another's changes.
+static ACL_ENTRY_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Held while a read-modify-write of one DID's entry runs. See
+/// [`lock_acl_entry`].
+pub struct AclEntryLock {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl fmt::Debug for AclEntryLock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AclEntryLock")
+    }
+}
+
+/// Take this process's lock on `did`'s entry, for a read-modify-write that
+/// cannot go through [`modify_acl_entry`] (one that awaits between its read
+/// and its write). Never take it while holding it already for the same DID:
+/// it is not re-entrant.
+pub async fn lock_acl_entry(did: &str) -> AclEntryLock {
+    let mutex = {
+        let mut locks = ACL_ENTRY_LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match locks.get(did).and_then(std::sync::Weak::upgrade) {
+            Some(m) => m,
+            None => {
+                if locks.len() >= 1024 {
+                    locks.retain(|_, w| w.strong_count() > 0);
+                }
+                let m = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(did.to_string(), std::sync::Arc::downgrade(&m));
+                m
+            }
+        }
+    };
+    AclEntryLock {
+        _guard: mutex.lock_owned().await,
+    }
+}
+
+/// Another row a conditional ACL write is bound to: the caller's own entry,
+/// as it was read when its authority was checked. The write applies only while
+/// that row too is still exactly those bytes, so a caller demoted or revoked
+/// meanwhile does not act on the authority it no longer holds.
+pub type BoundRow<'a> = Option<(&'a str, Vec<u8>)>;
+
+/// Replace `entry.did`'s row with `entry`, only while the row still holds
+/// exactly `expected` — the bytes [`get_acl_entry_with_bytes`] returned with
+/// the entry `entry` was made from — and, when `bound` is given, while that
+/// row is unchanged too. `Ok(false)` when either has changed or gone since:
+/// nothing is written, and the caller re-reads and re-applies its change.
+/// `entry` is written as given; its `version` is the caller's to set.
+pub async fn replace_acl_entry_if_unchanged(
+    acl: &KeyspaceHandle,
+    expected: Vec<u8>,
+    entry: &AclEntry,
+    bound: BoundRow<'_>,
+) -> Result<bool, AppError> {
+    validate_context_secrets_release_scope(entry)?;
+    // VTI-ACL-086: an amendment never widens an entry back into a scope its
+    // subject was revoked from. One that stays within what the entry already
+    // reached is not refused, so a heartbeat or a label edit never is.
+    let previous: AclEntry = serde_json::from_slice(&expected)?;
+    let record = get_revocation_record_with_bytes(acl, &entry.did).await?;
+    let read = record.as_ref().map(|(_, b)| b.clone());
+    if record.is_some_and(|(r, _)| r.bars(entry, Some(&previous))) {
+        return Err(subject_revoked(&entry.did));
+    }
+    let key = acl_key(&entry.did);
+    let mut batch = Batch::new();
+    batch.require_unchanged(key.clone(), expected);
+    if let Some((did, bytes)) = bound {
+        batch.require_unchanged(acl_key(did), bytes);
+    }
+    // A record written or widened meanwhile refuses the write; the caller
+    // re-reads and re-judges, as for any other lost race.
+    revocation::require_record_as_read(&mut batch, &entry.did, read);
+    batch.insert(key, entry)?;
+    let withdrawn =
+        secrets_holder::withdraw_in_batch(acl, &mut batch, Some(&previous), Some(entry)).await?;
+    if !acl.apply_batch(batch).await?.is_applied() {
+        return Ok(false);
+    }
+    secrets_holder::alert_withdrawn(&withdrawn);
+    crate::integrity::reseal_if_active().await?; // P0.2a
+    Ok(true)
+}
+
+/// Delete `did`'s entry only while its row still holds exactly `expected`
+/// (and `bound`, when given, is unchanged too). `Ok(false)` when either
+/// changed or went meanwhile; nothing is deleted.
+pub async fn delete_acl_entry_if_unchanged(
+    acl: &KeyspaceHandle,
+    did: &str,
+    expected: Vec<u8>,
+    bound: BoundRow<'_>,
+) -> Result<bool, AppError> {
+    let key = acl_key(did);
+    let previous: Option<AclEntry> = serde_json::from_slice(&expected).ok();
+    let mut batch = Batch::new();
+    batch.require_unchanged(key.clone(), expected);
+    if let Some((other, bytes)) = bound {
+        batch.require_unchanged(acl_key(other), bytes);
+    }
+    batch.remove(key);
+    let withdrawn =
+        secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), None).await?;
+    if !acl.apply_batch(batch).await?.is_applied() {
+        return Ok(false);
+    }
+    secrets_holder::alert_withdrawn(&withdrawn);
+    crate::integrity::reseal_if_active().await?; // P0.2a
+    Ok(true)
+}
+
+/// Read-modify-write of `did`'s entry as one compare-and-set, with
+/// [`AclWriteRetry::attempts`]. See [`modify_acl_entry_with`].
+pub async fn modify_acl_entry<T, F>(
+    acl: &KeyspaceHandle,
+    did: &str,
+    apply: F,
+) -> Result<Option<(AclEntry, T)>, AppError>
+where
+    F: FnMut(&mut AclEntry) -> Result<T, AppError>,
+{
+    modify_acl_entry_with(acl, did, AclWriteRetry::attempts(), apply).await
+}
+
+/// Read-modify-write of `did`'s entry as one compare-and-set.
+///
+/// Runs under this process's lock on `did` ([`lock_acl_entry`]). `apply`
+/// changes the entry as read; the result is written only while the row still
+/// holds exactly the bytes that were read. When another writer got there
+/// first, the entry is read again and `apply` runs again on the fresh one, for
+/// as long as `retry` allows. So `apply` must set only the fields its caller
+/// owns, and re-check on the entry it is given whatever its change depends on:
+/// it never writes back a field as an earlier read had it. A plain read,
+/// change and store let a writer holding an older read put back what an
+/// administrator had just narrowed, and the administrator was told it worked.
+///
+/// - `Ok(None)`: `did` has no entry (or it was deleted meanwhile); nothing is
+///   written.
+/// - `Ok(Some((entry, t)))`: `entry` is what is stored now and `t` is what the
+///   last `apply` returned. When `apply` left the entry as it was, nothing is
+///   written.
+/// - An error from `apply` is returned as is, with nothing written.
+/// - [`AppError::Conflict`] when every attempt lost the race; nothing was
+///   written. It never falls back to an unconditional write.
+///
+/// An `apply` that removes contexts must never leave `allowed_contexts` empty:
+/// an empty list on an admin entry is unrestricted. Remove the entry with
+/// [`delete_acl_entry_if_unchanged`] instead.
+pub async fn modify_acl_entry_with<T, F>(
+    acl: &KeyspaceHandle,
+    did: &str,
+    mut retry: AclWriteRetry,
+    mut apply: F,
+) -> Result<Option<(AclEntry, T)>, AppError>
+where
+    F: FnMut(&mut AclEntry) -> Result<T, AppError>,
+{
+    let _lock = lock_acl_entry(did).await;
+    loop {
+        let Some((mut entry, expected)) = get_acl_entry_with_bytes(acl, did).await? else {
+            return Ok(None);
+        };
+        let before = serde_json::to_vec(&entry)?;
+        let out = apply(&mut entry)?;
+        if entry.did != did {
+            return Err(AppError::Internal(format!(
+                "an ACL entry update may not change the entry's DID ({did})"
+            )));
+        }
+        if serde_json::to_vec(&entry)? == before {
+            return Ok(Some((entry, out)));
+        }
+        if replace_acl_entry_if_unchanged(acl, expected, &entry, None).await? {
+            return Ok(Some((entry, out)));
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(did));
+        }
+    }
 }
 
 /// Store (create or overwrite) an ACL entry.
 ///
-/// Unconditional write — no version check. Use
-/// [`update_acl_entry_versioned`] in route handlers that accept
-/// an `If-Match` precondition; this raw store is for bootstrap
-/// paths (admin import, initial seed, sweeper) where there's no
-/// concurrent-edit risk.
+/// Unconditional write — no check of what is stored. Never use it to write
+/// back an entry that was read and changed: that is [`modify_acl_entry`] (or
+/// [`replace_acl_entry_if_unchanged`]), so a change made meanwhile is not
+/// overwritten. Nor use it to create an entry for a DID that should not have
+/// one yet: that is [`create_acl_entry_if_absent`], so an entry written
+/// between the absence check and the write is refused rather than replaced.
+/// This raw store is for a writer that owns the row outright (a restore, a
+/// first-boot seed retried after a torn write, test fixtures).
 pub async fn store_acl_entry(acl: &KeyspaceHandle, entry: &AclEntry) -> Result<(), AppError> {
+    validate_context_secrets_release_scope(entry)?;
     // A batch rather than a plain insert, so it is ordered against
     // `update_acl_entry_versioned`'s conditional write: a plain insert could
-    // land between that write's check and its commit and be overwritten.
-    let mut batch = Batch::new();
-    batch.insert(acl_key(&entry.did), entry)?;
-    acl.apply_batch(batch).await?;
-    // Re-seal the TEE integrity manifest so this ACL change is reflected in the
-    // sealed snapshot (P0.2a). No-op unless running in a TEE.
-    crate::integrity::reseal_if_active().await
+    // land between that write's check and its commit and be overwritten. It
+    // still overwrites whatever is there, but under the row as read and the
+    // holder generation (VTI-CTX-032): the entry it judges the capability's
+    // removal by is the one it replaces, and a write or a delivery landing
+    // meanwhile is read again, never left behind.
+    for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
+        let mut batch = Batch::new();
+        let previous = read_as_condition(acl, &mut batch, &entry.did).await?;
+        batch.insert(acl_key(&entry.did), entry)?;
+        let withdrawn =
+            secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), Some(entry))
+                .await?;
+        if !acl.apply_batch(batch).await?.is_applied() {
+            continue;
+        }
+        secrets_holder::alert_withdrawn(&withdrawn);
+        // Re-seal the TEE integrity manifest so this ACL change is reflected in the
+        // sealed snapshot (P0.2a). No-op unless running in a TEE.
+        return crate::integrity::reseal_if_active().await;
+    }
+    Err(AclWriteRetry::attempts().exhausted(&entry.did))
 }
 
 /// Optimistic-concurrency-checked write.
+///
+/// **Deprecated, kept because it is public API of a published crate** (removing
+/// it is a breaking change). Nothing in the workspace calls it. It compares only
+/// `version`, and most writers (`store_acl_entry`, a device heartbeat) do not
+/// move the version, so a change one of them made after the caller's read is
+/// overwritten. Use [`modify_acl_entry`] or [`replace_acl_entry_if_unchanged`],
+/// which compare the stored bytes.
 ///
 /// `expected_version` is the version the caller observed on
 /// their read; the function refuses to overwrite if the stored
@@ -1294,11 +2280,15 @@ pub async fn store_acl_entry(acl: &KeyspaceHandle, entry: &AclEntry) -> Result<(
 /// observed the same version exactly one succeeds and every other gets
 /// `Conflict`. A plain read-check-write let two of them both pass the check,
 /// and the later write silently discarded the earlier one's edits.
+#[deprecated(
+    note = "compares only `version`, which most writers do not move, so it can overwrite a             change made meanwhile; use `modify_acl_entry` or `replace_acl_entry_if_unchanged`"
+)]
 pub async fn update_acl_entry_versioned(
     acl: &KeyspaceHandle,
     mut new_entry: AclEntry,
     expected_version: u32,
 ) -> Result<u32, AppError> {
+    validate_context_secrets_release_scope(&new_entry)?;
     let key = acl_key(&new_entry.did);
     let current_raw = acl.get_raw(key.clone()).await?;
     let current: Option<AclEntry> = current_raw
@@ -1323,9 +2313,13 @@ pub async fn update_acl_entry_versioned(
     let new_version = expected_version + 1;
     new_entry.version = new_version;
     batch.insert(key, &new_entry)?;
+    let withdrawn =
+        secrets_holder::withdraw_in_batch(acl, &mut batch, current.as_ref(), Some(&new_entry))
+            .await?;
     if !acl.apply_batch(batch).await?.is_applied() {
         return Err(conflict());
     }
+    secrets_holder::alert_withdrawn(&withdrawn);
     crate::integrity::reseal_if_active().await?; // P0.2a
     Ok(new_version)
 }
@@ -1365,16 +2359,320 @@ pub async fn state_purposes_on_every_entry(acl: &KeyspaceHandle) -> Result<usize
     Ok(rewritten)
 }
 
+/// What [`migrate_handoff_entries`] changed, for the boot log and audit trail.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HandOffMigration {
+    /// Entries that carried an unexercised hand-off marker, now bootstrap
+    /// entries: `(subject, claimBy, expiresAt)` as written.
+    pub claimed: Vec<(String, Option<u64>, Option<u64>)>,
+    /// Entries a hand-off rollover wrote, whose recorded hand-off bounds were
+    /// dropped (their subjects).
+    pub bounds_dropped: Vec<String>,
+    /// `sign-attestation` grants written by such an entry, settled as having
+    /// no writing entry: never honoured until stated anew (VTI-ACL-112).
+    pub grants_unbound: Vec<UnboundGrant>,
+}
+
+/// Move stored entries off the withdrawn hand-off (VTI-ACL-054 – 058) onto
+/// the bootstrap claim deadline that replaced it (`claimBy`, VTI-CLT-014), at
+/// boot, before the node serves anything. Idempotent: a row with neither
+/// legacy member is left alone, and a rewritten row has neither.
+///
+/// 1. **An unexercised hand-off marker** (`handoff`) becomes a claim window.
+///    The marked entry's own expiry was its hand-off deadline, so it becomes
+///    `claimBy`; and the expiry the marker allowed the successor — the
+///    granter's, recorded with the marker, `None` for a permanent granter —
+///    becomes the entry's `expiresAt`, which the rotation keeps. Rotating
+///    with `acl/swap-key` before the deadline therefore leaves what the
+///    rollover would have: the same subject's authority, for the granter's
+///    life, on a key the client minted. Where the granter's recorded expiry
+///    falls at or before the deadline the entry keeps its own expiry and
+///    takes no claim window, so nothing outlives the granter. An entry with
+///    no expiry of its own (none was ever written) is left without a window.
+///    The entry is no wider than before: until it rotates it writes for
+///    nobody else (VTI-ACL-053), and unrotated it lapses where it would have
+///    expired.
+/// 2. **A rollover successor's recorded bounds** (`handoff_bounds`) are
+///    dropped. They capped the `sign-attestation` grants the line wrote at the
+///    marker's authority; rather than keep honouring them under a rule that no
+///    longer exists, every grant written by such an entry is settled as
+///    having no writing entry, never honoured until a party holding the
+///    capability states it anew — the safe direction (VTI-ACL-112).
+///
+/// Each write is conditional on the row being exactly what was read.
+pub async fn migrate_handoff_entries(acl: &KeyspaceHandle) -> Result<HandOffMigration, AppError> {
+    let mut report = HandOffMigration::default();
+    let rows = acl.prefix_iter_raw("acl:").await?;
+
+    // The writer ids of entries a rollover wrote: grants they wrote are
+    // settled as unbound wherever they are stored.
+    let mut bounded_writers: BTreeSet<String> = BTreeSet::new();
+    for (_, raw) in &rows {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(raw) else {
+            continue;
+        };
+        let has_bounds = value
+            .get("handoff_bounds")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|b| !b.is_empty());
+        if has_bounds && let Some(id) = value.get("entry_id").and_then(serde_json::Value::as_str) {
+            bounded_writers.insert(id.to_string());
+        }
+    }
+
+    let mut rewritten = false;
+    for (key, raw) in rows {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            continue; // `list_acl_entries` warns about an unreadable row
+        };
+        let marker = value.get("handoff").filter(|m| !m.is_null()).cloned();
+        let had_bounds = value
+            .get("handoff_bounds")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|b| !b.is_empty());
+        let legacy_member = value.get("handoff").is_some() || value.get("handoff_bounds").is_some();
+        let Ok(mut entry) = serde_json::from_value::<AclEntry>(value) else {
+            continue;
+        };
+        let mut unbound = Vec::new();
+        for grant in entry.attestation_grants.iter_mut() {
+            if let Some(writer) = grant.writer_entry.as_deref()
+                && bounded_writers.contains(writer)
+            {
+                grant.writer_entry = None;
+                grant.writer_unbound = true;
+                unbound.push(UnboundGrant {
+                    grantee: entry.did.clone(),
+                    did: grant.did.clone(),
+                    granted_by: grant.granted_by.clone(),
+                    reason: "its writer was written by a withdrawn hand-off rollover, whose \
+                             bounds no longer apply",
+                });
+            }
+        }
+        let mut claimed = None;
+        if let Some(marker) = marker
+            && entry.claim_by.is_none()
+            && let Some(deadline) = entry.expires_at
+        {
+            let granter_expiry = marker
+                .get("bound")
+                .and_then(|b| b.get("expires_at"))
+                .and_then(serde_json::Value::as_u64);
+            if granter_expiry.is_none_or(|g| g > deadline) {
+                entry.claim_by = Some(deadline);
+                entry.expires_at = granter_expiry;
+            }
+            claimed = Some((entry.did.clone(), entry.claim_by, entry.expires_at));
+        }
+        if !legacy_member && unbound.is_empty() {
+            continue;
+        }
+        // Re-serialising drops both legacy members: the type no longer has them.
+        let mut batch = Batch::new();
+        batch.require_unchanged(key.clone(), raw);
+        batch.insert(key, &entry)?;
+        if acl.apply_batch(batch).await?.is_applied() {
+            rewritten = true;
+            report.claimed.extend(claimed);
+            if had_bounds {
+                report.bounds_dropped.push(entry.did.clone());
+            }
+            report.grants_unbound.extend(unbound);
+        }
+    }
+    if rewritten {
+        crate::integrity::reseal_if_active().await?;
+    }
+    Ok(report)
+}
+
+/// A legacy `sign-attestation` grant the boot migration could not bind to a
+/// writing entry: never honoured until a party holding the capability states
+/// it anew (VTI-ACL-112).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UnboundGrant {
+    /// The grantee's subject.
+    pub grantee: String,
+    /// The identity the grant names.
+    pub did: String,
+    /// The writer's subject as the row recorded it.
+    pub granted_by: String,
+    /// Why no entry could be taken as its writer.
+    pub reason: &'static str,
+}
+
+/// What [`bind_attestation_grant_writers`] changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GrantWriterMigration {
+    /// Entries that had no [`AclEntry::entry_id`] and were given one.
+    pub entry_ids_assigned: usize,
+    /// Legacy grants bound to their writing entry, as `(grantee, identity)`.
+    pub bound: Vec<(String, String)>,
+    /// Legacy grants settled as having no writing entry.
+    pub unbound: Vec<UnboundGrant>,
+}
+
+/// Move every stored entry and `sign-attestation` grant to writers recorded as
+/// entries (VTI-ACL-112), at boot, before the node serves anything.
+///
+/// 1. Every entry without an [`AclEntry::entry_id`] is given a fresh one.
+/// 2. Every grant a row written before writers were entries carries — its
+///    writer recorded by subject alone, and not yet settled — is **bound** to
+///    the entry stored under that subject only when that entry can be the one
+///    that wrote it: it is live, it is not the grantee itself, and it was
+///    created strictly before the grant was written. Anything else — no entry
+///    under that subject (a writer since removed, rotated, or an
+///    offline writer), an expired one, or one created at or after the grant
+///    (the subject removed and enrolled again, a different entry) — settles the
+///    grant as having **no writing entry**, and it is never honoured until a
+///    party holding the capability states it anew.
+///
+/// It fails closed for what a row can show: a subject maps to at most one
+/// stored entry, and the creation-time test refuses an entry enrolled under the
+/// writer's subject after the grant, and the use-time check still re-reads the
+/// bound writer every time. What a legacy row cannot show stays a residual
+/// risk, bounded by the writer's live authority at each use: an entry renewed
+/// by an update after it expired, before this migration (it keeps its
+/// `created_at`); another entry rotated onto the writer's former subject (a
+/// rotation keeps `created_at`); and clock skew between the grant's and the
+/// entry's time stamps. Settling is recorded on the grant
+/// ([`AttestationGrant::writer_unbound`]), so a later boot never binds it to an
+/// entry enrolled afterwards. Each write is conditional on the row being
+/// exactly what was read.
+pub async fn bind_attestation_grant_writers(
+    acl: &KeyspaceHandle,
+    now: u64,
+) -> Result<GrantWriterMigration, AppError> {
+    let mut report = GrantWriterMigration::default();
+    let mut rewritten = false;
+    for (key, raw) in acl.prefix_iter_raw("acl:").await? {
+        let Ok(mut entry) = serde_json::from_slice::<AclEntry>(&raw) else {
+            continue; // `list_acl_entries` warns about an unreadable row
+        };
+        if entry.entry_id.is_some() {
+            continue;
+        }
+        entry.entry_id = Some(new_entry_id());
+        let mut batch = Batch::new();
+        batch.require_unchanged(key.clone(), raw);
+        batch.insert(key, &entry)?;
+        if acl.apply_batch(batch).await?.is_applied() {
+            report.entry_ids_assigned += 1;
+            rewritten = true;
+        }
+    }
+
+    let rows = acl.prefix_iter_raw("acl:").await?;
+    let mut by_subject: BTreeMap<String, AclEntry> = BTreeMap::new();
+    for (_, raw) in &rows {
+        if let Ok(entry) = serde_json::from_slice::<AclEntry>(raw) {
+            by_subject.insert(entry.did.clone(), entry);
+        }
+    }
+    for (key, raw) in rows {
+        let Ok(mut entry) = serde_json::from_slice::<AclEntry>(&raw) else {
+            continue;
+        };
+        let mut bound = Vec::new();
+        let mut unbound = Vec::new();
+        for grant in entry.attestation_grants.iter_mut() {
+            if grant.writer_entry.is_some() || grant.writer_unbound {
+                continue;
+            }
+            let writer = by_subject.get(&grant.granted_by);
+            let refusal = match writer {
+                None => Some("no stored entry has the writer's subject"),
+                Some(_) if grant.granted_by == entry.did => {
+                    Some("the grant names its own grantee as its writer")
+                }
+                Some(w) if w.is_expired(now) => Some("the writer's entry has expired"),
+                Some(w) if w.created_at >= grant.granted_at => Some(
+                    "the entry with the writer's subject was created at or after the grant, so \
+                     it is not the entry that wrote it",
+                ),
+                Some(w) if w.entry_id.is_none() => Some("the writer's entry has no entry id"),
+                Some(_) => None,
+            };
+            match (refusal, writer) {
+                (None, Some(w)) => {
+                    grant.writer_entry = w.entry_id.clone();
+                    bound.push((entry.did.clone(), grant.did.clone()));
+                }
+                (reason, _) => {
+                    grant.writer_unbound = true;
+                    unbound.push(UnboundGrant {
+                        grantee: entry.did.clone(),
+                        did: grant.did.clone(),
+                        granted_by: grant.granted_by.clone(),
+                        reason: reason.unwrap_or("no writing entry"),
+                    });
+                }
+            }
+        }
+        if bound.is_empty() && unbound.is_empty() {
+            continue;
+        }
+        let mut batch = Batch::new();
+        batch.require_unchanged(key.clone(), raw);
+        batch.insert(key, &entry)?;
+        if acl.apply_batch(batch).await?.is_applied() {
+            report.bound.extend(bound);
+            report.unbound.extend(unbound);
+            rewritten = true;
+        }
+    }
+    if rewritten {
+        crate::integrity::reseal_if_active().await?;
+    }
+    Ok(report)
+}
+
+/// Read `did`'s row and require it unchanged (or still absent) in `batch`,
+/// returning it parsed. An unreadable row is required as its bytes and judged
+/// as no entry: overwriting or deleting it is what an unconditional write did.
+async fn read_as_condition(
+    acl: &KeyspaceHandle,
+    batch: &mut Batch,
+    did: &str,
+) -> Result<Option<AclEntry>, AppError> {
+    let key = acl_key(did);
+    match acl.get_raw(key.clone()).await? {
+        Some(bytes) => {
+            let previous = serde_json::from_slice::<AclEntry>(&bytes).ok();
+            batch.require_unchanged(key, bytes);
+            Ok(previous)
+        }
+        None => {
+            batch.require_absent(key);
+            Ok(None)
+        }
+    }
+}
+
 /// Delete an ACL entry by DID.
 pub async fn delete_acl_entry(acl: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
     // A batch, for the same ordering as `store_acl_entry`: a versioned update
     // racing this delete either lands first (and is deleted) or finds no row.
-    let mut batch = Batch::new();
-    batch.remove(acl_key(did));
-    acl.apply_batch(batch).await?;
-    // Re-seal so the deletion is reflected in the manifest (P0.2a). No-op
-    // outside a TEE.
-    crate::integrity::reseal_if_active().await
+    // Conditioned on the row as read, as `store_acl_entry` is.
+    for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
+        let mut batch = Batch::new();
+        let previous = read_as_condition(acl, &mut batch, did).await?;
+        batch.remove(acl_key(did));
+        let withdrawn =
+            secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), None).await?;
+        if !acl.apply_batch(batch).await?.is_applied() {
+            continue;
+        }
+        secrets_holder::alert_withdrawn(&withdrawn);
+        // Re-seal so the deletion is reflected in the manifest (P0.2a). No-op
+        // outside a TEE.
+        return crate::integrity::reseal_if_active().await;
+    }
+    Err(AclWriteRetry::attempts().exhausted(did))
 }
 
 /// List all ACL entries.
@@ -1408,11 +2706,55 @@ pub async fn list_acl_entries(acl: &KeyspaceHandle) -> Result<Vec<AclEntry>, App
     Ok(entries)
 }
 
+/// Whether the ACL holds any administrator entry — one whose role may write
+/// entries (`Role::Admin` or `Role::Initiator`) — live or expired.
+///
+/// VTI-ACL-059 item 3: a first-administrator claim from configuration is
+/// honoured only while no administrator entry exists, "whether the claim
+/// wrote it or not". This is that test, and it fails closed: a row that does
+/// not deserialize could be an administrator, so it counts as one (unlike
+/// [`list_acl_entries`], which skips such rows to keep listing available).
+pub async fn any_administrator_entry(acl: &KeyspaceHandle) -> Result<bool, AppError> {
+    let raw = acl.prefix_iter_raw("acl:").await?;
+    for (key, value) in raw {
+        match serde_json::from_slice::<AclEntry>(&value) {
+            Ok(entry) if matches!(entry.role, Role::Admin | Role::Initiator) => return Ok(true),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    key = %String::from_utf8_lossy(&key),
+                    error = %e,
+                    "undeserializable ACL row counted as an administrator entry (fail closed)"
+                );
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn now_epoch() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// The refusal of an entry whose writer has departed and whose departure has
+/// not yet been swept (VTI-ACL-075): it confers nothing meanwhile.
+pub fn writer_gone(did: &str) -> AppError {
+    AppError::Forbidden(format!(
+        "ACL entry not in force: {did} — the entry that wrote it has lapsed or is gone, and it \
+         confers nothing until an administrator re-establishes it (VTI-ACL-075)"
+    ))
+}
+
+/// The refusal of a suspended entry (VTI-ACL-075 item 2).
+pub fn suspended(did: &str) -> AppError {
+    AppError::Forbidden(format!(
+        "ACL entry suspended: {did} — the entry that wrote it departed, and it confers nothing \
+         until an administrator who could write it re-establishes it (VTI-ACL-075, VTI-ACL-077)"
+    ))
 }
 
 /// Check whether a DID is in the ACL and return its role.
@@ -1423,6 +2765,8 @@ pub async fn check_acl(acl: &KeyspaceHandle, did: &str) -> Result<Role, AppError
         Some(entry) if entry.is_expired(now_epoch()) => {
             Err(AppError::Forbidden(format!("ACL entry expired: {did}")))
         }
+        Some(entry) if entry.is_suspended() => Err(suspended(did)),
+        Some(entry) if writer_departed(acl, &entry, now_epoch()).await? => Err(writer_gone(did)),
         Some(entry) => Ok(entry.role),
         None => Err(AppError::Forbidden(format!("DID not in ACL: {did}"))),
     }
@@ -1452,6 +2796,8 @@ pub async fn check_acl_entry(acl: &KeyspaceHandle, did: &str) -> Result<AclEntry
         Some(entry) if entry.is_expired(now_epoch()) => {
             Err(AppError::Forbidden(format!("ACL entry expired: {did}")))
         }
+        Some(entry) if entry.is_suspended() => Err(suspended(did)),
+        Some(entry) if writer_departed(acl, &entry, now_epoch()).await? => Err(writer_gone(did)),
         Some(entry) => Ok(entry),
         None => Err(AppError::Forbidden(format!("DID not in ACL: {did}"))),
     }
@@ -1910,6 +3256,168 @@ mod delegated_any_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// VTI-B141: an entry with no capability list takes its authority from its
+    /// role's default **at read time**, so widening a default silently widens
+    /// every such stored row, with no per-row record and no operator step.
+    /// This pins each role's default. If it fails, you changed what existing
+    /// entries can do: narrowing is safe; a widening needs a migration that
+    /// materialises the previous set into the affected rows (or an explicit,
+    /// release-noted decision that every such entry should gain it), then
+    /// update this table in the same change.
+    #[test]
+    fn role_default_capabilities_are_pinned() {
+        let pinned: Vec<(Role, Vec<&str>)> = vec![
+            (
+                Role::Admin,
+                vec![
+                    "vault-read",
+                    "vault-write",
+                    "credential-write",
+                    "memory-read",
+                    "memory-write",
+                    "room-present",
+                    "room-open",
+                    "proxy-login",
+                    "fill-release",
+                    "policy-admin",
+                    "device-admin",
+                    "sign",
+                    "sign-sshsig",
+                    "sign-jws",
+                    "sign-csr",
+                    "sign-document",
+                    "sign-http-message",
+                    "sign-trust-task",
+                    "key-mint",
+                    "key-export",
+                    "external-accounts-manage",
+                    "external-auth-use",
+                    "pcs-vetter",
+                    "pcs-applicant",
+                    "pcs-voter",
+                    "pcs-trustee",
+                    "witness-request",
+                    "credential-present",
+                    // Appendix C.2: implied by the administrator role within
+                    // its act scope. A deliberate, release-noted widening (the
+                    // user's decision on vti-spec#189), not a migration.
+                    "sign-attestation",
+                ],
+            ),
+            (
+                Role::Initiator,
+                vec![
+                    "vault-read",
+                    "vault-write",
+                    "credential-write",
+                    "memory-read",
+                    "memory-write",
+                    "room-present",
+                    "room-open",
+                    "proxy-login",
+                    "fill-release",
+                    "device-admin",
+                    "sign",
+                    "sign-sshsig",
+                    "sign-jws",
+                    "sign-csr",
+                    "sign-document",
+                    "sign-http-message",
+                    "sign-trust-task",
+                    "key-mint",
+                    "external-auth-use",
+                    "pcs-vetter",
+                    "pcs-applicant",
+                    "pcs-voter",
+                    "pcs-trustee",
+                    "witness-request",
+                    "credential-present",
+                ],
+            ),
+            (
+                Role::Application,
+                vec![
+                    "vault-read",
+                    "proxy-login",
+                    "fill-release",
+                    "sign",
+                    "sign-sshsig",
+                    "sign-jws",
+                    "sign-csr",
+                    "sign-document",
+                    "sign-http-message",
+                    "sign-trust-task",
+                    "memory-read",
+                    "memory-write",
+                    "room-present",
+                    "room-open",
+                    "external-auth-use",
+                ],
+            ),
+            (Role::Reader, vec!["vault-read", "memory-read"]),
+            (Role::Monitor, vec![]),
+        ];
+        for (role, expected) in pinned {
+            let actual: Vec<String> = derived_capabilities_for_role(&role)
+                .iter()
+                .map(|c| {
+                    serde_json::to_value(c)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "the default capabilities of {role:?} changed; every stored entry of this role \
+                 with no explicit capability list changes with it (see this test's doc)"
+            );
+        }
+    }
+
+    #[test]
+    fn without_persona_signing_drops_every_signing_capability_and_keeps_the_rest() {
+        let kept = without_persona_signing(&Role::Application, &[]).expect("non-empty");
+        for c in PERSONA_SIGNING_CAPABILITIES {
+            assert!(!kept.contains(&c), "{c:?} kept");
+        }
+        assert!(kept.contains(&Capability::MemoryRead));
+        assert!(kept.contains(&Capability::RoomPresent));
+        // The role default itself is unchanged: an ordinary application entry
+        // still signs (openvtc devices and the browser plugin rely on it).
+        assert!(derived_capabilities_for_role(&Role::Application).contains(&Capability::Sign));
+        assert!(
+            derived_capabilities_for_role(&Role::Application).contains(&Capability::SignDocument)
+        );
+    }
+
+    #[test]
+    fn without_persona_signing_never_turns_a_signing_only_list_into_the_whole_role() {
+        // An empty capability list means the role's ceiling, so a list that
+        // held only signing capabilities must not become empty (and so wider).
+        assert_eq!(
+            without_persona_signing(&Role::Admin, &[Capability::Sign, Capability::SignJws]),
+            None
+        );
+        assert_eq!(
+            without_persona_signing(&Role::Admin, &[Capability::Sign, Capability::VaultRead]),
+            Some(vec![Capability::VaultRead])
+        );
+    }
+
+    #[test]
+    fn may_present_in_reads_absent_as_every_room_and_empty_as_none() {
+        let mut e = AclEntry::new("did:key:z1", Role::Application, "test");
+        assert!(e.may_present_in("did:key:zRoomA"), "absent: every room");
+        e.presentation_rooms = Some(["did:key:zRoomA".to_string()].into());
+        assert!(e.may_present_in("did:key:zRoomA"));
+        assert!(!e.may_present_in("did:key:zRoomB"));
+        e.presentation_rooms = Some(BTreeSet::new());
+        assert!(!e.may_present_in("did:key:zRoomA"), "empty: no room");
+    }
+
     /// The SDK carries the role ceilings and the additive set so a client can
     /// spell AclEntry 0.2's "ceiling plus an additive grant"; the copies must
     /// not drift from the ones this crate enforces.
@@ -1950,6 +3458,44 @@ mod tests {
         ours.sort();
         sdk.sort();
         assert_eq!(ours, sdk, "the additive set drifted from vta_sdk's copy");
+    }
+
+    #[test]
+    fn may_present_in_ends_a_room_at_its_end_time() {
+        let mut e = AclEntry::new("did:key:zAgent", Role::Application, "did:key:zAdmin");
+        e.presentation_rooms =
+            Some(["did:key:zRoomA".to_string(), "did:key:zRoomB".to_string()].into());
+        e.presentation_room_until = [("did:key:zRoomA".to_string(), 1_000)].into();
+        assert!(e.may_present_in_at("did:key:zRoomA", 999), "before the end");
+        assert!(
+            !e.may_present_in_at("did:key:zRoomA", 1_000),
+            "at the end: out of scope"
+        );
+        assert!(
+            !e.may_present_in_at("did:key:zRoomA", 5_000),
+            "after the end"
+        );
+        assert!(
+            e.may_present_in_at("did:key:zRoomB", 5_000),
+            "no end time: no end"
+        );
+        assert!(!e.may_present_in_at("did:key:zRoomC", 0), "not listed");
+        assert_eq!(e.presentation_room_until("did:key:zRoomA"), Some(1_000));
+        assert_eq!(e.presentation_room_until("did:key:zRoomB"), None);
+        // The wall-clock form agrees: an end in 1970 has long passed.
+        assert!(!e.may_present_in("did:key:zRoomA"));
+        assert!(e.may_present_in("did:key:zRoomB"));
+    }
+
+    #[test]
+    fn stored_rows_without_end_times_or_a_cap_read_unchanged() {
+        let e = AclEntry::new("did:key:zAgent", Role::Application, "did:key:zAdmin");
+        let v = serde_json::to_value(&e).unwrap();
+        assert!(v.get("presentation_room_until").is_none(), "{v}");
+        assert!(v.get("presentation_lifetime_secs").is_none(), "{v}");
+        let back: AclEntry = serde_json::from_value(v).unwrap();
+        assert!(back.presentation_room_until.is_empty());
+        assert_eq!(back.presentation_lifetime_secs, None);
     }
 
     use super::*;
@@ -2244,7 +3790,7 @@ mod tests {
         assert!(!entry_has_capability(&entry, Capability::VaultRead));
     }
 
-    /// `sign-jws`, `sign-csr` and `sign-document` follow `sign` through the
+    /// `sign-jws`, `sign-csr`, `sign-document` and `sign-http-message` follow `sign` through the
     /// roles, and a holder narrowed to one holds neither the general oracle
     /// nor another's, on the wire under their registered names.
     #[test]
@@ -2260,6 +3806,7 @@ mod tests {
                 Capability::SignJws,
                 Capability::SignCsr,
                 Capability::SignDocument,
+                Capability::SignHttpMessage,
             ] {
                 assert_eq!(
                     role_has_capability(&role, Capability::Sign),
@@ -2288,6 +3835,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Capability::SignCsr).unwrap(),
             "sign-csr"
+        );
+        entry.capabilities = vec![Capability::SignHttpMessage];
+        assert!(entry_has_capability(&entry, Capability::SignHttpMessage));
+        assert!(!entry_has_capability(&entry, Capability::Sign));
+        assert!(!entry_has_capability(&entry, Capability::SignJws));
+        assert_eq!(
+            serde_json::to_value(Capability::SignHttpMessage).unwrap(),
+            "sign-http-message"
         );
     }
 
@@ -2420,6 +3975,7 @@ mod tests {
                 tasks.push(tokio::spawn(async move {
                     let entry = sample_entry(did, Role::Reader).with_label(Some(format!("w{i}")));
                     barrier.wait().await;
+                    #[allow(deprecated)]
                     update_acl_entry_versioned(&ks, entry, observed)
                         .await
                         .is_ok()
@@ -2435,6 +3991,394 @@ mod tests {
                 observed + 1
             );
         }
+    }
+
+    /// Run `fut` to completion from inside a synchronous `modify_acl_entry`
+    /// closure — the window between its read and its conditional write.
+    fn interleave<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))
+    }
+
+    /// An administrator's narrowing that lands between a writer's read and its
+    /// write is kept: the writer re-reads and applies only its own change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_landing_between_read_and_write_survives() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zRaced";
+        store_acl_entry(&ks, &sample_entry(did, Role::Admin))
+            .await
+            .unwrap();
+
+        let mut calls = 0;
+        let (stored, ()) = modify_acl_entry(&ks, did, |e| {
+            calls += 1;
+            if calls == 1 {
+                // The administrator narrows the entry after this read.
+                interleave(async {
+                    let mut narrowed = get_acl_entry(&ks, did).await.unwrap().unwrap();
+                    narrowed.role = Role::Reader;
+                    narrowed.expires_at = Some(1_900_000_000);
+                    store_acl_entry(&ks, &narrowed).await.unwrap();
+                });
+            }
+            e.label = Some("own change".into());
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(calls, 2, "the lost race is re-read and re-applied");
+        let row = get_acl_entry(&ks, did).await.unwrap().unwrap();
+        assert_eq!(row.role, Role::Reader, "the narrowing is not undone");
+        assert_eq!(row.expires_at, Some(1_900_000_000));
+        assert_eq!(row.label.as_deref(), Some("own change"));
+        assert_eq!(
+            serde_json::to_vec(&row).unwrap(),
+            serde_json::to_vec(&stored).unwrap(),
+            "what is returned is what is stored"
+        );
+    }
+
+    /// A create for a DID with no entry writes the entry as given.
+    #[tokio::test]
+    async fn create_if_absent_writes_a_new_entry() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let entry = sample_entry("did:key:zFresh", Role::Admin).with_contexts(vec!["a".into()]);
+        assert_eq!(
+            create_acl_entry_if_absent(&ks, &entry, None).await.unwrap(),
+            Ok(())
+        );
+        let row = get_acl_entry(&ks, "did:key:zFresh").await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_vec(&row).unwrap(),
+            serde_json::to_vec(&entry).unwrap()
+        );
+    }
+
+    /// Of concurrent creates for one DID exactly one lands, and the entry it
+    /// wrote is the one that stays: no later create replaces it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_creates_of_one_did_keep_the_first_writer() {
+        for round in 0..20 {
+            let (store, _dir) = temp_store();
+            let ks = store.keyspace("acl").unwrap();
+            let did = "did:key:zCreateRace";
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+            let tasks: Vec<_> = (0..8)
+                .map(|i| {
+                    let ks = ks.clone();
+                    let barrier = barrier.clone();
+                    // Writers differ in what they would store: an unrestricted
+                    // admin, or a context-scoped reader.
+                    let entry = if i % 2 == 0 {
+                        sample_entry(did, Role::Admin).with_label(Some(format!("w{i}")))
+                    } else {
+                        sample_entry(did, Role::Reader)
+                            .with_contexts(vec![format!("ctx-{i}")])
+                            .with_label(Some(format!("w{i}")))
+                    };
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        let out = create_acl_entry_if_absent(&ks, &entry, None).await.unwrap();
+                        (entry, out)
+                    })
+                })
+                .collect();
+            let mut winners = Vec::new();
+            for t in tasks {
+                match t.await.unwrap() {
+                    (entry, Ok(())) => winners.push(entry),
+                    (_, Err(refused)) => assert_eq!(refused, CreateRefused::Exists),
+                }
+            }
+            assert_eq!(winners.len(), 1, "round {round}: exactly one create lands");
+            let row = get_acl_entry(&ks, did).await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_vec(&row).unwrap(),
+                serde_json::to_vec(&winners[0]).unwrap(),
+                "round {round}: the stored entry is the one the winning create wrote"
+            );
+        }
+    }
+
+    /// A create racing an update of an existing entry is refused and writes
+    /// nothing; the update lands on the entry as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_create_racing_an_update_never_replaces_the_entry() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zCreateVsUpdate";
+        let first = sample_entry(did, Role::Admin).with_label(Some("first".into()));
+        assert_eq!(
+            create_acl_entry_if_absent(&ks, &first, None).await.unwrap(),
+            Ok(())
+        );
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(7));
+        let creates: Vec<_> = (0..6)
+            .map(|i| {
+                let ks = ks.clone();
+                let barrier = barrier.clone();
+                let entry = sample_entry(did, Role::Reader).with_contexts(vec![format!("c{i}")]);
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    create_acl_entry_if_absent(&ks, &entry, None).await.unwrap()
+                })
+            })
+            .collect();
+        barrier.wait().await;
+        modify_acl_entry(&ks, did, |e| {
+            e.allowed_contexts = vec!["kept".into()];
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        for t in creates {
+            assert_eq!(t.await.unwrap(), Err(CreateRefused::Exists));
+        }
+        let row = get_acl_entry(&ks, did).await.unwrap().unwrap();
+        assert_eq!(row.role, Role::Admin, "no create replaced the entry");
+        assert_eq!(row.label.as_deref(), Some("first"));
+        assert_eq!(row.allowed_contexts, vec!["kept".to_string()]);
+    }
+
+    /// A create landing inside an update's read-modify-write window is refused
+    /// too, and the update's re-check sees the entry it was changing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_inside_an_update_window_is_refused() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zCreateInWindow";
+        store_acl_entry(&ks, &sample_entry(did, Role::Admin))
+            .await
+            .unwrap();
+        let mut refused = None;
+        modify_acl_entry(&ks, did, |e| {
+            if refused.is_none() {
+                refused = Some(interleave(async {
+                    let other = sample_entry(did, Role::Reader).with_contexts(vec!["x".into()]);
+                    create_acl_entry_if_absent(&ks, &other, None).await.unwrap()
+                }));
+            }
+            e.label = Some("updated".into());
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(refused, Some(Err(CreateRefused::Exists)));
+        let row = get_acl_entry(&ks, did).await.unwrap().unwrap();
+        assert_eq!(row.role, Role::Admin);
+        assert!(row.allowed_contexts.is_empty());
+        assert_eq!(row.label.as_deref(), Some("updated"));
+    }
+
+    /// Concurrent read-modify-writes of one entry, each changing something of
+    /// its own, all land.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_modifications_keep_every_change() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zConcurrent";
+        store_acl_entry(&ks, &sample_entry(did, Role::Reader))
+            .await
+            .unwrap();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(6));
+        let mut tasks = Vec::new();
+        for i in 0..6 {
+            let (ks, barrier) = (ks.clone(), barrier.clone());
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                modify_acl_entry(&ks, did, |e| {
+                    e.allowed_contexts.push(format!("ctx-{i}"));
+                    Ok(())
+                })
+                .await
+            }));
+        }
+        let mut written = 0;
+        for t in tasks {
+            // A writer may exhaust its attempts under this much contention;
+            // what it must never do is drop another's change.
+            if t.await.unwrap().is_ok() {
+                written += 1;
+            }
+        }
+        let mut contexts = get_acl_entry(&ks, did)
+            .await
+            .unwrap()
+            .unwrap()
+            .allowed_contexts;
+        contexts.sort();
+        assert_eq!(
+            contexts.len(),
+            written,
+            "every write that succeeded is kept"
+        );
+        assert_eq!(
+            written, 6,
+            "in-process writers take turns on the entry's lock, so none runs out of attempts"
+        );
+    }
+
+    /// When every attempt loses the race, the update fails closed with a
+    /// conflict and writes nothing — never a blind overwrite.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exhausted_attempts_are_a_conflict_and_write_nothing() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zContended";
+        store_acl_entry(&ks, &sample_entry(did, Role::Reader))
+            .await
+            .unwrap();
+
+        let mut calls = 0;
+        let result = modify_acl_entry(&ks, did, |e| {
+            calls += 1;
+            let n = calls;
+            interleave(async {
+                let mut other = get_acl_entry(&ks, did).await.unwrap().unwrap();
+                other.label = Some(format!("other writer {n}"));
+                store_acl_entry(&ks, &other).await.unwrap();
+            });
+            e.role = Role::Admin;
+            Ok(())
+        })
+        .await;
+
+        assert!(matches!(result, Err(AppError::Conflict(_))), "{result:?}");
+        assert_eq!(calls, ACL_ENTRY_WRITE_ATTEMPTS);
+        let row = get_acl_entry(&ks, did).await.unwrap().unwrap();
+        assert_eq!(
+            row.role,
+            Role::Reader,
+            "nothing of the failed update is written"
+        );
+        assert_eq!(
+            row.label,
+            Some(format!("other writer {ACL_ENTRY_WRITE_ATTEMPTS}"))
+        );
+    }
+
+    /// A privilege-reducing write keeps retrying past the attempt count while
+    /// its time budget lasts; an ordinary one gives up after the count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_privilege_reducing_write_outlasts_a_stream_of_other_writes() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zStreamed";
+        store_acl_entry(&ks, &sample_entry(did, Role::Admin))
+            .await
+            .unwrap();
+        let interfere = |n: usize| {
+            interleave(async {
+                let mut other = get_acl_entry(&ks, did).await.unwrap().unwrap();
+                other.label = Some(format!("other {n}"));
+                store_acl_entry(&ks, &other).await.unwrap();
+            })
+        };
+        let streak = ACL_ENTRY_WRITE_ATTEMPTS + 4;
+
+        let mut calls = 0;
+        let ordinary = modify_acl_entry(&ks, did, |e| {
+            calls += 1;
+            interfere(calls);
+            e.role = Role::Reader;
+            Ok(())
+        })
+        .await;
+        assert!(matches!(ordinary, Err(AppError::Conflict(_))));
+
+        let mut calls = 0;
+        modify_acl_entry_with(&ks, did, AclWriteRetry::privilege_reducing(), |e| {
+            calls += 1;
+            if calls <= streak {
+                interfere(calls);
+            }
+            e.role = Role::Reader;
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(calls, streak + 1);
+        let row = get_acl_entry(&ks, did).await.unwrap().unwrap();
+        assert_eq!(row.role, Role::Reader);
+        assert_eq!(row.label, Some(format!("other {streak}")));
+    }
+
+    /// A write bound to the caller's row is refused when that row changed
+    /// after it was read: the authority checked is the authority still held.
+    #[tokio::test]
+    async fn a_write_bound_to_the_callers_row_is_refused_when_it_changed() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let (caller, target) = ("did:key:zCaller", "did:key:zTarget");
+        store_acl_entry(&ks, &sample_entry(caller, Role::Admin))
+            .await
+            .unwrap();
+        store_acl_entry(&ks, &sample_entry(target, Role::Reader))
+            .await
+            .unwrap();
+        let (_, caller_bytes) = get_acl_entry_with_bytes(&ks, caller)
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut entry, target_bytes) = get_acl_entry_with_bytes(&ks, target)
+            .await
+            .unwrap()
+            .unwrap();
+        // The caller is demoted between the check and the write.
+        store_acl_entry(&ks, &sample_entry(caller, Role::Reader))
+            .await
+            .unwrap();
+        entry.role = Role::Initiator;
+        let bound = Some((caller, caller_bytes));
+        assert!(
+            !replace_acl_entry_if_unchanged(&ks, target_bytes.clone(), &entry, bound.clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !delete_acl_entry_if_unchanged(&ks, target, target_bytes, bound)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            get_acl_entry(&ks, target).await.unwrap().unwrap().role,
+            Role::Reader,
+            "neither the update nor the delete landed"
+        );
+    }
+
+    /// A conditional delete refuses a row changed since it was read.
+    #[tokio::test]
+    async fn a_conditional_delete_refuses_a_changed_row() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zExtended";
+        store_acl_entry(&ks, &sample_entry(did, Role::Reader))
+            .await
+            .unwrap();
+        let (mut entry, bytes) = get_acl_entry_with_bytes(&ks, did).await.unwrap().unwrap();
+        entry.expires_at = Some(4_000_000_000);
+        store_acl_entry(&ks, &entry).await.unwrap();
+        assert!(
+            !delete_acl_entry_if_unchanged(&ks, did, bytes, None)
+                .await
+                .unwrap()
+        );
+        let (_, now) = get_acl_entry_with_bytes(&ks, did).await.unwrap().unwrap();
+        assert!(
+            delete_acl_entry_if_unchanged(&ks, did, now, None)
+                .await
+                .unwrap()
+        );
+        assert!(get_acl_entry(&ks, did).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -2461,6 +4405,33 @@ mod tests {
         assert!(dids.contains(&"did:key:zAlice"));
         assert!(dids.contains(&"did:key:zBob"));
         assert_eq!(entries.len(), 2, "the corrupt row is skipped, not surfaced");
+    }
+
+    /// VTI-ACL-059 item 3: administrators are Admin and Initiator entries,
+    /// expired ones included, and an unreadable row counts as one.
+    #[tokio::test]
+    async fn vti_acl_059_any_administrator_entry_fails_closed() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        assert!(!any_administrator_entry(&ks).await.unwrap(), "empty ACL");
+
+        store_acl_entry(&ks, &sample_entry("did:key:zReader", Role::Reader))
+            .await
+            .unwrap();
+        assert!(!any_administrator_entry(&ks).await.unwrap());
+
+        let expired = sample_entry("did:key:zInit", Role::Initiator).with_expires_at(Some(1));
+        store_acl_entry(&ks, &expired).await.unwrap();
+        assert!(
+            any_administrator_entry(&ks).await.unwrap(),
+            "expired initiator"
+        );
+        delete_acl_entry(&ks, "did:key:zInit").await.unwrap();
+
+        ks.insert_raw("acl:did:key:zCorrupt", b"{not valid json".to_vec())
+            .await
+            .unwrap();
+        assert!(any_administrator_entry(&ks).await.unwrap(), "corrupt row");
     }
 
     /// VTI-ACL-101: an entry written before purposes existed is rewritten to
@@ -2493,6 +4464,118 @@ mod tests {
             narrowed.purposes
         );
         assert_eq!(state_purposes_on_every_entry(&ks).await.unwrap(), 0);
+    }
+
+    /// VTI-ACL-112 migration: every entry is given an entry id, and a legacy
+    /// grant is bound to the entry stored under its writer's subject only when
+    /// that entry is live and was created before the grant. A writer removed and
+    /// enrolled again, an expired writer, a writer no longer stored (removed,
+    /// rotated, offline) and a self-written grant are settled as unbound, and a
+    /// second run, even after the writer's subject is enrolled again, changes
+    /// nothing.
+    #[tokio::test]
+    async fn vti_acl_112_legacy_grants_bind_only_to_the_entry_that_wrote_them() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let legacy_row = |e: &AclEntry| {
+            let mut v = serde_json::to_value(e).unwrap();
+            v.as_object_mut().unwrap().remove("entry_id");
+            serde_json::to_vec(&v).unwrap()
+        };
+        let mut writer = sample_entry("did:key:zWriter", Role::Admin);
+        writer.created_at = 100;
+        let mut reenrolled = sample_entry("did:key:zReenrolled", Role::Admin);
+        reenrolled.created_at = 500;
+        let mut expired = sample_entry("did:key:zExpired", Role::Admin).with_expires_at(Some(50));
+        expired.created_at = 10;
+        for e in [&writer, &reenrolled, &expired] {
+            ks.insert_raw(format!("acl:{}", e.did), legacy_row(e))
+                .await
+                .unwrap();
+        }
+        let mut grantee = sample_entry("did:key:zGrantee", Role::Application);
+        grantee.attestation_grants = vec![
+            AttestationGrant::legacy("did:webvh:Qm:bound.example", "did:key:zWriter", 200),
+            AttestationGrant::legacy("did:webvh:Qm:again.example", "did:key:zReenrolled", 200),
+            AttestationGrant::legacy("did:webvh:Qm:expired.example", "did:key:zExpired", 20),
+            AttestationGrant::legacy("did:webvh:Qm:gone.example", "did:key:zGone", 200),
+            AttestationGrant::legacy("did:webvh:Qm:self.example", "did:key:zGrantee", 200),
+        ];
+        ks.insert_raw("acl:did:key:zGrantee", legacy_row(&grantee))
+            .await
+            .unwrap();
+
+        let report = bind_attestation_grant_writers(&ks, 1_000).await.unwrap();
+        assert_eq!(report.entry_ids_assigned, 4);
+        assert_eq!(
+            report.bound,
+            vec![(
+                "did:key:zGrantee".to_string(),
+                "did:webvh:Qm:bound.example".to_string()
+            )]
+        );
+        let unbound: Vec<&str> = report.unbound.iter().map(|u| u.did.as_str()).collect();
+        assert_eq!(
+            unbound,
+            [
+                "did:webvh:Qm:again.example",
+                "did:webvh:Qm:expired.example",
+                "did:webvh:Qm:gone.example",
+                "did:webvh:Qm:self.example",
+            ]
+        );
+
+        let stored_writer = get_acl_entry(&ks, "did:key:zWriter")
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = get_acl_entry(&ks, "did:key:zGrantee")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.entry_id.is_some());
+        let bound = stored
+            .attestation_grant_for("did:webvh:Qm:bound.example")
+            .unwrap();
+        assert_eq!(bound.writer_entry, stored_writer.entry_id);
+        assert!(!bound.writer_unbound);
+        for did in [
+            "did:webvh:Qm:again.example",
+            "did:webvh:Qm:expired.example",
+            "did:webvh:Qm:gone.example",
+            "did:webvh:Qm:self.example",
+        ] {
+            let g = stored.attestation_grant_for(did).unwrap();
+            assert_eq!(g.writer_entry, None, "{did}");
+            assert!(g.writer_unbound, "{did}");
+        }
+
+        // The missing writer's subject enrolled now, before the grant's time
+        // stamp could ever be beaten: a second run still binds nothing.
+        let mut late = sample_entry("did:key:zGone", Role::Admin);
+        late.created_at = 1;
+        store_acl_entry(&ks, &late).await.unwrap();
+        let again = bind_attestation_grant_writers(&ks, 1_000).await.unwrap();
+        assert_eq!(again, GrantWriterMigration::default());
+    }
+
+    /// VTI-ACL-112: a grant made without a writing entry settles as unbound
+    /// at once, so no migration ever binds it; one made by a stored entry names
+    /// that entry.
+    #[test]
+    fn vti_acl_112_a_grant_names_its_writing_entry_or_none() {
+        let writer = sample_entry("did:key:zWriter", Role::Admin);
+        let g = AttestationGrant::written_by_entry("did:webvh:Qm:a.example", &writer);
+        assert_eq!(g.writer_entry, writer.entry_id);
+        assert!(!g.writer_unbound);
+        let offline = AttestationGrant::new("did:webvh:Qm:a.example", "did:key:zCli");
+        assert_eq!(offline.writer_entry, None);
+        assert!(offline.writer_unbound);
+        // A fresh entry never shares an id with another.
+        assert_ne!(
+            sample_entry("did:key:zA", Role::Admin).entry_id,
+            sample_entry("did:key:zA", Role::Admin).entry_id
+        );
     }
 
     fn scoped_entry(did: &str, role: Role, contexts: &[&str]) -> AclEntry {
@@ -3292,6 +5375,182 @@ mod tests {
         let entry: AclEntry = serde_json::from_str(legacy).expect("legacy shape must deserialize");
         assert_eq!(entry.did, "did:key:zLegacy");
         assert!(entry.expires_at.is_none(), "default to permanent");
+    }
+
+    /// VTI-ACL-002: a row written before `claimBy` existed reads with none,
+    /// and the member round-trips under exactly the name `claimBy`.
+    #[test]
+    fn vti_acl_002_claim_by_defaults_to_none_and_round_trips_as_claim_by() {
+        let legacy = r#"{
+            "did": "did:key:zLegacy", "role": "admin", "allowed_contexts": [],
+            "created_at": 1700000000, "created_by": "did:key:zSetup"
+        }"#;
+        let entry: AclEntry = serde_json::from_str(legacy).unwrap();
+        assert!(entry.claim_by.is_none() && !entry.is_unclaimed());
+        let v = serde_json::to_value(&entry).unwrap();
+        assert!(v.get("claimBy").is_none(), "absent stays absent: {v}");
+
+        let entry = entry.with_claim_by(Some(1_800_000_000));
+        let v = serde_json::to_value(&entry).unwrap();
+        assert_eq!(v["claimBy"], 1_800_000_000);
+        assert!(v.get("claim_by").is_none(), "one spelling only: {v}");
+        let back: AclEntry = serde_json::from_value(v).unwrap();
+        assert_eq!(back.claim_by, Some(1_800_000_000));
+    }
+
+    /// VTI-ACL-004, VTI-CLT-014: an unrotated bootstrap entry past `claimBy`
+    /// confers nothing, though its `expiresAt` is later or absent; before the
+    /// deadline it is live, and an entry with no `claimBy` is unaffected.
+    #[test]
+    fn vti_acl_004_an_unrotated_entry_past_claim_by_has_lapsed() {
+        let entry = sample_entry("did:key:zBoot", Role::Admin)
+            .with_claim_by(Some(100))
+            .with_expires_at(Some(10_000));
+        assert!(!entry.is_expired(99), "live before the claim deadline");
+        assert!(entry.is_expired(100), "lapsed at the claim deadline");
+        assert!(entry.is_past_claim_by(100));
+
+        let permanent = sample_entry("did:key:zBoot", Role::Admin).with_claim_by(Some(100));
+        assert!(
+            permanent.is_expired(100),
+            "a permanent bootstrap entry lapses at claimBy too"
+        );
+
+        let rotated = sample_entry("did:key:zLong", Role::Admin).with_expires_at(Some(10_000));
+        assert!(!rotated.is_expired(100), "no claimBy, no lapse");
+        assert!(rotated.is_expired(10_000), "expiresAt still holds");
+    }
+
+    /// A stored row with an unexercised hand-off marker (VTI-ACL-054, withdrawn)
+    /// becomes a bootstrap entry: its own expiry, the hand-off deadline, is
+    /// its `claimBy`, and the expiry the marker allowed its successor is its
+    /// `expiresAt`. A rollover successor's bounds are dropped, and the grants
+    /// it wrote are never honoured again until stated anew. Idempotent.
+    #[tokio::test]
+    async fn vti_clt_014_stored_hand_off_entries_migrate_to_claim_by() {
+        let (store, _dir) = temp_store();
+        let acl = store.keyspace("acl").unwrap();
+        let raw = |v: serde_json::Value| serde_json::to_vec(&v).unwrap();
+        let row = |did: &str, extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "did": did, "role": "admin", "allowed_contexts": ["ctx"],
+                "created_at": 1_700_000_000u64, "created_by": "did:key:zGranter",
+                "entry_id": format!("id-{did}"),
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let bound = |expires: serde_json::Value| {
+            serde_json::json!({ "granted_by": "did:key:zGranter", "granted_at": 1, "bound": {
+                "role": "admin", "allowed_contexts": [], "capabilities": [],
+                "approve_scope": "none", "expires_at": expires } })
+        };
+        // A marked entry whose granter is permanent.
+        acl.insert_raw(
+            "acl:did:key:zMarked",
+            raw(row(
+                "did:key:zMarked",
+                serde_json::json!({"expires_at": 2_000_000_000u64, "handoff": bound(serde_json::Value::Null)}),
+            )),
+        )
+        .await
+        .unwrap();
+        // A marked entry whose granter expires before the deadline.
+        acl.insert_raw(
+            "acl:did:key:zShort",
+            raw(row(
+                "did:key:zShort",
+                serde_json::json!({"expires_at": 2_000_000_000u64, "handoff": bound(serde_json::json!(1_900_000_000u64))}),
+            )),
+        )
+        .await
+        .unwrap();
+        // A rollover successor, and a grantee holding a grant it wrote.
+        acl.insert_raw(
+            "acl:did:key:zSuccessor",
+            raw(row(
+                "did:key:zSuccessor",
+                serde_json::json!({"handoff_bounds": [bound(serde_json::Value::Null)["bound"].clone()]}),
+            )),
+        )
+        .await
+        .unwrap();
+        let mut grantee = AclEntry::new("did:key:zApp", Role::Initiator, "did:key:zSuccessor");
+        let mut grant = AttestationGrant::new("did:webvh:Qm:a.example", "did:key:zSuccessor");
+        grant.writer_entry = Some("id-did:key:zSuccessor".into());
+        grant.writer_unbound = false;
+        grantee.attestation_grants = vec![grant];
+        store_acl_entry(&acl, &grantee).await.unwrap();
+        // An ordinary row, untouched.
+        let plain = AclEntry::new("did:key:zPlain", Role::Admin, "x");
+        store_acl_entry(&acl, &plain).await.unwrap();
+        let plain_bytes = acl.get_raw("acl:did:key:zPlain").await.unwrap();
+
+        let report = migrate_handoff_entries(&acl).await.unwrap();
+
+        let marked = get_acl_entry(&acl, "did:key:zMarked")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            marked.claim_by,
+            Some(2_000_000_000),
+            "deadline becomes claimBy"
+        );
+        assert_eq!(marked.expires_at, None, "the granter's life, permanent");
+        let short = get_acl_entry(&acl, "did:key:zShort")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(short.claim_by, None, "nothing outlives the granter");
+        assert_eq!(short.expires_at, Some(2_000_000_000));
+        for did in ["did:key:zMarked", "did:key:zShort", "did:key:zSuccessor"] {
+            let v: serde_json::Value =
+                serde_json::from_slice(&acl.get_raw(acl_key(did)).await.unwrap().unwrap()).unwrap();
+            assert!(
+                v.get("handoff").is_none() && v.get("handoff_bounds").is_none(),
+                "{v}"
+            );
+        }
+        let app = get_acl_entry(&acl, "did:key:zApp").await.unwrap().unwrap();
+        assert!(app.attestation_grants[0].writer_entry.is_none());
+        assert!(app.attestation_grants[0].writer_unbound);
+        assert_eq!(report.claimed.len(), 2);
+        assert_eq!(
+            report.bounds_dropped,
+            vec!["did:key:zSuccessor".to_string()]
+        );
+        assert_eq!(report.grants_unbound.len(), 1);
+        assert_eq!(
+            acl.get_raw("acl:did:key:zPlain").await.unwrap(),
+            plain_bytes,
+            "a row with no legacy member is not rewritten"
+        );
+
+        let again = migrate_handoff_entries(&acl).await.unwrap();
+        assert_eq!(again, HandOffMigration::default(), "idempotent");
+    }
+
+    /// VTI-ACL-004: `check_acl` refuses an entry past its claim deadline at
+    /// every decision, not only when a session is established.
+    #[tokio::test]
+    async fn vti_acl_004_check_acl_refuses_an_entry_past_claim_by() {
+        let (store, _dir) = temp_store();
+        let acl = store.keyspace("acl").unwrap();
+        let lapsed = sample_entry("did:key:zLapsed", Role::Admin).with_claim_by(Some(1));
+        store_acl_entry(&acl, &lapsed).await.unwrap();
+        assert!(check_acl(&acl, "did:key:zLapsed").await.is_err());
+        assert!(check_acl_entry(&acl, "did:key:zLapsed").await.is_err());
+
+        let pending =
+            sample_entry("did:key:zPending", Role::Admin).with_claim_by(Some(now_epoch() + 3600));
+        store_acl_entry(&acl, &pending).await.unwrap();
+        assert_eq!(
+            check_acl(&acl, "did:key:zPending").await.unwrap(),
+            Role::Admin
+        );
     }
 
     #[test]

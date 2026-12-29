@@ -296,7 +296,7 @@ fn signed_doc(
         "type": type_uri,
         "issuer": did,
         "recipient": ctx.inner.vta_did,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .expect("envelope deserialises");
@@ -416,13 +416,14 @@ async fn vti_trn_047_discovery_0_3_advertises_the_window_the_vta_enforces() {
     // Signed with an `issuedAt` of the caller's choosing.
     let issued_ago = |secs: i64, id: &str| {
         let (did, _vm) = vta_service::test_support::test_admin_did();
-        let issued = chrono::Utc::now() - chrono::TimeDelta::seconds(secs);
+        let issued =
+            affinidi_time::now() - std::time::Duration::from_secs(u64::try_from(secs).unwrap());
         let mut doc: trust_tasks_rs::TrustTask<serde_json::Value> = serde_json::from_value(json!({
             "id": id,
             "type": "https://trusttasks.org/spec/trust-task-discovery/0.3",
             "issuer": did,
             "recipient": ctx.inner.vta_did,
-            "issuedAt": issued.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::stamp_secs(issued),
             "payload": {},
         }))
         .expect("envelope deserialises");
@@ -514,8 +515,8 @@ async fn health_returns_ok_without_auth() {
     assert_eq!(body["status"], "ok");
 }
 
-/// The orchestrator probes answer without auth: `/livez` always, `/readyz`
-/// over a working store. The store-gone case is `vti_common::health`'s.
+/// The orchestrator probes answer without auth over a working store. The
+/// store-gone and poisoned cases are `vti_common::health`'s.
 #[tokio::test]
 async fn livez_and_readyz_answer_without_auth() {
     let (app, _ctx) = TestApp::new().await;
@@ -524,7 +525,10 @@ async fn livez_and_readyz_answer_without_auth() {
     assert_eq!(body, json!({"status": "ok"}));
     let (status, body) = app.request(get("/readyz")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({"status": "ready", "storage": "ok"}));
+    assert_eq!(
+        body,
+        json!({"status": "ready", "storage": "ok", "ownKeys": "ok"})
+    );
 }
 
 /// `GET /health/details` is gone: the report is two Trust Tasks now.
@@ -542,7 +546,7 @@ async fn post_anonymous(app: &TestApp, type_uri: &str, xff: &str) -> (StatusCode
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
         "recipient": app.vta_did,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {},
     });
     let req = Request::builder()
@@ -772,7 +776,7 @@ async fn sign_sample_bootstrap_request() -> vta_sdk::provision_integration::Boot
         &seed_box,
         &client_did,
         [0xAAu8; 16],
-        chrono::Duration::hours(1),
+        std::time::Duration::from_secs(3_600),
         Some("item-18-rest-test".into()),
         ask,
     )
@@ -890,14 +894,14 @@ async fn sign_pascalcase_bootstrap_request() -> Value {
     let mut signer = Secret::generate_ed25519(Some(&vm_id), Some(&seed_box));
     signer.id = vm_id;
 
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let mut doc = json!({
         "@context": [VC_V2_CONTEXT_URL, BOOTSTRAP_CONTEXT_URL],
         "type": ["VerifiablePresentation", "BootstrapRequest"],
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "holder": client_did,
         "nonce": B64URL.encode([0xA1u8; 16]),
-        "validUntil": (now + chrono::Duration::hours(1)).to_rfc3339(),
+        "validUntil": vta_sdk::tt_time::rfc3339_offset(now + std::time::Duration::from_hours(1)).unwrap(),
         "label": "v0.1-pascalcase-rest-test",
         "ask": {
             "type": "TemplateBootstrap",
@@ -1072,6 +1076,49 @@ const TASK_UPDATE: &str = "https://trusttasks.org/spec/vta/webvh/dids/update/1.0
 #[cfg(feature = "webvh")]
 const TASK_ROTATE: &str = "https://trusttasks.org/spec/vta/webvh/dids/rotate-keys/1.0";
 
+/// `vta/webvh/dids/update` declares no code for witnesses, so a request naming
+/// some is the framework's `malformedRequest`, with the reason, and the DID
+/// takes its next update as before.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn webvh_dids_update_refuses_witnesses_and_changes_nothing() {
+    let (app, ctx) = TestApp::new().await;
+    let (_token, _scid, did) = create_test_webvh_did(&app, &ctx, "update-witnesses").await;
+    let witness = vta_service::test_support::did_for_seed(0x51).0;
+    for uri in [
+        TASK_UPDATE,
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5,
+    ] {
+        let (status, body) = webvh_task(
+            &app,
+            &ctx,
+            uri,
+            json!({
+                "did": did,
+                "witnesses": { "threshold": 1, "witnesses": [{ "id": witness }] },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["payload"]["code"], "malformedRequest", "{uri}: {body}");
+        assert!(
+            body["payload"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("aren't supported yet")),
+            "{uri}: {body}"
+        );
+    }
+    let (status, body) =
+        webvh_task(&app, &ctx, TASK_UPDATE, json!({ "did": did, "ttl": 60 })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["payload"]["newVersionId"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("2-")),
+        "the refused updates added no entry: {body}"
+    );
+}
+
 #[cfg(feature = "webvh")]
 #[tokio::test]
 async fn webvh_dids_update_metadata_only_succeeds() {
@@ -1179,6 +1226,7 @@ async fn vti_key_164_update_1_1_removes_and_lists_the_scid_alias() {
     .await;
     assert_eq!(status, StatusCode::OK, "remove: {body}");
     let p = &body["payload"];
+    #[allow(deprecated)] // 1.1 is superseded by 1.2, and still served
     serde_json::from_value::<vti_specs::vta::webvh::dids::update::v1_1::Response>(p.clone())
         .unwrap_or_else(|e| panic!("a valid update/1.1 response: {e}: {p}"));
     assert_eq!(p["scidAlsoKnownAs"], false, "{p}");
@@ -1346,6 +1394,242 @@ async fn vti_key_166_a_presented_did_scid_keeps_its_alias() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["payload"]["scidAlsoKnownAs"], true, "{body}");
+}
+
+// ── vta/webvh/dids/update/1.4: no X-Wing; the sealed-transfer key ──────
+
+#[cfg(feature = "webvh")]
+const TASK_UPDATE_1_4: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4;
+
+/// The document of the entry an update response published.
+#[cfg(feature = "webvh")]
+fn published_state(payload: &Value) -> Value {
+    let entry: Value =
+        serde_json::from_str(payload["newLogEntry"].as_str().expect("newLogEntry")).unwrap();
+    entry["state"].clone()
+}
+
+/// The ids under `keyAgreement`, absolute.
+#[cfg(feature = "webvh")]
+fn key_agreement_ids(doc: &Value) -> Vec<String> {
+    let did = doc["id"].as_str().unwrap();
+    doc["keyAgreement"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let id = e.as_str().or_else(|| e["id"].as_str()).unwrap();
+            if id.starts_with('#') {
+                format!("{did}{id}")
+            } else {
+                id.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Over the Trust Task spine (vta/webvh/dids/update/1.4, keys/_shared/0.4
+/// CONVENTIONS §7): 1.2 and 1.3 are no longer served; `xwingKeyAgreement:
+/// true` is `xwingKeyNotOffered`; 1.4 has no sealing-key member; a supplied
+/// document with an X-Wing key the VTA did not mint is `sealingKeyNotHeld`;
+/// and a published entry reports `xwingKeyAgreement: false`.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn update_1_4_offers_no_xwing_key_and_no_sealing_key() {
+    use vta_sdk::sealed_transfer::xwing_vm::{
+        XWING_KEY_AGREEMENT_TYPE, encode_public_key_multibase,
+    };
+
+    let (app, ctx) = TestApp::new().await;
+    let (_token, _scid, did) = create_test_webvh_did(&app, &ctx, "xwing-spine").await;
+
+    for retired in ["1.2", "1.3"] {
+        let (status, body) = webvh_task(
+            &app,
+            &ctx,
+            &format!("https://trusttasks.org/spec/vta/webvh/dids/update/{retired}"),
+            json!({ "did": did, "xwingKeyAgreement": true }),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK, "{retired} is not served: {body}");
+    }
+
+    let (status, body) = webvh_task(
+        &app,
+        &ctx,
+        TASK_UPDATE_1_4,
+        json!({ "did": did, "xwingKeyAgreement": true }),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["payload"]["code"], "vta/webvh/dids/update:xwingKeyNotOffered",
+        "{body}"
+    );
+
+    let (status, body) = webvh_task(
+        &app,
+        &ctx,
+        TASK_UPDATE_1_4,
+        json!({ "did": did, "mlKem1024SealingKey": true }),
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "1.4 has no sealing-key member: {body}"
+    );
+
+    let (status, body) = webvh_task(
+        &app,
+        &ctx,
+        TASK_UPDATE_1_4,
+        json!({ "did": did, "preRotationCount": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let p = &body["payload"];
+    #[allow(deprecated)] // 1.4, superseded by 1.5, still served
+    serde_json::from_value::<vti_specs::vta::webvh::dids::update::v1_4::Response>(p.clone())
+        .unwrap_or_else(|e| panic!("a valid update/1.4 response: {e}: {p}"));
+    assert_eq!(p["xwingKeyAgreement"], false, "{p}");
+
+    let mut foreign = published_state(p);
+    let (_, pk) = vta_sdk::sealed_transfer::generate_xwing_keypair();
+    let id = format!("{did}#key-xwing");
+    foreign["verificationMethod"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": id,
+            "type": XWING_KEY_AGREEMENT_TYPE,
+            "controller": did,
+            "publicKeyMultibase": encode_public_key_multibase(&pk),
+        }));
+    foreign["keyAgreement"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(id));
+    let (status, body) = webvh_task(
+        &app,
+        &ctx,
+        TASK_UPDATE_1_4,
+        json!({ "did": did, "document": foreign }),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["payload"]["code"], "vta/webvh/dids/update:sealingKeyNotHeld",
+        "{body}"
+    );
+}
+
+// ── vta/webvh/dids/update/1.4: the ML-KEM-1024 key-agreement key ───────
+
+/// Over the Trust Task spine: 1.1 cannot carry the 1.4 members; 1.4 mints the
+/// key into the same DID's log and reports it in a response its schema
+/// accepts; asking again is `noChange`; a supplied document with a key the VTA
+/// does not hold is the declared `mlKemKeyNotHeld`.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn update_1_4_lists_the_ml_kem_1024_key_over_the_spine() {
+    let (app, ctx) = TestApp::new().await;
+    let (_token, _scid, did) = create_test_webvh_did(&app, &ctx, "mlkem-spine").await;
+
+    let (status, body) = webvh_task(
+        &app,
+        &ctx,
+        TASK_UPDATE_1_1,
+        json!({ "did": did, "mlKem1024KeyAgreement": true }),
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "1.1 has no mlKem1024KeyAgreement: {body}"
+    );
+
+    let (status, body) = webvh_task(
+        &app,
+        &ctx,
+        TASK_UPDATE_1_4,
+        json!({ "did": did, "mlKem1024KeyAgreement": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "mint: {body}");
+    let p = &body["payload"];
+    #[allow(deprecated)] // 1.4, superseded by 1.5, still served
+    serde_json::from_value::<vti_specs::vta::webvh::dids::update::v1_4::Response>(p.clone())
+        .unwrap_or_else(|e| panic!("a valid update/1.4 response: {e}: {p}"));
+    assert_eq!(p["did"], did.as_str(), "the same DID: {p}");
+    assert_eq!(p["mlKem1024KeyAgreement"], true, "{p}");
+    assert_eq!(
+        p["mlKem1024VerificationMethod"],
+        format!("{did}#mlkem1024-0"),
+        "{p}"
+    );
+    assert_eq!(p["pqHybridDidcomm"], false, "never added unasked: {p}");
+    assert!(p["newVersionId"].as_str().unwrap().starts_with("2-"), "{p}");
+    let listed = published_state(p);
+    assert_eq!(
+        key_agreement_ids(&listed).last(),
+        Some(&format!("{did}#mlkem1024-0")),
+        "{listed}"
+    );
+
+    let (status, body) = webvh_task(
+        &app,
+        &ctx,
+        TASK_UPDATE_1_4,
+        json!({ "did": did, "mlKem1024KeyAgreement": true }),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["payload"]["code"], "vta/webvh/dids/update:noChange",
+        "{body}"
+    );
+
+    let mut foreign = listed.clone();
+    for vm in foreign["verificationMethod"].as_array_mut().unwrap() {
+        if vm["id"] == format!("{did}#mlkem1024-0") || vm["id"] == "#mlkem1024-0" {
+            let root = vti_common::slip10::ExtendedSigningKey::from_seed(&[5u8; 64]).unwrap();
+            use vta_keys::derivation::Bip32Extension;
+            vm["publicKeyMultibase"] = json!(
+                root.derive_ml_kem_1024("m/26'/2'/5'/5'")
+                    .unwrap()
+                    .get_public_keymultibase()
+                    .unwrap()
+            );
+        }
+    }
+    let (status, body) = webvh_task(
+        &app,
+        &ctx,
+        TASK_UPDATE_1_4,
+        json!({ "did": did, "document": foreign }),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["payload"]["code"], "vta/webvh/dids/update:mlKemKeyNotHeld",
+        "{body}"
+    );
+
+    // The profile needs a DIDComm service to advertise it on: this DID has
+    // none, so `pqHybridDidcomm: true` is the declared refusal.
+    let (status, body) = webvh_task(
+        &app,
+        &ctx,
+        TASK_UPDATE_1_4,
+        json!({ "did": did, "pqHybridDidcomm": true }),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["payload"]["code"], "vta/webvh/dids/update:pqHybridKeyUnavailable",
+        "{body}"
+    );
 }
 
 #[cfg(feature = "webvh")]

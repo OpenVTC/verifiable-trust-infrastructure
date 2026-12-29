@@ -109,7 +109,7 @@ fn projection_ext(entry: &ModuleState) -> Value {
         p["lastError"] = json!(e);
     }
     if let Some(at) = entry.projection.applied_at {
-        p["appliedAt"] = json!(at);
+        p["appliedAt"] = json!(crate::clock::rfc3339(at));
     }
     if entry.projection.attempts > 0 {
         p["attempts"] = json!(entry.projection.attempts);
@@ -183,7 +183,7 @@ async fn handle_list(
         let mut entry = json!({ "manifest": def.manifest, "enabled": enabled });
         if let Some(d) = decision {
             if enabled && let Some(at) = d.enabled_at {
-                entry["enabledAt"] = json!(at);
+                entry["enabledAt"] = json!(crate::clock::rfc3339(at));
             }
             if sees_projection {
                 projections.insert(def.slug().to_string(), projection_ext(d));
@@ -318,7 +318,7 @@ async fn handle_enable(
         "ext": { "org.openvtc": { "projection": projection_ext(&entry) } },
     });
     if let Some(at) = entry.enabled_at {
-        body["enabledAt"] = json!(at);
+        body["enabledAt"] = json!(crate::clock::rfc3339(at));
     }
     respond::<enable::Response>(&doc, body)
 }
@@ -781,7 +781,7 @@ mod tests {
         let entry = &modules::load(&f.vtc.state.community_ks).await.unwrap()["git-trust"];
         assert_eq!(entry.projection.status, ProjectionStatus::Pending);
         assert_eq!(entry.projection.attempts, 1);
-        assert!(entry.projection.next_attempt_at > chrono::Utc::now());
+        assert!(entry.projection.next_attempt_at > std::time::SystemTime::now());
         assert!(entry.enabled);
 
         // Due again, then refused outright.
@@ -817,7 +817,8 @@ mod tests {
     async fn force_due(f: &Fixture) {
         let mut all = modules::load(&f.vtc.state.community_ks).await.unwrap();
         for m in all.values_mut() {
-            m.projection.next_attempt_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+            m.projection.next_attempt_at =
+                std::time::SystemTime::now() - std::time::Duration::from_secs(1);
         }
         let key = String::from_utf8(modules::STATE_STORAGE_KEY.to_vec()).unwrap();
         f.vtc.state.community_ks.insert(key, &all).await.unwrap();

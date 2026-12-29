@@ -26,7 +26,7 @@ conveniences with typed schemas:
 
 | Tool | What it does | Risk class |
 |---|---|---|
-| `vta_list_operations` | The catalog of every Trust Task URI `vta_call` can reach, each with its risk class **and this bridge's policy decision** | read-only |
+| `vta_list_operations` | The catalog of every Trust Task URI `vta_call` can reach, each with its description from the pinned specification, `latest` (the newest version the VTA dispatches — the one to send), its risk class **and this bridge's policy decision**; narrowed by slug globs (`patterns: ["vta/calendar/*"]`) | read-only |
 | `vta_call` | Invoke any operation by URI with a JSON payload | *per operation* |
 | `vta_status` | What this bridge is: identity, transports, policy, counters, recent calls | read-only |
 | `vta_supported_tasks` | Which Trust Tasks the connected VTA actually serves (glob-filterable) | read-only |
@@ -37,6 +37,16 @@ conveniences with typed schemas:
 | `device_heartbeat` | Check in; returns queued operations | mutating |
 | `resolve_did` | Resolve any DID via the shared resolver cache | read-only |
 | `issue_vp` | Build a holder-bound OID4VP `vp_token`, signed locally | sensitive |
+| `hcp_request_access` | Ask the person for access to part of their context (`hcp/grants/request`); returns a grant handle, never the token (§1.2) | mutating |
+| `hcp_access_status` | Where a request stands, by handle; re-asks a held one once `retryAfter` has passed | mutating |
+| `hcp_query` | Query the person's context under a grant, by handle (`hcp/entries/query`) | read-only |
+| `hcp_list_grants` | The grant handles this bridge holds and their state (local) | read-only |
+| `hcp_get_entry` | Read one entry under a grant, by handle (`hcp/entries/get/0.3`) | read-only |
+| `hcp_revise_entry` | Write an entry's next version under a grant (`hcp/entries/revise/0.3`) | mutating |
+| `hcp_withdraw_entry` | Withdraw an entry under a grant (`hcp/entries/withdraw/0.3`) | destructive |
+| `hcp_report_share` | Report an onward share of entries under a grant (`hcp/shares/report/0.1`) | mutating |
+| `hcp_read_grant` | The grant a handle stands for, as the VTA holds it, and its directives (`hcp/grants/read-own/0.1`) | read-only |
+| `hcp_relinquish` | Give up the grant a handle stands for; the handle ends (`hcp/grants/relinquish/0.1`) | destructive |
 
 Three read-only **resources** are published alongside them, so a host can read
 the bridge's own state without spending a tool call:
@@ -51,6 +61,109 @@ Every tool carries MCP **tool annotations** (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`). Hosts render these, and some gate on them. A
 test asserts each annotation agrees with the risk class of the operation the
 tool actually calls, so they cannot quietly drift apart.
+
+### 1.1 The calendar, hosted events and event registration
+
+Every pinned version of the principal's calendar (`vta/calendar/*`), the
+events the principal hosts as a persona (`vta/events/*`) and the PCS engine's
+event registration (`vta/pcs/member/*`) is reachable through `vta_call` — a
+census test fails on one pinned and not routed. What an assistant is asked,
+and where to start:
+
+| Asked | Start with |
+|---|---|
+| "What's on my calendar?" | `vta/calendar/list` (0.3: community events, the events the principal hosts, events a person invited them to, action items) |
+| "Refresh it" / "Remind me" | `vta/calendar/sync`, `vta/calendar/alerts/set` |
+| "Give my calendar app a feed" | `vta/calendar/feeds/create` — **sensitive**: the address it returns once is a bearer capability |
+| "Let Alice's booking page see when I'm busy" | `vta/calendar/busy/share` — **sensitive**: a standing disclosure to a third party |
+| "Host a dinner for my contacts" | `vta/events/create`, `publish`, `invitations/send`, `registrations/list` |
+| "What have I been invited to?" / "Tell Ada I'm coming" | `vta/events/invited/list` (reads what the VTA holds; tells no host), then `vta/events/invited/show` to open one and `vta/events/invited/respond` (`going`, `maybe`, `withdraw`) — both sent to the host **as the invited identifier**, so both are **mutating**; `respond` with `answer: withdraw` is gated as **destructive** |
+| "When can Grace and Alan meet?" | `vta/findtime/create` (2 – 30 times, contacts only, the voters setting fixed), then `vta/findtime/show`, and `vta/findtime/close` with `chosenSlotId` to make a draft of the time chosen — **destructive**: closing withdraws every invitee's notification and takes no further answer |
+| "Has anyone asked me to find a time?" / "Tell Ada Saturday works" | `vta/findtime/invited/list` (reads what the VTA holds; tells no host), then `vta/findtime/invited/show` and `vta/findtime/invited/answer` — both sent to the host **as the invited identifier**, so both are **mutating**; once the principal answers, the agent answers that request no more |
+| "Answer Ada's requests from my calendar" | `vta/findtime/settings/set` (`enabled`, per host) — the VTA then answers each time `yes`, `ifNeedBe` or `no` from the calendar, one word per time |
+| Register anonymously or as a persona at a community | `vta/pcs/member/enrol-request` / `enrol-accept` once per period, then `vta/pcs/member/attest` per document — **sensitive**: it signs as the persona or an anonymous registrant. Send what it returns with `vtc-mcp`'s `vtc_send_signed` |
+| Post to an anonymous event's board | `vta/pcs/member/attest/0.2` (operation `boardPropose`, `boardNote` or `boardWithdraw`, `event` the board's anonymous event, the post naming `boardId`) — **sensitive** — then `vtc_send_signed` (VTI-EVT-253) |
+| An operation `vtc-mcp` refused as the member's own act | `keys/sign-document` over the document `vtc_prepare_document` built (a key of the member's DID, `proofPurpose: "authentication"`), then `vtc_send_signed` |
+
+Cancelling or deleting a hosted event, revoking an invitation or a feed, and
+clearing reminders classify as **destructive**, as do closing and deleting a
+request to find a time. `vta/events/invitee/*` and `vta/findtime/invitee/*` are
+not in the catalog: an invitee's operations reach the *host's* VTA through its
+collection for the host persona (VTI-NTF-087), never a VTA from its own client.
+The invitee's side is `vta/events/invited/*` (VTI-PEV-032 – 036): the client asks
+its own VTA, which sends the invitee operation to the host as the invited
+identifier and keeps the host's reply as a receipt.
+
+### 1.2 The person's context: the HCP tools
+
+The Human Context Protocol (`hcp/*`, the VTA's `hcp` feature,
+`docs/05-design-notes/hcp.md`) lets an agent ask the person for access to part
+of their personal context and query it under the grant they give. Every HCP
+request carries an **access token**, a bearer secret, and HCP 10.5 keeps it out
+of the model's context and out of every tool result. So `vta_call` refuses
+`hcp/*` whatever the flags, and dedicated tools do the work instead. The
+client behind them is the published `vta-hcp-client` crate, which any other
+host (an agent memory plugin, say) uses the same way:
+
+1. `hcp_request_access` with the `hcp/grants/request/0.2` payload (`access`:
+   the categories, actions and purposes asked for; `grantType: persistent` to
+   ask for a grant the person elects to keep). The person decides on their
+   own device, so the answer is usually `pending` with `retryAfterSeconds` and a
+   **grant handle** (`hcp-…`).
+2. `hcp_access_status` with the handle, once `retryAfterSeconds` have passed:
+   the bridge resubmits the same request on the same thread (what the VTA
+   matches on) and answers `pending`, `granted` (the grant's scope and expiry),
+   or `ended` (declined or refused). It never re-asks before `retryAfter`.
+3. `hcp_query` with the handle, the question and a purpose the grant names: the
+   disclosed entries, each with `useUntil`, and the person's directives. Under a
+   persistent grant whose token has under a minute left, the bridge first
+   renews it (`hcp/grants/renew/0.1`, signed by the client's key, no token
+   presented); a refused renewal ends the handle.
+4. The rest of the context plane, each by handle with the task's own payload
+   in `request`, **without** `accessToken` (the bridge adds the grant's, and
+   refuses a request that names one): `hcp_get_entry` (`entryId` or `ref`,
+   `purpose`), `hcp_revise_entry` (`expectedVersion`, `content`, `reason`,
+   `purpose`), `hcp_withdraw_entry` (`reason`, `purpose`), `hcp_report_share`
+   (`recipient`, `refs`, `purpose`, `sharedAt`). `hcp_read_grant` and
+   `hcp_relinquish` take the handle alone; relinquishing ends the handle and
+   forgets its token. Each request is checked against the pinned schema before
+   it is sent. There is no create tool: the VTA admits the agent client only
+   for the tasks a grant carries, and `hcp/entries/create` is not among them.
+
+The token lives only in the bridge process. A grant response is stored without
+it, every reply is scrubbed of it before it is returned, the recorder sees only
+the handle and the request, and the only documents that carry it are the
+`hcp/*` requests the bridge signs and sends to the VTA.
+
+**The HCP client has its own identity.** The agent client is a third party to
+the VTA and holds **no ACL entry** (an entry confers authority, VTI-ACL-001;
+hcp.md §4.3), so it is configured apart from the bridge's own identity, and
+must differ from it:
+
+```bash
+VTA_MCP_HCP_CLIENT_DID=did:key:z6Mk…   # or VTA_MCP_HCP_CLIENT_SECRETS=<bundle>
+VTA_MCP_HCP_CLIENT_KEY=z…
+VTA_MCP_VTA_DID=did:webvh:…            # the person's VTA
+```
+
+**The VTA's DID document chooses the transport.** On first use the client
+resolves the VTA's DID and takes the highest-preference transport both sides
+speak — **TSP, then DIDComm** — matched on the service `type` (`TSPTransport`,
+`DIDCommMessaging`), with the mediator that service names. A VTA that
+advertises neither is `noMatchingProtocol`: the client never falls back to REST,
+where `hcp/*` is refused. Either way it opens **one** session with the mediator
+(which permits one websocket per DID) and TSP rides that session's socket.
+`--mediator-did`, when set, is only checked against what the VTA advertises.
+
+It works in degraded mode too: it does not use the bridge's VTA session. When
+the person revokes a grant, the VTA pushes a signed `hcp/grants/revoked` over
+whichever transport it chooses for the client; the bridge reads both, checks
+the notice came from the VTA, forgets the grant's token and acknowledges it, and
+the handle reads `ended`.
+
+The policy flags apply as to any tool: `--deny 'hcp/*'` turns them off,
+`--read-only` permits `hcp_query` but not a new request, and `--allow` must name
+`hcp/*` when it is set. Only `vta_call` is refused the family outright.
 
 ---
 
@@ -160,10 +273,14 @@ identity. That warning is the whole of §2.3's first bullet, said out loud.
 
 ### 2.5 Key material on the command line
 
-`--agent-key`, `--holder-key` and an inline `--agent-secrets` JSON blob are all
-readable by any process on the machine via `ps` / `/proc/<pid>/cmdline`. The
-flags stay supported, and the bridge warns when it sees one. Prefer the matching
-`VTA_MCP_*` environment variable, or a **file path** for `--agent-secrets`.
+`--agent-key`, `--holder-key`, `--hcp-client-key` and an inline JSON blob for
+`--agent-secrets` / `--hcp-client-secrets` would be readable by any account on
+the machine via `ps` / `/proc/<pid>/cmdline`. The bridge **refuses to start**
+when it sees one on the command line, and the error names the replacement: the
+matching `VTA_MCP_*` environment variable (an MCP host's `"env"` block), or a
+**file path** (owner-only, `0600`) for the secrets bundles. The flags remain
+the names of those settings; only the command-line form of the value is
+refused (SEC-4254).
 
 ---
 

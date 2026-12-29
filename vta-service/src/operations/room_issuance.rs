@@ -44,15 +44,12 @@
 //! the one the document names — and where they have come apart, the credential minted here
 //! simply fails to verify. Loudly, and at first use.
 
-use std::sync::Arc;
-
 use affinidi_data_integrity::DataIntegrityProof;
 use affinidi_data_integrity::signer::Signer;
 use affinidi_secrets_resolver::secrets::KeyType;
 use vta_sdk::protocols::key_management::sign::{SignAlgorithm, SigningDomain};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
-use vti_secrets::SeedStore;
 
 use crate::auth::AuthClaims;
 
@@ -68,11 +65,68 @@ pub struct SigningContext<'a> {
     pub internal_ks: &'a KeyspaceHandle,
     pub contexts_ks: &'a KeyspaceHandle,
     pub acl_ks: &'a KeyspaceHandle,
-    pub seed_store: &'a Arc<dyn SeedStore>,
+    pub engine: &'a crate::keys::engine::KeyEngine,
     /// Where the oracle's `keys.sign` row goes. Travels with the rest for the
     /// same reason: a signer assembled without it would sign unrecorded.
     pub audit: &'a vta_audit::SharedAuditSink,
     pub auth: &'a AuthClaims,
+}
+
+/// The stores the gated oracle reads, without the caller: what a deps struct keeps so it can
+/// make a [`SigningContext`] for whoever it acts for.
+pub struct SigningStores<'a> {
+    keys_ks: &'a KeyspaceHandle,
+    imported_ks: &'a KeyspaceHandle,
+    internal_ks: &'a KeyspaceHandle,
+    contexts_ks: &'a KeyspaceHandle,
+    acl_ks: &'a KeyspaceHandle,
+    engine: &'a crate::keys::engine::KeyEngine,
+    audit: &'a vta_audit::SharedAuditSink,
+}
+
+impl<'a> SigningStores<'a> {
+    /// The oracle's stores from the running service. The one place they are read off
+    /// `AppState`, so a holder keeps these and nothing else.
+    pub fn of(state: &'a crate::server::AppState) -> Self {
+        Self {
+            keys_ks: &state.keys_ks,
+            imported_ks: &state.imported_ks,
+            internal_ks: &state.internal_ks,
+            contexts_ks: &state.contexts_ks,
+            acl_ks: &state.acl_ks,
+            engine: &state.key_engine,
+            audit: &state.audit_sink,
+        }
+    }
+
+    /// A signing context over these stores, gated for `auth`.
+    pub fn for_caller<'b>(&self, auth: &'b AuthClaims) -> SigningContext<'b>
+    where
+        'a: 'b,
+    {
+        SigningContext {
+            keys_ks: self.keys_ks,
+            imported_ks: self.imported_ks,
+            internal_ks: self.internal_ks,
+            contexts_ks: self.contexts_ks,
+            acl_ks: self.acl_ks,
+            engine: self.engine,
+            audit: self.audit,
+            auth,
+        }
+    }
+}
+
+impl<'a> SigningContext<'a> {
+    /// The oracle's stores from the running service, for `auth`.
+    pub fn of(state: &'a crate::server::AppState, auth: &'a AuthClaims) -> Self {
+        SigningStores::of(state).for_caller(auth)
+    }
+
+    /// The same context again, for a holder that keeps one and hands it to a signer.
+    pub fn reborrow(&self) -> SigningContext<'a> {
+        SigningContext { ..*self }
+    }
 }
 
 /// Signs with a room's key, through the gated oracle, without ever holding it.
@@ -95,6 +149,22 @@ impl<'a> RoomKeySigner<'a> {
             ctx,
             key_id: key_id.into(),
             verification_method: format!("{room_did}#key-1"),
+        }
+    }
+
+    /// The same signer naming `verification_method` — a method under the room's DID that
+    /// the caller has matched, by key material, against the room's own document — rather
+    /// than the template's `#key-1`. Whatever a host verifies against the room's document
+    /// must name the method that document lists for the key, whatever it is called.
+    pub fn with_method(
+        ctx: SigningContext<'a>,
+        key_id: impl Into<String>,
+        verification_method: impl Into<String>,
+    ) -> Self {
+        Self {
+            ctx,
+            key_id: key_id.into(),
+            verification_method: verification_method.into(),
         }
     }
 }
@@ -125,7 +195,7 @@ impl Signer for RoomKeySigner<'_> {
             self.ctx.internal_ks,
             self.ctx.contexts_ks,
             self.ctx.acl_ks,
-            self.ctx.seed_store,
+            self.ctx.engine,
             self.ctx.audit,
             self.ctx.auth,
             &self.key_id,
@@ -200,7 +270,27 @@ impl Signer for VtaKeySigner<'_> {
     }
 }
 
+/// Whether the key oracle refused the key — it holds none by that id, the
+/// caller may not name it, its policy forbids it, or it is not one that signs —
+/// rather than failing to sign with it.
+fn key_refused(e: &affinidi_data_integrity::DataIntegrityError) -> bool {
+    let mut source = std::error::Error::source(e);
+    while let Some(inner) = source {
+        if let Some(e) = inner.downcast_ref::<AppError>() {
+            return matches!(
+                e,
+                AppError::NotFound(_) | AppError::Forbidden(_) | AppError::Validation(_)
+            );
+        }
+        source = inner.source();
+    }
+    false
+}
+
 /// Sign `credential` as the room, returning it serialised with its proof attached.
+///
+/// A key the oracle will not sign with is [`AppError::Forbidden`], whatever the
+/// cause; anything else that stops a signature is [`AppError::Internal`].
 pub async fn sign_as_room(
     ctx: SigningContext<'_>,
     key_id: &str,
@@ -216,18 +306,21 @@ pub async fn sign_as_room(
     )
     .await
     .map_err(|e| {
-        // Surface the cause, not just "signing failed". Every refusal worth acting on is
-        // in the source chain — an unknown key, a context the caller may not reach, a
-        // policy that forbids this key, a daily quota spent — and `DataIntegrityError`
-        // renders only its own outer message. An operator told "signing failed" learns
-        // nothing about which of those it was.
-        let mut cause = String::new();
-        let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&e);
-        while let Some(inner) = src {
-            cause = format!("{cause}: {inner}");
-            src = inner.source();
+        // Every refusal worth acting on is in the source chain — an unknown key, a
+        // context the caller may not reach, a policy that forbids this key, a daily
+        // quota spent — and `DataIntegrityError` renders only its own outer message.
+        // The whole chain goes to the operator's log under a correlation id the
+        // caller is given; it names key ids, contexts and policy state, so it does
+        // not go on the wire (VTI-B176).
+        let opaque = vti_common::error::internal_with_correlation(
+            &format!("sign as room `{room_did}` failed"),
+            vti_common::error::error_chain(&e),
+        );
+        match opaque {
+            // The oracle refused the key, which is the caller's to put right.
+            AppError::Internal(message) if key_refused(&e) => AppError::Forbidden(message),
+            other => other,
         }
-        AppError::Internal(format!("sign as room `{room_did}`: {e}{cause}"))
     })?;
     credential.credential_mut().proof = Some(proof);
 
@@ -240,7 +333,7 @@ pub async fn sign_as_room(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use vti_secrets::SeedStore;
 
     /// The property the whole module exists for: a credential signed through the oracle
     /// verifies as the room's, with the secret never leaving the key store.
@@ -254,13 +347,14 @@ mod tests {
         let seed: std::sync::Arc<dyn SeedStore> =
             std::sync::Arc::new(crate::test_support::TestSeedStore(vec![7u8; 32]));
         let auth = crate::test_support::super_admin_claims();
+        let engine = crate::keys::engine::KeyEngine::new(seed.clone());
         let ctx = || SigningContext {
             keys_ks: &ts.keys_ks,
             imported_ks: &ts.imported_ks,
             internal_ks: &ts.internal_ks,
             contexts_ks: &ts.contexts_ks,
             acl_ks: &ts.acl_ks,
-            seed_store: &seed,
+            engine: &engine,
             audit: &ts.audit,
             auth: &auth,
         };
@@ -275,11 +369,12 @@ mod tests {
             &ts.keys_ks,
             &ts.internal_ks,
             &ts.contexts_ks,
-            &seed,
+            &crate::keys::engine::KeyEngine::new(seed.clone()),
             &ts.audit,
             &ts.acl_ks,
             &auth,
             crate::operations::keys::CreateKeyParams {
+                owner_handle: None,
                 key_type: vta_keys::KeyType::Ed25519,
                 internal: true,
                 derivation_path: None,
@@ -304,7 +399,7 @@ mod tests {
             room_did.clone(),
             dtg_credentials::IssuerScope::Public,
             "did:key:zInvitee".into(),
-            Utc::now(),
+            crate::clock::now(),
             None,
         )
         .with_id("urn:uuid:11111111-1111-4111-8111-111111111111");
@@ -339,13 +434,14 @@ mod tests {
         let seed: std::sync::Arc<dyn SeedStore> =
             std::sync::Arc::new(crate::test_support::TestSeedStore(vec![7u8; 32]));
         let auth = crate::test_support::super_admin_claims();
+        let engine = crate::keys::engine::KeyEngine::new(seed.clone());
         let ctx = || SigningContext {
             keys_ks: &ts.keys_ks,
             imported_ks: &ts.imported_ks,
             internal_ks: &ts.internal_ks,
             contexts_ks: &ts.contexts_ks,
             acl_ks: &ts.acl_ks,
-            seed_store: &seed,
+            engine: &engine,
             audit: &ts.audit,
             auth: &auth,
         };
@@ -358,16 +454,20 @@ mod tests {
                 "did:key:zRoom".into(),
                 dtg_credentials::IssuerScope::Public,
                 "did:key:zInvitee".into(),
-                Utc::now(),
+                crate::clock::now(),
                 None,
             ),
         )
         .await
         .expect_err("an unknown key must not sign");
 
-        assert!(
-            format!("{err}").contains("not found"),
-            "expected the oracle's own refusal, got: {err}"
-        );
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+
+        // Refused, and the oracle's own refusal (which names the key and the
+        // store's verdict) is in the log under the correlation id the caller
+        // is given — not in the error the caller reads (VTI-B176).
+        let message = err.to_string();
+        assert!(message.contains("correlation id urn:uuid:"), "{message}");
+        assert!(!message.contains("a-key-that-does-not-exist"), "{message}");
     }
 }

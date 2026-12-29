@@ -16,7 +16,6 @@
 //! mint if what it derives is not what was published: a community whose signer changed under it
 //! would otherwise hand out credentials nobody can verify.
 
-use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vti_common::error::AppError;
@@ -141,8 +140,8 @@ async fn settle(
 
 /// `YYYY-MM` for today, which is the period a community starting now wants.
 fn this_month() -> String {
-    let now = Utc::now().date_naive();
-    format!("{:04}-{:02}", now.year(), now.month())
+    let (year, month, _) = vti_rooms::clock::Day::today().ymd();
+    format!("{year:04}-{month:02}")
 }
 
 /// Turn on hidden-vetter admission for one criterion.
@@ -232,7 +231,7 @@ pub(crate) async fn publish_hidden_vetting_core(
         .hidden_vetting
         .as_ref()
         .and_then(|v| serde_json::from_value::<HiddenVettingConfig>(v.clone()).ok())
-        && (stored.hvk != config.hvk || stored.tvk != config.tvk)
+        && !crate::vetting::pcs_issue::same_keys(&stored, &config)
     {
         return Err(Halted::declared(
             HIDDEN_PUBLISH_ERR_SIGNER_CHANGED,
@@ -538,7 +537,7 @@ pub(crate) async fn show_hidden_vetting_core(
             .map(|p| format!("vetter/{p}"))
             .collect();
         let enrolled = crate::vetting::pcs_issue::enrolled_counts(state, &labels).await?;
-        let today = Utc::now().date_naive();
+        let today = vti_rooms::clock::Day::today();
         let mut status = Vec::with_capacity(config.events.len());
         for event in &config.events {
             let size = crate::vetting::pcs_event::group_size(state, &event.event_id).await?;

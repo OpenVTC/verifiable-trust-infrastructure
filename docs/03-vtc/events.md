@@ -89,7 +89,29 @@ guests and answers); *Invitations* (who is invited and how they answered, revoke
 invitation, invite a member,
 make and revoke links — the link is shown once, when made — and post announcements); *Hosts*
 (appoint, remove). The editor also sets the invite mode, whether members may invite, and partner
-communities. Signed with the console key only.
+communities. A meeting has a *Meeting* tab (chair and secretary appointed by member search,
+the agenda with timeboxes and done marks, the quorum rule before the meeting starts and the
+quorum as counted, motions opened as a yes / no / abstain election in a trusted ballot box and
+linked to the election, minutes recorded and approved, action items added and their status
+changed); every event but a booking has *Attachments* (a room — or, on a hidden roster, an
+opt-in room with the text entering discloses — a board, an election, a material) and a
+*Public page* card (on or off; it says when an event cannot be public). *Polls* makes a
+scheduling poll in a calendar, reads its counts (and who answered, where the poll lets its
+runners see), copies the portal link, and closes it into a draft at the chosen time — there is
+no listing task, so the console remembers the polls this browser made. *My booking pages* keeps
+the operator's own pages: weekly windows in their zone, meeting types with length, notice, a
+day's cap and, per tier, approval, partner communities, relationships and a limit per booker;
+the guest link and when the operator's agent last supplied busy time; the bookings on a page,
+cancelled from there and decided from the booking event's *Registrations*. Every event but a
+booking or a series has *Programme*: sessions as minutes after the event's start and a length,
+kept within the event, with a track, a place, optional seats and a resource booking held for
+the event; speakers asked by identifier and shown as asked or accepted; a session's seats as a
+count, and their holders on a visible roster only. Every event but a booking has *Feedback*:
+make a form (a title, rating, text, choice and yes/no questions, its mode fixed once made or
+left to the community), see its state, close it, and read its results exactly as the community
+answers them — under `hostsOnly` and `anonymous` only once it closes. *Speaking* lists the
+requests to speak made to the identifier the console signs as, accepted under a name on the
+programme or declined (stepping down once accepted). Signed with the console key only.
 
 **The member portal** (`#/events`, a home tile and attention lines for registrations waiting on
 the hosts or a place, and the next event within a week): *Upcoming*, *Mine* and *Month*, with
@@ -99,7 +121,22 @@ answers, the code of conduct), change or withdraw, where it happens once going (
 be released), who else is going on a visible roster only, *Add to calendar* (an `.ics` file
 built in the browser from what the community answered — no route), the hosts' announcements,
 *Don't invite me to this*, and *Report this event*. `#/events/join/<code>` redeems an invitation
-link and offers the event.
+link and offers the event. A meeting shows its chair and secretary, agenda, quorum, motions
+(each linking to its election) and minutes, read only; what the hosts attached is listed, and
+a registrant going by membership on a hidden roster enters or leaves an opt-in room after
+reading what it discloses (a persona's registration enters from the wallet — the portal signs
+only as the membership). *Action items* lists the member's own items across meetings and
+changes their status. `#/events/polls/<pollId>` answers a poll, a new answer replacing the
+last. `#/book` lists the pages the member may book and their own bookings (reschedule to an
+open slot, cancel); `#/book/<pageId>` shows a page's meeting types and open slots over the next
+two weeks and books one, with the type's questions, read by the host only. A guest without a
+membership books from the link with their own agent, not the portal.
+An event with sessions shows its programme — times, tracks, places and accepted speakers only —
+and a registrant going by membership reserves or releases a seat; on an anonymous event, or for
+a persona's registration, the seat is reserved from the wallet. A speaker answers a request to
+speak in the console or their wallet, never here. An event's feedback form is answered here
+when it is `identified` or `hostsOnly` (changed or withdrawn while open); an `anonymous` form
+is answered from the wallet.
 Signed with the portal key the member delegated `vtc/events` to.
 
 ## Invitations
@@ -137,12 +174,22 @@ Every invitation is delivered as an `event` **notification** to the member's DID
 The community originates the `event` kind (VTI-NTF-064 – 067), as it does `election`: the
 notice row is written first, and the events sweeper is its only sender, through the durable
 member push (`notifications::push_signed`). A notification names the community, the event id,
-`vtc/events/show/0.4`, the audience (one member's DID, or a partner community's DID) and the
+`vtc/events/show/0.5`, the audience (one member's DID, or a partner community's DID) and the
 event's period — never its title, place, text or an announcement. A change of time or place
 (the event's `sequence`) sends a new revision; cancelling, an invitation revoked, or the member
 leaving the audience sends a withdrawal. Before each offering revision the sweeper re-checks
 that the invitee is still an active member who may see the event. Membership, directory and
 group changes kick the sweeper.
+
+**In the member portal.** The notifications the member's agent holds of the events programme's
+kinds — `event`, `bookingHost`, `schedulingPoll`, `eventFeedback`, `eventSpeaker` — reach the
+portal only through the member's wallet (`window.vtaWallet.notifications`), and only as their
+reference: a kind and an identifier. The home page lists the standing ones under *Needs your
+attention*; the Events page's *Invitations* tab shows those the community's own invitation list
+does not already carry, with polls, feedback forms (`#/events/feedback/<formId>`, read by
+`feedback/show` once opened) and requests to speak. A request to speak is accepted or declined
+in the wallet's own window, which signs as the member, or in the console — never with the
+portal's key (VTI-EVT-305). Without a wallet that passes them on, nothing of this is shown.
 
 ## Announcements
 
@@ -219,9 +266,28 @@ An event may issue **tickets** (`tickets: true`, VTI-EVT-170 – 174): a W3C cre
 where it has one and by the community otherwise, with a slot in the community's revocation
 list. The events sweeper issues them, and revokes a ticket when its registrant withdraws, is
 removed or the event is cancelled; `tickets/show` answers the registrant their own ticket,
-issuing it at once if it is owed. The portal shows it and saves it for the member's wallet. A
-ticket is the registrant's to present elsewhere: this community does not check tickets at its
-own door, where the check-in above stands in for it.
+issuing it at once if it is owed. The portal shows it and saves it for the member's wallet.
+
+### The ticket door
+
+Door staff may check tickets with the community's OpenID4VP verifier (VTI-EVT-173):
+`checkin/ticket-session/start` opens a **door session** for the event (on a series, for one
+occurrence, named as a door challenge names it) and answers a `walletUri` for the door to show
+as a QR code; the registrant's wallet fetches the signed request, which asks for the event's
+ticket with a nonce made for that session alone, and presents it to `response_uri`; the door
+reads the outcome with `checkin/ticket-session/status` — `pending`, `admitted` with the
+check-in it recorded (method `ticket`, counted as a check-in over a challenge is), `refused`
+with the first reason that applied, or `expired`. The reasons, in the order they are checked:
+`ticketInvalid` (the presentation or the ticket does not verify, its holder is not its
+subject, or neither the community nor the event's identity issued it), `wrongEvent` (another
+event, or on a series registered by occurrence another occurrence), `ticketRevoked` (its slot
+in the community's list is set, or the event was cancelled), `notGoing`, and `ticketUsed`.
+A **used-ticket record** in `events` (`tkused:<event>:<occurrence>:<sha256 of the ticket id>`),
+written under the lock every check-in takes, makes a ticket admit once — once per occurrence
+for a ticket to a series registered as a whole. A session needs an installed verifier identity
+and an `https` `public_url` (`verifierNotConfigured` otherwise); it is answered once, kept in
+`oid4vp_sessions` like a join's wallet session, and nothing of the presentation is kept beyond
+the outcome.
 
 ## Attendance
 
@@ -353,6 +419,11 @@ badge is offered for it. Refused `identifiedRequired` on an identified event and
 not run anonymous registration); otherwise held to every rule of `registrations/register`.
 `personas/withdraw` needs no attestation.
 
+The persona reads its own registrations with `vtc/events/mine/list/0.3` signed as itself
+(VTI-EVT-233) — the member's agent does so to keep the event in their calendar, apart from the
+member's own read (VTI-CAL-011, 015). It is answered its persona registrations alone and nothing
+of the member; a signer holding none is refused as any stranger is.
+
 ### The member's side
 
 The member's VTA holds the key and makes the documents (`vta/pcs/member/*`,
@@ -360,6 +431,292 @@ The member's VTA holds the key and makes the documents (`vta/pcs/member/*`,
 carries them, from a connection that does not name the member, after a pause. The portal shows
 an anonymous event and the persona choice but registers for neither: its key is one the
 community knows.
+
+## Attachments and event boards
+
+An event's hosts attach things to it with `vtc/events/attachments/{add,remove,list}/0.1`
+(VTI-EVT-240 – 245):
+
+- **A room** (`room`) — a community room bound to the event's roster, exactly as a group's
+  room binding binds one: each registrant who is `going` (and, with `admits: goingAndMaybe`,
+  `maybe`) is offered admission, accepts with their own key package, and the attachment is
+  recorded as a source of the admission. A withdrawal or removal owes the removal of an
+  admission nothing else covers; not checking in never does. Only on a `visible` roster
+  (`rosterNotVisible`), and the signer must also hold `vtc.rooms.manage` for a room the
+  community owns (`roomNotManaged`). The binding stands for `[events] room_retention_days`
+  after the event ends, then goes as a detached one does.
+- **An opt-in room** (`optInRoom`) — on a `hidden` roster only (`optInNotAllowed`), with a
+  disclosure that those in it see each other. The community admits nobody to it of its own
+  accord (VTI-EVT-244): a registrant who is `going` enters by their own signed request,
+  `vtc/events/attachments/enter/0.1`, signing as the identifier they registered by — the one
+  they are a member by (their own key, or the portal's for their live session) or a persona's
+  (VTI-EVT-230) — and naming the SHA-256 digest of the disclosure they were shown
+  (`disclosureChanged` when it is not the room's current one; `notGoing` without a registration
+  going by that identifier; `notOptIn` for any other attachment). The entry is recorded as the
+  source of an admission the room bindings' reconciler offers to that identifier, accepted with
+  `vtc/rooms/offers/accept` as any offer is — a persona whose entry stands lists and accepts its
+  own offer as the member it is a persona of (VTI-EVT-246). A registrant leaves with
+  `attachments/leave/0.1`, which leaves their registration as it is. The entry ends — and the
+  removal of its admission is owed where nothing else admits them — on leaving, on the
+  registration being withdrawn or removed or ceasing to be `going`, and on the room being
+  detached; once ended it is gone for good, so registering again does not readmit anyone who
+  did not ask again. Nobody is told who entered — not the hosts, not `attachments/list` — beyond
+  what the room shows its members; the entry is audited by attachment only.
+- **A board** (`board`) whose audience is the event (`boardAudienceMismatch` otherwise).
+- **An election** (`election`) — a link; its roll, secrecy and result are its own.
+- **A material** (`material`) — a name and an `https` address, answered by `attachments/list`
+  only to the hosts and registrants going, as access details are (VTI-EVT-243). On a hidden
+  roster this is how slides and files reach attendees.
+
+`maybe` is admitted only on a `visible` roster (`maybeNotAdmitted`); the same room, board or
+election is attached once (`alreadyAttached`).
+
+**A board whose audience is an event** (`vtc/boards/{create,update,show,list}/0.2`, audience
+`{ "kind": "event", "eventId": … }`, VTI-EVT-250) is seen and used by the event's registrants
+who are `going` and its hosts, as the records stand at each read; a board facilitator always
+sees it. Under 0.1 such a board does not exist (0.1 cannot state its audience); the idea and
+note tasks serve it at 0.1. An idea's election is enfranchised by roll rule `listed`, naming the
+registrants going when the idea is accepted. On a `hidden` roster ideas and notes are shown
+without their authors to everyone but the event's hosts and the author; on an `anonymous` one to
+nobody, the hosts included (VTI-EVT-251).
+
+**Posting to an anonymous event's board** (`vtc/boards/anonymous/{propose,note,withdraw}/0.1`,
+VTI-EVT-252; built with `vetting-pcs`, served under `[events] anonymous`) takes the board's
+ordinary tasks' place there, which refuse every post on such a board. Each document is signed by
+a key made for it alone — never one the community knows, never the portal's — and carries a
+fresh attestation to the event's identity, bound to the document as anonymous registration's is
+(`attestationInvalid`, `attestationReplayed`), whose tag a registration `going` must hold
+(`notGoing`). The post is kept with its tag in place of a directory entry: the tag holds one
+registration to the board's `maxIdeasPerMember` (`limitReached`) and its note rate
+(`rateLimited`), and only a fresh attestation carrying the same tag withdraws the post
+(`notAuthor`) — even after the registration is withdrawn. The tag is never shown, nor which posts
+share one: every reader, the hosts and facilitators included, sees the author as `{}`. A proposer
+changes such an idea by withdrawing it and proposing another. Each post is audited by post
+(`anonymousIdeaProposed`, `anonymousNoteAdded`, `anonymousIdeaWithdrawn`,
+`anonymousNoteWithdrawn`), never by tag or member. A board whose event is not anonymous answers
+`notAnonymous`; one whose audience is no event, `notFound`.
+
+## Meetings
+
+A **meeting** is an event of kind `meeting` with governance attached
+(`vtc/events/meeting/*/0.1`, VTI-EVT-255 – 268). Every meeting task refuses an event of any
+other kind (`notAMeeting`), and nothing a meeting records confers authority.
+
+- **Agenda** (`meeting/agenda/update`) — the ordered list of items, each with an optional
+  owner (an active member), a time box and links (a board idea, an election, a record in the
+  meeting's room, an `https` page). The update replaces the whole agenda: an item naming its
+  `itemId` keeps its identity, one without gets a new one (`agendaInvalid` for an identifier the
+  agenda does not hold, one named twice, or an owner who is not an active member). Changed by
+  the chair, the secretary or the hosts, never once the meeting is cancelled.
+- **Chair and secretary** (`meeting/roles/{appoint,remove}`) — each appointed by a host from the
+  active members as a grant on the holder's own access-control entry: `vtc.events.chair` or
+  `vtc.events.secretary` qualified `event:<id>`, naming the host, reviewed when that host departs
+  or stops hosting, as a host's appointment is. One holder each (`roleHeld`); a holder may end
+  their own. The roles are read from the appointment alone — an administrator chairs no meeting
+  they were not appointed to — and the chair and secretary see the meeting they run even where
+  its audience does not admit them.
+- **Quorum** (`meeting/quorum/{set,show}`) — a count, or a percentage rounded up, of the
+  registrants going or of the active members holding a role; set by a host before the meeting
+  starts (`meetingStarted`). Where it stands is read from the **roll call, which is the
+  meeting's check-ins** — nothing else is kept — and shown, as counts only, to its hosts and its
+  registrants going. A rule over a role counts only members registered by their membership:
+  never a persona, a guest, a partner's member or an anonymous registration.
+- **Motions** (`meeting/motions/open`) — the chair or a host, holding `vtc.elections.manage`
+  (the registrar's own authority over a stated template), opens a motion while the meeting runs
+  and quorum is met. The motion's election goes through the community's registrar with every
+  check it makes: roll rule `listed` naming the members present at opening, voting open now
+  and closing by the meeting's end, `binding: false`. The motion is recorded naming its
+  election before the election is created, and carries none of its state; a later check-in is
+  not added to its roll. Without the `voting` feature no motion can be opened
+  (`templateInvalid`).
+- **Minutes** (`meeting/minutes/{record,approve}`) — recorded by the secretary or the chair: a
+  record in the meeting's room where it has one (the community holds no room key and writes
+  nothing there), the text otherwise; approved only by the chair, after which they never change.
+  The audit names the minutes by reference, never their text.
+- **Action items** (`meeting/actions/{add,update,list}`) — a title, an assignee (an active
+  member), an optional due date and links, recorded by the chair, the secretary or a host. The
+  assignee changes only the status (and may do so through the portal); the others change
+  anything. A meeting's items are shown to those who run it and, on a `visible` roster, to its
+  registrants going; anyone else sees only their own. `assignedToMe` answers a member's own
+  items across every meeting, for their agent's calendar.
+
+## Scheduling polls
+
+A **poll** finds a time (`vtc/events/polls/{create,close}/0.1`, `polls/{show,answer}/0.2`,
+VTI-EVT-270 – 276): two to thirty candidate times put to an audience, each answered `yes`,
+`ifNeedBe` or `no`. It confers nothing.
+
+- **Opening** (`polls/create`) — by whoever runs the calendar, never through the portal. The
+  audience is checked as an event's is (absent: as an event in that calendar would be for);
+  the candidate times as an event's `when` is (`slotsInvalid` for one malformed, in a zone the
+  community does not know, or named twice); an archived calendar takes none
+  (`calendarArchived`).
+- **Who sees who answered what** is the poll's `voters` setting, fixed when it is opened:
+  `visible` — everyone who may see the poll; `hostsOnly` — its creator and those who run its
+  calendar; `hidden` — nobody, its creator included. Every reader sees the counts, and a member
+  their own answers, whatever the setting.
+- **Seeing and answering** (`polls/show`, `polls/answer`) — a poll is seen by its creator, by
+  those who run its calendar and by the members its audience admits, and answered only by those
+  members (through the portal too). An answer replaces the member's earlier ones. A closed poll,
+  or one past `closesAt`, takes none (`pollClosed`); an answer for a time the poll does not hold
+  is `slotUnknown`.
+- **Find-a-time: answered by the member's agent** (VTI-EVT-274 – 276) — when a poll opens, the
+  community records a `schedulingPoll` notification for each member its audience admits and
+  sends it on the durable member push (`community_events::poll_notices`, the one sender, run by
+  the events sweeper); it carries only the community, the poll's identifier and
+  `vtc/events/polls/show/0.2`, and is withdrawn when the poll closes or the member leaves its
+  audience. A member's VTA, where the member chose, answers from the member's calendar with
+  `answeredBy: agent` (`docs/02-vta/calendar.md`). Who gave a member's answers is held beside
+  them and told only to that member (`answeredBy` in the answer's response, `myAnswersBy` in
+  `polls/show`); counts and `voters` treat both alike. The agent's answer replaces only the
+  agent's earlier answers, and once the member answers themselves the agent is refused for good
+  (`memberAnswered`).
+- **Closing** (`polls/close`) — by its creator or whoever runs its calendar. It may name the
+  time chosen, and with `createEvent` make a **draft** of the poll's kind, in its calendar, at
+  that time, with the poll's audience — exactly as `vtc/events/create` makes one, with every
+  check it makes (a refusal there fails the close, in words). The closer becomes its first host.
+- **Retention** — a closed poll's answers are deleted on the same schedule as registration
+  answers (`answers_retention_days` after it closed); its counts stay, and nobody is named any
+  more.
+
+## Sessions, speakers and seats
+
+An event may be a **programme**: a keynote, two tracks of talks, a workshop that needs a seat,
+all on one day (`vtc/events/sessions/*`, `vtc/events/speakers/*`,
+`vtc/events/sessions/seats/*`, VTI-EVT-300 – 312). Each is a **session** of the one event:
+registration, tickets, check-in and attendance stay the event's, and attendance counts the
+event once however many sessions a registrant went to.
+
+- **Keeping the programme** (`sessions/{create,update,remove}`) — the event's hosts only, never
+  through the portal. A session is held as minutes after the event's start and a duration
+  (5 minutes to a day), so it **moves with its event**; it must lie wholly within it
+  (`outsideEvent`), and `vtc/events/update` refuses a `when` that would leave one running past
+  the end (`sessionOutsideEvent`) or making an event with sessions a series
+  (`recurrenceInvalid`). A series takes none (`seriesUnsupported`); an event holds at most 200
+  (`tooManySessions`). A session may name an accepted booking of a resource held for its event
+  as its room (`resourceBookingUnknown`), never two scheduled sessions overlapping in one
+  booking (`roomTaken`) nor more seats than the room (`capacityExceedsRoom`), and the event's
+  own attachments (`attachmentUnknown`). On a published event a change of time, place or access
+  raises the event's `sequence`. Removing a draft's session deletes it; removing a published
+  event's cancels it — kept, shown as cancelled — releasing its seats and ending every request
+  to speak at it.
+- **Reading it** (`sessions/{list,show}`) — whoever may see the event (a draft: its hosts);
+  nothing is recorded of who read it. A session's own access details reach only a registrant
+  who is `going` — and, where it has seats, holds one — and its accepted speakers, from the
+  event's `revealAt`; the resource booking only its hosts.
+- **Speakers** (`speakers/*`) — the hosts ask a party to speak by the identifier they are to
+  speak as (a membership identifier, a persona's or a guest's). The party is told by an
+  `eventSpeaker` notification that carries only the request's identifier (VTI-NTF-077: written
+  before it is sent, withdrawn if the hosts end the request or the session goes before the party
+  answers, lapsing on the party's own answer). They are named on the programme only after they
+  **accept by a request signed as that identifier** — never a host's act, never the portal's
+  key — and may decline or step down; `speakers/list` with `mine` answers the signer's own
+  requests. A session holds at most ten requests. A speaker is not a host and holds no
+  authority; they see the session they were asked to speak at, and its access details (or the
+  event's, where it has none).
+- **Seats** (`sessions/seats/{reserve,release}`) — only where a session has a number of seats: a
+  registrant going holds one per session, refused when full, ended, cancelled, seatless or
+  overlapping a session they already hold a seat in, under the events write lock so the last
+  seat goes to one registration. A seat goes the moment its registration stops being `going`
+  (`community_events::put_registration` releases it). On a `visible` roster the hosts see which
+  registrations hold seats; on a `hidden` one only how many; anyone else a count under the
+  event's threshold, and a registrant whether they hold one. An anonymous event's seats take the
+  anonymous tasks (`anonymousEvent` points at them).
+- **Anonymous seats** (`sessions/seats/anonymous/{reserve,release}`, VTI-EVT-309; built with
+  `vetting-pcs`, served under `[events] anonymous`) — on an `anonymous` event, a fresh
+  attestation to the event whose tag the registration holds, in a document signed by a key made
+  for it alone (a key the community knows is refused `signerKnown`); the same seat rules as
+  above. The member's VTA makes the document (`vta/pcs/member/attest/0.2`, `seatReserve` /
+  `seatRelease`) and the client sends it. The hosts see a count, never which registration holds
+  a seat, and the tag is never shown or audited.
+- **Audit** — every change, request, answer and seat by the session's reference alone: never a
+  registration, never a tag.
+
+## Feedback forms
+
+A **feedback form** asks those who came how it went (`vtc/events/feedback/*/0.1`, and
+`show/0.2`; VTI-EVT-290 – 299, 313). It confers nothing.
+
+- **Making** (`feedback/create`) — by the event's hosts, never through the portal: up to twenty
+  questions of the registration question kinds or a `rating` on a scale of 2 to 10, for the
+  event or one occurrence of a series (`occurrenceUnknown`), never for a cancelled event
+  (`eventCancelled`). It **opens when its event (or occurrence) ends** and closes when its hosts
+  close it or at `closesAt` — after the end and at most 30 days later (`closesAtInvalid`);
+  absent, 7 days.
+- **Respondents** are the parties with a **recorded check-in** for what the form is for: a member
+  by their directory entry, a persona, a guest or a partner's member by the identifier they
+  registered as. Nobody else answers (`notRespondent`).
+- **Mode**, fixed when the form is made: `identified` — the hosts see each answer with its
+  respondent; `hostsOnly` — the hosts see the answers without respondents, and the community holds
+  who answered only to keep one answer each and let them change or withdraw it; `anonymous` —
+  nobody, the community included, can link an answer to anyone (below). Absent, `anonymous` where
+  `[events] anonymous` is on (in a `vetting-pcs` build), else `hostsOnly`; `anonymous` without it
+  is `anonymityUnavailable`.
+- **Answering** (`feedback/answer`, through the portal too) — one answer per respondent: a later
+  one replaces it, `withdraw` deletes it (`notAnswered` when there is none). Each is checked
+  against the questions (`answerInvalid`); a form not open takes none (`formNotOpen`). A
+  respondent is shown whether they answered and, while it is open, their own answer — never
+  anyone else's.
+- **Results** (`feedback/results`) — to the hosts alone, never through the portal: each
+  question's counts and its text answers, with respondents only on an `identified` form. A
+  `hostsOnly` or `anonymous` form shows them only once closed (`resultsWithheld`), its text
+  answers in an order that follows neither arrival nor respondent.
+- **Notifications** — when a form opens, each respondent the community can address is sent an
+  `eventFeedback` notification (VTI-NTF-076): the community, the form's identifier and the task
+  that opens it, nothing else. It lapses when they answer or the form reaches `closesAt`, and is
+  withdrawn when the hosts close the form or the respondent's check-in is removed first. None is
+  sent on an `anonymous` event, whose registrations have no identifier.
+- **Retention** — `answers_retention_days` after a form closes its answers, the records of who
+  enrolled and its notifications are deleted; its counts stay (`answersDeleted`).
+- **Audit** — the form's making, closing and each answer, by the form's reference alone: never an
+  answer's content, and under `hostsOnly` or `anonymous` never its respondent or tag (the
+  community is the actor).
+
+### Anonymous forms (experimental, `vetting-pcs`)
+
+An `anonymous` form has its own identity in the predicate credential system and its own class,
+`feedback/<formId>` (VTI-EVT-295). It opens only when at least the community's floor of parties
+checked in (VTI-EVT-296); below it the form stays `belowFloor` and its hosts may close it and make
+another in another mode.
+
+`feedback/show/0.2` (VTI-EVT-313) shows, in the form's `anonymity` and to every reader, the
+community's verification key for class credentials and its deployment label — the values
+`vtc/events/classes/show` answers — beside the form's identity, class and floor: what a
+respondent's agent enrols for the form's class and attests under, so a guest or a persona needs
+no credential of the period to learn them. `show/0.1` is still answered, without them; the
+`eventFeedback` notification opens a form with 0.2.
+
+1. **Enrol** (`feedback/enrol`) — the respondent's agent asks for the form's credential, blind:
+   signed as the identifier the check-in was recorded under (never the portal's key), or on an
+   `anonymous` event with an attestation to the event's identity whose tag a checked-in
+   registration holds. Once per respondent (`alreadyIssued`); recorded before the answer.
+2. **Answer** (`feedback/anonymous/answer`) — signed by a key made for that document alone, with
+   an attestation to the form's identity under its class, bound as an anonymous registration's is
+   (the form's identifier stands for the event's: `Binding { eventIdentity: <the form's
+   pcsIdentity>, eventId: <formId>, operation: <this task>, documentId, signer }`). The tag is the
+   answer's only identifier; a carried attestation is refused (`attestationReplayed`), and a key
+   the community knows is refused outright.
+
+The member's VTA makes both documents (`vta/pcs/member/enrol-request` 0.2 with the form, and
+`vta/pcs/member/attest` 0.2 operation `feedbackAnswer`); that half is not served by the VTA yet.
+
+## Public pages
+
+A calendar's runners may make the calendar public, and an event's hosts the event
+(`vtc/events/publication/set/0.1`, VTI-EVT-280 – 282). Public events are projected, read
+without a Trust Task, behind the per-address rate limit:
+
+| URL | What |
+|---|---|
+| `GET /v1/events/public.ics` | the public calendar feed (iCalendar, RFC 5545) |
+| `GET /v1/events/public.jsonld` | schema.org `Event` data, for the community's website |
+
+Only an event that is published, `listed`, and whose audience is every active member with no
+rule is projected; a cancelled one is shown as cancelled until it ends. The projection carries
+the title, the description, the time and the coarse place summary — **never the access
+details, whatever their own `public` setting**, never a registrant or a host, and no count.
+It is computed on every read, so an event made private again, or no longer meeting those
+conditions, is gone from the next read. Nothing is projected while events are turned off.
 
 ## Configuration
 
@@ -372,6 +729,7 @@ announcements_per_day = 10    # vtc/events/announcements/send, per event
 answers_retention_days = 30   # registration answers kept after an event ends
 anonymous = false             # EXPERIMENTAL: allow the `anonymous` roster (see below)
 anonymity_floor = 10          # fewest class-credential holders to publish one; never below 10
+room_retention_days = 90      # days a room bound to an event's roster stays bound after it ends
 ```
 
 `anonymous` and `anonymity_floor` are read from the configuration file only; nothing patches

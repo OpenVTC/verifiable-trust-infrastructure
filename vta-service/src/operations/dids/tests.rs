@@ -20,6 +20,7 @@ async fn seed_did_key(state: &crate::server::AppState, mb: &str, context: Option
         "holder",
         context,
         None,
+        vta_sdk::keys::KeyPurpose::DidKeyIdentity,
     )
     .await
     .unwrap();
@@ -29,7 +30,7 @@ async fn seed_did_key(state: &crate::server::AppState, mb: &str, context: Option
 #[cfg(feature = "webvh")]
 async fn seed_webvh(state: &crate::server::AppState, scid: &str, context: &str) -> String {
     let did = format!("did:webvh:{scid}:host.example:{context}");
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let record = vta_sdk::webvh::WebvhDidRecord {
         did: did.clone(),
         server_id: "prod".into(),
@@ -76,6 +77,7 @@ async fn a_did_key_is_summarised_from_its_own_key_record_and_nothing_else() {
         "",
         Some("alice"),
         None,
+        vta_sdk::keys::KeyPurpose::DidVerificationMethod,
     )
     .await
     .unwrap();
@@ -212,7 +214,7 @@ async fn every_engine_answers_one_listing_and_the_filters_narrow_it() {
     );
 
     // The wire form keys `methodDetails` by the method.
-    let v = w.to_value();
+    let v = w.to_value().unwrap();
     assert_eq!(v["methodDetails"]["webvh"]["scid"], "QmAlice");
     assert!(
         v.get("class").is_none(),

@@ -24,7 +24,8 @@
 //! `did:webvh` creation derives its keys. The signing key's private half is
 //! held only for the inception and the designations signed with it, inside a
 //! `affinidi_keri_crypto::Signer` that zeroizes it on drop. Later events sign
-//! through `key_custody::derive_record_key`, from the key record.
+//! through `key_custody::derive_record_key`, from the key record, with a
+//! [`CustodyKeySigner`] that never hands the private half out.
 //!
 //! # Publication
 //!
@@ -42,13 +43,10 @@ use affinidi_keri::controller::{Inception, KeySigner, NextKey};
 use affinidi_keri_core::threshold::Threshold;
 use affinidi_keri_crypto::{Signer, Verfer};
 use serde_json::json;
-use zeroize::Zeroizing;
 
 use crate::auth::AuthClaims;
 use crate::config::AppConfig;
 use crate::error::AppError;
-use crate::keys::seed_store::SeedStore;
-use crate::keys::seeds::{get_active_seed_id, load_seed_bytes};
 use crate::keys::{self, KeyType};
 use crate::operations::protocol::document::{TSP_SERVICE_FRAGMENT, TSP_SERVICE_TYPE};
 use crate::store::KeyspaceHandle;
@@ -73,9 +71,16 @@ pub struct WebsDeps<'a> {
     /// `did:webvh` creation).
     pub acl_ks: Option<&'a KeyspaceHandle>,
     pub audit: &'a vta_audit::SharedAuditSink,
-    pub seed_store: &'a dyn SeedStore,
+    /// Derivation through the custody doors, for a caller-named key.
+    pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub config: &'a AppConfig,
     pub did_resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
+    /// Every live holder of the secrets this VTA signs, encrypts and
+    /// decrypts as itself with, read when it is needed: a rotation of its own
+    /// role keys takes each replaced key out of all of them, so nothing uses
+    /// it until the restart loads the new ones (VTI-KEY-122, VTI-KEY-125).
+    /// `None` where there is no running service (setup, offline).
+    pub identity_secrets: Option<&'a dyn crate::operations::own_identity::OwnSecretHolders>,
 }
 
 impl<'a> WebsDeps<'a> {
@@ -93,9 +98,10 @@ impl<'a> WebsDeps<'a> {
             did_templates_ks: Some(&s.did_templates_ks),
             acl_ks: Some(&s.acl_ks),
             audit: &s.audit_sink,
-            seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             config,
             did_resolver,
+            identity_secrets: Some(s),
         }
     }
 }
@@ -128,6 +134,23 @@ pub trait WebsHost {
         mnemonic: &str,
         domain: Option<&str>,
     ) -> impl Future<Output = Result<(), AppError>> + Send;
+
+    /// The key event stream the host serves publicly for `mnemonic`, read
+    /// where resolvers read it; `None` when nothing is served there. A host
+    /// that cannot say answers an error, which a caller deciding on it reads
+    /// as "unknown" and fails closed on (VTI-KEY-125).
+    fn served_stream(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> impl Future<Output = Result<Option<String>, AppError>> + Send {
+        let _ = (mnemonic, domain);
+        async {
+            Err(AppError::Internal(
+                "this hosting client cannot read what the host serves".into(),
+            ))
+        }
+    }
 }
 
 /// A borrowed host is a host: the handler lends one it owns.
@@ -155,9 +178,27 @@ impl<T: WebsHost + Sync> WebsHost for &T {
     ) -> impl Future<Output = Result<(), AppError>> + Send {
         (**self).delete(mnemonic, domain)
     }
+
+    fn served_stream(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> impl Future<Output = Result<Option<String>, AppError>> + Send {
+        (**self).served_stream(mnemonic, domain)
+    }
 }
 
 impl WebsHost for crate::webvh_host::WebvhHostClient<'_> {
+    /// The log at the URL the host's record names, fetched as resolvers fetch
+    /// it ([`crate::webvh_host::WebvhHostClient::served_log`]).
+    async fn served_stream(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        self.served_log(mnemonic, domain).await
+    }
+
     async fn resolve_domain(&self, requested: Option<&str>) -> Result<String, AppError> {
         let domains = self.my_domains().await?.domains;
         let mut active = domains
@@ -360,40 +401,71 @@ pub(crate) fn ed25519_raw(public_multibase: &str) -> Result<[u8; 32], AppError> 
         .ok_or_else(|| AppError::Internal(format!("{public_multibase} is not an Ed25519 key")))
 }
 
-/// A KERI signer over an Ed25519 private key the VTA derived. The bytes are
-/// copied into the signer, which zeroizes them on drop.
-/// The active seed, for keys minted fresh at paths allocated under a context's
-/// base: create's three keys, and an update's or rotation's new successor or
-/// key agreement key. The one raw seed access of this module (key custody
-/// census): no caller names a path or a key id, and a key a record already
+/// A fresh Ed25519 key at a path allocated under `base`, from the key
+/// engine: a successor, or the Ed25519 key whose X25519 image is a new key
+/// agreement key. No caller names a path or a key id; a key a record already
 /// names is re-derived through `key_custody::derive_record_key` instead.
-async fn active_seed(deps: &WebsDeps<'_>) -> Result<(Zeroizing<Vec<u8>>, u32), AppError> {
-    let active_seed_id = get_active_seed_id(deps.keys_ks)
-        .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
-    let seed = load_seed_bytes(deps.keys_ks, deps.seed_store, Some(active_seed_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
-    Ok((seed, active_seed_id))
-}
-
-/// A fresh Ed25519 key at a path allocated under `base`: a successor, or the
-/// Ed25519 key whose X25519 image is a new key agreement key.
 async fn fresh_key(
     deps: &WebsDeps<'_>,
     base: &str,
     label: &str,
 ) -> Result<(keys::PreRotationKeyData, u32), AppError> {
-    let (seed, seed_id) = active_seed(deps).await?;
-    let (_, mut derived) =
-        keys::derivation::derive_pre_rotation_keys(&seed, base, label, deps.keys_ks, 1).await?;
-    drop(seed);
+    let seed_id = deps.key_engine.active_seed_id(deps.keys_ks).await?;
+    let (_, mut derived) = deps
+        .key_engine
+        .pre_rotation_keys(deps.keys_ks, seed_id, base, label, 1)
+        .await?;
     let key = derived
         .pop()
         .ok_or_else(|| AppError::Internal("no key was derived".into()))?;
     Ok((key, seed_id))
 }
 
+/// A KERI signer over a key held by key custody: the record's [`RecordKey`],
+/// never its private bytes. Each signature is made by
+/// [`RecordKey::sign_message`] and only the signature leaves. The public key it
+/// declares is the derived key's own, not the stored record's, so a record whose
+/// `public_key` disagrees with its path cannot sign under the key it names.
+///
+/// [`RecordKey`]: vta_keys::custody::RecordKey
+/// [`RecordKey::sign_message`]: vta_keys::custody::RecordKey::sign_message
+pub(crate) struct CustodyKeySigner {
+    key: vta_keys::custody::RecordKey,
+    qb64: String,
+}
+
+impl CustodyKeySigner {
+    /// An Ed25519 record key as a KERI signer. Any other key type is refused:
+    /// the key event log's keys are Ed25519 (`D` in CESR).
+    pub(crate) fn ed25519(key: vta_keys::custody::RecordKey) -> Result<Self, AppError> {
+        if *key.key_type() != KeyType::Ed25519 {
+            return Err(AppError::Internal(format!(
+                "a did:webs key event log key is Ed25519, not {:?}",
+                key.key_type()
+            )));
+        }
+        let (public, _private) = key.multibase_pair()?;
+        let qb64 = ed25519_qb64(&public)?;
+        Ok(Self { key, qb64 })
+    }
+}
+
+impl affinidi_keri::controller::KeySigner for CustodyKeySigner {
+    fn public_key(&self) -> Result<String, affinidi_keri::error::KeriError> {
+        Ok(self.qb64.clone())
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, affinidi_keri::error::KeriError> {
+        self.key.sign_message(message).map_err(|e| {
+            affinidi_keri::error::KeriError::Crypto(affinidi_keri_crypto::CryptoError::InvalidKey(
+                e.to_string(),
+            ))
+        })
+    }
+}
+
+/// A KERI signer over an Ed25519 private key the VTA derived. The bytes are
+/// copied into the signer, which zeroizes them on drop.
 pub(crate) fn ed25519_signer(private: &[u8]) -> Result<Signer, AppError> {
     if private.len() != 32 {
         return Err(AppError::Internal(
@@ -436,6 +508,18 @@ pub async fn create_did_webs<H: WebsHost>(
 ) -> Result<CreateDidWebsResult, WebsError> {
     crate::operations::did_webvh::ensure_may_mint(deps.acl_ks, auth).await?;
     auth.require_context(&params.context_id)?;
+    // Setting the context's primary DID is an administrator's act
+    // (VTI-CTX-028), not something `key-mint` confers.
+    if params.set_primary {
+        crate::operations::dids::primary::require_primary_authority(
+            auth,
+            deps.audit,
+            &params.context_id,
+            "did:webs",
+            channel,
+        )
+        .await?;
+    }
     mint(deps, Minter::Caller(auth), params, host, channel).await
 }
 
@@ -544,20 +628,21 @@ async fn mint<H: WebsHost>(
         .unwrap_or_else(|| format!("did:webs in {}", params.context_id));
 
     // ── Keys, at paths allocated under the context's base ──────────────
-    let (seed, active_seed_id) = active_seed(deps).await?;
-    let derived = keys::derive_entity_keys(
-        &seed,
-        &ctx.base_path,
-        &format!("{label} signing key"),
-        &format!("{label} key-agreement key"),
-        deps.keys_ks,
-    )
-    .await
-    .map_err(|e| AppError::Internal(format!("{e}")))?;
-    let (_, successors) =
-        keys::derivation::derive_pre_rotation_keys(&seed, &ctx.base_path, &label, deps.keys_ks, 1)
-            .await?;
-    drop(seed);
+    let active_seed_id = deps.key_engine.active_seed_id(deps.keys_ks).await?;
+    let derived = deps
+        .key_engine
+        .entity_keys(
+            deps.keys_ks,
+            active_seed_id,
+            &ctx.base_path,
+            &format!("{label} signing key"),
+            &format!("{label} key-agreement key"),
+        )
+        .await?;
+    let (_, successors) = deps
+        .key_engine
+        .pre_rotation_keys(deps.keys_ks, active_seed_id, &ctx.base_path, &label, 1)
+        .await?;
     let successor = successors
         .into_iter()
         .next()
@@ -726,6 +811,11 @@ async fn mint<H: WebsHost>(
                 &what,
                 Some(&context_id),
                 Some(active_seed_id),
+                // Every id here is one this function chose under the new DID:
+                // `#pre-rotation-0` is the next key (update authority), the
+                // rest are verification methods (VTI-KEY-021).
+                vta_sdk::keys::KeyPurpose::inferred_from_key_id(&key_id)
+                    .unwrap_or(vta_sdk::keys::KeyPurpose::DidVerificationMethod),
             )
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))
@@ -759,6 +849,9 @@ async fn mint<H: WebsHost>(
     // VTA finds it by role (`NodeKeyIds::from_document`).
     let mut attestation_key_id = None;
     let mut operational_key_id = None;
+    // (record id, public key, path, label) of each role key, saved only once
+    // its binding is written (below).
+    let mut role_key_records = Vec::new();
     if let Some(roles) = &role_keys {
         for (cesr, key, slot) in [
             (
@@ -773,52 +866,59 @@ async fn mint<H: WebsHost>(
             ),
         ] {
             let key_id = format!("{did}#{cesr}");
-            save(
+            role_key_records.push((
                 key_id.clone(),
-                key.path.clone(),
-                KeyType::Ed25519,
                 key.public_key.clone(),
+                key.path.clone(),
                 key.label.clone(),
-            )
-            .await?;
+            ));
             *slot = Some(key_id);
         }
     }
 
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     let sn = state.sn;
-    webs_store::put(
-        deps.webs_ks,
-        &WebsDidRecord {
-            did: did.clone(),
-            aid: aid.clone(),
-            context_id: params.context_id.clone(),
-            server_id: params.server_id.clone(),
-            mnemonic: mnemonic.clone(),
-            domain: Some(domain.clone()),
-            label: params.label.clone(),
-            keri_cesr: artifacts.keri_cesr,
-            state,
-            signing_key_id: signing_key_id.clone(),
-            next_key_id: next_key_id.clone(),
-            key_agreement_key_id: key_agreement_key_id.clone(),
-            attestation_key_id: attestation_key_id.clone(),
-            operational_key_id: operational_key_id.clone(),
-            did_class: params.did_class,
-            template: template_use.clone(),
-            published: !params.defer_publish,
-            staged: None,
-            deactivated: false,
-            slot_removed: false,
-            created_at: now.clone(),
-            updated_at: now,
-        },
-    )
-    .await?;
+    let record = WebsDidRecord {
+        did: did.clone(),
+        aid: aid.clone(),
+        context_id: params.context_id.clone(),
+        server_id: params.server_id.clone(),
+        mnemonic: mnemonic.clone(),
+        domain: Some(domain.clone()),
+        label: params.label.clone(),
+        keri_cesr: artifacts.keri_cesr,
+        state,
+        signing_key_id: signing_key_id.clone(),
+        next_key_id: next_key_id.clone(),
+        key_agreement_key_id: key_agreement_key_id.clone(),
+        attestation_key_id: attestation_key_id.clone(),
+        operational_key_id: operational_key_id.clone(),
+        did_class: params.did_class,
+        template: template_use.clone(),
+        published: !params.defer_publish,
+        staged: None,
+        staged_roles: None,
+        deactivated: false,
+        slot_removed: false,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    // Each role key is bound to its role before its record exists, so no door
+    // ever holds a record of it unbound (VTI-VTA-009): a failure here leaves
+    // no role key record and no webs record behind.
+    let minted: Vec<(String, String)> = role_key_records
+        .iter()
+        .map(|(id, public, ..)| (id.clone(), public.clone()))
+        .collect();
+    bindings::bind_minted_role_keys(deps.keys_ks, &record, &minted).await?;
+    for (key_id, public, path, label) in role_key_records {
+        save(key_id, path, KeyType::Ed25519, public, label).await?;
+    }
+    webs_store::put(deps.webs_ks, &record).await?;
 
     if params.set_primary {
         ctx.did = Some(did.clone());
-        ctx.updated_at = chrono::Utc::now();
+        ctx.updated_at = crate::clock::now();
         crate::contexts::store_context(deps.contexts_ks, &ctx)
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -1003,7 +1103,7 @@ pub async fn publish_own_identity<H: WebsHost>(
         .map_err(WebsError::from_host)?;
     check_published(&published, vta_did, &record.mnemonic)?;
     record.published = true;
-    record.updated_at = chrono::Utc::now().to_rfc3339();
+    record.updated_at = vta_sdk::tt_time::now_rfc3339_offset();
     webs_store::put(webs_ks, &record).await?;
     Ok(true)
 }
@@ -1112,6 +1212,8 @@ pub(super) fn refuse_service_context(
 mod error;
 pub use error::{WebsError, WebsRefusal};
 
+pub mod bindings;
+
 mod own_identity;
 pub use own_identity::{
     DEFAULT_OWN_IDENTITY_SERVER_ID, OWN_IDENTITY_CONTEXT, OwnWebsIdentity, create_own_identity,
@@ -1124,8 +1226,9 @@ use template::{ambient_vars, check_primary_class, plan_template, render_and_map,
 mod lifecycle;
 pub use lifecycle::{
     DeleteDidWebsResult, RotateDidWebsResult, RotateRoleKeysResult, UpdateDidWebsParams,
-    UpdateDidWebsResult, WebsServices, delete_did_webs, rotate_did_webs_keys,
-    rotate_did_webs_role_keys, staged_webs_rotations, update_did_webs, version_id,
+    UpdateDidWebsResult, WebsServices, commit_own_staged_role_rotation, delete_did_webs,
+    own_rotation_republish, rotate_did_webs_keys, rotate_did_webs_role_keys, staged_webs_rotations,
+    update_did_webs, version_id,
 };
 
 #[cfg(test)]

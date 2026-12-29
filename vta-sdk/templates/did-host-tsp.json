@@ -2,12 +2,14 @@
   "schemaVersion": 1,
   "name": "did-host-tsp",
   "kind": "did-host-tsp",
-  "description": "DID-hosting node whose DID advertises a TSP endpoint (TSPTransport via a shared mediator) only — no HTTP resolution endpoint and no DIDComm. Use this for a witness, watcher, or any service whose role is consumed over TSP rather than an inbound URL or DIDComm. The DID document carries a single TSPTransport service pointing at the mediator. URL or WEBVH_SERVER is still required at provision time so the VTA knows where to publish the did:webvh log itself, but neither appears in the rendered document. Nodes that also need DIDComm should use 'did-host-didcomm'; nodes that advertise an HTTP endpoint alongside TSP should use 'did-host-http-tsp'.",
+  "description": "DID-hosting node whose DID advertises a TSP endpoint (TSPTransport via a shared mediator) only — no HTTP resolution endpoint and no DIDComm. Use this for a witness, watcher, or any service whose role is consumed over TSP rather than an inbound URL or DIDComm. The DID document carries a single TSPTransport service pointing at the mediator. URL or WEBVH_SERVER is still required at provision time so the VTA knows where to publish the did:webvh log itself. Neither appears as a hosting endpoint, but when URL is supplied (a DID-hosting node minting its own DID always supplies its public URL) the document also advertises what wallet sign-in to the node's console needs (contract C4): `TrustTaskHTTPS` at `<origin of URL>/api` (id `#trust-tasks`, https or loopback http only) and `SignInPortal` at `<origin of URL>/login` (id `#sign-in-portal`, https only). The renderer derives them as SERVICE_TRUST_TASKS and SERVICE_SIGN_IN_PORTAL; supply either as null to omit it. A witness or watcher minted with WEBVH_SERVER and no URL gets neither. Nodes that also need DIDComm should use 'did-host-didcomm'; nodes that advertise an HTTP endpoint alongside TSP should use 'did-host-http-tsp'.",
   "methods": ["webvh"],
   "requiredVars": ["MEDIATOR_DID"],
   "optionalVars": {
     "URL": null,
-    "WEBVH_SERVER": null
+    "WEBVH_SERVER": null,
+    "SERVICE_TRUST_TASKS": null,
+    "SERVICE_SIGN_IN_PORTAL": null
   },
   "defaults": {
     "preRotationCount": 2,
@@ -41,7 +43,9 @@
         "id": "{DID}#tsp",
         "type": "TSPTransport",
         "serviceEndpoint": "{MEDIATOR_DID}"
-      }
+      },
+      "{SERVICE_TRUST_TASKS}",
+      "{SERVICE_SIGN_IN_PORTAL}"
     ]
   }
 }

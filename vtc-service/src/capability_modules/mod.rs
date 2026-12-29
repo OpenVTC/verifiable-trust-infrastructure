@@ -53,10 +53,11 @@
 //! holds no decision for is never projected — in particular never *disabled*
 //! at a registry an operator enabled by hand before this existed.
 
+use crate::clock;
 use std::collections::BTreeMap;
 use std::time::Duration;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, Notify, watch};
@@ -200,9 +201,11 @@ pub struct Projection {
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    pub next_attempt_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub next_attempt_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub applied_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub applied_at: Option<SystemTime>,
 }
 
 /// One module's decision, as this community holds it.
@@ -216,13 +219,15 @@ pub struct ModuleState {
     pub config: Option<Value>,
     /// When the module was (last) enabled; kept across a disable, for audit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub enabled_at: Option<SystemTime>,
     /// The administrator who (last) enabled it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled_by: Option<String>,
     /// When the module was (last) disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disabled_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub disabled_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled_by: Option<String>,
     /// The operator's reason on the last disable.
@@ -357,7 +362,7 @@ pub async fn plan_disable(ks: &KeyspaceHandle, capability: &str) -> Result<(), M
     }
 }
 
-fn pending_projection(state: &AppState, now: DateTime<Utc>) -> Projection {
+fn pending_projection(state: &AppState, now: SystemTime) -> Projection {
     Projection {
         status: ProjectionStatus::Pending,
         attempts: 0,
@@ -379,7 +384,7 @@ pub async fn commit_enable(
     actor_did: &str,
     plan: EnablePlan,
 ) -> Result<ModuleState, ModuleError> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let entry = {
         let _guard = STATE_LOCK.lock().await;
         let mut all = load(&state.community_ks).await?;
@@ -415,7 +420,7 @@ pub async fn commit_disable(
     capability: &str,
     reason: Option<String>,
 ) -> Result<ModuleState, ModuleError> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let entry = {
         let _guard = STATE_LOCK.lock().await;
         let mut all = load(&state.community_ks).await?;
@@ -481,14 +486,14 @@ pub async fn audit(
 // The projector
 // ---------------------------------------------------------------------------
 
-fn backoff(attempts: u32) -> chrono::Duration {
+fn backoff(attempts: u32) -> Duration {
     let secs = BACKOFF_BASE_SECONDS
         .saturating_mul(2u64.saturating_pow(attempts.min(16)))
         .min(BACKOFF_CAP_SECONDS);
     // Up to a fifth again of jitter, so a fleet of communities pointed at one
     // registry that went down together does not come back in lockstep (R1.4).
     let jitter = rand::random::<u64>() % (secs / 5 + 1);
-    chrono::Duration::seconds((secs + jitter) as i64)
+    clock::seconds((secs + jitter) as i64)
 }
 
 /// Drives every pending or failed module decision to the trust registry.
@@ -542,7 +547,7 @@ pub async fn project_due(state: &AppState) -> Result<usize, AppError> {
     let Some(client) = state.registry_client.clone() else {
         return Ok(0);
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let due: Vec<(String, ModuleState)> = {
         let _guard = STATE_LOCK.lock().await;
         load(&state.community_ks)
@@ -589,7 +594,7 @@ pub async fn project_due(state: &AppState) -> Result<usize, AppError> {
                 continue;
             }
             let was = entry.projection.status;
-            let now = Utc::now();
+            let now = SystemTime::now();
             match &outcome {
                 Ok(()) => {
                     entry.projection = Projection {
@@ -616,7 +621,7 @@ pub async fn project_due(state: &AppState) -> Result<usize, AppError> {
                         last_error: Some(e.to_string()),
                         next_attempt_at: now
                             + if permanent {
-                                chrono::Duration::seconds(BACKOFF_CAP_SECONDS as i64)
+                                clock::seconds(BACKOFF_CAP_SECONDS as i64)
                             } else {
                                 backoff(attempts)
                             },
@@ -649,7 +654,7 @@ pub async fn project_due(state: &AppState) -> Result<usize, AppError> {
                     decision,
                     attempts = entry.projection.attempts,
                     status = entry.projection.status.as_str(),
-                    next_attempt_at = %entry.projection.next_attempt_at,
+                    next_attempt_at = %clock::display(entry.projection.next_attempt_at),
                     error = %e,
                     "trust registry has not taken the capability-module decision"
                 );
@@ -717,7 +722,7 @@ mod tests {
     #[test]
     fn backoff_is_bounded() {
         for attempts in [0, 1, 5, 16, 40, u32::MAX] {
-            let d = backoff(attempts).num_seconds() as u64;
+            let d = backoff(attempts).as_secs();
             assert!(d >= BACKOFF_BASE_SECONDS, "{attempts}: {d}");
             assert!(
                 d <= BACKOFF_CAP_SECONDS + BACKOFF_CAP_SECONDS / 5,

@@ -13,24 +13,24 @@
 //! of the document's proof, verified by the dispatch spine against the
 //! document as received. Nothing here reads an identity from a payload.
 
-use chrono::{DateTime, Timelike, Utc};
 use serde_json::json;
+use std::time::SystemTime;
 use vtc_audit::{AuditEvent, GitNsOperationData};
 use vti_common::error::AppError;
 use vti_specs::git_ns::account::{
     link::v0_1 as link, link_status::v0_1 as link_status, unlink::v0_1 as unlink,
 };
-use vti_specs::git_ns::bridge::job::v0_7 as job_wire;
+use vti_specs::git_ns::bridge::job::v0_8 as job_wire;
 use vti_specs::git_ns::namespace::{
-    bind::v0_2 as bind, reseat::v0_4 as reseat, unbind::v0_1 as unbind,
+    bind::v0_2 as bind, reseat::v0_5 as reseat, unbind::v0_1 as unbind,
 };
 use vti_specs::git_ns::repo::{
-    adopt::v0_3 as adopt, archive::v0_3 as archive, create::v0_4 as create,
-    transfer::v0_3 as transfer,
+    adopt::v0_4 as adopt, archive::v0_4 as archive, create::v0_5 as create,
+    transfer::v0_4 as transfer,
 };
 use vti_specs::git_ns::right::{
-    break_glass::v0_2 as break_glass, grant::v0_4 as grant, ratify::v0_2 as ratify,
-    revoke::v0_4 as revoke,
+    break_glass::v0_3 as break_glass, grant::v0_5 as grant, ratify::v0_3 as ratify,
+    revoke::v0_5 as revoke,
 };
 
 use crate::server::AppState;
@@ -149,9 +149,8 @@ pub type OpResult<T> = Result<T, OpError>;
 
 /// Now, to the second — the resolution every record and every response
 /// carries, so a record read back compares equal to the one written.
-pub fn now() -> DateTime<Utc> {
-    let n = Utc::now();
-    n.with_nanosecond(0).unwrap_or(n)
+pub fn now() -> SystemTime {
+    vta_sdk::tt_time::truncate_to_seconds(vti_rooms::clock::now())
 }
 
 // ── who is asking ───────────────────────────────────────────────────────────
@@ -275,7 +274,7 @@ pub struct PolicyInput<'a> {
     pub right: Option<Right>,
     pub subject: Option<(&'a Standing, Vec<Right>)>,
     pub visibility: Option<Visibility>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<SystemTime>,
     pub namespace: Option<&'a Namespace>,
     /// The fixed rules' admission of this request. Without one there is no
     /// policy evaluation, so there is no way to reach the policy first.
@@ -818,7 +817,11 @@ pub async fn unbind(
     if !handed.is_empty() {
         crate::hooks::enqueue_grants(
             &state.hooks_queue_ks,
-            &format!("git-ns-unbind:{}:{}", ns.id, t.to_rfc3339()),
+            &format!(
+                "git-ns-unbind:{}:{}",
+                ns.id,
+                vta_sdk::tt_time::stamp_offset(t)
+            ),
             &handed,
             t,
         )
@@ -1747,7 +1750,7 @@ pub async fn repo_transfer(
     let live_own =
         |r: &RightRow, who: &str| r.subject == who && r.right == Right::RepoOwn && r.is_live(t);
     // `None` is permanent; otherwise the latest expiry among live records.
-    let durability = |who: &str| -> Option<Option<chrono::DateTime<chrono::Utc>>> {
+    let durability = |who: &str| -> Option<Option<SystemTime>> {
         let rows: Vec<&RightRow> = set.rows.iter().filter(|r| live_own(r, who)).collect();
         if rows.is_empty() {
             None
@@ -2120,7 +2123,7 @@ async fn right_grant_record(
         .into());
     }
     consent_gate(state, &actor, "right.grant", Some(right)).await?;
-    let expires_at = p.expires_at;
+    let expires_at = p.expires_at.as_ref().map(|t| t.system_time());
     let version = check_policy_via(
         state,
         PolicyInput {
@@ -2172,7 +2175,7 @@ async fn right_grant_record(
     set.rows
         .retain(|r| !(r.subject == subject && r.right == right));
     let mut row = new_row(&subject, right, &actor.did, subject_standing.member);
-    row.expires_at = expires_at.map(|e| e.with_nanosecond(0).unwrap_or(e));
+    row.expires_at = expires_at.map(vta_sdk::tt_time::truncate_to_seconds);
     row.reason = p.reason.as_ref().map(|r| r.to_string());
     row.granter_was_member = actor.member;
     row.single_admin = mark;
@@ -2460,7 +2463,7 @@ pub async fn account_link(
         job_id: job_id.clone(),
         state: LinkState::Pending,
         created_at: now(),
-        expires_at: next.expires_at,
+        expires_at: next.expires_at.system_time(),
         account: None,
         finished_at: None,
     };
@@ -2478,7 +2481,7 @@ pub async fn account_link(
     let mut out = json!({
         "linkId": attempt.id,
         "url": next.url,
-        "expiresAt": wire::timestamp(next.expires_at),
+        "expiresAt": wire::timestamp(next.expires_at.system_time()),
     });
     if let Some(code) = next.user_code {
         out["userCode"] = json!(code.to_string());

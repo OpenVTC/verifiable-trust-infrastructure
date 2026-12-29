@@ -14,9 +14,10 @@ describe("an event's time", () => {
   });
 
   it("moves a skipped time forward and takes the first of a repeated one", () => {
-    // 01:30 on 29 March 2026 does not exist in London (02:00 BST is the first that does); 01:30 on
-    // 25 October happens twice. The same as the community (`community_events::resolve_local`).
-    expect(iso(instantOf("2026-03-29T01:30:00", "Europe/London"))).toBe("2026-03-29T01:00:00Z");
+    // 01:30 on 29 March 2026 does not exist in London: it is read with GMT, the offset before
+    // the gap, so 02:30 BST (RFC 5545 §3.3.5, VTI-EVT-005); 01:30 on 25 October happens twice.
+    // The same as the community (`clock::resolve_local`).
+    expect(iso(instantOf("2026-03-29T01:30:00", "Europe/London"))).toBe("2026-03-29T01:30:00Z");
     expect(iso(instantOf("2026-10-25T01:30:00", "Europe/London"))).toBe("2026-10-25T00:30:00Z");
   });
 

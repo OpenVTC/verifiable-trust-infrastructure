@@ -6,15 +6,23 @@
 //!
 //! What is here is what stays the same wherever a key signs:
 //!
-//! - [`SigningSecret`], [`PublicKey`] and the [`Signer`] trait: an Ed25519 or
-//!   P-256 key that signs a message and zeroizes itself on drop, its public
-//!   half, and the interface a hardware or remote key can implement too.
+//! - [`SigningSecret`], [`PublicKey`] and the [`Signer`] trait: an Ed25519,
+//!   P-256 or ML-DSA-44/65/87 key that signs a message and zeroizes itself on
+//!   drop, its public half, and the interface a hardware or remote key can
+//!   implement too. ML-DSA is pure FIPS 204 with an empty context, as RFC 9964
+//!   specifies for JOSE; its private key is the 32-byte seed.
 //! - [`framing`]: what a signature over bytes the signer did not build means.
 //! - [`jws`]: the header rules, the RFC 8785 signing input and the compact
 //!   serialisation of `keys/sign-jws/0.1`, and verification.
-//! - [`di`]: the `eddsa-jcs-2022` proof configuration, hash data, proof and
-//!   verification of `keys/sign-document/0.1`.
+//! - [`di`]: the `eddsa-jcs-2022`, `mldsa44-jcs-2024`, `mldsa65-jcs-2024` and
+//!   `mldsa87-jcs-2024` proof configuration, hash data, proof and
+//!   verification of `keys/sign-document`, the suite chosen by the key and the
+//!   `proofValue` base by the suite; and Data Integrity proof sets
+//!   (VTI-KEY-103), one `assertionMethod` proof per key.
 //! - [`sshsig`]: the statement `keys/sign-sshsig/0.1` signs.
+//! - [`http_sig`]: the RFC 9421 signature base of
+//!   `keys/sign-http-message/0.1`, its checks of every covered component, the
+//!   `Signature-Input` and `Signature` members, and verification.
 //! - [`did_methods`]: which key may sign as which DID.
 //! - [`FormatRefusal`]: why a request cannot be turned into bytes to sign, each
 //!   a code the specification declares.
@@ -36,11 +44,15 @@ pub mod di;
 pub mod did_methods;
 mod error;
 pub mod framing;
+pub mod http_sig;
 pub mod jws;
 mod key;
+mod ml_dsa;
 mod refusal;
 pub mod sshsig;
 
 pub use error::{KeyParseError, SecretError, SignError, VerifyError};
-pub use key::{Algorithm, PublicKey, Signer, SigningSecret, decode_ed25519_public_key_multibase};
+pub use key::{
+    Algorithm, PublicKey, Signer, SigningSecret, decode_ed25519_public_key_multibase, did_key_vm,
+};
 pub use refusal::FormatRefusal;

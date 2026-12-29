@@ -117,6 +117,10 @@ async fn main() {
     // compiled in.
     vta_service::crypto_init::install_default_crypto_provider();
 
+    // Before any secret is loaded (VTI-OPR-010): see
+    // `vta_service::process_hardening`. Logged once tracing is up.
+    let hardening = vta_service::process_hardening::harden_process();
+
     eprintln!("VTA enclave binary starting...");
 
     let cli = Cli::parse();
@@ -176,7 +180,14 @@ async fn main() {
         vta_service::init_tracing(&config);
     }
     eprintln!("Tracing initialized.");
+    hardening.log("vta-enclave");
     print_banner();
+
+    // Before anything stamps or checks a time: an enclave's clock runs free.
+    if let Err(e) = tokio::task::block_in_place(tee::clock_sync::start) {
+        tracing::error!("FATAL: {e}. Refusing to boot.");
+        std::process::exit(1);
+    }
 
     // Are we on real Nitro hardware? Drives every un-baked-config security floor
     // and the attestation anchor below (all no-ops in simulated/dev, where the
@@ -248,18 +259,11 @@ async fn main() {
         std::process::exit(1);
     }
 
-    // `[hardened] enabled = true` is silently ignored by this binary — the enclave
-    // derives its storage-encryption key and JWT signing key from the TEE KMS
-    // bootstrap above, not from the HKDF seed path that `hardened_bootstrap` uses.
-    // Warn loudly so a misconfigured enclave config doesn't leave an operator
-    // wondering why the hardened key derivation log messages never appear.
-    if config.hardened.enabled {
-        tracing::warn!(
-            "hardened.enabled = true is set but has no effect in the TEE enclave binary \
-             — storage encryption and JWT key management are handled by TEE KMS bootstrap. \
-             Remove [hardened] from the enclave config.toml to suppress this warning."
-        );
-    }
+    // `[hardened]` has no effect in this binary: the enclave's store is always
+    // encrypted, under the storage key and JWT signing key from the TEE KMS
+    // bootstrap above, not the HKDF seed path `hardened_bootstrap` uses. Its
+    // `enabled` now defaults to true for every VTA (D8), so it is not worth a
+    // warning here.
 
     // ── Open store (vsock-proxied or local) ──
     #[cfg(feature = "vsock-store")]
@@ -273,7 +277,7 @@ async fn main() {
         }
     } else {
         match store::Store::open(&config.store) {
-            Ok(s) => s,
+            Ok(s) => s.with_layouts(vta_service::keyspaces::layouts::LAYOUTS),
             Err(e) => {
                 tracing::error!("failed to open store: {e}");
                 std::process::exit(1);
@@ -282,7 +286,7 @@ async fn main() {
     };
     #[cfg(not(feature = "vsock-store"))]
     let store = match store::Store::open(&config.store) {
-        Ok(s) => s,
+        Ok(s) => s.with_layouts(vta_service::keyspaces::layouts::LAYOUTS),
         Err(e) => {
             tracing::error!("failed to open store: {e}");
             std::process::exit(1);
@@ -427,7 +431,7 @@ async fn main() {
     // (VTI-KEY-009).
     if let Err(e) = vta_service::tee_webs::maybe_generate_webs_vta_did(
         &mut config,
-        &*seed_store,
+        &seed_store,
         &store,
         storage_encryption_key,
     )
@@ -440,6 +444,34 @@ async fn main() {
             std::process::exit(1);
         }
         tracing::warn!("VTA did:webs identity could not be minted (non-Nitro — continuing): {e}");
+    }
+
+    // ── Mint the did:webvh at key assurance level 2 on first boot ──
+    // Only when `[tee.kms] key_assurance_level = 2` asks for it (VTI-KEY-196;
+    // level 1, the default again since 2026-12-17, leaves the mint to
+    // `did_autogen` above, and this step does nothing). After
+    // the reconciliation, which restores an established identity; through the
+    // creation `vta setup` runs, on the first-boot authority only this call
+    // site holds. Fail-closed like the steps above.
+    if let Err(e) = vta_service::tee_webvh::maybe_generate_key_role_vta_did(
+        &mut config,
+        &seed_store,
+        &store,
+        storage_encryption_key,
+    )
+    .await
+    {
+        if on_nitro {
+            tracing::error!(
+                "FATAL: VTA did:webvh identity could not be minted at key assurance level 2: \
+                 {e}. Refusing to boot."
+            );
+            std::process::exit(1);
+        }
+        tracing::warn!(
+            "VTA did:webvh identity could not be minted at key assurance level 2 (non-Nitro — \
+             continuing): {e}"
+        );
     }
 
     // ── Backfill the serverless did:webvh identity into the webvh keyspace ──
@@ -456,6 +488,14 @@ async fn main() {
         )
         .await
     {
+        // `Forbidden` is the backfill refusing to restore a key-role
+        // identity's first entry over a deleted log and raise marker (#3364
+        // review, S1): the store was altered, so the boot stops on every
+        // platform. Anything else leaves the read paths to report it.
+        if matches!(e, vta_service::error::AppError::Forbidden(_)) {
+            tracing::error!(security_alert = true, "FATAL: {e}. Refusing to boot.");
+            std::process::exit(1);
+        }
         tracing::warn!("webvh identity backfill failed: {e}");
     }
 
@@ -677,6 +717,28 @@ fn print_banner() {
 mod tests {
     use super::config_floor_violation;
     use vta_service::config::TeeMode;
+
+    #[test]
+    fn clock_sync_runs_before_anything_that_reads_the_time() {
+        // Only `main`'s own body, so a mention elsewhere in the file (a doc
+        // comment, a helper above `main`) neither fails nor satisfies this.
+        let file = include_str!("main.rs");
+        let start = file.find("async fn main()").expect("main is in main.rs");
+        let len = file[start..].find("\n}\n").expect("main ends");
+        let main = &file[start..start + len];
+        let at = |call: &str| {
+            main.find(call)
+                .unwrap_or_else(|| panic!("{call} not in main"))
+        };
+        let clock = at("clock_sync::start");
+        for later in [
+            "fetch_and_apply_overlay",
+            "Store::open",
+            "bootstrap_secrets",
+        ] {
+            assert!(clock < at(later), "clock sync must run before {later}");
+        }
+    }
 
     #[test]
     fn no_enforcement_off_real_hardware() {

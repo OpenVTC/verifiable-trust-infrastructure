@@ -14,13 +14,19 @@
 //! update, rotate, delete, its log or key event log) stays with its method's
 //! own operations.
 
+#[cfg(feature = "webvh")]
+pub mod held_change;
+#[cfg(feature = "webvh")]
+pub mod holder_record;
+pub mod plans;
 pub mod primary;
+pub mod role_keys;
 
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -41,9 +47,20 @@ pub struct DidSummary {
     pub context_id: Option<String>,
     /// The DID class it was created in; `None` where none was recorded.
     pub class: Option<&'static str>,
-    /// Key assurance level. Every identity an engine here holds is level 1:
-    /// none of them is a key-role identity yet (key-roles plan).
-    pub level: u8,
+    /// Key assurance level (VTI-KEY-194, CONVENTIONS §3.4): what the
+    /// identity's current published document declares in `keyAssurance`
+    /// (VTI-KEY-197), read on every answer and never stored, so it changes
+    /// with the document — a raise (`vta/dids/upgrade`) included — and no
+    /// copy of it can go stale. `1` for every identity that is not a key-role
+    /// identity (`did:key`, and a log or key event stream declaring none).
+    ///
+    /// `Err` names why the document's `keyAssurance` cannot be read. The
+    /// level is then never guessed (CONVENTIONS §3.1): `vta/dids/get` refuses
+    /// the identity, and `vta/dids/list` reports it apart from the summaries
+    /// rather than failing every other one. Operations that read a summary
+    /// only to find or reach an identity are unaffected; the key-role ones
+    /// decide on the document itself.
+    pub level: Result<u8, String>,
     pub primary: bool,
     pub deactivated: bool,
     pub server_id: Option<String>,
@@ -51,25 +68,33 @@ pub struct DidSummary {
     pub signing_key_id: Option<String>,
     pub key_agreement_key_id: Option<String>,
     pub also_known_as: Vec<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: SystemTime,
+    pub updated_at: SystemTime,
     /// The method profile's Summary details, the inner object only.
     pub method_details: Option<Map<String, Value>>,
 }
 
 impl DidSummary {
     /// The wire form: the `DidSummary` definition's members, `methodDetails`
-    /// keyed by `method`.
-    pub fn to_value(&self) -> Value {
+    /// keyed by `method`. An error naming the problem for an identity whose
+    /// level cannot be read: `level` is required, and any value would be a
+    /// guess.
+    pub fn to_value(&self) -> Result<Value, AppError> {
+        let level = self.level.as_ref().map_err(|problem| {
+            AppError::Internal(format!(
+                "the key assurance level of {} cannot be read: {problem}",
+                self.did
+            ))
+        })?;
         let mut v = json!({
             "did": self.did,
             "method": self.method,
-            "level": self.level,
+            "level": level,
             "primary": self.primary,
             "deactivated": self.deactivated,
             "alsoKnownAs": self.also_known_as,
-            "createdAt": self.created_at.to_rfc3339(),
-            "updatedAt": self.updated_at.to_rfc3339(),
+            "createdAt": crate::clock::rfc3339_offset(self.created_at),
+            "updatedAt": crate::clock::rfc3339_offset(self.updated_at),
         });
         let o = v.as_object_mut().expect("an object literal");
         let mut put = |k: &str, val: &Option<String>| {
@@ -91,7 +116,19 @@ impl DidSummary {
                 json!({ self.method: Value::Object(details.clone()) }),
             );
         }
-        v
+        Ok(v)
+    }
+
+    /// An identity whose level cannot be read, as `vta/dids/list` reports it
+    /// in its response extension: `{did, method, contextId?, problem}`.
+    /// `None` for one whose level can.
+    pub fn unreadable_value(&self) -> Option<Value> {
+        let problem = self.level.as_ref().err()?;
+        let mut v = json!({ "did": self.did, "method": self.method, "problem": problem });
+        if let Some(c) = &self.context_id {
+            v["contextId"] = json!(c);
+        }
+        Some(v)
     }
 }
 
@@ -373,7 +410,20 @@ impl WebvhEngine {
         if let Some(s) = scid {
             forms.push(s.scid_did.as_str());
         }
-        let key_agreement_key_id = key_agreement_from_document(stores, &record.did).await?;
+        // The identity's current document, read once: its level and its key
+        // agreement key are both what it publishes, so they change together
+        // when a log entry is appended (and only once it is, Remote-First
+        // R2.1: the stored log is the published one).
+        let document =
+            crate::operations::persona::own_document(stores.persona(), &record.did).await?;
+        let level = match &document {
+            Some(document) => declared_level(&record.did, document),
+            None => Ok(1),
+        };
+        let key_agreement_key_id = match &document {
+            Some(document) => key_agreement_from_document(stores, &record.did, document).await?,
+            None => None,
+        };
         let mut details = Map::new();
         details.insert("scid".into(), json!(record.scid));
         if record.server_id != "serverless" {
@@ -389,7 +439,7 @@ impl WebvhEngine {
             method,
             context_id: Some(record.context_id.clone()),
             class: None,
-            level: 1,
+            level,
             primary: primaries.any(&forms),
             // The VTA ends a did:webvh by deleting it (`webvh/dids/delete`), so
             // every log it still holds is live.
@@ -404,16 +454,32 @@ impl WebvhEngine {
     }
 }
 
+/// The key assurance level `document` declares (VTI-KEY-197: level 1 where it
+/// declares none), or why its `keyAssurance` cannot be read. Never a guessed
+/// level 1 for an unreadable one (CONVENTIONS §3.1): the VTA renders its own
+/// documents, so one it cannot read is a fault to report.
+#[cfg(feature = "webvh")]
+fn declared_level(did: &str, document: &Value) -> Result<u8, String> {
+    vta_sdk::key_assurance::read_declaration(document)
+        .map(|d| d.level.number())
+        .map_err(|e| {
+            tracing::warn!(
+                did,
+                problem = %e,
+                "an identity's keyAssurance cannot be read; its level is not reported"
+            );
+            e.to_string()
+        })
+}
+
 /// The VTA's id for the first key the identity's current document lists under
 /// `keyAgreement`, where the VTA holds that key.
 #[cfg(feature = "webvh")]
 async fn key_agreement_from_document(
     stores: DidStores<'_>,
     did: &str,
+    doc: &Value,
 ) -> Result<Option<String>, AppError> {
-    let Some(doc) = crate::operations::persona::own_document(stores.persona(), did).await? else {
-        return Ok(None);
-    };
     let Some(first) = doc
         .get("keyAgreement")
         .and_then(Value::as_array)
@@ -520,7 +586,9 @@ impl DidEngine for WebvhEngine {
         let operations = vec![
             t::TASK_WEBVH_DIDS_CREATE_1_2,
             t::TASK_WEBVH_DIDS_GET_1_0,
-            t::TASK_WEBVH_DIDS_UPDATE_1_1,
+            t::TASK_WEBVH_DIDS_UPDATE_1_5,
+            t::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
+            t::TASK_WEBVH_DIDS_UPDATE_1_4,
             t::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
             t::TASK_WEBVH_DIDS_REALIGN_KEYS_1_0,
             t::TASK_WEBVH_DIDS_REGISTER_WITH_SERVER_1_0,
@@ -572,18 +640,14 @@ impl WebsEngine {
             "didJsonUrl".into(),
             json!(format!("https://{domain}/{}/did.json", record.mnemonic)),
         );
-        let parse = |s: &str| {
-            DateTime::parse_from_rfc3339(s)
-                .map(|t| t.with_timezone(&Utc))
-                .unwrap_or_default()
-        };
+        let parse = |s: &str| affinidi_time::parse_rfc3339(s).unwrap_or(std::time::UNIX_EPOCH);
         Ok(DidSummary {
             primary: primaries.any(&[record.did.as_str()]),
             did: record.did.clone(),
             method: "webs",
             context_id: Some(record.context_id.clone()),
             class: record.did_class.map(|c| c.as_str()),
-            level: 1,
+            level: Ok(crate::operations::did_webs::bindings::assurance_level(&record)?.number()),
             deactivated: record.deactivated,
             server_id: Some(record.server_id.clone()),
             label: record.label.clone(),
@@ -695,7 +759,11 @@ impl DidEngine for WebsEngine {
 /// id is the DID's own `did:key:<mb>#<mb>` (`vta_keys::derive_and_store_did_key`).
 pub struct KeyEngine;
 
-const DID_KEY_RECORDS: &str = "key:did:key:";
+/// The key records' family. Scanned whole and filtered by [`KeyEngine::did_of`]
+/// rather than by a `key:did:key:` prefix: that prefix ends inside a key id,
+/// which a store that hides its keys segment by segment cannot scan
+/// (post-quantum-vta design note, §5.1.1).
+const KEY_RECORDS: &str = "key:";
 
 impl KeyEngine {
     /// The DID a key record is, if it is a `did:key`'s own key, active.
@@ -717,7 +785,7 @@ impl KeyEngine {
             method: "key",
             context_id: record.context_id.clone(),
             class: None,
-            level: 1,
+            level: Ok(1),
             deactivated: false,
             server_id: None,
             label: record.label.clone(),
@@ -734,7 +802,12 @@ impl KeyEngine {
         keys_ks: &KeyspaceHandle,
     ) -> Result<Vec<(vta_sdk::keys::KeyRecord, String)>, AppError> {
         let mut out = Vec::new();
-        for (_, value) in keys_ks.prefix_iter_raw(DID_KEY_RECORDS).await? {
+        for (key, value) in keys_ks.prefix_iter_raw(KEY_RECORDS).await? {
+            // Filter on the logical key before parsing, so a record of
+            // another kind is neither decoded nor able to fail the listing.
+            if !key.starts_with(b"key:did:key:") {
+                continue;
+            }
             let record: vta_sdk::keys::KeyRecord = serde_json::from_slice(&value)?;
             if let Some(did) = Self::did_of(&record) {
                 out.push((record, did));

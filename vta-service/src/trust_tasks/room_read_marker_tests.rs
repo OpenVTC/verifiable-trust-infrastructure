@@ -76,7 +76,7 @@ async fn fixture() -> Fixture {
                 &state.internal_ks,
                 &state.contexts_ks,
                 &state.acl_ks,
-                &state.seed_store,
+                &state.key_engine,
                 &state.audit_sink,
                 context,
                 key,
@@ -426,6 +426,7 @@ async fn list_0_3_returns_the_marker_only_when_asked() {
     set(&f, marker(415, Some(SEEN_AT))).await;
     let alice = client(ALICE_PHONE, "alice");
     let listed = list(&f, LIST_0_3, &alice, json!({ "includePersonal": true })).await;
+    #[allow(deprecated)] // list/0.3 is superseded by 0.4 and still served
     let _: vti_specs::rooms::keys::list::v0_3::Response =
         serde_json::from_value(listed["payload"].clone()).unwrap();
     assert_eq!(
@@ -470,7 +471,7 @@ async fn watching(f: &Fixture, caller: &str, member: &str, room: &str) {
         room,
         HOST,
         MEDIATOR,
-        chrono::Utc::now().timestamp() + 3600,
+        affinidi_time::unix_seconds(crate::clock::now()) + 3600,
     )
     .unwrap();
     f.state.room_key_watches.put(&record).await.unwrap();
@@ -485,8 +486,9 @@ fn moved_pushes(f: &Fixture) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// The window, and time for a loaded machine to sign and send what it held.
 async fn after_the_window() {
-    tokio::time::sleep(MOVED_COALESCE + Duration::from_millis(250)).await;
+    tokio::time::sleep(MOVED_COALESCE + Duration::from_secs(1)).await;
 }
 
 /// `moved` Producer items 1–2: only the member's other clients watching the room as that

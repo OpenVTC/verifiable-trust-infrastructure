@@ -31,8 +31,8 @@
 //! it lasts and leaves the entry exactly as it was for when it is cancelled.
 
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
-use chrono::Utc;
 use serde_json::Value;
 use vtc_audit::{AuditEvent, GroupGrantsChangedData};
 use vti_common::error::AppError;
@@ -40,7 +40,7 @@ use vti_common::error::AppError;
 use super::bindings::{self, Binding};
 use super::{Group, JoinPolicy};
 use crate::acl::group_grant::GroupGrant;
-use crate::acl::{AdminRole, CapRef, VtcAclEntry, get_acl_entry, store_acl_entry};
+use crate::acl::{AdminRole, CapRef, VtcAclEntry, get_acl_entry};
 use crate::server::AppState;
 
 /// A `grants` or `role` binding's terms.
@@ -185,7 +185,7 @@ async fn desired(state: &AppState, entry: &VtcAclEntry) -> Result<Vec<GroupGrant
     let Some(entry_id) = crate::directory::cards::entry_of(ks, &entry.did).await? else {
         return Ok(Vec::new());
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut out: Vec<GroupGrant> = Vec::new();
     for m in super::groups_of(ks, &entry_id).await? {
         if m.state != "active" {
@@ -205,7 +205,7 @@ pub(crate) async fn rows_for(
     state: &AppState,
     entry: &VtcAclEntry,
     group: &Group,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<GroupGrant>, AppError> {
     if group.kind == super::GroupKind::Dynamic || group.join_policy != JoinPolicy::Closed {
         return Ok(Vec::new());
@@ -218,7 +218,19 @@ pub(crate) async fn rows_for(
         let Some(ab) = AuthorityBinding::from_spec(&b.binding) else {
             continue;
         };
-        let binder_did = binder(&b);
+        // A departure or re-establishment records the binder here, in the ACL
+        // keyspace beside the rows (VTI-ACL-075): a suspended or withdrawn
+        // binding provisions nothing, a transferred one its adopter's.
+        let record =
+            crate::acl::departure::binder_record(&state.acl_ks, &group.group_id, &b.binding_id)
+                .await?;
+        if record
+            .as_ref()
+            .is_some_and(|r| r.suspension.is_some() || r.withdrawn)
+        {
+            continue;
+        }
+        let binder_did = record.as_ref().map_or(binder(&b), |r| r.binder.as_str());
         let Some(binder_entry) = get_acl_entry(&state.acl_ks, binder_did).await? else {
             continue;
         };
@@ -233,6 +245,8 @@ pub(crate) async fn rows_for(
                 binding_id: b.binding_id.clone(),
                 delegated_by: binder_did.to_string(),
                 granted_at: now,
+                delegator_entry: binder_entry.lineage.entry_id.clone(),
+                delegator_departed: false,
             };
             if let Some(held) = entry.group_grants.iter().find(|g| g.same_row(&row)) {
                 row.granted_at = held.granted_at;
@@ -285,7 +299,7 @@ impl Provisioned {
 pub async fn provision(state: &AppState, did: &str) -> Result<Provisioned, AppError> {
     let changed = {
         let _guard = crate::git_ns::store::write_lock().await;
-        let Some(mut entry) = get_acl_entry(&state.acl_ks, did).await? else {
+        let Some(entry) = get_acl_entry(&state.acl_ks, did).await? else {
             return Ok(Provisioned::default());
         };
         let want = desired(state, &entry).await?;
@@ -305,8 +319,18 @@ pub async fn provision(state: &AppState, did: &str) -> Result<Provisioned, AppEr
         if changed.is_empty() {
             return Ok(changed);
         }
-        entry.group_grants = want;
-        store_acl_entry(&state.acl_ks, &entry).await?;
+        // Only the group grants are written — this writer's own field, which
+        // nothing else changes outside the lock held here — onto the entry as
+        // stored when the write lands, so a change made to the rest of it
+        // meanwhile (an administrator's narrowing) is kept.
+        let written = crate::acl::modify_acl_entry(&state.acl_ks, did, |stored| {
+            stored.group_grants = want.clone();
+            Ok(())
+        })
+        .await?;
+        if written.is_none() {
+            return Ok(Provisioned::default());
+        }
         changed
     };
     audit(state, did, &changed).await;
@@ -499,7 +523,9 @@ mod tests {
             group_id: "grp_a".into(),
             binding_id: "gb_a".into(),
             delegated_by: "did:key:zB".into(),
-            granted_at: Utc::now(),
+            granted_at: SystemTime::now(),
+            delegator_entry: None,
+            delegator_departed: false,
         }];
         assert!(binder.holds(&invite));
         assert!(!binder_holds(&binder, &invite));

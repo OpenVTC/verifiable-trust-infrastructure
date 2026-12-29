@@ -17,6 +17,9 @@
 // on this crate) can install the rustls aws-lc-rs CryptoProvider at startup
 // without taking a direct `vta-sdk` dependency.
 pub use vta_sdk::crypto_init;
+/// Process-level protection for secret material in memory, re-exported so a
+/// front-end such as `vta-enclave` applies it without its own `vti-common` dep.
+pub use vti_common::process_hardening;
 
 pub mod acl;
 /// Structured audit logging (the `audit!` tracing macro + audit-keyspace
@@ -43,7 +46,12 @@ pub use vta_backup::{backup_bundle_store, backup_bundle_sweeper};
 /// feature gates the same `TeeConfig` / `TeeMode` items, wired to
 /// `vta-config/tee` in `Cargo.toml`.
 pub use vta_config as config;
+#[cfg(test)]
+mod chrono_forms_tests;
 pub mod cli_store;
+pub(crate) mod clock;
+/// Retired `config.toml` settings: commented out at boot and by `vta config migrate`.
+pub mod config_migrate;
 /// Shared mid-layer services (trust-context store, sealed-transfer seal
 /// helper, anti-replay nonce store), extracted to the `vta-support` crate and
 /// re-exported so every `crate::{contexts,seal,sealed_nonce_store}::…` path is
@@ -57,6 +65,9 @@ pub mod didcomm_bridge;
 /// A VTA run inside another application's process ([`embedded::EmbeddedVta`]).
 pub mod embedded;
 pub mod error;
+/// Replies held for the next mediator session after the one they arrived on
+/// ended for a replacement of this VTA's own keys (VTI-KEY-125).
+pub mod held_replies;
 /// Key management (master seed, BIP-32 derivation, wrapping, seed-store
 /// backends), extracted to the `vta-keys` crate. Re-exported as `crate::keys`
 /// so every `crate::keys::…` path stays unchanged and `vta_service::keys` keeps
@@ -85,8 +96,14 @@ pub mod routes;
 /// Durable did:scid version floors for the identities this VTA authorises
 /// (VTI-KEY-162).
 pub mod scid_floors;
+/// Moving a cleartext master seed to a protected backend at boot (D7).
+pub mod seed_move;
 pub use vta_support::seal;
 pub use vta_support::sealed_nonce_store;
+/// The first-boot authority the VTA's own level-2 identity is minted on
+/// (VTI-VTA-008): setup's, or a TEE first boot's.
+#[cfg(any(feature = "setup", all(feature = "tee", feature = "webvh")))]
+pub mod first_boot;
 pub mod server;
 /// The setup engine `vta setup` runs, usable by an application that runs a
 /// VTA in its own process (see [`server::run_with`]).

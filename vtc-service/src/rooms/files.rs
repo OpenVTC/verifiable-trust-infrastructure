@@ -11,8 +11,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::store::at_rest::OpenKeyspace;
 use vti_common::error::AppError;
-use vti_common::store::Store;
 use vti_rooms::blobs::BlobHost;
 
 use super::storage_configs::RoomStorage;
@@ -28,7 +28,7 @@ use crate::store::keyspaces;
 /// is opened over whatever configs are already stored, and room files stay off. That is
 /// every configuration written before room files existed, and it must keep starting.
 pub async fn open_room_storage(
-    store: &Store,
+    store: &impl OpenKeyspace,
     data_dir: &Path,
     config: Option<&RoomFilesConfig>,
     community_did: Option<&str>,
@@ -94,7 +94,7 @@ async fn absolute_dir(path: PathBuf, cwd: &Path) -> Result<PathBuf, AppError> {
 /// committed blobs in the configs `storage` holds. Staging sits under the data directory.
 /// With no section, uploads are refused; files already stored are still served.
 pub fn open_blob_host(
-    store: &Store,
+    store: &impl OpenKeyspace,
     data_dir: &Path,
     config: Option<&RoomFilesConfig>,
     storage: Arc<RoomStorage>,
@@ -177,6 +177,7 @@ pub(crate) fn host_limits() -> vti_rooms::signal_delay::HostLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vti_common::store::Store;
 
     /// No `[rooms.files]` section — every configuration written before room files
     /// existed — opens without touching the disk: no directory, no seeded config, and

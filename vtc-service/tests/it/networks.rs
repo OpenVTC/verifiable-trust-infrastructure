@@ -3,12 +3,13 @@
 //! and its code asserted (the error-code census names these tests).
 
 use std::sync::Arc;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::extract::State as AxState;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use vtc_service::credentials::LocalSigner;
@@ -52,6 +53,7 @@ const DELIVER_ERR_ROLE_UNREGISTERED: &str = "vtc/networks/deliver:roleUnregister
 const DELIVER_ERR_ENVELOPE_INVALID: &str = "vtc/networks/deliver:envelopeInvalid";
 const PREVIEW_ERR_NETWORK_UNREACHABLE: &str = "vtc/networks/preview:networkUnreachable";
 const PREVIEW_ERR_NETWORK_MISMATCH: &str = "vtc/networks/preview:networkMismatch";
+const SHOW_ERR_NOT_FOUND: &str = "vtc/networks/show:notFound";
 
 fn tt_error_code(body: &Value) -> &str {
     body["payload"]["code"].as_str().unwrap_or_default()
@@ -85,7 +87,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
     let identity = Identity::generate();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let at = Utc::now() - Duration::seconds(60);
+    let at = SystemTime::now() - clock::seconds(60);
     let mut listing = listing_vsc(
         identity.did(),
         community,
@@ -103,7 +105,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
         identity.did(),
         community,
         at,
-        Some(at + Duration::days(30)),
+        Some(at + clock::days(30)),
         json!([]),
     );
     let did = identity.did().to_string();
@@ -160,7 +162,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     "issuer": me,
                     "recipient": issuer,
                     "threadId": doc["id"],
-                    "issuedAt": Utc::now(),
+                    "issuedAt": vtc_service::clock::rfc3339(SystemTime::now()),
                     "payload": payload,
                 })),
             )
@@ -235,7 +237,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     &issuer,
                     &me,
                     &LocalDidKeyResolver,
-                    Utc::now(),
+                    SystemTime::now(),
                 )
                 .await
                 else {
@@ -245,7 +247,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     &me,
                     &reg.group,
                     &doc,
-                    Utc::now() - Duration::seconds(30),
+                    SystemTime::now() - clock::seconds(30),
                     json!([]),
                 )
                 .unwrap();
@@ -254,7 +256,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                 answer(json!({ "group": {
                     "member": issuer, "role": reg.role, "group": reg.group,
                     "endpoint": reg.endpoint, "registration": doc, "acceptance": acc,
-                    "registeredAt": Utc::now(),
+                    "registeredAt": vtc_service::clock::rfc3339(SystemTime::now()),
                 } }))
             }
             "vtn/membership/acknowledge" => {
@@ -266,7 +268,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     &n.offer,
                     &issuer,
                     &LocalDidKeyResolver,
-                    Utc::now(),
+                    SystemTime::now(),
                 )
                 .await
                 .is_err()
@@ -289,7 +291,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     &n.listing,
                     n.grant.as_ref(),
                     &LocalDidKeyResolver,
-                    Utc::now(),
+                    SystemTime::now(),
                 )
                 .await
                 .is_err()
@@ -331,11 +333,11 @@ async fn fixture() -> Fixture {
         .unwrap();
     let admin = GatedAdmin::new(&vtc).await;
     // A group with a DID of its own, to serve the network's admins.
-    let now = Utc::now();
+    let now = SystemTime::now();
     let group: vtc_service::groups::Group = serde_json::from_value(json!({
         "groupId": "admins", "groupDid": Identity::generate().did(), "signingKeyId": "k",
         "name": "Admins", "joinPolicy": "closed", "visibility": "members", "showMembers": "admins",
-        "issuesCredentials": true, "createdAt": now, "updatedAt": now,
+        "issuesCredentials": true, "createdAt": vtc_service::clock::rfc3339(now), "updatedAt": vtc_service::clock::rfc3339(now),
     }))
     .unwrap();
     vtc_service::groups::put(vtc.state.directory.ks(), &group)
@@ -352,6 +354,17 @@ impl Fixture {
 
 fn admins() -> Value {
     json!([{ "role": "admins", "groupId": "admins" }])
+}
+
+/// A network the community holds no membership of is `show`'s declared `notFound`
+/// (trustoverip/dtgwg-trust-tasks-tf#1433), not a generic `taskFailed`.
+#[tokio::test]
+async fn show_for_a_network_the_community_is_not_in_is_the_declared_not_found() {
+    let f = fixture().await;
+    let (_, r) = f
+        .call(SHOW, json!({ "network": Identity::generate().did() }))
+        .await;
+    assert_eq!(tt_error_code(&r), SHOW_ERR_NOT_FOUND, "{r}");
 }
 
 #[tokio::test]
@@ -558,8 +571,8 @@ async fn envelope(origin: &Identity, hop: &Identity, group: &str) -> Value {
             body: "09:00 UTC".into(),
             reply_to: None,
         },
-        Duration::hours(1),
-        Utc::now(),
+        clock::hours(1),
+        SystemTime::now(),
     )
     .await
     .unwrap();
@@ -575,7 +588,7 @@ async fn delivery(network: &Identity, to: &str, role: &str, envelope: &Value) ->
         "type": DELIVER,
         "issuer": network.did(),
         "recipient": to,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": clock::rfc3339_offset(SystemTime::now()),
         "payload": { "role": role, "envelope": envelope },
     });
     network

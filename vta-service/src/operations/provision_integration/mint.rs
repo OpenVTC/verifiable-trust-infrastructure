@@ -53,11 +53,14 @@ async fn mint_did_key_from_template(
     template: &vta_sdk::did_templates::DidTemplate,
     template_ref: &DidTemplateRef,
     label: String,
-    purpose: &str, // logged — "admin" / "integration"
+    // What the key is for, recorded on its key record (VTI-KEY-021) and logged:
+    // an administrator's credential, or the integration's own identity.
+    purpose: vta_sdk::keys::KeyPurpose,
 ) -> Result<MintedDidKey, AppError> {
-    use crate::keys::derive_and_store_did_key;
-    use crate::keys::seeds::{get_active_seed_id, load_seed_bytes};
-
+    crate::operations::did_templates::refuse_reserved_caller_vars(
+        template,
+        template_ref.vars.keys().map(String::as_str),
+    )?;
     let ctx = crate::contexts::get_context(&state.contexts_ks, context)
         .await?
         .ok_or_else(|| {
@@ -65,43 +68,38 @@ async fn mint_did_key_from_template(
                 "context '{context}' disappeared between precondition check and did:key mint"
             ))
         })?;
-    let active_seed_id = get_active_seed_id(&state.keys_ks)
-        .await
-        .map_err(|e| AppError::Internal(format!("active seed id: {e}")))?;
-    let seed = load_seed_bytes(&state.keys_ks, &*state.seed_store, Some(active_seed_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("load seed: {e}")))?;
-
-    let (minted_did, signing_priv_mb) = derive_and_store_did_key(
-        &seed,
-        &ctx.base_path,
-        context,
-        &label,
-        &state.keys_ks,
-        Some(active_seed_id),
-    )
-    .await
-    .map_err(|e| AppError::Internal(format!("derive did:key: {e}")))?;
+    let active_seed_id = state.key_engine.active_seed_id(&state.keys_ks).await?;
+    let (minted_did, signing_priv_mb) = state
+        .key_engine
+        .did_key(
+            &state.keys_ks,
+            active_seed_id,
+            &ctx.base_path,
+            context,
+            &label,
+            purpose,
+        )
+        .await?;
 
     // The did:key multibase IS the signing key's pub multibase by
     // construction — the prefix `did:key:` is purely structural.
     let signing_pub_mb = minted_did
         .strip_prefix("did:key:")
-        .ok_or_else(|| {
-            AppError::Internal("derive_and_store_did_key returned a non-did:key DID".into())
-        })?
+        .ok_or_else(|| AppError::Internal("the engine minted a non-did:key DID".into()))?
         .to_string();
     let signing_key_id = format!("{minted_did}#{signing_pub_mb}");
 
     // Render the template — validates required vars + the rendered
     // document shape. For did:key the doc isn't published (the DID is
     // self-resolving), but the render still validates the template.
+    // The DID and its key are the ones just minted: the caller's variables go
+    // first, and a request naming either was refused before the mint.
     let mut tpl_vars = TemplateVars::new();
-    tpl_vars.insert_string("DID", &minted_did);
-    tpl_vars.insert_string("SIGNING_KEY_MB", &signing_pub_mb);
     for (k, v) in &template_ref.vars {
         tpl_vars.insert(k.clone(), v.clone());
     }
+    tpl_vars.insert_string("DID", &minted_did);
+    tpl_vars.insert_string("SIGNING_KEY_MB", &signing_pub_mb);
     let rendered_document = template.render(&tpl_vars).map_err(|e| {
         AppError::Validation(format!(
             "template '{}' render failed: {e}",
@@ -135,7 +133,7 @@ async fn mint_did_key_from_template(
         did = %minted_did,
         context = %context,
         template = %template_ref.name,
-        purpose,
+        %purpose,
         "minted did:key via template"
     );
 
@@ -207,7 +205,7 @@ pub(super) async fn mint_admin_via_template(
         &admin_tpl,
         admin_template_ref,
         format!("admin DID for context {context} (provision-integration)"),
-        "admin",
+        vta_sdk::keys::KeyPurpose::AdminCredential,
     )
     .await?;
 
@@ -267,7 +265,7 @@ pub(super) async fn mint_integration_via_did_key_template(
         &template,
         &template_ref,
         label,
-        "integration",
+        vta_sdk::keys::KeyPurpose::DidKeyIdentity,
     )
     .await?;
 

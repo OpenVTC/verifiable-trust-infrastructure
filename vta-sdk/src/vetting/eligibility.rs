@@ -28,7 +28,6 @@
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::{DateTime, Utc};
 use dtg_credentials::{DTGCredentialType, IssuerScope};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -150,7 +149,7 @@ pub struct EligibilityExpectations<'a> {
     /// `domain` must carry.
     pub domain: &'a str,
     /// Verification time.
-    pub now: DateTime<Utc>,
+    pub now: std::time::SystemTime,
 }
 
 /// A role credential that makes the presenting vetter eligible.
@@ -160,8 +159,8 @@ pub struct EligibilityExpectations<'a> {
 #[derive(Debug, Clone)]
 pub struct VerifiedEligibility {
     credential_id: Option<String>,
-    valid_from: DateTime<Utc>,
-    valid_until: DateTime<Utc>,
+    valid_from: std::time::SystemTime,
+    valid_until: std::time::SystemTime,
     credential_status: Option<Value>,
 }
 
@@ -174,13 +173,13 @@ impl VerifiedEligibility {
 
     /// The role credential's `validFrom`.
     #[must_use]
-    pub fn valid_from(&self) -> DateTime<Utc> {
+    pub fn valid_from(&self) -> std::time::SystemTime {
         self.valid_from
     }
 
     /// The role credential's `validUntil`.
     #[must_use]
-    pub fn valid_until(&self) -> DateTime<Utc> {
+    pub fn valid_until(&self) -> std::time::SystemTime {
         self.valid_until
     }
 
@@ -344,7 +343,16 @@ async fn verify_role_credential(
     let valid_until = vac
         .valid_until()
         .ok_or_else(|| malformed("no validUntil — a role grant is bounded".into()))?;
-    if vac.valid_from() > expect.now + CLOCK_SKEW || expect.now > valid_until + CLOCK_SKEW {
+    let valid_from = vac.valid_from();
+    // An instant past what the platform holds is outside the window.
+    if expect
+        .now
+        .checked_add(CLOCK_SKEW)
+        .is_none_or(|latest| valid_from > latest)
+        || valid_until
+            .checked_add(CLOCK_SKEW)
+            .is_none_or(|end| expect.now > end)
+    {
         return Err(VettingError::Expired(ROLE_WHAT));
     }
     let signer = verify_attached_proof(
@@ -362,7 +370,7 @@ async fn verify_role_credential(
     }
     Ok(VerifiedEligibility {
         credential_id: vac.id().map(str::to_string),
-        valid_from: vac.valid_from(),
+        valid_from,
         valid_until,
         credential_status: vac.credential().credential_status.clone(),
     })
@@ -372,7 +380,6 @@ async fn verify_role_credential(
 mod tests {
     use super::*;
     use crate::vetting::test_support::{did, secret};
-    use chrono::Duration;
     use dtg_credentials::DTGCredential;
 
     /// The `id` of the `vetting/request` document being answered.
@@ -387,8 +394,8 @@ mod tests {
         subject: &str,
         community_did: &str,
         role: &str,
-        valid_from: DateTime<Utc>,
-        valid_until: DateTime<Utc>,
+        valid_from: std::time::SystemTime,
+        valid_until: std::time::SystemTime,
     ) -> Value {
         let mut credential = DTGCredential::new_vac(
             did(community),
@@ -408,15 +415,15 @@ mod tests {
     }
 
     async fn live_vac(community: &Secret, vetter: &Secret, role: &str) -> Value {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let c = did(community);
         role_vac(
             community,
             &did(vetter),
             &c,
             role,
-            now - Duration::days(1),
-            now + Duration::days(364),
+            now - std::time::Duration::from_secs(86_400),
+            now + std::time::Duration::from_secs(86_400 * 364),
         )
         .await
     }
@@ -435,7 +442,7 @@ mod tests {
                 role,
                 challenge: CHALLENGE,
                 domain: DOMAIN,
-                now: Utc::now(),
+                now: affinidi_time::now(),
             },
             &TrustTaskVmResolver::did_key_only(),
         )
@@ -570,14 +577,14 @@ mod tests {
 
         // A credential that *claims* this community's scope but was signed by
         // another is not a community role credential at all.
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let forged = role_vac(
             &other,
             &did(&vetter),
             &did(&community),
             "vetter",
-            now - Duration::days(1),
-            now + Duration::days(30),
+            now - std::time::Duration::from_secs(86_400),
+            now + std::time::Duration::from_secs(86_400 * 30),
         )
         .await;
         assert_eq!(community_roles(&forged), None);
@@ -618,7 +625,12 @@ mod tests {
     async fn a_tampered_role_credential_is_refused() {
         let (community, vetter) = (secret(0xC0), secret(0x11));
         let mut vac = live_vac(&community, &vetter, "vetter").await;
-        vac["validUntil"] = json!((Utc::now() + Duration::days(3650)).to_rfc3339());
+        vac["validUntil"] = json!(
+            crate::tt_time::rfc3339_offset(
+                affinidi_time::now() + std::time::Duration::from_secs(86_400 * 3650)
+            )
+            .unwrap()
+        );
         let vp = build_eligibility_vp(&vetter, vec![vac], CHALLENGE, DOMAIN)
             .await
             .unwrap();
@@ -631,14 +643,14 @@ mod tests {
     #[tokio::test]
     async fn an_expired_role_credential_is_refused() {
         let (community, vetter) = (secret(0xC0), secret(0x11));
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let vac = role_vac(
             &community,
             &did(&vetter),
             &did(&community),
             "vetter",
-            now - Duration::days(400),
-            now - Duration::days(1),
+            now - std::time::Duration::from_secs(86_400 * 400),
+            now - std::time::Duration::from_secs(86_400),
         )
         .await;
         let vp = build_eligibility_vp(&vetter, vec![vac], CHALLENGE, DOMAIN)
@@ -694,15 +706,15 @@ mod tests {
     /// A role VAC signed by `community`, conferring `role:vetter` on `vetter`
     /// in its own scope, declaring `scope` for the community.
     async fn scoped_vac(community: &Secret, vetter: &Secret, scope: IssuerScope) -> Value {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mut vac = DTGCredential::new_vac(
             did(community),
             scope,
             did(vetter),
             did(community),
             vec!["role:vetter".into()],
-            now - Duration::days(1),
-            now + Duration::days(30),
+            now - std::time::Duration::from_secs(86_400),
+            now + std::time::Duration::from_secs(86_400 * 30),
         )
         .unwrap();
         vac.sign(community, None).await.unwrap();
@@ -731,15 +743,15 @@ mod tests {
     #[tokio::test]
     async fn a_catalog_community_role_vac_verifies_under_either_scope() {
         let (community, vetter) = (secret(0xC0), secret(0x11));
-        let now = Utc::now();
+        let now = affinidi_time::now();
         for scope in [IssuerScope::Directed, IssuerScope::Public] {
             let mut vac = DTGCredential::new_community_role_vac(
                 did(&community),
                 scope,
                 did(&vetter),
                 "vetter",
-                now - Duration::days(1),
-                now + Duration::days(30),
+                now - std::time::Duration::from_secs(86_400),
+                now + std::time::Duration::from_secs(86_400 * 30),
             )
             .unwrap();
             vac.sign(&community, None).await.unwrap();
@@ -772,7 +784,7 @@ mod tests {
 
     #[test]
     fn only_community_issued_role_vacs_are_role_credentials() {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let vac = |issuer: &str, scope: &str, actions: &[&str]| {
             let vac = DTGCredential::new_vac(
                 issuer.into(),
@@ -781,7 +793,7 @@ mod tests {
                 scope.into(),
                 actions.iter().map(|a| a.to_string()).collect(),
                 now,
-                now + Duration::days(1),
+                now + std::time::Duration::from_secs(86_400),
             )
             .unwrap();
             crate::vetting::tests_support_json(&vac)

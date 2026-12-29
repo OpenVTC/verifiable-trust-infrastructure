@@ -337,6 +337,11 @@ pub fn to_multibase(hash: &Hash) -> String {
     multibase::encode(multibase::Base::Base58Btc, mh)
 }
 
+/// The longest multibase string a 34-byte sha2-256 multihash can encode to:
+/// base2, one prefix character and eight per byte. Base58btc, what
+/// [`to_multibase`] writes, is 47.
+const MAX_COMMITMENT_CHARS: usize = 1 + 34 * 8;
+
 /// Read a wire `dataCommitment` back to a [`Hash`].
 ///
 /// Refuses anything that is not a sha2-256 multihash. A commitment is what a
@@ -344,6 +349,16 @@ pub fn to_multibase(hash: &Hash) -> String {
 /// compute would turn "these two roots differ" into "these two roots are not
 /// comparable" without saying so.
 pub fn from_multibase(value: &str) -> Result<Hash, MerkleError> {
+    // Before decoding (SEC-4254 VTI-B153): the value is the host's to choose,
+    // base58 decoding is quadratic in its length, and a sha2-256 multihash is
+    // 34 bytes — at most `MAX_COMMITMENT_CHARS` characters in any multibase
+    // base. The error echoes only a bounded prefix of what was sent.
+    if value.len() > MAX_COMMITMENT_CHARS {
+        return Err(MerkleError::NotACommitment {
+            value: value.chars().take(MAX_COMMITMENT_CHARS).collect(),
+            why: "longer than any multibase encoding of a sha2-256 multihash",
+        });
+    }
     let (_, bytes) = multibase::decode(value).map_err(|_| MerkleError::NotACommitment {
         value: value.to_string(),
         why: "not valid multibase",
@@ -364,6 +379,27 @@ pub fn from_multibase(value: &str) -> Result<Hash, MerkleError> {
 mod tests {
     use super::*;
     use crate::RecordStatus;
+
+    /// SEC-4254 VTI-B153: an over-long commitment is refused before it is
+    /// decoded, and the refusal does not echo it whole; every real encoding of
+    /// a commitment still reads back, base2 (the longest) included.
+    #[test]
+    fn an_over_long_commitment_is_refused_before_decoding() {
+        let huge = format!("z{}", "2".repeat(1_000_000));
+        let err = from_multibase(&huge).expect_err("over-long");
+        let MerkleError::NotACommitment { value, .. } = &err else {
+            panic!("{err:?}");
+        };
+        assert!(value.len() <= MAX_COMMITMENT_CHARS);
+
+        let hash: Hash = [7u8; 32];
+        assert_eq!(from_multibase(&to_multibase(&hash)).unwrap(), hash);
+        let mut mh = vec![0x12, 0x20];
+        mh.extend_from_slice(&hash);
+        let base2 = multibase::encode(multibase::Base::Base2, &mh);
+        assert_eq!(base2.len(), MAX_COMMITMENT_CHARS);
+        assert_eq!(from_multibase(&base2).unwrap(), hash);
+    }
 
     fn record(key: &str, version: u64) -> Record {
         Record {

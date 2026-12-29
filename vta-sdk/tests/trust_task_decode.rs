@@ -41,8 +41,6 @@
 // client half of the seam to check.
 #![cfg(feature = "client")]
 
-use chrono::{TimeZone, Utc};
-
 use vta_sdk::client::{AclEntryResponse, AclListResponse, ContextResponse, RenameKeyResponse};
 use vta_sdk::protocols::acl_management::v0_2::{
     AclEntry, AuthorityScope, CapabilityScope, KeyScope,
@@ -75,8 +73,8 @@ where
     }
 }
 
-fn ts() -> chrono::DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 8, 19, 9, 0, 0).unwrap()
+fn ts() -> std::time::SystemTime {
+    affinidi_time::parse_rfc3339("2026-08-19T09:00:00Z").unwrap()
 }
 
 // ── ACL ─────────────────────────────────────────────────────────────

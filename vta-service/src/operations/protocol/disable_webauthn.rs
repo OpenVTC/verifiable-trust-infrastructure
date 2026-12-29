@@ -28,12 +28,15 @@ use vti_common::telemetry::{TelemetryEvent, TelemetryKind};
 use crate::auth::AuthClaims;
 use crate::config::AppConfig;
 use crate::error::AppError;
+use crate::operations::config::{
+    CONFIG_FILE_REFUSED, CONFIG_FILE_REFUSED_AFTER_PUBLISH, change_config, check_config_file,
+};
 use crate::operations::did_webvh::UpdateDidWebvhError;
 use crate::operations::protocol::document::DocumentPatchError;
 use crate::operations::protocol::passkey_vm_cleanup::{self, CleanupSummary};
 use crate::operations::protocol::service_lifecycle::{
     DisableMutationError, ServiceLifecycle, WebauthnService, check_disable_preconditions,
-    publish_patch,
+    config_file_failure, publish_patch,
 };
 use crate::operations::protocol::{OpContext, PROTOCOL_LOCK, ServiceOpDeps, snapshot};
 
@@ -136,6 +139,12 @@ pub async fn disable_webauthn(
     )
     .await?;
 
+    // Before any passkey is stripped or anything published: a config file that
+    // cannot take the change refuses the disable with nothing to undo.
+    check_config_file(deps.config).await.map_err(|e| {
+        DisableWebauthnError::ConfigPersistence(config_file_failure(&e, CONFIG_FILE_REFUSED))
+    })?;
+
     // Snapshot BEFORE the mutation (spec §3.5a): re-enables WebAuthn at the
     // prior URL on rollback.
     snapshot::write(
@@ -155,8 +164,9 @@ pub async fn disable_webauthn(
         deps.imported_ks,
         deps.contexts_ks,
         deps.webvh_ks,
+        deps.plans_ks,
         deps.audit,
-        deps.seed_store,
+        deps.key_engine,
         deps.did_resolver,
         deps.didcomm_bridge,
         auth,
@@ -183,6 +193,9 @@ pub async fn disable_webauthn(
     )
     .await?;
 
+    // Failing here (the disk filled up since the check above) leaves WebAuthn on
+    // in the config and gone from the document. Enable accepts that state, and
+    // a disable after it completes.
     persist_webauthn_disabled(deps.config).await?;
 
     let mut event = TelemetryEvent::new(TelemetryKind::ServicesWebauthnDisable)
@@ -222,16 +235,15 @@ pub async fn disable_webauthn(
 async fn persist_webauthn_disabled(
     config: &Arc<RwLock<AppConfig>>,
 ) -> Result<(), DisableWebauthnError> {
-    let (contents, path) = {
-        let mut cfg = config.write().await;
+    change_config(config, |cfg| {
         cfg.services.webauthn = false;
-        let contents = cfg
-            .to_runtime_toml()
-            .map_err(|e| DisableWebauthnError::ConfigPersistence(e.to_string()))?;
-        let path = cfg.config_path.clone();
-        (contents, path)
-    };
-    std::fs::write(&path, contents)
-        .map_err(|e| DisableWebauthnError::ConfigPersistence(e.to_string()))?;
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| {
+        DisableWebauthnError::ConfigPersistence(config_file_failure(
+            &e,
+            CONFIG_FILE_REFUSED_AFTER_PUBLISH,
+        ))
+    })
 }

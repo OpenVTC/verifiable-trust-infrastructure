@@ -10,10 +10,14 @@ use vta_service::embedded::EmbeddedVta;
 use vta_service::setup::{SilentUi, WizardInputs, apply_inputs};
 
 /// Set up a personal VTA with `admin` as its owner: a REST-only, `did:key` VTA
-/// whose seed sits in a plaintext file under the data directory (the test
-/// stand-in for the host application's own protected storage).
+/// whose seed sits in an encrypted file under the data directory, keyed by a
+/// passphrase file (the test stand-in for the host application's own protected
+/// storage; a cleartext seed is refused, since the store is always encrypted
+/// under a key derived from it).
 async fn set_up(root: &std::path::Path, admin: &str) -> AppConfig {
     let config_path = root.join("config.toml");
+    let passphrase = root.join("seed-passphrase");
+    std::fs::write(&passphrase, "embedded test passphrase").expect("passphrase file");
     let inputs: WizardInputs = toml::from_str(&format!(
         r#"
         config_path = {config:?}
@@ -29,7 +33,8 @@ async fn set_up(root: &std::path::Path, admin: &str) -> AppConfig {
         didcomm = false
 
         [secrets]
-        backend = "plaintext"
+        backend = "encrypted_file"
+        kek = {{ source = "passphrase", file = {passphrase:?} }}
 
         [messaging]
         kind = "skip"
@@ -39,6 +44,7 @@ async fn set_up(root: &std::path::Path, admin: &str) -> AppConfig {
         "#,
         config = config_path.display().to_string(),
         data = root.join("data").display().to_string(),
+        passphrase = passphrase.display().to_string(),
     ))
     .expect("setup inputs");
     apply_inputs(inputs, &SilentUi).await.expect("setup");
@@ -99,4 +105,33 @@ async fn an_embedded_vta_serves_its_owner_and_restarts_in_process() {
 
         vta.shutdown().await.expect("clean shutdown");
     }
+}
+
+/// An embedded VTA exports a backup of itself in-process — the first step of a
+/// move to a hosted VTA — and the backup decrypts to the same identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_embedded_vta_exports_a_backup_of_itself() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (admin, _key, _) = vta_sdk::did_key::generate_did_key().expect("admin did:key");
+    let config = set_up(root.path(), &admin).await;
+    let vta_did = config.vta_did.clone().expect("a VTA DID");
+
+    let vta = EmbeddedVta::start(config, None).await.expect("start");
+    let password = "correct horse battery staple";
+    let bytes = vta.export_backup(password, false).await.expect("export");
+    vta.shutdown().await.expect("shutdown");
+
+    let envelope: vta_sdk::protocols::backup_management::types::BackupEnvelope =
+        serde_json::from_slice(&bytes).expect("a backup envelope");
+    assert_eq!(envelope.source_did.as_deref(), Some(vta_did.as_str()));
+    let (payload, preview) = vta_backup::ops::preview_import(&envelope, password)
+        .await
+        .expect("the password opens it");
+    assert_eq!(payload.config.vta_did.as_deref(), Some(vta_did.as_str()));
+    assert!(preview.key_count > 0, "the backup carries the VTA's keys");
+    assert!(
+        vta_backup::ops::preview_import(&envelope, "the wrong password, also long")
+            .await
+            .is_err()
+    );
 }

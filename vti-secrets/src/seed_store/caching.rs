@@ -40,7 +40,11 @@
 //!   outage indistinguishable from an unprovisioned VTA for the whole TTL, and
 //!   would race first-boot provisioning.
 //! - **The cached copy is zeroized** on eviction and on drop, preserving P0.7.
-//!   The TTL doubles as the bound on how long the seed sits resident.
+//!   The TTL doubles as the bound on how long the seed sits resident: each
+//!   installed entry schedules its own eviction at `expires_at`, so an idle
+//!   VTA does not keep an expired seed in memory until the next read (VTI-B159).
+//!   Outside a Tokio runtime no eviction task can be spawned, and the entry is
+//!   then wiped by the next read or write, as before.
 //!
 //! Nothing here defends against an *out-of-process* writer, because there is no
 //! supported topology with one: runtime rotation is in-process under
@@ -48,6 +52,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use tokio::sync::RwLock;
 use tokio::time::{Duration, Instant};
@@ -81,7 +86,7 @@ struct CacheState {
 pub struct CachingSeedStore {
     inner: Box<dyn SeedStore>,
     ttl: Duration,
-    state: RwLock<CacheState>,
+    state: Arc<RwLock<CacheState>>,
 }
 
 impl CachingSeedStore {
@@ -94,10 +99,10 @@ impl CachingSeedStore {
         Self {
             inner,
             ttl,
-            state: RwLock::new(CacheState {
+            state: Arc::new(RwLock::new(CacheState {
                 entry: None,
                 generation: 0,
-            }),
+            })),
         }
     }
 
@@ -109,6 +114,34 @@ impl CachingSeedStore {
         state.entry = None;
         state.generation = state.generation.wrapping_add(1);
     }
+}
+
+/// Wipe the cached seed once it expires, even if nothing reads it again.
+///
+/// Holds only a `Weak` to the state, so a dropped store is not kept alive. An
+/// entry refreshed in the meantime has a later `expires_at` and is left for its
+/// own task. Without a Tokio runtime this is a no-op; the entry is then wiped
+/// by the next read or write.
+fn schedule_eviction(state: &Arc<RwLock<CacheState>>, expires_at: Instant) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let weak = Arc::downgrade(state);
+    handle.spawn(async move {
+        tokio::time::sleep_until(expires_at).await;
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        let mut state = state.write().await;
+        if state
+            .entry
+            .as_ref()
+            .is_some_and(|e| e.expires_at <= Instant::now())
+        {
+            // `Zeroizing` wipes the bytes as the entry drops.
+            state.entry = None;
+        }
+    });
 }
 
 impl SeedStore for CachingSeedStore {
@@ -139,10 +172,12 @@ impl SeedStore for CachingSeedStore {
             {
                 let mut state = self.state.write().await;
                 if state.generation == generation_at_start {
+                    let expires_at = Instant::now() + self.ttl;
                     state.entry = Some(CacheEntry {
                         seed: Zeroizing::new(seed.clone()),
-                        expires_at: Instant::now() + self.ttl,
+                        expires_at,
                     });
+                    schedule_eviction(&self.state, expires_at);
                 } else {
                     // A write landed while this read was in flight. The value
                     // in hand may predate it, so return it to *this* caller but
@@ -181,6 +216,11 @@ impl SeedStore for CachingSeedStore {
         // A property of the backing store, not of the cache in front of it.
         // Getting this wrong would let seed rotation proceed on a TEE store.
         self.inner.set_persists_across_restart()
+    }
+
+    fn holds_secret_in_cleartext(&self) -> bool {
+        // Also a property of the backing store: caching does not protect it.
+        self.inner.holds_secret_in_cleartext()
     }
 }
 
@@ -276,6 +316,21 @@ mod tests {
         );
     }
 
+    /// VTI-B159: an expired seed does not stay resident while the store is
+    /// idle; it is wiped at expiry without waiting for another read.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_seed_is_evicted_without_another_read() {
+        let (store, _reads) = cache(Some(vec![9u8; 32]), 60);
+        store.get().await.expect("get");
+        assert!(store.state.read().await.entry.is_some());
+
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert!(
+            store.state.read().await.entry.is_none(),
+            "the cached seed must be wiped at expiry"
+        );
+    }
+
     /// Load-bearing, not hygiene. `operations::seeds::rotate_seed` writes the
     /// new seed and then immediately re-reads it to re-encrypt every imported
     /// secret; a cache that survived the write would hand back the *old* seed
@@ -352,5 +407,25 @@ mod tests {
             !store.set_persists_across_restart(),
             "the wrapper must not claim durability the backend disclaims"
         );
+    }
+
+    /// A cache in front of the plaintext file still holds a cleartext secret:
+    /// the at-rest storage-key warning must see through the wrapper.
+    #[tokio::test(start_paused = true)]
+    async fn cleartext_flag_is_delegated_to_the_backend() {
+        let plaintext = super::super::PlaintextSeedStore::new(std::path::Path::new("/nonexistent"));
+        let store = CachingSeedStore::new(Box::new(plaintext), Duration::from_secs(60));
+        assert!(store.holds_secret_in_cleartext());
+        struct Protected;
+        impl SeedStore for Protected {
+            fn get(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, AppError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn set(&self, _: &[u8]) -> BoxFuture<'_, Result<(), AppError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let protected = CachingSeedStore::new(Box::new(Protected), Duration::from_secs(60));
+        assert!(!protected.holds_secret_in_cleartext());
     }
 }

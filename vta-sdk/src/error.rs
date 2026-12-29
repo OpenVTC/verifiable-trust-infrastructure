@@ -2,6 +2,21 @@
 
 pub use crate::rate_limit::RateLimitSource;
 
+/// An instant in an error message: RFC 3339, or its `Debug` form for one RFC
+/// 3339 cannot write.
+pub(crate) fn instant_text(t: std::time::SystemTime) -> String {
+    affinidi_time::format_rfc3339(t).unwrap_or_else(|_| format!("{t:?}"))
+}
+
+/// `tsp: …; didcomm: …`, for [`VtaError::NotReached`].
+fn attempts_text(attempts: &[(crate::protocol::matching::Protocol, VtaError)]) -> String {
+    let each: Vec<String> = attempts
+        .iter()
+        .map(|(protocol, e)| format!("{protocol}: {e}"))
+        .collect();
+    each.join("; ")
+}
+
 /// Errors returned by VTA SDK client operations.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -26,6 +41,14 @@ pub enum VtaError {
     /// Permission denied (403).
     #[error("forbidden: {0}")]
     Forbidden(String),
+
+    /// The write would give a revoked subject authority within the scope it
+    /// was revoked from (VTI-ACL-086): the VTA holds a revocation record for
+    /// it. Not a lack of the caller's authority — the subject's key is the
+    /// problem. Mint a new key; only an administrator's audited lift of the
+    /// record clears it.
+    #[error("subject revoked: {0}")]
+    SubjectRevoked(String),
 
     /// Conflict (409) — e.g. duplicate key ID.
     #[error("conflict: {0}")]
@@ -62,6 +85,30 @@ pub enum VtaError {
     #[error("tsp transport error: {0}")]
     TspTransport(String),
 
+    /// The mediator answered, and would not take a message for `recipient`
+    /// (`e.p.delivery.refused`).
+    ///
+    /// The mediator gives one uniform refusal for every recipient-side reason
+    /// — the recipient holds no account there, may not receive, or its access
+    /// list blocks the sender — so a sender cannot probe which DIDs it serves.
+    /// The reason is in the mediator's log, not here. In practice it means the
+    /// recipient is not (yet) reachable through that mediator: most often a
+    /// VTA that has not started, or has not yet connected to the mediator its
+    /// DID document names.
+    ///
+    /// Kept apart from [`Self::TspTransport`] because it is not a transport
+    /// failure (the mediator was reached and answered) and the remedy is on
+    /// the recipient's side, not a retry or another `--transport`. `detail` is
+    /// the mediator's response as received, for debug logging; `Display`
+    /// leaves it out.
+    #[error("the mediator would not accept messages for {recipient}")]
+    DeliveryRefused {
+        /// The DID the message was addressed to.
+        recipient: String,
+        /// The mediator's response, as received.
+        detail: String,
+    },
+
     /// Requests are being sent, but their replies are not reaching this client.
     ///
     /// Raised once [`crate::client::REPLY_TIMEOUT_BREAKER`] reply timeouts have
@@ -86,6 +133,25 @@ pub enum VtaError {
         consecutive_timeouts: u32,
     },
 
+    /// None of the transports allowed brought the caller what it asked for, and
+    /// on at least one the VTA was not heard from.
+    ///
+    /// Raised by [`crate::integration`] when it steps from one transport to the
+    /// next. `attempts` holds each transport's own error, in the order tried.
+    /// The last may be a refusal, and is not to be read as the VTA's verdict on
+    /// the credential ([`Self::is_auth`] is `false`): a VTA may refuse over REST
+    /// what it answers over TSP or DIDComm, the release of private keys above
+    /// all. A refusal on the first transport the VTA was heard from is returned
+    /// as itself.
+    #[error(
+        "the VTA could not be used over any transport: {}",
+        attempts_text(attempts)
+    )]
+    NotReached {
+        /// Each transport tried, with its error.
+        attempts: Vec<(crate::protocol::matching::Protocol, VtaError)>,
+    },
+
     /// Remote endpoint returned a DIDComm problem-report whose `code`
     /// did not match any of the standard `e.p.msg.*` taxonomy variants
     /// (which map to the typed REST-aligned variants above). Inspect
@@ -101,6 +167,19 @@ pub enum VtaError {
     /// typed variant via [`Self::from_problem_report`], not this one.
     #[error("protocol error: {0}")]
     Protocol(String),
+
+    /// A reply the peer was expected to sign arrived with no proof — a
+    /// success or a refusal alike — and was not believed.
+    ///
+    /// Typed rather than folded into [`Self::Protocol`] because it is the one
+    /// verification failure a caller may legitimately react to: an agent that
+    /// predates reply signing sends exactly this, and the staging control
+    /// [`crate::client::VtaClient::trusting_unsigned_replies`] exists for it.
+    /// A *present* proof that does not verify, or one by the wrong signer,
+    /// stays a [`Self::Protocol`] error — that is a rewritten reply, never an
+    /// old agent. The message is the whole explanation.
+    #[error("{0}")]
+    UnsignedReply(String),
 
     /// The peer refused a Trust Task with a code no more specific variant
     /// covers — a task's own declared error (`persona/profile/delete:bound`,
@@ -122,6 +201,51 @@ pub enum VtaError {
         /// The rejection's `details`, as sent; `None` when it carried none.
         details: Option<serde_json::Value>,
     },
+
+    /// `vta/contexts/secrets:failedPrecondition`: the context exists within
+    /// the caller's entitlement, but has no DID whose keys may be used — no DID
+    /// is recorded on it, the DID is deactivated, or every key the VTA holds
+    /// for it is withdrawn (revoked, retired, or retiring with its hold
+    /// passed).
+    ///
+    /// Typed because the holder must act on it, not retry: it **stops
+    /// operating as the DID and destroys the keys it holds for it**, rather
+    /// than wait for keys (2.0 producer item 9) — which it does only once the
+    /// error's proof verifies against the VTA. A `VtaClient` or
+    /// `DetachedTrustTasks` makes this variant only from a refusal whose proof
+    /// verified as the VTA's: an unsigned `vta/contexts/secrets:*` refusal is
+    /// [`Self::UnsignedReply`], even under `trusting_unsigned_replies`. Code
+    /// that builds this variant from a refusal it has not verified must not act
+    /// on it. Distinct from a
+    /// release with no keys, which is an answer
+    /// ([`crate::client::ContextSecretsRelease::is_empty`]).
+    #[error("the context has no DID whose keys may be used: {0}")]
+    ContextKeysWithdrawn(String),
+
+    /// `vta/contexts/secrets:notReleasable`: the context's DID has key
+    /// material, but the VTA's policy marks it non-releasable. A refusal about
+    /// the key, the same for every caller: asking as a more privileged one
+    /// does not change it.
+    #[error("the key material is not releasable: {0}")]
+    KeysNotReleasable(String),
+
+    /// A reply to a `vta/contexts/secrets/2.0` request that is neither its
+    /// `#response` nor a `trust-task-error`, and carries key material — a 1.x
+    /// response, say — whose proof verified as the VTA's (an unproven one is
+    /// [`Self::Protocol`]). Nothing was installed. The keys crossed the wire outside
+    /// the seal, so the holder **treats them as exposed** (2.0 producer item
+    /// 2): it rotates them out rather than use them, and does not ask again
+    /// with a 1.x request.
+    #[error("key material arrived outside the seal and must be treated as exposed: {0}")]
+    KeysExposed(String),
+
+    /// A `vta/contexts/secrets` reply whose proof verified, from a VTA whose DID
+    /// document lists an ML-DSA method under `authentication`, carried no
+    /// ML-DSA proof by one of them: a classical proof alone. Refused unread
+    /// (2.0 producer item 4) — the request may have been answered, but this
+    /// answer is not one the holder may act on.
+    #[error("the reply's proof is classical only, from a VTA with ML-DSA authentication keys: {0}")]
+    ClassicalReplyProof(String),
 
     /// The task needs a human approval that has not been given yet.
     ///
@@ -158,6 +282,19 @@ pub enum VtaError {
         /// approve its own request if it is a member of the set.
         exclude_requester: bool,
     },
+
+    /// The peer understood the request but left it **open** with a
+    /// `trust-task-next-step` (SPEC §8.6): it waits on something first — for an
+    /// `hcp/grants/request`, the person's decision. Never a result and never a
+    /// refusal.
+    ///
+    /// Returned by every dispatch that receives a next step, so a next step is
+    /// never read as the request's result. `dispatch_trust_task_held` resubmits
+    /// as the continuation asks and returns this only when it cannot (a
+    /// `proceed` continuation, a next step naming another task, or a hold that
+    /// outlasted its wait).
+    #[error("{0}")]
+    NextStep(Box<crate::next_step::NextStep>),
 
     /// Serialization/deserialization error.
     #[error("serialization error: {0}")]
@@ -287,11 +424,11 @@ pub enum VtaError {
     /// client should honour it and cap it — an unbounded wait on a
     /// server-controlled value is a denial of service the server can trigger.
     #[error("temporarily unavailable{}", match .retry_after {
-        Some(t) => format!(" (retry after {t})"),
+        Some(t) => format!(" (retry after {})", crate::error::instant_text(*t)),
         None => String::new(),
     })]
     Unavailable {
-        retry_after: Option<chrono::DateTime<chrono::Utc>>,
+        retry_after: Option<std::time::SystemTime>,
     },
 
     /// A rate limiter refused the request (HTTP 429). Not a server fault, and
@@ -316,7 +453,7 @@ pub enum VtaError {
     /// - `url`: the refused request's URL, when known — the quickest way to
     ///   tell the VTA apart from a DID host or a proxy on another hostname.
     #[error("rate limited by {limited_by}{}{}", match .retry_after {
-        Some(t) => format!(" (retry after {t})"),
+        Some(t) => format!(" (retry after {})", crate::error::instant_text(*t)),
         None => String::new(),
     }, match .url {
         Some(u) => format!(" at {u}"),
@@ -324,7 +461,7 @@ pub enum VtaError {
     })]
     RateLimited {
         limited_by: RateLimitSource,
-        retry_after: Option<chrono::DateTime<chrono::Utc>>,
+        retry_after: Option<std::time::SystemTime>,
         limiter: Option<String>,
         url: Option<String>,
     },
@@ -394,6 +531,12 @@ pub enum TypedErrorPayload {
     NoPriorMutation,
     UnsupportedTransport { detail: String },
 }
+
+/// The `vta/contexts/secrets` code typed as [`VtaError::ContextKeysWithdrawn`].
+pub(crate) const CONTEXT_SECRETS_FAILED_PRECONDITION: &str =
+    "vta/contexts/secrets:failedPrecondition";
+/// The `vta/contexts/secrets` code typed as [`VtaError::KeysNotReleasable`].
+pub(crate) const CONTEXT_SECRETS_NOT_RELEASABLE: &str = "vta/contexts/secrets:notReleasable";
 
 /// The message prefix every TSP reply-timeout carries. Shared between the
 /// producers (`DIDCommSession::await_tsp_reply` / `TspSession::await_reply`) and
@@ -503,10 +646,20 @@ impl VtaError {
         }
         // The VTI-KEY-009 refusal carries its discriminator and method in the
         // body whatever the status.
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body)
-            && let Some(e) = Self::method_refusal_from(&parsed)
-        {
-            return e;
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(e) = Self::method_refusal_from(&parsed) {
+                return e;
+            }
+            if parsed.get("error").and_then(|v| v.as_str())
+                == Some(crate::protocols::trust_task_reject_reasons::SUBJECT_REVOKED)
+            {
+                let message = parsed
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&body)
+                    .to_string();
+                return Self::SubjectRevoked(message);
+            }
         }
         match status.as_u16() {
             429 => Self::RateLimited {
@@ -548,7 +701,7 @@ impl VtaError {
         use crate::rate_limit as rl;
         let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
         let limited_by = RateLimitSource::from_source_header(header(rl::SOURCE_HEADER));
-        let now = chrono::Utc::now();
+        let now = affinidi_time::now();
         let retry_after = header(rl::RETRY_AFTER_HEADER)
             .and_then(|v| rl::parse_retry_after(v, now))
             .or_else(|| {
@@ -721,6 +874,9 @@ impl VtaError {
     pub fn rejection_code(&self) -> Option<&str> {
         match self {
             Self::Rejected { code, .. } => Some(code),
+            // Typed from these codes alone, so the code is still answerable.
+            Self::ContextKeysWithdrawn(_) => Some(CONTEXT_SECRETS_FAILED_PRECONDITION),
+            Self::KeysNotReleasable(_) => Some(CONTEXT_SECRETS_NOT_RELEASABLE),
             _ => None,
         }
     }
@@ -758,6 +914,12 @@ impl VtaError {
             Self::Forbidden(_) => Some(
                 "Your role or context access doesn't permit this operation. Inspect \
                  the ACL entry for your DID against the target context.",
+            ),
+            Self::SubjectRevoked(_) => Some(
+                "That DID was revoked on this VTA, and a revocation record bars it from being \
+                 enrolled again in that scope. Mint a new key and use it instead. If the DID \
+                 really should come back, an administrator lifts the record first \
+                 (`vta acl lift-revocation <did> --reason ...` offline).",
             ),
             Self::Gone(_) => Some(
                 "The resource was single-use or time-limited and has been consumed or has \
@@ -802,6 +964,16 @@ impl VtaError {
                 "The VTA's TSP mediator is unreachable or rejected the frame. Retry, or \
                  reach the VTA over another transport: `--transport didcomm` / \
                  `--transport rest`.",
+            ),
+            Self::NotReached { .. } => Some(
+                "Each transport's own error is in the message. Start with the first: a \
+                 later refusal may only mean that the VTA does not answer this request over \
+                 that transport.",
+            ),
+            Self::DeliveryRefused { .. } => Some(
+                "The mediator is up but does not accept messages for this recipient. If it \
+                 is a VTA, check that it is running and connected to the mediator its DID \
+                 document names; the mediator's log records the specific reason.",
             ),
             Self::RepliesNotArriving { .. } => Some(
                 "Requests reach the VTA but its replies do not reach this client: the \
@@ -870,9 +1042,34 @@ impl VtaError {
             // would have to guess, and guessing wrong sends the operator to the
             // wrong screen. The CLI's consent loop says it precisely instead.
             Self::ConsentRequired { .. } => None,
+            // The task is open, not failed: what to do depends on what it waits
+            // on, which the next step names.
+            Self::NextStep(_) => None,
+            Self::ContextKeysWithdrawn(_) => Some(
+                "Stop operating as this DID and destroy every key held for it: the VTA \
+                 holds no usable key for the context's DID (none recorded, deactivated, or \
+                 every key withdrawn). An administrator gives the context a DID with usable \
+                 keys before it is released again.",
+            ),
+            Self::KeysNotReleasable(_) => Some(
+                "The VTA's policy does not release this key material to any caller. Use the \
+                 key through the VTA (the signing oracle) instead, or ask an administrator \
+                 whether the key's exportability should change.",
+            ),
+            Self::ClassicalReplyProof(_) => Some(
+                "The VTA publishes an ML-DSA authentication key but signed this reply with a \
+                 classical key alone. Upgrade the VTA so it signs replies with its ML-DSA key, \
+                 or check that the reply came from it.",
+            ),
+            Self::KeysExposed(_) => Some(
+                "Do not install these keys: they crossed the wire outside the seal. Rotate \
+                 the DID's keys (an administrator, through the VTA) and treat the old ones \
+                 as exposed; do not retry with vta/contexts/secrets 1.x.",
+            ),
             Self::NotFound(_)
             | Self::DidcommRemote { .. }
             | Self::Protocol(_)
+            | Self::UnsignedReply(_)
             | Self::Rejected { .. }
             | Self::Serialization(_)
             | Self::Other(_) => None,
@@ -899,6 +1096,59 @@ fn limiter_from_body(limited_by: RateLimitSource, body: &str) -> Option<String> 
     let text = body.trim();
     (limited_by != RateLimitSource::Upstream && !text.is_empty())
         .then(|| text.chars().take(MAX_LIMITER_LEN).collect())
+}
+
+/// The mediator's problem code for a refused delivery.
+#[cfg(all(feature = "tsp", any(feature = "client", feature = "session")))]
+const DELIVERY_REFUSED_CODE: &str = "e.p.delivery.refused";
+
+/// Whether an HTTP error body is a mediator's `e.p.delivery.refused`.
+///
+/// The mediator answers a refused inbound message with a JSON envelope whose
+/// `message` is itself the problem report's JSON (`{"code": "…", "comment":
+/// "…"}`). Read structurally: a body that only mentions the code somewhere
+/// else is not one.
+#[cfg(all(feature = "tsp", any(feature = "client", feature = "session")))]
+fn is_delivery_refused_body(body: &str) -> bool {
+    let Ok(envelope) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let code_of = |v: &serde_json::Value| {
+        v.get("code")
+            .and_then(|c| c.as_str())
+            .map(|c| c == DELIVERY_REFUSED_CODE)
+    };
+    if code_of(&envelope) == Some(true) {
+        return true;
+    }
+    envelope
+        .get("message")
+        .and_then(|m| m.as_str())
+        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+        .and_then(|inner| code_of(&inner))
+        .unwrap_or(false)
+}
+
+/// The [`VtaError`] for a failure to form a TSP relationship with `peer`.
+///
+/// A mediator that refused the invite for its recipient
+/// (`e.p.delivery.refused`) becomes [`VtaError::DeliveryRefused`], so a caller
+/// can tell "the peer is not reachable through its mediator" from a transport
+/// failure; anything else stays [`VtaError::TspTransport`].
+#[cfg(all(feature = "tsp", any(feature = "client", feature = "session")))]
+pub(crate) fn tsp_relate_error(peer: &str, e: &(dyn std::error::Error + 'static)) -> VtaError {
+    use affinidi_tdk::messaging::errors::ATMError;
+    let refused = e
+        .downcast_ref::<ATMError>()
+        .and_then(ATMError::http_status)
+        .filter(|s| s.status == 403 && is_delivery_refused_body(&s.body));
+    match refused {
+        Some(status) => VtaError::DeliveryRefused {
+            recipient: peer.to_string(),
+            detail: status.to_string(),
+        },
+        None => VtaError::TspTransport(format!("TSP relationship failed: {e}")),
+    }
 }
 
 impl From<crate::did_key::DidKeyError> for VtaError {
@@ -930,7 +1180,7 @@ mod tests {
     #[cfg(feature = "client")]
     #[test]
     fn a_labelled_429_is_attributed_to_the_vta_with_its_wait() {
-        let before = chrono::Utc::now();
+        let before = affinidi_time::now();
         let err = VtaError::from_http_with_headers(
             reqwest::StatusCode::TOO_MANY_REQUESTS,
             &headers(&[("x-rate-limit-source", "vta"), ("retry-after", "4")]),
@@ -947,10 +1197,13 @@ mod tests {
             panic!("429 must map to RateLimited, got {err:?}");
         };
         assert_eq!(*limited_by, RateLimitSource::Vta);
-        let wait = retry_after.expect("Retry-After must be kept") - before;
+        let wait = retry_after
+            .expect("Retry-After must be kept")
+            .duration_since(before)
+            .unwrap();
         assert!(
-            (3..=5).contains(&wait.num_seconds()),
-            "retry_after should be ~4s out, was {wait}"
+            (3..=5).contains(&wait.as_secs()),
+            "retry_after should be ~4s out, was {wait:?}"
         );
         assert_eq!(limiter.as_deref(), Some("auth"));
         assert_eq!(
@@ -1028,8 +1281,8 @@ mod tests {
             panic!("got {err:?}")
         };
         assert_eq!(
-            retry_after.map(|t| t.to_rfc3339()),
-            Some("2015-10-21T07:28:00+00:00".to_string())
+            retry_after.map(|t| affinidi_time::format_rfc3339(t).unwrap()),
+            Some("2015-10-21T07:28:00Z".to_string())
         );
     }
 
@@ -1346,5 +1599,53 @@ mod version_age_hint_tests {
         );
         assert_eq!(between, "");
         assert_eq!(version_age_hint("not-a-uri", &served(&["0.2"])), "");
+    }
+}
+
+#[cfg(all(test, feature = "tsp", any(feature = "client", feature = "session")))]
+mod tsp_relate_error_tests {
+    use super::{VtaError, tsp_relate_error};
+    use affinidi_tdk::messaging::errors::{ATMError, HttpStatusError};
+
+    /// What the mediator sends when it refuses a message for its recipient.
+    const REFUSED: &str = r#"{"sessionId":"s-1","httpCode":403,"errorCode":73,"errorCodeStr":"DIDCommProblemReport","message":"{\"code\":\"e.p.delivery.refused\",\"comment\":\"Message not accepted for delivery\"}"}"#;
+
+    fn status(code: u16, body: &str) -> ATMError {
+        HttpStatusError::from_parts("send TSP message", code, None, None, body.to_string()).into()
+    }
+
+    #[test]
+    fn a_refused_delivery_is_typed() {
+        match tsp_relate_error("did:example:vta", &status(403, REFUSED)) {
+            VtaError::DeliveryRefused { recipient, detail } => {
+                assert_eq!(recipient, "did:example:vta");
+                assert!(detail.contains("e.p.delivery.refused"), "{detail}");
+            }
+            other => panic!("expected DeliveryRefused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn its_display_leaves_out_the_mediator_response() {
+        let shown = tsp_relate_error("did:example:vta", &status(403, REFUSED)).to_string();
+        assert!(!shown.contains("sessionId"), "{shown}");
+        assert!(shown.contains("did:example:vta"), "{shown}");
+    }
+
+    #[test]
+    fn other_refusals_stay_transport_errors() {
+        let denied = r#"{"httpCode":403,"message":"{\"code\":\"e.p.direct_delivery.denied\"}"}"#;
+        for e in [
+            status(403, denied),
+            status(500, REFUSED),
+            status(403, "e.p.delivery.refused"),
+            ATMError::TransportError("connection reset".into()),
+        ] {
+            let mapped = tsp_relate_error("did:example:vta", &e);
+            assert!(
+                matches!(mapped, VtaError::TspTransport(ref m) if m.starts_with("TSP relationship failed")),
+                "{e}: {mapped:?}"
+            );
+        }
     }
 }

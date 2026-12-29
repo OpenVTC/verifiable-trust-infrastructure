@@ -112,6 +112,60 @@ pub fn allowed_keys_from_flags(
     }
 }
 
+/// What a granter must be shown before granting `service-owner`, or a
+/// release capability beside it (VTI-CTX-045 item 3): the grant reaches every
+/// context beneath the service root, those created later included, and a
+/// holder of a DID's messaging keys can read what is sent to it and send as
+/// it. `None` when the grant names neither.
+pub fn service_grant_notice(capabilities: &[String], contexts: &[String]) -> Option<String> {
+    let names = |n: &str| capabilities.iter().any(|c| c == n);
+    if !names("service-owner") {
+        return None;
+    }
+    let root = match contexts {
+        [one] => format!("`{one}`"),
+        _ => "its service root".to_string(),
+    };
+    let mut notice = format!(
+        "Granting service-owner: this entry will administer {root} and every context beneath \
+         it, including contexts created later, without further approval (VTI-CTX-040). It can \
+         create contexts there and write its sub-services' entries, never key-export or the \
+         administrator role (VTI-CTX-041)."
+    );
+    if names("context-messaging-release") || names("context-secrets-release") {
+        notice.push_str(
+            " With a release capability it can take the messaging keys of the DIDs of every \
+             context in reach: whoever holds them can read what is sent to those DIDs and send as \
+             them (VTI-CTX-044, VTI-KEY-152).",
+        );
+    }
+    if names("context-did-create") {
+        notice.push_str(
+            " With context-did-create it can give any context in reach that has no DID a new \
+             did:webvh or did:scid identity of the VTA's minting as its primary DID; changing \
+             that DID later stays with an administrator (VTI-CTX-043).",
+        );
+    }
+    Some(notice)
+}
+
+/// Show `notice` and confirm the grant (VTI-CTX-045 item 3): `--yes`
+/// proceeds (the notice is still printed), a terminal is asked `[y/N]`, and
+/// with neither the command is refused. `Ok(false)` when declined — the
+/// caller sends nothing.
+fn confirm_service_grant(
+    notice: &str,
+    subject: &str,
+    yes: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    eprintln!("{notice}");
+    let go = crate::confirm::confirm_grant(&format!("grant this to {subject}"), yes)?;
+    if !go {
+        eprintln!("Cancelled. Nothing was sent.");
+    }
+    Ok(go)
+}
+
 /// Resolve the two mutually-exclusive capability flags into the wire value.
 ///
 /// `None` leaves the narrowing unchanged; `Some(vec![])` clears it
@@ -152,6 +206,167 @@ pub fn capabilities_from_flags(
     } else {
         capabilities
     }
+}
+
+/// `--attestation-grant <did>` (repeatable) / `--clear-attestation-grants` as
+/// the grants to write on an update: `None` leaves them as stored,
+/// `Some(vec![])` removes every one, `Some(dids)` makes them exactly these.
+pub fn attestation_grants_from_flags(
+    grants: Option<Vec<String>>,
+    clear: bool,
+) -> Result<Option<Vec<String>>, Box<dyn std::error::Error>> {
+    match (grants, clear) {
+        (Some(_), true) => Err(
+            "name either --attestation-grant <did> or --clear-attestation-grants, not both".into(),
+        ),
+        (None, true) => Ok(Some(Vec::new())),
+        (grants, false) => Ok(grants),
+    }
+}
+
+/// `--remove-attestation-grant <did>` (repeatable): the entry's grants as
+/// stored, without these, as the grants an update writes. Removing a grant the
+/// entry does not hold is refused rather than written as a no-op, so a typo
+/// cannot read as a removal that happened.
+pub async fn attestation_grants_without(
+    client: &VtaClient,
+    did: &str,
+    remove: &[String],
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let entry = client.get_acl(did).await?;
+    let held = entry.attestation_grants();
+    if let Some(missing) = remove.iter().find(|d| !held.contains(d)) {
+        return Err(format!(
+            "{did} holds no sign-attestation grant for {missing}; its grants: {}",
+            format_attestation_grants(&entry.role, held)
+        )
+        .into());
+    }
+    Ok(held
+        .iter()
+        .filter(|d| !remove.contains(d))
+        .cloned()
+        .collect())
+}
+
+/// An entry's DID-qualified `sign-attestation` grants, for display. Rendered
+/// even when there are none, so "no grant" reads as a fact about the entry.
+pub fn format_attestation_grants(role: &str, grants: &[String]) -> String {
+    if !grants.is_empty() {
+        grants.join(", ")
+    } else if role == "admin" {
+        "(none by name — an administrator signs as the identities its contexts reach)".to_string()
+    } else {
+        "(none)".to_string()
+    }
+}
+
+/// An entry's grants for display, as [`format_attestation_grants`], with each
+/// grant the VTA marked as having no writing entry — never honoured
+/// (VTI-ACL-112) — named, and the two commands that restore it: stating a
+/// grant the entry already holds keeps it unchanged, so it is removed and then
+/// granted again. A grant whose writer lapsed later is not marked by the VTA;
+/// `vta/dids/attest` is what refuses it.
+pub fn format_entry_attestation_grants(entry: &AclEntryResponse) -> String {
+    let base = format_attestation_grants(&entry.role, entry.attestation_grants());
+    let unbound = entry.unbound_attestation_grants();
+    if unbound.is_empty() {
+        return base;
+    }
+    let bin = crate::render::bin_name();
+    let mut out = base;
+    for did in unbound {
+        out.push_str(&format!(
+            "\n    NOT HONOURED: the grant for {did} has no writing entry (VTI-ACL-112). An \
+             administrator holding sign-attestation for it restores it in two writes:\n      \
+             {bin} acl update {subject} --remove-attestation-grant {did}\n      \
+             {bin} acl update {subject} --attestation-grant {did}   (name every other grant \
+             the entry keeps too)",
+            subject = entry.did
+        ));
+    }
+    out
+}
+
+/// A refusal of a write that carried `sign-attestation` grants, with the
+/// command that does what the operator meant (Appendix C.2). Any other error,
+/// or a write that named no grant, is returned unchanged.
+///
+/// - `permissionDenied`: the writer may not confer the grant. For the VTA's
+///   own DID only a super-admin — an unrestricted administrator entry that
+///   itself holds `sign-attestation` — writes it; for any other identity, an
+///   administrator whose contexts reach it (VTI-ACL-112).
+/// - `capabilityOutsideCeiling`: only an `initiator` or `application` entry
+///   holds such a grant (VTI-ACL-111); an administrator holds the capability by
+///   its role.
+///
+/// A refusal carrying [`vta_sdk::acl::ATTESTATION_GRANT_FIX_NAMED`] is returned
+/// unchanged: the VTA has already named the write that fixes it, and
+/// "ask an administrator to state the grant" would contradict it. That covers
+/// a restatement that changes no grant (nothing to remove), a grant that is
+/// not honoured (an administrator holding the capability restores it in two
+/// writes, removing it and stating it anew, never by stating it once), and a
+/// grant for an identity the VTA does not hold (removed, or left out of the
+/// write; no administrator can keep it).
+pub fn explain_attestation_grant_refusal(
+    err: vta_sdk::error::VtaError,
+    subject: &str,
+    role: Option<&str>,
+    grants: &[String],
+) -> Box<dyn std::error::Error> {
+    use vta_sdk::error::VtaError;
+    if grants.is_empty() {
+        return err.into();
+    }
+    let flags: String = grants
+        .iter()
+        .map(|d| format!(" --attestation-grant {d}"))
+        .collect();
+    let bin = crate::render::bin_name();
+    let code = err.rejection_code().unwrap_or_default();
+    let denied = matches!(err, VtaError::Forbidden(_)) || code == "permissionDenied";
+    if denied
+        && err
+            .to_string()
+            .contains(vta_sdk::acl::ATTESTATION_GRANT_FIX_NAMED)
+    {
+        return err.into();
+    }
+    if denied {
+        return format!(
+            "{err}
+
+             A sign-attestation grant is written only by an administrator who holds the              capability for that identity (Appendix C.2):
+               - for this VTA's own DID: a super-admin — an unrestricted administrator entry that              itself holds sign-attestation (restore it with `{bin} acl update <your-did>              --capabilities-all` if it was narrowed away);
+               - for another identity: an administrator whose contexts include that identity's              context.
+
+             Ask such an administrator to run:
+  {bin} acl update {subject}{flags}"
+        )
+        .into();
+    }
+    if code.ends_with("capabilityOutsideCeiling")
+        || role.is_some_and(|r| !role_admits_attestation_grant(r))
+    {
+        return format!(
+            "{err}\n\n\
+             Only an `initiator` or `application` entry holds a sign-attestation grant for one \
+             identity (Appendix C.2, VTI-ACL-035, VTI-ACL-111); an administrator holds the \
+             capability by its role for the identities its contexts reach and needs no grant, \
+             and a reader or monitor entry cannot hold one. Grant it to the service's own \
+             initiator or application entry instead, e.g.:\n\
+             \x20 {bin} acl create --did <service-did> --role application --contexts \
+             <context>{flags}"
+        )
+        .into();
+    }
+    err.into()
+}
+
+/// Whether an entry of `role` may hold a DID-qualified `sign-attestation`
+/// grant (Appendix C.2, VTI-ACL-111): `initiator` and `application` only.
+pub fn role_admits_attestation_grant(role: &str) -> bool {
+    matches!(role, "initiator" | "application")
 }
 
 pub fn validate_role(role: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -275,6 +490,15 @@ pub async fn cmd_acl_list(
             if let Some(a) = approve {
                 fields.push(("Approve", a));
             }
+            if !entry.attestation_grants().is_empty() {
+                fields.push(("Attestation", format_entry_attestation_grants(entry)));
+            }
+            if let Some(rooms) = format_rooms(entry) {
+                fields.push(("Rooms", rooms));
+            }
+            if let Some(cap) = format_leaf_lifetime(entry) {
+                fields.push(("Leaf Lifetime", cap));
+            }
             fields.push(("Created By", book.render_inline(&entry.created_by)));
             print_full_entry_owned(&fields);
         }
@@ -386,6 +610,10 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
         "Capabilities:     {}",
         format_capabilities(&entry.role, &entry.capabilities())
     );
+    println!(
+        "Attestation:      {}",
+        format_entry_attestation_grants(&entry)
+    );
     println!("Purposes:         {}", format_purposes(entry.purposes()));
     if let Some(scope) =
         format_approve_scope(entry.approve_all_contexts(), entry.approve_contexts())
@@ -394,8 +622,21 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
     }
     println!("Created At:       {}", entry.created_at);
     println!("Created By:       {}", entry.created_by);
-    if entry.handoff() {
-        println!("Hand-off:         one-time, not yet exercised (VTI-ACL-054)");
+    if let Some(rooms) = format_rooms(&entry) {
+        println!("Rooms:            {rooms}");
+    }
+    if let Some(cap) = format_leaf_lifetime(&entry) {
+        println!("Leaf lifetime:    at most {cap}");
+    }
+    match entry.claim_by() {
+        Ok(Some(secs)) => println!(
+            "Claim by:         {} ({}) — bootstrap entry: rotate it with acl/swap-key \
+             before then (VTI-CLT-014)",
+            crate::duration::format_local_time(secs),
+            crate::duration::format_remaining(secs),
+        ),
+        Ok(None) => {}
+        Err(e) => println!("Claim by:         unreadable: {e}"),
     }
     Ok(())
 }
@@ -414,18 +655,41 @@ pub async fn cmd_acl_create(
     approve_contexts: Vec<String>,
     allowed_keys: Option<Vec<String>>,
     capabilities: Option<Vec<String>>,
-    handoff: bool,
+    claim_by: Option<u64>,
     purposes: Option<vta_sdk::acl::PurposeScope>,
+    attestation_grants: Vec<String>,
+    yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     validate_role(&role)?;
-    let mut req = CreateAclRequest::new(did, role).contexts(contexts);
+    if !attestation_grants.is_empty() && !role_admits_attestation_grant(&role) {
+        return Err(explain_attestation_grant_refusal(
+            vta_sdk::error::VtaError::Validation(format!(
+                "--attestation-grant on a `{role}` entry"
+            )),
+            &did,
+            Some(&role),
+            &attestation_grants,
+        ));
+    }
+    let subject = did.clone();
+    let grants_echo = attestation_grants.clone();
+    let role_echo = role.clone();
+    let contexts_echo = contexts.clone();
+    let mut req = CreateAclRequest::new(did, role)
+        .contexts(contexts)
+        .attestation_grants(attestation_grants);
     if let Some(p) = purposes {
         req = req.purposes(p);
     }
-    if handoff {
-        req = req.handoff();
+    if let Some(secs) = claim_by {
+        req = req.claim_by(secs);
     }
     if let Some(ref caps) = capabilities {
+        if let Some(notice) = service_grant_notice(caps, &contexts_echo)
+            && !confirm_service_grant(&notice, &subject, yes)?
+        {
+            return Ok(());
+        }
         req = req.capabilities(caps.clone());
     }
     if let Some(keys) = allowed_keys {
@@ -448,7 +712,9 @@ pub async fn cmd_acl_create(
     } else if !approve_contexts.is_empty() {
         req = req.approve_contexts(approve_contexts);
     }
-    let entry = client.create_acl(req).await?;
+    let entry = client.create_acl(req).await.map_err(|e| {
+        explain_attestation_grant_refusal(e, &subject, Some(&role_echo), &grants_echo)
+    })?;
     println!("ACL entry created:");
     println!("  DID:        {}", entry.did);
     println!(
@@ -474,6 +740,9 @@ pub async fn cmd_acl_create(
         format_capabilities(&entry.role, &entry.capabilities())
     );
     println!("  Purposes:   {}", format_purposes(entry.purposes()));
+    if !grants_echo.is_empty() || !entry.attestation_grants().is_empty() {
+        println!("  Attestation: {}", format_entry_attestation_grants(&entry));
+    }
     if let Some(scope) =
         format_approve_scope(entry.approve_all_contexts(), entry.approve_contexts())
     {
@@ -492,6 +761,13 @@ pub async fn cmd_acl_create(
             crate::duration::format_remaining(secs),
         ),
         None => println!("  Expires at: (permanent)"),
+    }
+    if let Ok(Some(secs)) = entry.claim_by() {
+        println!(
+            "  Claim by:   {} ({}) — rotate with acl/swap-key before then, or it lapses",
+            crate::duration::format_local_time(secs),
+            crate::duration::format_remaining(secs),
+        );
     }
     Ok(())
 }
@@ -561,7 +837,9 @@ pub async fn cmd_acl_update(
     allowed_keys: Option<Option<Vec<String>>>,
     capabilities: Option<Vec<String>>,
     purposes: Option<vta_sdk::acl::PurposeScope>,
+    attestation_grants: Option<Vec<String>>,
     reason: Option<&str>,
+    yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Role transitions moved to `acl change-role`, which carries the
     // compare-and-swap that makes a concurrent edit an error instead of a
@@ -583,8 +861,27 @@ pub async fn cmd_acl_update(
         )
         .into());
     }
+    // One spelling of the sign-attestation grants per command: both would send
+    // each grant twice, and which one the operator meant to be authoritative
+    // cannot be told.
+    if attestation_grants.is_some()
+        && capabilities
+            .as_ref()
+            .is_some_and(|names| names.iter().any(|n| n.starts_with("sign-attestation@")))
+    {
+        return Err("name the sign-attestation grants in one form: either \
+                    `--capabilities sign-attestation@<did>` or `--attestation-grant <did>` \
+                    (or `--clear-attestation-grants`), not both"
+            .into());
+    }
     let approve_scope_echo = approve_scope.clone();
     let allowed_keys_echo = allowed_keys.clone();
+    if let Some(caps) = capabilities.as_deref()
+        && let Some(notice) = service_grant_notice(caps, contexts.as_deref().unwrap_or(&[]))
+        && !confirm_service_grant(&notice, did, yes)?
+    {
+        return Ok(());
+    }
     let req = UpdateAclRequest {
         label,
         allowed_contexts: contexts,
@@ -594,8 +891,13 @@ pub async fn cmd_acl_update(
         allowed_keys,
         capabilities: capabilities.clone(),
         purposes: purposes.clone(),
+        attestation_grants: attestation_grants.clone(),
     };
-    let entry = client.update_acl_with_reason(did, req, reason).await?;
+    let grants_asked = attestation_grants.clone().unwrap_or_default();
+    let entry = client
+        .update_acl_with_reason(did, req, reason)
+        .await
+        .map_err(|e| explain_attestation_grant_refusal(e, did, None, &grants_asked))?;
     println!("ACL entry updated:");
     println!("  DID:      {}", entry.did);
     println!(
@@ -659,6 +961,10 @@ pub async fn cmd_acl_update(
     if purposes.is_some() {
         println!("  Purposes: {}", format_purposes(entry.purposes()));
     }
+    // Read back from the entry the VTA returned, like the capabilities.
+    if attestation_grants.is_some() {
+        println!("  Attestation: {}", format_entry_attestation_grants(&entry));
+    }
     Ok(())
 }
 
@@ -669,6 +975,7 @@ pub async fn cmd_acl_delete(
     client: &VtaClient,
     did: &str,
     reason: Option<&str>,
+    disposition: Option<vta_sdk::protocols::acl_management::revoke::RevokeDisposition>,
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // What is about to go, so the confirmation is about a thing, not a string.
@@ -692,18 +999,168 @@ pub async fn cmd_acl_delete(
     if !crate::confirm::confirm_or_cancel(&format!("delete the ACL entry for {did}"), yes)? {
         return Ok(());
     }
-    client.delete_acl_with_reason(did, reason).await?;
+    // With a disposition, `acl/revoke/0.4`, which says what becomes of the
+    // entries and grants it wrote (VTI-ACL-076); without one, `acl/revoke/0.3`,
+    // which a VTA refuses for an entry that has any.
+    let Some(disposition) = disposition else {
+        client
+            .delete_acl_with_reason(did, reason)
+            .await
+            .map_err(name_the_disposition_flags)?;
+        if crate::render::is_json_output() {
+            crate::render::print_json(&serde_json::json!({ "ok": true, "deleted": did }))?;
+        } else {
+            println!("ACL entry deleted: {did}");
+        }
+        return Ok(());
+    };
+    let result = serde_json::to_value(
+        client
+            .revoke_acl_entry(did, Some(&disposition), false, reason)
+            .await?,
+    )?;
+    let dependants = result["dependants"].as_array().cloned().unwrap_or_default();
     if crate::render::is_json_output() {
-        crate::render::print_json(&serde_json::json!({ "ok": true, "deleted": did }))?;
+        crate::render::print_json(&serde_json::json!({
+            "ok": true,
+            "deleted": did,
+            "adopter": result.get("adopter"),
+            "dependants": dependants,
+        }))?;
     } else {
         println!("ACL entry deleted: {did}");
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or("-").to_string();
+        for d in &dependants {
+            let dep = &d["dependant"];
+            println!(
+                "  {} {}{}: {}",
+                text(&dep["kind"]),
+                text(&dep["subject"]),
+                dep["resource"]
+                    .as_str()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default(),
+                text(&d["outcome"])
+            );
+        }
     }
     Ok(())
+}
+
+/// A refusal of a removal that stated no disposition, with the flags that
+/// state one.
+fn name_the_disposition_flags(e: vta_sdk::error::VtaError) -> Box<dyn std::error::Error> {
+    let text = e.to_string();
+    if text.contains("dispositionRequired") {
+        format!(
+            "{text}\nThis entry wrote other entries or grants; say what becomes of them with \
+             --adopt <ADMIN-DID> (transfer to that administrator, acl/revoke/0.4) or \
+             --suspend-dependants."
+        )
+        .into()
+    } else {
+        Box::new(e)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── sign-attestation grants ────────────────────────────────────
+
+    /// VTI-ACL-111, Appendix C.2: `--attestation-grant` is accepted on an
+    /// `initiator` entry as on an `application` one (a community's entry
+    /// holds its seal beside the room powers), and refused before any request
+    /// on `admin` and `reader`, with a command that does what was meant.
+    #[test]
+    fn vti_acl_111_an_attestation_grant_is_for_initiator_or_application() {
+        assert!(role_admits_attestation_grant("initiator"));
+        assert!(role_admits_attestation_grant("application"));
+        for role in ["admin", "reader", "monitor"] {
+            assert!(!role_admits_attestation_grant(role), "{role}");
+        }
+        let err = explain_attestation_grant_refusal(
+            vta_sdk::error::VtaError::Validation("--attestation-grant on a `reader` entry".into()),
+            "did:key:zSvc",
+            Some("reader"),
+            &["did:webvh:Qm:vtc.example".to_string()],
+        )
+        .to_string();
+        assert!(err.contains("initiator"), "{err}");
+        assert!(
+            err.contains("--attestation-grant did:webvh:Qm:vtc.example"),
+            "{err}"
+        );
+    }
+
+    /// VTI-ACL-112: a refusal carrying the VTA's fix-named marker is not
+    /// followed by advice to ask an administrator to state the grants, whether
+    /// it arrives as `Forbidden` or as a `permissionDenied` rejection, and
+    /// whatever fix it names (a removal, or "leave it out"); a denial without
+    /// the marker still is.
+    #[test]
+    fn vti_acl_112_a_refusal_naming_its_fix_is_not_sent_to_an_administrator() {
+        use vta_sdk::acl::ATTESTATION_GRANT_FIX_NAMED as MARKER;
+        use vta_sdk::error::VtaError;
+        let grants = ["did:webvh:Qm:gone.example".to_string()];
+        let explain =
+            |err| explain_attestation_grant_refusal(err, "did:key:zSvc", None, &grants).to_string();
+        let named = format!(
+            "did:key:zSvc would carry a grant for did:webvh:Qm:gone.example, an identity this \
+             VTA does not hold. Leave it out of this write. {MARKER}"
+        );
+        for err in [
+            VtaError::Forbidden(named.clone()),
+            VtaError::Rejected {
+                code: "permissionDenied".into(),
+                message: named.clone(),
+                details: None,
+            },
+        ] {
+            let out = explain(err);
+            assert!(!out.contains("Ask such an administrator"), "{out}");
+            assert!(out.contains("Leave it out of this write"), "{out}");
+        }
+        for err in [
+            VtaError::Forbidden("refused (VTI-ACL-112)".into()),
+            VtaError::Rejected {
+                code: "permissionDenied".into(),
+                message: "refused --remove-attestation-grant (VTI-ACL-112)".into(),
+                details: None,
+            },
+        ] {
+            assert!(explain(err).contains("Ask such an administrator"));
+        }
+    }
+
+    #[test]
+    fn vti_ctx_045_granting_service_owner_shows_its_reach() {
+        let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(service_grant_notice(&caps(&["sign"]), &caps(&["svc"])).is_none());
+        let n = service_grant_notice(&caps(&["service-owner"]), &caps(&["svc"])).unwrap();
+        assert!(n.contains("`svc`") && n.contains("created later"));
+        assert!(!n.contains("send as"));
+        let n = service_grant_notice(
+            &caps(&["service-owner", "context-messaging-release"]),
+            &caps(&["svc"]),
+        )
+        .unwrap();
+        assert!(n.contains("send as"));
+    }
+
+    #[test]
+    fn vti_ctx_043_the_notice_says_what_context_did_create_adds() {
+        let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let n = service_grant_notice(
+            &caps(&["service-owner", "context-did-create"]),
+            &caps(&["svc"]),
+        )
+        .unwrap();
+        assert!(n.contains("VTI-CTX-043"), "{n}");
+        let without = service_grant_notice(&caps(&["service-owner"]), &caps(&["svc"])).unwrap();
+        assert!(!without.contains("VTI-CTX-043"));
+    }
 
     // ── format_capabilities ────────────────────────────────────────
 
@@ -908,5 +1365,264 @@ mod tests {
     #[test]
     fn test_validate_role_empty_fails() {
         assert!(validate_role("").is_err());
+    }
+}
+
+/// The room scope `acl rooms` sets on an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomScope {
+    /// Exactly these rooms; empty is no room at all.
+    Only(Vec<String>),
+    /// No limit: every room the entry's persona reach allows.
+    Every,
+}
+
+/// What `acl rooms` changes on an entry. Each `None` leaves that part alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoomsChange {
+    /// Replace the room scope.
+    pub scope: Option<RoomScope>,
+    /// An end time for every room in a [`RoomScope::Only`] scope: at it, the
+    /// entry's reach into those rooms ends.
+    pub until: Option<std::time::SystemTime>,
+    /// Replace the cap on each presentation leaf's lifetime, in seconds:
+    /// `Some(None)` clears it.
+    pub leaf_lifetime_secs: Option<Option<u64>>,
+}
+
+/// Parse `--until`: an RFC 3339 instant, or a duration from now
+/// (`30m`, `7d`, as `--expires` takes).
+pub fn parse_until(s: &str) -> Result<std::time::SystemTime, Box<dyn std::error::Error>> {
+    if let Ok(t) = affinidi_time::parse_rfc3339(s.trim()) {
+        return Ok(t);
+    }
+    let secs = crate::duration::parse_duration_secs(s).map_err(|_| {
+        format!("--until takes an RFC 3339 time (2026-12-14T00:00:00Z) or a duration (30m, 7d), found '{s}'")
+    })?;
+    // Too far is past what the request can carry (RFC 3339 ends at 9999) or
+    // what this clock holds.
+    affinidi_time::now()
+        .checked_add(std::time::Duration::from_secs(secs))
+        .filter(|t| vta_sdk::tt_time::rfc3339_secs(*t).is_ok())
+        .ok_or_else(|| format!("--until '{s}' is too far in the future").into())
+}
+
+/// The `acl/update/0.3` payload for a [`RoomsChange`]: only `subject` and the
+/// `ext` members it changes, so nothing else on the entry changes.
+pub fn rooms_change_payload(
+    did: &str,
+    change: &RoomsChange,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use vta_sdk::protocols::acl_management::entry::{
+        PRESENTATION_LIFETIME_EXT_MEMBER, ROOMS_EXT_MEMBER, rooms_into_ext,
+    };
+    let mut ext = serde_json::Map::new();
+    match (&change.scope, change.until) {
+        (None, None) => {}
+        (None, Some(_)) | (Some(RoomScope::Every), Some(_)) => {
+            return Err("--until ends the rooms named with --rooms; name them".into());
+        }
+        (Some(RoomScope::Every), None) => {
+            ext.insert(ROOMS_EXT_MEMBER.to_string(), serde_json::Value::Null);
+        }
+        (Some(RoomScope::Only(rooms)), until) => {
+            let scope = rooms.iter().map(|r| (r.clone(), until)).collect();
+            if let Some(serde_json::Value::Object(m)) = rooms_into_ext(None, Some(&scope)) {
+                ext.extend(m);
+            }
+        }
+    }
+    match change.leaf_lifetime_secs {
+        None => {}
+        Some(None) => {
+            ext.insert(
+                PRESENTATION_LIFETIME_EXT_MEMBER.to_string(),
+                serde_json::Value::Null,
+            );
+        }
+        Some(Some(secs)) => {
+            ext.insert(
+                PRESENTATION_LIFETIME_EXT_MEMBER.to_string(),
+                serde_json::Value::from(secs),
+            );
+        }
+    }
+    if ext.is_empty() {
+        return Err(
+            "nothing to change: name --rooms, --rooms-none, --rooms-all, \
+                    --leaf-lifetime or --leaf-lifetime-none"
+                .into(),
+        );
+    }
+    Ok(serde_json::json!({ "subject": did, "ext": ext }))
+}
+
+/// `pnm acl rooms`: replace an entry's room scope (with an end time for its
+/// rooms, if `--until` is given) and its presentation lifetime cap with
+/// `acl/update/0.3`, carrying only `subject` and the `ext` members changed
+/// (`org.openvtc.rooms`, `org.openvtc.presentation-lifetime-secs`), so nothing
+/// else on the entry changes.
+pub async fn cmd_acl_rooms(
+    client: &VtaClient,
+    did: &str,
+    change: RoomsChange,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = rooms_change_payload(did, &change)?;
+    client
+        .dispatch_trust_task(vta_sdk::trust_tasks::TASK_ACL_UPDATE_0_3, payload, 30)
+        .await?;
+    let until = change
+        .until
+        .map(|t| format!(" until {}", crate::time_fmt::display_rfc3339_secs(t)))
+        .unwrap_or_default();
+    match change.scope {
+        None => {}
+        Some(RoomScope::Only(rooms)) if rooms.is_empty() => {
+            println!("{did}: may present in no room");
+        }
+        Some(RoomScope::Only(rooms)) => {
+            println!("{did}: may present only in {}{until}", rooms.join(", "))
+        }
+        Some(RoomScope::Every) => println!("{did}: room limit removed (every room)"),
+    }
+    match change.leaf_lifetime_secs {
+        None => {}
+        Some(None) => println!("{did}: presentation lifetime cap removed"),
+        Some(Some(secs)) => println!("{did}: each presentation lives at most {secs}s"),
+    }
+    Ok(())
+}
+
+/// An entry's room scope for display: `None` when it names no list (every
+/// room). Each room is shown with its end time, if it has one; a list this
+/// build cannot read says so rather than reading as "every room".
+pub fn format_rooms(entry: &AclEntryResponse) -> Option<String> {
+    match entry.rooms() {
+        Err(e) => Some(format!("(unreadable: {e})")),
+        Ok(None) => None,
+        Ok(Some(rooms)) if rooms.is_empty() => Some("(no room)".to_string()),
+        Ok(Some(rooms)) => Some(
+            rooms
+                .iter()
+                .map(|(room, until)| match until {
+                    None => room.clone(),
+                    Some(t) => format!(
+                        "{room} (until {})",
+                        crate::time_fmt::display_rfc3339_secs(*t)
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+    }
+}
+
+/// An entry's presentation lifetime cap for display, if it has one.
+pub fn format_leaf_lifetime(entry: &AclEntryResponse) -> Option<String> {
+    match entry.presentation_lifetime_secs() {
+        Err(e) => Some(format!("(unreadable: {e})")),
+        Ok(None) => None,
+        Ok(Some(secs)) => Some(format!("{secs}s")),
+    }
+}
+
+#[cfg(test)]
+mod rooms_tests {
+    use super::*;
+
+    fn entry(ext: serde_json::Value) -> AclEntryResponse {
+        use vta_sdk::protocols::acl_management::v0_2;
+        let mut wire = v0_2::AclEntry::new(
+            "did:key:zAgent",
+            "application",
+            v0_2::AuthorityScope::Contexts {
+                contexts: vec!["ctx".into()],
+            },
+            v0_2::KeyScope::All,
+            v0_2::CapabilityScope::Ceiling,
+        );
+        wire.ext = Some(ext);
+        serde_json::from_value(serde_json::to_value(&wire).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn show_reads_rooms_with_and_without_end_times() {
+        let plain = entry(serde_json::json!({ "org.openvtc.rooms": ["did:key:zA"] }));
+        assert_eq!(format_rooms(&plain).as_deref(), Some("did:key:zA"));
+        assert_eq!(format_leaf_lifetime(&plain), None);
+
+        let ended = entry(serde_json::json!({
+            "org.openvtc.rooms": [
+                "did:key:zA",
+                { "roomId": "did:key:zB", "until": "2026-12-14T00:00:00Z" },
+            ],
+            "org.openvtc.presentation-lifetime-secs": 3600,
+        }));
+        assert_eq!(
+            format_rooms(&ended).as_deref(),
+            Some("did:key:zA, did:key:zB (until 2026-12-14T00:00:00Z)")
+        );
+        assert_eq!(format_leaf_lifetime(&ended).as_deref(), Some("3600s"));
+
+        let every = entry(serde_json::json!({}));
+        assert_eq!(format_rooms(&every), None);
+        let none = entry(serde_json::json!({ "org.openvtc.rooms": [] }));
+        assert_eq!(format_rooms(&none).as_deref(), Some("(no room)"));
+    }
+
+    #[test]
+    fn parse_until_refuses_a_duration_too_long_to_represent() {
+        assert!(parse_until("99999999999999w").is_err());
+        assert!(parse_until(&format!("{}s", u64::MAX)).is_err());
+        let t = parse_until("30m").unwrap();
+        let ahead = t.duration_since(affinidi_time::now()).unwrap();
+        assert!(ahead.as_secs() >= 29 * 60, "{ahead:?}");
+        assert_eq!(
+            parse_until("2026-12-14T00:00:00Z").unwrap(),
+            affinidi_time::parse_rfc3339("2026-12-14T00:00:00Z").unwrap()
+        );
+        // Past the year 9999 no request can carry it.
+        assert!(parse_until("999999999d").is_err());
+    }
+
+    #[test]
+    fn rooms_change_payload_writes_objects_only_with_until() {
+        let plain = RoomsChange {
+            scope: Some(RoomScope::Only(vec!["did:key:zA".into()])),
+            ..Default::default()
+        };
+        assert_eq!(
+            rooms_change_payload("did:key:zAgent", &plain).unwrap(),
+            serde_json::json!({ "subject": "did:key:zAgent",
+                                "ext": { "org.openvtc.rooms": ["did:key:zA"] } })
+        );
+        let until = affinidi_time::parse_rfc3339("2026-12-14T00:00:00Z").unwrap();
+        let ended = RoomsChange {
+            scope: Some(RoomScope::Only(vec!["did:key:zA".into()])),
+            until: Some(until),
+            leaf_lifetime_secs: Some(Some(3600)),
+        };
+        assert_eq!(
+            rooms_change_payload("did:key:zAgent", &ended).unwrap()["ext"],
+            serde_json::json!({
+                "org.openvtc.rooms": [{ "roomId": "did:key:zA", "until": "2026-12-14T00:00:00Z" }],
+                "org.openvtc.presentation-lifetime-secs": 3600,
+            })
+        );
+        let every_until = RoomsChange {
+            scope: Some(RoomScope::Every),
+            until: Some(until),
+            ..Default::default()
+        };
+        assert!(rooms_change_payload("did:key:zAgent", &every_until).is_err());
+        assert!(rooms_change_payload("did:key:zAgent", &RoomsChange::default()).is_err());
+        let clear_cap = RoomsChange {
+            leaf_lifetime_secs: Some(None),
+            ..Default::default()
+        };
+        assert_eq!(
+            rooms_change_payload("did:key:zAgent", &clear_cap).unwrap()["ext"],
+            serde_json::json!({ "org.openvtc.presentation-lifetime-secs": null })
+        );
     }
 }

@@ -34,30 +34,32 @@
 //! pass the >1 check and both remove a passkey.
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
+use std::time::SystemTime;
 use tokio::sync::Mutex;
 use tracing::info;
 use uuid::Uuid;
 use vtc_audit::{AdminPasskeyData, AuditEvent, AuditWriter};
-use vti_common::auth::passkey::store::{
-    get_passkey_user_by_did, get_pending, store_auth_state, store_credential_mapping,
-    store_passkey_user, store_pending, store_registration_state, take_auth_state,
-    take_registration_state,
-};
 use vti_common::error::AppError;
+use vti_passkey::store::{CeremonyFailure, finish_authentication, finish_registration};
+use vti_passkey::store::{
+    get_passkey_user_by_did, get_pending, store_auth_state, store_credential_mapping,
+    store_passkey_user, store_pending, store_registration_state,
+};
+use vti_passkey::webauthn::{
+    Passkey, PublicKeyCredential, RegisterPublicKeyCredential, RelyingParty,
+};
 use vti_specs::auth::passkey::{
     enroll::finish::v0_2 as enroll_finish, enroll::start::v0_2 as enroll_start,
     revoke::finish::v0_2 as revoke_finish, revoke::start::v0_2 as revoke_start,
 };
-use webauthn_rs::prelude::{Passkey, PublicKeyCredential, RegisterPublicKeyCredential, Webauthn};
 
 use crate::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_admin_entry};
 use crate::error::TaskError;
 use crate::server::AppState;
 use crate::step_up_passkey::{webauthn_options, webauthn_result};
-use crate::webauthn::{finish_passkey_registration, start_passkey_registration};
+use crate::webauthn::start_passkey_registration;
 
 /// Serialises every passkey mutation per admin DID (in practice
 /// per-process since there's only one VTC). The last-passkey CAS
@@ -83,6 +85,15 @@ pub struct ListResponse {
     /// `passkeys` until #1112 — the same object under a name the schema does
     /// not define, so no conforming client could find it.
     pub credentials: Vec<RegisteredCredential>,
+    /// `ext["org.openvtc.webauthn"].attestation`: what each credential's
+    /// registration recorded about its attestation, keyed by credential id;
+    /// and, when `[webauthn.attestation.require] admin` is set,
+    /// `.requirement` (`role`, `level`, and `met`: whether each credential
+    /// meets it now). See [`crate::webauthn::attestation_ext_with`]. Absent
+    /// when there is neither.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<crate::passkey_attestation::PasskeyListingExt>)]
+    pub ext: Option<Value>,
 }
 
 /// The wire view of a passkey, as `auth/passkey/list/0.1` publishes it.
@@ -110,9 +121,13 @@ pub struct RegisteredCredential {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_label: Option<String>,
     pub transports: Vec<String>,
-    pub registered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub registered_at: SystemTime,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_used_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_used_at: Option<SystemTime>,
 }
 
 impl From<&RegisteredPasskey> for RegisteredCredential {
@@ -138,7 +153,7 @@ pub struct RegisterStartResponse {
     pub enrollment_id: String,
     /// The value for `navigator.credentials.create({ publicKey: … })`.
     ///
-    /// The **inner** options, not webauthn-rs's `{publicKey: …}` wrapper.
+    /// The **inner** options, not the relying party's `{publicKey: …}` wrapper.
     /// `CredentialCreationOptions` in the published schema describes itself as
     /// "server-issued options for `navigator.credentials.create({ publicKey:
     /// ... })`" — the value that goes *inside* the key, not the object
@@ -170,7 +185,9 @@ pub struct RegisterFinishResponse {
     /// When the credential was registered. Required by the task, and the same
     /// instant recorded on the stored `RegisteredPasskey`, so a client need
     /// not re-list to learn it.
-    pub registered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub registered_at: SystemTime,
 }
 
 #[derive(Debug, Serialize)]
@@ -196,7 +213,9 @@ pub struct RevokeFinishResponse {
     /// Step-up credentials are [`crate::step_up_passkey`]'s.
     pub purpose: &'static str,
     /// When the credential was revoked.
-    pub revoked_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub revoked_at: SystemTime,
     /// How many **session** passkeys the subject has left
     /// (`auth/passkey/revoke/finish/0.2` counts per purpose).
     ///
@@ -237,13 +256,28 @@ pub(crate) const REVOKE_TARGET_PREFIX: &str = "revoke_target:";
 /// itself about whether anything had gone wrong.
 pub(crate) async fn list(state: &AppState, did: &str) -> Result<ListResponse, TaskError> {
     let entry = get_admin_entry(&state.passkey_ks, did).await?;
-    Ok(ListResponse {
-        credentials: entry
-            .iter()
-            .flat_map(|e| e.passkeys.iter())
-            .map(Into::into)
-            .collect(),
-    })
+    let credentials: Vec<RegisteredCredential> = entry
+        .iter()
+        .flat_map(|e| e.passkeys.iter())
+        .map(Into::into)
+        .collect();
+    let cfg = state.config.read().await.webauthn.attestation.clone();
+    let requirement = crate::webauthn::RoleRequirement::new(
+        &cfg,
+        crate::config::PasskeyRole::Admin,
+        state.webauthn.as_deref(),
+    );
+    let ext = match get_passkey_user_by_did(&state.passkey_ks, did).await? {
+        Some(u) => crate::webauthn::attestation_ext_with(
+            u.credentials.iter().filter(|p| {
+                let id = hex::encode(p.cred_id().as_slice());
+                credentials.iter().any(|c| c.credential_id == id)
+            }),
+            Some(&requirement),
+        ),
+        None => None,
+    };
+    Ok(ListResponse { credentials, ext })
 }
 
 // ---------------------------------------------------------------------------
@@ -289,9 +323,16 @@ pub(crate) async fn register_start(
         .map(|p| p.cred_id().clone())
         .collect();
     let user_uuid = pk_user.user_uuid;
-    let name = vti_common::auth::passkey::AuthenticatorName::for_did(did);
+    let name = vti_passkey::AuthenticatorName::for_did(did);
+    let conveyance = state
+        .config
+        .read()
+        .await
+        .webauthn
+        .attestation
+        .conveyance(crate::config::PasskeyRole::Admin);
     let (register_options, reg_state) =
-        start_passkey_registration(webauthn, user_uuid, &name, Some(exclude))?;
+        start_passkey_registration(webauthn, user_uuid, &name, Some(exclude), conveyance)?;
 
     let registration_id = Uuid::new_v4().to_string();
     store_registration_state(&state.passkey_ks, &registration_id, Some(did), &reg_state).await?;
@@ -354,31 +395,68 @@ pub(crate) async fn register_finish(
     // registration state — the legitimate operator should be able to
     // retry. The take-then-restore pattern from `webvh-common` (defer
     // the registration-state take until UV verifies) achieves this.
-    let uv_state = take_auth_state(&state.passkey_ks, enrollment_id)
-        .await?
-        .ok_or_else(|| {
-            TaskError::declared(
-                enroll_finish::error_codes::ENROLLMENT_NOT_FOUND.code,
-                AppError::NotFound("no enrollment in progress with this id".into()),
-            )
-        })?;
-    webauthn
-        .finish_passkey_authentication(&uv_response, &uv_state)
-        .map_err(|_| AppError::Unauthorized("step-up UV failed".into()))?;
+    // Both states are taken atomically by their finish: a ceremony finishes
+    // at most once, on any instance.
+    let enrollment_not_found = || {
+        TaskError::declared(
+            enroll_finish::error_codes::ENROLLMENT_NOT_FOUND.code,
+            AppError::NotFound("no enrollment in progress with this id".into()),
+        )
+    };
+    let uv = match finish_authentication(webauthn, &state.passkey_ks, enrollment_id, &uv_response)
+        .await
+    {
+        Ok(uv) => uv,
+        Err(CeremonyFailure::Rejected { .. }) => {
+            return Err(AppError::Unauthorized("step-up UV failed".into()).into());
+        }
+        Err(CeremonyFailure::Store(e)) => return Err(e.into()),
+        Err(_) => return Err(enrollment_not_found()),
+    };
+    record_uv(state, did, &uv).await?;
 
-    let reg_state = take_registration_state(&state.passkey_ks, enrollment_id)
-        .await?
-        .ok_or_else(|| {
-            TaskError::declared(
-                enroll_finish::error_codes::ENROLLMENT_NOT_FOUND.code,
-                AppError::NotFound("no enrollment in progress with this id".into()),
-            )
-        })?;
-    let new_passkey = finish_passkey_registration(webauthn, &register_response, &reg_state)
-        .map_err(|e| {
-            TaskError::declared(enroll_finish::error_codes::ATTESTATION_INVALID.code, e)
-        })?;
+    let new_passkey = match finish_registration(
+        webauthn,
+        &state.passkey_ks,
+        enrollment_id,
+        &register_response,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(CeremonyFailure::Rejected { error, .. }) => {
+            return Err(TaskError::declared(
+                enroll_finish::error_codes::ATTESTATION_INVALID.code,
+                AppError::Authentication(format!("passkey registration failed: {error}")),
+            ));
+        }
+        Err(CeremonyFailure::Store(e)) => return Err(e.into()),
+        Err(_) => return Err(enrollment_not_found()),
+    };
 
+    // WebAuthn L3 §7.1 step 26: one credential id, one credential.
+    if crate::webauthn::credential_id_taken(state, &new_passkey).await? {
+        return Err(TaskError::declared(
+            enroll_finish::error_codes::ATTESTATION_INVALID.code,
+            AppError::Conflict("that credential is already registered with this community".into()),
+        ));
+    }
+    // `[webauthn.attestation.require] admin`: refused before anything is
+    // bound, naming the requirement only.
+    crate::webauthn::passkey_meets_requirement(
+        state,
+        crate::config::PasskeyRole::Admin,
+        &new_passkey,
+        did,
+        "register",
+    )
+    .await
+    .map_err(|m| {
+        TaskError::declared(
+            enroll_finish::error_codes::ATTESTATION_INVALID.code,
+            AppError::Forbidden(m),
+        )
+    })?;
     let new_cred_id_hex = passkey_cred_id_hex(&new_passkey);
 
     // Append the credential to the PasskeyUser used by login.
@@ -390,12 +468,12 @@ pub(crate) async fn register_finish(
     store_credential_mapping(&state.passkey_ks, &new_cred_id_hex, pk_user.user_uuid).await?;
 
     // Mirror into the AdminEntry sister record so the list can serve
-    // operator-friendly metadata without walking the `webauthn-rs`
+    // operator-friendly metadata without walking the relying party's
     // credential blob.
     let mut admin_entry = get_admin_entry(&state.passkey_ks, did)
         .await?
         .unwrap_or_else(|| AdminEntry::new(did.to_string()));
-    let registered_at = Utc::now();
+    let registered_at = SystemTime::now();
     admin_entry.passkeys.push(RegisteredPasskey {
         credential_id: new_cred_id_hex.clone(),
         label: label.clone(),
@@ -469,6 +547,14 @@ pub(crate) async fn revoke_start(
             AppError::Conflict(
                 "LastPasskeyProtected: refusing to leave admin with zero passkeys".into(),
             ),
+        ));
+    }
+
+    // The attestation lockout guard: refused before any challenge, and
+    // re-checked at finish under the lock.
+    if crate::webauthn::revoke_strands_admins(state, did, &credential_id).await? {
+        return Err(strands_admins(
+            revoke_start::error_codes::LAST_CREDENTIAL.code,
         ));
     }
 
@@ -547,16 +633,19 @@ pub(crate) async fn revoke_finish(
 
     // Take UV state. As with enroll/finish, a failed UV leaves the
     // pinned target intact so the legitimate operator can retry.
-    let uv_state = take_auth_state(&state.passkey_ks, revocation_id)
-        .await?
-        .ok_or_else(not_found)?;
-    let verified = webauthn
-        .finish_passkey_authentication(&uv_response, &uv_state)
-        .map_err(|_| uv_failed())?;
+    let verified =
+        match finish_authentication(webauthn, &state.passkey_ks, revocation_id, &uv_response).await
+        {
+            Ok(v) => v,
+            Err(CeremonyFailure::Rejected { .. }) => return Err(uv_failed()),
+            Err(CeremonyFailure::Store(e)) => return Err(e.into()),
+            Err(_) => return Err(not_found()),
+        };
     // 0.2 step 3: the UV flag, not only a valid signature.
     if !verified.user_verified() {
         return Err(uv_failed());
     }
+    record_uv(state, did, &verified).await?;
     state
         .passkey_ks
         .remove(revoke_target_key(revocation_id))
@@ -588,13 +677,20 @@ pub(crate) async fn revoke_finish(
         ));
     }
 
+    // **Attestation lockout guard**, under the same lock: never remove the
+    // last console passkey meeting `[webauthn.attestation.require] admin`
+    // held by any administrator.
+    if crate::webauthn::revoke_strands_admins(state, did, &target_cred_id).await? {
+        return Err(strands_admins(codes::LAST_CREDENTIAL.code));
+    }
+
     admin_entry
         .passkeys
         .retain(|p| p.credential_id != target_cred_id);
     store_admin_entry(&state.passkey_ks, &admin_entry).await?;
 
     // Mirror the removal into the PasskeyUser used by login. The
-    // credential id on `webauthn-rs`'s `Passkey` is the raw byte
+    // credential id on the relying party's `Passkey` is the raw byte
     // form; compare hex-encoded.
     let mut pk_user = get_passkey_user_by_did(&state.passkey_ks, did)
         .await?
@@ -626,7 +722,7 @@ pub(crate) async fn revoke_finish(
         credential_id: target_cred_id,
         subject: did.to_string(),
         purpose: "session",
-        revoked_at: Utc::now(),
+        revoked_at: SystemTime::now(),
         remaining: admin_entry.passkeys.len(),
     })
 }
@@ -634,6 +730,21 @@ pub(crate) async fn revoke_finish(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The refusal when revoking would leave no administrator holding a console
+/// passkey that meets `[webauthn.attestation.require] admin`.
+fn strands_admins(code: &'static str) -> TaskError {
+    TaskError::declared(
+        code,
+        AppError::Conflict(
+            "this is the last console passkey of any administrator that meets the \
+             administrator attestation requirement; revoking it would leave no administrator \
+             able to sign in to the console with a passkey. Register another qualifying \
+             security key first, or lower the requirement"
+                .into(),
+        ),
+    )
+}
 
 /// Whether `credential_id` is one of `did`'s own **session** (login)
 /// passkeys — how `auth/passkey/revoke/start/0.2` tells the two purposes
@@ -661,7 +772,28 @@ pub(crate) async fn owns_revocation(
     )
 }
 
-fn require_webauthn(state: &AppState) -> Result<&Webauthn, AppError> {
+/// Persist what a verified UV assertion says about the credential that made
+/// it — its signature counter above all, so the next assertion is held to
+/// it (a cloned authenticator shows up as a counter that did not advance).
+async fn record_uv(
+    state: &AppState,
+    did: &str,
+    result: &vti_passkey::AuthenticationResult,
+) -> Result<(), AppError> {
+    let Some(mut user) = get_passkey_user_by_did(&state.passkey_ks, did).await? else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for c in &mut user.credentials {
+        changed |= c.update_credential(result) == Some(true);
+    }
+    if changed {
+        store_passkey_user(&state.passkey_ks, &user).await?;
+    }
+    Ok(())
+}
+
+fn require_webauthn(state: &AppState) -> Result<&RelyingParty, AppError> {
     state
         .webauthn
         .as_deref()

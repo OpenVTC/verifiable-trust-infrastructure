@@ -743,29 +743,29 @@ fn collect_prefixed_in_file(path: &Path, prefix: &str, out: &mut BTreeSet<String
 const SIGNED_DOCUMENT_TYPES: &[&str] = &[
     "https://trusttasks.org/spec/git-ns/namespace/bind/0.2",
     "https://trusttasks.org/spec/git-ns/namespace/unbind/0.1",
-    "https://trusttasks.org/spec/git-ns/namespace/reseat/0.4",
-    "https://trusttasks.org/spec/git-ns/right/grant/0.4",
-    "https://trusttasks.org/spec/git-ns/right/revoke/0.4",
-    "https://trusttasks.org/spec/git-ns/right/break-glass/0.2",
-    "https://trusttasks.org/spec/git-ns/right/ratify/0.2",
-    "https://trusttasks.org/spec/git-ns/repo/adopt/0.3",
-    "https://trusttasks.org/spec/git-ns/repo/transfer/0.3",
-    "https://trusttasks.org/spec/git-ns/repo/archive/0.3",
-    "https://trusttasks.org/spec/git-ns/repo/create/0.4",
-    "https://trusttasks.org/spec/git-ns/drift/resolve/0.4",
+    "https://trusttasks.org/spec/git-ns/namespace/reseat/0.5",
+    "https://trusttasks.org/spec/git-ns/right/grant/0.5",
+    "https://trusttasks.org/spec/git-ns/right/revoke/0.5",
+    "https://trusttasks.org/spec/git-ns/right/break-glass/0.3",
+    "https://trusttasks.org/spec/git-ns/right/ratify/0.3",
+    "https://trusttasks.org/spec/git-ns/repo/adopt/0.4",
+    "https://trusttasks.org/spec/git-ns/repo/transfer/0.4",
+    "https://trusttasks.org/spec/git-ns/repo/archive/0.4",
+    "https://trusttasks.org/spec/git-ns/repo/create/0.5",
+    "https://trusttasks.org/spec/git-ns/drift/resolve/0.5",
     "https://trusttasks.org/spec/git-ns/roles/reproject/0.2",
     // The administrator's reads, which replaced the console's bearer views.
-    "https://trusttasks.org/spec/git-ns/view/0.6",
-    "https://trusttasks.org/spec/git-ns/namespace/list/0.2",
-    "https://trusttasks.org/spec/git-ns/repo/list/0.2",
-    "https://trusttasks.org/spec/git-ns/right/list/0.3",
-    "https://trusttasks.org/spec/git-ns/right/issued-by-departed/0.3",
-    "https://trusttasks.org/spec/git-ns/bridge/job/list/0.4",
-    "https://trusttasks.org/spec/git-ns/projection/show/0.3",
-    "https://trusttasks.org/spec/git-ns/account/list/0.2",
-    "https://trusttasks.org/spec/git-ns/activity/list/0.3",
+    "https://trusttasks.org/spec/git-ns/view/0.7",
+    "https://trusttasks.org/spec/git-ns/namespace/list/0.3",
+    "https://trusttasks.org/spec/git-ns/repo/list/0.3",
+    "https://trusttasks.org/spec/git-ns/right/list/0.4",
+    "https://trusttasks.org/spec/git-ns/right/issued-by-departed/0.4",
+    "https://trusttasks.org/spec/git-ns/bridge/job/list/0.5",
+    "https://trusttasks.org/spec/git-ns/projection/show/0.4",
+    "https://trusttasks.org/spec/git-ns/account/list/0.3",
+    "https://trusttasks.org/spec/git-ns/activity/list/0.4",
     // The member portal's Repositories page, signed by its sign-in key
-    // (`git-ns/view/0.6`, listed above, and this).
+    // (`git-ns/view/0.7`, listed above, and this).
     "https://trusttasks.org/spec/git-ns/account/link-status/0.1",
 ];
 
@@ -780,6 +780,15 @@ const SIGNED_DOCUMENT_TYPES: &[&str] = &[
 /// to `0.3` with the rest of `auth/authenticate`.
 const SIOP_BODY_DISCRIMINATOR_TYPES: &[&str] =
     &["https://trusttasks.org/spec/auth/authenticate/0.3"];
+
+/// Named by the console but never sent by it: the task a step-up hand-off
+/// names (`details.stepUpHandoff.show`, VTI-LNK-125 – 131). The console checks
+/// a refusal's hand-off against it before showing the `step-up` link
+/// (`admin-ui/src/lib/bound-step-up.ts`), and the subject's **wallet** is what
+/// sends it, to the spine. So it is dispatched there, and the console only
+/// compares against it.
+const HANDOFF_NAMED_TYPES: &[&str] =
+    &["https://trusttasks.org/spec/auth/step-up/requests/show/0.1"];
 
 /// Document types the console builds only to embed in another document, never
 /// to send on their own: the wallet-signed `auth/signing-key/authorize/0.1`
@@ -838,11 +847,11 @@ const FEATURE_GATED_DOCUMENT_TYPES: &[(&str, bool)] = &[
         cfg!(feature = "voting"),
     ),
     (
-        "https://trusttasks.org/spec/vtc/elections/list/0.5",
+        "https://trusttasks.org/spec/vtc/elections/list/0.6",
         cfg!(feature = "voting"),
     ),
     (
-        "https://trusttasks.org/spec/vtc/elections/show/0.6",
+        "https://trusttasks.org/spec/vtc/elections/show/0.7",
         cfg!(feature = "voting"),
     ),
     (
@@ -888,9 +897,10 @@ const SPINE_DOCUMENT_TYPES: &[&str] = &[
     "https://trusttasks.org/spec/auth/whoami/0.1",
     // The member portal's wallet sign-in (`trust_tasks::oob_tasks`): the
     // starter's request, long-poll redeem and cancel, signed by the browser's
-    // `K_b` (`admin-ui/src/members/oob.ts`).
+    // `K_b` (`admin-ui/src/members/oob.ts`). The console polls `redeem/0.7`;
+    // `0.2` is still served for pages loaded before the move.
     "https://trusttasks.org/spec/auth/oob/request/0.2",
-    "https://trusttasks.org/spec/auth/oob/redeem/0.2",
+    "https://trusttasks.org/spec/auth/oob/redeem/0.7",
     "https://trusttasks.org/spec/auth/oob/cancel/0.1",
     // What this VTC serves (`trust_tasks::discovery`): the dashboard reads it
     // to say whether the build does hidden vetting.
@@ -1108,13 +1118,13 @@ const SPINE_DOCUMENT_TYPES: &[&str] = &[
     "https://trusttasks.org/spec/vtc/events/publish/0.4",
     "https://trusttasks.org/spec/vtc/events/cancel/0.4",
     "https://trusttasks.org/spec/vtc/events/delete/0.1",
-    "https://trusttasks.org/spec/vtc/events/show/0.4",
-    "https://trusttasks.org/spec/vtc/events/list/0.4",
+    "https://trusttasks.org/spec/vtc/events/show/0.5",
+    "https://trusttasks.org/spec/vtc/events/list/0.5",
     "https://trusttasks.org/spec/vtc/events/mine/list/0.3",
     "https://trusttasks.org/spec/vtc/events/access/show/0.2",
     "https://trusttasks.org/spec/vtc/events/registrations/register/0.3",
     "https://trusttasks.org/spec/vtc/events/registrations/withdraw/0.3",
-    "https://trusttasks.org/spec/vtc/events/registrations/list/0.3",
+    "https://trusttasks.org/spec/vtc/events/registrations/list/0.4",
     "https://trusttasks.org/spec/vtc/events/registrations/decide/0.3",
     "https://trusttasks.org/spec/vtc/events/registrations/remove/0.3",
     "https://trusttasks.org/spec/vtc/events/occurrences/update/0.1",
@@ -1141,6 +1151,74 @@ const SPINE_DOCUMENT_TYPES: &[&str] = &[
     "https://trusttasks.org/spec/vtc/events/checkin/list/0.2",
     "https://trusttasks.org/spec/vtc/events/tickets/show/0.1",
     "https://trusttasks.org/spec/vtc/events/attendance/show/0.1",
+    // Meetings, attachments, scheduling polls, public pages and booking pages: the console's
+    // (plugins/eventMore.tsx) and the portal's (members/EventsMore.tsx).
+    "https://trusttasks.org/spec/vtc/booking/bookings/book/0.1",
+    "https://trusttasks.org/spec/vtc/booking/bookings/cancel/0.1",
+    "https://trusttasks.org/spec/vtc/booking/bookings/list/0.1",
+    "https://trusttasks.org/spec/vtc/booking/bookings/reschedule/0.1",
+    "https://trusttasks.org/spec/vtc/booking/pages/create/0.2",
+    "https://trusttasks.org/spec/vtc/booking/pages/delete/0.1",
+    // Accepting and leaving a team page's hosting: the console only, signed with the member's own
+    // key — the spine refuses a portal's delegated key for both (VTI-BKG-061, 066).
+    "https://trusttasks.org/spec/vtc/booking/pages/hosts/accept/0.1",
+    "https://trusttasks.org/spec/vtc/booking/pages/hosts/leave/0.1",
+    // Bookable resources (`trust_tasks::resource_tasks`): the console's manager and event-host
+    // screens and the member portal's standalone booking, as signed documents.
+    "https://trusttasks.org/spec/vtc/resources/create/0.2",
+    "https://trusttasks.org/spec/vtc/resources/update/0.2",
+    "https://trusttasks.org/spec/vtc/resources/retire/0.1",
+    "https://trusttasks.org/spec/vtc/resources/show/0.2",
+    "https://trusttasks.org/spec/vtc/resources/list/0.2",
+    "https://trusttasks.org/spec/vtc/resources/slots/list/0.1",
+    "https://trusttasks.org/spec/vtc/resources/bookings/book/0.1",
+    "https://trusttasks.org/spec/vtc/resources/bookings/decide/0.1",
+    "https://trusttasks.org/spec/vtc/resources/bookings/cancel/0.1",
+    "https://trusttasks.org/spec/vtc/resources/bookings/list/0.1",
+    "https://trusttasks.org/spec/vtc/booking/pages/list/0.2",
+    "https://trusttasks.org/spec/vtc/booking/pages/show/0.2",
+    "https://trusttasks.org/spec/vtc/booking/pages/update/0.2",
+    "https://trusttasks.org/spec/vtc/booking/slots/list/0.1",
+    "https://trusttasks.org/spec/vtc/events/attachments/add/0.1",
+    "https://trusttasks.org/spec/vtc/events/attachments/enter/0.1",
+    "https://trusttasks.org/spec/vtc/events/attachments/leave/0.1",
+    "https://trusttasks.org/spec/vtc/events/attachments/list/0.1",
+    "https://trusttasks.org/spec/vtc/events/attachments/remove/0.1",
+    "https://trusttasks.org/spec/vtc/events/meeting/actions/add/0.1",
+    "https://trusttasks.org/spec/vtc/events/meeting/actions/list/0.1",
+    "https://trusttasks.org/spec/vtc/events/meeting/actions/update/0.1",
+    "https://trusttasks.org/spec/vtc/events/meeting/agenda/update/0.1",
+    "https://trusttasks.org/spec/vtc/events/meeting/minutes/approve/0.1",
+    "https://trusttasks.org/spec/vtc/events/meeting/minutes/record/0.1",
+    "https://trusttasks.org/spec/vtc/events/meeting/motions/open/0.1",
+    "https://trusttasks.org/spec/vtc/events/meeting/quorum/set/0.1",
+    "https://trusttasks.org/spec/vtc/events/meeting/roles/appoint/0.1",
+    "https://trusttasks.org/spec/vtc/events/meeting/roles/remove/0.1",
+    "https://trusttasks.org/spec/vtc/events/meeting/show/0.1",
+    "https://trusttasks.org/spec/vtc/events/polls/answer/0.2",
+    "https://trusttasks.org/spec/vtc/events/polls/close/0.1",
+    "https://trusttasks.org/spec/vtc/events/polls/create/0.1",
+    "https://trusttasks.org/spec/vtc/events/polls/show/0.2",
+    "https://trusttasks.org/spec/vtc/events/publication/set/0.1",
+    // Feedback forms and an event's programme: the console's (plugins/eventProgramme.tsx) and the
+    // portal's (members/EventsProgramme.tsx). A speaker accepts or declines from the console only,
+    // signed as the identifier they were asked as — never a portal key (VTI-EVT-305).
+    "https://trusttasks.org/spec/vtc/events/feedback/answer/0.1",
+    "https://trusttasks.org/spec/vtc/events/feedback/close/0.1",
+    "https://trusttasks.org/spec/vtc/events/feedback/create/0.1",
+    "https://trusttasks.org/spec/vtc/events/feedback/results/0.1",
+    "https://trusttasks.org/spec/vtc/events/feedback/show/0.1",
+    "https://trusttasks.org/spec/vtc/events/sessions/create/0.1",
+    "https://trusttasks.org/spec/vtc/events/sessions/list/0.1",
+    "https://trusttasks.org/spec/vtc/events/sessions/remove/0.1",
+    "https://trusttasks.org/spec/vtc/events/sessions/seats/release/0.1",
+    "https://trusttasks.org/spec/vtc/events/sessions/seats/reserve/0.1",
+    "https://trusttasks.org/spec/vtc/events/sessions/update/0.1",
+    "https://trusttasks.org/spec/vtc/events/speakers/accept/0.1",
+    "https://trusttasks.org/spec/vtc/events/speakers/appoint/0.1",
+    "https://trusttasks.org/spec/vtc/events/speakers/decline/0.1",
+    "https://trusttasks.org/spec/vtc/events/speakers/list/0.1",
+    "https://trusttasks.org/spec/vtc/events/speakers/remove/0.1",
     // The Notifications page: a community's received notifications and the relay decision
     // (VTI-NTF-070 – 074).
     "https://trusttasks.org/spec/vtc/notifications/list/0.1",
@@ -1185,7 +1263,7 @@ const SPINE_DOCUMENT_TYPES: &[&str] = &[
     "https://trusttasks.org/spec/vtc/storage/configs/probe/0.1",
     "https://trusttasks.org/spec/vtc/storage/credentials/set/0.3",
     // The key the console seals a credential to, for any DID method.
-    "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.1",
+    "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.4",
     "https://trusttasks.org/spec/vtc/rooms/storage/assign/0.2",
     "https://trusttasks.org/spec/vtc/rooms/storage/migrate/0.3",
     // Community rooms, the Community rooms tab (`trust_tasks::community_room_tasks`).
@@ -1193,18 +1271,21 @@ const SPINE_DOCUMENT_TYPES: &[&str] = &[
     // also writes the label and description into the room as its profile, and states or
     // changes the room's signal delay and record members (create 0.6, update 0.5, get 0.6).
     "https://trusttasks.org/spec/vtc/rooms/community/create/0.6",
-    // Each room's state in its owner's lifecycle, and archiving and removing it
-    // (`rooms::community_lifecycle`).
-    "https://trusttasks.org/spec/vtc/rooms/community/get/0.6",
-    "https://trusttasks.org/spec/vtc/rooms/community/list/0.4",
+    // Each room's state in its owner's lifecycle — with the removal it is under and its
+    // retirement — and archiving and removing it (`rooms::community_lifecycle`).
+    "https://trusttasks.org/spec/vtc/rooms/community/get/0.7",
+    "https://trusttasks.org/spec/vtc/rooms/community/list/0.5",
     "https://trusttasks.org/spec/vtc/rooms/community/update/0.5",
     "https://trusttasks.org/spec/vtc/rooms/community/members/add/0.2",
     "https://trusttasks.org/spec/vtc/rooms/community/members/list/0.2",
     "https://trusttasks.org/spec/vtc/rooms/community/members/remove/0.2",
     "https://trusttasks.org/spec/vtc/rooms/community/archive/0.1",
     "https://trusttasks.org/spec/vtc/rooms/community/unarchive/0.1",
-    "https://trusttasks.org/spec/vtc/rooms/community/remove/0.1",
-    "https://trusttasks.org/spec/vtc/rooms/community/removal/cancel/0.1",
+    // Removal under the community's stated minimum (VTI-APV-025, `rooms::community_removal`).
+    "https://trusttasks.org/spec/vtc/rooms/community/remove/0.2",
+    "https://trusttasks.org/spec/vtc/rooms/community/removal/cancel/0.2",
+    "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/show/0.1",
+    "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/update/0.1",
     // The console's signing keys (`trust_tasks::signing_key_tasks`).
     "https://trusttasks.org/spec/auth/signing-key/enroll/0.2",
     "https://trusttasks.org/spec/auth/signing-key/list/0.1",
@@ -1343,12 +1424,25 @@ fn every_admin_ui_task_is_enforced_by_a_route() {
              builds it — remove it from EMBEDDED_DOCUMENT_TYPES"
         );
     }
+    for uri in HANDOFF_NAMED_TYPES {
+        assert!(
+            dispatched.contains(uri),
+            "the console names `{uri}` as the task a step-up hand-off points a wallet at, but \
+             the spine does not dispatch it — the wallet would read a hand-off nobody answers"
+        );
+        assert!(
+            sent.contains(*uri),
+            "`{uri}` is allowlisted as a hand-off task the console names but it no longer \
+             does — remove it from HANDOFF_NAMED_TYPES"
+        );
+    }
     let documents: BTreeSet<String> = SIGNED_DOCUMENT_TYPES
         .iter()
         .chain(SPINE_DOCUMENT_TYPES)
         .chain(FEATURE_GATED_DOCUMENT_TYPES.iter().map(|(uri, _)| uri))
         .chain(EMBEDDED_DOCUMENT_TYPES)
         .chain(SIOP_BODY_DISCRIMINATOR_TYPES)
+        .chain(HANDOFF_NAMED_TYPES)
         .map(|u| u.to_string())
         .collect();
 

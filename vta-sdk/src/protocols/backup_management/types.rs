@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::contexts::ContextRecord;
@@ -22,7 +21,9 @@ pub const BACKUP_FORMAT_V2: &str = "vta-backup-v2";
 pub struct BackupEnvelope {
     pub version: u32,
     pub format: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub created_at: std::time::SystemTime,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_did: Option<String>,
     pub source_version: String,
@@ -277,9 +278,13 @@ pub struct SeedRecordBackup {
     /// written before this field deserialize cleanly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_enc: Option<Vec<u8>>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub created_at: std::time::SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retired_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+    pub retired_at: Option<std::time::SystemTime>,
 }
 
 impl std::fmt::Debug for SeedRecordBackup {
@@ -313,7 +318,9 @@ pub struct AclEntryBackup {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SealRecordBackup {
     pub sealed_by: String,
-    pub sealed_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub sealed_at: std::time::SystemTime,
     pub reason: String,
 }
 

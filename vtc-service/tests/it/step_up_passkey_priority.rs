@@ -10,10 +10,10 @@
 //! by `signed_step_up.rs`, so nothing here needs a signed envelope.
 
 use serde_json::{Value, json};
-use vti_rooms_dtg::test_support::Party;
-use webauthn_rs::prelude::{
+use vti_passkey::webauthn::{
     CreationChallengeResponse, PublicKeyCredential, RequestChallengeResponse,
 };
+use vti_rooms_dtg::test_support::Party;
 
 use vti_specs::auth::passkey::enroll::invite::v0_3 as invite_spec;
 use vti_specs::auth::passkey::enroll::redeem::finish::v0_1 as redeem_finish_spec;
@@ -32,7 +32,7 @@ use crate::common::webauthn_harness::SoftEd25519Authenticator;
 const RP_ORIGIN: &str = "https://vtc.example.com";
 /// The operation these tests bind gestures to. Which task it is does not
 /// matter to any assertion here — only who may answer for the subject does.
-const BREAK_GLASS: &str = "https://trusttasks.org/spec/git-ns/right/break-glass/0.2";
+const BREAK_GLASS: &str = "https://trusttasks.org/spec/git-ns/right/break-glass/0.3";
 
 /// A distinct payload per gesture — `redeem_or_request` keys its mark on the
 /// digest of type + payload, so reusing one across calls in the same test
@@ -61,11 +61,12 @@ fn admin_row(did: &str) -> VtcAclEntry {
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     }
 }
 
-/// A webauthn-rs result as the published, base64url-encoded wire shape the
+/// A relying-party result as the published, base64url-encoded wire shape the
 /// spec's payloads carry — matching `step_up_passkeys.rs`'s convention.
 fn published(v: impl serde::Serialize) -> Value {
     fn strip_nulls(v: &mut Value) {
@@ -91,22 +92,26 @@ async fn enrol_console_passkey(
     did: &str,
 ) {
     use uuid::Uuid;
-    use vti_common::auth::passkey::build_webauthn;
-    use vti_common::auth::passkey::store::{
-        PasskeyUser, store_credential_mapping, store_passkey_user,
-    };
+    use vti_passkey::build_webauthn;
+    use vti_passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
 
     let webauthn = build_webauthn(RP_ORIGIN).unwrap();
     let user_uuid = Uuid::new_v4();
     let (ccr, reg_state) = start_passkey_registration(
         &webauthn,
         user_uuid,
-        &vti_common::auth::passkey::AuthenticatorName::for_did(did),
+        &vti_passkey::AuthenticatorName::for_did(did),
         None,
+        vti_passkey::AttestationConveyance::None,
     )
     .unwrap();
     let (cred, _) = authenticator.register(&ccr, RP_ORIGIN);
-    let passkey = finish_passkey_registration(&webauthn, &cred, &reg_state).unwrap();
+    let passkey = finish_passkey_registration(
+        &webauthn,
+        &cred,
+        vti_webauthn::rp::ceremony::MemoryStore::taken(&reg_state),
+    )
+    .unwrap();
     let cred_hex = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
     let ks = &vtc.state.passkey_ks;
     store_passkey_user(
@@ -178,7 +183,7 @@ async fn request_for(vtc: &TestVtc, did: &str, payload: &Value) -> Value {
     }
 }
 
-/// The WebAuthn options as webauthn-rs's `{publicKey: …}` wrapper, which the
+/// The WebAuthn options as the relying party's `{publicKey: …}` wrapper, which the
 /// soft authenticator reads — matching `signed_step_up.rs::options`.
 fn options(request: &Value) -> RequestChallengeResponse {
     let mut inner = request["webauthn"].clone();

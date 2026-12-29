@@ -247,6 +247,23 @@ mod tests {
                 Err(DataIntegrityError::Resolver(format!("{vm} not listed")))
             }
         }
+
+        async fn published_key_types(
+            &self,
+            did: &str,
+            _purpose: ProofPurpose,
+        ) -> Result<
+            Vec<affinidi_secrets_resolver::secrets::KeyType>,
+            affinidi_data_integrity::DataIntegrityError,
+        > {
+            let mut out = Vec::new();
+            for (id, key) in std::iter::once((&self.0, &self.1)) {
+                if id.split('#').next() == Some(did) && !out.contains(&key.key_type) {
+                    out.push(key.key_type);
+                }
+            }
+            Ok(out)
+        }
     }
 
     struct Issuer {
@@ -331,7 +348,7 @@ mod tests {
         const X509_ISSUER: &str = "https://pid.example.org";
         let ca = test_chain::ca("Test PID CA");
         let (leaf, key) = test_chain::leaf(&ca, &["pid.example.org"], false);
-        let now = chrono::Utc::now().timestamp();
+        let now = affinidi_time::unix_seconds(affinidi_time::now());
         let payload =
             status_list_token_payload(URI, now - 10, Some(now + 600), None, &list()).unwrap();
         let mut header = test_chain::header(&[&leaf]);

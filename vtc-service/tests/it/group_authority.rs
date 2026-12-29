@@ -10,6 +10,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_rooms_dtg::test_support::Party;
 
 use vtc_service::acl::{
@@ -284,7 +285,7 @@ async fn authority_bindings_add_refuses_what_its_specification_declares() {
                 "capability": "vtc.groups.manage",
                 "resource": format!("group:{closed}"),
                 "delegatedBy": fix.admin.did,
-                "grantedAt": chrono::Utc::now(),
+                "grantedAt": vtc_service::clock::rfc3339(SystemTime::now()),
             }))
             .unwrap(),
         );

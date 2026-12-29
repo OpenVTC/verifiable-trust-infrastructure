@@ -53,7 +53,7 @@ export const ROOM_STORAGE_ASSIGN_TASK = "https://trusttasks.org/spec/vtc/rooms/s
 export const ROOM_STORAGE_MIGRATE_TASK = "https://trusttasks.org/spec/vtc/rooms/storage/migrate/0.3";
 export const STORAGE_CREDENTIALS_SET_TASK = "https://trusttasks.org/spec/vtc/storage/credentials/set/0.3";
 export const STORAGE_CREDENTIALS_RECIPIENT_TASK =
-  "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.1";
+  "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.4";
 
 /** The most configs the spec returns per page. */
 const CONFIGS_PAGE = 100;
@@ -133,8 +133,9 @@ export function assignRoomStorage(
 
 /**
  * Seal a `sealed` config's credential to this community, here, before anything is
- * sent: HPKE to the X25519 form of the community DID's key — asked of the community
- * (`vtc/storage/credentials/recipient/0.1`) — produced by this browser's console key. The cleartext goes no further than this call, so seal
+ * sent, to the key the community names (`vtc/storage/credentials/recipient/0.4`):
+ * v3 (ML-KEM-1024) to its `mlKem1024Key`, else v1 to the X25519 form of its DID's
+ * key — produced by this browser's console key. The cleartext goes no further than this call, so seal
  * before handing the result to anything that keeps its input (a mutation does).
  */
 export async function sealCredentialForCommunity(credential: SealedStorageCredential): Promise<SealedBlock> {

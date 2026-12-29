@@ -54,7 +54,10 @@ pub(crate) async fn dispatch(
     presenter: &str,
 ) -> TrustTaskOutcome {
     let host: Arc<dyn RoomHost> = Arc::new(VtcRoomHost(state.clone()));
-    vti_rooms_host::dispatch(host, doc, presenter).await
+    // The document as the spine received it, which travels with every dispatch: a prune
+    // keeps it as the authority for the floor it sets (`EpochFloorAuthority`).
+    let received = crate::admin_actions::received_document();
+    vti_rooms_host::dispatch_received(host, doc, received, presenter).await
 }
 
 /// This community, as the host the shared `rooms/*` handlers run against.
@@ -148,8 +151,13 @@ impl RoomHost for VtcRoomHost {
     /// every actor *is* the membership this service was built never to learn.
     ///
     /// A failed write is logged and swallowed. The alternative is refusing an operation that
-    /// already succeeded, which turns an audit outage into a room outage. The audit chain's
-    /// own integrity is protected by its hash chain, which makes a gap visible to a verifier.
+    /// already succeeded, which turns an audit outage into a room outage. The cost is that
+    /// the operation goes unrecorded **without trace in the chain**: a row that was never
+    /// written was never linked, so the next row chains to the last one written and a
+    /// verifier sees an intact chain, not a gap (VTI-B136). The hash chain proves that rows
+    /// written were not altered or removed afterwards; it says nothing about rows that were
+    /// never written. The `error`-level log line below is the only record of the miss, so an
+    /// operator who needs a complete trail alerts on it.
     async fn audit(&self, room: &Room, authorized: &AuthorizedAction, event: RoomAudit<'_>) {
         let Some(writer) = self.0.audit_writer.as_ref() else {
             return;
@@ -206,6 +214,21 @@ impl RoomHost for VtcRoomHost {
                     }),
                 )
             }
+            // A curation keeps the row it always wrote; the record key names what changed.
+            RoomAudit::Curation { record_key, .. } => {
+                let entry =
+                    rooms_audit::for_operation(room.visibility, authorized, Some(record_key));
+                (
+                    entry.actor,
+                    AuditEvent::RoomOperation(RoomOperationData {
+                        room_id: entry.room_id,
+                        action: action.to_string(),
+                        record_key: entry.record_key,
+                        visibility,
+                        purpose: None,
+                    }),
+                )
+            }
             _ => return,
         };
         if let Err(e) = writer.write(actor.as_str(), None, audit_event).await {
@@ -229,15 +252,32 @@ async fn govern_creation(
     // Membership is the member row; the role is the ACL entry beside it — the same split
     // `ceremony::assemble` uses, so a rooms policy branches on the same two facts every
     // other purpose does.
+    //
+    // A lookup that *fails* is not "no row" (SEC-4254 VTI-B187). Coercing it to
+    // `None` handed the policy a stranger with no role: a misleading refusal
+    // for most policies, and an admission for any that admits strangers while
+    // refusing by role. The fault is answered as one, before the policy runs.
     let member = crate::members::storage::get_member(&state.members_ks, authorized.owner_did())
         .await
-        .unwrap_or(None);
+        .map_err(|e| {
+            tracing::error!(error = %e, room = %authorized.room_id(), "member lookup failed");
+            vti_common::error::AppError::Internal(
+                "room creation could not be decided: the creator's membership could not be \
+                 read"
+                    .into(),
+            )
+        })?;
     let role = crate::ceremony::assemble::load_actor_role(state, authorized.owner_did())
         .await
-        .unwrap_or(None);
+        .map_err(|e| {
+            tracing::error!(error = %e, room = %authorized.room_id(), "role lookup failed");
+            vti_common::error::AppError::Internal(
+                "room creation could not be decided: the creator's role could not be read".into(),
+            )
+        })?;
 
     let verified = room_policy::VerifiedRoomCreation::assemble(room_policy::RoomCreationFacts {
-        now: chrono::Utc::now(),
+        now: vti_rooms::clock::now(),
         actor: room_policy::Actor {
             did: authorized.owner_did().to_string(),
             role,
@@ -811,6 +851,52 @@ mod tests {
         .await;
         assert!(out.status.is_success(), "get: {}", payload_of(&out));
         assert_eq!(payload_of(&out)["list"], list, "served back unaltered");
+    }
+
+    /// SEC-4254 VTI-B187: a member row that cannot be read is a fault, not a
+    /// stranger. The registration fails as a server error and nothing is
+    /// stored; the policy never sees `member: false`.
+    #[tokio::test]
+    async fn an_unreadable_member_row_fails_closed_as_a_fault() {
+        let tv = build_test_vtc().await;
+        let state = &tv.state;
+        let f = RoomFixture::new(Visibility::Open).await;
+        seed_creator(state, &f).await;
+        let mut key = crate::members::storage::MEMBERS_PREFIX.to_vec();
+        key.extend_from_slice(f.room.owner_did.as_bytes());
+        state
+            .members_ks
+            .insert_raw(key, b"\xffnot a member row".to_vec())
+            .await
+            .expect("overwrite the row");
+        let out = handle_create(
+            state,
+            doc(
+                state,
+                vti_rooms::wire::ROOMS_CREATE_V2_TYPE,
+                json!({
+                    "roomId": f.room.room_id,
+                    "visibility": f.room.visibility,
+                    "ownerDid": f.room.owner_did,
+                }),
+                &f.owner.did,
+                &f.owner.secret_multibase,
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            out.status.is_server_error(),
+            "a lookup fault is a 5xx, not a policy answer: {} {}",
+            out.status,
+            payload_of(&out)
+        );
+        assert!(
+            vti_rooms::storage::get_room(&state.rooms_ks, &f.room.room_id)
+                .await
+                .is_err(),
+            "nothing was registered"
+        );
     }
 
     #[tokio::test]

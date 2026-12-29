@@ -31,7 +31,8 @@ pub async fn open_test_store() -> TestStore {
     let store = Store::open(&StoreConfig {
         data_dir: data_dir.clone(),
     })
-    .expect("open store");
+    .expect("open store")
+    .with_layouts(vta_keyspaces::layouts::LAYOUTS);
     TestStore {
         keys_ks: store.keyspace(vta_keyspaces::KEYS).expect("keys ks"),
         _dir: dir,
@@ -51,6 +52,7 @@ pub fn test_app_config(data_dir: PathBuf) -> AppConfig {
         public_url: None,
         resolver_url: None,
         did_cache: Default::default(),
+        crypto: Default::default(),
         server: Default::default(),
         log: Default::default(),
         store: StoreConfig { data_dir },
@@ -58,6 +60,7 @@ pub fn test_app_config(data_dir: PathBuf) -> AppConfig {
         messaging: None,
         mediator_readiness: Default::default(),
         services: Default::default(),
+        webauthn: Default::default(),
         dids: Default::default(),
         auth: Default::default(),
         audit: Default::default(),
@@ -66,12 +69,15 @@ pub fn test_app_config(data_dir: PathBuf) -> AppConfig {
         witness: Default::default(),
         notifications: Default::default(),
         collection: Default::default(),
+        calendar: Default::default(),
+        hcp: Default::default(),
         policy: Default::default(),
         secrets: Default::default(),
         hardened: Default::default(),
         tee: Default::default(),
         config_path: PathBuf::new(),
         unknown_keys: Vec::new(),
+        retired: Vec::new(),
         effective_config_digest: None,
         effective_config_view: None,
     }

@@ -127,7 +127,7 @@ sender, through the durable member push (`docs/03-vtc/elections.md`).
 ## The event kind
 
 A community notifies a member it invites to an event (VTI-NTF-064 – 067): the notification
-names the community (`heldBy`), the event id, `vtc/events/show/0.4`, the member's DID
+names the community (`heldBy`), the event id, `vtc/events/show/0.5`, the member's DID
 (`audience`) and the event's period, and nothing else — never the title, the place or an
 announcement. A change of time or place sends a higher revision; cancelling, revoking the
 invitation or the member leaving the event's audience withdraws it. A partner community named
@@ -135,6 +135,28 @@ in an event's audience gets one notification at its own DID, which it may relay 
 (`relayable`); relaying discloses that the relayer is a member of the community holding the event, or a partner it named (VTI-NTF-066). At the VTC
 the notice is recorded before it is sent and the events sweeper is its only sender
 (`docs/03-vtc/events.md`).
+
+## The bookingHost kind
+
+A community notifies a member invited to host a team booking page (VTI-NTF-069, VTI-BKG-068):
+the notification names the community (`heldBy`), the page's identifier,
+`vtc/booking/pages/show/0.2` and the member's DID (`audience`), and nothing else of the page. It
+states no period and is never relayed (`vta_sdk::notifications::kind_may_be_relayed` refuses
+it). The community withdraws it if the invitation is removed, the page deleted or the member
+stops being an active member before accepting; it lapses when they accept or leave. The member
+opens the page only by reading it from the community, and hosts it only by their own signed
+`vtc/booking/pages/hosts/accept` (VTI-BKG-069).
+
+## The eventFeedback kind
+
+When a feedback form opens after an event, the community notifies each respondent it can
+address (VTI-NTF-076, VTI-EVT-293): the notification names the community (`heldBy`), the form's
+identifier, `vtc/events/feedback/show/0.1` and the identifier the respondent's check-in was
+recorded under (`audience`), and nothing else — not the event, the questions or the mode. It
+states no period and is never relayed (`vta_sdk::notifications::kind_may_be_relayed` refuses it).
+It lapses when the respondent answers or the form reaches its closing time, and is withdrawn when
+the hosts close the form or the check-in is removed before an answer. None is sent on an
+`anonymous` event, whose registrations have no identifier.
 
 A VTC that receives a notification holds it by its own stated policy and relays it to its
 members only when an administrator decides to, after being shown what a relay discloses — for an

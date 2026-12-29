@@ -6,7 +6,6 @@
 //! → CAS check → persist log + handles → publish to host → audit.
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use chrono::Utc;
 use didwebvh_rs::log_entry::LogEntryMethods;
 use didwebvh_rs::multibase_type::Multibase;
 use didwebvh_rs::update::{UpdateDIDConfig, update_did};
@@ -21,7 +20,9 @@ use super::options::{UpdateDidWebvhOptions, UpdateDidWebvhResult};
 use super::plan::UpdatePlan;
 use super::scid_alias;
 use super::state::{find_record_by_scid, state_from_jsonl, state_to_jsonl};
-use super::validate::{validate_document_for_update, validate_watchers, validate_witnesses};
+use super::validate::{
+    refuse_witnessed_log, refuse_witnesses, validate_document_for_update, validate_watchers,
+};
 use crate::audit;
 use crate::auth::AuthClaims;
 use crate::keys::paths::peek_path_counter;
@@ -576,6 +577,135 @@ fn caller_is_merely_ahead_of_an_unpublished_head(
     }
 }
 
+/// What the host's own head says about a caller the confirmed-marker rule
+/// excused (VTI-B078).
+#[derive(Debug, PartialEq, Eq)]
+enum HostHead {
+    /// The host serves `expected` or an earlier version of our chain, or no log
+    /// at all: nothing after `expected` reached it, so the caller is merely
+    /// ahead of a publish that never landed.
+    NothingBeyondExpected,
+    /// The host serves this later version of our chain: the publish landed and
+    /// only our marker of it was lost, so the caller really is stale.
+    Beyond(String),
+    /// The host serves a version our chain does not hold.
+    Unknown(String),
+}
+
+/// Place the host's head against `expected` in our chain (oldest first).
+fn read_host_head(chain: &[&str], host_head: Option<&str>, expected: &str) -> HostHead {
+    let Some(head) = host_head else {
+        return HostHead::NothingBeyondExpected;
+    };
+    let position = |v: &str| chain.iter().position(|c| *c == v);
+    match (position(head), position(expected)) {
+        (Some(h), Some(e)) if h <= e => HostHead::NothingBeyondExpected,
+        (Some(_), Some(_)) => HostHead::Beyond(head.to_string()),
+        _ => HostHead::Unknown(head.to_string()),
+    }
+}
+
+/// Refuse, audited, to write a key-role identity's log on the single-key
+/// path (see step 2a of [`run_update`]), and to write a single-key identity's
+/// log while a key-role change to it is in flight.
+///
+/// Fails closed: an unreadable log, or a head whose document cannot be read,
+/// is refused too, since this path cannot show the identity is single-key.
+///
+/// A level-1 identity has a key-role change in flight only while
+/// `vta/dids/upgrade` raises it: its entry is signed by the very update key
+/// this path signs with, and may be published but unconfirmed. An entry
+/// written here beside it would fork the log at the base, with one key
+/// signing two entries at one version (CONVENTIONS §6.4). So the plans are
+/// read here too, for every caller of this path — `webvh/dids/update`,
+/// `rotate-keys` and every internal patcher (#3238 review).
+pub(super) async fn refuse_key_role_identity(
+    webvh_ks: &crate::store::KeyspaceHandle,
+    plans_ks: &crate::store::KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    record: &vta_sdk::webvh::WebvhDidRecord,
+    channel: &str,
+) -> Result<(), UpdateDidWebvhError> {
+    match crate::operations::dids::holder_record::refuse_other_owner(webvh_ks, &record.did).await {
+        Ok(()) => {}
+        Err(crate::error::AppError::Conflict(why)) => {
+            return Err(UpdateDidWebvhError::Conflict(why));
+        }
+        Err(e) => {
+            return Err(UpdateDidWebvhError::Persistence(format!(
+                "read the holder record: {e}"
+            )));
+        }
+    }
+    let plans = crate::operations::dids::plans::PlanStore::new(plans_ks);
+    if let Err(why) = crate::operations::did_webvh::key_role_append::refuse_in_flight(
+        &plans,
+        &record.did,
+        &auth.did,
+        None,
+    )
+    .await
+    {
+        tracing::warn!(
+            security_alert = true,
+            did = %record.did,
+            caller = %auth.did,
+            channel,
+            "refused a single-key update while a key-role change to the identity is in flight"
+        );
+        vta_audit::record_with_detail_best_effort(
+            audit,
+            "did.update",
+            &auth.did,
+            Some(&record.did),
+            "denied",
+            Some(channel),
+            Some(&record.context_id),
+            Some("code=rotationInProgress path=single-key"),
+        )
+        .await;
+        return Err(UpdateDidWebvhError::Conflict(why));
+    }
+    let log = webvh_store::get_did_log(webvh_ks, &record.did)
+        .await
+        .map_err(|e| UpdateDidWebvhError::Persistence(format!("get_did_log: {e}")))?;
+    let head = log.as_deref().and_then(|log| {
+        let last = log.lines().rev().find(|l| !l.trim().is_empty())?;
+        let entry: serde_json::Value = serde_json::from_str(last).ok()?;
+        entry.get("state").cloned()
+    });
+    if head
+        .as_ref()
+        .is_some_and(vta_key_roles::is_single_key_identity)
+    {
+        return Ok(());
+    }
+    tracing::warn!(
+        security_alert = true,
+        did = %record.did,
+        caller = %auth.did,
+        channel,
+        "refused a single-key update of a key-role identity"
+    );
+    vta_audit::record_with_detail_best_effort(
+        audit,
+        "did.update",
+        &auth.did,
+        Some(&record.did),
+        "denied",
+        Some(channel),
+        Some(&record.context_id),
+        Some("code=keyRoleIdentity path=single-key"),
+    )
+    .await;
+    Err(UpdateDidWebvhError::KeyRoleIdentity(format!(
+        "{} is a key-role identity: its history changes only through the vta/dids/* tasks \
+         (vta/dids/_shared/0.3 CONVENTIONS §3.1), never through a single-key (level-1) update",
+        record.did
+    )))
+}
+
 async fn run_update(
     deps: &super::super::WebvhDeps<'_>,
     auth: &AuthClaims,
@@ -597,10 +727,20 @@ async fn run_update(
         contexts_ks,
         webvh_ks,
         audit,
-        seed_store,
+        key_engine,
         did_resolver,
         ..
     } = *deps;
+    // 0. Bound caller-chosen work before anything reads the store or derives
+    //    a key — a plan derives too, before any approval (VTI-B003).
+    if let Some(n) = opts.pre_rotation_count {
+        crate::operations::did_webvh::check_pre_rotation_count(n)
+            .map_err(UpdateDidWebvhError::InvalidParameter)?;
+    }
+    if let Some(ttl) = opts.ttl {
+        crate::operations::did_webvh::check_document_ttl(ttl)
+            .map_err(UpdateDidWebvhError::InvalidParameter)?;
+    }
     // 1. Resolve SCID → record. Snapshot the version-vector fields
     //    immediately. The snapshot is consulted just before the
     //    final store (step 11) to catch any concurrent record
@@ -736,13 +876,66 @@ async fn run_update(
         Mode::Execute => {}
     }
 
+    // 2a. Only a single-key (level-1) identity is this path's to change. A
+    //     key-role identity's history is written by the key-role log append
+    //     alone (`key_role_append`): its update key signs only through the
+    //     chokepoint as `KeyUse::HistoryEntry` (VTI-KEY-113), every movement
+    //     of it is approved by a step-up bound to a preview (VTI-KEY-180),
+    //     and a change in flight holds the identity (CONVENTIONS §6.4). Every
+    //     caller of this function — `webvh/dids/update`, `rotate-keys`, agent
+    //     names, passkey methods, the room anchor, service patchers — goes
+    //     through here, so the refusal is in the operation, not a transport.
+    refuse_key_role_identity(webvh_ks, deps.plans_ks, audit, auth, &record, channel).await?;
+
     // 3. Validate caller-supplied inputs (cheap; do before key derivation).
     let mut new_doc = match opts.document {
         Some(doc) => Some(validate_document_for_update(doc, &record.did)?),
         None => None,
     };
+    // 3a. Nor may this path *make* a key-role identity: a new document that
+    //     declares `keyRoles` or a key assurance level above 1 would claim
+    //     roles no step-up approved, no super-admin raised and no
+    //     `KeyUse::RaiseEntry` signed — and would leave the identity
+    //     changeable by neither path. Only `vta/dids/upgrade` raises an
+    //     identity (CONVENTIONS §3.1, §3.5; #3238 review).
+    if let Some(doc) = &new_doc
+        && !vta_key_roles::is_single_key_identity(doc)
+    {
+        tracing::warn!(
+            security_alert = true,
+            did = %record.did,
+            caller = %auth.did,
+            channel,
+            "refused a single-key update whose document claims key roles"
+        );
+        vta_audit::record_with_detail_best_effort(
+            audit,
+            "did.update",
+            &auth.did,
+            Some(&record.did),
+            "denied",
+            Some(channel),
+            Some(&record.context_id),
+            Some("code=keyRoleIdentity path=single-key document=keyRoles"),
+        )
+        .await;
+        return Err(UpdateDidWebvhError::KeyRoleIdentity(format!(
+            "the new document of {} declares `keyRoles` or a key assurance level above 1; a \
+             single-key (level-1) update cannot raise an identity — use vta/dids/upgrade",
+            record.did
+        )));
+    }
+    let custody = super::xwing::Custody {
+        context_id: &record.context_id,
+        contexts_ks,
+        keys_ks,
+        engine: key_engine,
+        audit,
+        actor: &auth.did,
+        channel,
+    };
     if let Some(ref w) = opts.witnesses {
-        validate_witnesses(w, did_resolver).await?;
+        refuse_witnesses(w)?;
     }
     if let Some(ref watch) = opts.watchers {
         validate_watchers(watch)?;
@@ -759,6 +952,7 @@ async fn run_update(
     let last_state = state.log_entries().last().ok_or_else(|| {
         UpdateDidWebvhError::Library(format!("DID {} has no log entries", record.did))
     })?;
+    refuse_witnessed_log(&record.did, &state)?;
 
     // 4a. Optimistic-concurrency precondition. Check BEFORE key
     //     derivation / signing so a stale `get → edit → save` cycle
@@ -825,17 +1019,84 @@ async fn run_update(
                 None
             };
 
+            let stale = || {
+                UpdateDidWebvhError::Conflict(format!(
+                    "DID {} has been updated since you read it (expected versionId `{expected}`, \
+                     current is `{latest}`). Re-fetch the document and re-apply your edits.",
+                    record.did
+                ))
+            };
             if !caller_is_merely_ahead_of_an_unpublished_head(
                 hosted,
                 caller_read_a_real_version,
                 confirmed.as_deref(),
                 expected,
             ) {
-                return Err(UpdateDidWebvhError::Conflict(format!(
-                    "DID {} has been updated since you read it (expected versionId `{expected}`, \
-                     current is `{latest}`). Re-fetch the document and re-apply your edits.",
-                    record.did
-                )));
+                return Err(stale());
+            }
+
+            // VTI-B078: the marker is written after the publish, so a publish
+            // that landed with its marker write lost reads, locally, exactly
+            // like one that never landed — and the rule above would excuse a
+            // caller the host has really moved past. Only the host can tell
+            // the two apart, so ask it for the head it serves (`did/info`,
+            // read from its stored log; no resolver cache). This runs only on
+            // this rare excused path, and a host that cannot answer refuses
+            // the update rather than excusing it: retryable, where proceeding
+            // could lose an update.
+            let server = webvh_store::get_server(webvh_ks, &record.server_id)
+                .await
+                .map_err(|e| UpdateDidWebvhError::Persistence(format!("get_server: {e}")))?
+                .ok_or_else(|| {
+                    UpdateDidWebvhError::Publish(format!(
+                        "webvh server `{}` referenced by DID is missing",
+                        record.server_id
+                    ))
+                })?;
+            let vta_did_ref = vta_did.ok_or_else(|| {
+                UpdateDidWebvhError::Publish(
+                    "VTA DID is not configured — cannot ask the webvh hosting server which \
+                     version it serves."
+                        .to_string(),
+                )
+            })?;
+            let host_head = super::super::host::latest_version_on_server(
+                deps,
+                vta_did_ref,
+                &server,
+                &record.mnemonic,
+                None,
+            )
+            .await
+            .map_err(|e| UpdateDidWebvhError::publish_failed("did/info", e))?;
+            let chain: Vec<&str> = state
+                .log_entries()
+                .iter()
+                .map(|e| e.get_version_id())
+                .collect();
+            match read_host_head(&chain, host_head.as_deref(), expected) {
+                HostHead::NothingBeyondExpected => {}
+                HostHead::Beyond(served) => {
+                    // Heal the lost marker, so the next update does not ask
+                    // again. Execute only: a plan writes nothing.
+                    if mode == Mode::Execute {
+                        webvh_store::set_published_version(webvh_ks, &record.did, &served)
+                            .await
+                            .map_err(|e| {
+                                UpdateDidWebvhError::Persistence(format!(
+                                    "set_published_version: {e}"
+                                ))
+                            })?;
+                    }
+                    return Err(stale());
+                }
+                HostHead::Unknown(served) => {
+                    return Err(UpdateDidWebvhError::Conflict(format!(
+                        "DID {}: the hosting server serves versionId `{served}`, which is not in \
+                         this VTA's log of it. Refusing to update over a divergence.",
+                        record.did
+                    )));
+                }
             }
             // Proceed against the local head. In Execute mode 4b republishes it
             // and the host catches up; the new version is then built on top. No
@@ -910,6 +1171,94 @@ async fn run_update(
             .then(|| validate_document_for_update(doc, &record.did))
             .transpose()?;
     }
+    // 4d. X-Wing key-agreement keys (`vta/webvh/dids/update/1.4`,
+    //     keys/_shared/0.4 CONVENTIONS §7): `true` is refused
+    //     `xwingKeyNotOffered` (this VTA offers the sealed transfer version 3
+    //     alone), `false` removes them. Applied like the alias, to the document
+    //     the alias step left: a change goes through `new_doc` and so rotates
+    //     the update key; a request leaving the document as it is sets none.
+    if let Some(list) = opts.xwing_key_agreement {
+        let supplied = new_doc.is_some();
+        let mut doc = new_doc.take().unwrap_or_else(|| prior_document.clone());
+        super::xwing::apply(&mut doc, &record.did, list)?;
+        new_doc = (supplied || doc != prior_document)
+            .then(|| validate_document_for_update(doc, &record.did))
+            .transpose()?;
+    }
+    // 4e. The ML-KEM-1024 key-agreement key (`vta/webvh/dids/update/1.4`,
+    //     keys/_shared/0.4 CONVENTIONS §8), applied as the X-Wing key is. A
+    //     minted key's method carries a placeholder until step 7 allocates its
+    //     path. Without the option, a supplied document may still list one only
+    //     if this VTA holds it (update 1.3 item 4, `mlKemKeyNotHeld`).
+    let mut ml_kem = super::ml_kem::Applied::default();
+    if let Some(list) = opts.ml_kem_1024_key_agreement {
+        let supplied = new_doc.is_some();
+        let mut doc = new_doc.take().unwrap_or_else(|| prior_document.clone());
+        ml_kem = super::ml_kem::apply(&mut doc, &record.did, list, &custody).await?;
+        new_doc = (supplied || doc != prior_document)
+            .then(|| validate_document_for_update(doc, &record.did))
+            .transpose()?;
+    } else if let Some(doc) = &new_doc {
+        super::ml_kem::check_caller_document(doc, &prior_document, &record.did, &custody).await?;
+    }
+    // 4f. The hybrid post-quantum DIDComm profile (`pqHybridDidcomm`; on this
+    //     VTA's own DID, `did_webvh::pq_accept`'s rule).
+    let own_log = match &opts.own_pq_hybrid {
+        Some(own) => super::rotate::is_own_log(webvh_ks, &own.vta_did, &record.did)
+            .await
+            .map_err(|e| UpdateDidWebvhError::Persistence(format!("own log: {e}")))?,
+        None => false,
+    };
+    let signer_resolver = deps.didcomm_bridge.signer_resolver();
+    let receiver = match &opts.own_pq_hybrid {
+        None => super::ml_kem::Receiver::Unknown,
+        Some(own) if own_log => super::ml_kem::Receiver::Own {
+            vta_did: &own.vta_did,
+            log_did: &record.did,
+            enabled: own.enabled,
+            resolver: signer_resolver.as_ref(),
+        },
+        Some(_) => super::ml_kem::Receiver::Other,
+    };
+    if opts.pq_hybrid_didcomm.is_some() || own_log {
+        let supplied = new_doc.is_some();
+        let mut doc = new_doc.take().unwrap_or_else(|| prior_document.clone());
+        let mint = ml_kem.mint.clone();
+        super::ml_kem::apply_pq_hybrid(
+            &mut doc,
+            &record.did,
+            opts.pq_hybrid_didcomm,
+            receiver,
+            supplied,
+            mint.as_deref(),
+            &custody,
+            &mut ml_kem,
+        )
+        .await?;
+        new_doc = (supplied || doc != prior_document)
+            .then(|| validate_document_for_update(doc, &record.did))
+            .transpose()?;
+    }
+    // 4g. What the entry may still list without being asked: no X-Wing key at
+    //     all — this VTA mints none, so one is the derived key of 1.2 and 1.3
+    //     or a key it did not mint. A caller's 1.4 request is refused
+    //     (`derivedXWingKey` / `sealingKeyNotHeld`, 1.4 X-Wing item 4) so it
+    //     decides; every other update removes them, as a rotation does, so an
+    //     update this VTA must make — withdrawing a compromised passkey above
+    //     all — is never held up by a key it no longer publishes.
+    if opts.xwing_key_agreement.is_none() {
+        let resulting = new_doc.as_ref().unwrap_or(&prior_document);
+        if opts.refuse_unasked_xwing {
+            super::xwing::check_listed(resulting, &record.did, &custody).await?;
+        } else if super::xwing::publishes_xwing(resulting) {
+            let supplied = new_doc.is_some();
+            let mut doc = new_doc.take().unwrap_or_else(|| prior_document.clone());
+            super::xwing::remove_all(&mut doc, &record.did);
+            new_doc = (supplied || doc != prior_document)
+                .then(|| validate_document_for_update(doc, &record.did))
+                .transpose()?;
+        }
+    }
     // A presented did:scid identity keeps its alias, whichever way the request
     // would drop it — `scidAlsoKnownAs: false`, or a `document` without it,
     // with or without `scidAlsoKnownAs` (update 1.1 item 4).
@@ -929,10 +1278,14 @@ async fn run_update(
             )));
         }
     }
-    // An alias request that would publish an entry identical to the latest —
-    // same document, same parameters — publishes nothing and rotates nothing
-    // (update 1.1 item 5).
-    if opts.scid_also_known_as.is_some() {
+    // An alias, X-Wing, ML-KEM or profile request that would publish an entry
+    // identical to the latest — same document, same parameters — publishes
+    // nothing and rotates nothing (update 1.1 item 5, 1.2 item 5, 1.3 item 5).
+    if opts.scid_also_known_as.is_some()
+        || opts.xwing_key_agreement.is_some()
+        || opts.ml_kem_1024_key_agreement.is_some()
+        || opts.pq_hybrid_didcomm.is_some()
+    {
         let document_unchanged = new_doc.as_ref().is_none_or(|d| *d == prior_document);
         let witnesses_unchanged = opts.witnesses.as_ref().is_none_or(|w| {
             serde_json::to_value(w).ok()
@@ -955,15 +1308,29 @@ async fn run_update(
             && ttl_unchanged
             && pre_rotation_unchanged
         {
+            let states = |set: Option<bool>, what: &str| {
+                set.map(|on| format!("{} {what}", if on { "lists" } else { "omits" }))
+            };
+            let already = [
+                states(opts.scid_also_known_as, "its did:scid alias"),
+                states(opts.xwing_key_agreement, "X-Wing keys"),
+                states(
+                    opts.ml_kem_1024_key_agreement,
+                    "an ML-KEM-1024 key-agreement key",
+                ),
+                states(
+                    opts.pq_hybrid_didcomm,
+                    "the hybrid post-quantum DIDComm profile",
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" and ");
             return Err(UpdateDidWebvhError::NoChange(format!(
-                "{} already {} its did:scid alias and nothing else would change; nothing was \
-                 published and the update key was not rotated",
+                "{} already {already} and nothing else would change; nothing was published \
+                 and the update key was not rotated",
                 record.did,
-                if opts.scid_also_known_as == Some(true) {
-                    "lists"
-                } else {
-                    "omits"
-                }
             )));
         }
     }
@@ -1000,6 +1367,30 @@ async fn run_update(
     // the next attempt starts clean. That is what makes a failed attempt
     // self-recover instead of wedging the DID.
     if mode == Mode::Execute && record.server_id != "serverless" {
+        // This VTA's own DID with a rotation staged and not confirmed
+        // published: completed first, remote first (#3284 re-review, M1) —
+        // the head is confirmed or republished signed by the keys the served
+        // document lists, and only then are the successors swapped in, so
+        // this update's own publish, signed after the swap, verifies against
+        // the document the host then serves. A plain republish here would be
+        // refused once the host served the rotation (a reply lost), and a
+        // publish without the swap after it would sign with the replaced key
+        // against a document that no longer lists it.
+        // Its own log exactly (`rotate::is_own_log`), completed as the
+        // configured DID it signs as: a did:scid VTA's log is the did:webvh
+        // its `ScidIdentity` names.
+        let reconciling_own = match vta_did {
+            Some(own_did) => super::rotate::is_own_log(webvh_ks, own_did, &record.did)
+                .await
+                .map_err(|e| UpdateDidWebvhError::Persistence(format!("own log: {e}")))?,
+            None => false,
+        };
+        if let Some(own_did) = vta_did
+            && reconciling_own
+        {
+            super::rotate::complete_own_rotation(deps, own_did, &**deps.didcomm_bridge, true)
+                .await?;
+        }
         let confirmed = webvh_store::get_published_version(webvh_ks, &record.did)
             .await
             .map_err(|e| UpdateDidWebvhError::Persistence(format!("get_published_version: {e}")))?;
@@ -1041,6 +1432,13 @@ async fn run_update(
                 .map_err(|e| {
                     UpdateDidWebvhError::Persistence(format!("set_published_version: {e}"))
                 })?;
+            // A key an earlier update minted for this DID, published only now,
+            // comes into force (this VTA's own DID: by the completion above).
+            if !reconciling_own {
+                super::rotate::promote_staged(keys_ks, webvh_ks, &record.did)
+                    .await
+                    .map_err(|e| UpdateDidWebvhError::Persistence(format!("promote: {e}")))?;
+            }
         }
     }
 
@@ -1096,7 +1494,13 @@ async fn run_update(
         .map_err(|e| UpdateDidWebvhError::Persistence(format!("peek_path_counter: {e}")))?;
     let auth_count: u32 =
         u32::from(new_doc.is_some() && !pre_rotation_active && !activates_pre_rotation);
-    let total_keys = auth_count + pre_rotation_count;
+    // Checked: the requested count is bounded above, but a stored record's
+    // count is not re-validated, and a wrap would size the derivation wrong.
+    let total_keys = auth_count.checked_add(pre_rotation_count).ok_or_else(|| {
+        UpdateDidWebvhError::InvalidParameter(format!(
+            "preRotationCount {pre_rotation_count} is out of range"
+        ))
+    })?;
 
     // Plan and execute derive the *same contiguous block* and split it the same
     // way — that symmetry is what makes the prediction sound.
@@ -1107,19 +1511,62 @@ async fn run_update(
     // human was deciding — the allocation fails rather than installing keys the
     // approver never saw. Allocating the auth and pre-rotation keys separately, as
     // this once did, left a window for exactly that between the two calls.
-    let derived_all = match mode {
-        Mode::Plan => peek_webvh_keys(keys_ks, seed_store, &context.base_path, total_keys).await?,
+    //
+    // A minted ML-KEM-1024 key (step 4e) takes one more path at the block's
+    // end, so the plan peeks the paths the execution allocates.
+    let mints: Vec<String> = ml_kem.mint.iter().cloned().collect();
+    let block = total_keys.checked_add(mints.len() as u32).ok_or_else(|| {
+        UpdateDidWebvhError::InvalidParameter(format!(
+            "preRotationCount {pre_rotation_count} is out of range"
+        ))
+    })?;
+    let mut derived_all = match mode {
+        Mode::Plan => peek_webvh_keys(keys_ks, key_engine, &context.base_path, block).await?,
         Mode::Execute => {
             super::keys::derive_webvh_keys_block(
                 keys_ks,
-                seed_store,
+                key_engine,
                 &context.base_path,
-                total_keys,
+                block,
                 Some(path_counter_pin),
             )
             .await?
         }
     };
+    // The minted keys: (method id, path, seed, public key in record form), in
+    // the order of the paths at the block's end.
+    let mut minted: Vec<(String, String, u32, String)> = Vec::new();
+    let slots = derived_all.split_off(derived_all.len().saturating_sub(mints.len()));
+    if slots.len() != mints.len() {
+        return Err(UpdateDidWebvhError::Persistence(
+            "no path was derived for a minted ML-KEM-1024 key".into(),
+        ));
+    }
+    for (vm_id, slot) in mints.into_iter().zip(slots) {
+        // `vta_keys`' `ml-kem-1024-key-derivation` at that path: the
+        // derivation `create` uses for a template's `mlkem1024` slot.
+        let public_key = key_engine
+            .public_key_at(
+                keys_ks,
+                slot.seed_id,
+                &slot.derivation_path,
+                &vta_sdk::keys::KeyType::MlKem1024,
+            )
+            .await
+            .map_err(|e| {
+                UpdateDidWebvhError::Persistence(format!("derive the ML-KEM-1024 key: {e}"))
+            })?;
+        if let Some(doc) = new_doc.as_mut() {
+            super::ml_kem::fill_minted(doc, &record.did, &vm_id, &public_key);
+        }
+        minted.push((vm_id, slot.derivation_path, slot.seed_id, public_key));
+    }
+    if new_doc.as_ref().is_some_and(super::ml_kem::has_pending) {
+        return Err(UpdateDidWebvhError::InvalidDocument(format!(
+            "the next document of {} lists an ML-KEM-1024 method with no key",
+            record.did
+        )));
+    }
     let (auth_slice, pre_slice) = derived_all.split_at(auth_count as usize);
     let (derived_auth, derived_pre_rotation) = (auth_slice.to_vec(), pre_slice.to_vec());
 
@@ -1141,7 +1588,7 @@ async fn run_update(
     let signing_handle = if pre_rotation_active {
         load_pre_rotation_signing_key(
             keys_ks,
-            seed_store,
+            key_engine,
             &context.base_path,
             scid,
             &last_next_key_hashes,
@@ -1150,7 +1597,7 @@ async fn run_update(
     } else {
         load_active_update_key(
             keys_ks,
-            seed_store,
+            key_engine,
             &context.base_path,
             scid,
             &last_update_keys,
@@ -1165,7 +1612,8 @@ async fn run_update(
         signing_version = %signing_handle.version_id,
         "update_did_webvh: signing key resolved"
     );
-    let signing_secret = derive_secret_for_handle(keys_ks, seed_store, &signing_handle).await?;
+    let signing_secret =
+        derive_secret_for_handle(keys_ks, key_engine, &context.base_path, &signing_handle).await?;
 
     // 9. Build the library config.
     let mut builder = UpdateDIDConfig::<Secret, Secret>::builder_generic()
@@ -1331,6 +1779,29 @@ async fn run_update(
 
     // 12. Persist new log + new key handles + updated record.
     let new_log_jsonl = state_to_jsonl(result.state())?;
+    // A minted ML-KEM-1024 key's record, inert until the entry is published
+    // (`ml_kem` module docs): written before the commit point, so a crash
+    // after it leaves the path recorded, and removed if the entry is not
+    // committed.
+    let mut staged_ml_kem: Vec<String> = Vec::new();
+    for (vm_id, path, seed_id, public_key) in &minted {
+        let staging = super::rotate::staging_id(vm_id, &uuid::Uuid::new_v4());
+        let staged = super::ml_kem::staged_record(
+            &staging,
+            vm_id,
+            path,
+            public_key,
+            &record.context_id,
+            *seed_id,
+        );
+        keys_ks
+            .insert(crate::keys::store_key(&staging), &staged)
+            .await
+            .map_err(|e| {
+                UpdateDidWebvhError::Persistence(format!("stage the ML-KEM-1024 key: {e}"))
+            })?;
+        staged_ml_kem.push(staging);
+    }
     // The commit point: from here the new entry is the DID's local head, and
     // an error below no longer means nothing happened. The write and the
     // caller's `on_commit` run in their own task (see [`OnCommit`]).
@@ -1356,6 +1827,17 @@ async fn run_update(
     match write.await {
         Ok(Ok(())) => *commit = Commit::Committed,
         Ok(Err((e, reached))) => {
+            if matches!(reached, Commit::NotCommitted) {
+                for staging in &staged_ml_kem {
+                    if let Err(rm) = keys_ks.remove(crate::keys::store_key(staging)).await {
+                        tracing::warn!(
+                            staging, error = %rm,
+                            "an uncommitted update's ML-KEM-1024 staging record was not \
+                             removed; the boot recovery removes it"
+                        );
+                    }
+                }
+            }
             *commit = reached;
             return Err(e);
         }
@@ -1419,7 +1901,7 @@ async fn run_update(
                 "revealed pre-rotation key (was version {})",
                 signing_handle.version_id
             ),
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
         };
         webvh_keys::install(keys_ks, &revealed)
             .await
@@ -1455,10 +1937,47 @@ async fn run_update(
 
     record.log_entry_count += 1;
     record.pre_rotation_count = derived_pre_rotation.len() as u32;
-    record.updated_at = Utc::now();
+    record.updated_at = crate::clock::now();
     webvh_store::store_did(webvh_ks, &record)
         .await
         .map_err(|e| UpdateDidWebvhError::Persistence(format!("store_did: {e}")))?;
+
+    // The configured DID this entry's log is the own log of, if it is.
+    let own_did = opts
+        .own_pq_hybrid
+        .as_ref()
+        .filter(|_| own_log)
+        .map(|o| o.vta_did.clone());
+    // Removed ML-KEM-1024 keys are retired under the version that last listed
+    // them, and on this VTA's own DID taken out of its live secrets.
+    if !ml_kem.removed.is_empty() {
+        super::ml_kem::retire_removed(
+            keys_ks,
+            &ml_kem.removed,
+            &prior_version_id,
+            &record.context_id,
+        )
+        .await?;
+        if let Some(own) = &own_did {
+            let (retired, _) =
+                crate::operations::own_identity::as_live_secrets(own, &ml_kem.removed, Vec::new());
+            crate::operations::own_identity::replace_own_secrets(
+                &**deps.didcomm_bridge,
+                &retired,
+                &[],
+                false,
+            )
+            .await;
+        }
+    }
+    // A minted key on this VTA's own DID is promoted, and loaded, by the own
+    // completion once the host has the entry; until then it is pending, so a
+    // publish that fails is finished by the background retry or the boot.
+    if !minted.is_empty()
+        && let Some(own) = &own_did
+    {
+        super::rotate::set_own_rotation_pending(own, true);
+    }
 
     // 13. Publish the new log to the hosting server for non-serverless
     //     DIDs, as a signed `did/register/0.1` Trust Task.
@@ -1533,6 +2052,50 @@ async fn run_update(
             .map_err(|e| UpdateDidWebvhError::Persistence(format!("set_published_version: {e}")))?;
     }
 
+    // The entry is published (or no host serves the DID): a minted
+    // ML-KEM-1024 key comes into force. A failure here leaves the staging
+    // record for the next update, the background retry (own DID) or the boot.
+    if !minted.is_empty() {
+        let promoted = match &own_did {
+            Some(own) => {
+                super::rotate::complete_own_rotation(deps, own, &**deps.didcomm_bridge, true)
+                    .await
+                    .map(|_| ())
+            }
+            None => super::rotate::promote_staged(keys_ks, webvh_ks, &record.did)
+                .await
+                .map(|_| ())
+                .map_err(|e| UpdateDidWebvhError::Persistence(e.to_string())),
+        };
+        if let Err(e) = promoted {
+            tracing::warn!(
+                did = %record.did,
+                error = %e,
+                "the minted ML-KEM-1024 key is published but not yet in force; it is promoted \
+                 by the next update of the DID or at boot"
+            );
+        }
+    }
+
+    // The caller vouched for whoever receives this DID's DIDComm (update 1.3,
+    // "Who receives"; `did_webvh::pq_accept`'s one exception).
+    if let Some(receivers) = &ml_kem.vouched_receivers {
+        vta_audit::record_with_detail_best_effort(
+            audit,
+            "did.webvh.pq_hybrid_vouched",
+            &auth.did,
+            Some(&record.did),
+            "success",
+            Some(channel),
+            Some(&record.context_id),
+            Some(&format!(
+                "the caller vouched that the receivers of this DID's DIDComm hold its \
+                 ML-KEM-1024 key and accept the hybrid envelope; service endpoints: [{receivers}]"
+            )),
+        )
+        .await;
+    }
+
     // 14. Audit emission. Best-effort — a missing audit row should
     //     not undo a successful update, so we log+swallow on error.
     let resource = format!(
@@ -1589,6 +2152,11 @@ async fn run_update(
         // without these members.
         scid_also_known_as: None,
         scid_did_url: None,
+        xwing_key_agreement: None,
+        xwing_verification_method: None,
+        ml_kem_1024_key_agreement: None,
+        ml_kem_1024_verification_method: None,
+        pq_hybrid_didcomm: None,
     }))
 }
 
@@ -1821,6 +2389,57 @@ mod agent_name_tests {
 /// ever stops satisfying that parser, nothing errors anywhere — the claim is
 /// simply never indexed and the name silently 404s. So these tests use the
 /// host's own parser rather than re-asserting our format against itself.
+#[cfg(test)]
+mod host_head {
+    use super::{HostHead, read_host_head};
+
+    const CHAIN: [&str; 3] = ["1-QmA", "2-QmB", "3-QmC"];
+
+    /// VTI-B078: v3's publish landed but its marker write was lost, so the
+    /// marker still names v2 and a caller pinned to v2 was excused. The host
+    /// serves v3, so that caller is stale and must be refused.
+    #[test]
+    fn a_publish_that_landed_without_its_marker_leaves_the_caller_stale() {
+        assert_eq!(
+            read_host_head(&CHAIN, Some("3-QmC"), "2-QmB"),
+            HostHead::Beyond("3-QmC".into())
+        );
+    }
+
+    /// The case the relaxation exists for: the host still serves what the
+    /// caller read, because the later publish never landed.
+    #[test]
+    fn a_host_still_serving_what_the_caller_read_excuses_it() {
+        assert_eq!(
+            read_host_head(&CHAIN, Some("2-QmB"), "2-QmB"),
+            HostHead::NothingBeyondExpected
+        );
+    }
+
+    /// Nothing after the caller's version reached the host: an older head, or
+    /// no log at all, still excuses it.
+    #[test]
+    fn a_host_behind_the_caller_or_empty_excuses_it() {
+        assert_eq!(
+            read_host_head(&CHAIN, Some("1-QmA"), "2-QmB"),
+            HostHead::NothingBeyondExpected
+        );
+        assert_eq!(
+            read_host_head(&CHAIN, None, "2-QmB"),
+            HostHead::NothingBeyondExpected
+        );
+    }
+
+    /// A head our chain does not hold is a divergence, never an excuse.
+    #[test]
+    fn a_host_serving_a_version_we_never_issued_is_refused() {
+        assert_eq!(
+            read_host_head(&CHAIN, Some("9-QmX"), "2-QmB"),
+            HostHead::Unknown("9-QmX".into())
+        );
+    }
+}
+
 #[cfg(test)]
 mod concurrency_precondition {
     use super::caller_is_merely_ahead_of_an_unpublished_head as merely_ahead;

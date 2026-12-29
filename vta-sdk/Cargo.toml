@@ -2,7 +2,7 @@
 name = "vta-sdk"
 description = "SDK for Verifiable Trust Agents operating in Verifiable Trust Communities"
 readme = "README.md"
-version = "0.97.0"
+version = "0.121.0"
 edition.workspace = true
 publish.workspace = true
 authors.workspace = true
@@ -11,6 +11,36 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+# The Trust Task spec families (`vti-specs`), one feature each. A family is one
+# large generated crate — rustc peaks at about 8.5 GB on `vti-specs-vtc`,
+# 6.5 GB on `vti-specs-core` and 6 GB on `vti-specs-vta` — so a consumer that
+# uses part of this SDK turns the default off and lists only the features it
+# uses: every feature below that needs a family enables it itself (`client`
+# brings `specs-core` + `specs-vta`, for instance), and the always-compiled
+# modules that need one are gated on it. The default keeps every family, which
+# is what this crate always compiled. See README.md § Spec families.
+default = ["specs-all"]
+specs-all = [
+  "specs-core",
+  "specs-vta",
+  "specs-vtc",
+  "specs-vtn",
+  "specs-hcp",
+  "specs-rooms",
+]
+# Every family `vti-specs-core` generates: auth, keys, acl, persona, external,
+# vault, notifications, task-consent, vetting, provision, …
+specs-core = ["vti-specs/core"]
+# `vta/*`.
+specs-vta = ["vti-specs/vta", "dep:vti-specs-vta"]
+# `vtc/*`.
+specs-vtc = ["vti-specs/vtc", "dep:vti-specs-vtc"]
+# `vtn/*`.
+specs-vtn = ["vti-specs/vtn"]
+# `hcp/*` — the Human Context Protocol.
+specs-hcp = ["vti-specs/hcp"]
+# `rooms/*`.
+specs-rooms = ["vti-specs/rooms", "dep:vti-specs-rooms"]
 # In-process Trust-Task transport for tests (`client::loopback`). Lets a test
 # drive the real client methods and observe the payloads they build without a
 # VTA, a mediator, or a socket — the producer side was otherwise unreachable
@@ -48,12 +78,18 @@ proof-verify = [
 # configured trust anchor instead of a DID (EUDI PID and Rulebook credentials,
 # #1988), and their Token Status Lists.
 x509-issuers = ["proof-verify", "dep:x509-parser"]
+# `key_assurance::webvh` — reading a validated did:webvh log as the history a
+# key assurance level is established over (VTI-KEY-199).
+key-assurance-webvh = ["proof-verify", "dep:didwebvh-rs"]
 didcomm = [
   "dep:affinidi-tdk",
+  # The resolver itself, for its `mlkem768-x25519` feature (the workspace
+  # dependency turns it on): `did_key::secret_from_entry` loads the hybrid TSP
+  # key from its seed, which `affinidi-tdk` alone does not compile in.
+  "dep:affinidi-secrets-resolver",
   "dep:affinidi-did-resolver-cache-sdk",
   "dep:affinidi-did-resolver-traits",
   "dep:affinidi-did-common",
-  "dep:tracing",
   "dep:uuid",
   "dep:tokio",
   # The reliable-messaging delivery layer (D2-F5): `DIDCommSession` routes
@@ -83,7 +119,6 @@ tsp = [
   "dep:affinidi-did-resolver-cache-sdk",
   "dep:affinidi-did-resolver-traits",
   "dep:affinidi-did-common",
-  "dep:tracing",
   "dep:uuid",
   "dep:tokio",
 ]
@@ -115,10 +150,14 @@ agent-names = [
 http = ["dep:reqwest", "dep:tokio"]
 client = [
   "http",
+  # `VtaClient` speaks the VTA's own tasks (`vta/*`) and the shared ones (auth,
+  # keys, acl, vault, persona, …). Its `rooms/*` and `hcp/*` methods are there
+  # only with `specs-rooms` + `specs-vtc` and `specs-hcp`.
+  "specs-core",
+  "specs-vta",
   # A client verifies the responses it receives; see `trust_task_proof`.
   "proof-verify",
   "dep:reqwest",
-  "dep:tracing",
   "dep:uuid",
   "dep:affinidi-tdk",
   "dep:affinidi-messaging-didcomm",
@@ -151,6 +190,8 @@ session = [
   # Rotation of a temp-provisioned did:key on first successful auth needs
   # a CSPRNG seed for the replacement Ed25519 key.
   "dep:getrandom",
+  # Sealed records (`session::RecordStore`): AES-256-GCM over the file backend.
+  "dep:aes-gcm",
   # `agent_session::InboundMessage::verify` — the only sender an inbound
   # DIDComm message vouches for is its document's verified proof signer.
   "proof-verify",
@@ -187,11 +228,13 @@ sealed-transfer = [
   "dep:getrandom",
   "dep:sha2",
   "dep:ed25519-dalek",
-  "dep:zeroize",
   # did:key + ed25519↔x25519 conversion helpers. `affinidi-crypto::did_key`
   # gives us raw-bytes entry points (vs. the multikey-string shape in
   # `affinidi-crypto::ed25519`) that fit the HPKE key shapes directly.
   "dep:affinidi-crypto",
+  # `vta/contexts/secrets/2.0`'s `bundleDigest`: SHA-256 over the RFC 8785
+  # form of the opened `secrets`, recomputed by the holder before it installs.
+  "dep:serde_json_canonicalizer",
 ]
 # Provision-integration: VP-framed bootstrap requests + VC-issued admin
 # authorization + TemplateBootstrap payload. Pulls in `sealed-transfer` so
@@ -230,7 +273,6 @@ attest-verify = [
 provision-client = [
   "provision-integration",
   "session",
-  "dep:tracing",
 ]
 # Per-DID mediator ACL configuration on DIDComm connect.
 # Requires a live ATM (`session`).
@@ -238,7 +280,6 @@ provision-client = [
 acl-setup = [
   "session",
   "dep:sha2",
-  "dep:tracing",
   "dep:tokio",
   # The TSP arm mints a document id. Declared here rather than relied on from
   # another feature: `cargo publish` verifies each crate in isolation, where
@@ -262,6 +303,9 @@ vp = ["dep:affinidi-data-integrity", "dep:affinidi-secrets-resolver"]
 # the commitment salt needs a CSPRNG.
 vetting = [
   "vp",
+  # `protocols::vetting`: the `vetting/*` tasks and the VTC's join manifest.
+  "specs-core",
+  "specs-vtc",
   "proof-verify",
   "dep:dtg-credentials",
   "dep:sha2",
@@ -272,7 +316,8 @@ vetting = [
 ]
 # Expose in-memory test fixtures for downstream integration tests.
 # Currently gates: `SessionBackend` mocks (always); `provision_client::test_helpers`
-# (when `provision-client` is also on). Additive, zero-cost when off.
+# (when `provision-client` is also on); `ContextSecretsRelease::from_cleartext_for_tests`
+# (when `client` and `sealed-transfer` are on). Additive, zero-cost when off.
 test-support = ["session"]
 # Structure-aware fuzzing support: derives `arbitrary::Arbitrary` on the
 # sealed-transfer wire structs (`SealedBundle`, `ArmoredChunk`, the producer
@@ -284,19 +329,25 @@ arbitrary = ["dep:arbitrary", "sealed-transfer"]
 # types (`protocols::*`, request/response/query shapes) the VTA + VTC services
 # expose, so their `OpenApiRouter` can emit a `/openapi.json` referencing them.
 # Off by default and zero-cost when off — only the services turn it on.
-openapi = ["dep:utoipa"]
+openapi = [
+  "dep:utoipa",
+  # `openapi` renders the schemas of the `vtc/*` and shared tasks it serves.
+  "specs-core",
+  "specs-vtc",
+]
 
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
+serde_json_canonicalizer = { workspace = true, optional = true }
+affinidi-time = { workspace = true }
 # OID4VP (+ DCQL) and OID4VCI — the body formats wrapped by the
 # `protocols::credential_exchange` Trust Task family (Phase 3, always compiled).
 affinidi-openid4vp = { workspace = true }
 affinidi-openid4vci = { workspace = true }
 # The signing core: the framing, SSHSIG statement and header rules a producer and
 # the signer must agree on, defined once.
-vta-signing = { path = "../vta-signing", version = "0.1" }
+vta-signing = { path = "../vta-signing", version = "0.5.0" }
 base64 = { workspace = true }
 multibase = { workspace = true }
 dirs = { workspace = true, optional = true }
@@ -318,7 +369,7 @@ affinidi-messaging-sdk = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 # Only for `crypto_init` (the aws-lc-rs CryptoProvider installer).
 rustls = { workspace = true, optional = true }
-tracing = { workspace = true, optional = true }
+tracing = { workspace = true }
 uuid = { workspace = true, optional = true }
 affinidi-did-resolver-cache-sdk = { workspace = true, optional = true }
 affinidi-did-resolver-traits = { workspace = true, optional = true }
@@ -339,22 +390,42 @@ sha2 = { workspace = true, optional = true }
 # workspace's pinned DIDComm decrypt path will accept (ECDH-ES+A256KW +
 # A256CBC-HS512). Same pinned version as `vta-service`.
 affinidi-messaging-didcomm = { workspace = true, optional = true }
-hpke = { workspace = true, optional = true }
+# `aes`: v3 seals with AES-256-GCM.
+hpke = { workspace = true, optional = true, features = ["aes"] }
+# Sealed records on the plaintext file backend (`session::RecordStore`), the
+# same cipher `vti-common`'s store encryption uses.
+aes-gcm = { workspace = true, optional = true }
 # `jose` carries the ECDSA verifiers (`verify_p256`, `verify_secp256k1`) the
 # `jws` module uses; the TDK keeps the curve code in one place.
 affinidi-crypto = { workspace = true, optional = true, features = ["jose"] }
 affinidi-vc = { workspace = true, optional = true }
 affinidi-data-integrity = { workspace = true, optional = true }
 affinidi-secrets-resolver = { workspace = true, optional = true }
+didwebvh-rs = { workspace = true, optional = true }
 # The Trust Task framework (the workspace dependency enables `validate`) and
 # the wire types generated at the versions VTI pins (`trust-tasks-build`).
-# Required, not feature-gated: the always-compiled `protocols` modules re-export
-# the generated payload and response types as this crate's wire layer, and check
-# values against the schemas those types embed. `vti-specs` is re-exported as
+# Always a dependency (the framework types and `schema_index`), but each spec
+# family in it is a `specs-*` feature: the `protocols` modules that re-export a
+# family's generated payload and response types are gated on that family. `vti-specs` is re-exported as
 # `vta_sdk::specs`, so a consumer's imports move from `trust_tasks_rs::specs` by
 # find-and-replace.
 trust-tasks-rs = { workspace = true }
-vti-specs = { path = "../vti-specs", version = "0.20" }
+# The families are this crate's `specs-*` features; none is on unless one is
+# asked for (the default asks for all of them).
+vti-specs = { path = "../vti-specs", version = "0.39", default-features = false }
+# Not used directly: it holds the floor for `vti-specs`' `rooms` family. The
+# client calls `rooms/owner/retire/0.1` (#3406), new in 0.17.1, and the
+# published `vti-specs` 0.34.0 only asks for `0.17`, so without this a build
+# from crates.io resolves 0.17.0 and fails to compile.
+vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.17.1", optional = true }
+# The same, for the `vta` family: the client calls `vta/pcs/voter/register/0.6`
+# and its siblings (#3554), new in 0.28.1, and the published `vti-specs` 0.39.0
+# only asks for `0.28`.
+vti-specs-vta = { path = "../vti-specs-vta", version = "0.28.1", optional = true }
+# The same, for the `vtc` family: `vta-service` reads `vtc/elections/show/0.8`
+# (#3554) through this crate, new in 0.19.1, and `vti-specs` 0.39.0 only asks
+# for `0.19`.
+vti-specs-vtc = { path = "../vti-specs-vtc", version = "0.19.1", optional = true }
 # The TSP binding (`tsp` feature). Carries `ENVELOPE_TYPE` — the payload wrapper
 # every Trust-Task TSP frame must use — so `tsp_binding` takes the URI from the
 # crate that defines the binding rather than writing it out locally. A binding
@@ -384,7 +455,9 @@ x509-parser = { workspace = true, features = ["validate"], optional = true }
 ring = { version = "0.17.14", optional = true }
 time = { workspace = true, features = ["macros"], optional = true }
 # Scrub secret byte buffers on drop (sealed-transfer, key derivation).
-zeroize = { workspace = true, optional = true }
+# Unconditional: `did_secrets::SecretEntry` (always built) clears its private
+# key on drop.
+zeroize = { workspace = true }
 # Structure-aware fuzzing: `#[derive(Arbitrary)]` on the sealed-transfer wire
 # structs. Optional + gated on the `arbitrary` feature so the published
 # artifact stays slim for non-fuzzing consumers.
@@ -417,7 +490,11 @@ name = "gen_fuzz_seeds"
 required-features = ["sealed-transfer", "provision-integration"]
 
 [dev-dependencies]
-tokio = { workspace = true }
+# `test-util`: paused time, so the HCP hold tests wait out `retryAfter` instantly.
+tokio = { workspace = true, features = ["test-util"] }
+# session_hub's cancelled-connect tests accept the client's websocket upgrade
+# on a loopback "mediator". The version affinidi-messaging-sdk already builds.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tempfile = { workspace = true }
 wiremock = { workspace = true }
 # tests/shared_did_resolver.rs mints a real `did:webvh` log to serve, so the
@@ -468,3 +545,7 @@ syn = { workspace = true, features = ["full", "parsing", "extra-traits", "visit"
 
 [lints]
 workspace = true
+
+# These are declared only to hold their version floors (see their entries).
+[package.metadata.cargo-machete]
+ignored = ["vti-specs-rooms", "vti-specs-vta", "vti-specs-vtc"]

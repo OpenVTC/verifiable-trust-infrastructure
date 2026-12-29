@@ -45,9 +45,9 @@
 //! object by [`pr_gate`] into [`super::pr_gate::PrGateSettings`]; absent or
 //! unreadable, the gate is `anyone` — no gate.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 
 use crate::policy::engine::{CompiledPolicy, evaluate};
 use crate::policy::model::PolicyPurpose;
@@ -94,7 +94,8 @@ pub struct Capabilities {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitNsFacts {
-    pub now: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub now: SystemTime,
     /// `namespace.bind`, `namespace.unbind`, `repo.create`, `repo.adopt`,
     /// `repo.transfer`, `repo.archive`, `right.grant`, `right.revoke`.
     pub action: String,
@@ -108,7 +109,8 @@ pub struct GitNsFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visibility: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub expires_at: Option<SystemTime>,
     pub capabilities: Capabilities,
     /// How the request arose, where that differs from the action: `drift.adopt`
     /// on the `right.grant` an adopted drift item is evaluated as
@@ -417,7 +419,7 @@ mod tests {
     fn facts(action: &str, actor_member: bool, subject: Option<Party>) -> VerifiedGitNsFacts {
         VerifiedGitNsFacts::after_fixed_rules(
             GitNsFacts {
-                now: "2026-09-23T12:00:00Z".parse().unwrap(),
+                now: vti_rooms::clock::parse_rfc3339("2026-09-23T12:00:00Z").unwrap(),
                 action: action.into(),
                 actor: party("did:key:actor", actor_member),
                 resource: "github.com/acme/widgets".into(),
@@ -469,7 +471,7 @@ mod tests {
     ) -> VerifiedGitNsFacts {
         VerifiedGitNsFacts::after_fixed_rules(
             GitNsFacts {
-                now: "2026-09-23T12:00:00Z".parse().unwrap(),
+                now: vti_rooms::clock::parse_rfc3339("2026-09-23T12:00:00Z").unwrap(),
                 action: "bridge.serviceGrant".into(),
                 actor: party("did:webvh:vtc", true),
                 resource: resource.into(),

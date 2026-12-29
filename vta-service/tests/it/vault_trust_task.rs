@@ -49,7 +49,7 @@ fn unsigned_envelope() -> Value {
         "type": "https://trusttasks.org/spec/acl/list/0.1",
         "issuer": "did:key:zTestIssuer",
         "recipient": "did:key:zTestRecipient",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {}
     })
 }
@@ -110,6 +110,7 @@ async fn authed(ctx: &TestAppContext, role: &str, allowed_contexts: &[&str]) -> 
     store_session(&ctx.sessions_ks, &session).await.unwrap();
 
     let contexts: Vec<String> = allowed_contexts.iter().map(|s| s.to_string()).collect();
+    ctx.set_acl_authority(&did, role, contexts.clone()).await;
     let claims = ctx
         .jwt_keys
         .new_claims(did, session_id, role.to_string(), contexts, 900, false);
@@ -130,7 +131,7 @@ async fn post_vault(
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("tt-{}", uuid::Uuid::new_v4()),
         "type": uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": holder_did(),
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": payload,

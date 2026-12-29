@@ -6,11 +6,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use base64::Engine as _;
-use chrono::Utc;
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vtc_service::acl::VtcRole;
@@ -26,6 +27,7 @@ use vti_specs::vtc::badges as b;
 
 const SHARE_ERR_BADGES_OFF: &str = b::awards::share::v0_1::error_codes::BADGES_OFF.code;
 const SHARE_ERR_NOT_FOUND: &str = b::awards::share::v0_1::error_codes::NOT_FOUND.code;
+const SHOW_ERR_NOT_FOUND: &str = b::show::v0_1::error_codes::NOT_FOUND.code;
 const SHARE_ERR_NOT_SHAREABLE: &str = b::awards::share::v0_1::error_codes::NOT_SHAREABLE.code;
 const SHARE_ERR_PUBLIC_LOCATION_UNAVAILABLE: &str =
     b::awards::share::v0_1::error_codes::PUBLIC_LOCATION_UNAVAILABLE.code;
@@ -190,7 +192,7 @@ fn reply(type_uri: &str, payload: Value) -> TrustTask<Value> {
         "threadId": "urn:uuid:00000000-0000-4000-8000-000000000001",
         "issuer": "did:example:community-vta",
         "recipient": TEST_VTC_DID,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": clock::rfc3339_offset(SystemTime::now()),
         "payload": payload,
     }))
     .unwrap()
@@ -232,7 +234,7 @@ impl VtaChannel for FakeVta {
                     "signingKeyId": format!("{did}#key-1"),
                     "kaKeyId": format!("{did}#key-2"),
                     "preRotationKeyCount": 0,
-                    "createdAt": Utc::now().to_rfc3339(),
+                    "createdAt": clock::rfc3339_offset(SystemTime::now()),
                     "serverId": payload["serverId"],
                 });
                 if payload.get("url").is_some() {
@@ -249,7 +251,7 @@ impl VtaChannel for FakeVta {
                     "cryptosuite": "eddsa-jcs-2022",
                     "verificationMethod": payload["keyId"],
                     "proofPurpose": "assertionMethod",
-                    "created": Utc::now().to_rfc3339(),
+                    "created": clock::rfc3339_offset(SystemTime::now()),
                     "proofValue": "z3a4b5c6d7e8f9",
                 });
                 json!({
@@ -1018,7 +1020,7 @@ async fn retiring_keeps_the_record_and_deletes_the_group() {
     let (_, doc) = fix
         .as_party(&other, "show", json!({ "badgeId": badge_id }))
         .await;
-    assert_eq!(tt_error_code(&doc), "taskFailed", "{doc}");
+    assert_eq!(tt_error_code(&doc), SHOW_ERR_NOT_FOUND, "{doc}");
     assert_eq!(doc["payload"]["details"]["reason"], "not_found", "{doc}");
     // Retiring again is refused.
     let (_, doc) = chair
@@ -1087,10 +1089,8 @@ async fn a_badge_shown_outside_carries_a_status_in_the_communitys_list_and_is_re
     assert_eq!(vc["credentialStatus"]["type"], "BitstringStatusListEntry");
     assert_eq!(vc["credentialStatus"]["statusPurpose"], "revocation");
     let slot = slot_of(vc);
-    let valid_until = chrono::DateTime::parse_from_rfc3339(vc["validUntil"].as_str().unwrap())
-        .unwrap()
-        .with_timezone(&Utc);
-    let days = (valid_until - Utc::now()).num_days();
+    let valid_until = affinidi_time::parse_rfc3339(vc["validUntil"].as_str().unwrap()).unwrap();
+    let days = clock::secs_between(valid_until, SystemTime::now()) / 86400;
     assert!(
         (398..=400).contains(&days),
         "the community's own life: {days} days"
@@ -2717,7 +2717,7 @@ async fn an_automatic_badge_is_held_by_its_rule_and_declined_by_opting_out() {
         .await
         .unwrap()
         .unwrap();
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding(&fix, &badge_id).await, 1);
@@ -2728,7 +2728,7 @@ async fn an_automatic_badge_is_held_by_its_rule_and_declined_by_opting_out() {
     assert_eq!(awards.len(), 1);
     assert!(awards[0].given_by.is_none(), "an award the rule made");
     // A second pass gives nothing more.
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding(&fix, &badge_id).await, 1);
@@ -2751,7 +2751,7 @@ async fn an_automatic_badge_is_held_by_its_rule_and_declined_by_opting_out() {
 }
 
 fn soon(hours: i64) -> String {
-    (Utc::now() + chrono::Duration::hours(hours)).to_rfc3339()
+    clock::rfc3339_offset(clock::add_secs(SystemTime::now(), hours * 3600))
 }
 
 async fn holding_of(fix: &Fixture, who: &Party, badge_id: &str) -> u64 {
@@ -3027,7 +3027,7 @@ async fn an_automatic_badge_counts_accepted_kudos_and_only_a_badge_may() {
     .await
     .unwrap()
     .unwrap();
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding_of(&fix, &fix.member, &badge_id).await, 0);
@@ -3050,7 +3050,7 @@ async fn an_automatic_badge_counts_accepted_kudos_and_only_a_badge_may() {
         .as_member("mine/accept", json!({ "awardId": award }))
         .await;
     assert_eq!(status, StatusCode::OK, "{doc}");
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding_of(&fix, &fix.member, &badge_id).await, 1);
@@ -3092,7 +3092,7 @@ async fn vti_evt_184_an_automatic_badge_counts_events_attended() {
     .await
     .unwrap()
     .unwrap();
-    let month = vtc_service::community_events::door::month_of(Utc::now());
+    let month = vtc_service::community_events::door::month_of(SystemTime::now());
     let tally = |cal: &str, n: u64| {
         (
             format!("att:{}:{cal}:{month}", fix.member_entry),
@@ -3102,21 +3102,21 @@ async fn vti_evt_184_an_automatic_badge_counts_events_attended() {
     // Two events attended, but in another calendar: not this badge.
     let (k, v) = tally("cal_SomewhereElse000001", 2);
     fix.vtc.state.events_ks.insert_raw(k, v).await.unwrap();
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding_of(&fix, &fix.member, &badge_id).await, 0);
     // One in this calendar: not yet.
     let (k, v) = tally("cal_ElectronicsCal00001", 1);
     fix.vtc.state.events_ks.insert_raw(k, v).await.unwrap();
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding_of(&fix, &fix.member, &badge_id).await, 0);
     // Two: the rule admits them.
     let (k, v) = tally("cal_ElectronicsCal00001", 2);
     fix.vtc.state.events_ks.insert_raw(k, v).await.unwrap();
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding_of(&fix, &fix.member, &badge_id).await, 1);
@@ -3182,4 +3182,135 @@ async fn a_list_cursor_is_honoured_only_as_the_community_minted_it() {
         .as_admin("list", json!({ "limit": 1, "cursor": next }))
         .await;
     assert_eq!(tt_error_code(&doc), LIST_ERR_CURSOR_INVALID, "{doc}");
+}
+
+/// Every badges task whose specification declares `notFound`
+/// (trustoverip/dtgwg-trust-tasks-tf#1433) answers it for a badge or award nothing the
+/// signer may see carries, not a generic `taskFailed`. The error-code census names this
+/// test for each of those codes.
+#[tokio::test]
+async fn every_badges_task_answers_its_declared_not_found() {
+    let fix = fixture().await;
+    let (_, other_entry) = fix.another_member().await;
+    const BADGE: &str = "bdg_NoSuchBadgeAnywhere00001";
+    const AWARD: &str = "awd_NoSuchAwardAnywhere00001";
+
+    let cases: Vec<(&str, bool, Value, &str)> = vec![
+        (
+            "show",
+            false,
+            json!({ "badgeId": BADGE }),
+            b::show::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "update",
+            true,
+            json!({ "badgeId": BADGE, "name": "Renamed", "reason": "a clearer name" }),
+            b::update::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "promote",
+            true,
+            json!({ "badgeId": BADGE, "reason": "it earned it" }),
+            b::promote::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "retire",
+            true,
+            json!({ "badgeId": BADGE, "reason": "no longer given" }),
+            b::retire::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "awards/offer",
+            true,
+            json!({ "badgeId": BADGE, "to": [fix.member_entry] }),
+            b::awards::offer::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "mine/accept",
+            false,
+            json!({ "awardId": AWARD }),
+            b::mine::accept::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "mine/decline",
+            false,
+            json!({ "awardId": AWARD }),
+            b::mine::decline::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "mine/show",
+            false,
+            json!({ "badgeId": BADGE }),
+            b::mine::show::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "mine/hide",
+            false,
+            json!({ "badgeId": BADGE }),
+            b::mine::hide::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "kudos/list",
+            false,
+            json!({ "badgeId": BADGE }),
+            b::kudos::list::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "kudos/give",
+            false,
+            json!({ "badgeId": BADGE, "to": other_entry }),
+            b::kudos::give::v0_1::error_codes::NOT_FOUND.code,
+        ),
+    ];
+
+    let mut wrong = Vec::new();
+    for (name, by_admin, body, code) in cases {
+        let (_, doc) = if by_admin {
+            fix.as_admin(name, body).await
+        } else {
+            fix.as_member(name, body).await
+        };
+        if tt_error_code(&doc) != code {
+            wrong.push(format!("{name}: wanted {code}, got {doc}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// VTI-BDG-033, 031: a badge's holder list leaves out every holder whose own badge visibility
+/// does not admit the viewer — and states its total over the holders shown, so the count says
+/// nothing of those left out. The holder still sees themselves.
+#[tokio::test]
+async fn vti_bdg_033_holders_list_honours_each_holders_visibility() {
+    let fix = fixture().await;
+    let badge_id = fix.community_badge("Workshop host", false).await["badge"]["badgeId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fix.hold(&badge_id).await;
+    let (other, _) = fix.another_member().await;
+    let (status, doc) = fix
+        .as_party(&other, "holders/list", json!({ "badgeId": badge_id }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(doc["payload"]["total"], 1, "{doc}");
+
+    let (status, doc) = fix
+        .as_member("mine/arrange", json!({ "visibility": "nobody" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let (status, doc) = fix
+        .as_party(&other, "holders/list", json!({ "badgeId": badge_id }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(doc["payload"]["total"], 0, "{doc}");
+    assert_eq!(doc["payload"]["items"], json!([]), "{doc}");
+    let (_, doc) = fix
+        .as_member("holders/list", json!({ "badgeId": badge_id }))
+        .await;
+    assert_eq!(
+        doc["payload"]["total"], 1,
+        "the holder sees themselves: {doc}"
+    );
 }

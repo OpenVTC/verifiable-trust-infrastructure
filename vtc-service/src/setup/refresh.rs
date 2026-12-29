@@ -148,21 +148,50 @@ pub fn stale_signing_key(bundle: &VtcKeyBundle, document: &Value) -> Option<Stri
     if !did.starts_with("did:webs:") || bundle.has_key_roles() {
         return None;
     }
-    let ids = NodeKeyIds::from_document(did, document).ok()?;
     let stored = bundle.ed25519_key_id.as_str();
+    // A document that now separates its keys by role is not one a level-1
+    // bundle can sign for, whatever key it lists first: no rotation to take
+    // over, a different kind of identity.
+    if vta_sdk::key_assurance::separates_keys_by_role(document) != Ok(false) {
+        return Some(format!(
+            "{did}'s document now separates its keys by role (key assurance level 2 or 3), or its \
+             `keyRoles` / `keyAssurance` cannot be read, and this VTC holds a level-1 bundle \
+             ({stored}): a verifier refuses what that key signs for it. Provision this VTC a \
+             key-role bundle from its VTA"
+        ));
+    }
+    // The signing key alone: whether the VTC can authenticate is not what this
+    // compares. A document that gives none is not one the stored key is known
+    // to sign for: stale, never silently current.
+    let signing = match NodeKeyIds::signing_from_document(did, document) {
+        Ok(signing) => signing,
+        Err(e) => {
+            return Some(format!(
+                "{did}'s document gives no signing key ({e}), so the key this VTC holds \
+                 ({stored}) is not listed, and a verifier refuses what it signs (VTI-KEY-042)"
+            ));
+        }
+    };
     let public =
         vta_sdk::did_key::decode_ed25519_public_key_multibase(&bundle.ed25519_public_multibase)
             .ok()?;
-    if ids.signing == stored && published_key(document, did, stored).as_deref() == Some(&public) {
+    let published = published_key(document, did, stored);
+    if signing == stored && published.as_deref() == Some(&public) {
         return None;
     }
+    if signing == stored {
+        return Some(format!(
+            "{did}'s document lists {stored} but does not publish the key this VTC holds under \
+             it, so a verifier refuses what this VTC signs (VTI-KEY-042). Its keys and its \
+             document disagree: provision this VTC its keys again from its VTA"
+        ));
+    }
     Some(format!(
-        "{did}'s document signs with {}, not the key this VTC holds ({stored}): its VTA \
+        "{did}'s document signs with {signing}, not the key this VTC holds ({stored}): its VTA \
          rotated the key (`pnm webs rotate`), and a verifier refuses what the retired key signs \
          (VTI-KEY-042). Take over the new keys with the VTC stopped: `{REFRESH_COMMAND}`, then \
          `pnm keys bundle <context> --recipient <request>` on the admin workstation, then `vtc \
-         keys refresh --bundle <file> --digest <digest>`",
-        ids.signing
+         keys refresh --bundle <file> --digest <digest>`"
     ))
 }
 

@@ -2,6 +2,161 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.17.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.17.0...vti-specs-rooms-v0.17.1) — 2026-12-18
+
+
+### Added
+
+- **vta-service**: Retire a data room through its owner (rooms/owner/retire/0.1, VTI-VTA-021) ([#3406](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3406))
+
+The room's owner ends a data room for good through the VTA holding its keys
+  (rooms/owner/retire/0.1, trust-tasks-tf #1638; VTI-VTA-021, VTI-KEY-064):
+  the final revocation list (every live entry plus one room withdrawal)
+  delivered to every host named, the room's did:webvh deactivated, collection,
+  watches and group state ended, and every room key destroyed. Authority is the
+  room's own chain, exactly as rooms/owner/revoke — never delete-identifier or
+  context-admin authority over the room's DID.
+
+  The named key must be the room's own (matched by key material against an
+  assertionMethod method the room's held document lists), else noSigningKey.
+  The room's keys are marked retiring as the first write and refused at every
+  door from then on (signing of every kind, export, key agreement, derivation,
+  the log's update keys; re-checked after signing); collection for the room DID
+  stops the moment the marks are written. Only a crate-private RetirementPass
+  admits the room's keys, for the final list and the deactivation alone. The
+  retirement record makes every other rooms/owner/* act refuse; a repeat answers
+  from the record, and a part-finished retirement resumes without signing a
+  second list or entry. room_list_delivery is the one retry owner for the
+  list's deliveries and a hosted deactivation's publish.
+
+  The final list, rooms/owner/revoke and group/remove name the verification
+  method the room's held document lists the key under (revocation::list_method,
+  sign_next_as), no longer #key-1 by assumption; the released sign_next keeps
+  its signature.
+
+
+
+## [0.17.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.16.0...vti-specs-rooms-v0.17.0) — 2026-12-18
+
+
+## [0.16.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.15.1...vti-specs-rooms-v0.16.0) — 2026-12-17
+
+
+## [0.15.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.15.0...vti-specs-rooms-v0.15.1) — 2026-12-16
+
+
+## [0.15.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.14.2...vti-specs-rooms-v0.15.0) — 2026-12-13
+
+
+### Added
+
+- **rooms**: Serve the rooms/* versions admitting post-quantum member DIDs (trust-tasks-tf #1552) ([#3257](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3257))
+
+Pin the rooms/* versions trust-tasks-tf #1552 published, whose DID members
+  (member, host, principal, subject, createdBy) admit 4,096 characters rather
+  than 2,048, so an ML-DSA-65 or -87 did:key (up to 3,552) can take part:
+  keys/act 0.13, browse 0.7, changed 0.2, label 0.2, list 0.4,
+  profile/{read,write} 0.2, read 0.4, read-marker/{set,moved} 0.2, watch 0.3;
+  owner/group/{create 0.2, add 0.4, remove 0.5, renew 0.3}, owner/revoke 0.2.
+
+  The VTA serves each beside its predecessor, on the same handler, which now
+  reads the newest types (the schemas differ only in maxLength). The older
+  version keeps its 2,048: the spine's schema check holds its request, and what
+  the VTA itself puts in a response is held by trust_tasks::room_did_bound —
+  act refuses a resolved principal over 2,048 characters before anything is
+  signed, list 0.2/0.3 leave such an entry out, rooms/keys/changed and
+  read-marker/moved go at 0.2 only when their DIDs do not fit 0.1, and
+  earlierRemovalRefused bounds details.member as the asked version does. The
+  group/remove item 8 settle and earlierRemovalRefused extend to remove/0.5,
+  add/0.4 and renew/0.3 through the shared handlers.
+
+  vta-sdk asks each new version first and its predecessor of a VTA that does
+  not serve it (dispatch_rooms_1552), reading the response as the new type;
+  room_list, room_label, room_read_marker_set, room_profile_*, room_group_*,
+  room_owner_revoke, room_watch_live and room_browse move, and room_list_v0_4
+  and room_act_v0_13 are added. Breaking: those methods now return the new
+  versions' generated types, and RoomListOrder is browse/0.7's.
+
+  TASK_* constants, retry_safety, budget, census and conformance rows, the
+  policy gate's subject lists and the personal-state lists cover the new
+  versions. vtc-service keeps asking its community VTA at the older versions
+  (targeted allow(deprecated)): the community's own DID fits them.
+
+
+
+## [0.14.2](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.14.1...vti-specs-rooms-v0.14.2) — 2026-12-12
+
+
+### Added
+
+- **vta**: Serve rooms/keys/present/0.3 - an earlier leaf end and an audited grantId ([#3176](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3176))
+
+
+## [0.14.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.14.0...vti-specs-rooms-v0.14.1) — 2026-12-08
+
+
+## [0.14.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.13.1...vti-specs-rooms-v0.14.0) — 2026-12-05
+
+
+### Added
+
+- **specs**: Pin the latest trust task versions ([#3024](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3024))
+
+Re-resolve every pin against https://trusttasks.org and pin the newer
+  versions of tasks VTI already speaks.
+
+  - Drafts changed in place, re-pinned: the auth/oob request, claim,
+    identify, prove, respond, grant and redeem versions served now,
+    auth/step-up/approve-request 0.5, push/register 0.2, rooms/keys/list
+    0.2 and rooms/records/put 0.1-0.5 (deprecation notes only), and
+    rooms/{epoch,keys}/chain 0.3, whose EpochFloorAuthority text adds the
+    notAhead check and states that its recipient and age are not checked.
+    The key holder already does all three (room_group::verify_floor_authority).
+  - Newly pinned beside the versions served: auth/oob claim 0.3, grant 0.4,
+    identify 0.2, prove 0.4, redeem 0.3, request 0.3 and respond 0.4 (device
+    enrolment, 4-digit match numbers); auth/step-up/approve-request 0.6;
+    push/register 0.3 (selfControl); rooms/records/put 0.6 (2 MiB request
+    documents); vta/did-templates/{create,get,list,update} 3.2 (keyRoles,
+    schemaVersion 3). None is served or sent yet; the versions still
+    served carry allow(deprecated) with the reason.
+  - vta-sdk: room_list asks rooms/keys/list 0.3, falling back to 0.2 at a
+    VTA without it, and answers the 0.3 response (readMarker under
+    includePersonal).
+  - vti-rooms holds an open record's members to put 0.6's schema, whose
+    members are 0.5's.
+
+  Not pinned: vta/webvh/dids/rotate-keys 2.0 and update 2.1, retired in the
+  registry in favour of vta/dids/keys/rotate and vta/dids/update.
+
+
+
+## [0.13.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.13.0...vti-specs-rooms-v0.13.1) — 2026-12-02
+
+
+### Security
+
+- **rooms**: Raise an epoch floor only on the room admin's prune ([#2994](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2994))
+
+A floor makes a member's key holder discard keys for good, and until now it
+  was raised on a bare number: relayed by the member's client on
+  rooms/keys/chain/0.2, or served by whichever host the caller named on backfill
+  and catch-up. Nothing maps a room to its host, so a host's number is not the
+  room's decision (trust-tasks-tf #1477, EpochFloorAuthority).
+
+  Hosts keep each prune request exactly as received and serve it as
+  epochFloorAuthority on rooms/epoch/chain/0.3 (vti_rooms_host::dispatch_received).
+  The VTA raises its floor only on a verified authority: a prune of this room,
+  its proof made by its issuer, a chain from the room conferring admin at its
+  issuedAt, not withdrawn (vti_rooms_dtg::floor, room_group::verified_floor).
+  rooms/keys/chain/0.3 and rooms/keys/backfill/0.3 are served; 0.2 keeps rungs
+  and raises no floor; #2947's cap is removed; backfill and catch-up fetch with
+  epoch/chain 0.3, falling back to 0.2.
+
+
+
+## [0.13.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.12.0...vti-specs-rooms-v0.13.0) — 2026-12-01
+
+
 ## [0.12.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.11.1...vti-specs-rooms-v0.12.0) — 2026-11-28
 
 

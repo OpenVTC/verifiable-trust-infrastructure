@@ -60,6 +60,7 @@ VTA via the `vtc-host` DID template.
 | Use a VTA from Claude Code / Claude Desktop | [vta-mcp](02-vta/vta-mcp.md) |
 | Run or take part in a community from Claude Code / Claude Desktop | [vtc-mcp](03-vtc/vtc-mcp.md) |
 | Provision a mediator / webvh-host / custom integration | [Provision-integration](02-vta/provision-integration.md) |
+| Hand a request from a current `pnm` to a Fig `vta` / `pnm` (`unknown field kem_key` / `accepts`), or learn what reprovision does by default now | [Upgrading: a current pnm with a Fig vta / pnm](02-vta/provision-integration.md#upgrading-a-current-pnm-with-a-fig-vta--pnm) |
 | Require a second person to approve an operation | [Approvals](02-vta/approvals.md) |
 | Understand the consent ceremony (DTTE) end to end | [Task consent](02-vta/task-consent.md) |
 | Create or run a data room | [Data rooms](02-vta/data-rooms.md) |
@@ -76,9 +77,12 @@ VTA via the `vtc-host` DID template.
 | Receive, list and relay notifications (an election put to a member party) | [Notifications](02-vta/notifications.md) |
 | Who collects a persona DID's messages at its mediator: the VTA or a claiming client | [Collection](02-vta/collection.md) |
 | The member's calendar: events from every community, reminders, private feeds, receipts | [Calendar](02-vta/calendar.md) |
+| Hold an event for your own contacts, outside any community | [Events hosted by a person](02-vta/hosted-events.md) |
 | A community's received notifications and relay decisions | [Community notifications](03-vtc/notifications.md) |
 | Look up a BIP-32 path | [BIP-32 paths](04-reference/bip32-paths.md) |
 | Point Kubernetes liveness / readiness probes at a VTA or VTC | [Health probes](04-reference/health-probes.md) |
+| Configure the TLS terminator in front of a VTA or VTC for post-quantum key exchange (TLS 1.3, `X25519MLKEM768` first) | [Inbound TLS](04-reference/inbound-tls.md) |
+| See or configure what a passkey's attestation records (FIDO metadata, trusted roots), or require attested / certified passkeys per role | [Passkey attestation](04-reference/passkey-attestation.md) |
 | Read the threat model | [Security model](01-concepts/security-model.md) |
 
 ## Table of contents
@@ -107,8 +111,12 @@ How to operate, deploy, and integrate against a VTA.
   scripted VTA provisioning via `vta setup --from <file>` for CI,
   sealed images, unattended bootstrap.
 - **[Hardened configuration](02-vta/non-interactive-setup.md#hardened-configuration)** —
-  enable storage encryption and sealed JWT key management for
-  self-hosted (non-TEE) deployments (`[hardened] enabled = true`).
+  storage encryption and sealed JWT key management for self-hosted
+  (non-TEE) deployments — always on.
+- **[Retired configuration settings](02-vta/retired-settings.md)** — what
+  an upgraded VTA does with a `config.toml` setting it no longer has (ignore
+  and comment it out, or refuse to start), the read-only ConfigMap case, and
+  `vta config migrate` for a source file.
 - **[Running under launchd (macOS)](02-vta/macos-launchd.md)** — run a
   VTA as a LaunchAgent that starts at login and restarts after a crash;
   why not a LaunchDaemon (Keychain), absolute paths, logs, upgrades.
@@ -116,6 +124,10 @@ How to operate, deploy, and integrate against a VTA.
   unauthenticated routes (auth vs `did.jsonl`), `trust_xff_cidrs` and the
   proxy trap, tuning at runtime with `pnm config update`, and telling a
   VTA 429 from a mediator's or a proxy's.
+- **[DID resolution for holders](02-vta/did-resolve.md)** —
+  `vta/dids/resolve/0.2`: a wallet that cannot vet DNS answers (a browser
+  extension) resolves any DID through its VTA, under the public-hosts-only
+  egress policy; wire shape, error codes, rate and bounds.
 - **[Seal and unseal](02-vta/seal-and-unseal.md)** — what the
   seal is, when it's set, how `vta unseal` works.
 - **[Secret-storage backends](02-vta/secret-backends.md)** — AWS,
@@ -150,6 +162,9 @@ How to operate, deploy, and integrate against a VTA.
   what is not in it; staged, boot-applied restore.
 - **[Internal keys](02-vta/internal-keys.md)** — non-extractable signing
   keys the VTA never gives out, not even in a backup or the mnemonic.
+- **[Key owner namespaces](02-vta/key-owner-namespaces.md)** — a
+  free-standing key's name is unique per owner; `keyOwner`, the boot-time
+  attribution of older keys, and DID rotation.
 - **[External accounts](02-vta/external-accounts.md)** — identities a VTA
   holds at clouds and third-party services (an S3-compatible bucket), used by
   bound integrations only through short-lived, sealed credentials.
@@ -222,6 +237,10 @@ How to operate and integrate against a VTC.
   per accepted idea.
 - **[Community events](03-vtc/events.md)** — calendars, events, registration
   and the waitlist, the roster setting, hosts, reports.
+- **[Booking pages](03-vtc/booking.md)** — "book a meeting with me": a
+  member's page, tiers proven not asserted, slots clear of busy time.
+- **[Bookable resources](03-vtc/resources.md)** — the rooms, equipment and
+  vehicles a community owns, booked for its events or standalone.
 - **[Rooms the community owns](03-vtc/community-rooms.md)** — turning on
   community-owned data rooms and running one.
 - **[Room storage](03-vtc/room-storage.md)** — storage configs (local, S3,
@@ -277,9 +296,17 @@ How to operate and integrate against a VTC.
 
 - **[BIP-32 paths](04-reference/bip32-paths.md)** — the VTA's
   hierarchical-key derivation specification.
+- **[Inbound TLS](04-reference/inbound-tls.md)** — the services do not terminate TLS; configure the proxy or load balancer in front of them for TLS 1.3 with `X25519MLKEM768` first, on every hop you control, and check it with `openssl s_client`.
 - **[Health probes](04-reference/health-probes.md)** — `/livez`,
   `/readyz` and `/health` on the VTA and VTC: what each checks and the
   Kubernetes probe settings.
+- **[Passkey attestation](04-reference/passkey-attestation.md)** — what
+  the VTA and VTC record about a passkey's attestation, the FIDO Metadata
+  Service fetch, `[webauthn.attestation]`, and requiring attested or
+  certified passkeys per role without locking administrators out.
+- **[OpenVTC's OAuth clients](04-reference/openvtc-oauth-clients.md)** —
+  the maintainers' checklist for registering, verifying and shipping the
+  built-in Google and Microsoft clients calendar connectors use.
 - **[CLI style](04-reference/cli-style.md)** — conventions for
   flags, output, errors, and JSON modes across `vta`, `vtc`, `pnm`,
   `cnm`.
@@ -300,6 +327,9 @@ area they cover:
 - **[Key custody](05-design-notes/key-custody.md)** — why choosing a
   derivation path is holding a key, and the custody rules every
   network-reachable key path follows.
+- **[One rule, every door](05-design-notes/one-rule-every-door.md)** — classify
+  a security-relevant class once, refuse the unclassified, gate keys by
+  purpose and lifecycle, and test every rule at every door.
 - **[TSP enablement](05-design-notes/tsp-enablement.md)** — the rollout
   design for TSP beside DIDComm, the one client surface, one socket per DID.
 - **[VTC administrative roles](05-design-notes/vtc-admin-roles.md)** —
@@ -307,6 +337,12 @@ area they cover:
   qualifiers.
 - **[ACL scope semantics](05-design-notes/acl-scope-semantics.md)** —
   the *act* vs *confer* axis on an ACL entry.
+- **[When a writer departs](05-design-notes/acl-writer-departure.md)** —
+  transferring or suspending what a revoked, lapsed or withdrawn
+  administrator wrote (VTI-ACL-074 – 079).
+- **[When a writer departs, at a community](05-design-notes/vtc-writer-departure.md)** —
+  the same for the VTC's entries, appointments and group bindings
+  (VTI-VTC-055).
 - **[Retry and idempotency](05-design-notes/retry-and-idempotency.md)** —
   which layer owns retry, and the `idempotencyKey` contract.
 - **[vta-service decomposition](05-design-notes/vta-service-decomposition.md)** —
@@ -324,6 +360,11 @@ Others:
   entry), the shared local guard, and VTC knowledge shipped as MCP resources
   and prompts for groups, boards, elections, data rooms, admission and
   administration.
+- **[Change-notification relay](05-design-notes/change-notification-relay.md)** —
+  proposal: a host service that gives VTAs a public address for provider
+  change pings (Google push, Graph subscriptions) and forwards them over TSP
+  until acknowledged. It holds no tokens and sees no content, and replaces the
+  earlier sign-in broker idea.
 - **[TSP Rev 3 migration](05-design-notes/tsp-rev3-migration.md)** — the
   inventory of what this repository has to change for Trust Spanning Protocol
   Rev 3, which is a flag day rather than a migration: nothing a Rev 2 peer packs
@@ -342,6 +383,7 @@ Others:
   *down* is what lets `deny_unknown_fields` stay. Design only; §2 is a proposal
   for the shared registry.
 - **[Key roles — design](05-design-notes/key-roles.md)** — why durable identities split keys by role (attestation, operational, messaging, update, authenticator), protection boundaries, the external recovery key (and why not the VTA's BIP-32 seed), rotation vs revocation, approvals, method profiles, benefits and implications.
+- **[Post-quantum protection for the VTA and its DID document](05-design-notes/post-quantum-vta.md)** — draft: hardened mode by default, HS384 session tokens, sealed transfer v2 over the TSP hybrid KEM (MLKEM768-X25519), post-quantum TLS profiles and the TEE KMS channel; ML-DSA-44 / ML-DSA-65 / MLKEM768-X25519 beside the classical keys in each role, verifiers requiring the post-quantum proof where published, pre-rotation on by default; measured costs and the CNSA 2.0 upgrade path.
 - **[did:webs on KERI v2 — positions](05-design-notes/did-webs-keri-v2.md)** — why VTI's `did:webs` integration is KERI v2 and alpha, our position on each open v1/v2 question (stream versions, mixed logs, v2 designation schemas and their SAIDs, blindable registries, critical designations, superseding recovery), and the rule that every piece is checked both ways against keripy v2.
 - **[did:webs in the VTA](05-design-notes/did-webs-in-the-vta.md)** — creating, hosting, updating and acting as a `did:webs` persona, relationship or integration DID (level 1); why a service DID stays `did:webvh` / `did:scid:vh:1` (VTI-KEY-001); the `vta/webs/dids/*` family, keys, hosting and order of work.
 - **[Key roles — implementation plan](05-design-notes/key-roles-implementation.md)** —
@@ -377,6 +419,11 @@ Others:
 - **[Admitting an applicant on witnessed relationship credentials — implementation plan](05-design-notes/witnessed-admission-plan.md)** —
   the decisions, the steps across VTI, the Trust Task registry and the wallet,
   the check at each step, the risks and the plan's history.
+- **[HCP over agent memory: one store](05-design-notes/hcp-memory-one-store.md)** —
+  proposed: an HCP entry is a `vta/memory` item in the person's HCP context,
+  with HCP's versions, provenance, confirmations and narrowing in a sidecar;
+  one write path for both surfaces, agent writes withheld from HCP until H3,
+  the migration from `hcp_entries` and what Keyring must supply.
 - **[Application-state store](05-design-notes/appstate-store.md)** — the
   proposed third store (beside the secrets and credential vaults) for
   versioned, namespaced, per-context application JSON: why agent memory
@@ -416,6 +463,13 @@ Others:
   epoch authenticator and version watermark in the room's witnessed log, but not
   where in the log entry they go. Three candidate shapes, the metadata cost of
   a public anchor, and what settling it unblocks. Open question, not a plan.
+- **[Data rooms — limits on an agent's read credential](05-design-notes/data-rooms-agent-read-limits.md)** —
+  proposal: hold an agent's reach into a room to what the owner set on its
+  entry, at the VTA and, later, the host. Which rooms (the entry's room list,
+  already built), how long a leaf lives and until when an offer stands (a
+  leaf-lifetime cap and per-room end times, built in #3135), and nothing older than a floor
+  (carried in the credential like purposes). The client's grant is not verified
+  by the VTA. Decisions for the maintainers in §8.
 - **[VTC MVP spec](05-design-notes/vtc-mvp.md)** — full
   specification for the VTC's Phase 0–5 build (the source of truth
   the implementation tracks).
@@ -456,6 +510,16 @@ Others:
 - **[Trigger links](05-design-notes/trigger-link-design.md)** —
   why a trigger link is an `https` URL with its parameters in the fragment,
   not a DIDComm out-of-band or VCALM interaction URL.
+- **[OIDC provider (proposal)](05-design-notes/oidc-provider.md)** —
+  a proposed optional sidecar that lets an existing web app offer wallet
+  sign-in (`auth/oob`) by configuration, as an OpenID Connect provider whose
+  ID tokens are signed ES256 or EdDSA with keys the VTA mints (no RS256, so
+  apps must be able to set the algorithm); with its step-by-step
+  [plan](05-design-notes/oidc-provider-plan.md), the
+  [assumptions made while building it](05-design-notes/oidc-provider-assumptions.md), the design for
+  [admission from VTC membership](05-design-notes/oidc-provider-vtc-admission.md), and the breakdown for
+  [naming the app in the wallet](05-design-notes/oidc-provider-app-naming.md), and the
+  [task 1e lab run](05-design-notes/oidc-provider-lab-results.md) (what ran against a real VTA and a real `serve`, and what did not). The [independent test review](05-design-notes/oidc-provider-test-review.md) holds the coverage numbers, the rule to test matrix and the mutations tried.
 
 ### Part VI — Host services
 

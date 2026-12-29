@@ -1,21 +1,22 @@
 pub mod custody;
 pub mod derivation;
+pub mod engine;
 pub mod imported;
 pub mod internal;
+pub mod owner;
 pub mod paths;
+pub mod purpose;
 pub mod seed_store;
 pub mod seeds;
 pub mod wrapping;
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use chrono::Utc;
 use ed25519_dalek::SigningKey;
-use multibase::Base;
 use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
 
 use vti_common::store::KeyspaceHandle;
 
-pub use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
+pub use vta_sdk::keys::{KeyOrigin, KeyPurpose, KeyRecord, KeyStatus, KeyType};
 
 /// Encode raw private key bytes as multibase (Base58BTC) with multicodec prefix.
 /// This makes private key material self-describing and compatible with
@@ -25,16 +26,60 @@ pub fn encode_private_multibase(key_type: &KeyType, raw_bytes: &[u8]) -> String 
     let mut buf = Vec::with_capacity(codec.len() + raw_bytes.len());
     buf.extend_from_slice(codec);
     buf.extend_from_slice(raw_bytes);
-    multibase::encode(Base::Base58Btc, &buf)
+    // Base58BTC over the prefixed bytes, except for a key type with no private
+    // multicodec (`mlkem768x25519`, keys/_shared/0.5 §10.4): its unprefixed
+    // seed goes under base64url, so no prefix-sniffing reader can take it for
+    // another algorithm's key.
+    multibase::encode(key_type.private_multibase_base(), &buf)
 }
 
-/// Encode raw public key bytes as multibase (Base58BTC) with multicodec prefix.
+/// Encode raw public key bytes as multibase with multicodec prefix (Base58BTC),
+/// except a key type with no multicodec (`mlkem1024p384`, `keys/_shared/0.6`
+/// §11.4): the whole key under base64url (`u`), unprefixed.
 pub fn encode_public_multibase(key_type: &KeyType, raw_bytes: &[u8]) -> String {
     let codec = key_type.multicodec_public();
     let mut buf = Vec::with_capacity(codec.len() + raw_bytes.len());
     buf.extend_from_slice(codec);
     buf.extend_from_slice(raw_bytes);
-    multibase::encode(Base::Base58Btc, &buf)
+    multibase::encode(key_type.public_multibase_base(), &buf)
+}
+
+#[cfg(test)]
+mod public_encoding_tests {
+    use super::*;
+
+    /// 1,665 bytes is 2,220 base64url characters plus the `u`; no prefix.
+    #[test]
+    fn the_public_half_of_mlkem1024p384_is_unprefixed_base64url() {
+        let key = [0x5au8; 1665];
+        let s = encode_public_multibase(&KeyType::MlKem1024P384, &key);
+        assert_eq!(s.len(), 2221);
+        assert!(s.starts_with('u'));
+        let (_base, bytes) = multibase::decode(&s).unwrap();
+        assert_eq!(bytes, key);
+    }
+
+    /// Every other type keeps its prefixed Base58BTC form, byte for byte.
+    #[test]
+    fn other_public_encodings_are_unchanged() {
+        for k in [
+            KeyType::Ed25519,
+            KeyType::X25519,
+            KeyType::P256,
+            KeyType::MlDsa44,
+            KeyType::MlKem1024,
+            KeyType::MlKem768X25519,
+        ] {
+            let raw = [7u8; 40];
+            let mut prefixed = k.multicodec_public().to_vec();
+            prefixed.extend_from_slice(&raw);
+            assert_eq!(
+                encode_public_multibase(&k, &raw),
+                multibase::encode(multibase::Base::Base58Btc, &prefixed),
+                "{k:?}"
+            );
+        }
+    }
 }
 
 pub fn store_key(key_id: &str) -> String {
@@ -44,6 +89,9 @@ pub fn store_key(key_id: &str) -> String {
 pub use vta_sdk::did_key::ed25519_multibase_pubkey;
 
 /// Persist a key as a [`KeyRecord`] in the `"keys"` keyspace.
+///
+/// `purpose` is what the calling path minted the key for (VTI-KEY-021): the
+/// VTA states it here, at creation, and never takes it from a caller.
 #[allow(clippy::too_many_arguments)]
 pub async fn save_key_record(
     keys_ks: &KeyspaceHandle,
@@ -54,9 +102,12 @@ pub async fn save_key_record(
     label: &str,
     context_id: Option<&str>,
     seed_id: Option<u32>,
+    purpose: KeyPurpose,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let record = KeyRecord {
+        owner: None,
+        owner_handle: None,
         key_id: key_id.to_string(),
         derivation_path: derivation_path.to_string(),
         key_type,
@@ -70,6 +121,7 @@ pub async fn save_key_record(
         // made. See `KeyRecord::exportable`.
         exportable: None,
         origin: KeyOrigin::Derived,
+        purpose: Some(purpose),
         created_at: now,
         updated_at: now,
     };
@@ -89,6 +141,7 @@ pub async fn derive_and_store_did_key(
     label: &str,
     keys_ks: &KeyspaceHandle,
     seed_id: Option<u32>,
+    purpose: KeyPurpose,
 ) -> Result<(String, String), Box<dyn std::error::Error>> {
     let dk_path = paths::allocate_path(keys_ks, base)
         .await
@@ -120,6 +173,7 @@ pub async fn derive_and_store_did_key(
         label,
         Some(context_id),
         seed_id,
+        purpose,
     )
     .await?;
 
@@ -292,6 +346,7 @@ pub async fn save_sealed_transfer_key_record(
         &derived.label,
         context_id,
         seed_id,
+        KeyPurpose::DidVerificationMethod,
     )
     .await
 }
@@ -338,13 +393,20 @@ pub async fn derive_entity_keys_with_preference(
         match candidate {
             // Already minted by the call above.
             KeyType::Ed25519 => return Ok(derived),
-            KeyType::MlDsa44 | KeyType::MlDsa65 => {
+            KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87 => {
                 use crate::derivation::Bip32Extension;
                 let root = ExtendedSigningKey::from_seed(seed)
                     .map_err(|e| format!("Failed to create BIP-32 root key: {e}"))?;
+                let path = &derived.signing_path;
+                // One arm per parameter set: a catch-all would mint any other
+                // ML-DSA type as ML-DSA-65 under that type's label.
                 let secret = match candidate {
-                    KeyType::MlDsa44 => root.derive_ml_dsa_44(&derived.signing_path),
-                    _ => root.derive_ml_dsa_65(&derived.signing_path),
+                    KeyType::MlDsa44 => root.derive_ml_dsa_44(path),
+                    KeyType::MlDsa65 => root.derive_ml_dsa_65(path),
+                    KeyType::MlDsa87 => root.derive_ml_dsa_87(path),
+                    other => {
+                        return Err(format!("{other:?} is not an ML-DSA parameter set").into());
+                    }
                 }
                 .map_err(|e| format!("{candidate:?} derivation failed: {e}"))?;
 
@@ -476,6 +538,7 @@ pub async fn derive_additional_signing_key(
             KeyType::Ed25519 => root.derive_ed25519(&path),
             KeyType::MlDsa44 => root.derive_ml_dsa_44(&path),
             KeyType::MlDsa65 => root.derive_ml_dsa_65(&path),
+            KeyType::MlDsa87 => root.derive_ml_dsa_87(&path),
             // A foreign-protocol identity's key — an OpenID4VP verifier's JAR
             // key, which swiyu and EUDI wallets require to be ES256. Derived
             // with `derive_p256`'s domain separation, so it is independent of
@@ -512,6 +575,40 @@ pub async fn derive_additional_signing_key(
          supported algorithm"
     )
     .into())
+}
+
+/// An ML-KEM-1024 key-agreement key for `slot`, at a path allocated under
+/// `base` — published beside the DID's X25519 one, never instead of it.
+pub async fn derive_ml_kem_1024_slot_key(
+    seed: &[u8],
+    base: &str,
+    slot: &str,
+    label: &str,
+    keys_ks: &KeyspaceHandle,
+) -> Result<DerivedSlotKey, Box<dyn std::error::Error>> {
+    use crate::derivation::Bip32Extension;
+
+    let path = paths::allocate_path(keys_ks, base)
+        .await
+        .map_err(|e| format!("{e}"))?;
+    let root = ExtendedSigningKey::from_seed(seed)
+        .map_err(|e| format!("Failed to create BIP-32 root key: {e}"))?;
+    let secret = root
+        .derive_ml_kem_1024(&path)
+        .map_err(|e| format!("slot '{slot}': ML-KEM-1024 derivation failed: {e}"))?;
+    Ok(DerivedSlotKey {
+        slot: slot.to_string(),
+        public_multibase: secret
+            .get_public_keymultibase()
+            .map_err(|e| format!("{e}"))?,
+        private_multibase: secret
+            .get_private_keymultibase()
+            .map_err(|e| format!("{e}"))?,
+        secret,
+        path,
+        label: label.to_string(),
+        key_type: KeyType::MlKem1024,
+    })
 }
 
 /// Store entity key records under the default verification-method ids.
@@ -580,6 +677,7 @@ pub async fn save_entity_key_records_with_ids(
         signing_vm_id,
         context_id,
         seed_id,
+        KeyPurpose::DidVerificationMethod,
     )
     .await?;
     save_key_record(
@@ -591,6 +689,7 @@ pub async fn save_entity_key_records_with_ids(
         ka_vm_id,
         context_id,
         seed_id,
+        KeyPurpose::DidVerificationMethod,
     )
     .await?;
     Ok(())
@@ -618,6 +717,7 @@ pub async fn save_additional_signing_key_record(
         vm_id,
         context_id,
         seed_id,
+        KeyPurpose::DidVerificationMethod,
     )
     .await
 }
@@ -645,7 +745,9 @@ mod tests {
         let config = StoreConfig {
             data_dir: dir.path().to_path_buf(),
         };
-        let store = Store::open(&config).expect("failed to open store");
+        let store = Store::open(&config)
+            .expect("failed to open store")
+            .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         (store, dir)
     }
 
@@ -693,6 +795,38 @@ mod tests {
              the type to prevent",
             bytes.len(),
         );
+    }
+
+    /// Each ML-DSA parameter set in a preference list mints that parameter set,
+    /// never another one under its label (VTI-KEY-012).
+    #[tokio::test]
+    async fn each_ml_dsa_preference_mints_its_own_parameter_set() {
+        let seed = test_seed();
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace(vta_keyspaces::KEYS).expect("keyspace");
+
+        for (i, key_type) in [KeyType::MlDsa44, KeyType::MlDsa65, KeyType::MlDsa87]
+            .into_iter()
+            .enumerate()
+        {
+            let derived = derive_entity_keys_with_preference(
+                &seed,
+                &format!("m/26'/1'/{}'", 10 + i),
+                "signing",
+                "ka",
+                &ks,
+                std::slice::from_ref(&key_type),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{key_type} mints: {e}"));
+
+            assert_eq!(derived.signing_key_type, key_type);
+            assert_eq!(
+                KeyType::from_public_multibase(&derived.signing_pub),
+                Some(key_type.clone()),
+                "the minted key's codec disagrees with its label"
+            );
+        }
     }
 
     /// A fallback is taken when the preferred algorithm cannot be minted — that
@@ -963,7 +1097,9 @@ mod tests {
             let config = StoreConfig {
                 data_dir: dir.path().to_path_buf(),
             };
-            let store = Store::open(&config).unwrap();
+            let store = Store::open(&config)
+                .unwrap()
+                .with_layouts(vta_keyspaces::layouts::LAYOUTS);
             let keys_ks = store.keyspace(vta_keyspaces::KEYS).unwrap();
 
             let derived = derive_entity_keys(&seed, "m/44'/0'", "signing", "ka", &keys_ks)
@@ -982,7 +1118,9 @@ mod tests {
             let config = StoreConfig {
                 data_dir: dir.path().to_path_buf(),
             };
-            let store = Store::open(&config).unwrap();
+            let store = Store::open(&config)
+                .unwrap()
+                .with_layouts(vta_keyspaces::layouts::LAYOUTS);
             let keys_ks = store.keyspace(vta_keyspaces::KEYS).unwrap();
 
             let signing: KeyRecord = keys_ks

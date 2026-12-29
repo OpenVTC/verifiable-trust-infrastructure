@@ -31,10 +31,12 @@ pub(crate) mod ops;
 pub mod state_machine;
 pub mod token;
 
+use crate::clock;
 pub use state_machine::{
     InstallTokenState, InstallTokenStore, InviteGrant, InvitedAuthority, PendingBreakGlassAcl,
     PendingEmergencyBootstrap, StartClaimOutcome,
 };
+use std::time::SystemTime;
 pub use token::{
     INSTALL_AUDIENCE, INSTALL_SESSION_AUDIENCE, INSTALL_SESSION_DEFAULT_TTL_SECS, INSTALL_SUBJECT,
     INSTALL_TOKEN_DEFAULT_TTL_SECS, InstallSessionClaims, InstallTokenClaims, InstallTokenSigner,
@@ -63,15 +65,25 @@ pub use INSTALL_TOKEN_LOCK as INSTALL_CARVEOUT_LOCK;
 /// recorded as an [`InviteGrant`] so its claim makes it permanent and its
 /// revocation removes it (#2660). Used by `vtc/admin/invites/create/0.2` and
 /// the offline `vtc admin invite --did`.
+///
+/// `replacing` is the bytes of the entry the caller read and judged
+/// replaceable (a lapsed or another invitation's provisional entry), `None`
+/// when the DID had none. The entry is written only while the row is still
+/// exactly that — absent, for `None` — so an entry written meanwhile is never
+/// overwritten: the write is refused with [`AppError::Conflict`], nothing is
+/// written and the invitation's record is taken back.
+///
+/// [`AppError::Conflict`]: vti_common::error::AppError::Conflict
 pub async fn write_invite_entry(
     acl_ks: &vti_common::store::KeyspaceHandle,
     install_store: &InstallTokenStore,
     jti: &uuid::Uuid,
     mut entry: crate::acl::VtcAclEntry,
-    invite_expires: chrono::DateTime<chrono::Utc>,
+    invite_expires: SystemTime,
     floor: Option<u64>,
+    replacing: Option<Vec<u8>>,
 ) -> Result<(), vti_common::error::AppError> {
-    let expires_at = (invite_expires.timestamp().max(0) as u64).max(floor.unwrap_or(0));
+    let expires_at = (clock::unix_secs(invite_expires).max(0) as u64).max(floor.unwrap_or(0));
     entry.expires_at = Some(expires_at);
     // The record first: a crash before the entry leaves a record matching
     // nothing, never an entry no revocation can find.
@@ -85,7 +97,23 @@ pub async fn write_invite_entry(
             },
         )
         .await?;
-    crate::acl::store_acl_entry(acl_ks, &entry).await
+    let written = match replacing {
+        None => crate::acl::create_acl_entry_if_absent(acl_ks, &entry, None)
+            .await?
+            .is_ok(),
+        Some(bytes) => {
+            crate::acl::replace_acl_entry_if_unchanged(acl_ks, bytes, &entry, None).await?
+        }
+    };
+    if !written {
+        install_store.take_invite_grant(jti).await?;
+        return Err(vti_common::error::AppError::Conflict(format!(
+            "did {} gained or changed its ACL entry while this invite was being issued; \
+             nothing was written — send it again",
+            entry.did
+        )));
+    }
+    Ok(())
 }
 
 /// Queue the audit of an ACL write an offline command just made — the
@@ -100,7 +128,7 @@ pub async fn write_invite_entry(
 /// `AclBreakGlassWritten` row when it next starts. Call it in the same store
 /// session as the write, before `persist`.
 pub async fn record_offline_acl_write(
-    store: &vti_common::store::Store,
+    store: &impl crate::store::at_rest::OpenKeyspace,
     command: &str,
     action: &str,
     did: &str,
@@ -125,7 +153,7 @@ pub async fn record_offline_acl_write(
             role: role.map(|r| r.to_string()).unwrap_or_default(),
             contexts: contexts.to_vec(),
             operator_hostname: gethostname::gethostname().to_string_lossy().into_owned(),
-            invoked_at: chrono::Utc::now(),
+            invoked_at: SystemTime::now(),
             admins,
         })
         .await

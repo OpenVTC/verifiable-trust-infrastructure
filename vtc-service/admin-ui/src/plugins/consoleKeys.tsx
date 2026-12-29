@@ -103,8 +103,14 @@ export function ConsoleKeys() {
 
   const enrol = useMutation({
     // A wallet-signed-in operator renews with the wallet, as they set up.
-    mutationFn: (l: string) =>
-      enrolThisBrowser(l, gestureFromConfirm(confirm), { evidence: preferredEvidence(amr) }),
+    // `revokePrevious` only for a renewal: the key being replaced is the one
+    // the listing shows active. A key it does not show active has no
+    // delegation to withdraw.
+    mutationFn: ({ label: l, revokePrevious }: { label: string; revokePrevious?: string }) =>
+      enrolThisBrowser(l, gestureFromConfirm(confirm), {
+        evidence: preferredEvidence(amr),
+        revokePrevious,
+      }),
     onSuccess: () => {
       setLabel("");
       settled();
@@ -173,7 +179,7 @@ export function ConsoleKeys() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              enrol.mutate(label.trim() || suggestedLabel());
+              enrol.mutate({ label: label.trim() || suggestedLabel() });
             }}
             className="form-stack"
           >
@@ -237,7 +243,12 @@ export function ConsoleKeys() {
               type="button"
               className="secondary"
               disabled={enrol.isPending}
-              onClick={() => enrol.mutate(thisBrowser.label ?? suggestedLabel())}
+              onClick={() =>
+                enrol.mutate({
+                  label: thisBrowser.label ?? suggestedLabel(),
+                  revokePrevious: thisBrowser.consoleDid,
+                })
+              }
             >
               <RefreshCw size={14} aria-hidden="true" />{" "}
               {enrol.isPending ? "Waiting for your passkey…" : "Renew this browser's key"}

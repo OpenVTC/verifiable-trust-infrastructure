@@ -176,7 +176,7 @@ async fn sweep(store: WitnessStore, mut stopped: watch::Receiver<bool>) {
         if *stopped.borrow() {
             return;
         }
-        match store.sweep(chrono::Utc::now()).await {
+        match store.sweep(std::time::SystemTime::now()).await {
             Ok(0) => {}
             Ok(n) => tracing::debug!(removed = n, "swept expired witness sessions and records"),
             Err(e) => warn!(error = %e, "the witness sweep failed; retrying next interval"),

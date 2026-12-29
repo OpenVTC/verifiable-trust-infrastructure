@@ -29,8 +29,8 @@ const PAGE: u64 = 200;
 #[derive(Debug, Default, Clone)]
 pub struct HistoryFilter {
     pub actor: Option<String>,
-    pub from: Option<chrono::DateTime<chrono::Utc>>,
-    pub to: Option<chrono::DateTime<chrono::Utc>>,
+    pub from: Option<std::time::SystemTime>,
+    pub to: Option<std::time::SystemTime>,
     /// At most this many rows in all, newest first.
     pub limit: usize,
 }

@@ -101,7 +101,7 @@ fn challenge_doc(subject: &str) -> Value {
     json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/auth/challenge/0.1",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": subject,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": { "subject": subject },
@@ -114,7 +114,7 @@ fn refresh_doc(refresh_token: &str) -> Value {
     json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/auth/refresh/0.2",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": "did:key:z6MkRefresher",
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": { "refreshToken": refresh_token },
@@ -609,7 +609,7 @@ async fn agents_behind_one_address_all_log_in_under_a_tight_auth_limit() {
                     Ok(result) => return result,
                     Err(vta_sdk::error::VtaError::RateLimited { retry_after, .. }) => {
                         let wait = retry_after
-                            .and_then(|at| (at - chrono::Utc::now()).to_std().ok())
+                            .and_then(|at| at.duration_since(affinidi_time::now()).ok())
                             .unwrap_or_default()
                             .max(std::time::Duration::from_millis(200));
                         tokio::time::sleep(wait).await;

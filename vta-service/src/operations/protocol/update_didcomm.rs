@@ -22,10 +22,9 @@
 //!    rollbacks (`audit_kind` field).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use chrono::Utc;
 use serde_json::Value as JsonValue;
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -41,11 +40,15 @@ use crate::messaging::handshake::{
     HandshakeError, HandshakeOptions, ListenerProver, mediator_handshake,
 };
 use crate::messaging::registry::{MediatorBinding, MediatorListenerRegistry, RegistryError};
+use crate::operations::config::{
+    CONFIG_FILE_REFUSED, CONFIG_FILE_REFUSED_AFTER_PUBLISH, change_config, check_config_file,
+};
 use crate::operations::did_webvh::UpdateDidWebvhError;
 use crate::operations::protocol::document::{
     DocumentPatchError, current_didcomm_service, with_didcomm_service,
 };
 use crate::operations::protocol::preconditions::VtaDocBacking;
+use crate::operations::protocol::service_lifecycle::config_file_failure;
 use crate::operations::protocol::{OpContext, PROTOCOL_LOCK, ServiceOpDeps};
 use crate::store::KeyspaceHandle;
 
@@ -90,7 +93,7 @@ pub struct UpdateDidcommResult {
     pub prior_mediator_did: String,
     pub active_mediator_did: String,
     pub active_mediator_endpoint: String,
-    pub drains_until: chrono::DateTime<chrono::Utc>,
+    pub drains_until: SystemTime,
     /// The VTA's own DID. See [`super::enable_rest::EnableRestResult`].
     pub vta_did: String,
     /// True when the VTA's DID is self-hosted.
@@ -209,6 +212,12 @@ pub async fn update_didcomm(
     )
     .await?;
 
+    // Before the mediator or the DID document is touched: a config file that
+    // cannot take the change refuses the move with nothing to undo.
+    check_config_file(deps.config).await.map_err(|e| {
+        UpdateDidcommError::ConfigPersistence(config_file_failure(&e, CONFIG_FILE_REFUSED))
+    })?;
+
     // 2. Persist snapshot BEFORE any side-effecting I/O per spec
     //    §3.5a. Mirrors `update_rest`'s ordering. The handshake
     //    below is read-only on the VTA side, but if it fails
@@ -257,7 +266,10 @@ pub async fn update_didcomm(
     >(deps, auth, &backing, &vta_did, patched, channel)
     .await?;
 
-    // Persist config: messaging.mediator_did = new.
+    // Persist config: messaging.mediator_did = new. Before the listener moves,
+    // so a failure here (the disk filled up since the check above) keeps this
+    // VTA on the prior mediator, in the file and in memory. The document
+    // already names the new one: `services didcomm rollback` puts it back.
     persist_new_mediator(
         deps.config,
         &resolved.mediator_did,
@@ -295,9 +307,13 @@ pub async fn update_didcomm(
         }
     }
 
-    let deadline = Utc::now()
-        + chrono::Duration::from_std(params.drain_ttl).map_err(|e| {
-            UpdateDidcommError::ConfigPersistence(format!("drain TTL out of range: {e}"))
+    let deadline = crate::clock::now()
+        .checked_add(params.drain_ttl)
+        .ok_or_else(|| {
+            UpdateDidcommError::ConfigPersistence(format!(
+                "drain TTL out of range: {:?}",
+                params.drain_ttl
+            ))
         })?;
     let prior_endpoint = best_effort_endpoint(deps.did_resolver, &prior_mediator).await;
     deps.registry
@@ -395,8 +411,7 @@ async fn persist_new_mediator(
     mediator_endpoint: &str,
     setup_acl: bool,
 ) -> Result<(), UpdateDidcommError> {
-    let (contents, path) = {
-        let mut cfg = config.write().await;
+    change_config(config, |cfg| {
         cfg.messaging = Some(MessagingConfig {
             mediator_url: mediator_endpoint.to_string(),
             mediator_did: mediator_did.to_string(),
@@ -407,15 +422,15 @@ async fn persist_new_mediator(
                 .as_ref()
                 .is_some_and(|m| m.drain_inbox_on_start),
         });
-        let contents = cfg
-            .to_runtime_toml()
-            .map_err(|e| UpdateDidcommError::ConfigPersistence(e.to_string()))?;
-        let path = cfg.config_path.clone();
-        (contents, path)
-    };
-    std::fs::write(&path, contents)
-        .map_err(|e| UpdateDidcommError::ConfigPersistence(e.to_string()))?;
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| {
+        UpdateDidcommError::ConfigPersistence(config_file_failure(
+            &e,
+            CONFIG_FILE_REFUSED_AFTER_PUBLISH,
+        ))
+    })
 }
 
 async fn best_effort_endpoint(resolver: &DIDCacheClient, mediator_did: &str) -> String {
@@ -532,7 +547,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(name).unwrap();
         (dir, ks)
     }
@@ -600,13 +616,14 @@ mod tests {
         imported_ks: KeyspaceHandle,
         contexts_ks: KeyspaceHandle,
         webvh_ks: KeyspaceHandle,
+        plans_ks: KeyspaceHandle,
         webs_ks: KeyspaceHandle,
         audit: vta_audit::SharedAuditSink,
         snapshot_ks: KeyspaceHandle,
         service_state_ks: KeyspaceHandle,
         drains_ks: KeyspaceHandle,
         config: Arc<RwLock<AppConfig>>,
-        seed: Arc<dyn SeedStore>,
+        engine: crate::keys::engine::KeyEngine,
         resolver: DIDCacheClient,
         bridge: Arc<DIDCommBridge>,
         sink: SharedTelemetrySink,
@@ -622,6 +639,7 @@ mod tests {
             let (d3, contexts_ks) = empty_keyspace("contexts").await;
             let (d4, webvh_ks) = empty_keyspace("webvh").await;
             let (d_webs, webs_ks) = empty_keyspace("webs").await;
+            let (d_plans, plans_ks) = empty_keyspace("dids_plans").await;
             let (d5, audit_ks) = empty_keyspace("audit").await;
             let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks);
             let (d6, snapshot_ks) = empty_keyspace(snapshot::KEYSPACE_NAME).await;
@@ -629,18 +647,19 @@ mod tests {
             let (d8, drains_ks) = empty_keyspace("drains").await;
             let sweeper = sweeper_for(Arc::clone(&registry), drains_ks.clone());
             Self {
-                _dirs: vec![d1, d2, d3, d4, d_webs, d5, d6, d7, d8],
+                _dirs: vec![d1, d2, d3, d4, d_webs, d_plans, d5, d6, d7, d8],
                 keys_ks,
                 imported_ks,
                 contexts_ks,
                 webvh_ks,
+                plans_ks,
                 webs_ks,
                 audit,
                 snapshot_ks,
                 service_state_ks,
                 drains_ks,
                 config,
-                seed: dummy_seed(seed_dir),
+                engine: crate::keys::engine::KeyEngine::new(dummy_seed(seed_dir)),
                 resolver: resolver().await,
                 bridge,
                 sink,
@@ -656,13 +675,14 @@ mod tests {
                 imported_ks: &self.imported_ks,
                 contexts_ks: &self.contexts_ks,
                 webvh_ks: &self.webvh_ks,
+                plans_ks: &self.plans_ks,
                 webs_ks: &self.webs_ks,
                 webs_host: None,
                 audit: &self.audit,
                 snapshot_ks: &self.snapshot_ks,
                 service_state_ks: &self.service_state_ks,
                 drains_ks: &self.drains_ks,
-                seed_store: &*self.seed,
+                key_engine: &self.engine,
                 did_resolver: &self.resolver,
                 didcomm_bridge: &self.bridge,
                 telemetry: &self.sink,
@@ -777,7 +797,7 @@ mod tests {
                 &env.drains_ks,
                 "did:m:B",
                 "wss://B".into(),
-                Utc::now() + chrono::Duration::seconds(3600),
+                crate::clock::now() + std::time::Duration::from_secs(3600),
             )
             .await
             .unwrap();

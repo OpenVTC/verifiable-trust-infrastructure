@@ -98,10 +98,10 @@
 //! whose **short ticket code** is wrong gets no answer at all, so a guesser
 //! learns nothing from the reply (design §8.3).
 
-use chrono::{DateTime, Duration, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::Duration;
 
 pub use vti_specs::vetting::{decline, request, session};
 pub use vti_specs::vtc::join_requests::manifest::v0_4::{
@@ -374,7 +374,9 @@ pub fn parse_iso8601_duration(s: &str) -> Option<Duration> {
     if !date_any && !time_any {
         return None;
     }
-    Duration::try_seconds(date_seconds.checked_add(time_seconds)?)
+    u64::try_from(date_seconds.checked_add(time_seconds)?)
+        .ok()
+        .map(Duration::from_secs)
 }
 
 /// The requirements' `maxStatementAge` as a duration. `None` when absent **or
@@ -631,14 +633,18 @@ impl CheckShape for vetters::profile::v0_1::Payload {
             if let Some(url) = &event.url {
                 shape::https_uri("events.url", url)?;
             }
-            let (start, end) = (event.start_date.0, event.end_date.0);
-            if end < start {
+            // Compared as instants (midnight UTC of each date), not as text.
+            let (start, end) = (
+                event.start_date.0.start_of_day_utc(),
+                event.end_date.0.start_of_day_utc(),
+            );
+            let Ok(span) = end.duration_since(start) else {
                 return Err(ShapeError::Field {
                     field: "events.endDate",
                     rule: "must not be before startDate",
                 });
-            }
-            if (end - start).num_days() > MAX_VETTER_EVENT_SPAN_DAYS {
+            };
+            if span.as_secs() / 86_400 > MAX_VETTER_EVENT_SPAN_DAYS.unsigned_abs() {
                 return Err(ShapeError::Field {
                     field: "events.endDate",
                     rule: "must be at most 31 days after startDate",
@@ -655,7 +661,7 @@ impl CheckShape for vetters::list::v0_1::Payload {
         // Conformance 1: a request whose `eventFrom` is after its `eventTo` is
         // refused with `malformedRequest`.
         if let (Some(from), Some(to)) = (&self.event_from, &self.event_to)
-            && to.0 < from.0
+            && to.0.start_of_day_utc() < from.0.start_of_day_utc()
         {
             return Err(ShapeError::Field {
                 field: "eventTo",
@@ -1022,7 +1028,9 @@ pub struct VetterProfileSummary {
     /// How many events the profile lists, ended or not.
     pub event_count: u32,
     /// When the profile was last published.
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub updated_at: std::time::SystemTime,
 }
 
 /// One vetter grant, as `GET /v1/vetting/vetters` reports it.
@@ -1038,15 +1046,21 @@ pub struct VetterGrantRow {
     /// The vetter role credential's `id`.
     pub credential_id: String,
     /// The credential's `validFrom`.
-    pub valid_from: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub valid_from: std::time::SystemTime,
     /// The credential's `validUntil`; absent on a row that did not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub valid_until: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+    pub valid_until: Option<std::time::SystemTime>,
     /// The grant has been revoked.
     pub revoked: bool,
     /// When it was revoked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+    pub revoked_at: Option<std::time::SystemTime>,
     /// Unrevoked, unexpired, and held by a current member.
     pub live: bool,
     /// Issued by the automatic sweep or by an admin.
@@ -1116,7 +1130,9 @@ impl CheckShape for AutoGrantConfig {
 #[serde(rename_all = "camelCase")]
 pub struct AutoGrantSweep {
     /// When the sweep finished.
-    pub ran_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub ran_at: std::time::SystemTime,
     /// Grants issued.
     pub granted: u32,
     /// Automatic grants revoked.
@@ -1441,7 +1457,7 @@ mod tests {
         );
         let r: vetters::resend::v0_2::Response = vetters::resend::v0_2::Response::builder()
             .credential_id("urn:uuid:5b0e1c2a-7d4f-4a51-9c6e-2f1b8d3a9e70")
-            .valid_until(Utc::now())
+            .valid_until(affinidi_time::Rfc3339Timestamp::now_secs().unwrap())
             .try_into()
             .unwrap();
         r.check_shape().unwrap();
@@ -1583,7 +1599,10 @@ mod tests {
         // Documentation is the vetter's choice unless a community sets a floor.
         assert!(back.get("acceptedDocumentClasses").is_none());
         req.check_shape().unwrap();
-        assert_eq!(max_statement_age(&req), Duration::try_days(120));
+        assert_eq!(
+            max_statement_age(&req),
+            Some(Duration::from_secs(120 * 86_400))
+        );
     }
 
     #[test]
@@ -1647,10 +1666,22 @@ mod tests {
 
     #[test]
     fn durations_parse_the_supported_subset_only() {
-        assert_eq!(parse_iso8601_duration("P120D"), Duration::try_days(120));
-        assert_eq!(parse_iso8601_duration("P2W"), Duration::try_days(14));
-        assert_eq!(parse_iso8601_duration("P1DT12H"), Duration::try_hours(36));
-        assert_eq!(parse_iso8601_duration("PT15M"), Duration::try_minutes(15));
+        assert_eq!(
+            parse_iso8601_duration("P120D"),
+            Some(Duration::from_secs(120 * 86_400))
+        );
+        assert_eq!(
+            parse_iso8601_duration("P2W"),
+            Some(Duration::from_secs(14 * 86_400))
+        );
+        assert_eq!(
+            parse_iso8601_duration("P1DT12H"),
+            Some(Duration::from_secs(36 * 3_600))
+        );
+        assert_eq!(
+            parse_iso8601_duration("PT15M"),
+            Some(Duration::from_secs(15 * 60))
+        );
         for bad in [
             "", "P", "PT", "120D", "P1Y", "P3M", "P1D2", "PTX", "P-1D", "P1D2W", "PT1M1H", "P1D1D",
         ] {

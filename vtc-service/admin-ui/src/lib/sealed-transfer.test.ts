@@ -6,24 +6,40 @@
 // `vtc-service/src/rooms/storage_credentials.rs` the Rust opener must open
 // them. Regenerate after a deliberate change with
 // `UPDATE_SEALED_VECTORS=1 npx vitest run src/lib/sealed-transfer.test.ts`.
+// `sealed-transfer.v3.vectors.json` is the same for v3, sealed to the
+// community's ML-KEM-1024 key, which the Rust test pins to the one that seed
+// derives.
 
 import { writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { CipherSuite, HkdfSha256 } from "@hpke/core";
+import {
+  Aes256Gcm,
+  CipherSuite,
+  HkdfSha256,
+  HkdfSha384,
+  KemId,
+  type KemInterface,
+  type RecipientContextParams,
+} from "@hpke/core";
 import { Chacha20Poly1305 } from "@hpke/chacha20poly1305";
 import { DhkemX25519HkdfSha256 } from "@hpke/dhkem-x25519";
 import { ed25519, x25519 } from "@noble/curves/ed25519.js";
+import { ml_kem1024 } from "@noble/post-quantum/ml-kem.js";
 import { decode as cborDecode } from "cborg";
 
 import { base58btcEncode } from "./jcs";
 import {
+  RawKey,
   SealingUnavailableError,
+  type SealingRecipient,
   communitySealingKey,
   crc24,
+  mlKem1024FromWire,
   sealStorageCredential,
   x25519FromEd25519Multibase,
 } from "./sealed-transfer";
 import vectors from "./sealed-transfer.vectors.json";
+import v3Vectors from "./sealed-transfer.v3.vectors.json";
 import type { SealedStorageCredential } from "./wire-types";
 
 const fromHex = (h: string) => new Uint8Array(h.match(/../g)!.map((b) => parseInt(b, 16)));
@@ -37,6 +53,15 @@ const COMMUNITY_X25519 = x25519.getPublicKey(COMMUNITY_X25519_SECRET);
 const PRODUCER = "did:key:z6MkConsoleKeyOfTheAdministrator";
 const BUNDLE_ID = fromHex("0f1e2d3c4b5a69788796a5b4c3d2e1f0");
 const IKM = [fromHex("11".repeat(32)), fromHex("22".repeat(32))];
+const V1: SealingRecipient = { version: 1, x25519: COMMUNITY_X25519 };
+const base64url = (b: Uint8Array) =>
+  btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const fromBase64url = (s: string) =>
+  Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4)), (c) =>
+    c.charCodeAt(0),
+  );
+/** The community's ML-KEM-1024 key (seed `[7; 32]`), as the Rust test derives it. */
+const COMMUNITY_ML_KEM = fromBase64url(v3Vectors.communityMlKem1024Key);
 
 const PEM = `-----BEGIN PRIVATE KEY-----\n${"MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(4)}\n-----END PRIVATE KEY-----\n`;
 
@@ -83,7 +108,7 @@ const CASES: { name: string; credential: SealedStorageCredential }[] = [
 ];
 
 async function seal(credential: SealedStorageCredential) {
-  return sealStorageCredential(COMMUNITY_X25519, PRODUCER, credential, {
+  return sealStorageCredential(V1, PRODUCER, credential, {
     bundleId: BUNDLE_ID,
     ephemeralIkm: IKM,
   });
@@ -208,8 +233,8 @@ describe("sealing a storage credential to the community", () => {
 
   it("seals each time under a fresh bundle id and ephemeral key", async () => {
     const credential = CASES[0]!.credential;
-    const a = await sealStorageCredential(COMMUNITY_X25519, PRODUCER, credential);
-    const b = await sealStorageCredential(COMMUNITY_X25519, PRODUCER, credential);
+    const a = await sealStorageCredential(V1, PRODUCER, credential);
+    const b = await sealStorageCredential(V1, PRODUCER, credential);
     expect(a.armor).not.toBe(b.armor);
     expect(a.digestMultibase).not.toBe(b.digestMultibase);
     expect(a.armor).not.toContain("example-secret");
@@ -218,7 +243,9 @@ describe("sealing a storage credential to the community", () => {
 
 describe("the community's key to seal to", () => {
   const DID = "did:webs:community.example:EAid";
-  const answer = (over: Partial<{ communityDid: string; verificationMethod: string; recipientKey: string }> = {}) =>
+  const answer = (
+    over: Partial<{ communityDid: string; verificationMethod: string; recipientKey: string; mlKem1024Key: string }> = {},
+  ) =>
     async () => ({
       communityDid: DID,
       verificationMethod: `${DID}#DKey`,
@@ -226,16 +253,39 @@ describe("the community's key to seal to", () => {
       ...over,
     });
 
-  it("seals to the key the community names for its own DID, whatever its method", async () => {
+  it("seals v1 to the key the community names for its own DID, whatever its method", async () => {
     const key = await communitySealingKey(DID, answer());
-    expect(toHex(key)).toBe(vectors.communityX25519Hex);
+    expect(key.version).toBe(1);
+    expect(key.version === 1 && toHex(key.x25519)).toBe(vectors.communityX25519Hex);
   });
 
-  it("takes a did:key's key from the DID itself, asking nothing", async () => {
-    const key = await communitySealingKey(`did:key:${COMMUNITY_MULTIBASE}`, async () => {
-      throw new Error("never asked");
-    });
-    expect(toHex(key)).toBe(vectors.communityX25519Hex);
+  it("seals v3 to the community's ML-KEM-1024 key when it offers one", async () => {
+    const key = await communitySealingKey(DID, answer({ mlKem1024Key: v3Vectors.communityMlKem1024Key }));
+    expect(key).toEqual({ version: 3, mlKem1024: COMMUNITY_ML_KEM });
+  });
+
+  it("refuses an ML-KEM-1024 key FIPS 203 would refuse, never falling back to v1 (0.4)", async () => {
+    // A coefficient of 0xfff is above q: the modulus check fails.
+    const outOfRange = new Uint8Array(1568).fill(0xff);
+    for (const bad of [base64url(outOfRange), base64url(new Uint8Array(1567)), "not-base64url!"]) {
+      await expect(communitySealingKey(DID, answer({ mlKem1024Key: bad }))).rejects.toThrow(SealingUnavailableError);
+    }
+    expect(() => mlKem1024FromWire(base64url(outOfRange))).toThrow(/not an ML-KEM-1024 key/);
+  });
+
+  it("asks a did:key community too, and holds the answer to the DID's own key (item 6)", async () => {
+    const did = `did:key:${COMMUNITY_MULTIBASE}`;
+    const own = answer({ communityDid: did, verificationMethod: `${did}#${COMMUNITY_MULTIBASE}` });
+    expect(await communitySealingKey(did, own)).toMatchObject({ version: 1 });
+    const other = `did:key:z${base58btcEncode(
+      new Uint8Array([0xed, 0x01, ...ed25519.getPublicKey(new Uint8Array(32).fill(8))]),
+    )}`;
+    await expect(
+      communitySealingKey(
+        did,
+        answer({ communityDid: did, verificationMethod: `${did}#${COMMUNITY_MULTIBASE}`, recipientKey: other }),
+      ),
+    ).rejects.toThrow(/not its own/);
   });
 
   it("refuses an answer that names another DID or another DID's key (item 4)", async () => {
@@ -259,5 +309,111 @@ describe("the community's key to seal to", () => {
         throw { status: 403, message: "denied", code: "permissionDenied" };
       }),
     ).rejects.toMatchObject({ code: "permissionDenied" });
+  });
+});
+
+/** The receiving half of ML-KEM-1024 for `@hpke/core`, to open what the console seals. */
+class MlKem1024Opener implements KemInterface {
+  readonly id = KemId.MlKem1024;
+  readonly secretSize = 32;
+  readonly encSize = 1568;
+  readonly publicKeySize = 1568;
+  readonly privateKeySize = 3168;
+  constructor(private readonly secret: Uint8Array) {}
+  async decap(params: RecipientContextParams): Promise<ArrayBuffer> {
+    return ml_kem1024.decapsulate(new Uint8Array(params.enc as ArrayBuffer), this.secret).slice().buffer;
+  }
+  async deserializePrivateKey(key: ArrayBufferLike | ArrayBufferView): Promise<CryptoKey> {
+    return new RawKey(new Uint8Array(key as ArrayBuffer), "private");
+  }
+  serializePublicKey(): Promise<ArrayBuffer> {
+    throw new Error("unused");
+  }
+  deserializePublicKey(): Promise<CryptoKey> {
+    throw new Error("unused");
+  }
+  serializePrivateKey(): Promise<ArrayBuffer> {
+    throw new Error("unused");
+  }
+  importKey(): Promise<CryptoKey> {
+    throw new Error("unused");
+  }
+  generateKeyPair(): Promise<CryptoKeyPair> {
+    throw new Error("unused");
+  }
+  deriveKeyPair(): Promise<CryptoKeyPair> {
+    throw new Error("unused");
+  }
+  encap(): Promise<{ sharedSecret: ArrayBuffer; enc: ArrayBuffer }> {
+    throw new Error("unused");
+  }
+}
+
+const V3_IKM = [fromHex("33".repeat(32)), fromHex("44".repeat(32))];
+
+describe("sealing v3 (ML-KEM-1024, HKDF-SHA384, AES-256-GCM)", () => {
+  it("reproduces the shared v3 vectors the Rust opener opens", async () => {
+    const rendered = {
+      comment: v3Vectors.comment,
+      communityMlKem1024Key: v3Vectors.communityMlKem1024Key,
+      producerDid: PRODUCER,
+      cases: [] as unknown[],
+    };
+    for (const { name, credential } of CASES.slice(0, 2)) {
+      const sealed = await sealStorageCredential({ version: 3, mlKem1024: COMMUNITY_ML_KEM }, PRODUCER, credential, {
+        bundleId: BUNDLE_ID,
+        ephemeralIkm: V3_IKM,
+      });
+      rendered.cases.push({
+        name,
+        configId: credential.configId,
+        kind: credential.kind,
+        cleartext: JSON.parse(JSON.stringify(credential)),
+        sealed: sealed.armor,
+        digestMultibase: sealed.digestMultibase,
+      });
+    }
+    if (process.env.UPDATE_SEALED_VECTORS) {
+      writeFileSync("src/lib/sealed-transfer.v3.vectors.json", `${JSON.stringify(rendered, null, 2)}\n`);
+    }
+    expect(rendered).toEqual(v3Vectors);
+  });
+
+  it("seals under the v3 suite, info and version, and opens with the ML-KEM secret", async () => {
+    const { publicKey, secretKey } = ml_kem1024.keygen(new Uint8Array(64).fill(5));
+    const credential = CASES[2]!.credential;
+    const { armor } = await sealStorageCredential({ version: 3, mlKem1024: publicKey }, PRODUCER, credential, {
+      bundleId: BUNDLE_ID,
+    });
+    expect(armor).toContain("Version: 3");
+    expect(armor).not.toContain("example-secret");
+    const hpke = new CipherSuite({ kem: new MlKem1024Opener(secretKey), kdf: new HkdfSha384(), aead: new Aes256Gcm() });
+    const recipientKey = await hpke.kem.deserializePrivateKey(secretKey);
+    const blocks = armor.split("-----BEGIN VTA SEALED BUNDLE-----").slice(1);
+    expect(blocks.length).toBe(2);
+    const fragments: number[] = [];
+    for (const [index, block] of blocks.entries()) {
+      const [head, body] = block.split("\n\n") as [string, string];
+      expect(head).toContain("Version: 3");
+      const b64 = body
+        .split("\n")
+        .filter((l) => l && !l.startsWith("=") && !l.startsWith("-----"))
+        .join("");
+      const sealed = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const { kem_encap, aead_ciphertext } = cborDecode(sealed) as { kem_encap: Uint8Array; aead_ciphertext: Uint8Array };
+      // `HpkeSealedV2`'s layout: byte strings, not v1's arrays of integers.
+      expect(kem_encap).toBeInstanceOf(Uint8Array);
+      expect(kem_encap.length).toBe(1568);
+      const aad = new Uint8Array([3, ...BUNDLE_ID, 0, index, 0, 2, 6, ...new TextEncoder().encode("sha256")]);
+      const pt = await hpke.open(
+        { recipientKey, enc: new Uint8Array(kem_encap), info: new TextEncoder().encode("vta-sealed-transfer/v3") },
+        new Uint8Array(aead_ciphertext),
+        aad,
+      );
+      const chunk = cborDecode(new Uint8Array(pt)) as { version: number; payload_fragment: number[] };
+      expect(chunk.version).toBe(3);
+      fragments.push(...chunk.payload_fragment);
+    }
+    expect(cborDecode(new Uint8Array(fragments))).toEqual({ storage_credential: credential });
   });
 });

@@ -1,9 +1,10 @@
 name: Release token
 description: >
   The token the release workflows push, tag and open pull requests with: a
-  GitHub App installation token when the App is configured, otherwise the
-  RELEASE_PLZ_TOKEN PAT. Either way it is checked against the API before any
-  step uses it, and a bad one fails the job with an error that says so.
+  GitHub App installation token when the optional App is configured, otherwise
+  the RELEASE_PLZ_TOKEN fine-grained PAT from the job's environment. Either way
+  it is checked against the API before any step uses it, and a bad or missing
+  one fails the job with an error that says so.
 
 # #2646. On 2026-11-10 RELEASE_PLZ_TOKEN stopped authenticating for about
 # eleven hours. Release-plz failed five times with `gh: Bad credentials (HTTP
@@ -21,9 +22,14 @@ description: >
 # The App. One long-lived PAT is a single point of failure for publishing, the
 # Release PR, nightly and backports. An App installation token is minted per
 # run, cannot expire unnoticed, and — unlike GITHUB_TOKEN — the events it
-# causes still trigger workflows. It is used as soon as an org admin has
-# created the App and set the repository variable RELEASE_APP_ID and the secret
-# RELEASE_APP_PRIVATE_KEY; until then the PAT is used exactly as before.
+# causes still trigger workflows. It is used when the repository variable
+# RELEASE_APP_ID and the secret RELEASE_APP_PRIVATE_KEY are set.
+#
+# Where the secrets live (SEC-4254). A same-repository pull request runs its
+# own copy of the workflow files, so it can read any REPOSITORY secret. The
+# PAT (and the App key, if used) are therefore ENVIRONMENT secrets of
+# `release` and `release-bot`, and every caller of this action declares one of
+# those environments. RELEASING.md, "Setup this depends on".
 # An installation token lives one hour, so a job that runs longer mints one per
 # phase (publish.yml mints one per publishing pass).
 #
@@ -82,7 +88,7 @@ runs:
           token=$FALLBACK; source=github-token; name="GITHUB_TOKEN"
           echo "::warning::neither the release GitHub App nor RELEASE_PLZ_TOKEN is configured; using GITHUB_TOKEN, whose pushes and pull requests trigger no workflows"
         else
-          echo "::error::no release token: set RELEASE_PLZ_TOKEN, or vars.RELEASE_APP_ID and secrets.RELEASE_APP_PRIVATE_KEY"
+          echo "::error::no release token: set RELEASE_PLZ_TOKEN as a secret of this job's environment (release or release-bot), or the optional App (vars.RELEASE_APP_ID + RELEASE_APP_PRIVATE_KEY). See RELEASING.md, 'Setup this depends on'."
           exit 1
         fi
         # Exit status, not output: on a 401 `gh api` prints the error body.

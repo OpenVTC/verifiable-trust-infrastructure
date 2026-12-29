@@ -27,10 +27,13 @@ use super::VtaClient;
 use crate::error::VtaError;
 use crate::trust_tasks;
 
-#[allow(deprecated)] // 0.1 is still sent for one-shot watches, beside 0.2 for live ones
+#[allow(deprecated)] // 0.1 is still sent for one-shot watches, beside 0.3 for live ones
 use vti_specs::rooms::keys::watch::v0_1 as watch;
+// The versions trust-tasks-tf #1552 published, whose DID members admit 4,096 characters:
+// each reads what the version it superseded carries too.
 use vti_specs::rooms::keys::{
-    act::v0_12 as act, changed::v0_1 as changed, watch::v0_2 as watch_v2,
+    act::v0_13 as act, changed::v0_2 as changed, read_marker::moved::v0_2 as moved,
+    watch::v0_3 as watch_v2,
 };
 
 /// `hostCode` of a host's refusal of a live watch on a room whose signal delay is not `none`
@@ -91,7 +94,7 @@ impl VtaClient {
         self.send_room_watch(payload).await
     }
 
-    /// `rooms/keys/watch/0.2` with `live: true` — arm, or renew, a **live** watch on each of
+    /// `rooms/keys/watch/0.3` (0.2 at a VTA without it) with `live: true` — arm, or renew, a **live** watch on each of
     /// `rooms` at `host` as `member`: every signal the host sends is passed on, until the
     /// watch ends. Renew with the same call about every [`LIVE_RENEW_EVERY`]; a room's
     /// `sinceVersion` may be `None` on a renewal, which keeps the watch's watermark. A
@@ -119,15 +122,15 @@ impl VtaClient {
         }
         check_rooms(&payload)?;
         let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_KEYS_WATCH_0_2,
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_KEYS_WATCH_0_3,
                 payload,
                 ROOM_WATCH_TIMEOUT,
             )
             .await?;
         serde_json::from_value(value).map_err(|e| {
             VtaError::Protocol(format!(
-                "rooms/keys/watch/0.2 response does not match its schema: {e}"
+                "rooms/keys/watch/0.3 response does not match its schema: {e}"
             ))
         })
     }
@@ -173,6 +176,7 @@ impl VtaClient {
     /// request without reading, checking or changing the address (Recipient item 6). A VTA
     /// that does not serve 0.12
     /// answers [`VtaError::UnsupportedTaskType`].
+    #[allow(deprecated)] // 0.12 is superseded by 0.13 and still served
     pub async fn room_act_v0_12(
         &self,
         document: &act::UnsignedRoomRequest,
@@ -180,6 +184,31 @@ impl VtaClient {
         let value = self
             .dispatch_trust_task(
                 trust_tasks::TASK_ROOMS_KEYS_ACT_0_12,
+                json!({ "document": document }),
+                ROOM_ACT_TIMEOUT,
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|e| {
+            VtaError::Protocol(format!(
+                "rooms/keys/act response does not match its schema: {e}"
+            ))
+        })
+    }
+}
+
+impl VtaClient {
+    /// `rooms/keys/act/0.13` — [`VtaClient::room_act_v0_12`], its `principal` and the
+    /// completed document's `issuer` admitting a 4,096-character DID (trust-tasks-tf #1552):
+    /// the one version that acts as a member whose DID is an ML-DSA-65 or -87 `did:key`.
+    /// Asked at 0.12 of a VTA that does not serve 0.13. Build `document` with
+    /// [`unsigned_room_request_v0_12`]; the same table, the same rules.
+    pub async fn room_act_v0_13(
+        &self,
+        document: &act::UnsignedRoomRequest,
+    ) -> Result<act::Response, VtaError> {
+        let value = self
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_KEYS_ACT_0_13,
                 json!({ "document": document }),
                 ROOM_ACT_TIMEOUT,
             )
@@ -202,7 +231,7 @@ fn check_rooms(payload: &Value) -> Result<(), VtaError> {
     Ok(())
 }
 
-/// [`super::unsigned_room_request`], as `rooms/keys/act/0.12` takes it.
+/// [`super::unsigned_room_request`], as `rooms/keys/act/0.12` and `0.13` take it.
 pub fn unsigned_room_request_v0_12(
     type_uri: &str,
     host: &str,
@@ -214,35 +243,46 @@ pub fn unsigned_room_request_v0_12(
         .map_err(|e| VtaError::Validation(format!("not a room request this can complete: {e}")))
 }
 
-/// A `rooms/keys/changed/0.1` document this client received, read as the signal it is — or
+/// A `rooms/keys/changed` document this client received — 0.1, or 0.2 where the member or
+/// host is longer than 0.1 carries (trust-tasks-tf #1552) —, read as the signal it is — or
 /// `None` for anything else. The caller acts on it only when its `issuer` is its own VTA and
 /// it names a watch the caller armed (the same `member`, `host` and `roomId`), and only by
 /// reading the room (Consumer items 1 and 2).
 pub fn room_changed_signal(document: &Value) -> Option<changed::Payload> {
     let type_uri = document.get("type")?.as_str()?;
-    if type_uri.split('#').next() != Some(trust_tasks::TASK_ROOMS_KEYS_CHANGED_0_1) {
+    #[allow(deprecated)] // 0.1 is what a VTA sends while the member and host fit it
+    let known = [
+        trust_tasks::TASK_ROOMS_KEYS_CHANGED_0_1,
+        trust_tasks::TASK_ROOMS_KEYS_CHANGED_0_2,
+    ];
+    if !known.contains(&type_uri.split('#').next()?) {
         return None;
     }
     serde_json::from_value(document.get("payload")?.clone()).ok()
 }
 
-/// A `rooms/keys/read-marker/moved/0.1` document this client received — the member's read
+/// A `rooms/keys/read-marker/moved` document this client received (0.1, or 0.2 where the
+/// member is longer than 0.1 carries — trust-tasks-tf #1552) — the member's read
 /// marker for a room moved on another of their devices — or `None` for anything else. The
 /// caller acts on it only when its `issuer` is its own VTA and it names a room and member
 /// the caller watches through that VTA (Consumer item 1): it takes the marker as the one in
 /// force, whether further on or behind, recounts unread, and clears notifications at or
 /// before it. It is not a signal that the room changed, and does not touch the watch.
-pub fn room_read_marker_moved(
-    document: &Value,
-) -> Option<vti_specs::rooms::keys::read_marker::moved::v0_1::Payload> {
+pub fn room_read_marker_moved(document: &Value) -> Option<moved::Payload> {
     let type_uri = document.get("type")?.as_str()?;
-    if type_uri.split('#').next() != Some(trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_1) {
+    #[allow(deprecated)] // 0.1 is what a VTA sends while the member fits it
+    let known = [
+        trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_1,
+        trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_2,
+    ];
+    if !known.contains(&type_uri.split('#').next()?) {
         return None;
     }
     serde_json::from_value(document.get("payload")?.clone()).ok()
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // the superseded notices are still what a VTA sends
 mod tests {
     use super::*;
 

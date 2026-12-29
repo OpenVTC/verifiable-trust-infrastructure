@@ -21,10 +21,12 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use std::time::{Duration, SystemTime};
+
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use vti_rooms::clock::Day;
 use vti_vetting_pcs::{
     ProtoError,
     token::{SpendOutcome, SpentLedger, TokenVerifier},
@@ -97,9 +99,12 @@ fn mask_key(state: &AppState) -> Result<[u8; 32], ProtoError> {
 pub struct HiddenVettingConfig {
     /// `ps-ddh-bls12381`, the only suite this branch implements.
     pub suite: String,
-    /// The helper verification key `hvk`, multibase.
+    /// The helper verification keys, one per live period in the order of `live_periods`,
+    /// multibase over the list (`vti_vetting_pcs::scheme::keys_text`): under `pcreds` a vetter
+    /// period is a helper key.
     pub hvk: String,
-    /// The token verification key `tvk`, multibase. Never the same key as `hvk` (§5.1).
+    /// The token verification keys, one per live token label in the order of
+    /// `live_token_labels`, in the same form. Never a helper key (§5.1).
     pub tvk: String,
     /// Live vetter class labels, current first: `["2026-10", "2026-09"]` (§13 C1).
     pub live_periods: Vec<String>,
@@ -137,23 +142,26 @@ fn default_tick_length() -> String {
 /// A tick length as a duration: `P<d>D`, `PT<h>H` or `P<d>DT<h>H`, at least one hour.
 /// `None` for anything else.
 #[must_use]
-pub fn parse_tick_length(text: &str) -> Option<chrono::Duration> {
+pub fn parse_tick_length(text: &str) -> Option<Duration> {
     let rest = text.strip_prefix('P')?;
     let (days, hours) = match rest.split_once('T') {
         Some((d, h)) => (d, Some(h.strip_suffix('H')?)),
         None => (rest, None),
     };
-    let days: i64 = if days.is_empty() {
+    let days: u64 = if days.is_empty() {
         0
     } else {
         days.strip_suffix('D')?.parse().ok()?
     };
-    let hours: i64 = match hours {
+    let hours: u64 = match hours {
         Some(h) => h.parse().ok()?,
         None => 0,
     };
-    let length = chrono::Duration::days(days) + chrono::Duration::hours(hours);
-    (length >= chrono::Duration::hours(1)).then_some(length)
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hours.checked_mul(3600)?)?;
+    let length = Duration::from_secs(secs);
+    (length >= Duration::from_secs(3600)).then_some(length)
 }
 
 impl HiddenVettingConfig {
@@ -161,27 +169,31 @@ impl HiddenVettingConfig {
     /// `token/<YYYY-MM>`, and on the event's first day for `token/event/<id>`. `None` for a
     /// label of neither shape, or an event this configuration does not run.
     #[must_use]
-    pub fn label_start(&self, label: &str) -> Option<DateTime<Utc>> {
+    pub fn label_start(&self, label: &str) -> Option<SystemTime> {
         let day = if let Some(id) = label.strip_prefix("token/event/") {
             self.events.iter().find(|e| e.event_id == id)?.start_date
         } else {
             let period = label.strip_prefix("token/")?;
-            NaiveDate::parse_from_str(&format!("{period}-01"), "%Y-%m-%d").ok()?
+            format!("{period}-01").parse::<Day>().ok()?
         };
-        Some(day.and_hms_opt(0, 0, 0)?.and_utc())
+        Some(
+            affinidi_time::Rfc3339Date::parse(day.to_string())
+                .ok()?
+                .start_of_day_utc(),
+        )
     }
 
     /// The tick `label` is in at `now`, or `None` before tick 0 begins (or for a label with no
     /// start). Ticks before it are begun, and may still be drawn once each.
     #[must_use]
-    pub fn current_tick(&self, label: &str, now: DateTime<Utc>) -> Option<u64> {
+    pub fn current_tick(&self, label: &str, now: SystemTime) -> Option<u64> {
         let start = self.label_start(label)?;
         let length = parse_tick_length(&self.tick_length)?;
         if now < start {
             return None;
         }
-        let elapsed = (now - start).num_seconds();
-        u64::try_from(elapsed / length.num_seconds()).ok()
+        let elapsed = vti_rooms::clock::since(now, start).as_secs();
+        Some(elapsed / length.as_secs())
     }
 }
 
@@ -199,9 +211,9 @@ pub struct HiddenVettingEvent {
     /// under this event, so it names something people attend — never one desk or one shift.
     pub event_id: String,
     /// First day of the event, inclusive.
-    pub start_date: NaiveDate,
+    pub start_date: Day,
     /// Last day of the event, inclusive.
-    pub end_date: NaiveDate,
+    pub end_date: Day,
     /// Days after `end_date` the label keeps being accepted, so an applicant met on the last day
     /// still has time to submit. It is short by design: the event key exists to make a burst of
     /// tokens die with the event (§5.1).
@@ -230,8 +242,9 @@ impl HiddenVettingEvent {
 
     /// The last day tokens under this event's label are issued or accepted.
     #[must_use]
-    pub fn closes_after(&self) -> NaiveDate {
-        self.end_date + chrono::Duration::days(i64::from(self.grace_days))
+    pub fn closes_after(&self) -> Day {
+        self.end_date
+            .saturating_add_days(u64::from(self.grace_days))
     }
 
     /// The tier by name, if this event publishes one.
@@ -342,8 +355,8 @@ impl HiddenVettingConfig {
 /// label, and a stale event label with no configuration behind it, which has nothing to expire
 /// against.
 #[must_use]
-fn accepted_token_labels(config: &HiddenVettingConfig, now: DateTime<Utc>) -> Vec<String> {
-    let today = now.date_naive();
+fn accepted_token_labels(config: &HiddenVettingConfig, now: SystemTime) -> Vec<String> {
+    let today = Day::of(now);
     config
         .live_token_labels
         .iter()
@@ -362,7 +375,8 @@ struct SpentToken {
     id: String,
     /// The attesting vetter's tag for that identifier.
     tag: String,
-    spent_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    spent_at: SystemTime,
 }
 
 fn spent_key(label: &str, serial: &str) -> Vec<u8> {
@@ -426,7 +440,7 @@ impl SpentLedger for PreloadedLedger {
         let row = SpentToken {
             id,
             tag,
-            spent_at: Utc::now(),
+            spent_at: vti_rooms::clock::now(),
         };
         self.known.insert(key.clone(), row.clone());
         self.taken.push((key.0, key.1, row));
@@ -485,9 +499,9 @@ pub async fn decide(
     requirements_digest: &str,
     config: &HiddenVettingConfig,
     extensions: &serde_json::Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<Decision>, DecideError> {
-    use predicate_credential_system::serialization::{from_bytes, from_multibase};
+    use vti_vetting_pcs::scheme::{Hvk, Tvk, keys_from_text};
 
     let Some(wire) = SubmissionWire::from_extensions(extensions)? else {
         return Ok(None);
@@ -535,10 +549,23 @@ pub async fn decide(
     }
 
     // 2. Decide against those.
-    let hvk = from_bytes(&from_multibase(&config.hvk)?)?;
-    let tvk = from_bytes(&from_multibase(&config.tvk)?)?;
+    let hvks: Vec<Hvk> = keys_from_text(&config.hvk)?;
+    let tvks: Vec<Tvk> = keys_from_text(&config.tvk)?;
+    if hvks.len() != config.live_periods.len() || tvks.len() != config.live_token_labels.len() {
+        return Err(ProtoError::Serialization(
+            "the stored hidden-vetting keys do not match the live labels".into(),
+        )
+        .into());
+    }
     let accepted_labels = accepted_token_labels(config, now);
-    let tokens = TokenVerifier::new(community_did, tvk, accepted_labels.clone())?;
+    let tokens = TokenVerifier::new(
+        config
+            .live_token_labels
+            .iter()
+            .cloned()
+            .zip(tvks)
+            .filter(|(l, _)| accepted_labels.contains(l)),
+    );
     let mut verifier = Verifier::new(
         VerifierParams {
             community: community_did.to_string(),
@@ -546,9 +573,13 @@ pub async fn decide(
             requirements: requirements.clone(),
             requirements_digest: requirements_digest.to_string(),
         },
-        hvk,
+        config
+            .live_periods
+            .iter()
+            .map(|p| format!("vetter/{p}"))
+            .zip(hvks)
+            .collect(),
         tokens,
-        config.live_periods.clone(),
     )?;
     // The ledger moves into the verifier for the call and comes back with what it took.
     let ledger = Box::new(ledger);
@@ -670,10 +701,25 @@ fn explain_statements(
 mod tests {
     use super::*;
 
-    /// The submission the openvtc client produced, which `vti-vetting-pcs`'s own fixture test
-    /// reads back with the verifier. Here it drives the *service* path: the store, the
+    /// The frozen submission `vti-vetting-pcs`'s own fixture test reads back with the verifier
+    /// (built by the member-side engines). Here it drives the *service* path: the store, the
     /// challenge, the spend commit.
     const FIXTURE: &str = include_str!("../../../vti-vetting-pcs/tests/fixtures/submission.json");
+
+    /// The fixture's live vetter periods, as the store keeps them (bare, not `vetter/…`).
+    fn fixture_periods(f: &serde_json::Value) -> Vec<String> {
+        f["vetterLabels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                l.as_str()
+                    .unwrap()
+                    .trim_start_matches("vetter/")
+                    .to_string()
+            })
+            .collect()
+    }
 
     /// End to end on the service: a VTC-issued challenge is spent by the submission that was
     /// bound to it, and the same submission replayed finds nothing to spend.
@@ -683,13 +729,13 @@ mod tests {
     #[tokio::test]
     async fn a_submission_spends_the_challenge_the_community_issued() {
         use crate::test_support::TestVtc;
-        use chrono::Duration;
+        use Duration;
 
         let f: serde_json::Value = serde_json::from_str(FIXTURE).expect("fixture parses");
         let community = f["community"].as_str().unwrap();
         let requirements = serde_json::from_value(f["requirements"].clone()).unwrap();
         let digest = f["requirementsDigest"].as_str().unwrap();
-        let now: DateTime<Utc> = f["now"].as_str().unwrap().parse().unwrap();
+        let now = vti_rooms::clock::parse_rfc3339(f["now"].as_str().unwrap()).unwrap();
         let extensions = f["extensions"].clone();
         let hidden = &extensions["hiddenVetting"];
         let applicant = hidden["joinDid"].as_str().unwrap();
@@ -699,10 +745,10 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .to_string(),
-            hvk: f["hvk"].as_str().unwrap().to_string(),
-            tvk: f["tvk"].as_str().unwrap().to_string(),
-            live_periods: serde_json::from_value(f["livePeriods"].clone()).unwrap(),
-            live_token_labels: serde_json::from_value(f["liveTokenLabels"].clone()).unwrap(),
+            hvk: f["helperKey"].as_str().unwrap().to_string(),
+            tvk: f["tokenKey"].as_str().unwrap().to_string(),
+            live_periods: fixture_periods(&f),
+            live_token_labels: serde_json::from_value(f["tokenLabels"].clone()).unwrap(),
             drip_per_tick: default_drip_per_tick(),
             tick_length: default_tick_length(),
             events: Vec::new(),
@@ -739,7 +785,7 @@ mod tests {
             &tv.state.join_requests_ks,
             applicant,
             challenge,
-            Duration::minutes(15),
+            Duration::from_secs(900),
             now,
         )
         .await
@@ -804,22 +850,24 @@ mod tests {
     #[tokio::test]
     async fn a_token_under_a_label_no_longer_live_is_named_as_such() {
         use crate::test_support::TestVtc;
-        use chrono::Duration;
+        use Duration;
 
         let f: serde_json::Value = serde_json::from_str(FIXTURE).expect("fixture parses");
         let community = f["community"].as_str().unwrap();
         let requirements = serde_json::from_value(f["requirements"].clone()).unwrap();
         let digest = f["requirementsDigest"].as_str().unwrap();
-        let now: DateTime<Utc> = f["now"].as_str().unwrap().parse().unwrap();
+        let now = vti_rooms::clock::parse_rfc3339(f["now"].as_str().unwrap()).unwrap();
         let extensions = f["extensions"].clone();
         let hidden = &extensions["hiddenVetting"];
         let applicant = hidden["joinDid"].as_str().unwrap();
         let challenge = hidden["challenge"].as_str().unwrap();
         let config = HiddenVettingConfig {
             suite: hidden["suite"].as_str().unwrap().to_string(),
-            hvk: f["hvk"].as_str().unwrap().to_string(),
-            tvk: f["tvk"].as_str().unwrap().to_string(),
-            live_periods: serde_json::from_value(f["livePeriods"].clone()).unwrap(),
+            hvk: f["helperKey"].as_str().unwrap().to_string(),
+            // One key for the one label below: the fixture's, now under a label its tokens were
+            // not drawn under.
+            tvk: f["tokenKey"].as_str().unwrap().to_string(),
+            live_periods: fixture_periods(&f),
             // The month moved on: the label the fixture's tokens were drawn under is gone.
             live_token_labels: vec!["token/1999-01".into()],
             drip_per_tick: default_drip_per_tick(),
@@ -835,7 +883,7 @@ mod tests {
             &tv.state.join_requests_ks,
             applicant,
             challenge,
-            Duration::minutes(15),
+            Duration::from_secs(900),
             now,
         )
         .await
@@ -928,7 +976,7 @@ mod tests {
             SpentToken {
                 id: mask(&MASK_KEY, APPLICANT, "zAlice").unwrap(),
                 tag: mask(&MASK_KEY, APPLICANT, "zTagA").unwrap(),
-                spent_at: Utc::now(),
+                spent_at: vti_rooms::clock::now(),
             },
         );
         assert_eq!(
@@ -968,10 +1016,10 @@ mod tests {
         }
     }
 
-    fn event(id: &str, ends: chrono::NaiveDate, grace: u32) -> HiddenVettingEvent {
+    fn event(id: &str, ends: Day, grace: u32) -> HiddenVettingEvent {
         HiddenVettingEvent {
             event_id: id.into(),
-            start_date: ends - chrono::Duration::days(2),
+            start_date: ends.saturating_sub_days(2),
             end_date: ends,
             grace_days: grace,
             group_floor: 3,
@@ -988,11 +1036,11 @@ mod tests {
     /// spendable for the rest of the month — the community's own deadline is what closes it.
     #[test]
     fn an_event_label_stops_being_accepted_when_its_grace_runs_out() {
-        let today = chrono::Utc::now().date_naive();
+        let today = vti_rooms::clock::Day::today();
         let config = config_with(
             vec![
                 event("open-summit", today, 14),
-                event("last-years-summit", today - chrono::Duration::days(30), 14),
+                event("last-years-summit", today.saturating_sub_days(30), 14),
             ],
             &[
                 "token/2026-09",
@@ -1000,7 +1048,7 @@ mod tests {
                 "token/event/last-years-summit",
             ],
         );
-        let accepted = accepted_token_labels(&config, chrono::Utc::now());
+        let accepted = accepted_token_labels(&config, vti_rooms::clock::now());
         assert_eq!(
             accepted,
             vec![
@@ -1014,34 +1062,31 @@ mod tests {
     /// The last day is inclusive on both counts: the event's own end, and the grace after it.
     #[test]
     fn the_grace_period_includes_its_last_day() {
-        let today = chrono::Utc::now().date_naive();
+        let today = vti_rooms::clock::Day::today();
         // Ended 14 days ago with 14 days of grace: today is exactly `closesAfter`.
         let closing = config_with(
-            vec![event("summit", today - chrono::Duration::days(14), 14)],
+            vec![event("summit", today.saturating_sub_days(14), 14)],
             &["token/event/summit"],
         );
         assert_eq!(
-            accepted_token_labels(&closing, chrono::Utc::now()),
+            accepted_token_labels(&closing, vti_rooms::clock::now()),
             vec!["token/event/summit".to_string()],
         );
         // One day further on, it is shut.
         let closed = config_with(
-            vec![event("summit", today - chrono::Duration::days(15), 14)],
+            vec![event("summit", today.saturating_sub_days(15), 14)],
             &["token/event/summit"],
         );
-        assert!(accepted_token_labels(&closed, chrono::Utc::now()).is_empty());
+        assert!(accepted_token_labels(&closed, vti_rooms::clock::now()).is_empty());
     }
 
     #[test]
     fn tick_lengths_are_days_and_hours_of_at_least_an_hour() {
-        assert_eq!(parse_tick_length("P3D"), Some(chrono::Duration::days(3)));
-        assert_eq!(
-            parse_tick_length("PT12H"),
-            Some(chrono::Duration::hours(12))
-        );
+        assert_eq!(parse_tick_length("P3D"), Some(Duration::from_secs(259200)));
+        assert_eq!(parse_tick_length("PT12H"), Some(Duration::from_secs(43200)));
         assert_eq!(
             parse_tick_length("P1DT6H"),
-            Some(chrono::Duration::hours(30))
+            Some(Duration::from_secs(108000))
         );
         for bad in ["", "P", "PT0H", "P0D", "P1W", "P1M", "3D", "PT30M"] {
             assert_eq!(parse_tick_length(bad), None, "{bad}");
@@ -1052,7 +1097,7 @@ mod tests {
     /// event label's ticks start on the event's first day.
     #[test]
     fn a_label_is_in_the_tick_its_window_says() {
-        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let at = |s: &str| vti_rooms::clock::parse_rfc3339(s).unwrap();
         let config = config_with(Vec::new(), &["token/2026-10"]);
         assert_eq!(
             config.current_tick("token/2026-10", at("2026-10-01T00:00:00Z")),
@@ -1073,8 +1118,8 @@ mod tests {
 
         let summit = HiddenVettingEvent {
             event_id: "summit".into(),
-            start_date: NaiveDate::from_ymd_opt(2026, 10, 14).unwrap(),
-            end_date: NaiveDate::from_ymd_opt(2026, 10, 16).unwrap(),
+            start_date: Day::from_ymd(2026, 10, 14).unwrap(),
+            end_date: Day::from_ymd(2026, 10, 16).unwrap(),
             grace_days: 14,
             group_floor: 3,
             tiers: Vec::new(),
@@ -1102,9 +1147,30 @@ mod tests {
     fn a_label_with_no_event_behind_it_is_left_alone() {
         let config = config_with(Vec::new(), &["token/2026-09", "token/event/who-knows"]);
         assert_eq!(
-            accepted_token_labels(&config, chrono::Utc::now()).len(),
+            accepted_token_labels(&config, vti_rooms::clock::now()).len(),
             2,
             "an event label with no configuration behind it is not silently dropped"
+        );
+    }
+}
+
+#[cfg(test)]
+mod chrono_fixtures {
+    use super::*;
+
+    /// Reads `json` as chrono wrote it and writes it back: it must come out unchanged.
+    fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>(json: &str) {
+        let parsed: T = serde_json::from_str(json).expect(json);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn stored_pcs_records_written_by_chrono_round_trip() {
+        round_trips::<HiddenVettingEvent>(
+            r#"{"eventId":"kernel-summit-2026","startDate":"2026-10-12","endDate":"2026-10-14","graceDays":14,"groupFloor":3,"tiers":[],"approvedBy":null}"#,
+        );
+        round_trips::<SpentToken>(
+            r#"{"id":"t-1","tag":"tag-1","spentAt":"2026-03-04T05:06:07.123Z"}"#,
         );
     }
 }

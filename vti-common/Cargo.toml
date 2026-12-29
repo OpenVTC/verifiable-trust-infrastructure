@@ -2,7 +2,7 @@
 name = "vti-common"
 description = "Shared server-side infrastructure for VTA and VTC services"
 readme = "README.md"
-version = "0.73.0"
+version = "0.97.0"
 edition.workspace = true
 publish.workspace = true
 authors.workspace = true
@@ -25,6 +25,10 @@ tsp = [
   "affinidi-tdk/tsp",
   "vta-sdk/tsp",
 ]
+# `mediator_account`: a service opens its own mediator account
+# (`[messaging] setup_acl`) over the transport its mediator speaks, and again
+# after every reconnect. Used by the VTA and the VTC.
+mediator-account = ["vta-sdk/acl-setup"]
 # `host_session`: a host service's identity reached over TSP and DIDComm
 # through its own mediator session (the witness, the ballot box).
 host-session = ["tsp", "dep:trust-tasks-didcomm"]
@@ -40,12 +44,6 @@ cli-synthesis = []
 # template instead of creating (and fsyncing) every keyspace. NEVER enable in a
 # production build.
 test-support = ["dep:log"]
-# Shared WebAuthn / passkey infrastructure (types + storage). Services
-# (VTA, VTC) implement the `auth::passkey::PasskeyState` trait on their
-# `AppState` and gain reusable enrolment + login storage primitives. The
-# concrete route handlers ship in a follow-up so this feature stays
-# storage-only for now.
-passkey = ["dep:webauthn-rs", "dep:url"]
 # Interactive setup helpers (dialoguer prompts) shared between
 # `vta-service` and `vtc-service`'s setup wizards. Headless consumers
 # (TEE enclave, server runtime) skip this to avoid pulling in
@@ -94,9 +92,11 @@ regorus = { workspace = true, optional = true }
 # `default-features = false` skips the optional client transports
 # (didcomm, sealed-transfer, etc.); we only consume the type
 # definitions in the default feature set.
-vta-sdk = { path = "../vta-sdk", version = "0.97", default-features = false, features = [
+vta-sdk = { path = "../vta-sdk", version = "0.121", default-features = false, features = [
   # The Trust-Task proof verifier lives there now; this crate re-exports it.
   "proof-verify",
+  # `[crypto] min_sealed_transfer_version` sets the sealed-transfer floor.
+  "sealed-transfer",
 ] }
 async-trait = { workspace = true }
 # Durable OutboxStore backend (`outbox_store::VtiOutboxStore`) for the D1
@@ -118,7 +118,8 @@ affinidi-messaging-sdk = { workspace = true, optional = true, features = [
 trust-tasks-didcomm = { workspace = true, optional = true }
 axum = { workspace = true }
 axum-extra = { workspace = true }
-chrono = { workspace = true }
+# RFC 3339 instants over std types: no third-party time type in this API.
+affinidi-time = { workspace = true }
 fjall = { workspace = true }
 jsonwebtoken = { workspace = true }
 serde = { workspace = true }
@@ -177,11 +178,6 @@ utoipa = { workspace = true, optional = true }
 # Trust-Task route helpers (`trust_task::openapi`). Gated on `openapi`.
 utoipa-axum = { workspace = true, optional = true }
 
-# Passkey feature deps. `rand` / `uuid` / `hex` are non-optional and
-# live in the main dep block since audit + idempotency need them
-# unconditionally.
-webauthn-rs = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
 # Setup feature: shared dialoguer prompts for VTA + VTC `vtc setup` /
 # `vta setup` interactive wizards.
 dialoguer = { workspace = true, optional = true }
@@ -224,7 +220,16 @@ reqwest = { workspace = true, features = ["stream"] }
 # Captures `metrics` counters in-process so the audit chain-recovery tests can
 # assert what was emitted. Matches the `metrics 0.24` the crate records
 # through; no exporter is involved.
-metrics-util = { version = "0.20", features = ["debugging"] }
+metrics-util = { version = "0.21", features = ["debugging"] }
+# Mints an ML-DSA-87 `did:key` for the DID-length tests. Already in the build
+# through `vta-sdk`.
+vta-signing = { path = "../vta-signing" }
+
+[target.'cfg(unix)'.dependencies]
+# `setrlimit(RLIMIT_CORE)` and, on Linux, `prctl(PR_SET_DUMPABLE)` in
+# `process_hardening`: keep secret material out of core dumps and away from a
+# same-user debugger.
+libc = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 # `umask` in the secure_file tests, to prove a secret file is 0600 regardless
@@ -232,7 +237,8 @@ metrics-util = { version = "0.20", features = ["debugging"] }
 libc = { workspace = true }
 
 # The workspace lint table with `unsafe_code` at `deny`, not `forbid` (#2658):
-# this crate needs `unsafe` for `libc::umask` and `std::env::set_var` in its tests. Each such
+# this crate needs `unsafe` for `libc::setrlimit` / `libc::prctl` in `process_hardening`,
+# and for `libc::umask` and `std::env::set_var` in its tests. Each such
 # statement carries `#[allow(unsafe_code)]` beside its SAFETY comment.
 # `scripts/check-workspace-lints.py` holds this table to `[workspace.lints]`.
 [lints.rust]

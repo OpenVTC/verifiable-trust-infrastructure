@@ -86,7 +86,9 @@ pub fn config_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(config_dir()?.join("config.toml"))
 }
 
-/// Returns `~/.config/cnm/sessions.json`.
+/// Returns `<config_dir>/sessions.json` — where the SDK's file session backend
+/// keeps sessions for [`crate::auth::store`], which roots it at [`config_dir`].
+/// Only the plaintext `config-session` build has such a file.
 #[cfg(all(feature = "config-session", not(feature = "keyring")))]
 pub fn sessions_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(config_dir()?.join("sessions.json"))

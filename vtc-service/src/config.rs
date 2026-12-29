@@ -1,7 +1,9 @@
+use crate::clock;
 use crate::error::AppError;
 use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::Duration;
 
 // Re-export shared config types
 pub use vti_common::config::{
@@ -103,6 +105,10 @@ pub struct AppConfig {
     /// [`vti_common::config::DidCacheConfig`].
     #[serde(default)]
     pub did_cache: vti_common::config::DidCacheConfig,
+    /// `[crypto]`: algorithm policy — cryptosuites retired without a software
+    /// change (VTI-KEY-013).
+    #[serde(default)]
+    pub crypto: vti_common::config::CryptoPolicyConfig,
     /// Local GeoIP database (`[geoip]`) for the city and country a wallet
     /// shows its approver at sign-in. Absent ⇒ every location is `"unknown"`.
     #[serde(default)]
@@ -177,8 +183,209 @@ pub struct AppConfig {
     /// release before this one declared. See [`CredentialsConfig`].
     #[serde(default, skip_serializing_if = "CredentialsConfig::is_default")]
     pub credentials: CredentialsConfig,
+    /// Passkey attestation (`[webauthn.attestation]`): what each ceremony
+    /// asks authenticators for, and the roots their attestation is verified
+    /// against. **Absent means the defaults** of [`WebauthnAttestationConfig`].
+    #[serde(default, skip_serializing_if = "WebauthnConfig::is_default")]
+    pub webauthn: WebauthnConfig,
     #[serde(skip)]
     pub config_path: PathBuf,
+}
+
+/// `[webauthn]`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebauthnConfig {
+    /// `[webauthn.attestation]`.
+    pub attestation: WebauthnAttestationConfig,
+}
+
+impl WebauthnConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `[webauthn.attestation]`: passkey attestation.
+///
+/// Attestation is **recorded**, and **required only where `require` says
+/// so** (below). Without a requirement a registration whose authenticator
+/// sends none, or one whose chain reaches no trusted root, still registers,
+/// recorded `none` / `unverified`. A statement that is cryptographically
+/// invalid is refused whatever is configured here. What is recorded shows
+/// in the passkey listings (`ext["org.openvtc.webauthn"]` on
+/// `auth/passkey/list` and `auth/passkey/admin-list`, `attestation` on the
+/// member portal's `GET /v1/member/passkeys`).
+///
+/// The three conveyance settings are `"none"`, `"indirect"` or `"direct"`.
+/// With `"direct"`, a browser registering a **security key** asks the user
+/// for consent to share its make and model (Chrome: "see the make and model
+/// of your security key"); **platform passkeys** (iCloud Keychain, Google
+/// Password Manager, Windows Hello) almost always return no attestation
+/// whatever is asked. `"none"` asks for nothing and shows no prompt. Unset,
+/// a ceremony asks for its default — or `"direct"` when its role has a
+/// requirement ([`Self::conveyance`]).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebauthnAttestationConfig {
+    /// Administrator console passkeys and the first administrator's at
+    /// install. Default `"direct"`: provenance is wanted for the keys that
+    /// administer the community.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin: Option<vti_passkey::AttestationConveyance>,
+    /// Step-up passkeys (administrators' and members' approval keys).
+    /// Default `"direct"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_up: Option<vti_passkey::AttestationConveyance>,
+    /// Member-portal passkeys. Default `"none"` (`"direct"` when
+    /// `require.member` is set): members are not shown a make-and-model
+    /// prompt to sign in to a portal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member: Option<vti_passkey::AttestationConveyance>,
+    /// `[webauthn.attestation.require]`: what each role's passkeys must
+    /// establish. All `"any"` by default (nothing required).
+    #[serde(skip_serializing_if = "AttestationRequirements::is_default")]
+    pub require: AttestationRequirements,
+    /// `[webauthn.attestation.mds]`: the FIDO Metadata Service. Off by
+    /// default: nothing is fetched unless `enabled = true` is set; set
+    /// `blob_file` to read a BLOB the operator supplies, with no network.
+    pub mds: vti_passkey::attestation::MdsConfig,
+    /// `[[webauthn.attestation.trust_roots]]`: further roots, for private or
+    /// enterprise authenticators.
+    pub trust_roots: Vec<vti_passkey::attestation::TrustRootConfig>,
+}
+
+/// Which passkeys a `[webauthn.attestation]` setting governs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasskeyRole {
+    /// Administrator console passkeys (`passkey` keyspace): console sign-in,
+    /// console step-up, and the first administrator's at install.
+    Admin,
+    /// Step-up passkeys (`step_up_passkeys` keyspace): every assertion that
+    /// approves an operation-bound step-up or a decision.
+    StepUp,
+    /// Member-portal passkeys: portal registration and sign-in.
+    Member,
+}
+
+impl PasskeyRole {
+    /// The setting's key (`admin`, `step_up`, `member`).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::StepUp => "step_up",
+            Self::Member => "member",
+        }
+    }
+
+    /// How a refusal names the passkeys.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Admin => "administrator",
+            Self::StepUp => "step-up",
+            Self::Member => "member",
+        }
+    }
+}
+
+/// `[webauthn.attestation.require]`: the attestation each role's passkeys
+/// must establish, enforced at registration and at every sign-in or
+/// step-up with them.
+///
+/// Levels: `"any"` (the default: nothing required), `"attested"` (verified
+/// to a FIDO metadata root or a configured root), `"configured"` (verified
+/// to a configured `trust_roots` root only: corporate-issued keys),
+/// `"certified"` (verified through FIDO metadata and FIDO-certified at
+/// `certification_level` or above). An unknown level fails startup. A
+/// revoked or compromised model never qualifies, including one revoked
+/// since it registered. See `docs/04-reference/passkey-attestation.md`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AttestationRequirements {
+    /// Administrator console passkeys (sign-in, console step-up, the
+    /// install claim).
+    pub admin: vti_passkey::AttestationRequirement,
+    /// Step-up passkeys.
+    pub step_up: vti_passkey::AttestationRequirement,
+    /// Member-portal passkeys.
+    pub member: vti_passkey::AttestationRequirement,
+    /// The lowest FIDO certification `"certified"` accepts: `"L1"` (the
+    /// default), `"L1plus"`, `"L2"`, `"L2plus"`, `"L3"`, `"L3plus"`.
+    pub certification_level: vti_passkey::CertificationFloor,
+}
+
+impl AttestationRequirements {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl WebauthnAttestationConfig {
+    /// The trust half, as `vti_passkey` builds a store from it.
+    pub fn trust(&self) -> vti_passkey::attestation::AttestationTrustConfig {
+        vti_passkey::attestation::AttestationTrustConfig::new(
+            self.mds.clone(),
+            self.trust_roots.clone(),
+        )
+    }
+
+    /// What `role`'s passkeys must establish.
+    pub fn requirement(&self, role: PasskeyRole) -> vti_passkey::AttestationRequirement {
+        match role {
+            PasskeyRole::Admin => self.require.admin,
+            PasskeyRole::StepUp => self.require.step_up,
+            PasskeyRole::Member => self.require.member,
+        }
+    }
+
+    fn conveyance_setting(
+        &self,
+        role: PasskeyRole,
+    ) -> (
+        Option<vti_passkey::AttestationConveyance>,
+        vti_passkey::AttestationConveyance,
+    ) {
+        use vti_passkey::AttestationConveyance as C;
+        match role {
+            PasskeyRole::Admin => (self.admin, C::Direct),
+            PasskeyRole::StepUp => (self.step_up, C::Direct),
+            PasskeyRole::Member => (self.member, C::None),
+        }
+    }
+
+    fn checked_conveyance(
+        &self,
+        role: PasskeyRole,
+    ) -> Result<vti_passkey::AttestationConveyance, vti_passkey::attestation::AttestationConfigError>
+    {
+        let (configured, default) = self.conveyance_setting(role);
+        vti_passkey::attestation::effective_conveyance(
+            role.key(),
+            configured,
+            default,
+            self.requirement(role),
+        )
+    }
+
+    /// The conveyance `role`'s registration ceremony asks for: as
+    /// configured, its default when unset, and `"direct"` whenever the role
+    /// has a requirement ([`vti_passkey::attestation::effective_conveyance`]).
+    /// A configuration [`Self::validate`] refuses never loads; were one to
+    /// reach here, `"direct"` is asked for.
+    pub fn conveyance(&self, role: PasskeyRole) -> vti_passkey::AttestationConveyance {
+        self.checked_conveyance(role)
+            .unwrap_or(vti_passkey::AttestationConveyance::Direct)
+    }
+
+    /// Refuse a conveyance of `"none"` beside a requirement above `"any"`:
+    /// no passkey registered that way could ever meet it.
+    pub fn validate(&self) -> Result<(), AppError> {
+        for role in [PasskeyRole::Admin, PasskeyRole::StepUp, PasskeyRole::Member] {
+            self.checked_conveyance(role)
+                .map_err(|e| AppError::Config(e.to_string()))?;
+        }
+        Ok(())
+    }
 }
 
 /// The DTG credentials the community issues as itself (`[credentials]`).
@@ -275,20 +482,20 @@ impl GroupsConfig {
     /// [`Self::authority_renew_within_days`], defaulted, and never more than
     /// half the authority's own life: a renewal due again as soon as it landed
     /// would renew on every pass.
-    pub fn authority_renew_within(&self) -> chrono::Duration {
+    pub fn authority_renew_within(&self) -> Duration {
         let days = self
             .authority_renew_within_days
             .unwrap_or_else(|| 30.max(self.credential_valid_days()))
             .min(self.authority_valid_days() / 2)
             .max(1);
-        chrono::Duration::days(i64::from(days))
+        clock::days(i64::from(days))
     }
 
     /// How long before a member's group credential lapses it is renewed: a
     /// third of its life (ten days of a 30-day credential), at least an hour.
-    pub fn credential_renew_within(&self) -> chrono::Duration {
-        let life = chrono::Duration::days(i64::from(self.credential_valid_days()));
-        (life / 3).max(chrono::Duration::hours(1))
+    pub fn credential_renew_within(&self) -> Duration {
+        let life = clock::days(i64::from(self.credential_valid_days()));
+        (life / 3).max(clock::hours(1))
     }
 
     /// [`Self::authority_valid_days`], defaulted and at least one day.
@@ -479,12 +686,23 @@ pub struct CommunityRoomsConfig {
     /// lands (`rooms::community_renewal`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authority_renew_within_days: Option<u32>,
-    /// How long a removed room's content is kept before it is purged, in days, when the
-    /// removal names no grace period (`vtc/rooms/community/remove/0.1` `graceDays`).
-    /// Default 30; at most 365. During it the room admits nobody and the removal can be
-    /// cancelled.
+    /// The community's **initial** default grace period for a room removal that names
+    /// none, in days (`defaultGraceDays`, `vtc/rooms/community/remove/0.2`). Default 30; at
+    /// most 365; never below the minimum. Read only while the community has stated no
+    /// removal settings of its own: once an administrator sets them with
+    /// `vtc/rooms/community/removal/settings/update/0.1`, the stored ones apply
+    /// (`rooms::community_removal`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal_grace_days: Option<u32>,
+    /// The community's **initial** minimum delay between a room removal's request and its
+    /// purge, in days (`minimumGraceDays`, VTI-APV-025). Default 7, as VTI-APV-025
+    /// recommends; `0` states no minimum, so any administrator may purge a room at once
+    /// (retire, then delete — for content that must not stay). At most 365. Like
+    /// [`Self::removal_grace_days`], read only until the community stores settings of its
+    /// own; lowering a stored minimum is an administrator's act with another's agreement
+    /// (or, in single-administrator mode, their bound step-up), never this file's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_minimum_grace_days: Option<u32>,
 }
 
 impl CommunityRoomsConfig {
@@ -492,6 +710,13 @@ impl CommunityRoomsConfig {
     pub fn removal_grace_days(&self) -> u32 {
         self.removal_grace_days
             .unwrap_or(crate::rooms::community_lifecycle::DEFAULT_REMOVAL_GRACE_DAYS)
+            .min(crate::rooms::community_lifecycle::MAX_REMOVAL_GRACE_DAYS)
+    }
+
+    /// [`Self::removal_minimum_grace_days`], defaulted and bounded.
+    pub fn removal_minimum_grace_days(&self) -> u32 {
+        self.removal_minimum_grace_days
+            .unwrap_or(crate::rooms::community_lifecycle::DEFAULT_REMOVAL_MINIMUM_GRACE_DAYS)
             .min(crate::rooms::community_lifecycle::MAX_REMOVAL_GRACE_DAYS)
     }
 
@@ -503,12 +728,12 @@ impl CommunityRoomsConfig {
     /// [`Self::authority_renew_within_days`], defaulted, and never more than half the
     /// authority's own life: a renewal that was due again as soon as it landed would ask
     /// the VTA for a fresh credential on every pass.
-    pub fn authority_renew_within(&self) -> chrono::Duration {
-        let configured = chrono::Duration::days(i64::from(
+    pub fn authority_renew_within(&self) -> Duration {
+        let configured = clock::days(i64::from(
             self.authority_renew_within_days
                 .unwrap_or(crate::rooms::community_renewal::DEFAULT_RENEW_WITHIN_DAYS),
         ));
-        let half_life = chrono::Duration::days(i64::from(self.authority_valid_days())) / 2;
+        let half_life = clock::days(i64::from(self.authority_valid_days())) / 2;
         configured.min(half_life)
     }
 }
@@ -2433,6 +2658,7 @@ impl AppConfig {
         validate_cors(&self.cors)?;
         self.server.validate_operation_budgets()?;
         self.admin_ui.validate()?;
+        self.webauthn.attestation.validate()?;
         self.witnesses.validate(self.vtc_did.as_deref())?;
         if let Some(files) = &self.rooms.files {
             files.auth.validate()?;
@@ -2886,6 +3112,91 @@ mod tests {
         std::fs::write(&path, contents).expect("write config");
         let config = AppConfig::load_with_unknown_keys(Some(path)).expect("load config");
         (config, dir)
+    }
+
+    fn load_err(contents: &str) -> String {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, contents).expect("write config");
+        AppConfig::load_with_unknown_keys(Some(path))
+            .expect_err("refused at load")
+            .to_string()
+    }
+
+    /// `[webauthn.attestation.require]`: every role defaults to `any`, each
+    /// level parses, and a requirement makes its ceremony ask for `direct`.
+    #[test]
+    fn attestation_requirements_load_and_default_to_any() {
+        use vti_passkey::{AttestationConveyance as C, AttestationRequirement as R};
+        let ((config, unknown), _dir) = load("");
+        let a = &config.webauthn.attestation;
+        assert!(unknown.is_empty());
+        for role in [PasskeyRole::Admin, PasskeyRole::StepUp, PasskeyRole::Member] {
+            assert_eq!(a.requirement(role), R::Any);
+        }
+        assert_eq!(a.conveyance(PasskeyRole::Admin), C::Direct);
+        assert_eq!(a.conveyance(PasskeyRole::StepUp), C::Direct);
+        assert_eq!(a.conveyance(PasskeyRole::Member), C::None);
+
+        let ((config, _), _dir) = load(
+            "[webauthn.attestation.require]\nadmin = \"certified\"\nstep_up = \"configured\"\n\
+             member = \"attested\"\ncertification_level = \"L2\"\n",
+        );
+        let a = &config.webauthn.attestation;
+        assert_eq!(a.requirement(PasskeyRole::Admin), R::Certified);
+        assert_eq!(a.requirement(PasskeyRole::StepUp), R::Configured);
+        assert_eq!(a.requirement(PasskeyRole::Member), R::Attested);
+        assert_eq!(
+            a.require.certification_level,
+            vti_passkey::CertificationFloor::L2
+        );
+        // The member ceremony's default `none` gives way to `direct`.
+        assert_eq!(a.conveyance(PasskeyRole::Member), C::Direct);
+
+        // `indirect` beside a requirement is asked as `direct`.
+        let ((config, _), _dir) = load(
+            "[webauthn.attestation]\nadmin = \"indirect\"\n\
+             [webauthn.attestation.require]\nadmin = \"attested\"\n",
+        );
+        assert_eq!(
+            config.webauthn.attestation.conveyance(PasskeyRole::Admin),
+            C::Direct
+        );
+    }
+
+    /// An unknown level, an unknown role key or an unknown certification
+    /// level fails startup.
+    #[test]
+    fn an_unknown_attestation_requirement_fails_load() {
+        for bad in [
+            "[webauthn.attestation.require]\nadmin = \"strong\"\n",
+            "[webauthn.attestation.require]\nadmin = \"Certified\"\n",
+            "[webauthn.attestation.require]\nmoderator = \"attested\"\n",
+            "[webauthn.attestation.require]\ncertification_level = \"L4\"\n",
+        ] {
+            let e = load_err(bad);
+            assert!(e.contains("failed to parse"), "{bad}: {e}");
+        }
+    }
+
+    /// Conveyance `none` beside a requirement could never register a
+    /// qualifying passkey: refused at load, naming both settings.
+    #[test]
+    fn conveyance_none_with_a_requirement_fails_load() {
+        for role in ["admin", "step_up", "member"] {
+            let e = load_err(&format!(
+                "[webauthn.attestation]\n{role} = \"none\"\n\
+                 [webauthn.attestation.require]\n{role} = \"attested\"\n"
+            ));
+            assert!(e.contains(&format!("{role} = \"none\"")), "{e}");
+            assert!(e.contains(&format!("require.{role}")), "{e}");
+        }
+        // Without a requirement `none` is fine.
+        let ((config, _), _dir) = load("[webauthn.attestation]\nadmin = \"none\"\n");
+        assert_eq!(
+            config.webauthn.attestation.conveyance(PasskeyRole::Admin),
+            vti_passkey::AttestationConveyance::None
+        );
     }
 
     /// The DID-document cache is bounded by default, and a TTL past the

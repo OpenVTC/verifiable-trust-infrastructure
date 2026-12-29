@@ -10,7 +10,7 @@
 #
 #   advisories  every ignore states the attack surface, why it does not apply
 #               to our workloads, and the upstream condition that drops it.
-#   bans        no `rsa` or `openssl` beyond the one dependent each is allowed,
+#   bans        no `openssl`, no `rsa` beyond the one dependent allowed it,
 #               no wildcard requirements, and no second version of a crate
 #               without an entry in `skip` saying where it comes from.
 #   sources     crates.io only: no git dependency, no other registry.
@@ -36,6 +36,18 @@ all-features = true
 [advisories]
 version = 2
 ignore = [
+
+  { id = "RUSTSEC-2026-0620", reason = """
+  curve25519-dalek 1.1.0 - 5.0.0: wrong scalar multiplication results in the
+  AVX-512 backend only. The 5.x line is on 5.1.0, the fix. 4.1.3 stays, through
+  ed25519-dalek 2.2, x25519-dalek 2.0 and pgp 0.21, which require ^4 and have
+  no release on 5.1. In 4.x the AVX-512 backend exists only on nightly with
+  `--cfg curve25519_dalek_backend="unstable_avx512"`; this workspace builds
+  with the stable toolchain pinned in rust-toolchain.toml and sets that cfg
+  nowhere (no RUSTFLAGS, `.cargo/config.toml` or Dockerfile names it), so the
+  serial or AVX2 backend the advisory clears is the one compiled. Drop when
+  nothing resolves curve25519-dalek 4.
+  """ },
 
   { id = "RUSTSEC-2026-0367", reason = """
   zip 2.x: ZIP extraction preserves SUID/SGID bits. Patched only in >= 9.0.
@@ -87,11 +99,12 @@ ignore = [
 
   { id = "RUSTSEC-2026-0543", reason = """
   chrono is unmaintained (chronotope/chrono#1768); all versions, no fix, and
-  no vulnerability is reported, only the status. It is pervasive: the
-  workspace's own crates use it directly, and it arrives again through
-  affinidi-tdk, affinidi-data-integrity, the mediator and regorus, so it
-  cannot leave the graph until those move too. Drop when the workspace and
-  the affinidi-tdk-rs stack have migrated to `jiff` or `time`.
+  no vulnerability is reported, only the status. No workspace crate depends
+  on it (they keep time in std types, with affinidi-time and jiff); it is
+  reached only through third-party crates: regorus (Rego's time builtins,
+  kept by decision, since operators upload Rego that may use `time.*`),
+  object_store, and rmcp / schemars in the MCP bridges. Drop when those
+  leave chrono.
   """ },
 
   { id = "RUSTSEC-2026-0555", reason = """
@@ -153,13 +166,12 @@ ignore = [
 
   { id = "RUSTSEC-2026-0543", reason = """
   chrono is unmaintained (informational; no vulnerability, no patched
-  release). It is not removable here alone: 36 workspace crates use it
-  directly, and the Affinidi TDK, messaging SDK, mediator, data-integrity
-  and didwebvh-rs crates all expose it in their APIs, so every one of them
-  must move first. "Unmaintained" is the only flagged risk.
+  release). No workspace crate depends on it any more; it is reached only
+  through regorus (Rego's time builtins, kept by decision), object_store,
+  and rmcp / schemars in the MCP bridges. "Unmaintained" is the only
+  flagged risk.
 
-  Drop when the workspace and those dependencies have migrated to jiff or
-  time (the advisory's recommended alternatives).
+  Drop when those dependencies leave chrono.
   """ },
 
   { id = "RUSTSEC-2026-0555", reason = """
@@ -295,9 +307,13 @@ deny = [
   # CLAUDE.md: "Don't reintroduce `rsa`". rPGP verifies RSA signatures for
   # `cnm vetting bootstrap-pgp` (public keys only; see RUSTSEC-2023-0071 above).
   { crate = "rsa", wrappers = ["pgp"], reason = "RUSTSEC-2023-0071 (Marvin); only rPGP's verify-only path may pull it" },
-  # webauthn-rs 0.5 links OpenSSL for attestation parsing. Its 0.6 line drops
-  # it but is blocked (workspace Cargo.toml, `webauthn-rs`).
-  { crate = "openssl", wrappers = ["webauthn-rs-core", "webauthn-attestation-ca"], reason = "only webauthn-rs 0.5 may link OpenSSL; everything else uses aws-lc-rs" },
+  # The workspace policy is rustls / aws-lc-rs. The last OpenSSL user was
+  # webauthn-rs 0.5 (the VTA's and VTC's passkeys), replaced by our own relying
+  # party, `vti_webauthn::rp`; `scripts/check-cli-no-openssl.sh` (ci.yml,
+  # `lockfile resolves`) also fails if a CLI or a service reaches it.
+  { crate = "openssl", reason = "the workspace uses rustls / aws-lc-rs; nothing may link OpenSSL" },
+  { crate = "openssl-sys", reason = "the workspace uses rustls / aws-lc-rs; nothing may link OpenSSL" },
+  { crate = "native-tls", reason = "OpenSSL on Linux; the workspace uses rustls" },
 ]
 # The skip list: every duplicate the graph (and the enclave proxy's graph)
 # carried when `multiple-versions = "deny"` was turned on, grouped by cause.
@@ -377,7 +393,7 @@ skip = [
   # rand_chacha / getrandom lines. rand 0.8 is a direct dependency of
   # `vti-vetting-pcs`, `vti-voting` and `cnm-cli` (dev) because arkworks and
   # rPGP take its traits (dependabot.yml has the detail); 0.9 comes from
-  # governor, metrics-util, tungstenite 0.29 and webauthn-rs-core. getrandom
+  # governor, metrics-util and tungstenite 0.29. getrandom
   # 0.2 is ring's, jsonwebtoken's and `vti-rooms`' wasm32 shim; 0.3 is
   # jsonschema's, tempfile's and governor's.
   { crate = "rand:<0.10", reason = "via ark-std, cnm-cli, num-bigint-dig, pgp, …" },
@@ -385,7 +401,21 @@ skip = [
   { crate = "rand_core:<0.10", reason = "via bls12_381_plus, crypto-bigint, crypto-common, cx448, …" },
   { crate = "getrandom:<0.4", reason = "via jsonwebtoken, rand_core, redox_users, ring, …" },
   { crate = "r-efi:<6", reason = "via getrandom" },
-  { crate = "wit-bindgen:<0.57", reason = "via wasip3" },
+  { crate = "wit-bindgen:<0.57", reason = "via wasip3 (getrandom 0.4), in deploy/nitro/enclave-proxy only; the workspace lockfile is on 0.57" },
+
+  # rmcp 3.12 is on jiff 1.x; google-cloud-auth (vtc-service) is still on
+  # jiff 0.2. Drops when it moves to jiff 1.
+  { crate = "jiff:<1", reason = "via google-cloud-auth" },
+  { crate = "jiff-core:<1", reason = "via jiff 0.2" },
+  # vta-cli-common's local-time display turns on jiff 1's tzdb-bundle-platform
+  # (a bundled zone database on Windows only); jiff 0.2 brings the 0.1 lines.
+  { crate = "jiff-tzdb:<1", reason = "via jiff 0.2" },
+  { crate = "jiff-tzdb-platform:<1", reason = "via jiff 0.2" },
+
+
+  # uniffi 0.33 (vta-mobile-core bindings) builds with target-lexicon 0.13;
+  # tss-esapi-sys (TPM, build only) is still on 0.12.
+  { crate = "target-lexicon:<0.13", reason = "via tss-esapi-sys" },
 
   # regorus 0.15 (vti-common's policy engine) is on jsonschema 0.60; the
   # workspace and trust-tasks-rs 0.41 are on 0.61. Drops when regorus moves.
@@ -402,17 +432,9 @@ skip = [
   { crate = "schemars_derive:<1", reason = "via schemars" },
   { crate = "serde_derive_internals:<0.30", reason = "via schemars_derive" },
 
-  # webauthn-rs 0.5 (the VTA's and VTC's passkeys): base64 0.21,
-  # x509-parser 0.16 and its asn1 / der stack, thiserror 1. Its 0.6 line is
-  # blocked (Cargo.toml has the detail); drops with it.
-  { crate = "asn1-rs:<0.7", reason = "via der-parser, oid-registry, x509-parser" },
-  { crate = "asn1-rs-derive:<0.6", reason = "via asn1-rs" },
-  { crate = "der-parser:<10", reason = "via webauthn-rs-core, x509-parser" },
-  { crate = "oid-registry:<0.8", reason = "via x509-parser" },
-  { crate = "x509-parser:<0.18", reason = "via webauthn-rs-core" },
-  { crate = "thiserror:<2", reason = "via asn1-rs, rustify, webauthn-rs-core, x509-parser" },
+  # thiserror 1 beside the workspace's 2, from the Vault client.
+  { crate = "thiserror:<2", reason = "via rustify" },
   { crate = "thiserror-impl:<2", reason = "via thiserror" },
-  { crate = "pastey:<0.2", reason = "via base64urlsafedata" },
 
   # The HTTP stack one minor behind in places: axum 0.8 brings
   # tokio-tungstenite / tungstenite 0.29 (the messaging SDK is on 0.30), and
@@ -421,7 +443,7 @@ skip = [
   { crate = "tokio-tungstenite:<0.30", reason = "via axum" },
   { crate = "tungstenite:<0.30", reason = "via tokio-tungstenite" },
   { crate = "tower-http:<0.7", reason = "via reqwest" },
-  { crate = "base64:<0.23", reason = "via base64urlsafedata, webauthn-rs-core, webauthn-rs-proto, axum, …" },
+  { crate = "base64:<0.23", reason = "via axum, …" },
 
   # Build-time only: proc-macro and bindgen dependencies (syn 1 and 2 beside 3,
   # darling, synstructure, convert_case, itertools, shlex). Nothing links into
@@ -444,6 +466,7 @@ skip = [
   { crate = "lock_api:<0.5", reason = "via dashmap, parking_lot, spin, spinning_top" },
   { crate = "redox_syscall:<0.9", reason = "via parking_lot_core" },
   { crate = "windows-sys:<0.61", reason = "via ring" },
+  { crate = "windows-link:<0.101", reason = "via chrono, jiff, parking_lot_core, windows-core, windows-sys, …; tokio 1.55 moved to 0.101 ahead of them" },
   { crate = "core-foundation:<0.10", reason = "via system-configuration" },
   { crate = "spin:<0.12", reason = "via flume, lazy_static, crc-fast" },
   { crate = "lru:<0.19", reason = "via ratatui-core" },
@@ -452,7 +475,6 @@ skip = [
   { crate = "num-bigint:<0.5", reason = "via ark-ec, ark-ff, ark-ff-macros, ark-serialize, …" },
   { crate = "ordered-float:<5", reason = "via serde-value" },
   { crate = "half:<2", reason = "via serde_cbor" },
-  { crate = "quick-xml:<0.42", reason = "via object_store" },
   { crate = "untrusted:<0.9", reason = "via aws-lc-rs" },
 
 ]

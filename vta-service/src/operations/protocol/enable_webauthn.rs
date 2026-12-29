@@ -13,10 +13,11 @@ use thiserror::Error;
 
 use crate::auth::AuthClaims;
 use crate::error::AppError;
+use crate::operations::config::{CONFIG_FILE_REFUSED_AFTER_PUBLISH, change_config};
 use crate::operations::did_webvh::UpdateDidWebvhError;
 use crate::operations::protocol::document::DocumentPatchError;
 use crate::operations::protocol::service_lifecycle::{
-    EnableMutationError, ServiceMutationError, WebauthnService, run_enable,
+    EnableMutationError, ServiceMutationError, WebauthnService, config_file_failure, run_enable,
 };
 use crate::operations::protocol::{OpContext, ServiceOpDeps};
 
@@ -123,15 +124,14 @@ pub async fn enable_webauthn(
         ctx,
         channel,
         || async {
-            let (contents, path) = {
-                let mut cfg = deps.config.write().await;
+            // Failing here leaves the document advertising WebAuthn and the
+            // config saying it is off; enabling again completes it.
+            change_config(deps.config, |cfg| {
                 cfg.services.webauthn = true;
-                let contents = cfg.to_runtime_toml().map_err(|e| e.to_string())?;
-                let path = cfg.config_path.clone();
-                (contents, path)
-            };
-            std::fs::write(&path, contents).map_err(|e| e.to_string())?;
-            Ok(())
+                Ok(())
+            })
+            .await
+            .map_err(|e| config_file_failure(&e, CONFIG_FILE_REFUSED_AFTER_PUBLISH))
         },
     )
     .await?;

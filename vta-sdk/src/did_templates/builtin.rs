@@ -33,6 +33,23 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "vtc-host-classical",
 ];
 
+/// Names of the built-in **key-role** templates (`schemaVersion` 3,
+/// CONVENTIONS §4), in alphabetical order: one each for a VTA, a VTC, a VTN and
+/// a persona. Kept apart from [`BUILTIN_NAMES`] because they render only
+/// through `vta/dids/create` — every flow that walks [`BUILTIN_NAMES`] renders
+/// a level-1 document — but [`load_embedded`] resolves both lists.
+pub const KEY_ROLE_BUILTIN_NAMES: &[&str] = &[
+    "persona-key-roles",
+    "vta-key-roles",
+    "vtc-key-roles",
+    "vtn-key-roles",
+];
+
+const PERSONA_KEY_ROLES: &str = include_str!("../../templates/persona-key-roles.json");
+const VTA_KEY_ROLES: &str = include_str!("../../templates/vta-key-roles.json");
+const VTC_KEY_ROLES: &str = include_str!("../../templates/vtc-key-roles.json");
+const VTN_KEY_ROLES: &str = include_str!("../../templates/vtn-key-roles.json");
+
 const AI_AGENT: &str = include_str!("../../templates/ai-agent.json");
 const AI_AGENT_PEER: &str = include_str!("../../templates/ai-agent-peer.json");
 const DIDCOMM_MEDIATOR: &str = include_str!("../../templates/didcomm-mediator.json");
@@ -54,7 +71,7 @@ const DTG_WITNESS: &str = include_str!("../../templates/dtg-witness.json");
 const BALLOT_BOX: &str = include_str!("../../templates/ballot-box.json");
 
 /// Load a built-in template by name. Returns [`TemplateError::BuiltinNotFound`]
-/// for any name not in [`BUILTIN_NAMES`]. The legacy `webvh-*` / `did-hosting-*`
+/// for any name in neither [`BUILTIN_NAMES`] nor [`KEY_ROLE_BUILTIN_NAMES`]. The legacy `webvh-*` / `did-hosting-*`
 /// aliases were removed — operator configs must use the canonical `did-host-*`
 /// names.
 pub fn load_embedded(name: &str) -> Result<DidTemplate, TemplateError> {
@@ -79,6 +96,10 @@ pub fn load_embedded(name: &str) -> Result<DidTemplate, TemplateError> {
         "dtg-witness" => DTG_WITNESS,
         "ballot-box" => BALLOT_BOX,
         "vtc-host-classical" => return vtc_host_classical(),
+        "persona-key-roles" => PERSONA_KEY_ROLES,
+        "vta-key-roles" => VTA_KEY_ROLES,
+        "vtc-key-roles" => VTC_KEY_ROLES,
+        "vtn-key-roles" => VTN_KEY_ROLES,
         _ => return Err(TemplateError::BuiltinNotFound(name.to_string())),
     };
     let value: serde_json::Value = serde_json::from_str(raw)?;
@@ -283,6 +304,61 @@ mod tests {
             without_key_slot(&mut v, "no-such-slot"),
             Err(TemplateError::Invalid(_))
         ));
+    }
+
+    /// VTI-KEY-223: every built-in key-role template with an `attestation`
+    /// role binds an ML-DSA-44 key beside its Ed25519 one — ML-DSA-44 because
+    /// its Data Integrity cryptosuites are the ones defined, and VTI makes and
+    /// verifies `mldsa44-jcs-2024` itself. The Ed25519 key comes first: a node
+    /// signs with `keyRoles.attestation[0]` (`node_keys`). No other role gains
+    /// a post-quantum key: `messaging` is X25519 only and `update` is the
+    /// method's (did:webvh: Ed25519), CONVENTIONS §2.2.
+    #[test]
+    fn vti_key_223_key_role_templates_bind_ml_dsa_44_beside_ed25519_attestation() {
+        for name in [
+            "persona-key-roles",
+            "vta-key-roles",
+            "vtc-key-roles",
+            "vtn-key-roles",
+        ] {
+            let template = serde_json::to_value(load_embedded(name).unwrap()).unwrap();
+            let layouts = template["keyRoles"].as_array().unwrap();
+            for layout in layouts {
+                let role = layout["role"].as_str().unwrap();
+                let algorithms: Vec<&str> = layout["algorithms"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|a| a.as_str().unwrap())
+                    .collect();
+                let expected: &[&str] = match role {
+                    "attestation" => &["ed25519", "mldsa44"],
+                    "messaging" => &["x25519"],
+                    _ => &["ed25519"],
+                };
+                assert_eq!(algorithms, expected, "{name}: {role}");
+            }
+            let has_attestation = layouts.iter().any(|l| l["role"] == "attestation");
+            assert_eq!(has_attestation, name != "persona-key-roles", "{name}");
+        }
+    }
+
+    /// `vta/did-templates/*` caps a template's `description` at 1 024
+    /// characters (the `DidTemplateRecord` schema): a built-in over it makes
+    /// every `list` and `get` response that carries it non-conforming.
+    ///
+    /// Only the key-role built-ins for now: five level-1 built-ins
+    /// (`vtc-host`, `did-host-http-tsp`, `ballot-box`, `did-host-http-didcomm`,
+    /// `room`) are over it already, a separate fix.
+    #[test]
+    fn every_key_role_builtin_description_fits_the_schema() {
+        for name in KEY_ROLE_BUILTIN_NAMES {
+            let template = serde_json::to_value(load_embedded(name).unwrap()).unwrap();
+            let len = template["description"]
+                .as_str()
+                .map_or(0, |d| d.chars().count());
+            assert!(len <= 1024, "{name}: description is {len} characters");
+        }
     }
 
     #[test]

@@ -38,7 +38,6 @@ use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use argon2::Argon2;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
-use chrono::Utc;
 use tracing::{info, warn};
 
 use vta_keys::KeyOrigin;
@@ -351,12 +350,13 @@ pub fn validate_payload(payload: &BackupPayload) -> Result<(), AppError> {
                     dump.name
                 ))
             })?;
-            BASE64.decode(v).map_err(|e| {
+            let value = BASE64.decode(v).map_err(|e| {
                 AppError::Validation(format!(
                     "backup row value in '{}' is not base64: {e}",
                     dump.name
                 ))
             })?;
+            check_restored_acl_row(&dump.name, &key, &value)?;
             if vta_keyspaces::is_environment_bound(&dump.name, &key) {
                 return Err(AppError::Validation(format!(
                     "backup carries deployment-bound row '{}' in '{}'; a backup of this \
@@ -368,6 +368,37 @@ pub fn validate_payload(payload: &BackupPayload) -> Result<(), AppError> {
         }
     }
     Ok(())
+}
+
+/// A restored ACL entry is held to what every entry write is held to that the
+/// restore's raw write would otherwise skip: `context-secrets-release` only on
+/// an entry acting in exactly one context (VTI-CTX-031 item 1). A row that is
+/// not an entry this build reads is left to the restore as before, unless it
+/// names the capability.
+pub(crate) fn check_restored_acl_row(
+    keyspace: &str,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(), AppError> {
+    if keyspace != vta_keyspaces::ACL || !key.starts_with(b"acl:") {
+        return Ok(());
+    }
+    match serde_json::from_slice::<vti_common::acl::AclEntry>(value) {
+        Ok(entry) => vti_common::acl::validate_context_secrets_release_scope(&entry),
+        // Unreadable, yet it names the capability: its scope cannot be
+        // checked, so it is not restored.
+        Err(_)
+            if value.windows(23).any(|w| w == b"context-secrets-release")
+                || value.windows(25).any(|w| w == b"context-messaging-release") =>
+        {
+            Err(AppError::Validation(format!(
+                "backup row '{}' names a release capability but cannot be read as an \
+                 entry, so its scope cannot be checked (VTI-CTX-031, VTI-CTX-044)",
+                String::from_utf8_lossy(key)
+            )))
+        }
+        Err(_) => Ok(()),
+    }
 }
 
 /// Decrypt and validate a backup, returning a preview without modifying state.
@@ -447,6 +478,25 @@ fn decode_jwt_key(b64: &str) -> Result<[u8; 32], AppError> {
         })
 }
 
+/// Who committed a restore, as the restore record names them: a DID
+/// (`vta/restore/status` requires one).
+///
+/// An administrator's claim already is one. The offline operator's is not —
+/// `unsafe_local_cli_super_admin` stands for the process that holds this
+/// VTA's keystore and seed, which is trusted to act as the VTA itself — so a
+/// restore it commits is recorded as committed by the VTA: the identity it ran
+/// as, or the backup's when it had none yet.
+fn staged_by(auth_did: &str, running_did: Option<&str>, payload: &BackupPayload) -> String {
+    if auth_did.starts_with("did:") {
+        return auth_did.to_string();
+    }
+    running_did
+        .filter(|d| d.starts_with("did:"))
+        .or(payload.config.vta_did.as_deref())
+        .unwrap_or(auth_did)
+        .to_string()
+}
+
 /// What a caller needs to stage a restore.
 pub struct StageRequest<'a> {
     pub target: &'a BackupTarget<'a>,
@@ -459,6 +509,10 @@ pub struct StageRequest<'a> {
     /// Disaster recovery onto a freshly set-up VTA (which has minted a DID of
     /// its own) is the case that needs it.
     pub replace_identity: bool,
+    /// The import is a move: the source is retired, so its hosted-DID
+    /// registrations stay attached. Implies `replace_identity`. The caller
+    /// guarantees the source no longer runs; this agent cannot see it.
+    pub move_identity: bool,
 }
 
 /// Commit an import: stage the restore, have the target adopt the restored
@@ -480,7 +534,7 @@ pub async fn stage_import(
     check_vta_did_compatibility(
         running_did.as_deref(),
         payload.config.vta_did.as_deref(),
-        req.replace_identity,
+        req.replace_identity || req.move_identity,
     )?;
     let cross_identity = matches!(
         (running_did.as_deref(), payload.config.vta_did.as_deref()),
@@ -507,10 +561,11 @@ pub async fn stage_import(
     let restore_id = uuid::Uuid::new_v4().to_string();
     let meta = StageMeta {
         restore_id: restore_id.clone(),
-        staged_at: Utc::now(),
-        staged_by: req.auth.did.clone(),
+        staged_at: affinidi_time::now(),
+        staged_by: staged_by(&req.auth.did, running_did.as_deref(), &payload),
         target_environment: req.target.environment,
         cross_identity,
+        moved: req.move_identity,
         tee_secrets_sha256: prepared
             .tee_secrets_row
             .as_deref()
@@ -540,6 +595,7 @@ pub async fn stage_import(
         source_did = result.source_did.as_deref().unwrap_or("unknown"),
         target_environment = %req.target.environment,
         cross_identity,
+        moved = req.move_identity,
         "backup import committed — the VTA reboots to apply it"
     );
     Ok(result)
@@ -618,6 +674,21 @@ pub(crate) async fn write_legacy_payload(
     let audit_ks = ks.audit;
     let imported_ks = ks.imported;
 
+    // Every full-form ACL entry is checked before anything is written, as the
+    // v2 restore checks its rows (`check_restored_acl_row`, VTI-CTX-031). The
+    // lossy pre-P0.5 form carries no capabilities, so it cannot hold one.
+    for entry in &payload.acl_entries_full {
+        let did = entry
+            .get("did")
+            .and_then(|d| d.as_str())
+            .unwrap_or_default();
+        check_restored_acl_row(
+            vta_keyspaces::ACL,
+            format!("acl:{did}").as_bytes(),
+            &serde_json::to_vec(entry)?,
+        )?;
+    }
+
     set_active_seed_id(keys_ks, payload.active_seed_id)
         .await
         .map_err(|e| AppError::Internal(format!("set active seed id: {e}")))?;
@@ -689,7 +760,9 @@ pub(crate) async fn write_legacy_payload(
                 .and_then(|d| d.as_str())
                 .ok_or_else(|| AppError::Internal("backup ACL entry has no `did` field".into()))?;
             let bytes = serde_json::to_vec(entry)?;
-            acl_ks.insert_raw(format!("acl:{did}"), bytes).await?;
+            let key = format!("acl:{did}");
+            check_restored_acl_row(vta_keyspaces::ACL, key.as_bytes(), &bytes)?;
+            acl_ks.insert_raw(key, bytes).await?;
         }
     } else if !payload.acl_entries.is_empty() {
         warn!(
@@ -831,7 +904,7 @@ fn encrypt_payload(
     let mut envelope = BackupEnvelope {
         version: 2,
         format: BACKUP_FORMAT_V2.into(),
-        created_at: Utc::now(),
+        created_at: affinidi_time::now(),
         source_did: config.vta_did.clone(),
         source_version: env!("CARGO_PKG_VERSION").into(),
         kdf: KdfParams {
@@ -982,6 +1055,25 @@ pub fn decrypt_backup(
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    /// A restore is recorded as committed by a DID: the administrator's own,
+    /// or — for the offline operator, which acts as the VTA — the VTA's, or
+    /// the backup's when the VTA had none yet.
+    #[test]
+    fn the_restore_record_names_a_did_for_whoever_staged_it() {
+        let mut payload = v2_payload();
+        payload.config.vta_did = Some("did:example:backup".into());
+        assert_eq!(
+            staged_by("did:key:z6MkAdmin", Some("did:example:running"), &payload),
+            "did:key:z6MkAdmin"
+        );
+        assert_eq!(
+            staged_by("cli:setup", Some("did:example:running"), &payload),
+            "did:example:running"
+        );
+        assert_eq!(staged_by("cli:setup", None, &payload), "did:example:backup");
+    }
+
     use super::*;
     use crate::test_support::{
         TestSeedStore, open_test_store, super_admin_claims, test_app_config,
@@ -1023,7 +1115,6 @@ pub(crate) mod tests {
     fn plain_target(ts: &crate::test_support::TestStore) -> BackupTarget<'_> {
         BackupTarget {
             store: &ts.store,
-            storage_key: None,
             environment: BackupEnvironment::Plain,
         }
     }
@@ -1198,7 +1289,7 @@ pub(crate) mod tests {
         BackupEnvelope {
             version: 1,
             format: BACKUP_FORMAT_V1.into(),
-            created_at: Utc::now(),
+            created_at: affinidi_time::now(),
             source_did: payload.config.vta_did.clone(),
             source_version: "0.0.0".into(),
             kdf: KdfParams {
@@ -1470,8 +1561,10 @@ pub(crate) mod tests {
 
     pub(crate) fn mk_key_record(key_id: &str, derivation_path: &str) -> vta_sdk::keys::KeyRecord {
         use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
-        let now = Utc::now();
+        let now = affinidi_time::now();
         KeyRecord {
+            owner: None,
+            owner_handle: None,
             key_id: key_id.into(),
             derivation_path: derivation_path.into(),
             key_type: KeyType::Ed25519,
@@ -1482,6 +1575,7 @@ pub(crate) mod tests {
             seed_id: None,
             exportable: None,
             origin: KeyOrigin::Derived,
+            purpose: None,
             created_at: now,
             updated_at: now,
         }

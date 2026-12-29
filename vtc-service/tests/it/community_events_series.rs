@@ -6,9 +6,10 @@
 //! per occurrence, and "this and following" carrying registrations into the continuation.
 
 use axum::http::StatusCode;
-use chrono::{Duration, NaiveDateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_service::acl::VtcRole;
+use vtc_service::clock;
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
 
@@ -34,7 +35,7 @@ const PUBLISH_ERR_ANONYMITY_UNAVAILABLE: &str =
     e::publish::v0_4::error_codes::ANONYMITY_UNAVAILABLE.code;
 const PUBLISH_ERR_ANONYMITY_SET_TOO_SMALL: &str =
     e::publish::v0_4::error_codes::ANONYMITY_SET_TOO_SMALL.code;
-const SHOW_ERR_RANGE_INVALID: &str = e::show::v0_4::error_codes::RANGE_INVALID.code;
+const SHOW_ERR_RANGE_INVALID: &str = e::show::v0_5::error_codes::RANGE_INVALID.code;
 const REGISTER_ERR_ANONYMOUS_EVENT: &str =
     e::registrations::register::v0_3::error_codes::ANONYMOUS_EVENT.code;
 const REGISTER_ERR_OCCURRENCE_REQUIRED: &str =
@@ -49,7 +50,7 @@ const WITHDRAW_ERR_OCCURRENCE_REQUIRED: &str =
 const WITHDRAW_ERR_OCCURRENCE_UNKNOWN: &str =
     e::registrations::withdraw::v0_3::error_codes::OCCURRENCE_UNKNOWN.code;
 const REG_LIST_ERR_OCCURRENCE_UNKNOWN: &str =
-    e::registrations::list::v0_3::error_codes::OCCURRENCE_UNKNOWN.code;
+    e::registrations::list::v0_4::error_codes::OCCURRENCE_UNKNOWN.code;
 const CHALLENGE_ERR_OCCURRENCE_REQUIRED: &str =
     e::checkin::challenge::v0_2::error_codes::OCCURRENCE_REQUIRED.code;
 const CHALLENGE_ERR_OCCURRENCE_UNKNOWN: &str =
@@ -95,10 +96,10 @@ const NOWHERE: &str = "1999-01-01T00:00:00";
 
 fn uri(task: &str) -> String {
     let v = match task {
-        "create" | "update" | "show" | "list" | "publish" | "cancel" => "0.4",
+        "show" | "list" => "0.5",
+        "create" | "update" | "publish" | "cancel" | "registrations/list" => "0.4",
         "registrations/register"
         | "registrations/withdraw"
-        | "registrations/list"
         | "registrations/decide"
         | "registrations/remove"
         | "mine/list" => "0.3",
@@ -151,15 +152,13 @@ async fn member(tv: &TestVtc) -> Party {
 }
 
 /// 18:00 UTC on the day `days` from today, as a local date-time.
-fn local_on(days: i64) -> NaiveDateTime {
-    (Utc::now() + Duration::days(days))
-        .date_naive()
-        .and_hms_opt(18, 0, 0)
-        .unwrap()
+fn local_on(days: i64) -> SystemTime {
+    clock::start_of_day(clock::utc_day(clock::shift_days(SystemTime::now(), days)))
+        + clock::hours(18)
 }
 
-fn text(t: NaiveDateTime) -> String {
-    t.format("%Y-%m-%dT%H:%M:%S").to_string()
+fn text(t: SystemTime) -> String {
+    clock::local_secs(t)
 }
 
 /// A weekly series of `count` from `days` from today, two hours long, in UTC.
@@ -174,7 +173,7 @@ fn weekly(days: i64, count: u32, scope: &str) -> Value {
 
 /// The `k`-th occurrence's name in a weekly series from `days` from today.
 fn nth(days: i64, k: i64) -> String {
-    text(local_on(days) + Duration::weeks(k))
+    text(local_on(days) + 7 * clock::days(k))
 }
 
 async fn create(tv: &TestVtc, who: &Party, body: Value) -> String {
@@ -217,8 +216,8 @@ async fn vti_evt_190_a_series_expands_on_read_within_a_bounded_window() {
     assert_eq!(doc["payload"]["details"]["member"], "recurrence", "{doc}");
 
     let id = published(&tv, &chair, weekly(3, 4, "series")).await;
-    let from = Utc::now().to_rfc3339();
-    let to = (Utc::now() + Duration::days(60)).to_rfc3339();
+    let from = clock::rfc3339_offset(SystemTime::now());
+    let to = clock::rfc3339_offset(SystemTime::now() + clock::days(60));
     let (status, doc) = call(
         &tv,
         &chair,
@@ -252,7 +251,7 @@ async fn vti_evt_190_a_series_expands_on_read_within_a_bounded_window() {
     for range in [
         json!({ "eventId": id, "from": from }),
         json!({ "eventId": id, "from": to, "to": from }),
-        json!({ "eventId": id, "from": from, "to": (Utc::now() + Duration::days(401)).to_rfc3339() }),
+        json!({ "eventId": id, "from": from, "to": clock::rfc3339_offset(SystemTime::now() + clock::days(401)) }),
     ] {
         let (_, doc) = call(&tv, &chair, &uri("show"), range).await;
         assert_eq!(tt_error_code(&doc), SHOW_ERR_RANGE_INVALID, "{doc}");
@@ -621,20 +620,18 @@ async fn vti_evt_195_check_in_is_per_occurrence() {
     let chair = admin(&tv).await;
     let alice = member(&tv).await;
     // Running now: started an hour ago today, daily.
-    let start = Utc::now() - Duration::hours(1);
+    let start = SystemTime::now() - clock::hours(1);
     let body = json!({
         "title": "Daily stand-up",
-        "when": { "start": start.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "Etc/UTC", "duration": "PT2H" },
+        "when": { "start": clock::local_secs(start), "timeZone": "Etc/UTC", "duration": "PT2H" },
         "recurrence": { "recurrenceRules": [{ "frequency": "daily", "count": 5 }] },
         "registrationScope": "occurrence",
         // Registrations stay open past the running occurrence's start (VTI-EVT-038).
-        "registration": { "mode": "open", "closesAt": (Utc::now() + Duration::days(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true) },
+        "registration": { "mode": "open", "closesAt": clock::secs(SystemTime::now() + clock::days(3)) },
     });
     let id = published(&tv, &chair, body).await;
-    let first = start.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let third = (start + Duration::days(2))
-        .format("%Y-%m-%dT%H:%M:%S")
-        .to_string();
+    let first = clock::local_secs(start);
+    let third = clock::local_secs(start + clock::days(2)).to_string();
 
     let (_, doc) = call(
         &tv,
@@ -900,6 +897,192 @@ async fn vti_evt_197_this_and_following_carries_registrations() {
     )
     .await;
     assert_eq!(tt_error_code(&doc), SPLIT_ERR_EVENTS_OFF, "{doc}");
+}
+
+/// R2.1, VTI-EVT-197: a slot recorded for an owed ticket has one owner. Splitting a series
+/// copies a whole-series registration into the continuation without it, so the two never
+/// issue into one slot (and a revocation of either never revokes the other's ticket).
+#[tokio::test]
+async fn a_split_never_shares_a_recorded_ticket_slot() {
+    let tv = community().await;
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let id = published(&tv, &chair, weekly(-14, 6, "series")).await;
+    let (status, doc) = call(
+        &tv,
+        &alice,
+        &uri("registrations/register"),
+        json!({ "eventId": id, "status": "going" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let ks = &tv.state.events_ks;
+    let mut reg = vtc_service::community_events::registrations_of(ks, &id)
+        .await
+        .unwrap()
+        .remove(0);
+    reg.ticket_slot = Some(77);
+    vtc_service::community_events::put_registration(ks, &reg)
+        .await
+        .unwrap();
+
+    let (status, doc) = call(
+        &tv,
+        &chair,
+        &uri("series/split"),
+        json!({ "eventId": id, "from": nth(-14, 3) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let next_id = payload(&doc)["continuation"]["eventId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let original = vtc_service::community_events::registrations_of(ks, &id)
+        .await
+        .unwrap();
+    let copied = vtc_service::community_events::registrations_of(ks, &next_id)
+        .await
+        .unwrap();
+    assert_eq!(original[0].ticket_slot, Some(77), "the original keeps it");
+    assert_eq!(copied.len(), 1);
+    assert_eq!(copied[0].ticket_slot, None, "the copy does not share it");
+}
+
+/// R2.1: a registration moved by a split (registered for one occurrence) never takes its
+/// recorded ticket slot along: the original gives it up as no longer owed — its bit set, since
+/// the VTA may have signed a ticket naming it — and the moved one is issued in a slot of its own.
+#[tokio::test]
+async fn a_split_moving_a_registration_gives_up_its_recorded_slot() {
+    let tv = community().await;
+    vtc_service::status_list::ensure_initial(
+        &tv.state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+        "https://vtc.example.com/v1/status-lists/revocation".to_string(),
+    )
+    .await
+    .unwrap();
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let id = published(&tv, &chair, weekly(-14, 6, "occurrence")).await;
+    let (status, doc) = call(
+        &tv,
+        &alice,
+        &uri("registrations/register"),
+        json!({ "eventId": id, "occurrence": nth(-14, 4), "status": "going" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let ks = &tv.state.events_ks;
+    let mut reg = vtc_service::community_events::registrations_of(ks, &id)
+        .await
+        .unwrap()
+        .remove(0);
+    reg.ticket_slot = Some(77);
+    vtc_service::community_events::put_registration(ks, &reg)
+        .await
+        .unwrap();
+
+    let (status, doc) = call(
+        &tv,
+        &chair,
+        &uri("series/split"),
+        json!({ "eventId": id, "from": nth(-14, 3) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let next_id = payload(&doc)["continuation"]["eventId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        vtc_service::community_events::registrations_of(ks, &id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "moved"
+    );
+    let moved = vtc_service::community_events::registrations_of(ks, &next_id)
+        .await
+        .unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].ticket_slot, None, "the slot does not move with it");
+    let list = vtc_service::status_list::get_state(
+        &tv.state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(list.is_set(77), "given up: its bit is set");
+}
+
+/// Invariant 2, VTI-EVT-172: a split moving a registration that holds a live ticket revokes
+/// that ticket before the original goes, so it never verifies beside the copy's.
+#[tokio::test]
+async fn a_split_moving_a_registration_revokes_its_live_ticket() {
+    let tv = community().await;
+    vtc_service::status_list::ensure_initial(
+        &tv.state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+        "https://vtc.example.com/v1/status-lists/revocation".to_string(),
+    )
+    .await
+    .unwrap();
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let id = published(&tv, &chair, weekly(-14, 6, "occurrence")).await;
+    let (status, doc) = call(
+        &tv,
+        &alice,
+        &uri("registrations/register"),
+        json!({ "eventId": id, "occurrence": nth(-14, 4), "status": "going" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let ks = &tv.state.events_ks;
+    let mut reg = vtc_service::community_events::registrations_of(ks, &id)
+        .await
+        .unwrap()
+        .remove(0);
+    reg.ticket = Some(vtc_service::community_events::Ticket {
+        credential: json!({}),
+        valid_until: SystemTime::now(),
+        status_list_index: 88,
+        revoked: false,
+    });
+    vtc_service::community_events::put_registration(ks, &reg)
+        .await
+        .unwrap();
+
+    let (status, doc) = call(
+        &tv,
+        &chair,
+        &uri("series/split"),
+        json!({ "eventId": id, "from": nth(-14, 3) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let next_id = payload(&doc)["continuation"]["eventId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let moved = vtc_service::community_events::registrations_of(ks, &next_id)
+        .await
+        .unwrap();
+    assert_eq!(moved.len(), 1);
+    assert!(moved[0].ticket.is_none(), "the copy is issued its own");
+    let list = vtc_service::status_list::get_state(
+        &tv.state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        list.is_set(88),
+        "the moved registration's ticket is revoked"
+    );
 }
 
 // ─── anonymous registration (experimental) ───────────────────────────────

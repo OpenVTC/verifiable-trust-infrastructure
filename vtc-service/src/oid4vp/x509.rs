@@ -337,7 +337,9 @@ pub fn issue_for_test_with(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::clock;
     use crate::oid4vp::VerifierKind;
+    use std::time::SystemTime;
 
     /// An EUDI identity with no certificate yet.
     pub(crate) fn eudi_record(seed: u8) -> VerifierIdentityRecord {
@@ -379,7 +381,7 @@ pub(crate) mod tests {
     fn an_issued_chain_is_accepted_without_its_root() {
         let record = eudi_record(0x41);
         let (leaf, ca) = issue_for_test(&record, 0x51);
-        let now = chrono::Utc::now().timestamp();
+        let now = clock::unix_secs(SystemTime::now());
         let checked = check_chain(&record, format!("{leaf}{ca}").as_bytes(), now).unwrap();
         assert!(checked.dropped_root);
         assert_eq!(checked.x5c.len(), 1, "the trust anchor stays out of x5c");
@@ -399,7 +401,7 @@ pub(crate) mod tests {
     fn a_chain_for_another_key_or_out_of_order_is_refused() {
         let record = eudi_record(0x41);
         let (leaf, ca) = issue_for_test(&record, 0x51);
-        let now = chrono::Utc::now().timestamp();
+        let now = clock::unix_secs(SystemTime::now());
 
         let other = eudi_record(0x42);
         let err = check_chain(&other, leaf.as_bytes(), now).unwrap_err();

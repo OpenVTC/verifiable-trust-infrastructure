@@ -314,9 +314,10 @@ pub(crate) async fn publish(
         // No key is minted: only the designation changes.
         acl_ks: None,
         audit: deps.audit,
-        seed_store: deps.seed_store,
+        key_engine: deps.key_engine,
         config: &config,
         did_resolver: deps.did_resolver,
+        identity_secrets: None,
         // An update renders no template.
         did_templates_ks: None,
     };

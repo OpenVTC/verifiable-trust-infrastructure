@@ -97,10 +97,11 @@ async fn import(
     let created = import_key(
         &state.keys_ks,
         &state.imported_ks,
-        &state.seed_store,
+        &state.key_engine,
         &state.audit_sink,
         auth,
         ImportKeyParams {
+            owner_handle: None,
             key_type,
             private_key_bytes: secret,
             label: Some(label.to_string()),
@@ -147,7 +148,7 @@ async fn an_opaque_payload_is_signed_under_its_domain_tag_by_both_key_types() {
         &s.internal_ks,
         &s.contexts_ks,
         &s.acl_ks,
-        &s.seed_store,
+        &s.key_engine,
         &s.audit_sink,
         &f.auth,
         &f.ed25519_key,
@@ -164,7 +165,7 @@ async fn an_opaque_payload_is_signed_under_its_domain_tag_by_both_key_types() {
         &s.internal_ks,
         &s.contexts_ks,
         &s.acl_ks,
-        &s.seed_store,
+        &s.key_engine,
         &s.audit_sink,
         &f.auth,
         &f.p256_key,
@@ -193,7 +194,7 @@ async fn a_protocol_defined_payload_is_signed_exactly_as_presented() {
         &s.internal_ks,
         &s.contexts_ks,
         &s.acl_ks,
-        &s.seed_store,
+        &s.key_engine,
         &s.audit_sink,
         &f.auth,
         &f.ed25519_key,
@@ -221,12 +222,13 @@ async fn a_jws_is_the_rfc_8785_signing_input_with_the_keys_own_signature() {
         &s.internal_ks,
         &s.contexts_ks,
         &s.acl_ks,
-        &s.seed_store,
+        &s.key_engine,
         &s.audit_sink,
         &f.auth,
         &f.ed25519_key,
         &header,
         JwsPayload::Json(&payload),
+        crate::operations::keys::KeysVocabulary::Shared0_3,
         CHANNEL,
     )
     .await
@@ -238,12 +240,13 @@ async fn a_jws_is_the_rfc_8785_signing_input_with_the_keys_own_signature() {
         &s.internal_ks,
         &s.contexts_ks,
         &s.acl_ks,
-        &s.seed_store,
+        &s.key_engine,
         &s.audit_sink,
         &f.auth,
         &f.p256_key,
         &header,
         JwsPayload::Json(&payload),
+        crate::operations::keys::KeysVocabulary::Shared0_3,
         CHANNEL,
     )
     .await
@@ -276,12 +279,13 @@ async fn a_base64url_jws_payload_is_signed_as_given() {
         &s.internal_ks,
         &s.contexts_ks,
         &s.acl_ks,
-        &s.seed_store,
+        &s.key_engine,
         &s.audit_sink,
         &f.auth,
         &f.ed25519_key,
         &header,
         JwsPayload::Base64Url(&given),
+        crate::operations::keys::KeysVocabulary::Shared0_3,
         CHANNEL,
     )
     .await
@@ -307,7 +311,7 @@ async fn a_document_proof_is_the_eddsa_jcs_2022_signature_over_its_hash_data() {
         "issuer": signer,
         "credentialSubject": { "id": "did:example:subject" }
     });
-    let created = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let created = crate::clock::rfc3339_secs(crate::clock::now());
 
     let signed = sign_document(
         &s.keys_ks,
@@ -315,7 +319,7 @@ async fn a_document_proof_is_the_eddsa_jcs_2022_signature_over_its_hash_data() {
         &s.internal_ks,
         &s.contexts_ks,
         &s.acl_ks,
-        &s.seed_store,
+        &s.key_engine,
         &s.audit_sink,
         PersonaStores::from_state(s),
         None,
@@ -326,6 +330,9 @@ async fn a_document_proof_is_the_eddsa_jcs_2022_signature_over_its_hash_data() {
         Some(&created),
         Some("a-challenge"),
         Some("example.com"),
+        crate::operations::keys::KeysVocabulary::Shared0_3,
+        vta_signing::di::DocumentSuites::Through0_3,
+        crate::operations::keys::SIGNER_DID_MAX_CHARS_THROUGH_0_4,
         CHANNEL,
     )
     .await
@@ -362,7 +369,7 @@ async fn an_sshsig_signature_covers_the_rfc_4251_framed_statement() {
         &s.internal_ks,
         &s.contexts_ks,
         &s.acl_ks,
-        &s.seed_store,
+        &s.key_engine,
         &s.audit_sink,
         &f.auth,
         &f.ed25519_key,

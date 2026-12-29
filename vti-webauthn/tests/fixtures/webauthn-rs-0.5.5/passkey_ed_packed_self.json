@@ -1,0 +1,31 @@
+{
+  "cred": {
+    "attestation": {
+      "data": "Self_",
+      "metadata": "None"
+    },
+    "attestation_format": "packed",
+    "backup_eligible": false,
+    "backup_state": false,
+    "counter": 0,
+    "cred": {
+      "key": {
+        "EC_OKP": {
+          "curve": "ED25519",
+          "x": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg"
+        }
+      },
+      "type_": "EDDSA"
+    },
+    "cred_id": "4eHh4eHh4eHh4eHh4eHh4Q",
+    "extensions": {
+      "appid": "NotRequested",
+      "cred_props": "Ignored",
+      "cred_protect": "Ignored",
+      "hmac_create_secret": "NotRequested"
+    },
+    "registration_policy": "required",
+    "transports": null,
+    "user_verified": true
+  }
+}

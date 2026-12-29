@@ -98,6 +98,23 @@ pub fn allow_private_did_hosts() -> bool {
     }
 }
 
+/// The longest DID, in bytes, a resolver this helper builds will resolve: the
+/// Trust Task suite's bound on a DID URL
+/// ([`crate::identifier::MAX_DID_URL_LEN`]; a DID itself is bounded at
+/// [`crate::identifier::MAX_DID_LEN`], trust-tasks-tf #1648).
+///
+/// The cache SDK's own default is 1,000 bytes. Since 0.11.4 it leaves one
+/// ML-DSA key and one ML-KEM / X-Wing key of a `did:peer:2` uncounted, so a
+/// single-key post-quantum `did:key` resolves on it. The bound here is still
+/// needed for the rest: the `pnm` post-quantum client `did:peer:2`, which has
+/// a key-encapsulation key for DIDComm and another for TSP, a verification
+/// method URL, a `did:webvh` / `did:scid` with long path
+/// segments, a `did:peer:2` naming a `did:peer` mediator in its services, or
+/// any DID with more than one post-quantum key of a kind. Every DID or DID URL
+/// a workspace resolver is handed must fit the suite's bound, so the
+/// resolver's bound is that one.
+pub const MAX_RESOLVABLE_DID_BYTES: usize = crate::identifier::MAX_DID_URL_LEN;
+
 /// The [`HostPolicy`] every resolver this helper builds is configured with.
 ///
 /// [`HostPolicy::PublicOnly`] — the secure default — unless
@@ -119,7 +136,9 @@ pub fn webvh_host_policy() -> HostPolicy {
 /// failed dispatch falls back to resolving locally, so the policy is not
 /// redundant just because a sidecar is configured.
 pub fn build_did_cache_config(url: Option<&str>) -> DIDCacheConfig {
-    let mut builder = DIDCacheConfigBuilder::default().with_host_policy(webvh_host_policy());
+    let mut builder = DIDCacheConfigBuilder::default()
+        .with_host_policy(webvh_host_policy())
+        .with_max_did_size_in_bytes(MAX_RESOLVABLE_DID_BYTES);
     if let Some(u) = url {
         builder = builder.with_network_mode(u);
     }
@@ -140,6 +159,7 @@ pub fn build_verifier_did_cache_config(
 ) -> DIDCacheConfig {
     let mut builder = DIDCacheConfigBuilder::default()
         .with_host_policy(webvh_host_policy())
+        .with_max_did_size_in_bytes(MAX_RESOLVABLE_DID_BYTES)
         .with_cache_ttl(cache_ttl_secs)
         .with_cache_capacity(cache_capacity);
     if let Some(u) = url {
@@ -470,5 +490,29 @@ mod tests {
         // No env var and no `set_allow_private_endpoints` call in this test
         // binary's default state.
         assert_eq!(webvh_host_policy(), HostPolicy::PublicOnly);
+    }
+
+    /// An ML-DSA-87 `did:key` (3,552 characters) resolves through the
+    /// workspace's resolver config, and a verification method URL under it
+    /// fits the bound too. The cache SDK's own 1,000-byte default refused it
+    /// before parsing (trust-tasks-tf #1541).
+    #[tokio::test]
+    async fn a_post_quantum_did_key_resolves_through_the_workspace_config() {
+        use vta_signing::Signer as _;
+        let did =
+            vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[5; 32])
+                .expect("ML-DSA-87 key")
+                .public_key()
+                .to_did_key();
+        assert!(did.len() > 3_400, "an ML-DSA-87 did:key: {}", did.len());
+        let vm = vta_signing::did_key_vm(&did).expect("a did:key");
+        assert!(vm.ends_with("#vm"), "{vm}");
+        assert!(vm.len() <= MAX_RESOLVABLE_DID_BYTES);
+
+        let resolver = DIDCacheClient::new(build_did_cache_config(None))
+            .await
+            .expect("resolver");
+        let resolved = resolver.resolve(&did).await.expect("resolves");
+        assert_eq!(resolved.doc.id.as_str(), did);
     }
 }

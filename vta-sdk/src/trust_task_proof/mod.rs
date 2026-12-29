@@ -27,6 +27,8 @@
 //! returns the proven signer precisely so the caller can make that comparison
 //! itself. A proof by somebody else's key verifies perfectly well.
 
+#[cfg(test)]
+mod mldsa_vectors_tests;
 pub mod proof_set;
 pub mod purpose;
 pub mod verify;
@@ -38,7 +40,9 @@ pub use proof_set::{
     verify_one, verify_proof_set,
 };
 pub use purpose::{
-    ATTESTATION_SLUGS, ProofPurpose, PurposeBound, PurposeVmResolver, purpose_for_document_type,
+    ASSERTION_METHOD_VERSIONS, ATTESTATION_SLUGS, AUTHENTICATION_APPROVAL_VERSIONS, ProofPurpose,
+    PurposeBound, PurposeVmResolver, UnclassifiedVersion, is_approval_document_type,
+    purpose_for_document_type, required_proof_purpose,
 };
 pub use verify::{
     APPROVAL_PROOF_PURPOSE, DiProofError, verify_approval_proof, verify_approval_proof_value,

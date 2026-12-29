@@ -25,7 +25,6 @@
 
 use std::path::PathBuf;
 
-use chrono::Duration;
 use vta_sdk::provision_integration::{
     BootstrapAsk, BootstrapRequest, DidTemplateRef, TemplateBootstrapAsk,
 };
@@ -149,7 +148,7 @@ async fn make_bootstrap_request() -> Result<String, Box<dyn std::error::Error>> 
         &holder_seed,
         &holder_did,
         bundle_id,
-        Duration::hours(1),
+        std::time::Duration::from_secs(3_600),
         Some("fuzz-seed-mediator".to_string()),
         ask,
     )

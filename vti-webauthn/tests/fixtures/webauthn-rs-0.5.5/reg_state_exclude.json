@@ -1,0 +1,22 @@
+{
+  "rs": {
+    "allow_synchronised_authenticators": true,
+    "authenticator_attachment": null,
+    "challenge": "yG0pnbCtbutbPC6nGjtDCjjk5nbwckO3d-1IMWsZlMs",
+    "credential_algorithms": [
+      "ES256",
+      "RS256"
+    ],
+    "exclude_credentials": [
+      "4eHh4eHh4eHh4eHh4eHh4Q"
+    ],
+    "extensions": {
+      "credProps": true,
+      "credentialProtectionPolicy": "userVerificationRequired",
+      "enforceCredentialProtectionPolicy": false,
+      "uvm": true
+    },
+    "policy": "required",
+    "require_resident_key": false
+  }
+}

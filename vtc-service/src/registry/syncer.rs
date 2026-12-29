@@ -287,7 +287,7 @@ impl MembershipSyncer {
         }
 
         let jobs = list_sync_jobs(&self.sync_queue_ks).await?;
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
         for job in jobs.into_iter().filter(|j| j.is_dispatchable(now)) {
             self.dispatch_one(job).await;
         }
@@ -452,7 +452,7 @@ impl MembershipSyncer {
                 } else {
                     // Permanent — flip to Failed immediately.
                     job.attempts += 1;
-                    job.last_attempted_at = Some(chrono::Utc::now());
+                    job.last_attempted_at = Some(vti_rooms::clock::now());
                     job.last_error = Some(format!("{e}"));
                     job.state = SyncJobState::Failed;
                     if let Err(s) = store_sync_job(&self.sync_queue_ks, &job).await {
@@ -820,9 +820,9 @@ mod tests {
             purpose: PolicyPurpose::Registry,
             rego_source: src.into(),
             sha256: sha,
-            activated_at: Some(chrono::Utc::now()),
+            activated_at: Some(std::time::SystemTime::now()),
             author_did: "did:key:test".into(),
-            created_at: chrono::Utc::now(),
+            created_at: std::time::SystemTime::now(),
             version: 1,
             name: None,
             description: None,
@@ -930,9 +930,9 @@ default publish_on_join := false
             purpose: PolicyPurpose::Registry,
             rego_source: src.into(),
             sha256: sha,
-            activated_at: Some(chrono::Utc::now()),
+            activated_at: Some(std::time::SystemTime::now()),
             author_did: "did:key:test".into(),
-            created_at: chrono::Utc::now(),
+            created_at: std::time::SystemTime::now(),
             version: 1,
             name: None,
             description: None,
@@ -996,9 +996,9 @@ default publish_on_join := false
                 purpose: PolicyPurpose::Registry,
                 rego_source: src.into(),
                 sha256: sha,
-                activated_at: Some(chrono::Utc::now()),
+                activated_at: Some(std::time::SystemTime::now()),
                 author_did: "did:key:test".into(),
-                created_at: chrono::Utc::now(),
+                created_at: std::time::SystemTime::now(),
                 version: 1,
                 name: None,
                 description: None,
@@ -1221,7 +1221,7 @@ default publish_on_join := false
         card.external_card = Some(crate::directory::model::ExternalCard {
             state: crate::directory::model::ExternalState::Published,
             card_digest: Some("zQmExample".into()),
-            published_at: Some(chrono::Utc::now()),
+            published_at: Some(std::time::SystemTime::now()),
         });
         directory
             .insert(crate::directory::cards::card_key(&card.entry_id), &card)

@@ -49,12 +49,17 @@ use super::helpers::{app_error_to_reject, parse_payload, reject_with_code, succe
 use super::room_group::{declared, now, outbound_identity, record, signing_context};
 
 /// `rooms/owner/group/create/0.1` — found a room's group, with the owner as its only leaf.
+///
+/// Also `rooms/owner/group/create/0.2` (trust-tasks-tf #1552): the same task with its DID members admitting 4,096
+/// characters, read and answered as its types at both versions — the spine holds the older
+/// version's request to its own bounds, and nothing answered is a DID the request did not
+/// name.
 pub(super) async fn handle_create(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec_create::v0_1::error_codes as codes;
+    use spec_create::v0_2::error_codes as codes;
     if let Err(r) = super::helpers::require_capability(
         state,
         auth,
@@ -66,11 +71,15 @@ pub(super) async fn handle_create(
     {
         return r;
     }
-    let req: spec_create::v0_1::Payload = match parse_payload(&doc) {
+    let req: spec_create::v0_2::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let room_id = req.room_id.as_str();
+    // The room list on the caller's entry, before the key is named or anything is stored.
+    if let Err(r) = super::room_owner::require_owner_room_scope(state, auth, &doc, room_id).await {
+        return r;
+    }
 
     // Item 1: control of the room's signing key, the gate issuing its credentials uses —
     // checked without signing anything, since founding produces no signature.
@@ -142,12 +151,17 @@ pub(super) async fn handle_create(
 /// `earlierRemovalRefused` `{member, code, listKept}` when settling discards it,
 /// `hostUnreachable` at `stage: revocation` when its list goes unanswered. `hostRefused`
 /// means only that the host declined this request's own advance (trust-tasks-tf #824).
+///
+/// Also `rooms/owner/group/add/0.4` (trust-tasks-tf #1552): the same task with its DID members admitting 4,096
+/// characters, read and answered as its types at both versions — the spine holds the older
+/// version's request to its own bounds, and nothing answered is a DID the request did not
+/// name.
 pub(super) async fn handle_add_v0_3(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec_add::v0_3::error_codes as codes;
+    use spec_add::v0_4::error_codes as codes;
     let advance = AdvanceCodes::settling(
         codes::NO_AUTHORITY,
         codes::EPOCH_CONFLICT,
@@ -166,13 +180,16 @@ pub(super) async fn handle_add_v0_3(
     {
         return r;
     }
-    let req: spec_add::v0_3::Payload = match parse_payload(&doc) {
+    let req: spec_add::v0_4::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let room_id = req.room_id.as_str().to_string();
     let host = req.host.as_str().to_string();
     let member = req.member.as_str().to_string();
+    if let Err(r) = super::room_owner::require_owner_room_scope(state, auth, &doc, &room_id).await {
+        return r;
+    }
 
     if let Err(r) = require_group(state, auth, &doc, &room_id, codes::NO_GROUP).await {
         return r;
@@ -349,12 +366,17 @@ pub(super) async fn handle_add_v0_3(
 /// [`handle_add_v0_3`] and [`handle_remove_v0_4`], on the same machinery. An earlier removal
 /// left pending is settled by `rooms/owner/group/remove/0.4` item 8 and reported as this
 /// task's own (item 6.1), as `rooms/owner/group/add/0.3` reports it (trust-tasks-tf #824).
+///
+/// Also `rooms/owner/group/renew/0.3` (trust-tasks-tf #1552): the same task with its DID members admitting 4,096
+/// characters, read and answered as its types at both versions — the spine holds the older
+/// version's request to its own bounds, and nothing answered is a DID the request did not
+/// name.
 pub(super) async fn handle_renew_v0_2(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec_renew::v0_2::error_codes as codes;
+    use spec_renew::v0_3::error_codes as codes;
     let advance = AdvanceCodes::settling(
         codes::NO_AUTHORITY,
         codes::EPOCH_CONFLICT,
@@ -373,12 +395,15 @@ pub(super) async fn handle_renew_v0_2(
     {
         return r;
     }
-    let req: spec_renew::v0_2::Payload = match parse_payload(&doc) {
+    let req: spec_renew::v0_3::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let room_id = req.room_id.as_str().to_string();
     let host = req.host.as_str().to_string();
+    if let Err(r) = super::room_owner::require_owner_room_scope(state, auth, &doc, &room_id).await {
+        return r;
+    }
 
     // Item 1: `noGroup` — an `open` room has none and renews with rooms/epoch/mint.
     if let Err(r) = require_group(state, auth, &doc, &room_id, codes::NO_GROUP).await {
@@ -470,7 +495,7 @@ pub(super) async fn handle_renew_v0_2(
 fn own_leaf(doc: &TrustTask<Value>, room_id: &str, member: &str) -> TrustTaskOutcome {
     reject_with_code(
         doc,
-        declared(spec_remove::v0_4::error_codes::OWN_LEAF),
+        declared(spec_remove::v0_5::error_codes::OWN_LEAF),
         format!(
             "`{member}` is this agent's own leaf in room `{room_id}`'s group; a key holder \
              does not remove itself — hand the room on with rooms/owner/transfer"
@@ -629,6 +654,46 @@ async fn founding_member(
     )))
 }
 
+/// Why a [`HostCall`] could not be made as the owner persona.
+#[derive(Debug)]
+pub(super) enum HostCallError {
+    /// The persona's DID document lists no key this agent holds under `authentication`, so
+    /// no request can be signed as it (VTI-KEY-081). Only a change to that document ends
+    /// it: retrying on a timer does not.
+    NoRequestKey(String),
+    /// Anything else — no `admin` grant stored for the persona yet, a read that failed.
+    Other(AppError),
+}
+
+impl From<AppError> for HostCallError {
+    fn from(e: AppError) -> Self {
+        Self::Other(e)
+    }
+}
+
+impl std::fmt::Display for HostCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoRequestKey(why) => f.write_str(why),
+            Self::Other(e) => e.fmt(f),
+        }
+    }
+}
+
+/// The key every request is signed with as `owner`: the one its document lists under
+/// `authentication` ([`crate::operations::room_act::authentication_key`]), its absence
+/// kept apart from a failed read.
+async fn request_key(
+    state: &AppState,
+    auth: &AuthClaims,
+    owner: &str,
+) -> Result<crate::operations::persona::PersonaKey, HostCallError> {
+    use crate::operations::room_act::{held_authentication_key, no_authentication_key};
+    held_authentication_key(state, auth, owner)
+        .await?
+        .ok_or_else(|| HostCallError::NoRequestKey(no_authentication_key(owner)))
+}
+
 /// What `add`, `remove` and `renew` need to speak to a host **as the owner's persona**.
 ///
 /// `rooms/owner/group/{add,remove,renew}` have the key holder speak "to the host as its
@@ -641,6 +706,13 @@ pub(super) struct HostCall<'a> {
     state: &'a AppState,
     auth: &'a AuthClaims,
     owner: crate::operations::room_oracle::Principal,
+    /// The key every request is signed with as the owner persona: the one its document lists
+    /// under `authentication`, for that purpose. A `rooms/*` request is operational material
+    /// (VTI-KEY-081), and a host checks the key against the purpose the proof declares
+    /// (VTI-KEY-022) — so never the principal's `assertionMethod` key, which signs the
+    /// presentations' leaves, and which a key-role persona does not list for
+    /// `authentication` (#3314).
+    request_key: crate::operations::persona::PersonaKey,
     /// The owner persona as a member of the room: whose group is advanced, whose one
     /// pending advance is settled, and whose root memory gates the write.
     pub(super) owner_member: Member,
@@ -670,10 +742,30 @@ impl<'a> HostCall<'a> {
             Ok(m) => m,
             Err(e) => return Err(app_error_to_reject(doc, e)),
         };
+        // No declared code fits an owner persona this agent cannot sign a request as.
+        // `noAuthority` means no `admin` credential is held — here it is, and a client
+        // switching on that code would send its user for a grant they already have. So this
+        // stays the generic refusal, saying what is missing, until the specification
+        // declares a code for it (a dtgwg-trust-tasks-tf change to the four owner tasks).
+        let request_key = match request_key(state, auth, &owner.did).await {
+            Ok(k) => k,
+            Err(HostCallError::NoRequestKey(e)) => {
+                return Err(app_error_to_reject(
+                    doc,
+                    AppError::Forbidden(format!(
+                        "this agent cannot speak to a host as room `{room_id}`'s owner: {e}. \
+                         List a key it holds for the persona under `authentication` in the \
+                         persona's DID document"
+                    )),
+                ));
+            }
+            Err(HostCallError::Other(e)) => return Err(app_error_to_reject(doc, e)),
+        };
         Ok(Self {
             state,
             auth,
             owner,
+            request_key,
             owner_member,
             resolver,
             room_id,
@@ -682,20 +774,24 @@ impl<'a> HostCall<'a> {
 
     /// [`Self::as_owner`] as a plain error, for a caller with no request to answer — the
     /// revocation-list redelivery sweeper — and narrowed to `persona` when it is named.
+    /// [`HostCallError::NoRequestKey`] keeps apart the one refusal that waiting does not
+    /// end.
     pub(super) async fn for_persona(
         state: &'a AppState,
         auth: &'a AuthClaims,
         resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
         room_id: &'a str,
         persona: Option<&str>,
-    ) -> Result<Self, AppError> {
+    ) -> Result<Self, HostCallError> {
         let owner =
             crate::operations::room_oracle::principal_named(state, auth, room_id, persona).await?;
         let owner_member = room_member::member_as(state, auth, room_id, &owner.did).await?;
+        let request_key = request_key(state, auth, &owner.did).await?;
         Ok(Self {
             state,
             auth,
             owner,
+            request_key,
             owner_member,
             resolver,
             room_id,
@@ -733,9 +829,10 @@ impl<'a> HostCall<'a> {
             &self.owner_member,
             &crate::operations::outbound::Outbound::from_app_state(self.state, self.resolver),
             host,
-            &self.owner.key.key_id,
+            &self.request_key.key_id,
             &self.owner.did,
-            &self.owner.key.verification_method,
+            &self.request_key.verification_method,
+            crate::operations::persona::Relationship::Authentication,
             task,
             &format!("{task}#response"),
             payload,
@@ -1033,13 +1130,20 @@ impl<'a> HostCall<'a> {
             pending.host
         );
         // Item 8.2: at every task and version served, that task's own
-        // `earlierRemovalRefused` (`remove/0.4`, `add/0.3`, `renew/0.2`).
+        // `earlierRemovalRefused` (`remove/0.4` and `0.5`, `add/0.3` and `0.4`, `renew/0.2`
+        // and `0.3`). `details.member` is bounded as the asked version bounds it: 4,096
+        // characters at the versions trust-tasks-tf #1552 published, 2,048 before.
+        let member_max = if super::room_did_bound::published_by_1552(&doc.type_uri.to_string()) {
+            super::room_did_bound::ROOM_DID_MAX_CHARS
+        } else {
+            super::room_did_bound::ROOM_DID_MAX_CHARS_BEFORE_1552
+        };
         reject_with_code(
             doc,
             declared(codes.earlier_removal_refused),
             message,
             Some(serde_json::json!({
-                "member": bounded(member, 2048),
+                "member": bounded(member, member_max),
                 "code": bounded(code, 128),
                 "listKept": list_kept,
             })),
@@ -1367,13 +1471,18 @@ impl HostCall<'_> {
 /// by what that refusal shows (item 8.2), the request refused with
 /// `earlierRemovalRefused` whenever settling discards it (trust-tasks-tf #821); one that
 /// carries no list — a private room's — is settled by item 8.3 alone.
+///
+/// Also `rooms/owner/group/remove/0.5` (trust-tasks-tf #1552): the same task with its DID members admitting 4,096
+/// characters, read and answered as its types at both versions — the spine holds the older
+/// version's request to its own bounds, and nothing answered is a DID the request did not
+/// name.
 pub(super) async fn handle_remove_v0_4(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
     use crate::operations::room_revocation as revocation;
-    use spec_remove::v0_4::error_codes as codes;
+    use spec_remove::v0_5::error_codes as codes;
     let advance = AdvanceCodes {
         no_authority: codes::NO_AUTHORITY,
         epoch_conflict: codes::EPOCH_CONFLICT,
@@ -1393,7 +1502,7 @@ pub(super) async fn handle_remove_v0_4(
     {
         return r;
     }
-    let req: spec_remove::v0_4::Payload = match parse_payload(&doc) {
+    let req: spec_remove::v0_5::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -1407,6 +1516,9 @@ pub(super) async fn handle_remove_v0_4(
         .flatten()
         .map(|m| m.as_str().to_string())
         .collect();
+    if let Err(r) = super::room_owner::require_owner_room_scope(state, auth, &doc, &room_id).await {
+        return r;
+    }
 
     // Item 1: noGroup, ownLeaf, noSigningKey, noAuthority — before anything else.
     match require_group(state, auth, &doc, &room_id, codes::NO_GROUP).await {
@@ -1416,18 +1528,31 @@ pub(super) async fn handle_remove_v0_4(
     }
     // A named key is checked whatever the tier: one the caller may not name is refused
     // before anything else.
-    if let Some(key) = signing_key_id.as_deref()
-        && let Err(e) =
-            crate::operations::keys::require_key_nameable(&state.keys_ks, &state.acl_ks, auth, key)
-                .await
-    {
-        return reject_with_code(
-            &doc,
-            declared(codes::NO_SIGNING_KEY),
-            format!("this agent will not sign as room `{room_id}` with key `{key}`: {e}"),
-            None,
-        );
-    }
+    let signing_key = match signing_key_id.as_deref() {
+        Some(key) => {
+            match crate::operations::keys::require_key_nameable(
+                &state.keys_ks,
+                &state.acl_ks,
+                auth,
+                key,
+            )
+            .await
+            {
+                Ok(k) => Some(k),
+                Err(e) => {
+                    return reject_with_code(
+                        &doc,
+                        declared(codes::NO_SIGNING_KEY),
+                        format!(
+                            "this agent will not sign as room `{room_id}` with key `{key}`: {e}"
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
+        None => None,
+    };
     let (_, resolver) = match outbound_identity(state, &doc).await {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1572,15 +1697,40 @@ pub(super) async fn handle_remove_v0_4(
                 return app_error_to_reject(&doc, e);
             }
         };
-        let signed_at = chrono::Utc::now();
+        let signed_at = crate::clock::now();
         let entry = vti_rooms::revocation::Entry::Subject {
             subject: member.clone(),
             revoked_at: signed_at,
-            until: req.until,
+            until: req.until.as_ref().map(|t| t.system_time()),
         };
-        let signed = match revocation::sign_next(
+        // The method the room's document lists the key under, so a host verifying the list
+        // against that document finds it.
+        let method = match signing_key.as_ref() {
+            Some(k) => {
+                revocation::list_method(
+                    crate::operations::persona::PersonaStores::from_state(state),
+                    &room_id,
+                    k,
+                )
+                .await
+            }
+            None => Ok(format!("{room_id}#key-1")),
+        };
+        let method = match method {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = room_groups::discard_pending_advance(
+                    &state.room_groups_ks,
+                    &host_call.owner_member,
+                )
+                .await;
+                return app_error_to_reject(&doc, e);
+            }
+        };
+        let signed = match revocation::sign_next_as(
             signing_context(state, auth),
             &signing_key_id,
+            &method,
             &room_id,
             held.as_ref(),
             std::slice::from_ref(&entry),
@@ -1615,7 +1765,7 @@ pub(super) async fn handle_remove_v0_4(
             list: signed.raw().clone(),
             previous: held.map(|h| h.raw().clone()),
             // As the entry writes it, sub-second part included.
-            revoked_at: signed_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            revoked_at: crate::clock::rfc3339(signed_at),
             confirmed: false,
         });
         if let Err(e) = room_groups::update_pending_advance(
@@ -1745,6 +1895,7 @@ fn decode_b64(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s.trim())
 }
 
+#[allow(deprecated)] // the superseded versions are still served, and tested
 #[cfg(test)]
 mod tests {
     //! The owner's group verbs against a stand-in room host on a loopback port.
@@ -1757,7 +1908,6 @@ mod tests {
 
     use std::sync::{Arc, Mutex};
 
-    use chrono::{Duration as Span, Utc};
     use dtg_credentials::DTGCredential;
     use trust_tasks_rs::TypeUri;
     use vti_rooms_dtg::test_support::Party;
@@ -1801,6 +1951,9 @@ mod tests {
         last_mint: Option<Value>,
         /// Who signed the last `rooms/epoch/mint` the host received.
         last_mint_issuer: Option<String>,
+        /// The last `rooms/epoch/mint` document the host received, exactly as received — what
+        /// a host verifies the proof over.
+        last_mint_request: Option<Value>,
         /// Whether the host accepts `rooms/create/0.3`; one that predates it answers
         /// `unsupportedType`.
         speaks_create_v3: bool,
@@ -1827,6 +1980,7 @@ mod tests {
             log: Vec::new(),
             last_mint: None,
             last_mint_issuer: None,
+            last_mint_request: None,
             speaks_create_v3: true,
             last_create: None,
         }));
@@ -1922,6 +2076,7 @@ mod tests {
                             }
                         } else if task == vti_rooms::wire::ROOMS_EPOCH_MINT_TYPE {
                             h.last_mint_issuer = req["issuer"].as_str().map(str::to_string);
+                            h.last_mint_request = Some(req.clone());
                             let asked = req["payload"]["epoch"].as_u64().unwrap_or(0) as u32;
                             match h.mode {
                                 Mode::Refuse => Err(("permissionDenied", "not today")),
@@ -1950,30 +2105,30 @@ mod tests {
                             Err(("unsupportedTask", "stub"))
                         }
                     };
-                    let doc = match answer {
-                        Err((code, msg)) => serde_json::json!({
-                            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-                            "type": "https://trusttasks.org/spec/trust-task-error/0.5",
-                            "payload": { "code": code, "message": msg },
-                        }),
-                        Ok(payload) => {
-                            let mut doc: trust_tasks_rs::TrustTask<Value> =
-                                serde_json::from_value(serde_json::json!({
-                                    "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-                                    "type": format!("{task}#response"),
-                                    "issuer": host_did,
-                                    "recipient": vta_did,
-                                    "issuedAt": Utc::now().to_rfc3339(),
-                                    "threadId": req["id"],
-                                    "payload": payload,
-                                }))
-                                .unwrap();
-                            vta_sdk::trust_task_sign::sign_in_place(&mut doc, &host_did, &secret)
-                                .await
-                                .unwrap();
-                            serde_json::to_value(doc).unwrap()
-                        }
+                    // Refusals are signed as the host like results: a member's VTA
+                    // does not believe an unsigned refusal (SEC-4254 VTI-B086).
+                    let (ty, payload) = match answer {
+                        Err((code, msg)) => (
+                            "https://trusttasks.org/spec/trust-task-error/0.5".to_string(),
+                            serde_json::json!({ "code": code, "message": msg }),
+                        ),
+                        Ok(payload) => (format!("{task}#response"), payload),
                     };
+                    let mut doc: trust_tasks_rs::TrustTask<Value> =
+                        serde_json::from_value(serde_json::json!({
+                            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                            "type": ty,
+                            "issuer": host_did,
+                            "recipient": vta_did,
+                            "issuedAt": vta_sdk::tt_time::now_rfc3339_offset(),
+                            "threadId": req["id"],
+                            "payload": payload,
+                        }))
+                        .unwrap();
+                    vta_sdk::trust_task_sign::sign_in_place(&mut doc, &host_did, &secret)
+                        .await
+                        .unwrap();
+                    let doc = serde_json::to_value(doc).unwrap();
                     (axum::http::StatusCode::OK, doc.to_string())
                 }
             }),
@@ -2014,14 +2169,88 @@ mod tests {
         state: AppState,
         _dir: tempfile::TempDir,
         member: String,
+        /// The owner persona's DID document, when it is a `did:webvh` — for a test resolver
+        /// to serve as a host would resolve it.
+        #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
+        member_document: Option<Value>,
         room: Party,
         room_key: String,
         host: StubHost,
     }
 
     async fn owner() -> Owner {
+        owner_as(OwnerPersona::DidKey).await
+    }
+
+    /// The shape of the owner's persona.
+    #[derive(Clone, Copy)]
+    enum OwnerPersona {
+        /// A `did:key`, whose one key serves every purpose.
+        DidKey,
+        /// A key-role `did:webvh`: its operational key under `authentication` alone, its
+        /// attestation key under `assertionMethod` alone.
+        #[cfg(feature = "webvh")]
+        KeyRole,
+        /// A `did:webvh` whose one key is under `assertionMethod` alone.
+        #[cfg(feature = "webvh")]
+        AssertionOnly,
+    }
+
+    /// A `did:webvh` persona of `shape`, minted in context `rooms`. Returns its DID and its
+    /// document.
+    #[cfg(feature = "webvh")]
+    async fn webvh_persona(state: &AppState, shape: OwnerPersona) -> (String, Value) {
+        use crate::operations::persona::test_fixture as fx;
+        crate::contexts::create_context(&state.contexts_ks, "rooms", "Rooms")
+            .await
+            .expect("create context");
+        let p = match shape {
+            OwnerPersona::KeyRole => {
+                fx::key_role_webvh_persona(
+                    &state.keys_ks,
+                    &state.internal_ks,
+                    &state.contexts_ks,
+                    &state.acl_ks,
+                    &state.webvh_ks,
+                    &state.key_engine,
+                    &state.audit_sink,
+                    "rooms",
+                    "key-role-owner",
+                )
+                .await
+            }
+            OwnerPersona::AssertionOnly => {
+                fx::assertion_only_webvh_persona(
+                    &state.keys_ks,
+                    &state.internal_ks,
+                    &state.contexts_ks,
+                    &state.acl_ks,
+                    &state.webvh_ks,
+                    &state.key_engine,
+                    &state.audit_sink,
+                    "rooms",
+                    "assertion-only-owner",
+                )
+                .await
+            }
+            OwnerPersona::DidKey => unreachable!("not a did:webvh"),
+        };
+        (p.did, p.document)
+    }
+
+    async fn owner_as(shape: OwnerPersona) -> Owner {
         let (mut state, dir) = crate::test_support::build_signing_test_app_state().await;
-        let member = crate::test_support::seed_holder_key(&state, OWNER_KEY_PATH, None).await;
+        let (member, member_document) = match shape {
+            OwnerPersona::DidKey => (
+                crate::test_support::seed_holder_key(&state, OWNER_KEY_PATH, None).await,
+                None,
+            ),
+            #[cfg(feature = "webvh")]
+            OwnerPersona::KeyRole | OwnerPersona::AssertionOnly => {
+                let (did, document) = webvh_persona(&state, shape).await;
+                (did, Some(document))
+            }
+        };
         let room_signing = crate::test_support::seed_holder_key(&state, ROOM_KEY_PATH, None).await;
         let room_key = format!(
             "{room_signing}#{}",
@@ -2029,15 +2258,15 @@ mod tests {
         );
         let room = Party::new();
 
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut vac = DTGCredential::new_vac(
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             member.clone(),
             room.did.clone(),
             vec!["read".into(), "write".into(), "admin".into()],
-            now - Span::minutes(1),
-            now + Span::days(30),
+            now - std::time::Duration::from_mins(1),
+            now + crate::clock::days(30),
         )
         .unwrap()
         .with_id("urn:uuid:vac-owner");
@@ -2046,8 +2275,8 @@ mod tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             member.clone(),
-            now - Span::minutes(1),
-            Some(now + Span::days(30)),
+            now - std::time::Duration::from_mins(1),
+            Some(now + crate::clock::days(30)),
             false,
         );
         vmc.sign(&room.secret, None).await.unwrap();
@@ -2070,6 +2299,7 @@ mod tests {
             state,
             _dir: dir,
             member,
+            member_document,
             room,
             room_key,
             host,
@@ -2575,7 +2805,7 @@ mod tests {
         create(&o, &o.room_key).await;
         let (_s, _d, j_did, kp) = joiner(&o.room.did).await;
         add_v0_3(&o, &j_did, &kp).await;
-        let now = u64::try_from(Utc::now().timestamp()).unwrap();
+        let now = u64::try_from(affinidi_time::unix_seconds(crate::clock::now())).unwrap();
         assert_eq!(
             room_groups::sweep_retained_admissions(&o.state.room_groups_ks, now)
                 .await
@@ -3543,7 +3773,7 @@ mod tests {
             &o.state.internal_ks,
             &o.state.contexts_ks,
             &o.state.acl_ks,
-            &o.state.seed_store,
+            &o.state.key_engine,
             &o.state.audit_sink,
             "bob",
             "bob-persona",
@@ -3657,6 +3887,178 @@ mod tests {
         let out = renew(&o).await;
         assert_eq!(out["payload"]["epoch"], 4, "{out}");
         check("renew");
+    }
+
+    /// VTI-KEY-081, #3314: the group owner's `rooms/*` request is its operational material,
+    /// so it declares `authentication` — and verifies as a host verifies it, the key checked
+    /// against the declared purpose (VTI-KEY-022) over the document as received. The
+    /// presentation's leaf, an attestation, stays `assertionMethod`.
+    #[tokio::test]
+    async fn vti_key_081_the_group_owners_request_is_signed_for_authentication() {
+        let o = owner().await;
+        create(&o, &o.room_key).await;
+        let (_s, _d, did, kp) = joiner(&o.room.did).await;
+        let out = add(&o, &did, &kp).await;
+        assert_eq!(out["payload"]["epoch"], 2, "{out}");
+
+        let (request, leaf) = {
+            let h = o.host.state.lock().unwrap();
+            let request = h.last_mint_request.clone().expect("a mint was sent");
+            let leaf: Value = serde_json::from_str(
+                h.last_mint.as_ref().expect("a mint")["presentation"]["authority"][0]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            (request, leaf)
+        };
+        assert_eq!(
+            request["proof"]["proofPurpose"], "authentication",
+            "{request}"
+        );
+        let signer = vti_common::auth::verify_trust_task_proof_value(
+            &request,
+            &vti_common::auth::TrustTaskVmResolver::did_key_only(),
+        )
+        .await
+        .expect("a host accepts the owner's request");
+        assert_eq!(signer, o.member);
+        assert_eq!(leaf["proof"]["proofPurpose"], "assertionMethod", "{leaf}");
+    }
+
+    /// A resolver serving `o`'s owner persona document, checking each key against the
+    /// purpose a proof declares, as a host resolves the owner (VTI-KEY-022).
+    #[cfg(feature = "webvh")]
+    async fn owner_resolver(o: &Owner) -> vti_common::auth::TrustTaskVmResolver {
+        let mut cache = affinidi_did_resolver_cache_sdk::DIDCacheClient::new(
+            affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+        )
+        .await
+        .expect("resolver");
+        cache
+            .add_did_document(
+                &o.member,
+                serde_json::from_value(o.member_document.clone().expect("a did:webvh owner"))
+                    .unwrap(),
+            )
+            .await;
+        vti_common::auth::TrustTaskVmResolver::new(cache)
+    }
+
+    /// The Ed25519 key `o`'s owner document publishes as `#fragment`.
+    #[cfg(feature = "webvh")]
+    fn published_key(o: &Owner, fragment: &str) -> [u8; 32] {
+        let document = o.member_document.as_ref().expect("a did:webvh owner");
+        let method = document["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == format!("{}#{fragment}", o.member))
+            .unwrap_or_else(|| panic!("#{fragment} in {document}"));
+        vta_sdk::did_key::decode_ed25519_public_key_multibase(
+            method["publicKeyMultibase"].as_str().unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// VTI-KEY-081, VTI-KEY-082, #3314 (review of #3316, low 3): a key-role group owner
+    /// signs its `rooms/epoch/mint` request with its **operational** key, the one its
+    /// document lists under `authentication` alone, for `authentication`; and the
+    /// presentation's leaf with its **attestation** key, under `assertionMethod` alone, for
+    /// `assertionMethod`. The two are different keys, and each verifies as a host verifies
+    /// it — over the document as received, the key checked against the declared purpose.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn vti_key_081_a_key_role_group_owner_signs_requests_and_leaves_with_different_keys() {
+        let o = owner_as(OwnerPersona::KeyRole).await;
+        create(&o, &o.room_key).await;
+        let (_s, _d, did, kp) = joiner(&o.room.did).await;
+        let out = add(&o, &did, &kp).await;
+        assert_eq!(out["payload"]["epoch"], 2, "{out}");
+
+        let (request, leaf) = {
+            let h = o.host.state.lock().unwrap();
+            let request = h.last_mint_request.clone().expect("a mint was sent");
+            let leaf: Value = serde_json::from_str(
+                h.last_mint.as_ref().expect("a mint")["presentation"]["authority"][0]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            (request, leaf)
+        };
+        let operational = published_key(&o, "key-1");
+        let attestation = published_key(&o, "key-2");
+        assert_ne!(
+            operational, attestation,
+            "two keys, not one under two names"
+        );
+        let resolver = owner_resolver(&o).await;
+
+        // The request: the operational key, for `authentication`.
+        assert_eq!(
+            request["proof"]["verificationMethod"],
+            format!("{}#key-1", o.member),
+            "{request}"
+        );
+        assert_eq!(
+            request["proof"]["proofPurpose"], "authentication",
+            "{request}"
+        );
+        let signer = vti_common::auth::verify_trust_task_proof_value(&request, &resolver)
+            .await
+            .expect("a host accepts the owner's request");
+        assert_eq!(signer, o.member);
+        let verify_with = |doc: &Value, key: &[u8; 32]| {
+            let proof: affinidi_data_integrity::DataIntegrityProof =
+                serde_json::from_value(doc["proof"].clone()).unwrap();
+            let mut unsigned = doc.clone();
+            unsigned.as_object_mut().unwrap().remove("proof");
+            proof.verify_with_public_key(
+                &unsigned,
+                key,
+                vta_sdk::data_integrity_suites::verify_options(),
+            )
+        };
+        verify_with(&request, &operational).expect("signed by the operational key");
+        assert!(
+            verify_with(&request, &attestation).is_err(),
+            "not by the attestation key"
+        );
+
+        // The leaf: the attestation key, for `assertionMethod`.
+        assert_eq!(
+            leaf["proof"]["verificationMethod"],
+            format!("{}#key-2", o.member),
+            "{leaf}"
+        );
+        assert_eq!(leaf["proof"]["proofPurpose"], "assertionMethod", "{leaf}");
+        verify_with(&leaf, &attestation).expect("signed by the attestation key");
+        assert!(
+            verify_with(&leaf, &operational).is_err(),
+            "not by the operational key"
+        );
+    }
+
+    /// VTI-KEY-081 (review of #3316 item 3, review of #3318): an owner persona listing no
+    /// key this agent holds under `authentication` is refused before anything is signed or
+    /// reaches a host, saying what is missing. Not with `noAuthority`: that code means no
+    /// `admin` credential is held, and here one is. No declared code fits, so it is the
+    /// generic refusal until the specification declares one.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn an_owner_that_can_sign_no_request_is_refused_before_anything_is_built() {
+        let o = owner_as(OwnerPersona::AssertionOnly).await;
+        let out = revoke(&o, serde_json::json!([{ "kind": "room" }])).await;
+        assert_eq!(out["payload"]["code"], "permissionDenied", "{out}");
+        assert!(
+            out["payload"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("`authentication`")),
+            "names what is missing: {out}"
+        );
+        assert!(host_log(&o).is_empty(), "nothing reaches the host");
+        assert!(held_list(&o).await.is_none(), "nothing was signed");
     }
 
     // ─── rooms/owner/group/renew/0.2 ─────────────────────────────────────────────────
@@ -4475,6 +4877,52 @@ mod tests {
         assert!(held_list(&o).await.is_none());
     }
 
+    /// `rooms/owner/{invite,issue-membership,issue-authority}`: a key this agent does not
+    /// hold is `noSigningKey`, not an internal error, and says nothing of the cause.
+    #[tokio::test]
+    async fn issuing_refuses_a_key_the_caller_cannot_name() {
+        use super::super::room_owner as tasks;
+        use vta_sdk::trust_tasks as uris;
+        let o = owner().await;
+        let auth = crate::test_support::super_admin_claims();
+        let payload = serde_json::json!({
+            "roomId": o.room.did, "signingKeyId": "no-such-key", "subject": o.member,
+        });
+        let code = |out: TrustTaskOutcome| {
+            let out = body(out);
+            let message = out["payload"]["message"].as_str().unwrap_or_default();
+            assert!(!message.contains("no-such-key"), "{message}");
+            assert!(message.contains("correlation id urn:uuid:"), "{message}");
+            out["payload"]["code"].clone()
+        };
+        let invited = tasks::handle_invite(
+            &o.state,
+            &auth,
+            request(uris::TASK_ROOMS_OWNER_INVITE_0_1, payload.clone()),
+        )
+        .await;
+        assert_eq!(code(invited), "rooms/owner/invite:noSigningKey");
+        let admitted = tasks::handle_issue_membership(
+            &o.state,
+            &auth,
+            request(uris::TASK_ROOMS_OWNER_ISSUE_MEMBERSHIP_0_1, payload.clone()),
+        )
+        .await;
+        assert_eq!(code(admitted), "rooms/owner/issue-membership:noSigningKey");
+        let mut payload = payload;
+        payload["actions"] = serde_json::json!(["read"]);
+        payload["validUntil"] = serde_json::json!(crate::clock::rfc3339_offset(
+            crate::clock::now() + crate::clock::days(7)
+        ));
+        let granted = tasks::handle_issue_authority(
+            &o.state,
+            &auth,
+            request(uris::TASK_ROOMS_OWNER_ISSUE_AUTHORITY_0_2, payload),
+        )
+        .await;
+        assert_eq!(code(granted), "rooms/owner/issue-authority:noSigningKey");
+    }
+
     /// `rooms/owner/revoke/0.1` item 1: an unknown key is `noSigningKey`.
     #[tokio::test]
     async fn revoke_refuses_a_key_the_caller_cannot_name() {
@@ -4562,9 +5010,13 @@ mod tests {
     async fn outstanding(
         o: &Owner,
     ) -> Vec<crate::operations::room_revocation::OutstandingDelivery> {
-        crate::operations::room_revocation::outstanding_deliveries(&o.state.room_groups_ks)
-            .await
-            .unwrap()
+        crate::operations::room_revocation::outstanding_deliveries(
+            &o.state.room_groups_ks,
+            &o.state.audit_sink,
+            &mut Default::default(),
+        )
+        .await
+        .unwrap()
     }
 
     fn puts(o: &Owner) -> usize {
@@ -4779,6 +5231,232 @@ mod tests {
                 "{refusal}: never delivered again on its own"
             );
         }
+    }
+
+    /// The room's list kept, as `revoke` would have kept it, and a delivery of it to the
+    /// owner's host retained as `persona`'s.
+    async fn retain_list_for(o: &Owner, persona: &str) {
+        use crate::operations::room_revocation as revocation;
+        let auth = crate::test_support::super_admin_claims();
+        let list = revocation::sign_next_as(
+            super::super::room_group::signing_context(&o.state, &auth),
+            &o.room_key,
+            &format!("{}#key-1", o.room.did),
+            &o.room.did,
+            None,
+            &[vti_rooms::revocation::Entry::Room {
+                revoked_at: crate::clock::now(),
+                until: None,
+            }],
+            crate::clock::now(),
+        )
+        .await
+        .expect("the room signs its list");
+        revocation::keep(&o.state.room_groups_ks, &list)
+            .await
+            .unwrap();
+        revocation::retain_delivery(
+            &o.state.room_groups_ks,
+            &revocation::OutstandingDelivery {
+                room_id: o.room.did.clone(),
+                host: o.host.did.clone(),
+                sequence: list.sequence(),
+                persona: persona.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// How many audit rows the VTA wrote for `action`.
+    async fn audited(o: &Owner, action: &str) -> usize {
+        o.state
+            .audit_ks
+            .prefix_iter_raw("log:")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(_, v)| String::from_utf8_lossy(v).contains(action))
+            .count()
+    }
+
+    /// Review of #3316, low 2, and of #3318, low 1: a delivery whose persona lists no key
+    /// this agent holds under `authentication` is not a transient failure. The sweeper sends
+    /// nothing, reports it as what it is ([`Attempt::Unsignable`], not "no `admin` grant"),
+    /// keeps the record — the host still lacks the list — parks it at the backoff's cap
+    /// rather than retrying it on the climb, and audits the park once, when it begins.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn the_sweeper_parks_a_delivery_whose_persona_can_sign_no_request() {
+        use super::super::room_list_delivery::Attempt;
+        const PARKED: &str = "rooms.owner.register.redelivery-parked";
+        let o = owner_as(OwnerPersona::AssertionOnly).await;
+        // `revoke` itself refuses this owner.
+        retain_list_for(&o, &o.member).await;
+
+        let mut schedule = Default::default();
+        let now = tokio::time::Instant::now();
+        let attempts = sweep(&o, &mut schedule, now).await;
+        assert!(
+            matches!(&attempts[..], [Attempt::Unsignable { why }] if why.contains("`authentication`")),
+            "{attempts:?}"
+        );
+        assert_eq!(
+            outstanding(&o).await.len(),
+            1,
+            "kept: the host lacks the list"
+        );
+        assert_eq!(puts(&o), 0, "nothing was sent");
+        assert_eq!(audited(&o, PARKED).await, 1, "the park is audited");
+
+        // A transient failure's first retry is due within the backoff's base; this one waits
+        // the cap.
+        let half_an_hour = now + std::time::Duration::from_secs(30 * 60);
+        assert!(sweep(&o, &mut schedule, half_an_hour).await.is_empty());
+        let past_the_cap = now + std::time::Duration::from_secs(61 * 60);
+        assert!(matches!(
+            &sweep(&o, &mut schedule, past_the_cap).await[..],
+            [Attempt::Unsignable { .. }]
+        ));
+        assert_eq!(puts(&o), 0);
+        assert_eq!(
+            audited(&o, PARKED).await,
+            1,
+            "once, when it begins, not at every hourly attempt"
+        );
+    }
+
+    /// Overwrite the key records named `key_ids` as `how` says: `"revoked"` keeps each
+    /// record but marks it revoked; `"unparseable"` leaves bytes no build reads as one.
+    async fn spoil_key_records(o: &Owner, key_ids: &[String], how: &str) {
+        for key_id in key_ids {
+            let at = crate::keys::store_key(key_id);
+            match how {
+                "revoked" => {
+                    let mut record: vta_sdk::keys::KeyRecord = o
+                        .state
+                        .keys_ks
+                        .get(at.clone())
+                        .await
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("a record for {key_id}"));
+                    record.status = vta_sdk::keys::KeyStatus::Revoked;
+                    o.state.keys_ks.insert(at, &record).await.unwrap();
+                }
+                _ => o
+                    .state
+                    .keys_ks
+                    .insert_raw(at, b"not a key record".to_vec())
+                    .await
+                    .unwrap(),
+            }
+        }
+    }
+
+    /// Review of #3318 (must-fix): no held, active key found for the persona is not proof
+    /// that the persona is gone — a revoked record (a rotation part done), one that does not
+    /// parse (a newer build's, a restore part applied), a DID this build never held all read
+    /// the same. The delivery is parked and audited, never dropped: the host still lacks the
+    /// list, and dropping it would leave a withdrawn credential honoured there for good.
+    #[tokio::test]
+    async fn the_sweeper_parks_never_drops_a_delivery_whose_persona_key_is_not_found() {
+        use super::super::room_list_delivery::Attempt;
+        let mut cases: Vec<(Owner, String, Vec<String>, &str)> = Vec::new();
+        for how in ["revoked", "unparseable"] {
+            let o = owner().await;
+            let member = o.member.clone();
+            let multibase = member.strip_prefix("did:key:").unwrap().to_string();
+            cases.push((
+                o,
+                member.clone(),
+                vec![format!("{member}#{multibase}")],
+                how,
+            ));
+            #[cfg(feature = "webvh")]
+            {
+                let o = owner_as(OwnerPersona::KeyRole).await;
+                let member = o.member.clone();
+                let keys = vec![
+                    "key-role-owner".to_string(),
+                    "key-role-owner-attestation".to_string(),
+                ];
+                cases.push((o, member, keys, how));
+            }
+        }
+        let never_held = owner().await;
+        cases.push((never_held, Party::new().did, Vec::new(), "never held"));
+
+        for (o, persona, keys, how) in cases {
+            retain_list_for(&o, &persona).await;
+            spoil_key_records(&o, &keys, how).await;
+            let attempts = sweep(&o, &mut Default::default(), tokio::time::Instant::now()).await;
+            assert!(
+                matches!(&attempts[..], [Attempt::Unsignable { .. }]),
+                "{how} {persona}: {attempts:?}"
+            );
+            assert_eq!(
+                outstanding(&o).await.len(),
+                1,
+                "{how} {persona}: kept, never dropped"
+            );
+            assert_eq!(puts(&o), 0, "{how} {persona}: nothing was sent");
+            assert_eq!(
+                audited(&o, "rooms.owner.register.redelivery-parked").await,
+                1,
+                "{how} {persona}: the park is audited"
+            );
+        }
+    }
+
+    /// Review of #3318 (low): the schedule keeps only what is still outstanding. A delivery
+    /// settled elsewhere — `rooms/owner/revoke`, the remedy for a parked one — leaves it at
+    /// the next sweep, so it neither grows without end nor keeps a later park of the same
+    /// room and host from being audited.
+    #[tokio::test]
+    async fn the_schedule_forgets_a_delivery_settled_elsewhere() {
+        use super::super::room_list_delivery::Attempt;
+        use crate::operations::room_revocation as revocation;
+        const PARKED: &str = "rooms.owner.register.redelivery-parked";
+        let o = owner().await;
+        let unheld = Party::new().did;
+        retain_list_for(&o, &unheld).await;
+        let mut schedule = super::super::room_list_delivery::Schedule::default();
+        let now = tokio::time::Instant::now();
+        assert!(matches!(
+            &sweep(&o, &mut schedule, now).await[..],
+            [Attempt::Unsignable { .. }]
+        ));
+        assert!(schedule.tracks(&o.room.did, &o.host.did));
+        assert_eq!(audited(&o, PARKED).await, 1);
+
+        // Settled elsewhere, as `deliver_list` settles it for `rooms/owner/revoke`.
+        revocation::drop_delivery(&o.state.room_groups_ks, &o.room.did, &o.host.did)
+            .await
+            .unwrap();
+        assert!(sweep(&o, &mut schedule, now).await.is_empty());
+        assert!(
+            !schedule.tracks(&o.room.did, &o.host.did),
+            "nothing kept for a delivery that is gone"
+        );
+
+        // Owed again, and parked again: due at once, and the new park is audited.
+        let sequence = held_list(&o).await.unwrap().sequence();
+        revocation::retain_delivery(
+            &o.state.room_groups_ks,
+            &revocation::OutstandingDelivery {
+                room_id: o.room.did.clone(),
+                host: o.host.did.clone(),
+                sequence,
+                persona: unheld,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            &sweep(&o, &mut schedule, now).await[..],
+            [Attempt::Unsignable { .. }]
+        ));
+        assert_eq!(audited(&o, PARKED).await, 2, "the new park is audited");
     }
 
     /// `rooms/owner/revoke` delivering the room's list to that host settles the outstanding
@@ -5413,5 +6091,308 @@ mod tests {
         assert_eq!(bounded("permissionDenied", 128), "permissionDenied");
         let long = "é".repeat(600);
         assert_eq!(bounded(&long, 500).chars().count(), 500);
+    }
+
+    // ─── The room list on the caller's entry bounds every owner task ─────────────────────
+
+    /// How the caller's entry reaches the owner's room for one run.
+    #[derive(Clone, Copy, Debug)]
+    enum Reach {
+        /// No room list: every room, as before lists existed.
+        NoList,
+        /// A list naming only some other room.
+        Elsewhere,
+        /// A list naming this room, with an end time already passed.
+        Ended,
+        /// A list naming this room, with an end time an hour away.
+        InScope,
+    }
+
+    /// Store the super admin's entry with `reach`'s room list.
+    async fn reach_room(o: &Owner, reach: Reach) {
+        let admin = crate::test_support::super_admin_claims();
+        let mut entry = crate::acl::get_acl_entry(&o.state.acl_ks, &admin.did)
+            .await
+            .unwrap()
+            .expect("the super admin's entry");
+        let now = vti_common::auth::session::now_epoch();
+        let room = o.room.did.clone();
+        let (rooms, until) = match reach {
+            Reach::NoList => (None, Default::default()),
+            Reach::Elsewhere => (Some([Party::new().did].into()), Default::default()),
+            Reach::Ended => (Some([room.clone()].into()), [(room, now - 1)].into()),
+            Reach::InScope => (Some([room.clone()].into()), [(room, now + 3600)].into()),
+        };
+        entry.presentation_rooms = rooms;
+        entry.presentation_room_until = until;
+        vti_common::acl::store_acl_entry(&o.state.acl_ks, &entry)
+            .await
+            .unwrap();
+    }
+
+    /// Every `rooms/owner/*` task this agent serves.
+    #[derive(Clone, Copy, Debug)]
+    enum OwnerTask {
+        Invite,
+        IssueMembership,
+        IssueAuthorityV2,
+        IssueAuthorityV3,
+        RegisterV2,
+        RegisterV3,
+        #[cfg(feature = "webvh")]
+        Anchor,
+        GroupCreate,
+        GroupAdd,
+        GroupRenew,
+        GroupRemove,
+        Revoke,
+    }
+
+    const OWNER_TASKS: &[OwnerTask] = &[
+        OwnerTask::Invite,
+        OwnerTask::IssueMembership,
+        OwnerTask::IssueAuthorityV2,
+        OwnerTask::IssueAuthorityV3,
+        OwnerTask::RegisterV2,
+        OwnerTask::RegisterV3,
+        #[cfg(feature = "webvh")]
+        OwnerTask::Anchor,
+        OwnerTask::GroupCreate,
+        OwnerTask::GroupAdd,
+        OwnerTask::GroupRenew,
+        OwnerTask::GroupRemove,
+        OwnerTask::Revoke,
+    ];
+
+    /// What a task needs set up before it runs — done with no room list on the entry.
+    struct Prepared {
+        /// A joiner's DID and KeyPackage (`add`) or an admitted member's DID (`remove`).
+        member: Option<(String, String)>,
+        _joiner: Option<(AppState, tempfile::TempDir)>,
+    }
+
+    async fn prepare(o: &Owner, task: OwnerTask) -> Prepared {
+        let mut prepared = Prepared {
+            member: None,
+            _joiner: None,
+        };
+        match task {
+            OwnerTask::GroupAdd => {
+                create(o, &o.room_key).await;
+                let (state, dir, did, kp) = joiner(&o.room.did).await;
+                prepared.member = Some((did, kp));
+                prepared._joiner = Some((state, dir));
+            }
+            OwnerTask::GroupRemove => {
+                create(o, &o.room_key).await;
+                let (state, dir, did) = admitted(o).await;
+                prepared.member = Some((did, String::new()));
+                prepared._joiner = Some((state, dir));
+            }
+            OwnerTask::GroupRenew => {
+                create(o, &o.room_key).await;
+            }
+            #[cfg(feature = "webvh")]
+            OwnerTask::Anchor => {
+                create(o, &o.room_key).await;
+            }
+            _ => {}
+        }
+        prepared
+    }
+
+    async fn run_owner_task(o: &Owner, task: OwnerTask, prepared: &Prepared) -> Value {
+        use super::super::room_owner as owner_tasks;
+        use vta_sdk::trust_tasks as uris;
+        let auth = crate::test_support::super_admin_claims();
+        let until = crate::clock::rfc3339_offset(crate::clock::now() + crate::clock::days(7));
+        let subject = Party::new().did;
+        let credential = |uri: &str, extra: Value| {
+            let mut payload = serde_json::json!({
+                "roomId": o.room.did, "signingKeyId": o.room_key, "subject": subject,
+                "validUntil": until,
+            });
+            if let (Some(p), Value::Object(extra)) = (payload.as_object_mut(), extra) {
+                p.extend(extra);
+            }
+            request(uri, payload)
+        };
+        let register = |uri: &str| {
+            request(
+                uri,
+                serde_json::json!({
+                    "roomId": o.room.did, "host": o.host.did,
+                    "visibility": "attributed", "ownerDid": o.member,
+                }),
+            )
+        };
+        let state = &o.state;
+        match task {
+            OwnerTask::Invite => body(
+                owner_tasks::handle_invite(
+                    state,
+                    &auth,
+                    credential(uris::TASK_ROOMS_OWNER_INVITE_0_1, Value::Null),
+                )
+                .await,
+            ),
+            OwnerTask::IssueMembership => body(
+                owner_tasks::handle_issue_membership(
+                    state,
+                    &auth,
+                    credential(uris::TASK_ROOMS_OWNER_ISSUE_MEMBERSHIP_0_1, Value::Null),
+                )
+                .await,
+            ),
+            OwnerTask::IssueAuthorityV2 => body(
+                owner_tasks::handle_issue_authority(
+                    state,
+                    &auth,
+                    credential(
+                        uris::TASK_ROOMS_OWNER_ISSUE_AUTHORITY_0_2,
+                        serde_json::json!({ "actions": ["read"] }),
+                    ),
+                )
+                .await,
+            ),
+            OwnerTask::IssueAuthorityV3 => body(
+                owner_tasks::handle_issue_authority_v0_3(
+                    state,
+                    &auth,
+                    credential(
+                        uris::TASK_ROOMS_OWNER_ISSUE_AUTHORITY_0_3,
+                        serde_json::json!({ "actions": ["read"] }),
+                    ),
+                )
+                .await,
+            ),
+            OwnerTask::RegisterV2 => body(
+                owner_tasks::handle_register_v0_2(
+                    state,
+                    &auth,
+                    register(uris::TASK_ROOMS_OWNER_REGISTER_0_2),
+                )
+                .await,
+            ),
+            OwnerTask::RegisterV3 => body(
+                owner_tasks::handle_register_v0_3(
+                    state,
+                    &auth,
+                    register(uris::TASK_ROOMS_OWNER_REGISTER_0_3),
+                )
+                .await,
+            ),
+            #[cfg(feature = "webvh")]
+            OwnerTask::Anchor => body(
+                owner_tasks::handle_anchor(
+                    state,
+                    &auth,
+                    request(
+                        uris::TASK_ROOMS_OWNER_ANCHOR_0_1,
+                        serde_json::json!({
+                            "roomId": o.room.did, "host": o.host.did,
+                            "signingKeyId": o.room_key,
+                        }),
+                    ),
+                )
+                .await,
+            ),
+            OwnerTask::GroupCreate => create(o, &o.room_key).await,
+            OwnerTask::GroupAdd => {
+                let (did, kp) = prepared.member.as_ref().expect("a joiner");
+                add(o, did, kp).await
+            }
+            OwnerTask::GroupRenew => renew(o).await,
+            OwnerTask::GroupRemove => {
+                let (did, _) = prepared.member.as_ref().expect("an admitted member");
+                remove(o, did).await
+            }
+            OwnerTask::Revoke => revoke(o, serde_json::json!([{ "kind": "room" }])).await,
+        }
+    }
+
+    /// Everything a task could have changed: what the host was sent, the group this agent
+    /// holds for the room (its epoch and any pending advance), and the revocation list.
+    async fn footprint(o: &Owner) -> (Vec<String>, Option<u32>, bool, Option<u64>) {
+        let group = match room_groups::load(&o.state.room_groups_ks, &om(o))
+            .await
+            .unwrap()
+        {
+            Some(_) => Some(live_epoch(o).await),
+            None => None,
+        };
+        (
+            host_log(o),
+            group,
+            pending(o).await.is_some(),
+            held_list(o).await.map(|l| l.sequence()),
+        )
+    }
+
+    /// Every owner task is refused `permissionDenied` for a room its caller's entry does not
+    /// reach — one outside the entry's room list, and one on it whose end time has passed —
+    /// before a key is used, a host contacted or anything built or stored.
+    #[tokio::test]
+    async fn each_owner_task_is_refused_outside_the_room_list_and_past_the_rooms_end() {
+        for &task in OWNER_TASKS {
+            for reach in [Reach::Elsewhere, Reach::Ended] {
+                let o = owner().await;
+                let prepared = prepare(&o, task).await;
+                let before = footprint(&o).await;
+                reach_room(&o, reach).await;
+                let out = run_owner_task(&o, task, &prepared).await;
+                assert_eq!(
+                    out["payload"]["code"], "permissionDenied",
+                    "{task:?} {reach:?}: {out}"
+                );
+                assert!(
+                    out.to_string().contains("not scoped to room"),
+                    "{task:?} {reach:?}: the room scope refused it: {out}"
+                );
+                assert_eq!(
+                    footprint(&o).await,
+                    before,
+                    "{task:?} {reach:?}: nothing sent, built or stored"
+                );
+            }
+        }
+    }
+
+    /// The same tasks are served for a room the entry's list names before its end time, and
+    /// for an entry with no list, exactly as before room lists bounded them.
+    #[tokio::test]
+    async fn each_owner_task_is_served_in_scope_and_unchanged_without_a_list() {
+        for &task in OWNER_TASKS {
+            for reach in [Reach::InScope, Reach::NoList] {
+                let o = owner().await;
+                let prepared = prepare(&o, task).await;
+                reach_room(&o, reach).await;
+                let out = run_owner_task(&o, task, &prepared).await;
+                #[cfg(feature = "webvh")]
+                if matches!(task, OwnerTask::Anchor) {
+                    // Past the gate: the head is asked for at the host, which this stub does
+                    // not serve, so the anchor stops there with the host's refusal.
+                    assert!(
+                        !out.to_string().contains("not scoped to room"),
+                        "{reach:?}: the room scope let it through: {out}"
+                    );
+                    assert!(
+                        host_log(&o).contains(&vti_rooms::wire::ROOMS_RECORDS_LIST_V5_TYPE.into()),
+                        "{reach:?}: the anchor reached the host: {out}"
+                    );
+                    continue;
+                }
+                assert!(
+                    out["payload"].get("code").is_none(),
+                    "{task:?} {reach:?} is served: {out}"
+                );
+            }
+        }
+    }
+
+    /// `rooms/owner/retire/0.1`, on this module's owner fixtures and stub host.
+    #[cfg(feature = "webvh")]
+    mod retire_tests {
+        include!("room_owner_retire_tests.rs");
     }
 }

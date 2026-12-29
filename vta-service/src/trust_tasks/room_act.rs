@@ -21,9 +21,14 @@
 //! 2. **Not a delegate** ([`is_delegate`]). Both specifications refuse, with the standard
 //!    `permissionDenied`, a caller to which the member delegated narrower standing: an
 //!    agent presents under its own identifier (`rooms/keys/present`) and signs its own
-//!    bodies. This VTA's marker for such a party is the consumer kind its ACL entry
-//!    records — an AI agent or a mediator is a service acting *for* the principal, never
-//!    the principal's own client.
+//!    bodies. This VTA tells such a party by what its grantor set: only an `admin` entry
+//!    is the principal's own client; any narrower role is a delegate, and so is an entry
+//!    that registered itself as an AI agent or a mediator. The self-declared consumer kind
+//!    can make an entry a delegate, never undo it. The gate is decided for the member the
+//!    request acts as ([`require_not_delegate_as`]): a delegate is admitted only when that
+//!    member is its own authenticated DID ([`acts_as_itself`]) — a persona this VTA holds
+//!    for the caller itself, which is nobody's delegate. Acting as any other member stays
+//!    refused, whatever the role or kind. `act` asks a delegate to name itself as `issuer`.
 //! 3. **Persona**: the member acted as is a persona the caller may act as
 //!    ([`crate::operations::persona`]) — a DID this VTA holds in a context the caller acts
 //!    in — holding the room's credentials.
@@ -52,10 +57,9 @@
 //! 0.8 completes 0.6's host-bound types and the newer versions 0.7 adds, and the room's
 //! retention requests as `admin` with a presentation ([`room_act::ACT_TABLE_0_8`]).
 
-use chrono::Utc;
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
-use vti_common::acl::{Capability, ConsumerKind, ServiceKind};
+use vti_common::acl::{Capability, ConsumerKind, Role, ServiceKind};
 use vti_common::error::AppError;
 
 use crate::audit;
@@ -73,27 +77,49 @@ use super::room_group::declared;
 /// How old a document's `issuedAt` may be when it is completed. A document is signed to be
 /// sent now (`rooms/keys/act/0.2` recipient item 8), and a host applies its own window on
 /// top of this one.
-const MAX_AGE: chrono::Duration = chrono::Duration::minutes(5);
+const MAX_AGE: std::time::Duration = std::time::Duration::from_mins(5);
 
 /// How far ahead of this VTA's clock an `issuedAt` may be — clock skew, not scheduling.
-const MAX_SKEW: chrono::Duration = chrono::Duration::minutes(2);
+const MAX_SKEW: std::time::Duration = std::time::Duration::from_mins(2);
 
 /// Whether the caller is a party the member delegated to, rather than the member's own
 /// client.
 ///
-/// A delegate is recorded by its ACL entry's consumer kind: a registered AI agent or a
-/// mediator is a service acting for the principal. A row with no kind defaults to
-/// `Service { Daemon }`, which every pre-existing client row (a `pnm` session among them)
-/// carries — so that one is not read as a delegate. A store error refuses: being unable to
-/// tell is not evidence of being the member.
+/// Decided from what the **grantor** set on the caller's stored ACL entry, never from what
+/// the caller says about itself. The member's own client is an `admin` entry: the role
+/// that administers the member's contexts, so one that already stands for the member
+/// there. Every other role (`initiator`, `application`, `reader`, `monitor`) is standing
+/// the member delegated narrower than its own, which is what both specifications mean by
+/// a delegate.
+///
+/// The consumer kind the caller declared at `device/register` can only add to that: an
+/// entry registered as an AI agent or a mediator is a delegate whatever its role. It is
+/// never read the other way — the kind is written by the subject itself (a row that never
+/// registered carries the default `Service { Daemon }`), so declaring itself a daemon must
+/// not turn an agent into the member.
+///
+/// The stored entry's role is preferred to the token's, so a role narrowed since sign-in
+/// counts at once; with no stored entry (a caller whose claims were made on the host) the
+/// authenticated role decides. A store error refuses: being unable to tell is not evidence
+/// of being the member.
 pub(super) async fn is_delegate(state: &AppState, auth: &AuthClaims) -> Result<bool, AppError> {
     let entry = vti_common::acl::get_acl_entry(&state.acl_ks, &auth.did).await?;
-    Ok(matches!(
-        entry.map(|e| e.kind),
-        Some(ConsumerKind::Service {
+    Ok(match entry {
+        Some(e) => delegate_by(&e.role, &e.kind),
+        None => delegate_by(&auth.role, &ConsumerKind::default()),
+    })
+}
+
+/// [`is_delegate`]'s rule: anything but `admin` is narrower standing, and a self-declared
+/// AI agent or mediator is a delegate whatever its role.
+fn delegate_by(role: &Role, kind: &ConsumerKind) -> bool {
+    let declared_delegate = matches!(
+        kind,
+        ConsumerKind::Service {
             service_kind: ServiceKind::AiAgent | ServiceKind::Mediator
-        })
-    ))
+        }
+    );
+    *role != Role::Admin || declared_delegate
 }
 
 /// `permissionDenied` for a delegate, in the words both specifications use.
@@ -108,19 +134,78 @@ fn refuse_delegate(doc: &TrustTask<Value>) -> TrustTaskOutcome {
     )
 }
 
-/// The delegate gate as an outcome.
+/// Whether the member a request acts as is the caller itself: the DID the transport
+/// authenticated, compared exactly as every other "is this the caller" check here compares
+/// it.
+///
+/// Such a caller is not standing in for anybody. The specifications refuse "a caller to
+/// which the principal has delegated narrower standing" (`rooms/keys/profile/write/0.1`,
+/// `rooms/keys/act/0.12` Recipient item 3, `rooms/keys/seal/0.3` Recipient item 2,
+/// `rooms/keys/watch/0.2` Recipient item 1); a party writing as its own DID, with its own
+/// key holder, is the case those texts leave open — "it writes a profile, if at all, as its
+/// own author with its own key holder, never as the principal". Nobody delegated anything
+/// to it, so no grantor-set role or self-declared kind can make it a delegate of itself.
+///
+/// An empty member never matches: a request whose member cannot be resolved is decided by
+/// the delegate rule, which refuses a delegate.
+pub(super) fn acts_as_itself(auth: &AuthClaims, member: &str) -> bool {
+    !member.is_empty() && member == auth.did
+}
+
+/// The delegate gate as an outcome, for a request that acts as no particular member or as
+/// one not yet resolved: a delegate is refused.
 pub(super) async fn require_not_delegate(
     state: &AppState,
     auth: &AuthClaims,
     doc: &TrustTask<Value>,
 ) -> Result<(), TrustTaskOutcome> {
+    if caller_is_delegate(state, auth).await {
+        Err(refuse_delegate(doc))
+    } else {
+        Ok(())
+    }
+}
+
+/// The delegate gate for a request acting as `member`, the member it has already resolved
+/// (named, or the one persona the caller may act as). A delegate passes only when `member`
+/// is the caller's own authenticated DID ([`acts_as_itself`]); acting as anybody else —
+/// the principal, another persona, a member it could not resolve — is refused exactly as
+/// before, whatever its role or declared kind.
+pub(super) async fn require_not_delegate_as(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    member: &str,
+) -> Result<(), TrustTaskOutcome> {
+    if acts_as_itself(auth, member) {
+        return Ok(());
+    }
+    require_not_delegate(state, auth, doc).await
+}
+
+/// [`is_delegate`], failing closed: a store error counts as a delegate.
+pub(super) async fn caller_is_delegate(state: &AppState, auth: &AuthClaims) -> bool {
     match is_delegate(state, auth).await {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(refuse_delegate(doc)),
+        Ok(d) => d,
         Err(e) => {
             tracing::error!(error = %e, did = %auth.did, "could not read the caller's ACL entry; refusing");
-            Err(refuse_delegate(doc))
+            true
         }
+    }
+}
+
+/// [`require_not_delegate_as`], for a caller whose delegate standing is already known.
+#[allow(clippy::result_large_err)]
+fn admit_as(
+    delegate: bool,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    member: &str,
+) -> Result<(), TrustTaskOutcome> {
+    if delegate && !acts_as_itself(auth, member) {
+        Err(refuse_delegate(doc))
+    } else {
+        Ok(())
     }
 }
 
@@ -258,10 +343,30 @@ pub(super) async fn handle_act_v0_12(
     .await
 }
 
+/// `rooms/keys/act/0.13`: 0.12, its `principal` and the completed document's `issuer`
+/// admitting a 4,096-character DID (trust-tasks-tf #1552) — the one version that acts as a
+/// member whose DID is an ML-DSA-65 or -87 `did:key`. Same table as 0.12.
+pub(super) async fn handle_act_v0_13(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    handle_act(
+        state,
+        auth,
+        doc,
+        room_act::actable_0_12,
+        room_act::is_community_type_0_10,
+    )
+    .await
+}
+
 /// One `rooms/keys/act` request, against the closed table of the version it names
 /// (Recipient item 1). 0.11 extends 0.10, which extends 0.9 and 0.8 — the same request,
-/// response and error codes — so all are read and answered as 0.11's types; only the tables
-/// differ.
+/// response and error codes — so all are read and answered as 0.13's types; only the tables
+/// differ, and the bound on the principal's DID: 2,048 characters before 0.13, 4,096 at it
+/// (trust-tasks-tf #1552). A principal longer than the version admits is refused before
+/// anything is signed as it, never answered with what the version's schema cannot carry.
 async fn handle_act(
     state: &AppState,
     auth: &AuthClaims,
@@ -269,7 +374,26 @@ async fn handle_act(
     actable: fn(&str) -> Option<Option<&'static str>>,
     community: fn(&str) -> bool,
 ) -> TrustTaskOutcome {
-    use vti_specs::rooms::keys::act::v0_12 as spec;
+    use vti_specs::rooms::keys::act::v0_13 as spec;
+
+    let principal_max = if doc.type_uri.to_string().split('#').next()
+        == Some(vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_13)
+    {
+        super::room_did_bound::ROOM_DID_MAX_CHARS
+    } else {
+        super::room_did_bound::ROOM_DID_MAX_CHARS_BEFORE_1552
+    };
+    let too_long = |did: &str| {
+        (!super::room_did_bound::fits(did, principal_max)).then(|| {
+            super::room_did_bound::refuse_too_long(
+                &doc,
+                "member to act as",
+                did,
+                principal_max,
+                vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_13,
+            )
+        })
+    };
 
     if let Err(r) = super::helpers::require_capability(
         state,
@@ -282,14 +406,27 @@ async fn handle_act(
     {
         return r;
     }
-    if let Err(r) = require_not_delegate(state, auth, &doc).await {
-        return r;
-    }
+    // Item 3, decided once the member is resolved (item 2): a delegate is refused unless the
+    // member it acts as is itself ([`admit_as`]).
+    let delegate = caller_is_delegate(state, auth).await;
 
     let req: spec::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    // A delegate names itself as `issuer` or is refused here, before the table, the room or
+    // any persona is looked at — as every delegate was before it could act as itself. Item
+    // 2 then resolves exactly that member or refuses, and [`admit_as`] checks the resolved
+    // member again before anything is signed.
+    if delegate
+        && !req
+            .document
+            .issuer
+            .as_ref()
+            .is_some_and(|i| acts_as_itself(auth, i.as_str()))
+    {
+        return refuse_delegate(&doc);
+    }
     // The document as the client sent it. Every member but `issuer`, `payload.presentation`
     // and `proof` goes back byte for byte (item 6) — re-serialising the typed form would
     // rewrite the timestamps the client chose.
@@ -309,14 +446,21 @@ async fn handle_act(
     };
 
     // Item 8: signed to be sent now, and never over a presentation somebody else chose.
-    let now = Utc::now();
-    if req.document.issued_at < now - MAX_AGE || req.document.issued_at > now + MAX_SKEW {
+    let now = crate::clock::now();
+    // As instants, whatever offset the completed document spells them in.
+    let issued_at = req.document.issued_at.system_time();
+    if issued_at < crate::clock::sub(now, MAX_AGE) || issued_at > crate::clock::add(now, MAX_SKEW) {
         return malformed_request_response(format!(
             "the document was issued at {}; a document is completed to be sent now",
-            req.document.issued_at.to_rfc3339()
+            crate::clock::rfc3339_offset(issued_at)
         ));
     }
-    if req.document.expires_at.is_some_and(|t| t <= now) {
+    if req
+        .document
+        .expires_at
+        .as_ref()
+        .is_some_and(|t| t.system_time() <= now)
+    {
         return malformed_request_response("the document has already expired".into());
     }
     if req.document.payload.contains_key("presentation") {
@@ -367,6 +511,7 @@ async fn handle_act(
                 state,
                 auth,
                 &doc,
+                delegate,
                 type_uri,
                 issuer,
                 room_id.as_deref(),
@@ -417,6 +562,13 @@ async fn handle_act(
                     );
                 }
             };
+            // Item 3: the member resolved, before anything is minted or signed.
+            if let Err(r) = admit_as(delegate, auth, &doc, &principal.did) {
+                return r;
+            }
+            if let Some(r) = too_long(&principal.did) {
+                return r;
+            }
 
             // Item 4: exactly the table's action, and only if the member holds it.
             if let Some(action) = action {
@@ -459,6 +611,13 @@ async fn handle_act(
                      from it; name the member in the document's `issuer`",
                 );
             };
+            // Item 3, for the member item 2a names.
+            if let Err(r) = admit_as(delegate, auth, &doc, &named) {
+                return r;
+            }
+            if let Some(r) = too_long(&named) {
+                return r;
+            }
             if crate::operations::persona::persona_key_for(
                 crate::operations::persona::PersonaStores::from_state(state),
                 auth,
@@ -495,6 +654,10 @@ async fn handle_act(
         .as_str()
         .unwrap_or_default()
         .to_string();
+    // An offer's issuer is checked here, once completed: never answered beyond the bound.
+    if let Some(r) = too_long(&principal) {
+        return r;
+    }
 
     // The type and room, never the payload (spec *Retention*). At 0.2 the row's resource
     // is the subject — the member item 2 resolved, whom the completed document names as
@@ -541,16 +704,18 @@ async fn handle_act(
 
 /// Complete one of the offer types as its `issuer` — `rooms/keys/act/0.3` (and 0.4)
 /// recipient items 2b and 10. `Err` is the refusal to answer with.
+#[allow(clippy::too_many_arguments)]
 async fn complete_offer(
     state: &AppState,
     auth: &AuthClaims,
     doc: &TrustTask<Value>,
+    delegate: bool,
     type_uri: &str,
     issuer: Option<String>,
     room_id: Option<&str>,
     document: Value,
 ) -> Result<room_act::Completed, TrustTaskOutcome> {
-    use vti_specs::rooms::keys::act::v0_12::error_codes as codes;
+    use vti_specs::rooms::keys::act::v0_13::error_codes as codes;
 
     // Item 2b: the named `issuer`, never one picked for the caller — not the only persona
     // held, not one inferred from the offer.
@@ -562,6 +727,8 @@ async fn complete_offer(
              name it in the document's `issuer`",
         ));
     };
+    // Item 3, for the member item 2b names.
+    admit_as(delegate, auth, doc, &named)?;
     // A key `issuer`'s DID document lists for `authentication`, which the caller may act as.
     // No room credential is asked for: whether `issuer` is the party the offer names is the
     // community's check, against the proof.
@@ -603,7 +770,7 @@ async fn complete_offer(
                     &state.room_groups_ks,
                     &member,
                     &bytes,
-                    u64::try_from(Utc::now().timestamp()).unwrap_or(0),
+                    crate::clock::now_secs_u64(),
                 )
                 .await
                 .map_err(|e| app_error_to_reject(doc, e))?
@@ -699,9 +866,6 @@ async fn handle_seal(
         Err(resp) => return resp,
     };
     let sign = req.sign_as_principal.unwrap_or(false);
-    if sign && let Err(r) = require_not_delegate(state, auth, &doc).await {
-        return r;
-    }
 
     let plaintext = match base64::Engine::decode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
@@ -725,6 +889,13 @@ async fn handle_seal(
             }
         };
         let author = body["author"].as_str().unwrap_or_default().to_string();
+        // Recipient item 2: a delegate is refused `signAsPrincipal` unless the author it
+        // asks to be signed as is itself — "an agent signs its own body as its own author"
+        // (Producer item 2). Before the persona is looked up, so a delegate naming anybody
+        // else learns nothing about who this VTA holds.
+        if let Err(r) = require_not_delegate_as(state, auth, &doc, &author).await {
+            return r;
+        }
         // Item 3: a member of this room the caller may act as — the persona rule, and the
         // room's own group state for that persona. Held for someone else and held for
         // nobody answer alike.
@@ -942,6 +1113,12 @@ pub(super) async fn sign_body(
     key: crate::operations::persona::PersonaKey,
     mut body: Value,
 ) -> Result<Vec<u8>, AppError> {
+    // The body is the caller's: it is never a document the signing
+    // classification keeps to the vault or does not classify (VTI-KEY-089).
+    if let Some(refusal) = crate::operations::signing_classification::general_signer_refusal(&body)
+    {
+        return Err(AppError::Forbidden(refusal.message("rooms/keys/seal")));
+    }
     let signer = crate::operations::room_issuance::VtaKeySigner::new(
         super::room_group::signing_context(state, auth),
         key.key_id,
@@ -971,7 +1148,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use base64::Engine as _;
-    use chrono::Duration as Span;
     use dtg_credentials::DTGCredential;
     use serde_json::json;
     use trust_tasks_rs::TypeUri;
@@ -1040,7 +1216,7 @@ mod tests {
                     &state.internal_ks,
                     &state.contexts_ks,
                     &state.acl_ks,
-                    &state.seed_store,
+                    &state.key_engine,
                     &state.audit_sink,
                     context,
                     key_id,
@@ -1063,15 +1239,15 @@ mod tests {
 
     /// The room's VAC (conferring `actions`) and VMC to `subject`, stored context-less.
     async fn grant(state: &AppState, room: &Party, subject: &str, tag: &str, actions: &[&str]) {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut vac = DTGCredential::new_vac(
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
             room.did.clone(),
             actions.iter().map(|a| a.to_string()).collect(),
-            now - Span::minutes(1),
-            now + Span::days(30),
+            now - std::time::Duration::from_mins(1),
+            now + crate::clock::days(30),
         )
         .expect("the room's grant")
         .with_id(format!("urn:uuid:vac-{tag}"));
@@ -1080,8 +1256,8 @@ mod tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
-            now - Span::minutes(1),
-            Some(now + Span::days(30)),
+            now - std::time::Duration::from_mins(1),
+            Some(now + crate::clock::days(30)),
             false,
         );
         vmc.sign(&room.secret, None).await.expect("sign the VMC");
@@ -1141,7 +1317,7 @@ mod tests {
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": type_uri,
             "recipient": host,
-            "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         })
     }
@@ -1197,7 +1373,7 @@ mod tests {
     }
 
     fn unix_now() -> u64 {
-        u64::try_from(Utc::now().timestamp()).unwrap()
+        u64::try_from(affinidi_time::unix_seconds(crate::clock::now())).unwrap()
     }
 
     /// `rooms/keys/act/0.3`: an offer type is completed as its named `issuer`, with no
@@ -1227,7 +1403,7 @@ mod tests {
                 "{out}"
             );
             assert!(out["payload"].get("expiresAt").is_none(), "{out}");
-            serde_json::from_value::<vti_specs::rooms::keys::act::v0_12::Response>(
+            serde_json::from_value::<vti_specs::rooms::keys::act::v0_13::Response>(
                 out["payload"].clone(),
             )
             .expect("a 0.3 response");
@@ -1303,7 +1479,7 @@ mod tests {
                 completed["proof"]["proofPurpose"], "authentication",
                 "{out}"
             );
-            serde_json::from_value::<vti_specs::rooms::keys::act::v0_12::Response>(
+            serde_json::from_value::<vti_specs::rooms::keys::act::v0_13::Response>(
                 out["payload"].clone(),
             )
             .expect("a 0.8 response");
@@ -1453,7 +1629,7 @@ mod tests {
             "{out}"
         );
         assert!(out["payload"].get("expiresAt").is_none(), "{out}");
-        serde_json::from_value::<vti_specs::rooms::keys::act::v0_12::Response>(
+        serde_json::from_value::<vti_specs::rooms::keys::act::v0_13::Response>(
             out["payload"].clone(),
         )
         .expect("a 0.4 response");
@@ -1531,7 +1707,7 @@ mod tests {
             out["type"].as_str().is_some_and(|t| t.starts_with(ACT_0_8)),
             "{out}"
         );
-        serde_json::from_value::<vti_specs::rooms::keys::act::v0_12::Response>(
+        serde_json::from_value::<vti_specs::rooms::keys::act::v0_13::Response>(
             out["payload"].clone(),
         )
         .expect("a 0.2 response");
@@ -2405,6 +2581,881 @@ mod tests {
         assert_eq!(code(&out), "permissionDenied", "{out}");
     }
 
+    /// Item 3 rests on what the grantor set, not on what the caller declared: an
+    /// `application` entry is a delegate whether it never registered (the default
+    /// `Service { Daemon }` kind) or registered itself as a daemon or a companion. An
+    /// `admin` entry that registered itself as an AI agent is a delegate too.
+    #[tokio::test]
+    async fn a_delegate_cannot_declare_itself_the_member() {
+        let f = fixture(&["read", "write"]).await;
+        found_group(&f, &f.alice.did).await;
+        for (role, kind) in [
+            (Role::Application, None),
+            (
+                Role::Application,
+                Some(json!({ "kind": "service", "serviceKind": "daemon" })),
+            ),
+            (
+                Role::Application,
+                Some(json!({ "kind": "companion", "form-factor": "mobile" })),
+            ),
+            (Role::Initiator, None),
+            (
+                Role::Admin,
+                Some(json!({ "kind": "service", "serviceKind": "ai-agent" })),
+            ),
+        ] {
+            let agent = Party::new();
+            let mut row = json!({
+                "did": agent.did, "role": role.to_string(), "label": null,
+                "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+            });
+            if let Some(k) = &kind {
+                row["kind"] = k.clone();
+            }
+            let entry: vti_common::acl::AclEntry = serde_json::from_value(row).unwrap();
+            vti_common::acl::store_acl_entry(&f.state.acl_ks, &entry)
+                .await
+                .unwrap();
+            let auth = AuthClaims {
+                did: agent.did.clone(),
+                role: role.clone(),
+                allowed_contexts: vec!["alice".into()],
+                ..crate::test_support::super_admin_claims()
+            };
+            let out = act(
+                &f.state,
+                &auth,
+                unsigned(
+                    vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+                    "did:key:zHost",
+                    json!({ "roomId": f.room.did, "key": KEY }),
+                ),
+            )
+            .await;
+            assert_eq!(code(&out), "permissionDenied", "{role} {kind:?}: {out}");
+
+            let body =
+                json!({ "roomId": f.room.did, "key": KEY, "version": 1, "author": f.alice.did });
+            let out = seal(
+                &f.state,
+                &auth,
+                json!({
+                    "roomId": f.room.did, "key": KEY, "version": 1,
+                    "plaintext": b64(&body), "signAsPrincipal": true,
+                }),
+            )
+            .await;
+            assert_eq!(code(&out), "permissionDenied", "{role} {kind:?}: {out}");
+        }
+    }
+
+    /// An ACL entry for `did`, of `role` and (when given) declared `kind`, acting in
+    /// alice's context, and the claims it signs in with.
+    async fn entry_for(f: &Fx, did: &str, role: Role, kind: Option<Value>) -> AuthClaims {
+        let mut row = json!({
+            "did": did, "role": role.to_string(), "label": null,
+            "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+        });
+        if let Some(k) = kind {
+            row["kind"] = k;
+        }
+        let entry: vti_common::acl::AclEntry = serde_json::from_value(row).unwrap();
+        vti_common::acl::store_acl_entry(&f.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        AuthClaims {
+            did: did.to_string(),
+            role,
+            allowed_contexts: vec!["alice".into()],
+            ..crate::test_support::super_admin_claims()
+        }
+    }
+
+    /// A caller whose own DID is the member is nobody's delegate: an `initiator` entry
+    /// acting as itself — a persona this VTA holds for it — completes `act` naming itself as
+    /// `issuer`, and has `seal` sign a body whose `author` is itself. Unnamed, `act` is
+    /// still refused: a delegate names the member it acts as.
+    #[tokio::test]
+    async fn a_delegate_acting_as_itself_is_admitted() {
+        let f = fixture(&["read", "write"]).await;
+        found_group(&f, &f.alice.did).await;
+        let auth = entry_for(&f, &f.alice.did, Role::Initiator, None).await;
+
+        let mut named = unsigned(
+            vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+            "did:key:zHost",
+            json!({ "roomId": f.room.did, "key": KEY }),
+        );
+        named["issuer"] = json!(f.alice.did);
+        let out = act(&f.state, &auth, named).await;
+        assert_eq!(out["payload"]["principal"], f.alice.did, "{out}");
+        assert_eq!(out["payload"]["document"]["issuer"], f.alice.did, "{out}");
+
+        let unnamed = unsigned(
+            vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+            "did:key:zHost",
+            json!({ "roomId": f.room.did, "key": KEY }),
+        );
+        let out = act(&f.state, &auth, unnamed).await;
+        assert_eq!(code(&out), "permissionDenied", "{out}");
+
+        let body = json!({ "roomId": f.room.did, "key": KEY, "version": 1, "author": f.alice.did });
+        let out = seal(
+            &f.state,
+            &auth,
+            json!({
+                "roomId": f.room.did, "key": KEY, "version": 1,
+                "plaintext": b64(&body), "signAsPrincipal": true,
+            }),
+        )
+        .await;
+        assert!(out["payload"]["sealed"]["ciphertext"].is_string(), "{out}");
+    }
+
+    /// Naming another member never helps a delegate, whatever its role or declared kind:
+    /// an `initiator`, and an `admin` that declared itself an AI agent or a mediator, each
+    /// naming alice — the principal — as `issuer` or `author`, are refused
+    /// `permissionDenied`.
+    #[tokio::test]
+    async fn a_delegate_naming_another_member_is_refused() {
+        let f = fixture(&["read", "write"]).await;
+        found_group(&f, &f.alice.did).await;
+        for (role, kind) in [
+            (Role::Initiator, None),
+            (Role::Application, None),
+            (
+                Role::Admin,
+                Some(json!({ "kind": "service", "serviceKind": "ai-agent" })),
+            ),
+            (
+                Role::Admin,
+                Some(json!({ "kind": "service", "serviceKind": "mediator" })),
+            ),
+        ] {
+            let agent = Party::new();
+            let auth = entry_for(&f, &agent.did, role.clone(), kind.clone()).await;
+            let mut named = unsigned(
+                vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+                "did:key:zHost",
+                json!({ "roomId": f.room.did, "key": KEY }),
+            );
+            named["issuer"] = json!(f.alice.did);
+            let out = act(&f.state, &auth, named).await;
+            assert_eq!(code(&out), "permissionDenied", "{role} {kind:?}: {out}");
+
+            let body =
+                json!({ "roomId": f.room.did, "key": KEY, "version": 1, "author": f.alice.did });
+            let out = seal(
+                &f.state,
+                &auth,
+                json!({
+                    "roomId": f.room.did, "key": KEY, "version": 1,
+                    "plaintext": b64(&body), "signAsPrincipal": true,
+                }),
+            )
+            .await;
+            assert_eq!(code(&out), "permissionDenied", "{role} {kind:?}: {out}");
+        }
+    }
+
+    #[test]
+    fn acting_as_itself_is_an_exact_match_on_the_authenticated_did() {
+        let auth = AuthClaims {
+            did: "did:key:z6MkCaller".into(),
+            ..crate::test_support::super_admin_claims()
+        };
+        assert!(acts_as_itself(&auth, "did:key:z6MkCaller"));
+        assert!(!acts_as_itself(&auth, "did:key:z6MkOther"));
+        assert!(!acts_as_itself(&auth, "did:key:z6MkCaller#z6MkCaller"));
+        assert!(!acts_as_itself(&auth, ""));
+        let anonymous = AuthClaims {
+            did: String::new(),
+            ..auth
+        };
+        assert!(
+            !acts_as_itself(&anonymous, ""),
+            "an empty member never matches"
+        );
+    }
+
+    /// An entry's room scope (`ext["org.openvtc.rooms"]`, `presentation_rooms`):
+    /// absent is every room, a list is only those rooms, and an empty list is no
+    /// room — never a wildcard. Read from the stored entry on each request.
+    #[tokio::test]
+    async fn an_entrys_room_scope_limits_where_it_presents() {
+        let f = fixture(&["read", "write"]).await;
+        found_group(&f, &f.alice.did).await;
+        let client = Party::new();
+        let auth = AuthClaims {
+            did: client.did.clone(),
+            role: Role::Admin,
+            allowed_contexts: vec!["alice".into()],
+            ..crate::test_support::super_admin_claims()
+        };
+        let store = |rooms: Option<Vec<&str>>| {
+            let mut row = json!({
+                "did": client.did, "role": "admin", "label": null,
+                "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+            });
+            if let Some(rooms) = rooms {
+                row["presentation_rooms"] = json!(rooms);
+            }
+            let entry: vti_common::acl::AclEntry = serde_json::from_value(row).unwrap();
+            let ks = f.state.acl_ks.clone();
+            async move { vti_common::acl::store_acl_entry(&ks, &entry).await.unwrap() }
+        };
+        let gate =
+            || crate::operations::room_member::require_room_in_scope(&f.state, &auth, &f.room.did);
+
+        store(None).await;
+        assert!(gate().await.is_ok(), "no list: every room");
+        store(Some(vec![f.room.did.as_str()])).await;
+        assert!(gate().await.is_ok(), "the room is listed");
+        store(Some(vec!["did:key:zSomeOtherRoom"])).await;
+        assert!(
+            matches!(gate().await, Err(AppError::Forbidden(_))),
+            "an unlisted room is refused"
+        );
+        store(Some(vec![])).await;
+        assert!(
+            matches!(gate().await, Err(AppError::Forbidden(_))),
+            "an empty list is no room, never every room"
+        );
+
+        // End to end: act and seal are refused in a room outside the scope.
+        store(Some(vec!["did:key:zSomeOtherRoom"])).await;
+        let out = act(
+            &f.state,
+            &auth,
+            unsigned(
+                vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+                "did:key:zHost",
+                json!({ "roomId": f.room.did, "key": KEY }),
+            ),
+        )
+        .await;
+        assert_eq!(code(&out), "permissionDenied", "{out}");
+        let body = json!({ "roomId": f.room.did, "key": KEY, "version": 1, "author": f.alice.did });
+        let out = seal(
+            &f.state,
+            &auth,
+            json!({
+                "roomId": f.room.did, "key": KEY, "version": 1,
+                "plaintext": b64(&body), "signAsPrincipal": true,
+            }),
+        )
+        .await;
+        assert_eq!(code(&out), "permissionDenied", "{out}");
+    }
+
+    /// A room's end time on the entry (`{ "roomId", "until" }`) and the entry's
+    /// presentation lifetime cap bound the leaf `rooms/keys/present` mints: no end
+    /// time and no cap give the four-hour leaf as before; an end time 30 minutes
+    /// away is the leaf's `validUntil`; a one-hour cap gives a one-hour leaf; and
+    /// once the end time has passed the room is out of scope and nothing is
+    /// minted.
+    #[tokio::test]
+    async fn an_entrys_room_end_time_and_cap_bound_the_leaf() {
+        let f = fixture(&["read", "write"]).await;
+        let client = Party::new();
+        let auth = AuthClaims {
+            did: client.did.clone(),
+            role: Role::Admin,
+            allowed_contexts: vec!["alice".into()],
+            ..crate::test_support::super_admin_claims()
+        };
+        let store = |until: Option<u64>, cap: Option<u64>| {
+            let mut row = json!({
+                "did": client.did, "role": "admin", "label": null,
+                "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+                "presentation_rooms": [f.room.did],
+            });
+            if let Some(until) = until {
+                row["presentation_room_until"] = json!({ f.room.did.clone(): until });
+            }
+            if let Some(cap) = cap {
+                row["presentation_lifetime_secs"] = json!(cap);
+            }
+            let entry: vti_common::acl::AclEntry = serde_json::from_value(row).unwrap();
+            let ks = f.state.acl_ks.clone();
+            async move { vti_common::acl::store_acl_entry(&ks, &entry).await.unwrap() }
+        };
+        let present = || {
+            crate::operations::room_oracle::present(
+                &f.state,
+                &auth,
+                &client.did,
+                &f.room.did,
+                "read",
+            )
+        };
+        // The leaf's own `validUntil`, which is what a host checks, and the
+        // `expiresAt` the caller is told: always the same instant.
+        let valid_until = |m: &crate::operations::room_oracle::MintedPresentation| {
+            let leaf: Value =
+                serde_json::from_str(m.presentation["authority"][0].as_str().unwrap()).unwrap();
+            let t: std::time::SystemTime =
+                crate::clock::parse(leaf["validUntil"].as_str().unwrap()).unwrap();
+            let told: std::time::SystemTime = crate::clock::parse(&m.expires_at).unwrap();
+            assert_eq!(t, told, "the leaf and expiresAt agree");
+            t
+        };
+        let near = |a: std::time::SystemTime, b: std::time::SystemTime| {
+            a.duration_since(b)
+                .unwrap_or_else(|e| e.duration())
+                .as_secs()
+                <= 5
+        };
+        let now = crate::clock::now;
+
+        // No end time, no cap: the four-hour leaf as before.
+        store(None, None).await;
+        let m = present().await.expect("mint");
+        assert!(near(
+            valid_until(&m),
+            now() + std::time::Duration::from_hours(4)
+        ));
+        assert_eq!(m.room_until, None);
+        assert_eq!(m.lifetime_cap_secs, None);
+
+        // An end time 30 minutes away is the leaf's `validUntil`, exactly.
+        let end = vti_common::auth::session::now_epoch() + 30 * 60;
+        store(Some(end), None).await;
+        let m = present().await.expect("mint");
+        let end_t = crate::clock::from_unix_secs(end as i64).unwrap();
+        assert_eq!(valid_until(&m), end_t);
+        let detail: Value = serde_json::from_str(&m.audit_detail()).unwrap();
+        assert_eq!(
+            detail["roomUntil"],
+            json!(crate::clock::rfc3339_secs(end_t)),
+            "the audit row records the end time applied: {detail}"
+        );
+        assert_eq!(detail["validUntil"], json!(m.expires_at));
+
+        // A one-hour cap gives a one-hour leaf; with an end time 30 minutes away
+        // too, the earlier of the two.
+        store(None, Some(3_600)).await;
+        let m = present().await.expect("mint");
+        assert!(near(
+            valid_until(&m),
+            now() + std::time::Duration::from_hours(1)
+        ));
+        assert_eq!(
+            serde_json::from_str::<Value>(&m.audit_detail()).unwrap()["lifetimeCapSecs"],
+            json!(3_600)
+        );
+        store(Some(end), Some(3_600)).await;
+        assert_eq!(valid_until(&present().await.expect("mint")), end_t);
+
+        // After the end time, the room is out of scope: nothing is minted, the
+        // scope gate every member task uses refuses it too, act and seal with
+        // `signAsPrincipal` are refused, and `rooms/keys/list` drops the room.
+        found_group(&f, &f.alice.did).await;
+        let room_did = f.room.did.as_str();
+        let listed = |auth: AuthClaims| {
+            let state = &f.state;
+            async move {
+                crate::operations::room_member::held_by_caller(state, &auth)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.room_id() == room_did)
+            }
+        };
+        assert!(listed(auth.clone()).await, "listed before its end");
+        let past = vti_common::auth::session::now_epoch() - 1;
+        store(Some(past), None).await;
+        assert!(
+            !listed(auth.clone()).await,
+            "dropped from the list after its end"
+        );
+        let out = act(
+            &f.state,
+            &auth,
+            unsigned(
+                vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+                "did:key:zHost",
+                json!({ "roomId": f.room.did, "key": KEY }),
+            ),
+        )
+        .await;
+        assert_eq!(code(&out), "permissionDenied", "act after the end: {out}");
+        let body = json!({ "roomId": f.room.did, "key": KEY, "version": 1, "author": f.alice.did });
+        let out = seal(
+            &f.state,
+            &auth,
+            json!({
+                "roomId": f.room.did, "key": KEY, "version": 1,
+                "plaintext": b64(&body), "signAsPrincipal": true,
+            }),
+        )
+        .await;
+        assert_eq!(code(&out), "permissionDenied", "seal after the end: {out}");
+        assert!(
+            matches!(present().await, Err(AppError::Forbidden(_))),
+            "present after the end time"
+        );
+        assert!(matches!(
+            crate::operations::room_member::require_room_in_scope(&f.state, &auth, &f.room.did)
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+    }
+
+    // ─── rooms/keys/present/0.3 ─────────────────────────────────────────────
+
+    const PRESENT_0_2: &str = vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_2;
+    const PRESENT_0_3: &str = vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_3;
+
+    /// A delegate-free caller (`admin`, alice's context) whose entry presents in `f`'s room,
+    /// with an optional end time for it (epoch seconds) and leaf-lifetime cap.
+    async fn present_caller(f: &Fx, until: Option<u64>, cap: Option<u64>) -> AuthClaims {
+        let client = Party::new();
+        let mut row = json!({
+            "did": client.did, "role": "admin", "label": null,
+            "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+            "presentation_rooms": [f.room.did],
+        });
+        if let Some(until) = until {
+            row["presentation_room_until"] = json!({ f.room.did.clone(): until });
+        }
+        if let Some(cap) = cap {
+            row["presentation_lifetime_secs"] = json!(cap);
+        }
+        let entry: vti_common::acl::AclEntry = serde_json::from_value(row).unwrap();
+        vti_common::acl::store_acl_entry(&f.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        AuthClaims {
+            did: client.did.clone(),
+            role: Role::Admin,
+            allowed_contexts: vec!["alice".into()],
+            ..crate::test_support::super_admin_claims()
+        }
+    }
+
+    /// `rooms/keys/present` at `uri`, through its handler, as the wire answers it.
+    async fn present_doc(f: &Fx, auth: &AuthClaims, uri: &str, payload: Value) -> Value {
+        let doc = request(uri, payload);
+        let out = if uri == PRESENT_0_3 {
+            super::super::room_keys::handle_present_v0_3(&f.state, auth, doc).await
+        } else {
+            super::super::room_keys::handle_present(&f.state, auth, doc).await
+        };
+        body(out)
+    }
+
+    /// The minted leaf's `validUntil`, checked against the `expiresAt` the caller is told.
+    fn leaf_until(out: &Value) -> std::time::SystemTime {
+        let p = &out["payload"];
+        let leaf: Value =
+            serde_json::from_str(p["presentation"]["authority"][0].as_str().expect("a leaf"))
+                .unwrap();
+        let t: std::time::SystemTime =
+            crate::clock::parse(leaf["validUntil"].as_str().unwrap()).unwrap();
+        let told: std::time::SystemTime =
+            crate::clock::parse(p["expiresAt"].as_str().unwrap()).unwrap();
+        assert_eq!(t, told, "the leaf and expiresAt agree: {out}");
+        t
+    }
+
+    /// Every `rooms.keys.present` audit row's `(outcome, detail)`, oldest first.
+    async fn present_rows(state: &AppState) -> Vec<(String, Value)> {
+        let mut rows: Vec<(String, String, Value)> = state
+            .audit_ks
+            .prefix_iter_raw("log:")
+            .await
+            .expect("scan the audit log")
+            .iter()
+            .filter_map(|(_, v)| serde_json::from_slice::<Value>(v).ok())
+            .filter(|r| r["event"]["data"]["action"] == "rooms.keys.present")
+            .map(|r| {
+                (
+                    r["timestamp"].as_str().unwrap_or_default().to_string(),
+                    r["event"]["data"]["outcome"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    r["event"]["data"]["detail"]
+                        .as_str()
+                        .and_then(|d| serde_json::from_str(d).ok())
+                        .unwrap_or(Value::Null),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows.into_iter().map(|(_, o, d)| (o, d)).collect()
+    }
+
+    fn whole(t: std::time::SystemTime) -> std::time::SystemTime {
+        vta_sdk::tt_time::truncate_to_seconds(t)
+    }
+
+    fn rfc3339(t: std::time::SystemTime) -> String {
+        crate::clock::rfc3339_secs(t)
+    }
+
+    fn near(a: std::time::SystemTime, b: std::time::SystemTime) -> bool {
+        a.duration_since(b)
+            .unwrap_or_else(|e| e.duration())
+            .as_secs()
+            <= 5
+    }
+
+    /// `rooms/keys/present/0.3` *Leaf lifetime*: an earlier `validUntil` is the leaf's end,
+    /// exactly; a later one changes nothing (the four hours stand); and with the entry's end
+    /// time for the room and its leaf-lifetime cap, the earliest of all of them wins.
+    #[tokio::test]
+    async fn present_0_3_valid_until_only_narrows_the_leaf() {
+        let f = fixture(&["read", "write"]).await;
+        let ask = |auth: AuthClaims, until: std::time::SystemTime| {
+            let f = &f;
+            async move {
+                present_doc(
+                    f,
+                    &auth,
+                    PRESENT_0_3,
+                    json!({ "roomId": f.room.did, "action": "read", "validUntil": rfc3339(until) }),
+                )
+                .await
+            }
+        };
+
+        // No entry limits: an end 30 minutes away is the leaf's end, exactly.
+        let auth = present_caller(&f, None, None).await;
+        let end = whole(crate::clock::now() + std::time::Duration::from_mins(30));
+        assert_eq!(leaf_until(&ask(auth.clone(), end).await), end);
+        // Ten hours away is later than the four-hour maximum: nothing changes.
+        let out = ask(
+            auth.clone(),
+            crate::clock::now() + std::time::Duration::from_hours(10),
+        )
+        .await;
+        assert!(
+            near(
+                leaf_until(&out),
+                crate::clock::now() + std::time::Duration::from_hours(4)
+            ),
+            "{out}"
+        );
+
+        // The room's end time (20 minutes) is earlier than the request's 30: it wins.
+        let room_end = crate::clock::now() + std::time::Duration::from_mins(20);
+        let auth =
+            present_caller(&f, Some(affinidi_time::unix_seconds(room_end) as u64), None).await;
+        assert_eq!(leaf_until(&ask(auth.clone(), end).await), whole(room_end));
+        // A request for 10 minutes is earlier than the room's 20: it wins.
+        let ten = whole(crate::clock::now() + std::time::Duration::from_mins(10));
+        assert_eq!(leaf_until(&ask(auth, ten).await), ten);
+
+        // A one-hour cap is earlier than a request for two hours: the cap wins.
+        let auth = present_caller(&f, None, Some(3_600)).await;
+        let out = ask(
+            auth.clone(),
+            crate::clock::now() + std::time::Duration::from_hours(2),
+        )
+        .await;
+        assert!(
+            near(
+                leaf_until(&out),
+                crate::clock::now() + std::time::Duration::from_hours(1)
+            ),
+            "{out}"
+        );
+        // A request for 30 minutes is earlier than the cap: it wins.
+        assert_eq!(leaf_until(&ask(auth, end).await), end);
+
+        // All three: the room's 20 minutes is the earliest of request, room end and cap.
+        let auth = present_caller(
+            &f,
+            Some(affinidi_time::unix_seconds(room_end) as u64),
+            Some(3_600),
+        )
+        .await;
+        assert_eq!(leaf_until(&ask(auth, end).await), whole(room_end));
+    }
+
+    /// A `validUntil` at or before the oracle's current time is `malformedRequest`, and
+    /// nothing is minted: no presentation, no success audit row.
+    #[tokio::test]
+    async fn present_0_3_refuses_a_past_valid_until_and_mints_nothing() {
+        let f = fixture(&["read"]).await;
+        let auth = present_caller(&f, None, None).await;
+        for until in [
+            crate::clock::now() - std::time::Duration::from_secs(1),
+            crate::clock::now() - crate::clock::days(1),
+            whole(crate::clock::now()),
+        ] {
+            let out = present_doc(
+                &f,
+                &auth,
+                PRESENT_0_3,
+                json!({ "roomId": f.room.did, "action": "read", "validUntil": rfc3339(until) }),
+            )
+            .await;
+            assert_eq!(code(&out), "malformedRequest", "{out}");
+            assert!(out["payload"].get("presentation").is_none(), "{out}");
+        }
+        assert!(
+            present_rows(&f.state).await.is_empty(),
+            "no audit row of a mint that did not happen"
+        );
+    }
+
+    /// `grantId` is recorded in the `rooms.keys.present` audit row as received, beside the
+    /// requested end, and is never placed in the presentation.
+    #[tokio::test]
+    async fn present_0_3_records_the_grant_id_and_keeps_it_out_of_the_presentation() {
+        let f = fixture(&["read"]).await;
+        let auth = present_caller(&f, None, None).await;
+        let grant = "6f1c2a9e-4b7d-4c1e-9a53-2f8d0b7e1c44";
+        let end = whole(crate::clock::now() + std::time::Duration::from_mins(45));
+        let out = present_doc(
+            &f,
+            &auth,
+            PRESENT_0_3,
+            json!({
+                "roomId": f.room.did, "action": "read",
+                "validUntil": rfc3339(end), "grantId": grant,
+                // A client's own description of the grant: ignored, never verified.
+                "ext": { "com.example.client": { "readGrant": { "grantId": grant } } },
+            }),
+        )
+        .await;
+        assert_eq!(leaf_until(&out), end);
+        let presentation = out["payload"]["presentation"].to_string();
+        assert!(
+            !presentation.contains(grant),
+            "the grant id is never in the presentation: {presentation}"
+        );
+        assert!(!presentation.contains("com.example.client"));
+
+        let rows = present_rows(&f.state).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let (outcome, detail) = &rows[0];
+        assert_eq!(outcome, "success");
+        assert_eq!(detail["grantId"], json!(grant), "{detail}");
+        assert_eq!(
+            detail["requestedValidUntil"],
+            json!(rfc3339(end)),
+            "{detail}"
+        );
+        assert_eq!(detail["validUntil"], json!(rfc3339(end)), "{detail}");
+        assert!(detail.get("ext").is_none(), "{detail}");
+
+        // Without either member the row carries neither.
+        present_doc(
+            &f,
+            &auth,
+            PRESENT_0_3,
+            json!({ "roomId": f.room.did, "action": "read" }),
+        )
+        .await;
+        let rows = present_rows(&f.state).await;
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].1.get("grantId").is_none(), "{:?}", rows[1]);
+        assert!(
+            rows[1].1.get("requestedValidUntil").is_none(),
+            "{:?}",
+            rows[1]
+        );
+    }
+
+    /// Two requests that differ only in `grantId` are decided identically: the same leaf for
+    /// one the principal holds, the same refusal for one it does not and for a room outside
+    /// the caller's entry.
+    #[tokio::test]
+    async fn present_0_3_grant_id_never_changes_the_decision() {
+        let f = fixture(&["read"]).await;
+        let auth = present_caller(&f, None, Some(3_600)).await;
+        let with_and_without = |payload: Value| {
+            let f = &f;
+            let auth = auth.clone();
+            async move {
+                let mut granted = payload.clone();
+                granted["grantId"] = json!("grant-0001");
+                (
+                    present_doc(f, &auth, PRESENT_0_3, payload).await,
+                    present_doc(f, &auth, PRESENT_0_3, granted).await,
+                )
+            }
+        };
+
+        // Granted: the same action, the same lifetime.
+        let (a, b) = with_and_without(json!({ "roomId": f.room.did, "action": "read" })).await;
+        assert!(near(leaf_until(&a), leaf_until(&b)), "{a}\n{b}");
+        let actions = |out: &Value| {
+            let leaf: Value = serde_json::from_str(
+                out["payload"]["presentation"]["authority"][0]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            leaf["credentialSubject"].clone()
+        };
+        assert_eq!(
+            actions(&a)["actions"].clone(),
+            actions(&b)["actions"].clone()
+        );
+
+        // Refused: an action the principal does not hold, either way.
+        let (a, b) = with_and_without(json!({ "roomId": f.room.did, "action": "admin" })).await;
+        assert_eq!(code(&a), "rooms/keys/present:actionNotHeld", "{a}");
+        assert_eq!(code(&a), code(&b), "{a}\n{b}");
+
+        // Refused: a room the caller's entry does not name, either way.
+        let (a, b) =
+            with_and_without(json!({ "roomId": "did:key:zElsewhere", "action": "read" })).await;
+        assert_eq!(code(&a), "permissionDenied", "{a}");
+        assert_eq!(code(&a), code(&b), "{a}\n{b}");
+    }
+
+    /// A `grantId` outside the schema's 1–128 printable ASCII characters, no whitespace, is
+    /// `malformedRequest`, and nothing is minted.
+    #[tokio::test]
+    async fn present_0_3_refuses_a_malformed_grant_id() {
+        let f = fixture(&["read"]).await;
+        let auth = present_caller(&f, None, None).await;
+        for bad in [
+            "x".repeat(129),
+            "has space".to_string(),
+            "tab\there".to_string(),
+            "line\nbreak".to_string(),
+            String::new(),
+            "caf\u{e9}".to_string(),
+        ] {
+            let out = present_doc(
+                &f,
+                &auth,
+                PRESENT_0_3,
+                json!({ "roomId": f.room.did, "action": "read", "grantId": bad }),
+            )
+            .await;
+            assert_eq!(code(&out), "malformedRequest", "{bad:?}: {out}");
+        }
+        // The longest the schema allows is fine.
+        let out = present_doc(
+            &f,
+            &auth,
+            PRESENT_0_3,
+            json!({ "roomId": f.room.did, "action": "read", "grantId": "~".repeat(128) }),
+        )
+        .await;
+        assert!(out["payload"]["presentation"].is_object(), "{out}");
+        assert_eq!(present_rows(&f.state).await.len(), 1, "only the good one");
+    }
+
+    /// 0.2 is served unchanged beside 0.3: the four-hour leaf, an audit row with neither of
+    /// 0.3's members, and its closed request still refusing them.
+    #[tokio::test]
+    async fn present_0_2_is_unchanged_beside_0_3() {
+        let f = fixture(&["read"]).await;
+        let auth = present_caller(&f, None, None).await;
+        let out = present_doc(
+            &f,
+            &auth,
+            PRESENT_0_2,
+            json!({ "roomId": f.room.did, "action": "read" }),
+        )
+        .await;
+        assert!(
+            out["type"].as_str().unwrap().starts_with(PRESENT_0_2),
+            "{out}"
+        );
+        assert!(
+            near(
+                leaf_until(&out),
+                crate::clock::now() + std::time::Duration::from_hours(4)
+            ),
+            "{out}"
+        );
+        let rows = present_rows(&f.state).await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].1.get("grantId").is_none());
+        assert!(rows[0].1.get("requestedValidUntil").is_none());
+
+        let out = present_doc(
+            &f,
+            &auth,
+            PRESENT_0_2,
+            json!({
+                "roomId": f.room.did, "action": "read",
+                "validUntil": rfc3339(crate::clock::now() + std::time::Duration::from_mins(5)),
+            }),
+        )
+        .await;
+        assert_eq!(
+            code(&out),
+            "malformedRequest",
+            "0.2 has no validUntil: {out}"
+        );
+    }
+
+    /// An action the principal's credentials do not confer is the task's declared
+    /// `actionNotHeld` on 0.2 and 0.3, as on `rooms/keys/act`, with nothing minted or
+    /// recorded. A room outside the caller's scope is still `permissionDenied` first
+    /// (`present_0_3_grant_id_never_changes_the_decision`), so the refusal says nothing about
+    /// what the principal holds there.
+    #[tokio::test]
+    async fn present_refuses_an_action_not_held_in_the_tasks_own_words() {
+        let f = fixture(&["read"]).await;
+        let auth = alice_client();
+        for (ty, prefix) in [
+            (PRESENT_0_2, "rooms/keys/present"),
+            (PRESENT_0_3, "rooms/keys/present"),
+        ] {
+            let out = present_doc(
+                &f,
+                &auth,
+                ty,
+                json!({ "roomId": f.room.did, "action": "write" }),
+            )
+            .await;
+            assert_eq!(code(&out), format!("{prefix}:actionNotHeld"), "{ty}: {out}");
+            assert_eq!(out["payload"]["details"]["action"], "write", "{ty}: {out}");
+            assert!(out["payload"].get("presentation").is_none(), "{ty}: {out}");
+        }
+        assert!(present_rows(&f.state).await.is_empty());
+    }
+
+    /// The stored role wins over the token's: an entry narrowed from `admin` to
+    /// `application` after sign-in is a delegate on its next request.
+    #[tokio::test]
+    async fn a_role_narrowed_since_sign_in_is_a_delegate() {
+        let f = fixture(&["read", "write"]).await;
+        let client = Party::new();
+        let entry: vti_common::acl::AclEntry = serde_json::from_value(json!({
+            "did": client.did, "role": "application", "label": null,
+            "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+        }))
+        .unwrap();
+        vti_common::acl::store_acl_entry(&f.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        let stale_admin_token = AuthClaims {
+            did: client.did.clone(),
+            ..alice_client()
+        };
+        assert!(is_delegate(&f.state, &stale_admin_token).await.unwrap());
+        // The member's own client: an `admin` entry, registered or not.
+        let own = Party::new();
+        let entry: vti_common::acl::AclEntry = serde_json::from_value(json!({
+            "did": own.did, "role": "admin", "label": null,
+            "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+            "kind": { "kind": "companion", "form-factor": "browser" },
+        }))
+        .unwrap();
+        vti_common::acl::store_acl_entry(&f.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        let own_auth = AuthClaims {
+            did: own.did.clone(),
+            ..alice_client()
+        };
+        assert!(!is_delegate(&f.state, &own_auth).await.unwrap());
+    }
+
     /// Item 8: a document already carrying a presentation, or not fresh, is malformed.
     #[tokio::test]
     async fn act_refuses_a_stale_or_pre_presented_document() {
@@ -2677,7 +3728,7 @@ mod tests {
                         "type": format!("{task}#response"),
                         "issuer": host_did,
                         "recipient": req["issuer"],
-                        "issuedAt": Utc::now().to_rfc3339(),
+                        "issuedAt": vta_sdk::tt_time::now_rfc3339_offset(),
                         "threadId": req["id"],
                         "payload": payload,
                     }))

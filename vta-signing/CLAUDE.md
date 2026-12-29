@@ -16,7 +16,7 @@ keys. Read the workspace `CLAUDE.md` first; this file is what is specific here.
   signs nothing. Raw signing exists only as `Signer::sign` and through
   `SigningDomain::Opaque`, which frames the payload.
 - **A moved format keeps its bytes.** Golden vectors (the specification's JWS
-  example, the OpenSSH signature) and RFC 8032 / RFC 6979 determinism are the
+  example, the OpenSSH signature, RFC 9421 B.2.6 and B.2.4) and RFC 8032 / RFC 6979 determinism are the
   evidence; `vta-service`'s `sign_characterization_tests` pins the VTA's outputs.
 - **`FormatRefusal` is exhaustive on purpose**: the VTA maps every variant to a
   wire code and wants the compiler to fail when one is added. Adding a variant

@@ -46,7 +46,7 @@ pub(crate) mod wire {
     pub const BOARDS_FACILITATORS_ADD: &str =
         "https://trusttasks.org/spec/vtc/boards/facilitators/add/0.1";
     pub const ELECTIONS_CREATE: &str = "https://trusttasks.org/spec/vtc/elections/create/0.5";
-    pub const ELECTIONS_SHOW: &str = "https://trusttasks.org/spec/vtc/elections/show/0.6";
+    pub const ELECTIONS_SHOW: &str = "https://trusttasks.org/spec/vtc/elections/show/0.7";
     pub const ROOMS_CREATE: &str = "https://trusttasks.org/spec/vtc/rooms/community/create/0.6";
     pub const ROOMS_MEMBERS_ADD: &str =
         "https://trusttasks.org/spec/vtc/rooms/community/members/add/0.2";
@@ -1460,7 +1460,7 @@ mod tests {
     use vti_mcp_common::guard::{ConfirmLevel, Guard};
     use vti_mcp_common::observability::Recorder;
 
-    const VTC_DID: &str = "did:web:vtc.example.com";
+    const VTC_DID: &str = "did:key:z6MkuEUybFgDhSyrmvPMUbezRNH8hHdv8PYpg6PsTcrLXswS";
 
     /// Every URI a workflow sends is pinned, so none can be refused unsent.
     #[test]
@@ -1534,6 +1534,10 @@ mod tests {
                     request.extend_from_slice(&chunk[..n]);
                 }
                 request.truncate(length);
+                let body = vtc_client::test_support::FakeVtc::classical()
+                    .await
+                    .seal(&request, &body)
+                    .await;
                 received.push(serde_json::from_slice::<Value>(&request).unwrap());
                 sock.write_all(
                     format!(

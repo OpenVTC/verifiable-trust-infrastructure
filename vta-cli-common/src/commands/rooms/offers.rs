@@ -200,8 +200,8 @@ pub(super) fn renewal_lines(r: &CommunityRenewal, target: &OfferTarget<'_>) -> S
         inert(r.label.as_str()),
         r.visibility,
         actions.join(","),
-        r.valid_until.to_rfc3339(),
-        r.renews_at.to_rfc3339(),
+        crate::time_fmt::display_rfc3339_offset(r.valid_until.system_time()),
+        crate::time_fmt::display_rfc3339_offset(r.renews_at.system_time()),
         renew_command(r.room_id.as_str(), target),
     )
 }
@@ -309,8 +309,8 @@ pub async fn cmd_rooms_offers_renew(
     println!(
         "Renewed {room_id} for {}: valid until {} (it was until {}).",
         target.member,
-        renewal.valid_until.to_rfc3339(),
-        renewal.renews_at.to_rfc3339(),
+        crate::time_fmt::display_rfc3339_offset(renewal.valid_until.system_time()),
+        crate::time_fmt::display_rfc3339_offset(renewal.renews_at.system_time()),
     );
     Ok(())
 }
@@ -328,7 +328,7 @@ pub(super) fn offer_lines(o: &CommunityOffer, target: &OfferTarget<'_>) -> Strin
         o.visibility,
         actions.join(","),
         o.state,
-        o.valid_until.to_rfc3339(),
+        crate::time_fmt::display_rfc3339_offset(o.valid_until.system_time()),
     );
     if let Some(description) = &o.description {
         out.push_str(&format!("  about: {}\n", one_line(description.as_str())));
@@ -588,7 +588,13 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(renewals.len(), 1);
         let lines = renewal_lines(&renewals[0], &offer_target());
-        assert!(lines.contains("renewal  until 2027-11-10"), "{lines}");
+        // chrono's `to_rfc3339()`: `+00:00`, not `Z`.
+        assert!(
+            lines.contains(
+                "renewal  until 2027-11-10T00:00:00+00:00 (renews 2026-11-10T00:00:00+00:00)\n"
+            ),
+            "{lines}"
+        );
         assert!(
             lines.contains("pnm rooms offers renew --room did:webvh:Qm:rooms.example:wg"),
             "{lines}"

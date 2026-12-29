@@ -440,9 +440,36 @@ The third is the operator-configurable failure mode discussed in
 ## VRC trust graph
 
 A Verifiable Relationship Credential declares "I, member A, trust
-member B in some specific way". The VTC stores the VRC if both
-parties are current members (default policy); listing endpoints
-strip VRCs naming a `Purge`-departed member.
+member B in some specific way". The VTC stores the VRC only if the
+member publishing it holds a **complete** membership, and then if the
+`relationships` policy admits it (by default: the authenticated member is
+current for a pairwise VRC, and both named parties are current for an
+attributed one). Listing endpoints strip VRCs naming a `Purge`-departed
+member.
+
+### Publishing needs a complete membership
+
+DTG Credentials (*Edge Verifiability*) counts a VRC as a DTG edge only when
+its issuer's membership in a community the verifier accepts is complete: the
+community's grant and the member's acknowledgement (the member-issued VMC),
+bound to that grant, both in force. Everything this community stores is
+counted as a DTG edge — the connections graph's `complete`, the edges
+personhood's witness statements bind to — so the check is made at
+publication, by the host, before the policy runs, and no policy can widen it.
+It holds on both routes the specification recognises here:
+
+- **Attributed** (*by disclosure*): the VRC names the membership DID.
+- **Pairwise** (*by linkage to the verifier*): the VRC names a relationship
+  DID. The member signs the publish document under their membership DID and
+  carries a publish authorization signed by the relationship DID, bound to
+  that document and to the VRC's digest. So both identifiers' controllers
+  take part, and only this community learns the link between them.
+
+A current member whose acknowledgement is missing, unbound or outside its
+window is refused with `MembershipIncomplete`. The fix is to send the
+member VMC (`vtc/members/vmc/0.1`; the console's **Request member VMC**) and
+publish again. Edges stored before this check stay stored; the check
+applies from now on.
 
 ```mermaid
 graph LR
@@ -471,6 +498,7 @@ sequenceDiagram
     Issuer->>VTC: POST /v1/relationships<br/>(VRC body)
     VTC->>VTC: Verify caller is issuer of VRC
     VTC->>VTC: Verify VRC proof against issuer's resolved DID
+    VTC->>VTC: Require the publishing member's<br/>membership to be complete
     VTC->>VTC: Evaluate relationships.rego<br/>(default: both parties current members)
     VTC->>VTC: Idempotent on SHA-256 of VRC body
     VTC->>VTC: Persist row (relationships keyspace)<br/>+ secondary index (relationships_by_did)

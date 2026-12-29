@@ -42,8 +42,8 @@ feature, so the default-feature reproduction the report printed never touched
 it. A dependency break of this shape is fixed upstream or by a raised floor,
 never by a change here.
 
-**42 of 53 crates publish.** The count is of workspace members; the
-authoritative list of the eleven that set `publish = false` is in
+**45 of 58 crates publish.** The count is of workspace members; the
+authoritative list of the thirteen that set `publish = false` is in
 [RELEASING.md](../../RELEASING.md#what-gets-published), and
 `scripts/check-docs.py` holds both to the manifests. (`vti-fuzz` and the
 excluded `deploy/nitro/enclave-proxy` are not members and not counted; both
@@ -134,6 +134,12 @@ cargo test -p vtc-service -p vtc-client --doc
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
+
+**CI splits the workspace run by kind of target, not by crate.** One job tests
+`--lib`, the other `--bins --test '*'` and the doctests, over the same package
+selection, so feature unification is the one above in both.
+`scripts/check-test-split.py` holds the two to that. Locally, one command does
+both.
 
 **Tests run under nextest; doctests do not.** `cargo install cargo-nextest`
 (or the prebuilt binary from <https://nexte.st>). `.config/nextest.toml` sets

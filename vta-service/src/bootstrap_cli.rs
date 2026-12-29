@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use vta_sdk::provision_integration::http::AdminScope;
 use vta_sdk::sealed_transfer::{
     AssertionProof, BootstrapRequest, ProducerAssertion, SealedPayloadV1, armor, bundle_digest,
-    generate_ed25519_keypair, seal_payload,
+    generate_ed25519_keypair, minimum_version, seal_payload_to,
 };
 
 use crate::cli_store::CliStore;
@@ -42,6 +42,16 @@ fn resolve_seed_dir(override_dir: Option<PathBuf>) -> Result<PathBuf, Box<dyn st
     }
 }
 
+/// Load the producer's config and apply its `[crypto]` policy, as the daemon
+/// does at boot, so an offline seal honours `min_sealed_transfer_version`.
+fn load_producer_config(
+    config_path: Option<PathBuf>,
+) -> Result<AppConfig, Box<dyn std::error::Error>> {
+    let config = AppConfig::load(config_path)?;
+    config.crypto.apply()?;
+    Ok(config)
+}
+
 /// Seal a payload to a consumer's BootstrapRequest (Mode C, offline).
 pub async fn run_seal(
     config_path: Option<PathBuf>,
@@ -53,12 +63,15 @@ pub async fn run_seal(
         .map_err(|e| format!("read {}: {e}", request_path.display()))?;
     let request: BootstrapRequest =
         serde_json::from_str(&request_json).map_err(|e| format!("parse BootstrapRequest: {e}"))?;
-    if request.version != 1 {
-        return Err(format!("unsupported request version: {}", request.version).into());
-    }
-
-    let recipient_pk = request.decode_client_x25519_pub()?;
+    // The request names the suite: X25519 for version 1, the bound X-Wing
+    // key for version 2 (checked here, before anything is sealed).
+    let recipient = request
+        .recipient()
+        .map_err(|e| format!("BootstrapRequest version {}: {e}", request.version))?;
     let bundle_id = request.decode_nonce()?;
+    // Refused before the store is unlocked; `seal_payload_to` checks again.
+    let config_store = load_producer_config(config_path)?;
+    recipient.require_at_least(minimum_version())?;
 
     let payload_json = std::fs::read_to_string(&payload_path)
         .map_err(|e| format!("read {}: {e}", payload_path.display()))?;
@@ -77,11 +90,10 @@ pub async fn run_seal(
     // Persistent nonce store — re-running `vta bootstrap seal` against the
     // same BootstrapRequest (e.g. after a network glitch) is rejected and
     // forces the consumer to regenerate their request.
-    let config_store = AppConfig::load(config_path)?;
     let cs_seal = CliStore::open(&config_store).await?;
     let nonce_ks = cs_seal.keyspace(crate::keyspaces::SEALED_NONCES)?;
     let nonce_store = PersistentNonceStore::new(nonce_ks);
-    let bundle = seal_payload(&recipient_pk, bundle_id, producer, &payload, &nonce_store).await?;
+    let bundle = seal_payload_to(&recipient, bundle_id, producer, &payload, &nonce_store).await?;
     cs_seal.persist().await?;
 
     let armored = armor::encode(&bundle);
@@ -114,10 +126,15 @@ pub async fn run_seal(
 pub async fn run_request(
     out_path: PathBuf,
     label: Option<String>,
+    suite: vta_cli_common::sealed_consumer::SuiteArg,
     seed_dir: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let seed_dir = resolve_seed_dir(seed_dir)?;
-    let created = vta_cli_common::sealed_consumer::create_bootstrap_request(&seed_dir, label)?;
+    let created = vta_cli_common::sealed_consumer::create_bootstrap_request_for(
+        &seed_dir,
+        label,
+        suite.requested(),
+    )?;
 
     let json = serde_json::to_string_pretty(&created.request)?;
     std::fs::write(&out_path, json.as_bytes())
@@ -128,6 +145,7 @@ pub async fn run_request(
     eprintln!("  Bundle-Id:  {}", created.bundle_id_hex);
     eprintln!("  Client DID: {}", created.request.client_did);
     eprintln!("  Seed saved: {}", created.secret_path.display());
+    eprintln!("  Suite:      {}", suite.describe());
     eprintln!();
     eprintln!("Hand the request to the VTA operator. They will return an armored bundle.");
     eprintln!("Verify the SHA-256 digest they print to you out-of-band, then run:");
@@ -154,6 +172,7 @@ pub async fn run_provision_request(
     admin_template: Option<String>,
     validity_hours: f64,
     label: Option<String>,
+    suite: vta_cli_common::sealed_consumer::SuiteArg,
     seed_dir: Option<PathBuf>,
     out_path: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -165,9 +184,12 @@ pub async fn run_provision_request(
         )
         .into());
     }
-    let validity = chrono::Duration::seconds((validity_hours * 3600.0) as i64);
+    // Positive and finite (checked above); `as` saturates a value too large.
+    let validity = std::time::Duration::from_secs((validity_hours * 3600.0) as u64);
 
-    let mut builder = ProvisionRequestBuilder::new(template).validity(validity);
+    let mut builder = ProvisionRequestBuilder::new(template)
+        .validity(validity)
+        .sealed_transfer_suite(suite.requested());
     for raw in &vars {
         let (k, v) = parse_var(raw)?;
         builder = builder.var(k, v);
@@ -307,6 +329,43 @@ fn print_opened(
         }
         SealedPayloadV1::RawPrivateKey(k) => {
             println!("Payload: RawPrivateKey ({})", k.key_type);
+        }
+        SealedPayloadV1::TemplateBootstrapKeyRoles(p) => {
+            // Checked before anything is listed: a bundle carrying an
+            // attestation or update key (VTI-VTA-033) is refused, never
+            // described as one that does not.
+            p.integration
+                .check_deliverable()
+                .map_err(|refusal| format!("refusing this bundle: {refusal}"))?;
+            println!("Payload: TemplateBootstrapKeyRoles");
+            println!("  Template:     {}", p.config.template_name);
+            println!("  Kind:         {}", p.config.template_kind);
+            println!(
+                "  Integration:  {} (key assurance level {})",
+                p.integration.did, p.integration.assurance_level
+            );
+            println!("  Outputs:      {}", p.config.outputs.len());
+            // Name every key by role: the bundle carries only operational and
+            // messaging keys; the attestation and update keys stay in the VTA
+            // (VTI-VTA-033), and an operator should see that before installing.
+            for key in &p.integration.keys {
+                println!("    {} ({:?}) {}", key.role, key.key_type, key.key_id);
+            }
+            println!("    attestation and update keys: held by the VTA, not in this bundle");
+            for (did, material) in &p.secrets {
+                println!("  {did}");
+                println!(
+                    "    {} (signing, {:?})",
+                    material.signing_key.slot, material.signing_key.key_type
+                );
+                println!(
+                    "    {} (key agreement, {:?})",
+                    material.ka_key.slot, material.ka_key.key_type
+                );
+            }
+            if let Some(ref u) = p.config.vta_url {
+                println!("  VTA URL:      {u}");
+            }
         }
         SealedPayloadV1::TemplateBootstrapV2(p) => {
             println!("Payload: TemplateBootstrapV2");
@@ -448,9 +507,7 @@ fn verify_template_bundle(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use vta_sdk::provision_integration::template_verify::verify_template_bootstrap;
     use vta_sdk::sealed_transfer::AssertionProof;
-    use vta_sdk::sealed_transfer::verify::{
-        VerifiedAssertion, verify_producer_assertion_with_pubkey,
-    };
+    use vta_sdk::sealed_transfer::verify::VerifiedAssertion;
 
     // VC + claim verification against pinned DID. Runs first so the
     // trust anchor is established before we authenticate the producer
@@ -458,7 +515,7 @@ fn verify_template_bundle(
     let _verified = verify_template_bootstrap(
         payload.clone(),
         pinned_vta_did,
-        chrono::Duration::minutes(5),
+        std::time::Duration::from_secs(5 * 60),
     )?;
 
     // Producer assertion verification. Extract the producer's Ed25519
@@ -480,12 +537,7 @@ fn verify_template_bundle(
         None
     };
 
-    let verdict = verify_producer_assertion_with_pubkey(
-        &opened.producer,
-        &opened.client_x25519_pub,
-        &opened.bundle_id,
-        producer_pubkey.as_ref(),
-    )?;
+    let verdict = opened.verify_producer(producer_pubkey.as_ref())?;
 
     // Exhaustively match so that a future variant addition forces this
     // code site to make an explicit decision rather than silently
@@ -574,11 +626,10 @@ pub async fn run_provision_integration(
     //    does. Storage-encryption key + TEE context are None here —
     //    offline CLI use, no enclave involvement — and the restart
     //    channel is a fresh local pair the CLI never signals on.
-    let app_config = AppConfig::load(config_path)?;
+    let app_config = load_producer_config(config_path)?;
     let cs = CliStore::open(&app_config)
         .await
         .map_err(|e| format!("{e}"))?;
-    let enc_key = cs.enc_key();
     let seed_store = crate::keys::seed_store::create_seed_store(&app_config)
         .map_err(|e| format!("create seed store: {e}"))?;
     let (restart_tx, _restart_rx) = watch::channel(false);
@@ -586,7 +637,6 @@ pub async fn run_provision_integration(
         app_config,
         &cs,
         seed_store.into(),
-        enc_key,
         None,
         restart_tx,
         crate::server::AppStateParts::default(),
@@ -621,11 +671,16 @@ pub async fn run_provision_integration(
     }
 
     // 5. Call the shared library fn.
-    let vc_validity = vc_validity_hours.map(|hrs| {
-        // chrono::Duration::seconds takes i64; hours * 3600 fits for any
-        // reasonable operator input.
-        chrono::Duration::seconds((hrs * 3600.0) as i64)
-    });
+    if let Some(hrs) = vc_validity_hours
+        && (!hrs.is_finite() || hrs <= 0.0)
+    {
+        return Err(
+            format!("--vc-validity-hours must be a positive finite number, got {hrs}").into(),
+        );
+    }
+    // Positive and finite (checked above); `as` saturates a value too large.
+    let vc_validity =
+        vc_validity_hours.map(|hrs| std::time::Duration::from_secs((hrs * 3600.0) as u64));
     let assertion_mode = match assertion {
         AssertionModeFlag::DidSigned => AssertionMode::DidSigned,
         AssertionModeFlag::PinnedOnly => AssertionMode::PinnedOnly,
@@ -636,6 +691,8 @@ pub async fn run_provision_integration(
         &deps,
         &auth,
         ProvisionIntegrationParams {
+            origin_id: None,
+            origin_task: None,
             request: verified,
             context: target_context,
             // The offline path provisions an integration into a context the
@@ -656,6 +713,17 @@ pub async fn run_provision_integration(
         crate::operations::collection::mark_provisioned(&state.collection_ks, did)
             .await
             .map_err(|e| format!("record the integration as provisioned: {e}"))?;
+        #[cfg(feature = "webvh")]
+        crate::operations::dids::holder_record::record_taken(
+            &state.webvh_ks,
+            &state.acl_ks,
+            did,
+            Some(&output.summary.admin_did),
+            output.summary.template_kind.as_deref(),
+            "provision-integration (offline)",
+        )
+        .await
+        .map_err(|e| format!("record the integration's holder: {e}"))?;
     }
 
     // 6. Persist nonce-store writes + any other fjall flushes. The
@@ -798,11 +866,10 @@ pub async fn run_keys_bundle(
         recipient_nonce.as_deref(),
     )?;
 
-    let app_config = AppConfig::load(config_path)?;
+    let app_config = load_producer_config(config_path)?;
     let cs = CliStore::open(&app_config)
         .await
         .map_err(|e| format!("{e}"))?;
-    let enc_key = cs.enc_key();
     let seed_store = crate::keys::seed_store::create_seed_store(&app_config)
         .map_err(|e| format!("create seed store: {e}"))?;
     let (restart_tx, _restart_rx) = watch::channel(false);
@@ -810,7 +877,6 @@ pub async fn run_keys_bundle(
         app_config,
         &cs,
         seed_store.into(),
-        enc_key,
         None,
         restart_tx,
         crate::server::AppStateParts::default(),
@@ -826,10 +892,11 @@ pub async fn run_keys_bundle(
         imported_ks: &state.imported_ks,
         audit: &state.audit_sink,
         acl_ks: &state.acl_ks,
+        plans_ks: &state.dids_plans_ks,
         #[cfg(feature = "webvh")]
         webvh_ks: &state.webvh_ks,
         webs_ks: &state.webs_ks,
-        seed_store: &state.seed_store,
+        engine: &state.key_engine,
     };
     let bundle = build_did_secrets_bundle(
         &deps,
@@ -874,6 +941,7 @@ pub async fn run_context_create(
     admin_did: Option<String>,
     admin_label: Option<String>,
     admin_expires: Option<String>,
+    admin_claim_by: Option<String>,
     admin_handoff: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::auth::AuthClaims;
@@ -899,9 +967,31 @@ pub async fn run_context_create(
         Some(raw) => Some(vta_cli_common::duration::duration_to_expires_at(raw)?),
         None => None,
     };
-    if admin_handoff && admin_expires_at.is_none() {
-        return Err("--admin-handoff requires --admin-expires (VTI-ACL-054)".into());
+    let admin_claim_by = match admin_claim_by.as_deref() {
+        Some(raw) => Some(vta_cli_common::duration::duration_to_expires_at(raw)?),
+        None => None,
+    };
+    // `--admin-handoff --admin-expires D` (withdrawn, VTI-ACL-054 – 058) meant a
+    // bootstrap window of D and a permanent long-term admin: that is now a
+    // claim deadline of D and no expiry of its own.
+    let (admin_claim_by, admin_expires_at) = if admin_handoff {
+        eprintln!(
+            "warning: --admin-handoff is deprecated (the one-time hand-off is withdrawn); read \
+             as --admin-claim-by {} with no expiry. Use --admin-claim-by.",
+            admin_expires.as_deref().unwrap_or_default()
+        );
+        (admin_expires_at, None)
+    } else {
+        (admin_claim_by, admin_expires_at)
+    };
+    if admin_handoff && admin_claim_by.is_none() {
+        return Err("--admin-handoff requires --admin-expires".into());
     }
+    crate::operations::acl::validate_claim_by(
+        admin_claim_by,
+        admin_expires_at,
+        crate::auth::session::now_epoch(),
+    )?;
 
     let record = crate::operations::contexts::create_context(
         &contexts_ks,
@@ -926,6 +1016,8 @@ pub async fn run_context_create(
     // offline path can also do "create context + grant first admin" in
     // one shot.
     if let Some(did) = admin_did {
+        // Never a DID document's key as the admin's credential (VTI-KEY-021).
+        cs.refuse_a_did_documents_key(&did).await?;
         let entry = crate::acl::AclEntry::new(
             did.clone(),
             crate::acl::Role::Admin,
@@ -934,28 +1026,26 @@ pub async fn run_context_create(
         .with_label(admin_label)
         // Scope to the full path the operation assigned (`<parent>/<id>` nested).
         .with_contexts(vec![record.id.clone()])
-        .with_expires_at(admin_expires_at);
-        // The granter here is the local operator acting as super-admin, so
-        // the bound is unrestricted and permanent (VTI-ACL-054).
-        let entry = if admin_handoff {
-            entry.with_handoff(Some(crate::acl::HandOff {
-                granted_by: auth.did.clone(),
-                granted_at: crate::auth::session::now_epoch(),
-                bound: crate::acl::HandOffBound {
-                    role: crate::acl::Role::Admin,
-                    allowed_contexts: Vec::new(),
-                    capabilities: Vec::new(),
-                    approve_scope: crate::acl::ApproveScope::None,
-                    allowed_keys: None,
-                    expires_at: None,
-                },
-            }))
-        } else {
-            entry
-        };
-        crate::acl::store_acl_entry(&acl_ks, &entry).await?;
+        .with_expires_at(admin_expires_at)
+        .with_claim_by(admin_claim_by);
+        // The bytes written, so an undo removes only this entry, never one
+        // changed after it.
+        let written = serde_json::to_vec(&entry)?;
+        // Only while the DID has no entry: an existing one (with its own roles
+        // and contexts) is never replaced by this context-scoped grant.
+        if crate::acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
+            .await?
+            .is_err()
+        {
+            return Err(format!(
+                "an ACL entry already exists for {did}; it was not changed — use \
+                 `vta acl update` to add context '{}' to it",
+                record.id
+            )
+            .into());
+        }
         cs.audit_or_undo("acl.create", &did, Some(&record.id), || {
-            crate::acl::delete_acl_entry(&acl_ks, &did)
+            undo_created_entry(&acl_ks, &did, written)
         })
         .await?;
         eprintln!(
@@ -1164,6 +1254,22 @@ pub async fn run_context_delete(
         webs: &webs_ks,
     };
 
+    // The person's HCP entries go only by the Management Client, offline as
+    // online: the synthesized `cli:` caller is on no Management Client list,
+    // so a subtree holding entries is refused here.
+    #[cfg(feature = "hcp")]
+    let hcp_stores = vta_hcp::HcpStores::open(&cs).map_err(|e| format!("hcp: {e}"))?;
+    #[cfg(feature = "hcp")]
+    let hcp = crate::operations::contexts::HcpContextGuard::new(
+        crate::operations::hcp_one_store::OneStore::new(
+            memory_ks.clone(),
+            crate::operations::app_state::NamespaceLocks::default(),
+            &hcp_stores,
+        ),
+        &hcp_stores,
+        app_config.hcp.management_client.as_deref(),
+    );
+
     // Assigned by whichever arm below compiles, so neither build carries a
     // dead initialiser (CI runs clippy with `-D warnings`).
     let orphans: Vec<String>;
@@ -1179,6 +1285,7 @@ pub async fn run_context_delete(
 
         let sessions_ks = cs.keyspace(crate::keyspaces::SESSIONS)?;
         let issued_credentials_ks = cs.keyspace(crate::keyspaces::ISSUED_CREDENTIALS)?;
+        let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
         let audit_sink: vta_audit::SharedAuditSink =
             vta_audit::shared_keyspace_sink(audit_ks.clone());
         let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
@@ -1196,9 +1303,10 @@ pub async fn run_context_delete(
             imported_ks: &imported_ks,
             contexts_ks: &contexts_ks,
             webvh_ks: &webvh_ks,
+            plans_ks: &plans_ks,
             webs_ks: Some(&webs_ks),
             audit: &audit_sink,
-            seed_store: &*seed_store,
+            key_engine: &crate::keys::engine::KeyEngine::new(seed_store.clone()),
             did_resolver: &did_resolver,
             didcomm_bridge: &no_bridge,
             // Offline: no mediator session at all, so the seam is left with
@@ -1224,14 +1332,24 @@ pub async fn run_context_delete(
             true,
             "vta-contexts-delete",
             Some(&cleanup),
+            #[cfg(feature = "hcp")]
+            &hcp,
         )
         .await?;
         orphans = result.daemon_cleanup_errors;
     }
     #[cfg(not(feature = "webvh"))]
     {
-        crate::operations::contexts::delete_context(&ks, &auth, &id, true, "vta-contexts-delete")
-            .await?;
+        crate::operations::contexts::delete_context(
+            &ks,
+            &auth,
+            &id,
+            true,
+            "vta-contexts-delete",
+            #[cfg(feature = "hcp")]
+            &hcp,
+        )
+        .await?;
         // No webvh in this build, so no host copy could have been left behind.
         orphans = Vec::new();
     }
@@ -1258,44 +1376,44 @@ pub async fn run_context_delete(
 /// `pnm contexts reprovision`.
 ///
 /// The DID's operational keys (signing, KA, any pre-rotation) are
-/// auto-included — the operator does not need to enumerate them.
-/// `--admin-key` picks which existing keystore entry's seed backs the
-/// **admin credential** (a separate `did:key` identity the mediator
-/// operator uses to authenticate to the VTA afterwards). When omitted,
-/// a fresh Ed25519 admin key is minted in the context and the derived
-/// `did:key` is granted admin access automatically.
-#[allow(clippy::too_many_arguments)]
+/// auto-included — the operator does not need to enumerate them. The admin
+/// identity is chosen by `opts.admin`, as online; by default the first when
+/// the request declares it can take a grant up, else the second:
+///
+/// - **The recipient's own request key** (`--grant`): its `did:key` gets an
+///   admin entry in exactly this context whose claim deadline (`claimBy`)
+///   is 24 hours away (or `--admin-expires`; VTI-CLT-014), and the bundle is
+///   a `ContextAdminGrant` carrying no admin private key (VTI-CLT-001/002).
+///   The recipient rotates it onto a long-term key with `pnm bootstrap open
+///   --out` (`acl/swap-key`, VTI-CLT-025).
+/// - **`--mint-admin-key`**: a key minted in this process, never in the
+///   keystore, its secret sealed into the bundle.
+/// - **`--admin-key <id>`**: an existing keystore entry, exported. Refused
+///   when it names a verification method of a DID (VTI-KEY-021).
 pub async fn run_context_reprovision(
     config_path: Option<PathBuf>,
     id: String,
-    admin_key: Option<String>,
-    admin_label: Option<String>,
-    recipient: Option<PathBuf>,
-    recipient_did: Option<String>,
-    recipient_nonce: Option<String>,
+    opts: vta_cli_common::commands::contexts::ReprovisionOptions,
+    recipient: vta_cli_common::sealed_producer::SealedRecipient,
     out: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use crate::acl::Role;
+    use crate::acl::{AclEntry, Role};
     use crate::auth::AuthClaims;
-    use crate::keys::KeyType;
     use crate::operations::export::{
         ContextReprovisionInputs, ExportDeps, build_context_provision_bundle,
+        build_context_provision_bundle_with_credential, gather_context_did_material,
     };
-    use crate::operations::keys::{CreateKeyParams, create_key};
     use crate::server::build_app_state;
     use tokio::sync::watch;
-
-    let recipient = vta_cli_common::sealed_producer::resolve_recipient(
-        recipient.as_deref(),
-        recipient_did.as_deref(),
-        recipient_nonce.as_deref(),
-    )?;
+    use vta_cli_common::commands::contexts::{
+        PreviousDecision, REPROVISION_PROVISIONAL_SECS, ReprovisionAdmin, is_reprovision_admin,
+        reprovision_label,
+    };
 
     let app_config = AppConfig::load(config_path)?;
     let cs = CliStore::open(&app_config)
         .await
         .map_err(|e| format!("{e}"))?;
-    let enc_key = cs.enc_key();
     let vta_did = app_config
         .vta_did
         .clone()
@@ -1308,7 +1426,6 @@ pub async fn run_context_reprovision(
         app_config,
         &cs,
         seed_store.into(),
-        enc_key,
         None,
         restart_tx,
         crate::server::AppStateParts::default(),
@@ -1318,83 +1435,213 @@ pub async fn run_context_reprovision(
 
     let auth = AuthClaims::unsafe_local_cli_super_admin("context-reprovision");
 
-    // Resolve the admin key: reuse an existing keystore entry when
-    // `--admin-key` was passed, otherwise mint a fresh one scoped to
-    // this context. The derived `did:key` gets an ACL row written
-    // further down if one doesn't already exist.
-    let key_id = match admin_key {
-        Some(kid) => kid,
-        None => {
-            let label = admin_label
-                .clone()
-                .unwrap_or_else(|| "admin-reprovision".to_string());
-            let result = create_key(
-                &state.keys_ks,
-                &state.internal_ks,
-                &state.contexts_ks,
-                &state.seed_store,
-                &state.audit_sink,
-                &state.acl_ks,
-                &auth,
-                CreateKeyParams {
-                    internal: false,
-                    key_type: KeyType::Ed25519,
-                    derivation_path: None,
-                    key_id: None,
-                    mnemonic: None,
-                    label: Some(label),
-                    context_id: Some(id.clone()),
-                },
-                "vta-context-reprovision",
-            )
-            .await?;
-            eprintln!(
-                "Minted fresh admin key '{}' in context '{id}'",
-                result.key_id
-            );
-            result.key_id
-        }
-    };
-
     let deps = ExportDeps {
         keys_ks: &state.keys_ks,
         contexts_ks: &state.contexts_ks,
         imported_ks: &state.imported_ks,
         audit: &state.audit_sink,
         acl_ks: &state.acl_ks,
+        plans_ks: &state.dids_plans_ks,
         #[cfg(feature = "webvh")]
         webvh_ks: &state.webvh_ks,
         webs_ks: &state.webs_ks,
-        seed_store: &state.seed_store,
+        engine: &state.key_engine,
     };
 
-    let bundle = build_context_provision_bundle(
-        &deps,
-        &auth,
-        ContextReprovisionInputs {
-            context_id: id.clone(),
-            key_id,
-        },
-        &vta_did,
-        vta_url.as_deref(),
-        "vta-context-reprovision",
-    )
-    .await?;
+    // Earlier reprovisions' admin entries for this context: an admin acting
+    // in exactly this context, labelled by a reprovision. Read through the
+    // entry's act scope, never its context list's emptiness. The offline
+    // caller has no entry of its own.
+    let previous: Vec<(String, Option<String>)> = crate::acl::list_acl_entries(&state.acl_ks)
+        .await?
+        .into_iter()
+        .filter(|e| {
+            is_reprovision_admin(
+                e.role == Role::Admin,
+                &e.act_scope(),
+                e.label.as_deref(),
+                &id,
+            )
+        })
+        .map(|e| (e.did, e.label))
+        .collect();
+    let decision = if previous.is_empty() {
+        PreviousDecision::Keep
+    } else {
+        match opts
+            .previous
+            .decide(std::io::IsTerminal::is_terminal(&std::io::stdin()))
+        {
+            PreviousDecision::Ask => {
+                if vta_cli_common::commands::contexts::ask_revoke_previous(&id, &previous)? {
+                    PreviousDecision::Revoke
+                } else {
+                    PreviousDecision::Keep
+                }
+            }
+            d => d,
+        }
+    };
 
-    // Ensure the derived admin DID has an ACL entry for this context.
-    // Mirrors the online cmd_context_reprovision behaviour — if the
-    // consumer is a new admin, this is the write that makes their
-    // future REST auth succeed.
-    let admin_did = bundle.admin_did.clone();
+    let label = reprovision_label(opts.admin_label.as_deref());
+    // Build and seal the bundle before anything is written: every read is
+    // done and the seal is local, so a failure up to here leaves the store as
+    // it was (R2.1). Then the entry to write, if there is none yet.
+    let resolved = opts
+        .admin
+        .clone()
+        .resolve_for(recipient.accepts_admin_grant, "vta")?;
+    if resolved != ReprovisionAdmin::RecipientKey && opts.admin_expires_at.is_some() {
+        eprintln!("--admin-expires is ignored: no provisional entry is written for a minted key.");
+    }
+    let (sealed, admin_did, entry) = match resolved {
+        ReprovisionAdmin::RecipientKey => {
+            let admin_did = recipient.client_did.clone();
+            // The request key becomes an ACL subject: never a DID document's
+            // key this VTA holds (VTI-KEY-021).
+            crate::operations::acl_subject::refuse_a_did_documents_key(
+                &state.keys_ks,
+                &state.audit_sink,
+                &auth.did,
+                &admin_did,
+                "vta-context-reprovision",
+            )
+            .await?;
+            let expires_at = opts.admin_expires_at.unwrap_or_else(|| {
+                crate::auth::session::now_epoch() + REPROVISION_PROVISIONAL_SECS
+            });
+            let (context_name, did) =
+                gather_context_did_material(&deps, &auth, &id, "vta-context-reprovision").await?;
+            let bundle = vta_sdk::context_provision::ContextAdminGrantBundle::new(
+                id.clone(),
+                context_name,
+                vta_did.clone(),
+                admin_did.clone(),
+                expires_at,
+            )
+            .with_vta_url(vta_url.clone())
+            .with_label(Some(label.clone()))
+            .with_did(did);
+            let sealed =
+                vta_cli_common::sealed_producer::seal_context_admin_grant(bundle, &recipient)
+                    .await?;
+            // A bootstrap entry (VTI-CLT-014), granted by this break-glass
+            // authority: an administrator of this context whose claim window
+            // closes at `expires_at`, and which — once the recipient rotates
+            // it onto its own long-term key with `acl/swap-key` — stands with
+            // no expiry, as the withdrawn hand-off's successor did.
+            let entry = AclEntry::new(admin_did.clone(), Role::Admin, auth.did.clone())
+                .with_contexts(vec![id.clone()])
+                .with_label(Some(label.clone()))
+                .with_claim_by(Some(expires_at));
+            (sealed, admin_did, Some(entry))
+        }
+        ReprovisionAdmin::MintLocally => {
+            // Minted here, in this process, as `pnm contexts reprovision
+            // --mint-admin-key` does (VTI-CLT-001): no key record is written,
+            // so the VTA keeps no copy it could derive or export again
+            // (VTI-CLT-002), and the secret leaves only sealed to the
+            // recipient.
+            let (credential, admin_did) = vta_cli_common::local_keygen::generate_admin_did_key(
+                vta_did.clone(),
+                vta_url.clone(),
+            );
+            eprintln!("Minted a new admin key locally: {admin_did}");
+            let bundle = build_context_provision_bundle_with_credential(
+                &deps,
+                &auth,
+                id.clone(),
+                credential,
+                admin_did.clone(),
+                &vta_did,
+                vta_url.as_deref(),
+                "vta-context-reprovision",
+            )
+            .await?;
+            let sealed =
+                vta_cli_common::sealed_producer::seal_context_provision_bundle(bundle, &recipient)
+                    .await?;
+            let entry = AclEntry::new(admin_did.clone(), Role::Admin, auth.did.clone())
+                .with_contexts(vec![id.clone()])
+                .with_label(Some(label.clone()));
+            (sealed, admin_did, Some(entry))
+        }
+        ReprovisionAdmin::ExistingKey(kid) => {
+            let kid = kid.ok_or(
+                "`vta contexts reprovision --admin-key` needs a key id offline; list them with \
+                 `vta keys list --context <id>`",
+            )?;
+            // Never a DID's verification-method key (VTI-KEY-021).
+            vta_cli_common::commands::contexts::refuse_foreign_did_admin_key("vta", &id, &kid)?;
+            // The shape check reads the id; the key's recorded purpose is what
+            // settles it, a DID's key renamed to a bare name included.
+            if let Some(record) = state
+                .keys_ks
+                .get::<crate::keys::KeyRecord>(crate::keys::store_key(&kid))
+                .await?
+            {
+                crate::operations::acl_subject::refuse_a_did_documents_key(
+                    &state.keys_ks,
+                    &state.audit_sink,
+                    &auth.did,
+                    &format!("did:key:{}", record.public_key),
+                    "vta-context-reprovision",
+                )
+                .await?;
+            }
+            let bundle = build_context_provision_bundle(
+                &deps,
+                &auth,
+                ContextReprovisionInputs {
+                    context_id: id.clone(),
+                    key_id: kid,
+                },
+                &vta_did,
+                vta_url.as_deref(),
+                "vta-context-reprovision",
+            )
+            .await?;
+            let admin_did = bundle.admin_did.clone();
+            let sealed =
+                vta_cli_common::sealed_producer::seal_context_provision_bundle(bundle, &recipient)
+                    .await?;
+            // An entry for an existing key keeps no reprovision label: it
+            // was not created to be superseded.
+            let entry = AclEntry::new(admin_did.clone(), Role::Admin, auth.did.clone())
+                .with_contexts(vec![id.clone()]);
+            (sealed, admin_did, Some(entry))
+        }
+        other => return Err(format!("admin source {other:?} is not supported offline").into()),
+    };
+    let recipient_key = sealed.provisional_until.is_some();
+
+    // Ensure the admin DID has an ACL entry for this context. Conditional: an
+    // entry written for this DID meanwhile is kept as it is, the same as one
+    // that existed before.
     let existing = crate::acl::get_acl_entry(&state.acl_ks, &admin_did).await?;
-    if existing.is_none() {
-        use crate::acl::AclEntry;
-        use chrono::Utc;
-        let entry = AclEntry::new(admin_did.clone(), Role::Admin, auth.did.clone())
-            .with_contexts(vec![id.clone()])
-            .with_created_at(Utc::now().timestamp() as u64);
-        crate::acl::store_acl_entry(&state.acl_ks, &entry).await?;
-        // The state's own sink, not the CLI store's: `create_key` above wrote
+    if existing.is_some() && recipient_key {
+        return Err(format!(
+            "the recipient's request key {admin_did} already has an ACL entry, so it was not \
+             enrolled again and nothing was written. A bootstrap request key is single-use: ask \
+             the recipient for a fresh `pnm bootstrap request`, or, to reuse this one, remove \
+             its entry first:\n\n  vta acl delete {admin_did}"
+        )
+        .into());
+    }
+    let created = match (existing, entry) {
+        (None, Some(entry)) => {
+            let entry =
+                entry.with_created_at(affinidi_time::unix_seconds(affinidi_time::now()) as u64);
+            let written = serde_json::to_vec(&entry)?;
+            crate::acl::create_acl_entry_if_absent(&state.acl_ks, &entry, None)
+                .await?
+                .is_ok()
+                .then_some(written)
+        }
+        _ => None,
+    };
+    if let Some(ref written) = created {
+        // The state's own sink, not the CLI store's: the exports above wrote
         // through it, and a second chained sink would start from a stale head.
         if let Err(audit) = vta_audit::record(
             &state.audit_sink,
@@ -1407,7 +1654,7 @@ pub async fn run_context_reprovision(
         )
         .await
         {
-            crate::acl::delete_acl_entry(&state.acl_ks, &admin_did)
+            undo_created_entry(&state.acl_ks, &admin_did, written.clone())
                 .await
                 .map_err(|undo| {
                     format!(
@@ -1424,15 +1671,196 @@ pub async fn run_context_reprovision(
             .into());
         }
         cs.persist().await?;
-        eprintln!("Created ACL entry for {admin_did} in context '{id}'");
+        if recipient_key {
+            eprintln!(
+                "Enrolled the recipient's request key {admin_did} as a provisional admin of \
+                 context '{id}'"
+            );
+        } else {
+            eprintln!("Created ACL entry for {admin_did} in context '{id}'");
+        }
     }
 
-    vta_cli_common::sealed_producer::emit_context_provision_bundle(
-        bundle,
+    let emitted = vta_cli_common::sealed_producer::emit_sealed_context_provision(
+        &sealed,
         &recipient,
         out.as_deref(),
+    );
+    if let Err(e) = emitted {
+        // The entry just written is for a bundle that was not handed out:
+        // take it back out, audited like any other offline delete.
+        if let Some(written) = created {
+            withdraw_unissued_admin_entry(&state, &cs, &id, &admin_did, written).await;
+        }
+        return Err(e);
+    }
+    if recipient_key {
+        eprintln!();
+        eprintln!(
+            "The recipient takes the grant up, before it lapses, with `pnm bootstrap open \
+             --bundle <file> --expect-digest {} --out <credential.json>` once the VTA is \
+             running and reachable at its public URL.",
+            sealed.sealed.digest
+        );
+        eprintln!(
+            "Confirm {admin_did} with the recipient over a channel other than the one that \
+             carried their request (VTI-CLT-015)."
+        );
+    }
+
+    // Earlier reprovisions' entries, now that the new bundle is out — only
+    // when this run created an entry.
+    let previous: Vec<_> = previous
+        .into_iter()
+        .filter(|(did, _)| *did != admin_did)
+        .collect();
+    if decision == PreviousDecision::Revoke && created.is_some() {
+        revoke_previous_offline(&state, &cs, &id, &previous).await;
+    } else {
+        vta_cli_common::commands::contexts::print_kept_previous("vta", &id, &previous);
+    }
+    Ok(())
+}
+
+/// Delete earlier reprovisions' admin entries, each audited as `acl.delete`
+/// before it is persisted. One that cannot be removed is reported with the
+/// command that removes it; the reprovision itself has already succeeded.
+async fn revoke_previous_offline(
+    state: &crate::server::AppState,
+    cs: &CliStore,
+    context_id: &str,
+    previous: &[(String, Option<String>)],
+) {
+    for (did, _) in previous {
+        let fix = format!("Revoke it with:\n  vta acl delete {did}");
+        let written = match vti_common::acl::get_acl_entry_with_bytes(&state.acl_ks, did).await {
+            Ok(Some((_, bytes))) => bytes,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("Could not read the earlier admin entry for {did} ({e}). {fix}");
+                continue;
+            }
+        };
+        if let Err(e) = undo_created_entry(&state.acl_ks, did, written).await {
+            eprintln!("Could not revoke the earlier admin entry for {did} ({e}). {fix}");
+            continue;
+        }
+        if let Err(e) = vta_audit::record_with_detail(
+            &state.audit_sink,
+            "acl.delete",
+            crate::cli_store::BREAK_GLASS_ACTOR,
+            Some(did),
+            "success",
+            Some(crate::cli_store::BREAK_GLASS_CHANNEL),
+            Some(context_id),
+            Some("superseded by a reprovision of the context"),
+        )
+        .await
+        {
+            eprintln!("Revoked the earlier admin entry for {did}, but its audit row failed ({e}).");
+        }
+        match cs.persist().await {
+            Ok(()) => eprintln!("Revoked the earlier admin entry for {did}."),
+            Err(e) => eprintln!("The revocation of {did} was not persisted ({e}). {fix}"),
+        }
+    }
+}
+
+/// Remove the admin entry `vta contexts reprovision` wrote for a key it
+/// minted, after the bundle carrying that key could not be emitted. Reports,
+/// rather than fails, when it cannot: the entry's key was never handed out,
+/// so it is inert, and the operator is given the command that removes it.
+async fn withdraw_unissued_admin_entry(
+    state: &crate::server::AppState,
+    cs: &CliStore,
+    context_id: &str,
+    admin_did: &str,
+    written: Vec<u8>,
+) {
+    let fix = format!(
+        "Its key was never handed out, so nobody can use it. Remove it with:\n\n  \
+         vta acl delete {admin_did}"
+    );
+    if let Err(e) = undo_created_entry(&state.acl_ks, admin_did, written).await {
+        eprintln!("The admin entry for {admin_did} could not be removed ({e}). {fix}");
+        return;
+    }
+    if let Err(e) = vta_audit::record(
+        &state.audit_sink,
+        "acl.delete",
+        crate::cli_store::BREAK_GLASS_ACTOR,
+        Some(admin_did),
+        "success",
+        Some(crate::cli_store::BREAK_GLASS_CHANNEL),
+        Some(context_id),
     )
     .await
+    {
+        eprintln!("Removed the admin entry for {admin_did}, but its audit row failed ({e}).");
+    }
+    match cs.persist().await {
+        Ok(()) => eprintln!("Removed the admin entry for {admin_did}; nothing was left behind."),
+        Err(e) => {
+            eprintln!("The removal of {admin_did}'s admin entry was not persisted ({e}). {fix}")
+        }
+    }
+}
+
+/// Undo an ACL create whose audit row could not be written: remove the entry
+/// only while it is still the one this command wrote. An entry changed since
+/// is left as it is and reported, so an undo never deletes someone else's edit.
+async fn undo_created_entry(
+    acl: &vti_common::store::KeyspaceHandle,
+    did: &str,
+    written: Vec<u8>,
+) -> Result<(), vti_common::error::AppError> {
+    if crate::acl::delete_acl_entry_if_unchanged(acl, did, written, None).await? {
+        Ok(())
+    } else {
+        Err(vti_common::error::AppError::Conflict(format!(
+            "the ACL entry for {did} changed after it was written; it was left as it is"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::run_seal;
+    use vta_sdk::sealed_transfer::{BootstrapRequest, generate_ed25519_keypair};
+
+    /// An offline seal honours the config's sealed-transfer floor, refusing a
+    /// v1 request before it reads the payload or unlocks the store.
+    #[tokio::test]
+    async fn offline_seal_refuses_a_request_below_the_configured_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[store]\ndata_dir = \"{}\"\n\n[crypto]\nmin_sealed_transfer_version = 2\n",
+                dir.path().join("data").display()
+            ),
+        )
+        .unwrap();
+        let (_seed, public) = generate_ed25519_keypair();
+        let request_path = dir.path().join("request.json");
+        std::fs::write(
+            &request_path,
+            serde_json::to_string(&BootstrapRequest::new(public, [7u8; 16], None)).unwrap(),
+        )
+        .unwrap();
+
+        let err = run_seal(
+            Some(config_path),
+            request_path,
+            dir.path().join("absent-payload.json"),
+            dir.path().join("bundle.armor"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("minimum"), "{err}");
+        assert!(!dir.path().join("bundle.armor").exists());
+    }
 }
 
 #[cfg(test)]
@@ -1460,7 +1888,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store
             .keyspace(crate::keyspaces::CONTEXTS)
             .expect("contexts keyspace");

@@ -12,7 +12,7 @@
 //! What is verified, and why an administrator cannot use this to publish a
 //! document the key holder did not sign, is in [`crate::did_log_install`].
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 use tracing::info;
 use vtc_audit::{AuditEvent, CommunityDidLogInstalledData};
 use vti_common::error::AppError;
@@ -159,12 +159,11 @@ pub(crate) async fn register_inner(
         );
     }
 
-    let now = Utc::now();
+    let now = SystemTime::now();
     let created = accepted
         .created
         .as_deref()
-        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        .map(|t| t.with_timezone(&Utc))
+        .and_then(|t| affinidi_time::parse_rfc3339(t).ok())
         .unwrap_or(now);
     // The slot's owner is the key holder — this community's VTA — whoever
     // delivered the log; the log's own proofs are what make it the owner's.
@@ -178,8 +177,8 @@ pub(crate) async fn register_inner(
     let record: DidRecord = DidRecord::builder()
         .mnemonic(ROOT_SLOT.to_string())
         .owner(owner)
-        .created_at(created)
-        .updated_at(now)
+        .created_at(vta_sdk::tt_time::stamp(created))
+        .updated_at(vta_sdk::tt_time::stamp(now))
         .version_count(accepted.entry_count as u64)
         .did_id(Some(did.clone()))
         .did_url(Some(format!("https://{host}/{ROOT_SLOT}/did.jsonl")))

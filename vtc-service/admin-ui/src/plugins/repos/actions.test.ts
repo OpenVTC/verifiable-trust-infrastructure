@@ -21,6 +21,7 @@ import {
   grantTask,
   nextUrlOf,
   reasonError,
+  repoPathError,
   reseatTask,
   revokeTask,
   segmentError,
@@ -52,7 +53,7 @@ describe("signed git-ns tasks", () => {
       },
       new Date("2026-09-23T00:00:00.000Z"),
     );
-    expect(t.taskUri).toBe("https://trusttasks.org/spec/git-ns/right/grant/0.4");
+    expect(t.taskUri).toBe("https://trusttasks.org/spec/git-ns/right/grant/0.5");
     expect(t.payload).toEqual({
       subject: BOB,
       right: "git.commit.sign",
@@ -105,7 +106,7 @@ describe("signed git-ns tasks", () => {
       consent: "elevated",
     });
     expect(archiveTask("github.com/acme/x")).toMatchObject({
-      taskUri: "https://trusttasks.org/spec/git-ns/repo/archive/0.3",
+      taskUri: "https://trusttasks.org/spec/git-ns/repo/archive/0.4",
       command: "cnm git archive github.com/acme/x",
     });
     const c = createTask({
@@ -116,7 +117,7 @@ describe("signed git-ns tasks", () => {
       description: "Gadget tools",
       personal: false,
     });
-    expect(c.taskUri).toBe("https://trusttasks.org/spec/git-ns/repo/create/0.4");
+    expect(c.taskUri).toBe("https://trusttasks.org/spec/git-ns/repo/create/0.5");
     expect(c.payload).toEqual({
       namespace: "ns_1",
       name: "gadgets",
@@ -149,7 +150,7 @@ describe("signed git-ns tasks", () => {
       "  Alice left on 2026-09-20; Bob owns most repos and agreed.  ",
     );
     expect(t.action).toBe("namespace.reseat");
-    expect(t.taskUri).toBe("https://trusttasks.org/spec/git-ns/namespace/reseat/0.4");
+    expect(t.taskUri).toBe("https://trusttasks.org/spec/git-ns/namespace/reseat/0.5");
     // Exactly the spec's three fields, statement trimmed; nothing else.
     expect(t.payload).toEqual({
       namespace: "ns_acme",
@@ -171,7 +172,7 @@ describe("signed git-ns tasks", () => {
       maintain: "maintain",
       commit: "none",
     });
-    expect(t.taskUri).toBe("https://trusttasks.org/spec/git-ns/drift/resolve/0.4");
+    expect(t.taskUri).toBe("https://trusttasks.org/spec/git-ns/drift/resolve/0.5");
     expect(t.payload).toEqual({
       resource: "github.com/acme/widgets",
       action: "revert",
@@ -239,7 +240,7 @@ describe("signed git-ns tasks", () => {
 
   it("builds a drift adopt carrying the selector and the member who receives the right", () => {
     const t = driftAdoptTask("github.com/acme/widgets", ROLE_ADDED, BOB, "git.repo.maintain", "on the team");
-    expect(t.taskUri).toBe("https://trusttasks.org/spec/git-ns/drift/resolve/0.4");
+    expect(t.taskUri).toBe("https://trusttasks.org/spec/git-ns/drift/resolve/0.5");
     expect(t.payload).toEqual({
       resource: "github.com/acme/widgets",
       action: "adopt",
@@ -302,6 +303,26 @@ describe("validation, as the specs state it", () => {
     expect(segmentError("Acme")).toMatch(/lowercase/);
     expect(segmentError("acme/widgets")).toMatch(/without slashes/);
     expect(segmentError(".github")).toMatch(/dot/);
+    expect(segmentError("a".repeat(255))).toBeNull();
+    expect(segmentError("a".repeat(256))).toMatch(/At most 255/);
+  });
+
+  it.each([
+    ["widgets", null],
+    ["experiments/widgets", null],
+    [Array(21).fill("g").join("/"), null],
+    [Array(22).fill("g").join("/"), /At most 21/],
+    ["/widgets", /slashes/],
+    ["experiments/", /slashes/],
+    ["experiments//widgets", /slashes/],
+    ["experiments/.git", /dot/],
+    ["experiments/Widgets", /lowercase/],
+    [`experiments/${"w".repeat(256)}`, /At most 255/],
+    ["", /Name the repository/],
+  ])("takes a repository path %j, each name a segment", (path, refusal) => {
+    const e = repoPathError(path);
+    if (refusal) expect(e).toMatch(refusal);
+    else expect(e).toBeNull();
   });
 
   it("wants a DID", () => {
@@ -556,7 +577,7 @@ describe("didError — DID Core syntax", () => {
       // checks it).
       "did:web:example.com#key-1",
       "did:webvh:QmBob:bob.dev#key-0",
-      `did:key:${"a".repeat(1024)}`,
+      `did:key:${"a".repeat(4096)}`,
     ]) {
       expect(didError(bad)).not.toBeNull();
     }

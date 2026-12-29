@@ -11,9 +11,10 @@ pub mod credential_exchange;
 pub mod credentials_issuance;
 pub mod device_management;
 pub mod did_management;
+#[cfg(feature = "specs-vta")]
 pub mod did_template_management;
 pub mod discovery;
-#[cfg(feature = "didcomm")]
+#[cfg(all(feature = "didcomm", feature = "specs-vtc"))]
 pub mod join_requests;
 pub mod key_management;
 /// Member-side membership-credential exchange (`members/*`) — the member → VTC
@@ -30,11 +31,11 @@ pub mod memory;
 pub mod app_state;
 /// Passkey-based login flow (`vta/auth/passkey-login-{start,finish}/1.0`).
 pub mod passkey_login;
+#[cfg(feature = "specs-core")]
 pub mod persona;
 /// Runtime Policy Decision Point management (`policy/*`) — where the
 /// declarative approvals model is read and written.
 pub mod policy_management;
-pub mod protocol_management;
 #[cfg(feature = "provision-integration")]
 pub mod provision_integration_management;
 pub mod seed_management;
@@ -42,6 +43,7 @@ pub mod vault_management;
 /// Peer identity vetting before joining a community (`spec/vetting/*`,
 /// `spec/vtc/vetting/*`) — serde shapes only; signing and verification are in
 /// `crate::vetting`.
+#[cfg(all(feature = "specs-core", feature = "specs-vtc"))]
 pub mod vetting;
 pub mod vta_management;
 
@@ -151,6 +153,12 @@ pub mod trust_task_reject_reasons {
     ///
     /// [`VtaError::UnsupportedDidMethod`]: crate::error::VtaError::UnsupportedDidMethod
     pub const UNSUPPORTED_DID_METHOD: &str = "unsupportedDidMethod";
+
+    /// `details.reason` of a `permissionDenied` refusing a write that would
+    /// give a revoked subject authority within its revoked scope
+    /// (VTI-ACL-086), on a task version that declares no `subjectRevoked`
+    /// code of its own. Also the REST body's `error`.
+    pub const SUBJECT_REVOKED: &str = "subjectRevoked";
 }
 
 /// Machine-readable `details` members the VTA puts on an

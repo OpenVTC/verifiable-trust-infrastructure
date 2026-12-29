@@ -63,17 +63,15 @@ use crate::error::VtaError;
 /// The grant a setup DID needs, scoped to the context it provisions into — never
 /// an unscoped `--role admin`, which would make it an unrestricted admin.
 ///
-/// A flow that mints (`rolls_over`) rolls the setup DID over to a long-term
-/// admin the VTA mints, so the grant is the canonical time-boxed one-time
-/// hand-off (VTI-ACL-054): without the marker, the rollover is refused
-/// (VTI-ACL-053). A flow that mints nothing keeps the setup DID as the admin,
+/// A flow that mints (`rolls_over`) rotates the setup DID's entry onto a
+/// long-term admin the VTA mints, so the grant is a bootstrap entry with a
+/// claim deadline (`--claim-by`, VTI-CLT-014): without one, the rotation is
+/// refused (VTI-ACL-053). A flow that mints nothing keeps the setup DID as the admin,
 /// so its grant is a scoped one with no expiry.
 pub(super) fn grant_hint(setup_did: &str, ask: &ProvisionAsk, rolls_over: bool) -> String {
     let context = &ask.context;
     let mut hint = if rolls_over {
-        format!(
-            "pnm acl create --did {setup_did} --role admin --contexts {context} --expires 1h --handoff"
-        )
+        format!("pnm acl create --did {setup_did} --role admin --contexts {context} --claim-by 1h")
     } else {
         format!("pnm acl create --did {setup_did} --role admin --contexts {context}")
     };
@@ -97,7 +95,8 @@ pub(super) async fn verify_authorization(
 ) -> Result<(), String> {
     let _ = tx.send(VtaEvent::CheckStart(DiagCheck::VerifyAuthorization));
 
-    // The probe tolerates an UNSIGNED reply, and only an unsigned one.
+    // The probe tolerates an UNSIGNED reply, and only an unsigned one — and
+    // says so.
     //
     // This is a diagnostic and deliberately not a gate — see the module docs:
     // refusing to provision a VTA that cannot answer it "would turn a
@@ -106,16 +105,33 @@ pub(super) async fn verify_authorization(
     // fail into a path whose failures are all swallowed below, so an agent that
     // does not sign its replies stopped producing the two findings this module
     // exists for — a missing grant and a version skew — and produced "could not
-    // ask" instead. The skew then surfaced as a bare 404 from the mint call,
-    // which is the exact failure the module was written to replace.
+    // ask" instead.
     //
-    // `trusting_unsigned_replies` is the narrow tool for it: a *present* proof
-    // is still verified and still bound to this VTA, so a rewritten reply is
-    // still refused. Only the absence of a proof is tolerated, which is what an
-    // agent predating #1334/#1335 sends. Every task that is not this advisory
+    // So the probe asks with the full check first. Only when the answer comes
+    // back *unsigned* ([`VtaError::UnsignedReply`], what an agent predating
+    // #1334/#1335 sends) does it ask again through `trusting_unsigned_replies`
+    // — a *present* proof is still verified and still bound to this VTA — and
+    // every finding read from that answer is labelled unverified, so an
+    // on-path party who strips a proof cannot make the checklist vouch for
+    // what it says (SEC-4254 VTI-B058). Every task that is not this advisory
     // probe keeps the full check.
-    let probe = client.clone().trusting_unsigned_replies();
-    let served = match probe.supported_trust_tasks(&["*"]).await {
+    let (answer, unverified) = match client.supported_trust_tasks(&["*"]).await {
+        Err(VtaError::UnsignedReply(_)) => (
+            client
+                .clone()
+                .trusting_unsigned_replies()
+                .supported_trust_tasks(&["*"])
+                .await,
+            true,
+        ),
+        other => (other, false),
+    };
+    let note = if unverified {
+        format!(" (unverified: {vta_did} did not sign its answer)")
+    } else {
+        String::new()
+    };
+    let served = match answer {
         Ok(resp) => resp.supported_types,
 
         // No grant for this DID on this VTA. The two things worth naming are
@@ -123,14 +139,31 @@ pub(super) async fn verify_authorization(
         // the operator who has run `pnm acl create` already will have run it
         // for one of those against the other.
         Err(VtaError::Forbidden(detail)) => {
+            // A level-2 VTA provisions only for a super-admin (VTI-VTA-009):
+            // the scoped grant could never pass there, so name the one that
+            // does, and why.
+            let rolls_over = required_task.is_some();
+            let (hint, why) =
+                if super::grant::vta_provisioning_needs_super_admin(vta_did).await == Some(true) {
+                    (
+                        super::grant::super_admin_grant_command(setup_did, rolls_over, ask.holder),
+                        format!(
+                            " Why no --contexts: {}. {} {}",
+                            super::grant::SUPER_ADMIN_GRANT_WHY,
+                            super::grant::SUPER_ADMIN_GRANT_RISK,
+                            super::grant::LEVEL_ONE_ALTERNATIVE
+                        ),
+                    )
+                } else {
+                    (grant_hint(setup_did, ask, rolls_over), String::new())
+                };
             // Plain text, no markdown: this string is rendered verbatim into a
             // terminal checklist row, where `**that**` is four stray asterisks.
             let msg = format!(
-                "{setup_did} is not authorized on {vta_did}. Run `{}` against that VTA \
+                "{setup_did} is not authorized on {vta_did}. Run `{hint}` against that VTA \
                  — an ACL grant is per-VTA and one made on a different VTA does not \
-                 carry — and confirm {vta_did} is the VTA you meant. ({detail})",
-                grant_hint(setup_did, ask, required_task.is_some())
-            );
+                 carry — and confirm {vta_did} is the VTA you meant.{why} ({detail})"
+            ) + &note;
             let _ = tx.send(VtaEvent::CheckDone(
                 DiagCheck::VerifyAuthorization,
                 DiagStatus::Failed(msg.clone()),
@@ -170,7 +203,7 @@ pub(super) async fn verify_authorization(
     if let Some(required) = required_task
         && !served.iter().any(|uri| uri == required)
     {
-        let msg = version_skew_message(required, &served, vta_did);
+        let msg = version_skew_message(required, &served, vta_did) + &note;
         let _ = tx.send(VtaEvent::CheckDone(
             DiagCheck::VerifyAuthorization,
             DiagStatus::Failed(msg.clone()),
@@ -181,7 +214,7 @@ pub(super) async fn verify_authorization(
     let _ = tx.send(VtaEvent::CheckDone(
         DiagCheck::VerifyAuthorization,
         DiagStatus::Ok(format!(
-            "{setup_did} is authorized on {vta_did}; it serves {} task types",
+            "{setup_did} is authorized on {vta_did}; it serves {} task types{note}",
             served.len()
         )),
     ));
@@ -229,6 +262,74 @@ fn version_skew_message(required: &str, served: &[String], vta_did: &str) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SEC-4254 VTI-B058: an unsigned discovery answer is still read — an
+    /// agent predating reply signing must not lose the probe's findings — but
+    /// only after the verified ask failed for want of a proof, and every finding
+    /// taken from it says it is unverified.
+    #[tokio::test]
+    async fn an_unsigned_discovery_answer_is_labelled_unverified() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let unsigned = serde_json::json!({
+            "id": "urn:uuid:00000000-0000-4000-8000-0000000000b5",
+            "type": format!("{}#response", crate::trust_tasks::TASK_TRUST_TASK_DISCOVERY_0_3),
+            "issuer": "did:key:zAgent",
+            "recipient": "did:key:zClient",
+            "issuedAt": "2026-01-01T00:00:00Z",
+            "payload": { "supportedTypes": [V0_3] }
+        });
+        Mock::given(method("POST"))
+            .and(path("/trust-tasks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(unsigned))
+            // The verified ask, then the tolerant one.
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let (did, secret) = {
+            use ed25519_dalek::SigningKey;
+            let sk = SigningKey::from_bytes(&[7u8; 32]);
+            let did = format!(
+                "did:key:{}",
+                crate::did_key::ed25519_multibase_pubkey(&sk.verifying_key().to_bytes())
+            );
+            let mut buf = vec![0x80, 0x26];
+            buf.extend_from_slice(&[7u8; 32]);
+            (did, multibase::encode(multibase::Base::Base58Btc, &buf))
+        };
+        let client = VtaClient::authenticated(
+            &server.uri(),
+            crate::client::ClientIdentity {
+                client_did: did.clone(),
+                private_key_multibase: secret,
+                vta_did: "did:key:zAgent".into(),
+                verification_method: None,
+                ml_dsa_65: None,
+            },
+            "token".into(),
+        )
+        .await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ask = ProvisionAsk::vta_admin("ctx");
+        verify_authorization(&client, &did, "did:key:zAgent", &ask, Some(V0_3), &tx)
+            .await
+            .expect("an advisory probe does not refuse");
+        drop(tx);
+        let mut done = None;
+        while let Some(ev) = rx.recv().await {
+            if let VtaEvent::CheckDone(_, status) = ev {
+                done = Some(status);
+            }
+        }
+        match done {
+            Some(DiagStatus::Ok(msg)) => assert!(msg.contains("unverified"), "{msg}"),
+            other => panic!("expected an Ok finding, got {other:?}"),
+        }
+    }
 
     const V0_3: &str = "https://trusttasks.org/spec/provision/integration/0.3";
     const V0_2: &str = "https://trusttasks.org/spec/provision/integration/0.2";
@@ -299,17 +400,17 @@ mod grant_hint_tests {
     use super::ProvisionAsk;
     use super::grant_hint;
 
-    /// A flow that rolls over is told the scoped, time-boxed hand-off grant
-    /// (VTI-ACL-054); one that does not, a scoped permanent one. Neither is
+    /// A flow that rolls over is told the scoped bootstrap grant with a claim
+    /// deadline (VTI-CLT-014); one that does not, a scoped permanent one. Neither is
     /// ever told an unscoped `--role admin`, which would be an unrestricted
     /// admin.
     #[test]
-    fn the_grant_hint_is_scoped_and_carries_the_handoff_when_it_rolls_over() {
+    fn the_grant_hint_is_scoped_and_carries_the_claim_window_when_it_rolls_over() {
         let ask = ProvisionAsk::vta_admin_rotated("vtc");
         let rolling = grant_hint("did:key:zSetup", &ask, true);
         assert_eq!(
             rolling,
-            "pnm acl create --did did:key:zSetup --role admin --contexts vtc --expires 1h --handoff"
+            "pnm acl create --did did:key:zSetup --role admin --contexts vtc --claim-by 1h"
         );
         let staying = grant_hint("did:key:zSetup", &ask, false);
         assert_eq!(
@@ -326,8 +427,8 @@ mod grant_hint_tests {
         let ask = ProvisionAsk::vta_admin_rotated("vtc").as_holder();
         assert_eq!(
             grant_hint("did:key:zSetup", &ask, true),
-            "pnm acl create --did did:key:zSetup --role admin --contexts vtc --expires 1h \
-             --handoff --capabilities persona-holder"
+            "pnm acl create --did did:key:zSetup --role admin --contexts vtc --claim-by 1h \
+             --capabilities persona-holder"
         );
         assert_eq!(
             grant_hint("did:key:zSetup", &ask, false),

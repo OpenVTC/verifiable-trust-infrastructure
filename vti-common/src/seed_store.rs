@@ -49,4 +49,16 @@ pub trait SeedStore: Send + Sync {
     fn set_persists_across_restart(&self) -> bool {
         true
     }
+
+    /// Whether this backend keeps the secret in cleartext on disk or in
+    /// config (the plaintext file and the inlined config secret).
+    ///
+    /// A service that derives its at-rest storage key from this secret uses
+    /// this to warn, at every boot, that the store's encryption is only as
+    /// strong as the file permissions on that cleartext copy. `false` by
+    /// default: every real secret store (OS keyring, encrypted file, cloud
+    /// secret managers, Vault, Kubernetes, TEE KMS) protects the secret.
+    fn holds_secret_in_cleartext(&self) -> bool {
+        false
+    }
 }

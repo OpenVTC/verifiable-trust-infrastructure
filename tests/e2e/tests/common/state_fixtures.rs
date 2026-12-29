@@ -204,6 +204,7 @@ impl StateFixture {
 /// family; REST ops ignore them but the shared bundle still carries them.
 pub struct OpInfra {
     seed: PlaintextSeedStore,
+    engine: vta_service::keys::engine::KeyEngine,
     resolver: DIDCacheClient,
     bridge: Arc<DIDCommBridge>,
     telemetry: SharedTelemetrySink,
@@ -229,6 +230,9 @@ impl OpInfra {
         ));
         Self {
             seed: PlaintextSeedStore::new(&fx.store.data_dir),
+            engine: vta_service::keys::engine::KeyEngine::new(Arc::new(PlaintextSeedStore::new(
+                &fx.store.data_dir,
+            ))),
             resolver,
             bridge: Arc::new(DIDCommBridge::placeholder()),
             telemetry,
@@ -247,13 +251,14 @@ impl OpInfra {
             imported_ks: &fx.store.imported_ks,
             contexts_ks: &fx.store.contexts_ks,
             webvh_ks: &fx.store.webvh_ks,
+            plans_ks: &fx.store.dids_plans_ks,
             webs_ks: &fx.store.webs_ks,
             webs_host: None,
             audit: &fx.store.audit,
             snapshot_ks: &fx.store.snapshot_ks,
             service_state_ks: &fx.store.service_state_ks,
             drains_ks: &fx.store.drains_ks,
-            seed_store: &self.seed,
+            key_engine: &self.engine,
             did_resolver: &self.resolver,
             didcomm_bridge: &self.bridge,
             telemetry: &self.telemetry,

@@ -1,8 +1,8 @@
 //! The ballot box end to end: register, tickets, casts, revotes, the board, the result.
 
-use chrono::{DateTime, Duration, Utc};
 use rand::{SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 use vti_voting::{
     board::{Hash, verify_consistency, verify_inclusion},
     election::{Election, ElectionId},
@@ -11,6 +11,46 @@ use vti_voting::{
     service::{BallotBox, Caller},
     voter::{Ticket, Voter},
 };
+
+/// A journalled election whose `votingKey` no longer decodes was written in an earlier key
+/// format (PCS 0.1, before #3007): the restore names the election and says so, as
+/// `RESTORE_EARLIER_FORMAT`, never as a malformed request nobody sent.
+#[test]
+fn a_journal_in_an_earlier_key_format_is_named_as_one() {
+    use std::sync::Arc;
+    use vti_voting::service::{MemoryJournal, NoJournal, RESTORE_EARLIER_FORMAT};
+
+    let s = setup("public", "replace", false);
+    let journal = Arc::new(MemoryJournal::default());
+    let mut bb = BallotBox::with_journal(BOX, journal.clone());
+    let reg_payload = json!({
+        "community": COMMUNITY,
+        "manifest": s.manifest,
+        "manifestDigest": digest_multibase(&s.digest),
+        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": s.reg.public_text(&s.election()).unwrap() },
+    });
+    bb.register(COMMUNITY, &reg_payload, t("2026-10-30T00:00:00Z"))
+        .unwrap();
+
+    let mut contents = journal.contents();
+    let stored = contents
+        .iter_mut()
+        .find_map(|r| r.election.as_mut())
+        .expect("the registration is journalled");
+    // Multibase base58btc that decodes to bytes no current key is.
+    stored.parameters["votingKey"] = json!("z1111111111111111");
+
+    let Err(f) = BallotBox::restore(BOX, Arc::new(NoJournal), contents) else {
+        panic!("a key in an earlier format restored");
+    };
+    assert_eq!(f.local, RESTORE_EARLIER_FORMAT);
+    let id = s.manifest["electionId"].as_str().unwrap();
+    assert!(
+        f.reason.contains(id),
+        "the failure names the election: {}",
+        f.reason
+    );
+}
 
 #[test]
 fn a_restored_ballot_box_answers_as_the_original() {
@@ -24,7 +64,7 @@ fn a_restored_ballot_box_answers_as_the_original() {
         "community": COMMUNITY,
         "manifest": s.manifest,
         "manifestDigest": digest_multibase(&s.digest),
-        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": s.reg.public_text().unwrap() },
+        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": s.reg.public_text(&s.election()).unwrap() },
     });
     bb.register(COMMUNITY, &reg_payload, t("2026-10-30T00:00:00Z"))
         .unwrap();
@@ -69,8 +109,8 @@ const COMMUNITY: &str = "did:webvh:QmCommunity:vtc.example.org";
 const BOX: &str = "did:webvh:QmVote:vote.example.net";
 const AUDITOR: &str = "did:webvh:QmAudit:audit.example.com";
 
-fn t(s: &str) -> DateTime<Utc> {
-    s.parse().unwrap()
+fn t(s: &str) -> SystemTime {
+    affinidi_time::parse_rfc3339(s).unwrap()
 }
 
 fn manifest(visibility: &str, revote: &str, early: bool) -> Value {
@@ -114,7 +154,7 @@ fn setup(visibility: &str, revote: &str, early: bool) -> Setup {
         "community": COMMUNITY,
         "manifest": manifest,
         "manifestDigest": digest_multibase(&digest),
-        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text().unwrap() },
+        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text(&Election::new(COMMUNITY, ElectionId::new("agm-2027").unwrap(), digest).unwrap()).unwrap() },
     });
     let answer = bb
         .register(COMMUNITY, &payload, t("2026-10-30T00:00:00Z"))
@@ -139,13 +179,16 @@ impl Setup {
     }
 
     fn voter(&self, seed: u64) -> (Voter, Ticket) {
-        let params = self.reg.params();
+        let params = self.reg.params(&self.election());
         let mut r = StdRng::seed_from_u64(seed);
         let v = Voter::generate(&params, &mut r).unwrap();
         let e = self.election();
         let (req, st) = v.ticket_request(&params, &e, &mut r).unwrap();
-        let pre = self.reg.issue_ticket(&e, v.id(), &req, &mut r).unwrap();
-        let ticket = v.accept_ticket(&params, &e, &pre, &st).unwrap();
+        let pre = self
+            .reg
+            .issue_ticket(&e, &v.id(&params).unwrap(), &req, &mut r)
+            .unwrap();
+        let ticket = v.accept_ticket(&params, &e, &pre, st).unwrap();
         (v, ticket)
     }
 
@@ -166,7 +209,7 @@ impl Setup {
     fn cast_payload(&self, v: &Voter, ticket: &Ticket, ballot: &Value, seed: u64) -> Value {
         let cast = v
             .cast_wire(
-                &self.reg.params(),
+                &self.reg.params(&self.election()),
                 ticket,
                 ballot,
                 &mut StdRng::seed_from_u64(seed),
@@ -294,15 +337,18 @@ fn the_box_counts_a_communitys_unfinished_elections() {
     let mut s = setup("public", "replace", false);
     assert!(s.bb.holds(COMMUNITY, "agm-2027"));
     assert!(!s.bb.holds(COMMUNITY, "another"));
-    assert_eq!(s.bb.unfinished(COMMUNITY), 1);
-    assert_eq!(s.bb.unfinished("did:webvh:QmOther:other.example.org"), 0);
+    assert_eq!(s.bb.load(COMMUNITY).unfinished, 1);
+    assert_eq!(
+        s.bb.load("did:webvh:QmOther:other.example.org").unfinished,
+        0
+    );
     s.bb.cancel(
         COMMUNITY,
         &json!({ "community": COMMUNITY, "electionId": "agm-2027", "reason": "test" }),
         t("2026-11-04T00:00:00Z"),
     )
     .unwrap();
-    assert_eq!(s.bb.unfinished(COMMUNITY), 0);
+    assert_eq!(s.bb.load(COMMUNITY).unfinished, 0);
 }
 
 #[test]
@@ -430,7 +476,7 @@ fn vot_070_the_board_closes_and_tallies_on_its_own_clock() {
             .local,
         "notTallied"
     );
-    let after = t("2026-11-07T18:00:00Z") + Duration::seconds(1);
+    let after = t("2026-11-07T18:00:00Z") + Duration::from_secs(1);
     let r = s.bb.result(Caller::Anonymous, &s.sel(), after).unwrap();
     assert_eq!(r["state"], "tallied");
     assert_eq!(r["provisional"], false);
@@ -481,7 +527,7 @@ fn vot_012_013_only_the_community_registers_closes_or_cancels() {
         "community": COMMUNITY,
         "manifest": other,
         "manifestDigest": digest_multibase(&manifest_digest(&other).unwrap()),
-        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": s.reg.public_text().unwrap() },
+        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": s.reg.public_text(&s.election()).unwrap() },
     });
     assert_eq!(
         s.bb.register(COMMUNITY, &payload, now).unwrap_err().local,

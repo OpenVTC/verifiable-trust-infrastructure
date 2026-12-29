@@ -36,6 +36,13 @@ pub const STUB_WEBVH_DID_URL: &str = "https://webvh-host.test/dids/persona/did.j
 /// - a request without a proof made for `authentication` is refused with
 ///   `proofRequired` / `proofInvalid`, so a VTA that stopped signing would fail
 ///   every round-trip rather than pass against a lenient stub;
+/// - a request whose issuer is a DID this host serves has its proof verified
+///   against the issuer's document **as this host serves it** — the head of
+///   the log it holds — as the real control plane's `TransportBoundVerifier`
+///   does: a key the served document does not list under `authentication` is
+///   `proofInvalid`, however valid the new log being published (#3284
+///   re-review, M1). An issuer it does not serve (the test VTA's `did:key`) is
+///   checked for its proof's purpose only;
 /// - each request payload must parse as the generated type for its task
 ///   (unknown members refused), so a wrong shape is `malformedRequest`;
 /// - every answer is a `#response` threaded to the request, addressed back to
@@ -52,9 +59,23 @@ pub struct StubWebvhHost {
     /// again — lets a test simulate a transient host outage and assert the VTA
     /// self-recovers. Shared with the handler.
     fail_puts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Number of upcoming `did/register` publishes to **accept** and then
+    /// answer with an error — a reply lost after the publish landed, so a test
+    /// can show the VTA reads the host's head back rather than trusting the
+    /// error. Shared with the handler.
+    lose_replies: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Number of `did/delete` requests the host has accepted, so a test can
     /// tell a deletion that reached the host from one that did not.
     deletes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The `versionId` of the last log published to each slot, so `did/info`
+    /// answers what the host serves.
+    heads: StubHeads,
+    /// The log each slot serves at its `didUrl` (`/logs/<slot>/did.jsonl`),
+    /// as resolvers would read it.
+    logs: StubHeads,
+    /// The slots `did/list` answers, each with the DID it names, if any
+    /// ([`StubWebvhHost::list_slot`]).
+    listed: StubListing,
     /// When set, replies are signed by a key that is not the host's, while
     /// still naming the host's verification method — a forged answer.
     forge_replies: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -66,6 +87,9 @@ pub struct StubWebvhHost {
 /// served from the seeded cache, not the network.
 /// The invite token the stub host admits a self-registering VTA with.
 pub const STUB_INVITE_TOKEN: &str = "stub-invite-token";
+/// An invite the stub host admits only at `account/register/0.1`: at 0.2 it
+/// answers `unsupportedType`, as a host that predates 0.2 does.
+pub const STUB_INVITE_TOKEN_PRE_0_2: &str = "stub-invite-token-pre-0-2";
 /// The claim code that goes with [`STUB_INVITE_TOKEN`].
 pub const STUB_INVITE_CLAIM_CODE: &str = "stub-claim-code";
 /// The path prefix the stub host's `server/info` opens to self-registration.
@@ -114,27 +138,14 @@ impl StubWebvhHost {
         use std::sync::atomic::AtomicUsize;
 
         let fail_puts = Arc::new(AtomicUsize::new(0));
+        let lose_replies = Arc::new(AtomicUsize::new(0));
         let deletes = Arc::new(AtomicUsize::new(0));
-        let forge_replies = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let heads = StubHeads::default();
+        let logs = StubHeads::default();
+        let listed = StubListing::default();
 
-        let router =
-            axum::Router::new().route(
-                "/api/trust-tasks",
-                post({
-                    let fail_puts = fail_puts.clone();
-                    let deletes = deletes.clone();
-                    let forge_replies = forge_replies.clone();
-                    move |axum::Json(doc): axum::Json<serde_json::Value>| {
-                        let fail_puts = fail_puts.clone();
-                        let deletes = deletes.clone();
-                        let forge = forge_replies.load(std::sync::atomic::Ordering::SeqCst);
-                        async move {
-                            axum::Json(stub_host_answer(&doc, &fail_puts, &deletes, forge).await)
-                        }
-                    }
-                }),
-            );
-
+        // Bound first, so `did/info` can name the URL this host serves its
+        // logs at.
         // The VTA reaches this loopback host over plain http, which its
         // outbound REST send allows only with private endpoints enabled for
         // the process (`VTA_ALLOW_PRIVATE_ENDPOINTS`).
@@ -144,6 +155,63 @@ impl StubWebvhHost {
             .expect("bind stub webvh host port");
         let addr = listener.local_addr().expect("stub host local addr");
         let base_url = format!("http://{addr}");
+        let forge_replies = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let router = axum::Router::new()
+            .route(
+                "/api/trust-tasks",
+                post({
+                    let fail_puts = fail_puts.clone();
+                    let lose_replies = lose_replies.clone();
+                    let deletes = deletes.clone();
+                    let heads = heads.clone();
+                    let logs = logs.clone();
+                    let listed = listed.clone();
+                    let base_url = base_url.clone();
+                    let forge_replies = forge_replies.clone();
+                    move |axum::Json(doc): axum::Json<serde_json::Value>| {
+                        let fail_puts = fail_puts.clone();
+                        let lose_replies = lose_replies.clone();
+                        let deletes = deletes.clone();
+                        let heads = heads.clone();
+                        let logs = logs.clone();
+                        let listed = listed.clone();
+                        let base_url = base_url.clone();
+                        let forge = forge_replies.load(std::sync::atomic::Ordering::SeqCst);
+                        async move {
+                            axum::Json(
+                                stub_host_answer(
+                                    &doc,
+                                    &fail_puts,
+                                    &lose_replies,
+                                    &deletes,
+                                    &heads,
+                                    &logs,
+                                    &listed,
+                                    &base_url,
+                                    forge,
+                                )
+                                .await,
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/logs/{slot}/did.jsonl",
+                axum::routing::get({
+                    let logs = logs.clone();
+                    move |axum::extract::Path(slot): axum::extract::Path<String>| {
+                        let log = logs.lock().unwrap().get(&slot).cloned();
+                        async move {
+                            match log {
+                                Some(log) => (axum::http::StatusCode::OK, log),
+                                None => (axum::http::StatusCode::NOT_FOUND, String::new()),
+                            }
+                        }
+                    }
+                }),
+            );
 
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
@@ -157,7 +225,11 @@ impl StubWebvhHost {
         StubWebvhHost {
             base_url,
             fail_puts,
+            lose_replies,
             deletes,
+            heads,
+            logs,
+            listed,
             forge_replies,
             shutdown: Some(tx),
             handle: Some(handle),
@@ -176,6 +248,62 @@ impl StubWebvhHost {
         self.fail_puts.store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Accept the next `n` publishes (`did/register`) — the host then serves
+    /// them — but answer each with `internalError`: a reply lost after the
+    /// publish landed.
+    pub fn lose_next_publish_replies(&self, n: usize) {
+        self.lose_replies
+            .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The `versionId` the host serves for `slot`, as `did/info` reports it.
+    pub fn served_version(&self, slot: &str) -> Option<String> {
+        self.heads.lock().unwrap().get(slot).cloned()
+    }
+
+    /// Answer `did/list` with `slot` and the DID it names from now on, beside
+    /// any added before, instead of the one default slot.
+    pub fn list_slot(&self, slot: &str, did: Option<&str>) {
+        let mut listed = self.listed.lock().unwrap();
+        listed.retain(|(s, _)| s != slot);
+        listed.push((slot.to_string(), did.map(str::to_string)));
+    }
+
+    /// Serve `version_id` for `slot` from now on, as though a publish had
+    /// landed late — one the VTA was told failed.
+    pub fn serve_version_late(&self, slot: &str, version_id: &str) {
+        self.heads
+            .lock()
+            .unwrap()
+            .insert(slot.to_string(), version_id.to_string());
+    }
+
+    /// Serve `log` for `slot` from now on, head and log alike, as though a
+    /// publish of it had landed late.
+    pub fn serve_log_late(&self, slot: &str, log: &str) {
+        if let Some(version) = last_version_id(log) {
+            self.heads.lock().unwrap().insert(slot.to_string(), version);
+        }
+        self.logs
+            .lock()
+            .unwrap()
+            .insert(slot.to_string(), log.to_string());
+    }
+
+    /// Serve `log` at `slot`'s URL without changing what `did/info` names as
+    /// its head: a host whose word and log disagree.
+    pub fn serve_log(&self, slot: &str, log: &str) {
+        self.logs
+            .lock()
+            .unwrap()
+            .insert(slot.to_string(), log.to_string());
+    }
+
+    /// The log the host serves for `slot`, if any.
+    pub fn served_log(&self, slot: &str) -> Option<String> {
+        self.logs.lock().unwrap().get(slot).cloned()
+    }
+
     /// How many `did/delete` requests the host has accepted.
     pub fn deletes(&self) -> usize {
         self.deletes.load(std::sync::atomic::Ordering::SeqCst)
@@ -188,11 +316,141 @@ impl StubWebvhHost {
     }
 }
 
+/// The `versionId` of the last log each slot was published with.
+type StubListing = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+type StubHeads = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
+
+/// The document `did` has at the head of a log this host serves, if it serves
+/// one for it.
+///
+/// A `did:scid:vh:1` issuer is served by the `did:webvh` log carrying its
+/// SCID that lists it in `alsoKnownAs` (VTI-KEY-164, VTI-KEY-166), its
+/// document read as a resolver reads the did:scid: the log's head with every
+/// id under the did:scid (VTI-KEY-161). So a did:scid VTA's requests are
+/// verified against what the host serves, as a did:webvh VTA's are.
+///
+/// A stub, not a resolver. What it leaves out:
+/// - **`alsoKnownAs` is required.** A did:scid issuer is served only by a log
+///   that lists it; whatever a resolver would make of a log that does not,
+///   this stub finds no document, so a test of an unlisted alias needs
+///   another host.
+/// - **No resolver cache.** Every request is checked against the head as it
+///   is now; a host whose resolver still holds the previous document — the
+///   window a rotation's publish-then-swap exists for — is not modelled.
+/// - **No deactivation check.** A deactivated log's head is served like any
+///   other.
+/// - **No `src` routing.** A `?src=` on the issuer is ignored: every log the
+///   stub holds is searched for the SCID, wherever `src` points.
+fn served_document(logs: &StubHeads, did: &str) -> Option<serde_json::Value> {
+    let scid_identity = vta_sdk::did_scid::is_scid(did).then(|| vta_sdk::did_scid::identity(did));
+    logs.lock().unwrap().values().find_map(|log| {
+        let head: serde_json::Value =
+            serde_json::from_str(log.lines().rev().find(|l| !l.trim().is_empty())?).ok()?;
+        let state = &head["state"];
+        if state["id"] == did {
+            return Some(state.clone());
+        }
+        let bare = scid_identity.as_deref()?;
+        let webvh = state["id"].as_str()?;
+        if vta_sdk::did_scid::scid_forms(webvh)?.0 != bare {
+            return None;
+        }
+        let listed = state["alsoKnownAs"].as_array().is_some_and(|aka| {
+            aka.iter().any(|a| {
+                a.as_str()
+                    .is_some_and(|a| vta_sdk::did_scid::identity(a) == bare)
+            })
+        });
+        if !listed {
+            return None;
+        }
+        let text = serde_json::to_string(state)
+            .ok()?
+            .replace(&format!("\"{webvh}\""), &format!("\"{bare}\""))
+            .replace(&format!("\"{webvh}#"), &format!("\"{bare}#"));
+        serde_json::from_str(&text).ok()
+    })
+}
+
+/// Verify `doc`'s proof against `served`, the issuer's document as this host
+/// serves it, and bind the proven signer to the issuer.
+async fn verify_against_served(
+    doc: &serde_json::Value,
+    issuer: &str,
+    served: serde_json::Value,
+) -> Result<(), String> {
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+    let document: affinidi_tdk::did_common::Document =
+        serde_json::from_value(served).map_err(|e| format!("served document: {e}"))?;
+    let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .map_err(|e| format!("resolver: {e}"))?;
+    resolver.add_did_document(issuer, document).await;
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+        doc,
+        &vta_sdk::trust_task_proof::TrustTaskVmResolver::new(resolver),
+    )
+    .await
+    .map_err(|e| format!("the proof does not verify against the issuer's served document: {e}"))?;
+    if signer != issuer {
+        return Err(format!("signed by {signer}, not the issuer {issuer}"));
+    }
+    Ok(())
+}
+
+/// The `versionId` of a `did.jsonl`'s last entry.
+fn last_version_id(did_log: &str) -> Option<String> {
+    did_log
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|e| e["versionId"].as_str().map(str::to_string))
+}
+
+/// Whether a mediator's answer to a REST `forward` says it took the message:
+/// `"Forwarded"`. For a next hop with an account on this mediator — every
+/// recipient the harness sends to — that answer is given only after the
+/// message is stored in the recipient's inbox (`store_forwarded_message` is
+/// awaited before it); a refusal is an HTTP error, not this.
+#[cfg(feature = "transport-harness")]
+fn forward_taken(answer: &affinidi_messaging_sdk::transports::SendMessageResponse) -> bool {
+    matches!(
+        answer,
+        affinidi_messaging_sdk::transports::SendMessageResponse::RestAPI(body)
+            if body.get("data").and_then(serde_json::Value::as_str) == Some("Forwarded")
+    )
+}
+
+/// A frame `to` cannot unpack: an anoncrypted DIDComm message, which a
+/// listener's SDK refuses by policy, reports on its unprocessable channel and
+/// deletes. Returns its id and the packed JWE.
+#[cfg(feature = "transport-harness")]
+async fn unreadable_frame(atm: &affinidi_tdk::messaging::ATM, to: &str) -> (String, String) {
+    let msg = affinidi_tdk::didcomm::Message::build(
+        uuid::Uuid::new_v4().to_string(),
+        "https://example.org/unreadable/1.0".to_string(),
+        serde_json::json!({}),
+    )
+    .to(to.to_string())
+    .finalize();
+    let (jwe, _) = atm
+        .pack_encrypted(&msg, to, None, None)
+        .await
+        .expect("anoncrypt pack");
+    (msg.id, jwe)
+}
+
 /// The stub hosting service's answer to one request document.
 async fn stub_host_answer(
     doc: &serde_json::Value,
     fail_puts: &std::sync::atomic::AtomicUsize,
+    lose_replies: &std::sync::atomic::AtomicUsize,
     deletes: &std::sync::atomic::AtomicUsize,
+    heads: &StubHeads,
+    logs: &StubHeads,
+    listed: &StubListing,
+    base_url: &str,
     forge: bool,
 ) -> serde_json::Value {
     use serde_json::{Value, json};
@@ -212,9 +470,26 @@ async fn stub_host_answer(
             "type": "https://trusttasks.org/spec/trust-task-error/0.5",
             "issuer": STUB_WEBVH_SERVER_DID,
             "recipient": requester,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": { "code": code, "message": message, "retryable": false },
         })
+    };
+
+    // A reply signed with the stub host's key, as the host signs its answers.
+    let signed = |doc: Value| -> Value {
+        let mut reply: trust_tasks_rs::TrustTask<Value> =
+            serde_json::from_value(doc).expect("the stub's reply is a Trust Task");
+        sign_with_vm(
+            if forge {
+                STUB_WEBVH_SERVER_SEED.wrapping_add(1)
+            } else {
+                STUB_WEBVH_SERVER_SEED
+            },
+            &format!("{STUB_WEBVH_SERVER_DID}#key-0"),
+            "authentication",
+            &mut reply,
+        );
+        serde_json::to_value(&reply).expect("the stub's reply serialises")
     };
 
     let task = type_uri.strip_prefix(DM).unwrap_or_default().to_string();
@@ -235,6 +510,16 @@ async fn stub_host_answer(
     }
     if doc["recipient"] != STUB_WEBVH_SERVER_DID {
         return error("malformedRequest", "not addressed to this service");
+    }
+    // An issuer this host serves: its proof, against the document served now.
+    // Refused signed, as the real host signs its refusals, so the client
+    // believes it: a refusal of the key is how the VTA learns its own key is
+    // retired (#3284 fourth review, S5).
+    if doc.get("proof").is_some()
+        && let Some(served) = served_document(logs, &requester)
+        && let Err(e) = verify_against_served(doc, &requester, served).await
+    {
+        return signed(error("proofInvalid", &e));
     }
 
     let payload = doc["payload"].clone();
@@ -277,28 +562,44 @@ async fn stub_host_answer(
                 }],
             }),
         ),
-        "account/register/0.1" => {
-            if payload["admission"]["invite"]["token"] != STUB_INVITE_TOKEN
+        "account/register/0.2"
+            if payload["admission"]["invite"]["token"] == STUB_INVITE_TOKEN_PRE_0_2 =>
+        {
+            // Signed, as the host signs every answer: an unsigned refusal is
+            // not believed, so it would never read as "not served".
+            return signed(error(
+                "unsupportedType",
+                "this host serves account/register/0.1",
+            ));
+        }
+        "account/register/0.1" | "account/register/0.2" => {
+            let token = &payload["admission"]["invite"]["token"];
+            if (token != STUB_INVITE_TOKEN && token != STUB_INVITE_TOKEN_PRE_0_2)
                 || payload["admission"]["invite"]["claimCode"] != STUB_INVITE_CLAIM_CODE
             {
-                return json!({
+                return signed(json!({
                     "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
                     "threadId": request_id,
                     "type": "https://trusttasks.org/spec/trust-task-error/0.5",
                     "issuer": STUB_WEBVH_SERVER_DID,
                     "recipient": requester,
-                    "issuedAt": chrono::Utc::now()
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                     "payload": {
                         "code": "did-management/account/register:admissionRefused",
                         "message": "unknown invite",
                         "retryable": false,
                         "details": { "reason": "unknownInvite" },
                     },
-                });
+                }));
             }
+            #[allow(deprecated)] // 0.1 is superseded by 0.2; the stub serves both
+            let conforms_0_1 = conforms::<dm::account::register::v0_1::Payload>(&payload);
             (
-                conforms::<dm::account::register::v0_1::Payload>(&payload),
+                if task == "account/register/0.2" {
+                    conforms::<dm::account::register::v0_2::Payload>(&payload)
+                } else {
+                    conforms_0_1
+                },
                 json!({
                     "account": account("active"),
                     "record": record(payload["path"].as_str().unwrap_or("stub-mnemonic")),
@@ -328,10 +629,39 @@ async fn stub_host_answer(
                 // A transient outage: the publish did not land.
                 return error("internalError", "the host is unavailable");
             }
+            if let (Some(path), Some(version)) = (
+                payload["path"].as_str(),
+                payload["didData"].as_str().and_then(last_version_id),
+            ) {
+                heads.lock().unwrap().insert(path.to_string(), version);
+                if let Some(log) = payload["didData"].as_str() {
+                    logs.lock()
+                        .unwrap()
+                        .insert(path.to_string(), log.to_string());
+                }
+            }
+            #[allow(deprecated)] // as above
+            let lose_reply = lose_replies
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if lose_reply {
+                // The publish landed; the caller is told it did not.
+                return error("internalError", "the host is unavailable");
+            }
             (
                 conforms::<dm::did::register::v0_1::Payload>(&payload),
                 json!({ "record": record("stub-mnemonic") }),
             )
+        }
+        "did/info/0.1" => {
+            let mnemonic = payload["mnemonic"].as_str().unwrap_or("stub-mnemonic");
+            let mut answer = json!({ "record": record(mnemonic) });
+            // Where this host serves the slot's log, so a reader can check it.
+            answer["record"]["didUrl"] = json!(format!("{base_url}/logs/{mnemonic}/did.jsonl"));
+            if let Some(version) = heads.lock().unwrap().get(mnemonic) {
+                answer["logSummary"] = json!({ "latestVersionId": version });
+            }
+            (conforms::<dm::did::info::v0_1::Payload>(&payload), answer)
         }
         "did/delete/0.1" => {
             let ok = conforms::<dm::did::delete::v0_1::Payload>(&payload);
@@ -371,20 +701,31 @@ async fn stub_host_answer(
         // has **no** record of, so a reconcile against it reports both arms
         // (the slot is host-only; the DID a test mints is agent-only), and
         // `servers/retire-orphan` has something retireable.
-        "did/list/0.2" => (
-            conforms::<dm::did::list::v0_2::Payload>(&payload),
-            json!({
-                "records": [{
-                    "mnemonic": "cov-orphan-slot",
-                    "owner": requester,
-                    "domain": "webvh-host.test",
-                    "disabled": false,
-                    "createdAt": CREATED,
-                    "updatedAt": CREATED,
-                    "versionCount": 0,
-                }],
-            }),
-        ),
+        "did/list/0.2" => (conforms::<dm::did::list::v0_2::Payload>(&payload), {
+            let mut slots = listed.lock().unwrap().clone();
+            if slots.is_empty() {
+                slots.push(("cov-orphan-slot".into(), None));
+            }
+            let records: Vec<_> = slots
+                .into_iter()
+                .map(|(slot, did)| {
+                    let mut record = json!({
+                        "mnemonic": slot,
+                        "owner": requester,
+                        "domain": "webvh-host.test",
+                        "disabled": false,
+                        "createdAt": CREATED,
+                        "updatedAt": CREATED,
+                        "versionCount": 0,
+                    });
+                    if let Some(did) = did {
+                        record["didId"] = json!(did);
+                    }
+                    record
+                })
+                .collect();
+            json!({ "records": records })
+        }),
         "me/domains/0.1" => (
             conforms::<dm::me::domains::v0_1::Payload>(&payload),
             json!({
@@ -409,7 +750,7 @@ async fn stub_host_answer(
         "type": format!("{type_uri}#response"),
         "issuer": STUB_WEBVH_SERVER_DID,
         "recipient": requester,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": answer,
     });
     // An anonymous request (`server/info`) has no issuer to answer to.
@@ -418,19 +759,7 @@ async fn stub_host_answer(
     {
         map.remove("recipient");
     }
-    let mut reply: trust_tasks_rs::TrustTask<Value> =
-        serde_json::from_value(reply_doc).expect("the stub's reply is a Trust Task");
-    sign_with_vm(
-        if forge {
-            STUB_WEBVH_SERVER_SEED.wrapping_add(1)
-        } else {
-            STUB_WEBVH_SERVER_SEED
-        },
-        &format!("{STUB_WEBVH_SERVER_DID}#key-0"),
-        "authentication",
-        &mut reply,
-    );
-    serde_json::to_value(&reply).expect("the stub's reply serialises")
+    signed(reply_doc)
 }
 
 impl Drop for StubWebvhHost {
@@ -489,6 +818,9 @@ struct MockVtaTransports {
     mediator_did: String,
     /// Cancels [`run_inbound_loop`](vta_service::messaging::service::run_inbound_loop).
     shutdown: tokio_util::sync::CancellationToken,
+    /// A child of `shutdown` the inbound loop alone runs under, so
+    /// [`MockVta::suspend_messaging`] can stop it and leave the rest running.
+    loop_token: tokio_util::sync::CancellationToken,
     loop_handle: Option<tokio::task::JoinHandle<()>>,
     /// Shared production messaging object. Retained outside the inbound task so
     /// tests can inspect dynamically-added candidate transports.
@@ -619,6 +951,7 @@ impl MockVta {
             operation_rate_limit_per_sec: None,
             operation_rate_limit_per_subject_per_sec: None,
             operation_budget_clock: None,
+            attestation_trust: None,
             data_dir: None,
         };
         let mut mock = Self::serve(build_test_app_with(opts).await).await;
@@ -684,6 +1017,22 @@ impl MockVta {
         customize: impl FnOnce(
             affinidi_messaging_test_mediator::TestMediatorBuilder,
         ) -> affinidi_messaging_test_mediator::TestMediatorBuilder,
+    ) -> MockVta {
+        Self::start_with_transports_configured(customize, |_| {}).await
+    }
+
+    /// [`start_with_transports_using`](Self::start_with_transports_using), with
+    /// the VTA's own [`TestAppOptions`] passed through `configure_app` as well
+    /// — for a test that needs the app built as a deployment builds it (an
+    /// operation budget and the clock it reads, say). The transport identity
+    /// and `provisionable_vta` are the harness's and are set after
+    /// `configure_app` runs.
+    #[cfg(feature = "transport-harness")]
+    pub async fn start_with_transports_configured(
+        customize: impl FnOnce(
+            affinidi_messaging_test_mediator::TestMediatorBuilder,
+        ) -> affinidi_messaging_test_mediator::TestMediatorBuilder,
+        configure_app: impl FnOnce(&mut TestAppOptions),
     ) -> MockVta {
         use affinidi_messaging_test_mediator::TestMediator;
         use affinidi_tdk::dids::{
@@ -764,11 +1113,10 @@ impl MockVta {
         //     challenge response `403 Forbidden` and logs `authcrypt requires
         //     sender public key for decryption`.
         //
-        // Raising the limit locally is not a fix: the mediator's resolver is
-        // built inside `affinidi-messaging-test-mediator`, which exposes no
-        // knob for it, and a *consumer* in another process gets a stock
-        // resolver — the offline-resolvability this whole harness exists to
-        // provide. So the DID has to fit the stock limit. Assert it up front,
+        // Raising the limit locally is not a fix: the mediator builds its own
+        // stock resolver inside `affinidi-messaging-test-mediator`, and a
+        // *consumer* in another process gets a stock resolver too — the
+        // offline-resolvability this whole harness exists to provide. So the DID has to fit the stock limit. Assert it up front,
         // where the number is legible, rather than 30 seconds later as a
         // timeout.
         const MAX_DID_BYTES: usize = 1_000;
@@ -794,16 +1142,15 @@ impl MockVta {
         // its own DID; ours has to be minted first because it embeds the
         // mediator's DID.
 
-        let (router, ctx) = build_test_app_with(TestAppOptions {
-            provisionable_vta: true,
-            vta_transport: Some(VtaTransportIdentity {
-                did: vta_did.clone(),
-                secrets: secrets.clone(),
-                mediator_did: mediator_did.clone(),
-            }),
-            ..Default::default()
-        })
-        .await;
+        let mut opts = TestAppOptions::default();
+        configure_app(&mut opts);
+        opts.provisionable_vta = true;
+        opts.vta_transport = Some(VtaTransportIdentity {
+            did: vta_did.clone(),
+            secrets: secrets.clone(),
+            mediator_did: mediator_did.clone(),
+        });
+        let (router, ctx) = build_test_app_with(opts).await;
 
         // The listener's own ATM + websocket — separate from `AppState.atm`,
         // which has none (one socket per DID).
@@ -818,6 +1165,7 @@ impl MockVta {
                 std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 ctx.state.did_resolver.as_ref(),
                 None,
+                vta_service::messaging::receipt_policy::VtaReceiptPolicy::shared(&ctx.state),
             )
             .await
             .expect("build VTA messaging over the test mediator"),
@@ -840,32 +1188,24 @@ impl MockVta {
         );
 
         let shutdown = tokio_util::sync::CancellationToken::new();
-        let loop_handle = tokio::spawn({
-            let (messaging, state, vta_did, shutdown) = (
-                Arc::clone(&messaging),
-                ctx.state.clone(),
-                vta_did.clone(),
-                shutdown.clone(),
-            );
-            async move {
-                vta_service::messaging::service::run_inbound_loop(
-                    messaging,
-                    state,
-                    vta_did,
-                    shutdown,
-                    Arc::new(vti_common::inbox::ReconnectGovernor::new(
-                        vti_common::inbox::Escalation::EndSession,
-                    )),
-                )
-                .await;
-            }
-        });
+        // The REST push drain, as `server::run` starts it for a messaging
+        // generation: not the session's.
+        vta_service::messaging::push::spawn_rest_push_drain(
+            ctx.outbox_ks.clone(),
+            ctx.state.trust_task_pushes_ks.clone(),
+            Some(vta_did.clone()),
+            Arc::new(ctx.state.clone()),
+            shutdown.clone(),
+        );
+        let loop_token = shutdown.child_token();
+        let loop_handle = spawn_inbound_loop(&messaging, &ctx.state, &vta_did, &loop_token);
 
         let mut mock = Self::serve((router, ctx)).await;
         mock.transports = Some(MockVtaTransports {
             mediator,
             mediator_did,
             shutdown,
+            loop_token,
             loop_handle: Some(loop_handle),
             messaging,
             atm,
@@ -873,6 +1213,48 @@ impl MockVta {
             watch_addresses: None,
         });
         mock
+    }
+
+    /// Stop the VTA answering anything sent to it over the mediator, as a VTA that
+    /// is down looks to its peers: the inbound loop ends, so requests go
+    /// unanswered (a sender times out), while the mediator, the VTA's socket and
+    /// its REST surface stay up. [`resume_messaging`](Self::resume_messaging)
+    /// starts it again. Idempotent.
+    #[cfg(feature = "transport-harness")]
+    pub async fn suspend_messaging(&mut self) {
+        let t = self
+            .transports
+            .as_mut()
+            .expect("suspend_messaging() requires start_with_transports()");
+        t.loop_token.cancel();
+        if let Some(handle) = t.loop_handle.take() {
+            let _ = handle.await;
+        }
+    }
+
+    /// Start the inbound loop [`suspend_messaging`](Self::suspend_messaging)
+    /// stopped. New messages are answered. Messages sent while it was stopped
+    /// stay queued at the mediator, so the resumed loop may collect and answer
+    /// them too: a test waits for the answer to its own request, never for
+    /// "the next reply". Idempotent.
+    #[cfg(feature = "transport-harness")]
+    pub fn resume_messaging(&mut self) {
+        let state = self.ctx.state.clone();
+        let vta_did = self.ctx.vta_did.clone();
+        let t = self
+            .transports
+            .as_mut()
+            .expect("resume_messaging() requires start_with_transports()");
+        if t.loop_handle.is_some() {
+            return;
+        }
+        t.loop_token = t.shutdown.child_token();
+        t.loop_handle = Some(spawn_inbound_loop(
+            &t.messaging,
+            &state,
+            &vta_did,
+            &t.loop_token,
+        ));
     }
 
     /// Give the VTA the `[messaging]` section a deployed VTA on this mediator
@@ -1050,6 +1432,289 @@ impl MockVta {
             .expect("register a local mediator account");
     }
 
+    /// The VTA listener's inbox health, as its health endpoint reads it.
+    #[cfg(feature = "transport-harness")]
+    pub fn inbox_health(&self) -> vti_common::inbox::InboxHealth {
+        self.inbox_watch().snapshot()
+    }
+
+    /// The VTA listener's inbox health handle, to wait on a change with
+    /// [`InboxWatch::wait_until`](vti_common::inbox::InboxWatch::wait_until)
+    /// rather than poll [`inbox_health`](Self::inbox_health).
+    #[cfg(feature = "transport-harness")]
+    pub fn inbox_watch(&self) -> vti_common::inbox::InboxWatch {
+        self.transports
+            .as_ref()
+            .expect("inbox_watch() requires start_with_transports()")
+            .messaging
+            .inbox
+            .clone()
+    }
+
+    /// Send `to` (the VTA, or a [`listener_identity`](Self::listener_identity))
+    /// `n` frames it cannot unpack, from a fresh account on the embedded
+    /// mediator: anoncrypted DIDComm messages, which the listener's SDK refuses
+    /// by policy, reports on its unprocessable channel and deletes.
+    ///
+    /// Returns once the mediator has **stored** every frame for `to`: each is
+    /// posted over REST, which the mediator answers only once the frame is in
+    /// `to`'s inbox, so a caller may count on all `n` reaching it.
+    ///
+    /// They used to go over a websocket that was shut down straight after the
+    /// last write. A websocket send `Ok` means only that the frame was handed
+    /// to the local socket (R1.1), not that the mediator read it, and closing
+    /// a TCP socket that still holds unread input sends a reset on Linux and
+    /// drops whatever it had not yet transmitted. The mediator's answer to the
+    /// sender's own live-delivery request can land just then, so now and then
+    /// the last frame never arrived and the listener counted `n - 1`
+    /// (`unprocessable_seen: 2` of 3 in CI).
+    #[cfg(feature = "transport-harness")]
+    pub async fn send_unreadable_frames(&self, to: &str, n: usize) {
+        let (atm, profile) = self.mediator_sender(false).await;
+        for _ in 0..n {
+            let (id, jwe) = unreadable_frame(&atm, to).await;
+            self.forward_from(&atm, &profile, to, &id, &jwe).await;
+        }
+        atm.graceful_shutdown().await;
+    }
+
+    /// Put one frame `to` cannot unpack (as
+    /// [`send_unreadable_frames`](Self::send_unreadable_frames) sends) straight
+    /// into its inbox in the embedded mediator's store, **without** the live
+    /// push the mediator makes when it receives a message — a push the mediator
+    /// could not queue, as far as `to` can tell. Nothing brings it to `to`
+    /// until something asks the mediator to deliver the inbox again.
+    #[cfg(feature = "transport-harness")]
+    pub async fn store_unreadable_frame_unpushed(&self, to: &str) {
+        use sha2::{Digest, Sha256};
+
+        let t = self
+            .transports
+            .as_ref()
+            .expect("store_unreadable_frame_unpushed() requires start_with_transports()");
+        let (atm, _profile) = self.mediator_sender(false).await;
+        let (_id, jwe) = unreadable_frame(&atm, to).await;
+        atm.graceful_shutdown().await;
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after the epoch")
+            .as_secs()
+            + 3_600;
+        t.mediator
+            .store()
+            .store_message(
+                "vta-test-support",
+                &jwe,
+                &hex::encode(Sha256::digest(to.as_bytes())),
+                None,
+                expires_at,
+                100,
+            )
+            .await
+            .expect("store the frame in the mediator's inbox for `to`");
+    }
+
+    /// Send `to` the message a mediator sends when it could not queue a live
+    /// push to `to`'s socket: an unthreaded Message Pickup 3.0 `status`,
+    /// authcrypted **from the mediator's DID**, reporting `message_count`
+    /// messages waiting for `to`.
+    ///
+    /// The embedded mediator sends this only when its socket's send queue is
+    /// full, which a test cannot arrange deterministically, so the test signs
+    /// as the mediator with its keys ([`mediator_secrets`]) and has the
+    /// mediator deliver it live like any message. To `to` it is
+    /// indistinguishable from the mediator's own: the same type, body, sender
+    /// and authentication.
+    ///
+    /// Returns once the mediator has stored it for `to`.
+    ///
+    /// [`mediator_secrets`]: affinidi_messaging_test_mediator::TestMediatorHandle::mediator_secrets
+    #[cfg(feature = "transport-harness")]
+    pub async fn send_mediator_resync_signal(&self, to: &str, message_count: u64) {
+        use affinidi_tdk::didcomm::Message;
+
+        let t = self
+            .transports
+            .as_ref()
+            .expect("send_mediator_resync_signal() requires start_with_transports()");
+        let (atm, profile) = self.mediator_sender(true).await;
+        let status = Message::build(
+            uuid::Uuid::new_v4().to_string(),
+            vti_common::inbox::PICKUP_STATUS_TYPE.to_string(),
+            serde_json::json!({
+                "recipient_did": to,
+                "message_count": message_count,
+                "live_delivery": true,
+            }),
+        )
+        .from(t.mediator_did.clone())
+        .to(to.to_string())
+        .finalize();
+        let (jwe, _) = atm
+            .pack_encrypted(&status, to, Some(&t.mediator_did), None)
+            .await
+            .expect("authcrypt the status as the mediator");
+        self.forward_from(&atm, &profile, to, &status.id, &jwe)
+            .await;
+        atm.graceful_shutdown().await;
+    }
+
+    /// A fresh account on the embedded mediator that sends over REST (no
+    /// websocket: the POST is answered once the mediator has stored the
+    /// message). With `as_mediator`, its resolver also holds the mediator's
+    /// own keys, so it can pack a message from the mediator's DID.
+    #[cfg(feature = "transport-harness")]
+    async fn mediator_sender(
+        &self,
+        as_mediator: bool,
+    ) -> (
+        affinidi_tdk::messaging::ATM,
+        Arc<affinidi_tdk::messaging::profiles::ATMProfile>,
+    ) {
+        use affinidi_tdk::common::TDKSharedState;
+        use affinidi_tdk::common::config::TDKConfig;
+        use affinidi_tdk::messaging::ATM;
+        use affinidi_tdk::messaging::config::ATMConfig;
+        use affinidi_tdk::messaging::profiles::ATMProfile;
+        use affinidi_tdk::secrets_resolver::SecretsResolver;
+
+        let t = self
+            .transports
+            .as_ref()
+            .expect("sending through the embedded mediator requires start_with_transports()");
+        let (did, secrets) = vta_service::operations::did_peer::mint_did_peer_with_services(
+            vta_service::operations::did_peer::mediator_did_didcomm_service(
+                &t.mediator_did,
+                vec![],
+                vec![],
+            ),
+        )
+        .expect("mint the sender's did:peer");
+        t.mediator
+            .register_local_did(&did)
+            .await
+            .expect("register the sender as a local mediator account");
+
+        let tdk = TDKSharedState::new(TDKConfig::builder().build().expect("TDK config"))
+            .await
+            .expect("TDK shared state");
+        for s in secrets {
+            tdk.secrets_resolver().insert(s).await;
+        }
+        if as_mediator {
+            tdk.secrets_resolver()
+                .insert_vec(t.mediator.mediator_secrets())
+                .await;
+        }
+        let atm = ATM::new(
+            ATMConfig::builder().build().expect("ATM config"),
+            Arc::new(tdk),
+        )
+        .await
+        .expect("sender ATM");
+        let profile = ATMProfile::new(&atm, None, did, Some(t.mediator_did.clone()))
+            .await
+            .expect("sender profile");
+        let profile = atm
+            .profile_add(&profile, false)
+            .await
+            .expect("register the sender profile");
+        (atm, profile)
+    }
+
+    /// Forward `jwe` to `to` through the embedded mediator from `profile`, and
+    /// check the mediator stored it.
+    #[cfg(feature = "transport-harness")]
+    async fn forward_from(
+        &self,
+        atm: &affinidi_tdk::messaging::ATM,
+        profile: &Arc<affinidi_tdk::messaging::profiles::ATMProfile>,
+        to: &str,
+        id: &str,
+        jwe: &str,
+    ) {
+        let t = self
+            .transports
+            .as_ref()
+            .expect("sending through the embedded mediator requires start_with_transports()");
+        let answer = atm
+            .forward_and_send_message(
+                profile,
+                false,
+                jwe,
+                Some(id),
+                &t.mediator_did,
+                to,
+                None,
+                None,
+                false,
+            )
+            .await
+            .expect("forward_and_send_message");
+        assert!(
+            forward_taken(&answer),
+            "the mediator stored the frame for {to}: {answer:?}"
+        );
+    }
+
+    /// A second VTA-shaped identity on the embedded mediator — a `did:peer`
+    /// whose DIDComm service names the mediator, registered as a local account
+    /// — with its secrets, for a test that builds a listener of its own with
+    /// [`build_listener`](Self::build_listener). Frames sent to it before then
+    /// wait at the mediator.
+    #[cfg(feature = "transport-harness")]
+    pub async fn listener_identity(
+        &self,
+    ) -> (String, Vec<affinidi_tdk::secrets_resolver::secrets::Secret>) {
+        let t = self
+            .transports
+            .as_ref()
+            .expect("listener_identity() requires start_with_transports()");
+        let (did, secrets) = vta_service::operations::did_peer::mint_did_peer_with_services(
+            vta_service::operations::did_peer::mediator_did_didcomm_service(
+                &t.mediator_did,
+                vec![],
+                vec![],
+            ),
+        )
+        .expect("mint the listener's did:peer");
+        t.mediator
+            .register_local_did(&did)
+            .await
+            .expect("register the listener as a local mediator account");
+        (did, secrets)
+    }
+
+    /// Run the production [`build_messaging`](vta_service::messaging::service::build_messaging)
+    /// for `did` on the embedded mediator — the listener's socket and its
+    /// background tasks, without `run_inbound_loop`. Call
+    /// `atm.graceful_shutdown()` on the result when done.
+    #[cfg(feature = "transport-harness")]
+    pub async fn build_listener(
+        &self,
+        did: &str,
+        secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
+    ) -> vta_service::messaging::service::VtaMessaging {
+        let t = self
+            .transports
+            .as_ref()
+            .expect("build_listener() requires start_with_transports()");
+        vta_service::messaging::service::build_messaging(
+            secrets,
+            did,
+            &t.mediator_did,
+            self.ctx.outbox_ks.clone(),
+            self.ctx.state.trust_task_pushes_ks.clone(),
+            self.ctx.relationships_ks.clone(),
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            self.ctx.state.did_resolver.as_ref(),
+            None,
+            vta_service::messaging::receipt_policy::VtaReceiptPolicy::shared(&self.ctx.state),
+        )
+        .await
+        .expect("build a listener over the test mediator")
+    }
+
     /// Bind an ephemeral loopback port, serve `router` in a background task,
     /// and return once bound. Shared by [`start`](Self::start) /
     /// [`start_provisionable`](Self::start_provisionable).
@@ -1178,6 +1843,34 @@ impl MockVta {
         contexts: Vec<String>,
     ) {
         seed_acl_entry(&self.ctx.acl_ks, did, role, contexts).await;
+    }
+
+    /// Put `document` in the VTA's DID resolver cache as the document of `did`,
+    /// so a DID with no reachable host (a `did:webvh` on a test domain)
+    /// resolves in-process: for the proofs the VTA verifies and the pushes it
+    /// routes. The cache is shared by every clone of the resolver, the
+    /// messaging stack's included.
+    ///
+    /// On a [`start_with_transports`](Self::start_with_transports) mock the
+    /// embedded mediator's resolver is seeded too, so `did` can also open its
+    /// own socket there (the mediator authenticates a client by resolving it)
+    /// and be routed to. A test's own client resolver still needs the document
+    /// separately. Panics on a document the resolver cannot read, or a mock
+    /// with no resolver.
+    pub async fn seed_did_document(&self, did: &str, document: serde_json::Value) {
+        let doc: affinidi_tdk::did_common::Document =
+            serde_json::from_value(document).expect("a DID document the resolver can read");
+        #[cfg(feature = "transport-harness")]
+        if let Some(t) = self.transports.as_ref() {
+            t.mediator.seed_did_document(did, doc.clone()).await;
+        }
+        let mut resolver = self
+            .ctx
+            .state
+            .did_resolver
+            .clone()
+            .expect("the mock VTA has a DID resolver");
+        resolver.add_did_document(did, doc).await;
     }
 
     /// Convenience: authorize `did` as a super-admin (admin role, no context
@@ -2352,4 +3045,33 @@ mod transport_harness_tests {
 
         topology.shutdown().await.expect("shutdown the topology");
     }
+}
+
+/// Run the production inbound loop over the mock's messaging until `token` is
+/// cancelled.
+#[cfg(feature = "transport-harness")]
+fn spawn_inbound_loop(
+    messaging: &Arc<vta_service::messaging::service::VtaMessaging>,
+    state: &vta_service::server::AppState,
+    vta_did: &str,
+    token: &tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let (messaging, state, vta_did, token) = (
+        Arc::clone(messaging),
+        state.clone(),
+        vta_did.to_string(),
+        token.clone(),
+    );
+    tokio::spawn(async move {
+        vta_service::messaging::service::run_inbound_loop(
+            messaging,
+            state,
+            vta_did,
+            token,
+            Arc::new(vti_common::inbox::ReconnectGovernor::new(
+                vti_common::inbox::Escalation::EndSession,
+            )),
+        )
+        .await;
+    })
 }

@@ -2,7 +2,7 @@
 name = "vta-hcp"
 description = "The VTA's Human Context Protocol provider: grants, tokens, holds, entries and notices, behind vta-service's hcp feature"
 readme = "README.md"
-version = "0.1.0"
+version = "0.25.0"
 edition.workspace = true
 # Published, because `vta-service` is and depends on it (optionally, behind its
 # `hcp` feature) — and a crate cannot go to crates.io without its whole
@@ -21,36 +21,57 @@ repository.workspace = true
 [dependencies]
 # The generated `hcp/*` wire types and their declared error codes (task A1).
 # Directly, not through the `vti-specs` facade: this crate reads only `hcp/*`.
-vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.1" }
+vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.8" }
 # The framework's code types (`StandardCode`, `DeclaredErrorCode`) a refusal
 # maps onto; the spine sends them.
 trust-tasks-rs = { workspace = true }
 # `KeyspaceHandle`, `Store` and `AppError`.
-vti-common = { path = "../vti-common", version = "0.73" }
+vti-common = { path = "../vti-common", version = "0.97" }
 # The keyspace names (`HCP_*`), so no keyspace is named by a literal here.
-vta-keyspaces = { path = "../vta-keyspaces", version = "0.47" }
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.71" }
 # The chained audit sink the `hcp.*` events are written to (hcp.md §7).
-vta-audit = { path = "../vta-audit", version = "0.45" }
+vta-audit = { path = "../vta-audit", version = "0.69" }
 # `AuditLogEntry`, the flat audit row `events::rebuild_index` also reads.
-vta-sdk = { path = "../vta-sdk", version = "0.97" }
+# `proof-verify`: `trust_task_proof::PurposeVmResolver`, the DID resolution a
+# VC Evidence credential's verification method goes through (HCP 14.6).
+vta-sdk = { path = "../vta-sdk", version = "0.121", features = ["proof-verify"] }
+# The VC Evidence Profile (HCP 14, `vc_evidence`): `eddsa-rdfc-2022` over the
+# contexts bundled in `affinidi-rdf-encoding` (nothing fetched), the key type
+# check, and the Bitstring Status List decoder. All three are already
+# workspace dependencies.
+affinidi-data-integrity = { workspace = true }
+affinidi-secrets-resolver = { workspace = true }
+affinidi-status-list = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 hex = { workspace = true }
+# The operator's abandonment alert counter (`notify::NOTICES_ABANDONED_METRIC`),
+# recorded through the `metrics` facade the VTA exports.
+metrics = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+# The async mutex serialising this process's writers of the Management Client
+# list (`management_client::LIST_WRITE`).
+tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
+# A custom category in a context source's prefix map must be a well-formed
+# absolute URI (HCP 4.5, A.3), which the schema pattern only outlines.
+url = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
 # `store::test_fixture`, which opens a test store from a template.
-vti-common = { path = "../vti-common", version = "0.73", features = ["test-support"] }
+vti-common = { path = "../vti-common", version = "0.97", features = ["test-support"] }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt"] }
+# Captures the abandonment counter in-process for the notice tests; matches the
+# `metrics 0.24` the crate records through.
+metrics-util = { version = "0.21", features = ["debugging"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [lints]
 workspace = true

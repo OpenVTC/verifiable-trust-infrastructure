@@ -15,7 +15,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CalendarDays, CalendarPlus, DoorOpen, Eye, EyeOff, Lock, Plus, RefreshCw, Trash2, UserMinus, UserPlus } from "lucide-react";
+import { Boxes, CalendarClock, CalendarDays, CalendarPlus, Vote, DoorOpen, Eye, EyeOff, Lock, Mic, Plus, RefreshCw, Trash2, UserMinus, UserPlus } from "lucide-react";
 
 import { useConfirm } from "@/components/ConfirmDialog";
 import { DataTable } from "@/components/DataTable";
@@ -75,6 +75,17 @@ import { listRoles } from "@/lib/roles";
 import { useToast } from "@/lib/toast";
 import { holds, useCapabilities } from "@/lib/viewer";
 import { type DynamicRule, RuleEditor, emptyRule, ruleReady, wireRule } from "@/plugins/GroupRule";
+import {
+  AttachmentsTab,
+  BookingPageEditor,
+  BookingPagesPage,
+  MeetingTab,
+  PollPage,
+  PollsPage,
+  PublicPageCard,
+} from "@/plugins/eventMore";
+import { EventResourcesCard, ResourceEditor, ResourcesPage } from "@/plugins/resources";
+import { FeedbackTab, ProgrammeTab, SpeakingPage } from "@/plugins/eventProgramme";
 
 const CALENDARS_KEY = [...EVENTS_KEY, "calendars"] as const;
 
@@ -85,6 +96,13 @@ export function Events() {
         <Route index element={<EventsList />} />
         <Route path="calendars" element={<CalendarsPage />} />
         <Route path="new" element={<EventEditorPage />} />
+        <Route path="polls" element={<PollsPage />} />
+        <Route path="polls/:pollId" element={<PollPage />} />
+        <Route path="booking" element={<BookingPagesPage />} />
+        <Route path="booking/:pageId" element={<BookingPageEditor />} />
+        <Route path="resources" element={<ResourcesPage />} />
+        <Route path="resources/:resourceId" element={<ResourceEditor />} />
+        <Route path="speaking" element={<SpeakingPage />} />
         <Route path=":id" element={<EventPage />} />
       </Routes>
     </section>
@@ -141,6 +159,18 @@ function EventsList() {
           <>
             <Link className="secondary" to="calendars">
               <CalendarDays size={14} aria-hidden="true" /> Calendars
+            </Link>
+            <Link className="secondary" to="polls">
+              <Vote size={14} aria-hidden="true" /> Polls
+            </Link>
+            <Link className="secondary" to="booking">
+              <CalendarClock size={14} aria-hidden="true" /> My booking pages
+            </Link>
+            <Link className="secondary" to="resources">
+              <Boxes size={14} aria-hidden="true" /> Resources
+            </Link>
+            <Link className="secondary" to="speaking">
+              <Mic size={14} aria-hidden="true" /> Speaking
             </Link>
             {runs && (
               <Link className="primary" to="new">
@@ -565,7 +595,8 @@ function formOf(ev: CommunityEvent): Form {
     accessNotes: a?.notes ?? "",
     accessPublic: !!a?.public,
     revealAt: toLocal(a?.revealAt),
-    scope: ev.audience.scope,
+    // A booking (`parties`, VTI-BKG-050) never reaches the editor: it is changed on its page.
+    scope: ev.audience.scope === "parties" ? "members" : ev.audience.scope,
     groups: ev.audience.groups ?? [],
     roles: ev.audience.roles ?? [],
     useRule: !!ev.audience.rule,
@@ -629,6 +660,27 @@ function partnersOf(f: Form): string[] {
 const utcOf = (local: string) => (local ? new Date(local).toISOString().replace(/\.\d{3}Z$/, "Z") : undefined);
 
 /** The payload a form stands for (create's members; update takes the same minus calendar and kind). */
+/**
+ * The update a save sends. A published event's roster, rule and registration scope are
+ * fixed (VTI-EVT-051, 194), and a published series' `when` too, so they are left out —
+ * omitted, never set to `undefined`: the document is signed over its JCS form, which
+ * refuses an undefined member rather than drop it silently.
+ */
+export function eventPatch<T extends Record<string, unknown>>(
+  eventId: string,
+  rest: T,
+  ev: { status?: string; recurrence?: unknown } | undefined,
+): { eventId: string } & Partial<T> {
+  const patch: Record<string, unknown> = { eventId, ...rest };
+  if (ev?.status === "published") {
+    delete patch.roster;
+    delete patch.recurrence;
+    delete patch.registrationScope;
+    if (ev.recurrence) delete patch.when;
+  }
+  return patch as { eventId: string } & Partial<T>;
+}
+
 function draftOf(f: Form): EventDraft {
   const access =
     f.placeName || f.joinUri || f.accessNotes
@@ -1146,15 +1198,14 @@ function QuestionsField({ questions, onChange }: { questions: Question[]; onChan
             value={q.kind}
             onChange={(e) =>
               onChange(
-                questions.map((x, j) =>
-                  j === i
-                    ? {
-                        ...x,
-                        kind: e.target.value as Question["kind"],
-                        choices: e.target.value === "choice" ? (x.choices ?? ["Yes", "No"]) : undefined,
-                      }
-                    : x,
-                ),
+                questions.map((x, j) => {
+                  if (j !== i) return x;
+                  // Omit `choices` rather than set it to `undefined`: the document is
+                  // signed over its JCS form, which refuses an undefined member.
+                  const { choices: _prev, ...rest } = x;
+                  const kind = e.target.value as Question["kind"];
+                  return kind === "choice" ? { ...rest, kind, choices: x.choices ?? ["Yes", "No"] } : { ...rest, kind };
+                }),
               )
             }
           >
@@ -1200,7 +1251,17 @@ function QuestionsField({ questions, onChange }: { questions: Question[]; onChan
 
 // ─── one event ────────────────────────────────────────────────────────────
 
-type Tab = "details" | "occurrences" | "registrations" | "invitations" | "hosts" | "door";
+type Tab =
+  | "details"
+  | "occurrences"
+  | "registrations"
+  | "invitations"
+  | "hosts"
+  | "meeting"
+  | "attachments"
+  | "programme"
+  | "feedback"
+  | "door";
 
 function EventPage() {
   const { id = "" } = useParams();
@@ -1219,10 +1280,7 @@ function EventPage() {
     mutationFn: () => {
       const d = draftOf(form!);
       const { calendarId: _c, kind: _k, identity: _i, ...rest } = d;
-      // Fixed at publish (VTI-EVT-051, 194): a published event's roster, rule and scope are not sent.
-      const fixed = ev?.status === "published" ? { roster: undefined, recurrence: undefined, registrationScope: undefined, when: ev?.recurrence ? undefined : rest.when } : {};
-      const patch = { eventId, ...rest, ...fixed };
-      return updateEvent(patch);
+      return updateEvent(eventPatch(eventId, rest, ev));
     },
     onSuccess: () => {
       setForm(null);
@@ -1314,6 +1372,10 @@ function EventPage() {
             ["registrations", "Registrations"],
             ["invitations", "Invitations"],
             ["hosts", "Hosts"],
+            ...(ev.kind === "meeting" ? ([["meeting", "Meeting"]] as const) : []),
+            ...(ev.audience.scope === "parties" ? [] : ([["attachments", "Attachments"]] as const)),
+            ...(ev.recurrence || ev.audience.scope === "parties" ? [] : ([["programme", "Programme"]] as const)),
+            ...(ev.audience.scope === "parties" ? [] : ([["feedback", "Feedback"]] as const)),
             ...(ev.status === "published" ? ([["door", "Door"]] as const) : []),
           ] as const
         ).map(([t, label]) => (
@@ -1345,6 +1407,14 @@ function EventPage() {
               <h3>Cancelled</h3>
               <p>{ev.cancelReason ?? "No reason was given."}</p>
             </section>
+          ) : ev.audience.scope === "parties" ? (
+            <section className="card">
+              <h3>A booking</h3>
+              <p>
+                Only its host and the person who booked it can see it. Reschedule or cancel it from
+                the booking page.
+              </p>
+            </section>
           ) : (
             <EventForm
               form={form ?? formOf(ev)}
@@ -1356,7 +1426,9 @@ function EventPage() {
               onSubmit={() => save.mutate()}
             />
           )}
-          {ev.status === "published" && (
+          {ev.audience.scope !== "parties" && ev.status !== "draft" && <PublicPageCard ev={ev} />}
+          {ev.audience.scope !== "parties" && ev.status !== "cancelled" && <EventResourcesCard ev={ev} />}
+          {ev.status === "published" && ev.audience.scope !== "parties" && (
             <section className="card form-stack">
               <h3>Cancel the event</h3>
               <p className="muted">Registrants see it cancelled, with your reason. A cancelled event is kept, never deleted.</p>
@@ -1386,6 +1458,10 @@ function EventPage() {
       )}
       {tab === "hosts" && <HostsTab eventId={eventId} />}
       {tab === "occurrences" && ev.recurrence && <OccurrencesTab eventId={eventId} published={ev.status === "published"} />}
+      {tab === "meeting" && ev.kind === "meeting" && <MeetingTab ev={ev} />}
+      {tab === "attachments" && <AttachmentsTab ev={ev} />}
+      {tab === "programme" && !ev.recurrence && <ProgrammeTab ev={ev} />}
+      {tab === "feedback" && <FeedbackTab ev={ev} />}
       {tab === "door" && ev.status === "published" && <DoorTab eventId={eventId} />}
     </>
   );

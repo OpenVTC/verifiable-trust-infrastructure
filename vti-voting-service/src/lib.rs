@@ -55,4 +55,4 @@ pub mod run;
 pub mod setup;
 
 pub use dispatch::AppState;
-pub use http::router;
+pub use http::{router, serving_router};

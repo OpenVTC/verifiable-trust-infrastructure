@@ -12,6 +12,7 @@
 pub mod community;
 pub mod community_lifecycle;
 pub mod community_profile;
+pub mod community_removal;
 pub mod community_renewal;
 pub mod departures;
 pub mod files;

@@ -20,7 +20,7 @@ pub async fn sign_payload(
     internal_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
@@ -35,7 +35,7 @@ pub async fn sign_payload(
         internal_ks,
         contexts_ks,
         acl_ks,
-        seed_store,
+        engine,
         audit,
         auth,
         key_id,
@@ -77,7 +77,7 @@ pub(super) async fn sign_payload_recorded(
     internal_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
@@ -93,7 +93,7 @@ pub(super) async fn sign_payload_recorded(
         internal_ks,
         contexts_ks,
         acl_ks,
-        seed_store,
+        engine,
         audit,
         auth,
         key_id,
@@ -102,6 +102,7 @@ pub(super) async fn sign_payload_recorded(
         domain,
         channel,
         row,
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
     )
     .await?;
     Ok(SignResultBody {
@@ -109,6 +110,56 @@ pub(super) async fn sign_payload_recorded(
         signature: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&signature),
         algorithm: algorithm.clone(),
     })
+}
+
+/// One proof of an attestation artefact's proof set (`vta/dids/attest/0.1`,
+/// VTI-VTA-009): the bytes `vta_signing::di::prepare_proof_set` built for
+/// `key_id`, signed through the oracle's every gate as
+/// [`vta_key_roles::key_use::KeyUse::AttestationArtefact`] for `did`, so only
+/// an `attestation` key of that one identity serves, and recorded as
+/// `did.attest.sign` with `detail` (no row, no signature: VTI-VTA-006).
+///
+/// The only door by which an `attestation` key signs: reached from
+/// `operations::did_attest` alone, which has parsed the artefact and checked
+/// the caller's `sign-attestation` before it builds the bytes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sign_attestation_bytes(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    internal_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    did: &str,
+    payload: &[u8],
+    algorithm: &SignAlgorithm,
+    channel: &str,
+    detail: &str,
+) -> Result<Vec<u8>, AppError> {
+    sign_payload_bytes(
+        keys_ks,
+        imported_ks,
+        internal_ks,
+        contexts_ks,
+        acl_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        payload,
+        algorithm,
+        SigningDomain::ProtocolDefined,
+        channel,
+        SignAuditRow {
+            action: "did.attest.sign",
+            detail: Some(detail),
+        },
+        vta_key_roles::key_use::KeyUse::AttestationArtefact { did },
+    )
+    .await
 }
 
 /// [`sign_payload_recorded`], returning the signature's bytes rather than its
@@ -121,7 +172,7 @@ pub(super) async fn sign_payload_bytes(
     internal_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
@@ -130,6 +181,7 @@ pub(super) async fn sign_payload_bytes(
     domain: SigningDomain,
     channel: &str,
     row: SignAuditRow<'_>,
+    key_use: vta_key_roles::key_use::KeyUse<'_>,
 ) -> Result<Vec<u8>, AppError> {
     // Gate 0 — the generic oracle needs `Sign` (VTI-VTA-003, VTI-VTA-007).
     // Only for `Opaque`: those bytes came from a caller, which is the generic
@@ -148,12 +200,31 @@ pub(super) async fn sign_payload_bytes(
     // Scope before existence: an out-of-scope caller gets the same refusal for
     // a key that exists and one that does not.
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
 
-    if record.status != KeyStatus::Active {
-        return Err(AppError::Validation(
-            "cannot sign with a revoked key".into(),
-        ));
-    }
+    // A key bound to a role of an identity is held to its role (VTI-KEY-110,
+    // VTI-KEY-113, VTI-VTA-009). `key_use` is what the operation that built
+    // the bytes says they are: every `keys/sign*` door and a room's
+    // credentials say `GeneralSigning`, so an `attestation`, `update` or
+    // `messaging` key is refused there whatever the caller's authority; only
+    // the key-role log append ([`sign_history_entry`]) says `HistoryEntry`,
+    // which an `update` key of that one identity alone may serve. After the
+    // scope check, so a caller learns this only of a key it could already
+    // reach.
+    //
+    // This is also the one refusal of a key that is not `Active` (VTI-KEY-125):
+    // `require_key_use` holds every key, bound or not, to its record's status,
+    // audited and alerted, and the `keys/sign*` doors answer it as their
+    // declared `failedPrecondition` ("the named key exists but its `status` is
+    // not `active`"). Never refuse it here first as a validation error, which
+    // reaches the wire as `malformedRequest` and is not audited.
+    crate::operations::key_custody::require_key_use(
+        keys_ks, audit, &auth.did, key_id, key_use, channel,
+    )
+    .await?;
 
     // The caller's row for gate 4: the one gate 0 read, or read now. Either
     // way it is read once per signature.
@@ -173,7 +244,7 @@ pub(super) async fn sign_payload_bytes(
         // contexts by naming it here — the filter intersects with the context
         // scope, never widens it. Placed BEFORE the policy quota so a refused
         // call burns none of the context's daily sign budget.
-        require_key_in_caller_scope(&caller, key_id)?;
+        require_key_in_caller_scope(&caller, vta_keys::owner::wire_name(&record))?;
         // Context policy is a resource-bound guardrail: it constrains the key's
         // context regardless of the actor — even the super-admin. This is what
         // lets a higher authority (e.g. a VTC/fleet-pushed policy) or the
@@ -184,7 +255,7 @@ pub(super) async fn sign_payload_bytes(
         // (and super-admin-only, gated below).
         let context = crate::operations::key_custody::load_sign_context(contexts_ks, ctx).await?;
         let policy = context.policy();
-        if !policy.allows_signing_key(key_id) {
+        if !policy.allows_signing_key(vta_keys::owner::wire_name(&record)) {
             return Err(AppError::Forbidden(format!(
                 "signing key {key_id} is not permitted by the policy of context {ctx}"
             )));
@@ -202,7 +273,7 @@ pub(super) async fn sign_payload_bytes(
         // Gate 4 applies to unscoped keys too: the filter can only ever
         // *narrow* whatever the context dimension allowed, and a super-admin
         // whose entry names specific keys asked to be bound to them.
-        require_key_in_caller_scope(&caller, key_id)?;
+        require_key_in_caller_scope(&caller, vta_keys::owner::wire_name(&record))?;
     }
 
     // What gets signed, which is not always what was handed in: an opaque
@@ -215,10 +286,7 @@ pub(super) async fn sign_payload_bytes(
         // call: `vta_keys::internal::sign` loads, signs, and zeroizes without
         // returning the secret to any caller.
         KeyOrigin::Internal => {
-            let expected = matches!(
-                (algorithm, &record.key_type),
-                (SignAlgorithm::EdDSA, KeyType::Ed25519) | (SignAlgorithm::ES256, KeyType::P256)
-            );
+            let expected = signs_as(algorithm, &record.key_type);
             if !expected {
                 return Err(AppError::Validation(format!(
                     "algorithm {} incompatible with key type {}",
@@ -228,46 +296,22 @@ pub(super) async fn sign_payload_bytes(
             vta_keys::internal::sign(internal_ks, key_id, payload).await?
         }
         KeyOrigin::Imported => {
-            // Decrypt imported secret and sign
-            let seed = load_seed_bytes(keys_ks, &**seed_store, None)
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?;
-            let mut secret_bytes = imported::load_secret(
-                imported_ks,
-                keys_ks,
-                &seed,
-                key_id,
-                &record.key_type.to_string(),
-            )
-            .await?;
-
-            let secret = match (algorithm, &record.key_type) {
-                (SignAlgorithm::EdDSA, KeyType::Ed25519) => {
-                    vta_signing::SigningSecret::ed25519_from_slice(&secret_bytes)
-                        .map_err(|e| AppError::Internal(format!("invalid Ed25519 key: {e}")))
-                }
-                (SignAlgorithm::ES256, KeyType::P256) => {
-                    vta_signing::SigningSecret::p256_from_slice(&secret_bytes)
-                        .map_err(|e| AppError::Internal(format!("invalid P-256 key: {e}")))
-                }
-                _ => {
-                    secret_bytes.zeroize();
-                    return Err(AppError::Validation(format!(
-                        "algorithm {} incompatible with key type {}",
-                        algorithm, record.key_type
-                    )));
-                }
-            };
-            secret_bytes.zeroize();
-            secret?.sign_message(payload)
+            if !signs_as(algorithm, &record.key_type) {
+                return Err(AppError::Validation(format!(
+                    "algorithm {} incompatible with key type {}",
+                    algorithm, record.key_type
+                )));
+            }
+            // Unwrapped and signed inside the key engine: only the signature
+            // comes back.
+            engine
+                .sign_with_imported(imported_ks, keys_ks, key_id, &record.key_type, payload)
+                .await?
         }
         // Through key custody: a record whose path lies outside its context's
         // base is refused before anything is signed (`vta_keys::custody` rule 6).
         KeyOrigin::Derived => {
-            if !matches!(
-                (algorithm, &record.key_type),
-                (SignAlgorithm::EdDSA, KeyType::Ed25519) | (SignAlgorithm::ES256, KeyType::P256)
-            ) {
+            if !signs_as(algorithm, &record.key_type) {
                 return Err(AppError::Validation(format!(
                     "algorithm {} incompatible with key type {}",
                     algorithm, record.key_type
@@ -276,7 +320,7 @@ pub(super) async fn sign_payload_bytes(
             let key = crate::operations::key_custody::derive_record_key_in(
                 contexts_ks,
                 keys_ks,
-                &**seed_store,
+                engine,
                 audit,
                 &auth.did,
                 &record,
@@ -284,23 +328,22 @@ pub(super) async fn sign_payload_bytes(
                 channel,
             )
             .await?;
-            match record.key_type {
-                // Both built without a plain copy of the secret: the P-256
-                // key from the secret key itself, the Ed25519 seed copied
-                // from zeroizing memory into zeroizing memory.
-                KeyType::P256 => {
-                    vta_signing::SigningSecret::from_p256_secret(&key.p256_secret()?.secret_key)
-                        .sign_message(payload)
-                }
-                _ => {
-                    let bytes = key.ed25519_signing_key_bytes()?;
-                    vta_signing::SigningSecret::ed25519_from_slice(bytes.as_slice())
-                        .map_err(|e| AppError::Internal(format!("invalid Ed25519 key: {e}")))?
-                        .sign_message(payload)
-                }
-            }
+            // Signed inside key custody's record key: only the signature
+            // comes back.
+            key.sign_message(payload)?
         }
     };
+
+    // The key's force read again now that the signature exists: a key that
+    // went out of force while it was being made — a room retirement's marks
+    // (VTI-VTA-021: a credential signed after the room's final list would
+    // escape it), a revocation, a retirement being published — signs nothing.
+    // The gates above read the key before the signature; this read closes the
+    // window between them and its release. Audited and alerted like the first.
+    crate::operations::key_custody::require_key_in_force(
+        keys_ks, audit, &auth.did, key_id, channel,
+    )
+    .await?;
 
     info!(channel, key_id = %key_id, "payload signed");
 
@@ -329,7 +372,16 @@ pub(super) async fn sign_payload_bytes(
     // what transport", not "what did it say". The action name matches
     // `keys.derive-and-sign`, the sibling oracle, rather than this module's
     // older `key.*` rows.
-    audit::record_with_detail_best_effort(
+    //
+    // And the row is a precondition of the signature leaving (VTI-VTA-006: "A
+    // VTA MUST record what it signed, for which caller, under which
+    // authority"). Written best effort, a store that refused writes (a
+    // poisoned fjall journal, a full disk) let signatures out with no row,
+    // and a signature cannot be recalled: the trail then said the key had not
+    // signed when it had. Nothing is committed before this point, so failing
+    // here leaves nothing half done; the signature is dropped and the caller
+    // gets a 503 to retry.
+    audit::record_with_detail_or_withhold(
         audit,
         row.action,
         &auth.did,
@@ -339,9 +391,72 @@ pub(super) async fn sign_payload_bytes(
         record.context_id.as_deref(),
         row.detail,
     )
-    .await;
+    .await?;
 
     Ok(signature_bytes)
+}
+
+/// Sign `hash_data` — the `eddsa-jcs-2022` proof input of an entry in `did`'s
+/// verifiable history, which the operation built — with the stored key
+/// `key_id`, through the signing chokepoint (VTI-KEY-113, VTI-KEY-115).
+///
+/// Every gate of [`sign_payload`] applies — the caller's scope over the key,
+/// the key's status, its context's signing policy and quota, key custody —
+/// except the generic oracle's `Sign` capability, which a history entry is not
+/// (the bytes are [`SigningDomain::ProtocolDefined`]: the operation built them,
+/// and the authority is its task's). The key is held to its role as
+/// [`KeyUse::HistoryEntry`](vta_key_roles::key_use::KeyUse::HistoryEntry) of
+/// `did`: only an `update` key bound to `did` passes — an unbound key is
+/// refused too (`key_custody::require_bound_key_use`, deny by default), then
+/// the chokepoint checks the role again — and every refusal is audited and
+/// alerted. The success is recorded as `keys.sign` with `detail`, before the
+/// signature leaves.
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_history_entry(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    internal_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    did: &str,
+    hash_data: &[u8],
+    detail: &str,
+    channel: &str,
+) -> Result<Vec<u8>, AppError> {
+    crate::operations::key_custody::require_bound_key_use(
+        keys_ks,
+        audit,
+        &auth.did,
+        key_id,
+        vta_key_roles::key_use::KeyUse::HistoryEntry { did },
+        channel,
+    )
+    .await?;
+    sign_payload_bytes(
+        keys_ks,
+        imported_ks,
+        internal_ks,
+        contexts_ks,
+        acl_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        hash_data,
+        &SignAlgorithm::EdDSA,
+        SigningDomain::ProtocolDefined,
+        channel,
+        SignAuditRow {
+            action: "keys.sign",
+            detail: Some(detail),
+        },
+        vta_key_roles::key_use::KeyUse::HistoryEntry { did },
+    )
+    .await
 }
 
 /// Why [`sign_sshsig`] refused, where `keys/sign-sshsig/0.1` declares a code for
@@ -408,7 +523,7 @@ pub async fn sign_sshsig(
     internal_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
@@ -431,11 +546,17 @@ pub async fn sign_sshsig(
     }
 
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
     if record.status != KeyStatus::Active {
         return Err(SshsigRefusal::KeyNotActive(format!(
             "key {key_id} is not active and cannot sign"
         )));
     }
+    // SSHSIG's pinned algorithms are EdDSA and ES256 only (the handler maps
+    // them from the generated enum), so an ML-DSA key never signs one.
     if !matches!(
         (algorithm, &record.key_type),
         (SignAlgorithm::EdDSA, KeyType::Ed25519) | (SignAlgorithm::ES256, KeyType::P256)
@@ -457,7 +578,7 @@ pub async fn sign_sshsig(
         internal_ks,
         contexts_ks,
         acl_ks,
-        seed_store,
+        engine,
         audit,
         auth,
         key_id,
@@ -481,6 +602,11 @@ pub enum ProtocolSignRefusal {
     /// `…:failedPrecondition` — the key is the caller's to use and not
     /// `active`.
     KeyNotActive(String),
+    /// `keys/sign-document:failedPrecondition` — the signer DID is longer than
+    /// the response's `signerDid` admits at the version asked (2,048 characters
+    /// through 0.4, which an ML-DSA-65 or -87 `did:key` exceeds; 4,096 at 0.5),
+    /// refused before anything is signed (`keys/sign-document` item 6).
+    SignerDidTooLong(String),
     /// `…:keyTypeUnsupported`, with the key's type.
     KeyTypeUnsupported(KeyType),
     /// A refusal of the request's own content.
@@ -526,32 +652,70 @@ pub(super) async fn ensure_may_protocol_sign(
     )))
 }
 
+/// Which `keys/_shared` vocabulary a `keys/*` version speaks: the key types and
+/// signing algorithms its schemas list. `keys/_shared/0.3` added `mldsa87` and
+/// `ML-DSA-87`, and `0.4` added `mlkem1024`, so a version before either can
+/// not name such a key's type, and a door at that version refuses or leaves
+/// out the key rather than answer with one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeysVocabulary {
+    /// `keys/_shared/0.1` or `0.2`: no `mldsa87`, no `ML-DSA-87`.
+    Before0_3,
+    /// `keys/_shared/0.3`: `mldsa87` and `ML-DSA-87` included; no `mlkem1024`.
+    Shared0_3,
+    /// `keys/_shared/0.4`: `mlkem1024` included; no `mlkem768x25519`.
+    Shared0_4,
+}
+
+impl KeysVocabulary {
+    /// Whether this vocabulary lists `key_type`.
+    #[must_use]
+    pub fn lists(self, key_type: &KeyType) -> bool {
+        match self {
+            Self::Before0_3 => key_type.listed_before_keys_shared_0_3(),
+            Self::Shared0_3 => key_type.listed_before_keys_shared_0_4(),
+            // `mlkem768x25519` arrived with `keys/_shared/0.5`; no `keys/*`
+            // door speaks it yet, so none names such a key.
+            Self::Shared0_4 => key_type.listed_before_keys_shared_0_5(),
+        }
+    }
+}
+
 /// The active record `key_id` names for a protocol signing task, the
-/// algorithm the chokepoint signs it with, and its public key.
+/// algorithm the chokepoint signs it with, and its public key. A key whose type
+/// `vocabulary` does not list is `keyTypeUnsupported`: the version asked cannot
+/// carry what it would sign with.
 pub(super) async fn protocol_signing_key(
     keys_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     key_id: &str,
+    vocabulary: KeysVocabulary,
 ) -> Result<(KeyRecord, SignAlgorithm, vta_sdk::jws::JwsKey), ProtocolSignRefusal> {
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
     if record.status != KeyStatus::Active {
         return Err(ProtocolSignRefusal::KeyNotActive(format!(
             "key {key_id} is not active and cannot sign"
         )));
     }
     // The key alone decides the algorithm (RFC 8725 §2.1). The chokepoint signs
-    // Ed25519 and P-256; anything else this custodian does not implement.
-    let algorithm = match record.key_type {
-        KeyType::Ed25519 => SignAlgorithm::EdDSA,
-        KeyType::P256 => SignAlgorithm::ES256,
-        ref other => return Err(ProtocolSignRefusal::KeyTypeUnsupported(other.clone())),
-    };
+    // Ed25519, P-256 and ML-DSA-44 / -65 / -87; anything else this custodian
+    // does not implement, and ML-DSA-87 only at a version that lists it.
+    let algorithm = SignAlgorithm::for_key_type(&record.key_type)
+        .filter(|_| vocabulary.lists(&record.key_type))
+        .ok_or_else(|| ProtocolSignRefusal::KeyTypeUnsupported(record.key_type.clone()))?;
     let public = vta_sdk::jws::JwsKey::from_did_key(&format!("did:key:{}", record.public_key))
         .map_err(|e| AppError::Internal(format!("key {key_id}'s public key: {e}")))?;
     Ok((record, algorithm, public))
 }
 
-/// `keys/sign-jws/0.1`: a compact JWS from a key that never leaves the VTA.
+/// `keys/sign-jws/0.1` – `0.3`: a compact JWS from a key that never leaves the
+/// VTA. An ML-DSA-87 key signs only at `0.3`, whose `alg` lists `ML-DSA-87`
+/// (`vocabulary`); an earlier version refuses it `keyTypeUnsupported`.
 ///
 /// The VTA writes `alg` from the key, refuses the header members it sets or
 /// never signs, checks an `x5c` names this key, and builds the signing input
@@ -567,12 +731,13 @@ pub async fn sign_jws(
     internal_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
     header: &serde_json::Map<String, serde_json::Value>,
     payload: crate::operations::sign_formats::JwsPayload<'_>,
+    vocabulary: KeysVocabulary,
     channel: &str,
 ) -> Result<(String, &'static str), ProtocolSignRefusal> {
     use sha2::{Digest, Sha256};
@@ -584,10 +749,10 @@ pub async fn sign_jws(
         "sign-jws",
     )
     .await?;
-    let (_, algorithm, public) = protocol_signing_key(keys_ks, auth, key_id).await?;
+    let (_, algorithm, public) = protocol_signing_key(keys_ks, auth, key_id, vocabulary).await?;
     // One name for the algorithm, used for the header, the audit row and the
     // answer alike, so none of them can describe a different signature.
-    let core = core_algorithm(&algorithm)?;
+    let core = algorithm.core();
     let input = vta_signing::jws::prepare_jws(
         core,
         header,
@@ -610,7 +775,7 @@ pub async fn sign_jws(
         internal_ks,
         contexts_ks,
         acl_ks,
-        seed_store,
+        engine,
         audit,
         auth,
         key_id,
@@ -622,6 +787,7 @@ pub async fn sign_jws(
             action: "keys.sign-jws",
             detail: Some(&detail),
         },
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
     )
     .await?;
     Ok((
@@ -630,15 +796,164 @@ pub async fn sign_jws(
     ))
 }
 
-/// The signing core's name for the algorithm a key signs with.
-fn core_algorithm(algorithm: &SignAlgorithm) -> Result<vta_signing::Algorithm, AppError> {
-    match algorithm {
-        SignAlgorithm::EdDSA => Ok(vta_signing::Algorithm::EdDsa),
-        SignAlgorithm::ES256 => Ok(vta_signing::Algorithm::Es256),
-        other => Err(AppError::Internal(format!(
-            "no signing core algorithm for {other}"
-        ))),
+/// What a `keys/sign-http-message/0.1` request asks to be signed, past the
+/// key: the message, its covered components and the parameters the producer
+/// may choose.
+#[derive(Debug, Clone)]
+pub struct HttpMessageRequest<'a> {
+    /// The key as the request named it, for the default `keyid`.
+    pub named_key_id: &'a str,
+    pub message_type: vta_signing::http_sig::MessageType,
+    pub components: &'a [vta_signing::http_sig::Component],
+    pub lifetime_secs: u64,
+    pub label: &'a str,
+    /// The request's `keyid`; absent, the key's DID URL.
+    pub keyid: Option<&'a str>,
+    pub nonce: Option<&'a str>,
+    pub tag: Option<&'a str>,
+}
+
+/// A `keys/sign-http-message/0.1` signature: the two members, the base, the
+/// algorithm's registry name and the times written into it.
+#[derive(Debug, Clone)]
+pub struct SignedHttpMessage {
+    pub signed: vta_signing::http_sig::SignedHttpMessage,
+    pub algorithm: &'static str,
+    pub created: u64,
+    pub expires: u64,
+}
+
+/// The `keyid` the custodian writes when the request names none: the key's DID
+/// URL — the name the request used when that is a DID URL, else the `did:key`
+/// DID URL of the key's public half (`keys/sign-http-message/0.1`, *Signature
+/// parameters*).
+fn default_keyid(named_key_id: &str, public: &vta_signing::PublicKey) -> String {
+    if named_key_id.starts_with("did:") && named_key_id.contains('#') {
+        named_key_id.to_string()
+    } else {
+        public.to_did_key_vm()
     }
+}
+
+/// `keys/sign-http-message/0.1`: an RFC 9421 HTTP message signature from a key
+/// that never leaves the VTA.
+///
+/// The VTA checks every covered component, requires the origin to be covered,
+/// writes `created` from its own clock and `expires`, `alg` and `keyid` itself,
+/// and builds the signature base (`vta_signing::http_sig`) — signed as
+/// [`SigningDomain::ProtocolDefined`], since a signature base is its own domain
+/// separation (VTI-VTA-004: the VTA parses and constrains what it signs). Gated
+/// on `sign-http-message` alone, for the reason [`ensure_may_protocol_sign`]
+/// gives. Scope, the context's signing policy and its daily quota apply through
+/// the same chokepoint as `keys/sign`. The audit row records the algorithm,
+/// the covered component names, the origin, the tag, `created` and the SHA-256
+/// of the base — never another component value, which may be a credential
+/// (VTI-VTA-006).
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_http_message(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    internal_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    request: &HttpMessageRequest<'_>,
+    channel: &str,
+) -> Result<SignedHttpMessage, ProtocolSignRefusal> {
+    use sha2::{Digest, Sha256};
+    use vta_signing::http_sig;
+    ensure_may_protocol_sign(
+        acl_ks,
+        auth,
+        "keys/sign-http-message",
+        Capability::SignHttpMessage,
+        "sign-http-message",
+    )
+    .await?;
+    let (record, algorithm, _) =
+        protocol_signing_key(keys_ks, auth, key_id, KeysVocabulary::Shared0_3).await?;
+    // The HTTP Signature Algorithms registry names Ed25519 and P-256 of the
+    // keys this VTA holds; an ML-DSA key has no algorithm to sign as.
+    let core = algorithm.core();
+    let Some(alg) = http_sig::algorithm_name(core) else {
+        return Err(ProtocolSignRefusal::KeyTypeUnsupported(record.key_type));
+    };
+    let public = vta_signing::PublicKey::from_did_key(&format!("did:key:{}", record.public_key))
+        .map_err(|e| AppError::Internal(format!("key {key_id}'s public key: {e}")))?;
+    let keyid = match request.keyid {
+        Some(k) => k.to_string(),
+        None => default_keyid(request.named_key_id, &public),
+    };
+    let created = u64::try_from(crate::clock::now_secs()).unwrap_or(0);
+    let mut params = http_sig::SignatureParams::new(created, request.lifetime_secs, keyid)
+        .with_label(request.label);
+    if let Some(nonce) = request.nonce {
+        params = params.with_nonce(nonce);
+    }
+    if let Some(tag) = request.tag {
+        params = params.with_tag(tag);
+    }
+    let base =
+        http_sig::prepare_http_message(core, request.message_type, request.components, &params)?;
+
+    // The origin the signature names: `@authority`, or the authority of
+    // `@target-uri` — what the audit line answers "where was this meant for"
+    // with, without a header value.
+    let origin = request
+        .components
+        .iter()
+        .find_map(|c| match c.name.as_str() {
+            "@authority" => Some(c.value.as_str()),
+            "@target-uri" => c
+                .value
+                .split_once("://")
+                .and_then(|(_, rest)| rest.split(['/', '?', '#']).next()),
+            _ => None,
+        })
+        .unwrap_or("-");
+    let names: Vec<&str> = request.components.iter().map(|c| c.name.as_str()).collect();
+    let detail = format!(
+        "alg={alg} origin={origin} components={} tag={} created={created} sha256={}",
+        names.join(","),
+        request.tag.unwrap_or("-"),
+        hex::encode(Sha256::digest(base.bytes()))
+    );
+    let signature = sign_payload_bytes(
+        keys_ks,
+        imported_ks,
+        internal_ks,
+        contexts_ks,
+        acl_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        base.bytes(),
+        &algorithm,
+        SigningDomain::ProtocolDefined,
+        channel,
+        SignAuditRow {
+            action: "keys.sign-http-message",
+            detail: Some(&detail),
+        },
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
+    )
+    .await?;
+    Ok(SignedHttpMessage {
+        signed: http_sig::finish_http_message(&base, &signature),
+        algorithm: alg,
+        created: base.created(),
+        expires: base.expires(),
+    })
+}
+
+/// Whether a key of `key_type` signs as `algorithm`: the one algorithm the key
+/// fixes (RFC 8725 §2.1), never one the caller picks for it.
+fn signs_as(algorithm: &SignAlgorithm, key_type: &KeyType) -> bool {
+    SignAlgorithm::for_key_type(key_type).as_ref() == Some(algorithm)
 }
 
 /// `keys/sign-csr/0.1`: a PKCS#10 certificate signing request (PEM) for a key
@@ -658,7 +973,7 @@ pub async fn sign_csr(
     internal_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
@@ -678,7 +993,9 @@ pub async fn sign_csr(
         "sign-csr",
     )
     .await?;
-    let (record, algorithm, public) = protocol_signing_key(keys_ks, auth, key_id).await?;
+    // `keys/sign-csr` has no version over `keys/_shared/0.3`.
+    let (record, algorithm, public) =
+        protocol_signing_key(keys_ks, auth, key_id, KeysVocabulary::Before0_3).await?;
     let key = CsrKey::from_jws_key(&public)
         .ok_or_else(|| ProtocolSignRefusal::KeyTypeUnsupported(record.key_type.clone()))?;
     check_csr_subject(subject)?;
@@ -721,7 +1038,7 @@ pub async fn sign_csr(
         internal_ks,
         contexts_ks,
         acl_ks,
-        seed_store,
+        engine,
         audit,
         auth,
         key_id,
@@ -733,10 +1050,29 @@ pub async fn sign_csr(
             action: "keys.sign-csr",
             detail: Some(&detail),
         },
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
     )
     .await?;
     let pem = certification_request_pem(&info, &key, &signature).map_err(AppError::Internal)?;
     Ok((pem, record.public_key))
+}
+
+/// Refuse a document whose `expiresAt` is not an RFC 3339 time or has passed,
+/// as `vault/sign-trust-task` does: a proof over an expired document serves
+/// only a verifier that does not read times.
+fn refuse_expired(document: &serde_json::Value) -> Result<(), String> {
+    let Some(expires) = document.get("expiresAt") else {
+        return Ok(());
+    };
+    let text = expires
+        .as_str()
+        .ok_or_else(|| "expiresAt is not an RFC 3339 time".to_string())?;
+    let at = affinidi_time::parse_rfc3339(text)
+        .map_err(|e| format!("expiresAt is not an RFC 3339 time: {e}"))?;
+    if at < crate::clock::now() {
+        return Err(format!("the document expired at {text}; it is not signed"));
+    }
+    Ok(())
 }
 
 /// What [`sign_document`] returns: the document with its proof, the proof on
@@ -750,12 +1086,40 @@ pub struct SignedDocument {
 
 /// How far a `created` the producer names may be from this VTA's clock
 /// (`keys/sign-document` item 10).
-pub(super) const DOCUMENT_CREATED_WINDOW: chrono::Duration = chrono::Duration::minutes(5);
+pub(super) const DOCUMENT_CREATED_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(5 * 60);
 
-/// `keys/sign-document/0.1`: an `eddsa-jcs-2022` Data Integrity proof over a
-/// JSON document, from a key that never leaves the VTA, made **only as the DID
+/// The `maxLength` of `keys/sign-document/0.6`'s response `signerDid`: 8,192
+/// characters, the bound the registry sets for every DID member
+/// (trust-tasks-tf #1648). A longer signer DID is refused before signing
+/// (item 6); `signer_did_bounds_are_the_pinned_schemas` holds it to the pinned
+/// bundle.
+pub(crate) const SIGNER_DID_MAX_CHARS: usize = 8192;
+
+/// The `maxLength` of `keys/sign-document/0.5`'s response `signerDid`: 4,096
+/// characters, which every `did:key` of a key type that signs a document fits
+/// (an ML-DSA-87 one, the longest, is at most 3,552). A request at 0.5 with a
+/// longer signer DID is refused `failedPrecondition` before signing.
+pub(crate) const SIGNER_DID_MAX_CHARS_0_5: usize = 4096;
+
+/// The `maxLength` of `signerDid` in `keys/sign-document/0.1` – `0.4`'s
+/// responses: 2,048 characters, which an ML-DSA-65 or -87 key's own `did:key`
+/// exceeds. A request at one of those versions with a longer signer DID is
+/// still refused `failedPrecondition` before signing — never answered with a
+/// `signerDid` its schema cannot carry.
+pub(crate) const SIGNER_DID_MAX_CHARS_THROUGH_0_4: usize = 2048;
+
+/// `keys/sign-document/0.1` – `0.5`: a Data Integrity proof over a JSON
+/// document — `eddsa-jcs-2022` for an Ed25519 key, at `0.3` (`vocabulary`)
+/// `mldsa87-jcs-2024` for an ML-DSA-87 one, and from `0.4` (`suites`)
+/// `mldsa44-jcs-2024` / `mldsa65-jcs-2024` for an ML-DSA-44 / -65 one, their
+/// `proofValue` base64url: the key decides the suite — from a key that never
+/// leaves the VTA, made **only as the DID
 /// the document names** in `issuer` or `controller`, and only for a
-/// relationship that DID's document grants the key.
+/// relationship that DID's document grants the key. The signer DID may be at
+/// most `signer_did_max_chars` long — the version's `signerDid` bound
+/// (`SIGNER_DID_MAX_CHARS` at 0.6, `SIGNER_DID_MAX_CHARS_0_5` at 0.5,
+/// `SIGNER_DID_MAX_CHARS_THROUGH_0_4` before).
 ///
 /// The checks run in the specification's order — the document's own before the
 /// key is looked up, the key's DID document after — so no refusal says
@@ -763,12 +1127,23 @@ pub(super) const DOCUMENT_CREATED_WINDOW: chrono::Duration = chrono::Duration::m
 /// is never taken from the request: a `did:key`'s is read from the identifier,
 /// a `did:peer`'s derived from it, a `did:webvh` this VTA minted read from its
 /// own log, and anything else resolved. The VTA builds the proof configuration and the hash
-/// data itself ([`crate::operations::sign_formats`]) and signs those 64 bytes as
+/// data itself ([`crate::operations::sign_formats`]) and signs those bytes (64
+/// for `eddsa-jcs-2022` and `mldsa44-jcs-2024`, 96 for `mldsa65-jcs-2024`, 128
+/// for `mldsa87-jcs-2024`) as
 /// [`SigningDomain::ProtocolDefined`] through the same chokepoint as
 /// `keys/sign`, so scope, the context's signing policy and its daily quota
 /// apply. The audit row names the signer, the method, the purpose, the
 /// document's `id` and `type`, and the SHA-256 of the hash data — never the
 /// document.
+///
+/// It never signs a document whose type
+/// [`signing_classification`](crate::operations::signing_classification)
+/// keeps to `vault/sign-trust-task` — an approval (`task-consent/decision`,
+/// `auth/step-up/approve-response`, item 7a's user verification), a sign-in
+/// (`auth/oob/identify`, `auth/oob/grant`, `auth/signing-key/authorize`) — nor
+/// a registry type it does not classify (VTI-KEY-089). Refused as
+/// `permissionDenied`, after the capability gate. Nor does it sign a document
+/// whose `expiresAt` has passed.
 #[allow(clippy::too_many_arguments)]
 pub async fn sign_document(
     keys_ks: &KeyspaceHandle,
@@ -776,7 +1151,7 @@ pub async fn sign_document(
     internal_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     stores: crate::operations::persona::PersonaStores<'_>,
     resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
@@ -787,6 +1162,9 @@ pub async fn sign_document(
     created: Option<&str>,
     challenge: Option<&str>,
     domain: Option<&str>,
+    vocabulary: KeysVocabulary,
+    suites: vta_signing::di::DocumentSuites,
+    signer_did_max_chars: usize,
     channel: &str,
 ) -> Result<SignedDocument, ProtocolSignRefusal> {
     use crate::operations::sign_formats::{
@@ -803,15 +1181,39 @@ pub async fn sign_document(
         "sign-document",
     )
     .await?;
+    // A document the signing classification keeps to `vault/sign-trust-task`
+    // (an approval, a sign-in) or does not classify is never signed here
+    // (VTI-KEY-089, `vault/sign-trust-task/0.4` item 7a).
+    if let Some(refusal) =
+        crate::operations::signing_classification::general_signer_refusal(document)
+    {
+        return Err(AppError::Forbidden(refusal.message("keys/sign-document")).into());
+    }
+    // An expired document is not signed, as `vault/sign-trust-task` refuses
+    // one: a proof over it serves only a verifier that does not read times.
+    refuse_expired(document).map_err(FormatRefusal::InvalidArgument)?;
     // Items 3 – 4: the document alone.
     let signer = document_signer(document)?;
-    // Items 5 – 7: the key — in scope, active, and Ed25519 (the one key type
-    // `eddsa-jcs-2022` has).
-    let (record, _, _) = protocol_signing_key(keys_ks, auth, key_id).await?;
-    if record.key_type != KeyType::Ed25519 {
-        return Err(ProtocolSignRefusal::KeyTypeUnsupported(record.key_type));
+    // Items 5 – 7: the key — in scope and active (item 5); a signer DID the
+    // version's response can name (item 6, failedPrecondition, before any
+    // signing: 4,096 characters at 0.5, 2,048 before); and
+    // a key whose suite this version defines (item 7): Ed25519 signs
+    // `eddsa-jcs-2022`, at 0.3 ML-DSA-87 signs `mldsa87-jcs-2024`, and at 0.4
+    // ML-DSA-44 / -65 sign `mldsa44-jcs-2024` / `mldsa65-jcs-2024` (`suites`).
+    // The key alone decides the suite; the version, whether it may answer.
+    let (record, algorithm, _) = protocol_signing_key(keys_ks, auth, key_id, vocabulary).await?;
+    if signer.chars().count() > signer_did_max_chars {
+        return Err(ProtocolSignRefusal::SignerDidTooLong(format!(
+            "the signer DID is {} characters, longer than the {signer_did_max_chars} this \
+             version's keys/sign-document response admits; ask keys/sign-document/0.5, or \
+             sign as a DID whose identifier does not carry the key, such as a did:webvh",
+            signer.chars().count()
+        )));
     }
-    let key = vta_sdk::did_key::decode_ed25519_public_key_multibase(&record.public_key)
+    let Some(suite) = suites.for_algorithm(algorithm.core()) else {
+        return Err(ProtocolSignRefusal::KeyTypeUnsupported(record.key_type));
+    };
+    let key = vta_signing::PublicKey::from_did_key(&record.public_key)
         .map_err(|e| AppError::Internal(format!("key {key_id}'s public key: {e}")))?;
 
     // Item 6, for a key bound to another protocol: a key that authorizes the
@@ -909,12 +1311,13 @@ pub async fn sign_document(
 
     // Item 10: the key's signature dates the proof, so the producer cannot
     // back- or forward-date it beyond the window.
-    let now = Utc::now();
+    let now = crate::clock::now();
     let created = match created {
         Some(c) => {
-            let at = chrono::DateTime::parse_from_rfc3339(c)
+            let at = affinidi_time::parse_rfc3339(c)
                 .map_err(|e| FormatRefusal::InvalidArgument(format!("created: {e}")))?;
-            if (at.with_timezone(&Utc) - now).abs() > DOCUMENT_CREATED_WINDOW {
+            let offset = at.duration_since(now).unwrap_or_else(|e| e.duration());
+            if offset > DOCUMENT_CREATED_WINDOW {
                 return Err(FormatRefusal::InvalidArgument(format!(
                     "created {c} is more than five minutes from this VTA's clock"
                 ))
@@ -922,13 +1325,13 @@ pub async fn sign_document(
             }
             c.to_string()
         }
-        None => now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        None => crate::clock::rfc3339_secs(now),
     };
 
-    // Item 11: the proof is built here, and these 64 bytes are all that is
-    // signed.
+    // Item 11: the proof is built here, and the suite's hash data is all that
+    // is signed.
     let input = vta_signing::di::prepare_document(
-        document, &method.id, purpose, &created, challenge, domain,
+        suite, document, &method.id, purpose, &created, challenge, domain,
     )?;
     let hash_data = input.bytes();
     let detail = format!(
@@ -950,18 +1353,19 @@ pub async fn sign_document(
         internal_ks,
         contexts_ks,
         acl_ks,
-        seed_store,
+        engine,
         audit,
         auth,
         key_id,
         hash_data,
-        &SignAlgorithm::EdDSA,
+        &algorithm,
         SigningDomain::ProtocolDefined,
         channel,
         SignAuditRow {
             action: "keys.sign-document",
             detail: Some(&detail),
         },
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
     )
     .await?;
 
@@ -994,7 +1398,7 @@ pub async fn sign_document(
 pub async fn derive_and_sign(
     keys_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     auth: &AuthClaims,
     audit: &vta_audit::SharedAuditSink,
     key_type: &KeyType,
@@ -1008,7 +1412,7 @@ pub async fn derive_and_sign(
     ensure_may_sign(acl_ks, auth, "keys/derive-and-sign").await?;
     let signing_bytes = crate::operations::key_custody::derive_delegated_identity(
         keys_ks,
-        &**seed_store,
+        engine,
         auth,
         derivation_path,
         "keys.derive-and-sign",
@@ -1050,7 +1454,7 @@ pub async fn derive_and_sign(
         payload,
         channel,
     )
-    .await;
+    .await?;
 
     Ok(DeriveAndSignResultBody {
         public_key,
@@ -1073,7 +1477,7 @@ pub async fn derive_and_sign(
 pub async fn derive_and_sign_document(
     keys_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     auth: &AuthClaims,
     audit: &vta_audit::SharedAuditSink,
     key_type: &KeyType,
@@ -1085,6 +1489,17 @@ pub async fn derive_and_sign_document(
     // `Sign`, as for `derive_and_sign`: the document is the caller's, and any
     // JSON object is accepted, so this is a general signing request.
     ensure_may_sign(acl_ks, auth, "keys/derive-and-sign-document").await?;
+    // Never a document the signing classification keeps to
+    // `vault/sign-trust-task` or does not classify (see [`sign_document`]),
+    // whatever key signs it.
+    if let Some(refusal) =
+        crate::operations::signing_classification::general_signer_refusal(&document)
+    {
+        return Err(AppError::Forbidden(
+            refusal.message("keys/derive-and-sign-document"),
+        ));
+    }
+    refuse_expired(&document).map_err(AppError::Validation)?;
     // A proof no verifier accepts is refused before any key is derived: the
     // purpose must name a signing relationship (VTI-KEY-022), never
     // `keyAgreement` or an arbitrary string. A did:key's key is listed under
@@ -1095,7 +1510,7 @@ pub async fn derive_and_sign_document(
             .as_str();
     let signing_bytes = crate::operations::key_custody::derive_delegated_identity(
         keys_ks,
-        &**seed_store,
+        engine,
         auth,
         derivation_path,
         "keys.derive-and-sign-document",
@@ -1138,7 +1553,7 @@ pub async fn derive_and_sign_document(
         SignOptions::new()
             .with_proof_purpose(proof_purpose)
             .with_cryptosuite(CryptoSuite::EddsaJcs2022)
-            .with_created(Utc::now()),
+            .with_created(std::time::SystemTime::now()),
     )
     .await
     .map_err(|e| AppError::Internal(format!("DI-sign document: {e}")))?;
@@ -1167,7 +1582,7 @@ pub async fn derive_and_sign_document(
         &signed_bytes,
         channel,
     )
-    .await;
+    .await?;
     Ok(DeriveAndSignDocumentResultBody {
         signer_did,
         document,
@@ -1178,6 +1593,9 @@ pub async fn derive_and_sign_document(
 /// what was signed (VTI-VTA-006: record what was signed, for which caller). A
 /// digest, not the payload, because the payload may carry personal data an
 /// audit row must not embed (VTI-AUD-005).
+///
+/// An error means the row was not written, and the caller must drop the
+/// signature rather than return it: see [`sign_payload_recorded`].
 pub(super) async fn record_delegated_signature(
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
@@ -1186,10 +1604,10 @@ pub(super) async fn record_delegated_signature(
     detail: &str,
     signed: &[u8],
     channel: &str,
-) {
+) -> Result<(), AppError> {
     use sha2::Digest;
     let digest = hex::encode(sha2::Sha256::digest(signed));
-    audit::record_with_detail_best_effort(
+    audit::record_with_detail_or_withhold(
         audit,
         action,
         &auth.did,
@@ -1199,7 +1617,7 @@ pub(super) async fn record_delegated_signature(
         None,
         Some(&format!("{detail} sha256:{digest}")),
     )
-    .await;
+    .await
 }
 
 #[cfg(test)]
@@ -1225,11 +1643,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &super_admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/0'/0'/0'".into()),
@@ -1247,11 +1666,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &tenant,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/0'/0'/0'".into()),
@@ -1272,8 +1692,10 @@ mod tests {
         // Defence in depth (custody rule 6): a record already planted this way,
         // by a build before the fix or through a restore, is inert. It can be
         // neither exported nor used to sign, even by its own context's admin.
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         let planted = KeyRecord {
+            owner: None,
+            owner_handle: None,
             key_id: "planted".into(),
             derivation_path: "m/26'/0'/0'/0'".into(),
             key_type: KeyType::Ed25519,
@@ -1284,6 +1706,7 @@ mod tests {
             exportable: None,
             seed_id: None,
             origin: KeyOrigin::Derived,
+            purpose: None,
             created_at: now,
             updated_at: now,
         };
@@ -1296,7 +1719,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &tenant,
             "planted",
@@ -1313,7 +1736,7 @@ mod tests {
             &h.internal_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &tenant,
             "planted",
@@ -1339,7 +1762,7 @@ mod tests {
             derive_and_sign(
                 &h.keys_ks,
                 &h.acl_ks,
-                &h.seed_store,
+                &h.engine,
                 auth,
                 &h.audit,
                 &KeyType::Ed25519,
@@ -1374,11 +1797,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &auth,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1400,7 +1824,7 @@ mod tests {
             &h.internal_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &auth,
             &key.key_id,
@@ -1434,7 +1858,7 @@ mod tests {
         let result = derive_and_sign(
             &h.keys_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &auth,
             &h.audit,
             &KeyType::Ed25519,
@@ -1461,6 +1885,7 @@ mod tests {
             &h.keys_ks,
             &auth,
             ListKeysParams {
+                owner_handle: None,
                 cursor: None,
                 limit: None,
                 status: None,
@@ -1484,7 +1909,7 @@ mod tests {
             derive_and_sign(
                 &h.keys_ks,
                 &h.acl_ks,
-                &h.seed_store,
+                &h.engine,
                 &non_admin,
                 &h.audit,
                 &KeyType::Ed25519,
@@ -1511,7 +1936,7 @@ mod tests {
         let res = derive_and_sign_document(
             &h.keys_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &auth,
             &h.audit,
             &KeyType::Ed25519,
@@ -1549,7 +1974,7 @@ mod tests {
         let res2 = derive_and_sign_document(
             &h.keys_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &auth,
             &h.audit,
             &KeyType::Ed25519,
@@ -1571,7 +1996,7 @@ mod tests {
             derive_and_sign_document(
                 &h.keys_ks,
                 &h.acl_ks,
-                &h.seed_store,
+                &h.engine,
                 &non_admin,
                 &h.audit,
                 &KeyType::Ed25519,
@@ -1598,7 +2023,7 @@ mod tests {
         let admin = h.super_admin_auth();
 
         // A context whose policy only permits a *different* key id.
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         store_context(
             &h.contexts_ks,
             &ContextRecord {
@@ -1624,11 +2049,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1659,7 +2085,7 @@ mod tests {
             &h.internal_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &scoped,
             &key.key_id,
@@ -1682,7 +2108,7 @@ mod tests {
             &h.internal_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &admin,
             &key.key_id,
@@ -1702,11 +2128,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1725,7 +2152,7 @@ mod tests {
             &h.internal_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &scoped,
             &allowed.key_id,
@@ -1754,11 +2181,12 @@ mod tests {
                 &h.keys_ks,
                 &h.internal_ks,
                 &h.contexts_ks,
-                &h.seed_store,
+                &h.engine,
                 &h.audit,
                 &h.acl_ks,
                 &admin,
                 CreateKeyParams {
+                    owner_handle: None,
                     internal: false,
                     key_type: KeyType::Ed25519,
                     derivation_path: None,
@@ -1794,7 +2222,7 @@ mod tests {
                     &h.internal_ks,
                     &h.contexts_ks,
                     &h.acl_ks,
-                    &h.seed_store,
+                    &h.engine,
                     &h.audit,
                     &claims,
                     key_id,
@@ -1867,11 +2295,12 @@ mod tests {
                 &h.keys_ks,
                 &h.internal_ks,
                 &h.contexts_ks,
-                &h.seed_store,
+                &h.engine,
                 &h.audit,
                 &h.acl_ks,
                 &admin,
                 CreateKeyParams {
+                    owner_handle: None,
                     internal: false,
                     key_type: KeyType::Ed25519,
                     derivation_path: None,
@@ -1916,7 +2345,7 @@ mod tests {
                     &h.internal_ks,
                     &h.contexts_ks,
                     &h.acl_ks,
-                    &h.seed_store,
+                    &h.engine,
                     &h.audit,
                     &claims,
                     key_id,
@@ -1953,7 +2382,7 @@ mod tests {
         let admin = h.super_admin_auth();
 
         // A key in a context the caller does NOT hold.
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         store_context(
             &h.contexts_ks,
             &ContextRecord {
@@ -1975,11 +2404,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -2020,7 +2450,7 @@ mod tests {
             &h.internal_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &claims,
             &foreign.key_id,
@@ -2041,11 +2471,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/2'/77'/0'".into()),
@@ -2071,7 +2502,7 @@ mod tests {
             &h.internal_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &admin,
             &unscoped.key_id,
@@ -2114,7 +2545,7 @@ mod tests {
         // Two tenant contexts, both with an unrestricted policy — so the only
         // thing that can refuse below is the caller's context scope, not the
         // `signable_keys` guardrail (which has its own test above).
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         for (idx, id) in [(21u32, "domain-a"), (22, "domain-b")] {
             store_context(
                 &h.contexts_ks,
@@ -2139,11 +2570,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -2175,7 +2607,7 @@ mod tests {
             &h.internal_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &other_tenant,
             &key.key_id,
@@ -2196,11 +2628,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -2219,7 +2652,7 @@ mod tests {
             &h.internal_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &other_tenant,
             &own.key_id,
@@ -2248,11 +2681,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/2'/99'/0'".into()),
@@ -2288,7 +2722,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &scoped,
             &key.key_id,
@@ -2309,7 +2743,7 @@ mod tests {
             &h.internal_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &admin,
             &key.key_id,
@@ -2340,7 +2774,7 @@ mod tests {
             &h.internal_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.super_admin_auth(),
             "k-sign",
@@ -2354,6 +2788,131 @@ mod tests {
         assert!(!sig.signature.is_empty());
     }
 
+    /// VTI-VTA-006: a signature leaves only once its row is written. A sink
+    /// that refuses the row (a poisoned store, a full disk) means no
+    /// signature, and an error the caller can retry, not a signature the
+    /// trail does not know about.
+    #[tokio::test]
+    async fn vti_vta_006_a_signature_that_cannot_be_recorded_is_withheld() {
+        let h = TestHarness::new().await;
+        mint_derived(&h, "k-unrecorded").await;
+        let sink = recording_sink(true);
+        let audit: vta_audit::SharedAuditSink = sink.clone();
+
+        let err = sign_payload(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.internal_ks,
+            &h.contexts_ks,
+            &h.acl_ks,
+            &h.engine,
+            &audit,
+            &h.super_admin_auth(),
+            "k-unrecorded",
+            b"payload",
+            &SignAlgorithm::EdDSA,
+            SigningDomain::Opaque,
+            "test",
+        )
+        .await
+        .expect_err("an unrecorded signature must not leave");
+        assert_audit_unavailable(&err);
+        assert!(
+            sink.rows.lock().await.is_empty(),
+            "the refusing sink kept nothing"
+        );
+
+        // The same call signs once the sink records.
+        sign_payload(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.internal_ks,
+            &h.contexts_ks,
+            &h.acl_ks,
+            &h.engine,
+            &h.audit,
+            &h.super_admin_auth(),
+            "k-unrecorded",
+            b"payload",
+            &SignAlgorithm::EdDSA,
+            SigningDomain::Opaque,
+            "test",
+        )
+        .await
+        .expect("signs when the row is written");
+    }
+
+    /// The narrower doors share the chokepoint, so they withhold too.
+    #[tokio::test]
+    async fn vti_vta_006_an_sshsig_that_cannot_be_recorded_is_withheld() {
+        let h = TestHarness::new().await;
+        mint_derived(&h, "git-key").await;
+        let auth = git_signer(&h).await;
+        let audit: vta_audit::SharedAuditSink = recording_sink(true);
+
+        let out = sshsig(&h, &audit, &auth, "git-key", &[7u8; 64]).await;
+        match out {
+            Err(SshsigRefusal::App(e)) => assert_audit_unavailable(&e),
+            other => panic!("expected the signature withheld, got {other:?}"),
+        }
+    }
+
+    /// Delegated identities record a digest of what they signed; that row is a
+    /// precondition too, for both the bytes oracle and the document oracle.
+    #[tokio::test]
+    async fn vti_vta_006_a_delegated_signature_that_cannot_be_recorded_is_withheld() {
+        let h = TestHarness::new().await;
+        let auth = h.super_admin_auth();
+        let audit: vta_audit::SharedAuditSink = recording_sink(true);
+
+        let err = derive_and_sign(
+            &h.keys_ks,
+            &h.acl_ks,
+            &h.engine,
+            &auth,
+            &audit,
+            &KeyType::Ed25519,
+            "m/26'/9'/0'",
+            b"x",
+            &SignAlgorithm::EdDSA,
+            "test",
+        )
+        .await
+        .expect_err("an unrecorded delegated signature must not leave");
+        assert_audit_unavailable(&err);
+
+        let err = derive_and_sign_document(
+            &h.keys_ks,
+            &h.acl_ks,
+            &h.engine,
+            &auth,
+            &audit,
+            &KeyType::Ed25519,
+            "m/26'/9'/0'",
+            serde_json::json!({
+                "type": "https://trusttasks.org/spec/auth/authenticate/0.3",
+                "payload": { "challenge": "abc", "sessionId": "s1" },
+            }),
+            None,
+            "test",
+        )
+        .await
+        .expect_err("an unrecorded delegated document signature must not leave");
+        assert_audit_unavailable(&err);
+    }
+
+    fn assert_audit_unavailable(err: &AppError) {
+        assert!(
+            matches!(
+                err,
+                AppError::ServiceError { status, message }
+                    if status.as_u16() == 503
+                        && message.contains("audit trail")
+            ),
+            "expected 503 audit unavailable, got {err:?}"
+        );
+    }
+
     /// An internal key has no derivation path, so it cannot be named after one.
     /// Refusing here beats minting an unrecoverable key under a generated id
     /// the operator never chose and may not record.
@@ -2364,11 +2923,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &h.super_admin_auth(),
             CreateKeyParams {
+                owner_handle: None,
                 internal: true,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -2441,7 +3001,7 @@ mod tests {
         let err = derive_and_sign(
             &h.keys_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &auth,
             &h.audit,
             &KeyType::Ed25519,
@@ -2460,7 +3020,7 @@ mod tests {
         let err = derive_and_sign_document(
             &h.keys_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &auth,
             &h.audit,
             &KeyType::Ed25519,
@@ -2526,7 +3086,7 @@ mod tests {
             &h.internal_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &auth,
             "git-key",
@@ -2700,7 +3260,7 @@ mod tests {
             &h.internal_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &auth,
             "verifier-p256",
@@ -2947,4 +3507,472 @@ mod tests {
             "{detail}"
         );
     }
+
+    /// `keys/sign` through the audited chokepoint with an ML-DSA-44 and an
+    /// ML-DSA-65 key the VTA minted: the signature is over the framed opaque
+    /// input, verifies under the key the record publishes, and is answered as
+    /// the algorithm the pinned `keys/sign` schemas name.
+    #[tokio::test]
+    async fn keys_sign_signs_with_an_ml_dsa_key_it_minted() {
+        use vta_sdk::protocols::key_management::sign::opaque_signing_input;
+        let h = TestHarness::new().await;
+        let auth = h.super_admin_auth();
+        for (key_id, key_type, algorithm, len) in [
+            ("pq-44", KeyType::MlDsa44, SignAlgorithm::MlDsa44, 2420),
+            ("pq-65", KeyType::MlDsa65, SignAlgorithm::MlDsa65, 3309),
+        ] {
+            let record = mint_of_type(&h, key_id, key_type).await;
+            let body = sign_payload(
+                &h.keys_ks,
+                &h.imported_ks,
+                &h.internal_ks,
+                &h.contexts_ks,
+                &h.acl_ks,
+                &h.engine,
+                &h.audit,
+                &auth,
+                key_id,
+                b"post-quantum payload",
+                &algorithm,
+                SigningDomain::Opaque,
+                "test",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{key_id} signs: {e}"));
+            assert_eq!(body.algorithm, algorithm);
+            assert_eq!(
+                serde_json::to_value(&body.algorithm).unwrap(),
+                serde_json::json!(algorithm.core().jose_name())
+            );
+            let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(&body.signature)
+                .unwrap();
+            assert_eq!(signature.len(), len, "{key_id}");
+            let key = record_key(&record);
+            key.verify_signature(&opaque_signing_input(b"post-quantum payload"), &signature)
+                .unwrap_or_else(|e| panic!("{key_id} verifies: {e}"));
+            assert!(
+                key.verify_signature(b"post-quantum payload", &signature)
+                    .is_err(),
+                "{key_id}: the signature is over the framed input, not the raw bytes"
+            );
+        }
+    }
+
+    /// RFC 8725 §2.1: the key fixes the algorithm. An ML-DSA key is not asked
+    /// to sign as EdDSA, ES256 or the other parameter set, and an Ed25519 key
+    /// is not asked to sign as ML-DSA; each is refused before anything is
+    /// signed.
+    #[tokio::test]
+    async fn keys_sign_refuses_an_algorithm_the_key_does_not_fix() {
+        let h = TestHarness::new().await;
+        let auth = h.super_admin_auth();
+        mint_of_type(&h, "pq-44", KeyType::MlDsa44).await;
+        mint_of_type(&h, "pq-65", KeyType::MlDsa65).await;
+        mint_of_type(&h, "classic", KeyType::Ed25519).await;
+        for (key_id, algorithm) in [
+            ("pq-44", SignAlgorithm::MlDsa65),
+            ("pq-44", SignAlgorithm::EdDSA),
+            ("pq-65", SignAlgorithm::MlDsa44),
+            ("pq-65", SignAlgorithm::ES256),
+            ("classic", SignAlgorithm::MlDsa44),
+        ] {
+            let refused = sign_payload(
+                &h.keys_ks,
+                &h.imported_ks,
+                &h.internal_ks,
+                &h.contexts_ks,
+                &h.acl_ks,
+                &h.engine,
+                &h.audit,
+                &auth,
+                key_id,
+                b"payload",
+                &algorithm,
+                SigningDomain::Opaque,
+                "test",
+            )
+            .await;
+            assert!(
+                matches!(refused, Err(AppError::Validation(ref m)) if m.contains("incompatible")),
+                "{key_id} as {algorithm}: {refused:?}"
+            );
+        }
+    }
+
+    /// `keys/sign-jws` with an ML-DSA key: `alg` is written from the key
+    /// (RFC 9964's `ML-DSA-44` / `ML-DSA-65`), the token verifies under the
+    /// key through `vta_sdk::jws`, and it is refused under the other set.
+    #[tokio::test]
+    async fn sign_jws_signs_an_ml_dsa_jws_with_alg_from_the_key() {
+        let h = TestHarness::new().await;
+        let auth = verifier(&h, vec![Capability::SignJws]).await;
+        let mut records = Vec::new();
+        for (key_id, key_type, want_alg) in [
+            ("pq-44", KeyType::MlDsa44, "ML-DSA-44"),
+            ("pq-65", KeyType::MlDsa65, "ML-DSA-65"),
+        ] {
+            let record = mint_of_type(&h, key_id, key_type).await;
+            let (token, alg) = jws(
+                &h,
+                &h.audit,
+                &auth,
+                key_id,
+                serde_json::json!({ "typ": "JWT" }),
+                serde_json::json!({ "sub": "pq" }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{key_id} signs a JWS: {e:?}"));
+            assert_eq!(alg, want_alg);
+            let claims = record_key(&record).verify_compact(&token).unwrap();
+            assert_eq!(claims["sub"], "pq");
+            records.push((record, token));
+        }
+        let (r44, t44) = &records[0];
+        let (r65, t65) = &records[1];
+        assert!(matches!(
+            record_key(r65).verify_compact(t44),
+            Err(vta_sdk::jws::JwsError::AlgMismatch { .. })
+        ));
+        assert!(matches!(
+            record_key(r44).verify_compact(t65),
+            Err(vta_sdk::jws::JwsError::AlgMismatch { .. })
+        ));
+    }
+
+    /// `keys/sign-csr` has no ML-DSA form in its pinned versions: an ML-DSA
+    /// key, which now passes the protocol-signing key check, is still refused
+    /// as `keyTypeUnsupported` rather than certified under a wrong SPKI.
+    #[tokio::test]
+    async fn sign_csr_refuses_an_ml_dsa_key() {
+        let h = TestHarness::new().await;
+        mint_of_type(&h, "pq-65", KeyType::MlDsa65).await;
+        let auth = verifier(&h, vec![Capability::SignCsr]).await;
+        let refused = csr(
+            &h,
+            &h.audit,
+            &auth,
+            "pq-65",
+            serde_json::json!({ "subject": [{ "type": "CN", "value": "PQ" }] }),
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ProtocolSignRefusal::KeyTypeUnsupported(KeyType::MlDsa65))
+            ),
+            "{refused:?}"
+        );
+    }
+
+    // ── keys/sign-http-message ─────────────────────────────────────
+
+    /// An RFC 9421 signature from an Ed25519 and a P-256 key: the registry's
+    /// algorithm name for the key, `keyid` the key's DID URL, `expires` the
+    /// lifetime after `created`, and a signature that verifies under the key.
+    #[tokio::test]
+    async fn sign_http_message_signs_what_verifies_under_the_key() {
+        let h = TestHarness::new().await;
+        let auth = verifier(&h, vec![Capability::SignHttpMessage]).await;
+        let components = http_request_components();
+        for (key_id, key_type, want_alg) in [
+            ("agent-ed", KeyType::Ed25519, "ed25519"),
+            ("agent-p256", KeyType::P256, "ecdsa-p256-sha256"),
+        ] {
+            let record = mint_of_type(&h, key_id, key_type).await;
+            let signed = http_message(&h, &h.audit, &auth, key_id, &components)
+                .await
+                .expect("a sign-http-message holder signs");
+            assert_eq!(signed.algorithm, want_alg);
+            assert_eq!(signed.expires, signed.created + 300);
+            let public =
+                vta_signing::PublicKey::from_did_key(&format!("did:key:{}", record.public_key))
+                    .unwrap();
+            vta_signing::http_sig::verify_http_message(&signed.signed, &public)
+                .expect("verifies under the key");
+            let input = &signed.signed.signature_input;
+            assert!(input.contains(&format!("alg=\"{want_alg}\"")), "{input}");
+            assert!(
+                input.contains(&format!("keyid=\"{}\"", public.to_did_key_vm())),
+                "{input}"
+            );
+            assert!(input.ends_with(";tag=\"web-bot-auth\""), "{input}");
+        }
+    }
+
+    /// `sign` does not authorize it, nor does another narrow signing grant.
+    #[tokio::test]
+    async fn sign_http_message_takes_its_own_capability_only() {
+        let h = TestHarness::new().await;
+        mint_of_type(&h, "agent-ed", KeyType::Ed25519).await;
+        let components = http_request_components();
+        for held in [Capability::Sign, Capability::SignJws] {
+            let auth = verifier(&h, vec![held]).await;
+            let denied = http_message(&h, &h.audit, &auth, "agent-ed", &components).await;
+            assert!(
+                matches!(denied, Err(ProtocolSignRefusal::App(AppError::Forbidden(ref m))) if m.contains("sign-http-message")),
+                "{held:?}: {denied:?}"
+            );
+        }
+    }
+
+    /// The refusals `keys/sign-http-message/0.1` declares, each before a
+    /// signature is made.
+    #[tokio::test]
+    async fn sign_http_message_declared_refusals() {
+        use vta_signing::FormatRefusal;
+        use vta_signing::http_sig::Component;
+        let h = TestHarness::new().await;
+        mint_of_type(&h, "agent-ed", KeyType::Ed25519).await;
+        mint_of_type(&h, "pq-65", KeyType::MlDsa65).await;
+        let auth = verifier(&h, vec![Capability::SignHttpMessage]).await;
+
+        let r = http_message(&h, &h.audit, &auth, "pq-65", &http_request_components()).await;
+        assert!(
+            matches!(
+                r,
+                Err(ProtocolSignRefusal::KeyTypeUnsupported(KeyType::MlDsa65))
+            ),
+            "{r:?}"
+        );
+
+        let no_origin = [
+            Component::new("@method", "POST"),
+            Component::new("@path", "/"),
+        ];
+        let r = http_message(&h, &h.audit, &auth, "agent-ed", &no_origin).await;
+        assert!(
+            matches!(
+                r,
+                Err(ProtocolSignRefusal::Format(FormatRefusal::OriginNotCovered))
+            ),
+            "{r:?}"
+        );
+
+        let response_only = [
+            Component::new("@authority", "example.com"),
+            Component::new("@status", "200"),
+        ];
+        let r = http_message(&h, &h.audit, &auth, "agent-ed", &response_only).await;
+        assert!(
+            matches!(
+                r,
+                Err(ProtocolSignRefusal::Format(
+                    FormatRefusal::ComponentInvalid { index: 1, .. }
+                ))
+            ),
+            "{r:?}"
+        );
+    }
+
+    /// One row per signature naming the algorithm, the origin, the component
+    /// names, the tag and the base's digest — and no component value.
+    #[tokio::test]
+    async fn sign_http_message_audits_names_never_values() {
+        let h = TestHarness::new().await;
+        mint_of_type(&h, "agent-ed", KeyType::Ed25519).await;
+        let auth = verifier(&h, vec![Capability::SignHttpMessage]).await;
+        let sink = recording_sink(false);
+        let audit: vta_audit::SharedAuditSink = sink.clone();
+
+        http_message(&h, &audit, &auth, "agent-ed", &http_request_components())
+            .await
+            .expect("signs");
+
+        let rows = sink.rows.lock().await;
+        let signed: Vec<_> = rows
+            .iter()
+            .filter(|r| r.action.starts_with("keys.sign"))
+            .collect();
+        assert_eq!(signed.len(), 1, "exactly one signing row: {rows:?}");
+        assert_eq!(signed[0].action, "keys.sign-http-message");
+        let detail = signed[0].detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.starts_with(
+                "alg=ed25519 origin=example.com components=@method,@authority,@path,x-secret tag=web-bot-auth created="
+            ),
+            "{detail}"
+        );
+        assert!(detail.contains(" sha256="), "{detail}");
+        assert!(!detail.contains("do-not-audit-me"), "{detail}");
+        assert!(!detail.contains("POST"), "{detail}");
+    }
+}
+
+/// What [`sign_raise_entry`] signs with: a level-1 identity's update key,
+/// held by its webvh handle rather than a key record.
+#[derive(Debug, Clone)]
+pub struct RaiseKey<'a> {
+    /// The identity's context, whose base path the key's derivation must lie
+    /// under (key custody rule 6).
+    pub context_id: &'a str,
+    /// The key's `publicKeyMultibase`.
+    pub public_key: &'a str,
+    /// Its derivation path, from the handle.
+    pub derivation_path: &'a str,
+    /// The seed generation it was derived from, from the handle.
+    pub seed_id: Option<u32>,
+}
+
+/// Sign `hash_data` — the `eddsa-jcs-2022` proof input of the one entry that
+/// raises `head.did` from key assurance level 1 to level 2, which the
+/// operation built — with the level-1 head's own update key (`vta/dids/upgrade`,
+/// CONVENTIONS §3.5).
+///
+/// The key is admitted by `key_custody::require_raise_key_use` as
+/// [`KeyUse::RaiseEntry`](vta_key_roles::key_use::KeyUse::RaiseEntry): bound to
+/// no role, the head at level 1, the head's own update authority, and never
+/// before — the admission is recorded once, so a second call for the same key
+/// is refused whatever became of the first signature. Only a super-admin
+/// raises an identity, and only through the raise's operation, which holds the
+/// identity's update lock. The key is derived through key custody, under the
+/// identity's context base, from a transient record that is never stored;
+/// the signature is made inside the derived key, and recorded as `keys.sign`
+/// with `detail` before it leaves (VTI-VTA-006).
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_raise_entry(
+    keys_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    plans_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    head: crate::operations::key_custody::RaiseHead<'_>,
+    key: &RaiseKey<'_>,
+    preview_id: &str,
+    hash_data: &[u8],
+    detail: &str,
+    channel: &str,
+) -> Result<Vec<u8>, AppError> {
+    if !auth.is_super_admin() {
+        return Err(AppError::Forbidden(
+            "only a super-admin raises an identity's key assurance level".into(),
+        ));
+    }
+    // The admission serves one entry: the raise of a claimed
+    // `vta/dids/upgrade` plan of this identity, on this head, that has not
+    // signed yet. Anything else asking for the level-1 key is refused before
+    // the key is admitted (#3238 review).
+    let plan = crate::operations::dids::plans::PlanStore::new(plans_ks)
+        .get(preview_id)
+        .await?;
+    let upgrade = |uri: &str| {
+        uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5
+    };
+    let fits = plan.as_ref().is_some_and(|p| {
+        matches!(&p.subject, vta_key_roles::plan::PlanSubject::Identity { did } if did == head.did)
+            && upgrade(&p.type_uri)
+            && matches!(p.state, vta_key_roles::plan::PlanState::Applying { .. })
+            && p.base_version_id.as_deref() == Some(head.version_id)
+            && p.prepared.is_none()
+    });
+    if !fits {
+        let reason = format!(
+            "no claimed vta/dids/upgrade plan {preview_id} of {} on {} awaits its raise",
+            head.did, head.version_id
+        );
+        tracing::error!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            did = head.did,
+            preview_id,
+            channel,
+            reason = %reason,
+            "a level-1 update key was asked to sign outside a raise",
+        );
+        audit::record_with_detail_best_effort(
+            audit,
+            crate::operations::key_custody::KEY_ROLE_USE_REFUSED_ACTION,
+            &auth.did,
+            Some(head.did),
+            "denied",
+            Some(channel),
+            Some(key.context_id),
+            Some(&format!(
+                "raiseEntry publicKey={}: {reason}",
+                key.public_key
+            )),
+        )
+        .await;
+        return Err(AppError::Forbidden(format!("key role: {reason}")));
+    }
+    crate::operations::key_custody::require_raise_key_use(
+        keys_ks,
+        plans_ks,
+        audit,
+        &auth.did,
+        head,
+        key.public_key,
+        preview_id,
+        channel,
+    )
+    .await?;
+    let key_id = format!("{}#raise-{}", head.did, key.public_key);
+    let now = crate::clock::now();
+    // Transient: names the handle's path for key custody, never stored.
+    let record = KeyRecord {
+        owner: None,
+        owner_handle: None,
+        key_id: key_id.clone(),
+        derivation_path: key.derivation_path.to_string(),
+        key_type: vta_sdk::keys::KeyType::Ed25519,
+        status: KeyStatus::Active,
+        public_key: key.public_key.to_string(),
+        label: None,
+        context_id: Some(key.context_id.to_string()),
+        seed_id: key.seed_id,
+        exportable: None,
+        origin: KeyOrigin::Derived,
+        purpose: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let derived = crate::operations::key_custody::derive_record_key(
+        contexts_ks,
+        keys_ks,
+        engine,
+        audit,
+        &auth.did,
+        &record,
+        channel,
+    )
+    .await?;
+    // The derived key must be the handle's key: a handle whose path derives
+    // another key would sign as something the head never named.
+    let derived_public = derived
+        .ed25519_secret()?
+        .get_public_keymultibase()
+        .map_err(|e| AppError::Internal(format!("read a derived key: {e}")))?;
+    if derived_public != key.public_key {
+        tracing::error!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            did = head.did,
+            public_key = key.public_key,
+            channel,
+            "a level-1 update key's handle derives another key; the raise is not signed",
+        );
+        return Err(AppError::Forbidden(format!(
+            "key role: the handle of {}'s update key derives another key",
+            head.did
+        )));
+    }
+    let signature = derived.sign_message(hash_data)?;
+    audit::record_with_detail_or_withhold(
+        audit,
+        "keys.sign",
+        &auth.did,
+        Some(&key_id),
+        "success",
+        Some(channel),
+        Some(key.context_id),
+        Some(detail),
+    )
+    .await?;
+    Ok(signature)
 }

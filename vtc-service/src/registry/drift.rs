@@ -36,8 +36,8 @@
 //! operator which way to act.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
@@ -90,7 +90,9 @@ pub struct DriftEntry {
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DriftSnapshot {
-    pub checked_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub checked_at: SystemTime,
     /// Records in the local mirror.
     pub local_count: usize,
     /// Records the registry returned for this community's authority.
@@ -156,7 +158,7 @@ impl DriftState {
             Some(existing) => existing.error = Some(error),
             None => {
                 *guard = Some(DriftSnapshot {
-                    checked_at: Utc::now(),
+                    checked_at: vti_rooms::clock::now(),
                     local_count: 0,
                     registry_count: 0,
                     entries: Vec::new(),
@@ -250,7 +252,7 @@ pub fn compare(local: &[RegistryRecord], remote: &[RegistryRecord]) -> DriftSnap
     entries.truncate(MAX_REPORTED);
 
     DriftSnapshot {
-        checked_at: Utc::now(),
+        checked_at: vti_rooms::clock::now(),
         local_count: local.len(),
         registry_count: remote.len(),
         entries,
@@ -278,7 +280,7 @@ mod tests {
     }
 
     fn departed(did: &str) -> RegistryRecord {
-        RegistryRecord::departed(did, Utc::now(), None)
+        RegistryRecord::departed(did, vti_rooms::clock::now(), None)
     }
 
     /// The case the whole module exists for: we published a member, the write

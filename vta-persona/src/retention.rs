@@ -294,9 +294,7 @@ impl PersonaStore {
         }
         let stale_pins = self.remove_retained(attribute_id, &targets).await?;
         let faces: BTreeSet<&str> = stale_pins.iter().map(|h| h.profile_id.as_str()).collect();
-        for face in faces {
-            self.push_profile_locked(face).await?;
-        }
+        self.push_profiles_locked(faces).await?;
         Ok(Purged {
             purged: targets.into_iter().collect(),
             stale_pins,

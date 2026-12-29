@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use chrono::{Duration as Span, Utc};
 use dtg_credentials::DTGCredential;
 use serde_json::{Value, json};
 use trust_tasks_rs::{TrustTask, TypeUri};
@@ -16,6 +15,7 @@ use vti_rooms_dtg::test_support::Party;
 use super::*;
 use crate::operations::room_groups::Member;
 use crate::operations::room_oracle::{AUTHORITY_TYPE, MEMBERSHIP_TYPE};
+use vti_common::acl::Role;
 
 const READ: &str = vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PROFILE_READ_0_1;
 const WRITE: &str = vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PROFILE_WRITE_0_1;
@@ -101,6 +101,14 @@ async fn start_host_refusing(contend: bool, refused: &'static [&'static str]) ->
                         format!("urn:uuid:{}", uuid::Uuid::new_v4()),
                         trust_tasks_rs::RejectReason::UnsupportedType { type_uri: task },
                     );
+                    // Signed as the host: a member's VTA does not believe an
+                    // unsigned refusal (SEC-4254 VTI-B086).
+                    let mut refused = serde_json::to_value(&refused).unwrap();
+                    refused["issuer"] = json!(host_did);
+                    let mut refused: TrustTask<Value> = serde_json::from_value(refused).unwrap();
+                    vta_sdk::trust_task_sign::sign_in_place(&mut refused, &host_did, &secret)
+                        .await
+                        .unwrap();
                     return (
                         axum::http::StatusCode::OK,
                         serde_json::to_string(&refused).unwrap(),
@@ -133,7 +141,7 @@ async fn start_host_refusing(contend: bool, refused: &'static [&'static str]) ->
                             room,
                             noise,
                             None,
-                            Utc::now().timestamp() as u64,
+                            affinidi_time::unix_seconds(crate::clock::now()) as u64,
                         )
                         .await
                         .expect("the competing write lands");
@@ -141,10 +149,16 @@ async fn start_host_refusing(contend: bool, refused: &'static [&'static str]) ->
                 }
                 let answer = room_host::dispatch(&shared, &body).await;
                 let mut doc = answer.document;
-                if doc["type"]
-                    .as_str()
-                    .is_some_and(|t| t.ends_with("#response"))
+                // A refusal is signed as the host too: a member's VTA does not
+                // believe an unsigned one (SEC-4254 VTI-B086).
+                if doc["type"].as_str().is_some_and(|t| {
+                    t.ends_with("#response")
+                        || t.starts_with("https://trusttasks.org/spec/trust-task-error/")
+                }) && doc.get("proof").is_none()
                 {
+                    if doc.get("issuer").is_none() {
+                        doc["issuer"] = json!(host_did);
+                    }
                     let mut typed: TrustTask<Value> = serde_json::from_value(doc).unwrap();
                     vta_sdk::trust_task_sign::sign_in_place(&mut typed, &host_did, &secret)
                         .await
@@ -190,17 +204,41 @@ struct Vta {
 }
 
 async fn vta(room: &Party, host: &Host, key_path: &str, actions: &[&str]) -> Vta {
+    vta_in(room, host, key_path, actions, None).await
+}
+
+/// [`vta`], the persona's key held in `context` (created here) rather than in none — so a
+/// caller scoped to that context, not only a super-admin, may act as it.
+async fn vta_in(
+    room: &Party,
+    host: &Host,
+    key_path: &str,
+    actions: &[&str],
+    context: Option<&str>,
+) -> Vta {
     let (mut state, dir) = crate::test_support::build_signing_test_app_state().await;
-    let persona = crate::test_support::seed_holder_key(&state, key_path, None).await;
-    let now = Utc::now();
+    // A key in a context is derived beneath that context's base path, as key custody
+    // requires before it signs with it.
+    let path = match context {
+        Some(ctx) => {
+            let record = crate::contexts::create_context(&state.contexts_ks, ctx, ctx)
+                .await
+                .expect("create the context");
+            let leaf = key_path.rsplit('/').next().expect("a path");
+            format!("{}/{leaf}", record.base_path)
+        }
+        None => key_path.to_string(),
+    };
+    let persona = crate::test_support::seed_holder_key(&state, &path, context).await;
+    let now = crate::clock::now();
     let mut vac = DTGCredential::new_vac(
         room.did.clone(),
         dtg_credentials::IssuerScope::Public,
         persona.clone(),
         room.did.clone(),
         actions.iter().map(|a| a.to_string()).collect(),
-        now - Span::minutes(1),
-        now + Span::days(30),
+        now - std::time::Duration::from_mins(1),
+        now + crate::clock::days(30),
     )
     .unwrap()
     .with_id(format!("urn:example:vac:{persona}"));
@@ -209,8 +247,8 @@ async fn vta(room: &Party, host: &Host, key_path: &str, actions: &[&str]) -> Vta
         room.did.clone(),
         dtg_credentials::IssuerScope::Public,
         persona.clone(),
-        now - Span::minutes(1),
-        Some(now + Span::days(30)),
+        now - std::time::Duration::from_mins(1),
+        Some(now + crate::clock::days(30)),
         false,
     );
     vmc.sign(&room.secret, None).await.unwrap();
@@ -343,12 +381,18 @@ async fn sealed_room() -> Sealed {
 
 /// [`sealed_room`], on `host`.
 async fn sealed_room_on(host: Host) -> Sealed {
+    sealed_room_with_owner_in(host, None).await
+}
+
+/// [`sealed_room_on`], the owner's persona held in `context`.
+async fn sealed_room_with_owner_in(host: Host, context: Option<&str>) -> Sealed {
     let room = Party::new();
-    let owner = vta(
+    let owner = vta_in(
         &room,
         &host,
         OWNER_KEY_PATH,
         &["read", "write", "curate", "admin"],
+        context,
     )
     .await;
     seed_room(
@@ -996,7 +1040,7 @@ async fn put_sealed(s: &Sealed, key: &str, epoch: u32, ciphertext: String, nonce
             body_stored_at: None,
         },
         Some(0),
-        Utc::now().timestamp() as u64,
+        affinidi_time::unix_seconds(crate::clock::now()) as u64,
     )
     .await
     .expect("the host stores the record");
@@ -1111,7 +1155,7 @@ async fn a_commit_the_host_never_got_is_cannot_open_not_delivered() {
         s.host.state.rooms(),
         &s.room.did,
         3,
-        Utc::now().timestamp() as u64,
+        affinidi_time::unix_seconds(crate::clock::now()) as u64,
     )
     .await
     .unwrap();
@@ -1305,7 +1349,7 @@ async fn put_open_v0_5(v: &Vta, room: &str, host: &Host, key: &str, cleartext: V
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": vti_rooms::wire::ROOMS_RECORDS_PUT_V5_TYPE,
         "recipient": host.did,
-        "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": { "roomId": room, "key": key, "cleartext": cleartext },
     });
     let acted = body(
@@ -1546,7 +1590,8 @@ async fn a_batch_repairs_once_and_opens_every_record() {
         keys.push(format!("rec-{i}"));
     }
     let commits_before = s.host.received(vti_rooms::wire::ROOMS_EPOCH_COMMITS_TYPE);
-    let chain_before = s.host.received(vti_rooms::wire::ROOMS_EPOCH_CHAIN_V2_TYPE);
+    // Catch-up reads the chain at 0.3, the version that serves the floor's authority.
+    let chain_before = s.host.received(vti_rooms::wire::ROOMS_EPOCH_CHAIN_V3_TYPE);
 
     let got = read_v0_2(&a, &s.room.did, &s.host.did, json!({ "keys": keys })).await;
     let results = got["payload"]["results"].as_array().unwrap().clone();
@@ -1568,7 +1613,7 @@ async fn a_batch_repairs_once_and_opens_every_record() {
         "one catch-up for the batch"
     );
     assert_eq!(
-        s.host.received(vti_rooms::wire::ROOMS_EPOCH_CHAIN_V2_TYPE) - chain_before,
+        s.host.received(vti_rooms::wire::ROOMS_EPOCH_CHAIN_V3_TYPE) - chain_before,
         1,
         "one chain extension for the batch"
     );
@@ -1587,7 +1632,7 @@ async fn a_record_that_will_not_open_fails_only_its_own_key() {
         s.host.state.rooms(),
         &s.room.did,
         3,
-        Utc::now().timestamp() as u64,
+        affinidi_time::unix_seconds(crate::clock::now()) as u64,
     )
     .await
     .unwrap();
@@ -2091,6 +2136,67 @@ async fn browse_0_6_names_its_refusals() {
     );
 }
 
+// --- rooms/keys/browse/0.7 (trust-tasks-tf #1552) -------------------------------------------
+// 0.6 with DID members admitting 4,096 characters, served by the same handler.
+
+const BROWSE_0_7: &str = vta_sdk::trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_7;
+
+async fn browse_v0_7(v: &Vta, room: &str, host: &str, extra: Value) -> Value {
+    let mut payload = json!({ "roomId": room, "host": host });
+    for (k, val) in extra.as_object().unwrap() {
+        payload[k] = val.clone();
+    }
+    body(
+        super::super::room_group::handle_browse_v0_7(
+            &v.state,
+            &admin(),
+            request(BROWSE_0_7, payload),
+        )
+        .await,
+    )
+}
+
+/// browse/0.7 names its refusals at its own version: no membership is `notAMember`, a
+/// host nobody answers at is `hostUnreachable`, and `beforeVersion` at a host without
+/// list/0.8 is `hostRefused` with the host's refusal.
+#[tokio::test]
+async fn browse_0_7_names_its_refusals() {
+    let mut s = sealed_room().await;
+    let stranger = Party::new().did;
+    let got = browse_v0_7(&s.owner, &stranger, &s.host.did, json!({})).await;
+    assert_eq!(
+        got["payload"]["code"],
+        vti_specs::rooms::keys::browse::v0_7::error_codes::NOT_A_MEMBER.to_string(),
+        "{got}"
+    );
+
+    let (dead, doc) = unreachable_host();
+    knows(&mut s.owner, &dead, doc).await;
+    let got = browse_v0_7(&s.owner, &s.room.did, &dead, json!({ "beforeVersion": 9 })).await;
+    assert_eq!(
+        got["payload"]["code"],
+        vti_specs::rooms::keys::browse::v0_7::error_codes::HOST_UNREACHABLE.to_string(),
+        "{got}"
+    );
+
+    const PREDATES_V8: &[&str] = &[vti_rooms::wire::ROOMS_RECORDS_LIST_V8_TYPE];
+    let host = start_host_refusing(false, PREDATES_V8).await;
+    let (room, owner) = open_room_with(&host, 3).await;
+    let got = browse_v0_7(
+        &owner,
+        &room.did,
+        &host.did,
+        json!({ "order": "newestFirst", "beforeVersion": 3 }),
+    )
+    .await;
+    assert_eq!(
+        got["payload"]["code"],
+        vti_specs::rooms::keys::browse::v0_7::error_codes::HOST_REFUSED.to_string(),
+        "{got}"
+    );
+    assert_eq!(host.received(LIST_V7), 0, "never listed without the bound");
+}
+
 /// browse/0.5 names its refusals as 0.4 does, at its own version: no membership is
 /// `notAMember`; a host nobody answers at is `hostUnreachable`.
 #[tokio::test]
@@ -2143,7 +2249,7 @@ async fn messages_replies_and_reactions_round_trip_through_a_batch_read() {
     let listed: Vec<String> =
         serde_json::from_value(read["payload"]["profile"]["recordMembers"].clone())
             .unwrap_or_else(|e| panic!("{e}: {read}"));
-    let written_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let written_at = vta_sdk::tt_time::now_rfc3339_secs();
     let message = json!({ "body": "Shall we meet on Thursday?", "kind": "message",
                           "writtenAt": written_at });
     let reply = json!({ "body": "Thursday works.", "kind": "message",
@@ -2370,7 +2476,7 @@ async fn issue_authority_0_3_states_the_purposes_asked_within_the_callers() {
             "roomId": s.room.did, "signingKeyId": room_key,
             "subject": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
             "actions": ["read"],
-            "validUntil": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+            "validUntil": crate::clock::rfc3339_offset(crate::clock::now() + std::time::Duration::from_hours(1)),
         });
         if let Some(p) = purposes {
             payload["purposes"] = p;
@@ -2423,4 +2529,117 @@ async fn issue_authority_0_3_states_the_purposes_asked_within_the_callers() {
             "{why}: {refused}"
         );
     }
+}
+
+// ─── The delegate gate, decided for the member written as ─────────────────
+
+/// The context a community's VTA holds the community's own DID in, as `vtc setup` mints it.
+const COMMUNITY_CONTEXT: &str = "vtc";
+
+/// An ACL entry for `did` at `v`, of `role` and (when given) declared `kind`, acting in
+/// [`COMMUNITY_CONTEXT`], and the claims it signs in with.
+async fn entry_for(v: &Vta, did: &str, role: Role, kind: Option<Value>) -> AuthClaims {
+    let mut row = json!({
+        "did": did, "role": role.to_string(), "label": null,
+        "allowed_contexts": [COMMUNITY_CONTEXT], "created_at": 0, "created_by": "test",
+    });
+    if let Some(k) = kind {
+        row["kind"] = k;
+    }
+    let entry: vti_common::acl::AclEntry = serde_json::from_value(row).unwrap();
+    vti_common::acl::store_acl_entry(&v.state.acl_ks, &entry)
+        .await
+        .unwrap();
+    AuthClaims {
+        did: did.to_string(),
+        role,
+        allowed_contexts: vec![COMMUNITY_CONTEXT.into()],
+        ..crate::test_support::super_admin_claims()
+    }
+}
+
+/// `rooms/keys/profile/write` as `auth`, naming `member` in `ext["org.openvtc.rooms"]` as a
+/// VTC's `write_at_vta` does (or naming nobody).
+async fn write_as(s: &Sealed, auth: &AuthClaims, member: Option<&str>) -> Value {
+    let mut payload = json!({ "roomId": s.room.did, "host": s.host.did, "profile": board() });
+    if let Some(m) = member {
+        payload["ext"] = json!({ "org.openvtc.rooms": { "member": m } });
+    }
+    body(handle_write(&s.owner.state, auth, request(WRITE, payload)).await)
+}
+
+/// The VTC's case: the community's DID is a persona its VTA holds, and the VTC signs in to
+/// that VTA *as that DID* on an `initiator` entry (`docs/03-vtc/community-rooms.md`). It
+/// writes the room's profile as the member it names — itself. Nobody is stood in for, so
+/// the delegate gate admits it, and the host records the community as the author.
+#[tokio::test]
+async fn a_delegate_writing_as_its_own_did_is_admitted() {
+    let s = sealed_room_with_owner_in(start_host().await, Some(COMMUNITY_CONTEXT)).await;
+    let community = s.owner.persona.clone();
+    let vtc = entry_for(&s.owner, &community, Role::Initiator, None).await;
+
+    let out = write_as(&s, &vtc, Some(&community)).await;
+    assert_eq!(out["payload"]["outcome"], "written", "{out}");
+    let key = out["payload"]["key"].as_str().unwrap().to_string();
+    let stored = vti_rooms::storage::get_record(s.host.state.records(), &s.room.did, &key)
+        .await
+        .expect("stored");
+    assert_eq!(stored.author.as_deref(), Some(community.as_str()));
+
+    // Unnamed, the member resolves to the one persona it may act as — itself.
+    let out = write_as(&s, &vtc, None).await;
+    assert_eq!(out["payload"]["outcome"], "written", "{out}");
+}
+
+/// Naming anybody but itself never gets a delegate past the gate, whatever its role or
+/// declared kind: an `initiator`, an `application`, and an `admin` that declared itself an
+/// AI agent or a mediator, each in the community's context and so able to act as the
+/// community's persona, are refused `permissionDenied` writing as the community — the
+/// principal — named or resolved. Nothing reaches the host.
+#[tokio::test]
+async fn a_delegate_writing_as_another_member_is_refused() {
+    let s = sealed_room_with_owner_in(start_host().await, Some(COMMUNITY_CONTEXT)).await;
+    let community = s.owner.persona.clone();
+    for (role, kind) in [
+        (Role::Initiator, None),
+        (Role::Application, None),
+        (
+            Role::Admin,
+            Some(json!({ "kind": "service", "serviceKind": "ai-agent" })),
+        ),
+        (
+            Role::Admin,
+            Some(json!({ "kind": "service", "serviceKind": "mediator" })),
+        ),
+    ] {
+        let agent = Party::new();
+        let auth = entry_for(&s.owner, &agent.did, role.clone(), kind.clone()).await;
+        let out = write_as(&s, &auth, Some(&community)).await;
+        assert_eq!(
+            out["payload"]["code"], "permissionDenied",
+            "{role} {kind:?}: {out}"
+        );
+        let out = write_as(&s, &auth, None).await;
+        assert_eq!(
+            out["payload"]["code"], "permissionDenied",
+            "{role} {kind:?} unnamed: {out}"
+        );
+    }
+    let out = read(&s.owner, &s.room.did, &s.host).await;
+    assert_eq!(
+        out["payload"]["status"], "absent",
+        "nothing was written: {out}"
+    );
+}
+
+/// The member's own client — an `admin` entry that is not the member's DID — is unchanged:
+/// it writes as the persona it acts as.
+#[tokio::test]
+async fn an_admin_client_still_writes_as_its_persona() {
+    let s = sealed_room_with_owner_in(start_host().await, Some(COMMUNITY_CONTEXT)).await;
+    let community = s.owner.persona.clone();
+    let client = Party::new();
+    let auth = entry_for(&s.owner, &client.did, Role::Admin, None).await;
+    let out = write_as(&s, &auth, Some(&community)).await;
+    assert_eq!(out["payload"]["outcome"], "written", "{out}");
 }

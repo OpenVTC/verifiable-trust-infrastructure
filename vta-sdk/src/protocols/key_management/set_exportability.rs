@@ -11,6 +11,12 @@ use crate::keys::KeyRecord;
 pub struct SetKeyExportabilityBody {
     #[serde(rename = "keyId", alias = "key_id")]
     pub key_id: String,
+    /// `keys/*` 0.2: the owner whose namespace `keyId` is looked up in, where
+    /// that is not the caller's own (`keys/_shared/0.2` CONVENTIONS §6.3).
+    /// Absent, a name that is not a DID URL resolves in the caller's own
+    /// namespace and nowhere else. Grants nothing. Never sent on 0.1.
+    #[serde(default, rename = "keyOwner", skip_serializing_if = "Option::is_none")]
+    pub key_owner: Option<String>,
     /// The state the key should be in afterwards — **not a delta**.
     ///
     /// Absolute so a producer that retries a request whose reply was lost lands

@@ -13,8 +13,10 @@ The VTA's backup/restore subsystem, extracted from `vta-service`.
   on-disk blobs).
 - **`backup_bundle_sweeper`** — TTL sweep of expired backup bundles.
 
-The operations take narrow dependencies (a `BackupTarget` — the store, its
-at-rest key and the kind of deployment — plus config) rather than a `&AppState`.
+The operations take narrow dependencies (a `BackupTarget` — the store, sealed
+under its at-rest key so its handles come out encrypted, and the kind of
+deployment — plus config) rather than a `&AppState`. The key itself never
+reaches this crate.
 Two `vta-service`-specific glue points are inverted and stay in `vta-service`:
 
 - `DescriptorDeps` are borrowed from `AppState` there via a free constructor

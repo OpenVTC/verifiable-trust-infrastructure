@@ -14,8 +14,8 @@
 //! show/0.1` (a member reads their own binding) and `.../pcs-binding/reset/0.1` (an administrator
 //! resets it).
 
-use chrono::{Duration, Utc};
 use serde_json::Value as JsonValue;
+use std::time::Duration;
 use trust_tasks_rs::TrustTask;
 use vti_specs::vtc::vetting::pcs_challenge::v0_1 as pcs_challenge_spec;
 use vti_specs::vtc::vetting::vetters::event_mode::v0_1 as event_mode_spec;
@@ -193,10 +193,16 @@ pub async fn handle_pcs_root(
             )))
         })?,
     };
-    let answer: RootCredentialWire =
-        pcs_issue::enrol(state, &community, &config, member_did, &request, Utc::now())
-            .await
-            .map_err(root_error)?;
+    let answer: RootCredentialWire = pcs_issue::enrol(
+        state,
+        &community,
+        &config,
+        member_did,
+        &request,
+        vti_rooms::clock::now(),
+    )
+    .await
+    .map_err(root_error)?;
     to_value(build::<_, pcs_root_spec::Response>(
         pcs_root_spec::Response::builder()
             .label(answer.label)
@@ -233,10 +239,16 @@ pub async fn handle_pcs_tokens(
             })
             .collect(),
     };
-    let served: TokenBatchWire =
-        pcs_issue::drip(state, &community, &config, member_did, &batch, Utc::now())
-            .await
-            .map_err(tokens_error)?;
+    let served: TokenBatchWire = pcs_issue::drip(
+        state,
+        &community,
+        &config,
+        member_did,
+        &batch,
+        vti_rooms::clock::now(),
+    )
+    .await
+    .map_err(tokens_error)?;
     let pre_credentials: Vec<pcs_tokens_spec::ResponsePreCredentialsItem> =
         convert_vec(served.pre_credentials)?;
     to_value(build::<_, pcs_tokens_spec::Response>(
@@ -272,8 +284,11 @@ pub async fn handle_event_mode(
         member_did,
         &event_id,
         &tier,
-        (payload.window.start_date, payload.window.end_date),
-        Utc::now(),
+        (
+            crate::tt_dates::to_day(&payload.window.start_date),
+            crate::tt_dates::to_day(&payload.window.end_date),
+        ),
+        vti_rooms::clock::now(),
     )
     .await
     .map_err(event_error)?;
@@ -308,7 +323,13 @@ pub async fn handle_event_mode(
                     .tier(&tier)
                     .and_then(|t| std::num::NonZeroU64::new(t.drip_per_tick as u64)),
             )
-            .closes_after(event.closes_after());
+            .closes_after(
+                crate::tt_dates::to_rfc3339_date(event.closes_after()).map_err(|e| {
+                    TaskError::from(vti_common::error::AppError::Internal(format!(
+                        "response: {e}"
+                    )))
+                })?,
+            );
     }
     to_value(build::<_, event_mode_spec::Response>(builder)?)
 }
@@ -329,7 +350,7 @@ pub async fn handle_pcs_challenge(
     let _payload: pcs_challenge_spec::Payload = parse(doc)?;
     // Refuses with the declared code when there is nothing to challenge for.
     config_for(state).await?;
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let ttl = pcs_challenge::DEFAULT_CHALLENGE_TTL;
     let challenge = pcs_challenge::issue(&state.join_requests_ks, applicant_did, ttl, now)
         .await
@@ -337,7 +358,7 @@ pub async fn handle_pcs_challenge(
     to_value(build::<_, pcs_challenge_spec::Response>(
         pcs_challenge_spec::Response::builder()
             .challenge(challenge)
-            .expires_at(now + ttl),
+            .expires_at(vta_sdk::tt_time::stamp(now + ttl)),
     )?)
 }
 
@@ -391,7 +412,7 @@ pub async fn handle_binding_show(
             let waiting_on: Vec<binding_show_spec::ResetWaitingOnItem> = convert_vec(waiting_on)?;
             Some(build::<_, binding_show_spec::Reset>(
                 binding_show_spec::Reset::builder()
-                    .reset_at(reset_at)
+                    .reset_at(vta_sdk::tt_time::stamp(reset_at))
                     .waiting_on(waiting_on)
                     .open(open),
             )?)
@@ -430,7 +451,7 @@ pub async fn handle_binding_reset(
         admin_did,
         payload.reason.as_str(),
         &live,
-        Utc::now(),
+        vti_rooms::clock::now(),
     )
     .await
     .map_err(|e| match e {
@@ -444,7 +465,7 @@ pub async fn handle_binding_reset(
     to_value(build::<_, binding_reset_spec::Response>(
         binding_reset_spec::Response::builder()
             .member_did(member_did)
-            .reset_at(reset_at)
+            .reset_at(vta_sdk::tt_time::stamp(reset_at))
             .waiting_on(waiting_on)
             .open(open),
     )?)

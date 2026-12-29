@@ -178,6 +178,37 @@ pub fn disclosure_prefix(context_id: &str) -> String {
     format!("pd:{context_id}:")
 }
 
+/// One edge of the disclosure-reach index: a persona in a context has
+/// presented a claim type to a verifier (VTI-B046). The value is a
+/// [`crate::disclosure::DisclosureReach`] naming all four, so the key need
+/// only be unique: the three DIDs and type are hashed, as DIDs carry `:`.
+///
+/// Context-scoped and laid out `pdx:<contextId>:…`, so a context deletion
+/// purges it with the records it indexes.
+#[must_use]
+pub fn disclosure_reach_key(
+    context_id: &str,
+    persona_did: &str,
+    claim_type: &str,
+    verifier_did: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [persona_did, claim_type, verifier_did] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    let digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{DISCLOSURE_REACH_PREFIX}{context_id}:{digest}")
+}
+
+/// Prefix of every [`disclosure_reach_key`].
+pub const DISCLOSURE_REACH_PREFIX: &str = "pdx:";
+
+/// Set once every disclosure written before the reach index existed has been
+/// indexed (VTI-B046).
+pub const DISCLOSURE_REACH_BUILT_KEY: &str = "pdxv";
+
 // ---- Context-local: authored below the boundary ------------------------------
 
 /// A context-local profile — inline entries only.
@@ -242,6 +273,7 @@ const PREFIX_SCOPES: &[(&str, Scope)] = &[
     ("pca:", Scope::Context),
     ("pcl:", Scope::Context),
     ("pd:", Scope::Context),
+    ("pdx:", Scope::Context),
     ("plp:", Scope::Context),
     ("plb:", Scope::Context),
 ];

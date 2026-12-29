@@ -19,7 +19,6 @@
 //! - Local `did.jsonl` is the source of truth and is pushed
 //!   verbatim; the host's prior content (if any) is overwritten.
 
-use chrono::Utc;
 use didwebvh_rs::url::WebVHURL;
 use thiserror::Error;
 use tracing::info;
@@ -52,7 +51,7 @@ pub struct RegisterDidWithServerParams {
     /// register call at a specific one. Defaults to the host's
     /// caller-default → system-default chain when omitted.
     pub domain: Option<String>,
-    /// Register as a stranger to the host (`account/register/0.1`) instead of
+    /// Register as a stranger to the host (`account/register/0.2`, or 0.1 at an older host) instead of
     /// as a DID owner it already knows (`did/register/0.1`): the invite that
     /// admits this VTA. Requires `domain`, and refuses `force` — a stranger
     /// has no standing to take anyone's slot. On success this VTA is an owner
@@ -71,6 +70,8 @@ pub struct RegisterDidWithServerResult {
     pub log_entry_count: u32,
     /// The account the host opened, when this registered by `admission`.
     pub account: Option<crate::webvh_host::HostingAccount>,
+    /// What the operator should know of it, in sentences.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Error)]
@@ -104,6 +105,10 @@ pub enum RegisterDidWithServerError {
     /// is what made the real cause unreachable.
     #[error("publish to server failed: {0}")]
     Publish(AppError),
+    /// Another party owns the DID's key changes (VTI-KEY-226): the log held
+    /// here may be behind the one it publishes, and is not pushed.
+    #[error("{0}")]
+    NotOwner(String),
     #[error("storage error: {0}")]
     Storage(String),
     #[error("could not derive URL from DID `{did}`: {reason}")]
@@ -159,11 +164,44 @@ pub async fn register_did_with_server(
         .ok_or_else(|| RegisterDidWithServerError::DidNotFound(params.did.clone()))?;
     let snapshot = RecordSnapshot::capture(&record);
 
+    // A restore detaches every hosted DID, so this is what an operator runs
+    // next: for a DID handed over since the backup, it would put the older log
+    // over the new owner's.
+    if let Some(owner) =
+        crate::operations::dids::holder_record::other_owner(deps.webvh_ks, &record.did).await?
+    {
+        return Err(RegisterDidWithServerError::NotOwner(
+            crate::operations::dids::holder_record::not_owner(&record.did, &owner),
+        ));
+    }
+
     if record.server_id != SERVERLESS_MARKER {
         return Err(RegisterDidWithServerError::AlreadyServerManaged {
             did: params.did.clone(),
             server_id: record.server_id.clone(),
         });
+    }
+
+    // `force` takes a slot that holds another log. For a log signed elsewhere
+    // the party that signs it may still publish there.
+    let mut warnings = Vec::new();
+    if params.force
+        && crate::operations::dids::holder_record::row(deps.webvh_ks, &record.did)
+            .await?
+            .imported_at
+            .is_some()
+    {
+        tracing::warn!(
+            did = %record.did,
+            server_id = %params.server_id,
+            "registering an imported log with `force`"
+        );
+        warnings.push(format!(
+            "the log of {} was imported and is now registered with `force`: if another party \
+             still publishes this DID, its newer log may have been replaced. Record who owns \
+             it, offline, with `vta holders set-owner`",
+            record.did
+        ));
     }
 
     // 2. Look up the target server.
@@ -272,7 +310,7 @@ pub async fn register_did_with_server(
     //    (including the `services` runtime mutations) using this mnemonic.
     record.server_id = params.server_id.clone();
     record.mnemonic = response.mnemonic;
-    record.updated_at = Utc::now();
+    record.updated_at = crate::clock::now();
     let log_entry_count = record.log_entry_count;
     webvh_store::store_did(deps.webvh_ks, &record).await?;
 
@@ -336,6 +374,7 @@ pub async fn register_did_with_server(
         server_id: record.server_id,
         log_entry_count,
         account,
+        warnings,
     })
 }
 
@@ -361,7 +400,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).unwrap();
         let audit: vta_audit::SharedAuditSink =
             vta_audit::shared_keyspace_sink(store.keyspace(crate::keyspaces::AUDIT).unwrap());
@@ -372,7 +412,7 @@ mod tests {
     }
 
     fn serverless_record(did: &str) -> WebvhDidRecord {
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         WebvhDidRecord {
             did: did.into(),
             server_id: "serverless".into(),
@@ -389,7 +429,7 @@ mod tests {
     }
 
     fn server_record(id: &str) -> WebvhServerRecord {
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         WebvhServerRecord {
             id: id.into(),
             did: format!("did:web:{id}.example"),
@@ -442,7 +482,7 @@ mod tests {
     fn deps<'a>(
         webvh_ks: &'a KeyspaceHandle,
         audit: &'a vta_audit::SharedAuditSink,
-        seed: &'a dyn crate::keys::seed_store::SeedStore,
+        key_engine: &'a crate::keys::engine::KeyEngine,
         resolver: &'a DIDCacheClient,
         bridge: &'a Arc<DIDCommBridge>,
     ) -> super::super::WebvhDeps<'a> {
@@ -453,9 +493,10 @@ mod tests {
             imported_ks: webvh_ks,
             contexts_ks: webvh_ks,
             webvh_ks,
+            plans_ks: webvh_ks,
             webs_ks: None,
             audit,
-            seed_store: seed,
+            key_engine,
             did_resolver: resolver,
             didcomm_bridge: bridge,
             // Test scaffolding: no mediator socket.
@@ -468,7 +509,9 @@ mod tests {
     async fn rejects_non_super_admin() {
         let (_dir, webvh_ks, audit) = setup().await;
         let resolver = resolver().await;
-        let seed = crate::keys::seed_store::PlaintextSeedStore::new(_dir.path());
+        let seed = crate::keys::engine::KeyEngine::new(Arc::new(
+            crate::keys::seed_store::PlaintextSeedStore::new(_dir.path()),
+        ));
         let bridge = bridge();
         let deps = deps(&webvh_ks, &audit, &seed, &resolver, &bridge);
         let err = register_did_with_server(
@@ -494,7 +537,9 @@ mod tests {
     async fn rejects_when_did_not_found() {
         let (_dir, webvh_ks, audit) = setup().await;
         let resolver = resolver().await;
-        let seed = crate::keys::seed_store::PlaintextSeedStore::new(_dir.path());
+        let seed = crate::keys::engine::KeyEngine::new(Arc::new(
+            crate::keys::seed_store::PlaintextSeedStore::new(_dir.path()),
+        ));
         let bridge = bridge();
         let deps = deps(&webvh_ks, &audit, &seed, &resolver, &bridge);
         let err = register_did_with_server(
@@ -525,7 +570,9 @@ mod tests {
         webvh_store::store_did(&webvh_ks, &rec).await.unwrap();
 
         let resolver = resolver().await;
-        let seed = crate::keys::seed_store::PlaintextSeedStore::new(_dir.path());
+        let seed = crate::keys::engine::KeyEngine::new(Arc::new(
+            crate::keys::seed_store::PlaintextSeedStore::new(_dir.path()),
+        ));
         let bridge = bridge();
         let deps = deps(&webvh_ks, &audit, &seed, &resolver, &bridge);
         let err = register_did_with_server(
@@ -562,7 +609,9 @@ mod tests {
             .unwrap();
 
         let resolver = resolver().await;
-        let seed = crate::keys::seed_store::PlaintextSeedStore::new(_dir.path());
+        let seed = crate::keys::engine::KeyEngine::new(Arc::new(
+            crate::keys::seed_store::PlaintextSeedStore::new(_dir.path()),
+        ));
         let bridge = bridge();
         let deps = deps(&webvh_ks, &audit, &seed, &resolver, &bridge);
         let err = register_did_with_server(
@@ -597,7 +646,9 @@ mod tests {
         // Note: no `store_did_log` call.
 
         let resolver = resolver().await;
-        let seed = crate::keys::seed_store::PlaintextSeedStore::new(_dir.path());
+        let seed = crate::keys::engine::KeyEngine::new(Arc::new(
+            crate::keys::seed_store::PlaintextSeedStore::new(_dir.path()),
+        ));
         let bridge = bridge();
         let deps = deps(&webvh_ks, &audit, &seed, &resolver, &bridge);
         let err = register_did_with_server(

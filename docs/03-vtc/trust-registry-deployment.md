@@ -369,7 +369,15 @@ The digest check is mandatory; there is no trust-on-first-use.
 > — the whole ceremony, from the top.
 
 Both `AdminCredential` and `ContextProvision` payloads yield a
-credential; `pnm contexts provision` produces the latter. Other
+credential; `pnm contexts provision` produces the latter. A
+`ContextAdminGrant` (what `pnm contexts reprovision` produces for a
+request from `pnm bootstrap request`) carries no private key: `--out` takes it up by signing in to
+the VTA with the request key and writes the long-term credential it
+rotates the entry onto (`acl/swap-key`), once the VTA shows the rotation done. Give it an `--out`
+path that does not exist yet: it refuses to overwrite an existing
+credential file (`--force` replaces it, still with a newly minted key),
+and an interrupted take-up resumes, with the key it minted, when the
+same command is run again. Other
 payload variants are rejected with a per-variant message.
 
 `--out` requires a `pnm` build that carries the flag. Older builds

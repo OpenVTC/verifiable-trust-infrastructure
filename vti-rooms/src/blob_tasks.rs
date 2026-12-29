@@ -225,7 +225,7 @@ pub async fn begin_v2(
                 "uploadId": b.upload_id.to_string(),
                 "mode": b.mode.as_str(),
                 "missing": b.missing,
-                "expiresAt": b.expires_at,
+                "expiresAt": crate::clock::rfc3339(b.expires_at),
             });
             if b.already_committed {
                 body["alreadyCommitted"] = json!(true);
@@ -239,7 +239,7 @@ pub async fn begin_v2(
                             "index": index,
                             "method": "PUT",
                             "url": t.url,
-                            "expiresAt": t.expires_at,
+                            "expiresAt": affinidi_time::format_rfc3339(t.expires_at).ok(),
                         });
                         if !t.headers.is_empty() {
                             v["headers"] = json!(t.headers);
@@ -310,7 +310,7 @@ pub async fn upload_chunk_v2(files: &BlobHost, signer: &str, payload: &Value) ->
             "index": index,
             "stored": o.stored,
             "remainingCount": o.remaining_count,
-            "expiresAt": o.expires_at,
+            "expiresAt": crate::clock::rfc3339(o.expires_at),
         })),
         Err(BlobError::NotFound) => Err(declared(
             codes::NOT_FOUND,
@@ -391,14 +391,14 @@ pub async fn get_v2(
             "mode": TransferMode::Proxied.as_str(),
             "manifest": d.manifest,
             "downloadId": d.download_id.to_string(),
-            "expiresAt": d.expires_at,
+            "expiresAt": crate::clock::rfc3339(d.expires_at),
         })),
         Ok(DownloadV2::Direct { manifest, target }) => {
             let mut t = json!({
                 "index": 0,
                 "method": "GET",
                 "url": target.url,
-                "expiresAt": target.expires_at,
+                "expiresAt": affinidi_time::format_rfc3339(target.expires_at).ok(),
             });
             if !target.headers.is_empty() {
                 t["headers"] = json!(target.headers);
@@ -407,7 +407,7 @@ pub async fn get_v2(
                 "mode": TransferMode::Direct.as_str(),
                 "manifest": manifest,
                 "target": t,
-                "expiresAt": target.expires_at,
+                "expiresAt": affinidi_time::format_rfc3339(target.expires_at).ok(),
             }))
         }
         Err(BlobError::NotFound) => Err(declared(
@@ -522,11 +522,8 @@ pub async fn usage(
         if m.overridden {
             entry["overridden"] = json!(true);
         }
-        if let Some(at) = m
-            .last_upload_at
-            .and_then(|s| chrono::DateTime::from_timestamp(s as i64, 0))
-        {
-            entry["lastUploadAt"] = json!(at);
+        if let Some(at) = m.last_upload_at {
+            entry["lastUploadAt"] = json!(crate::clock::rfc3339(crate::clock::from_unix_secs(at)));
         }
         members.push(entry);
     }
@@ -571,6 +568,7 @@ pub fn put_v4_parts(payload: &Value) -> Result<(Vec<String>, Option<Value>), Ref
 /// its shape only: the host stores them as received and does not act on them (Host item
 /// 14), so it checks no rewrite against them and no write against the room's
 /// `recordMembers`. A sealed write is unchanged: the host sees ciphertext.
+#[allow(deprecated)] // 0.6 changes no member, only the document size a host must accept; 0.5 is what hosts serve
 pub fn put_v5_parts(payload: &Value) -> Result<(Vec<String>, Option<Value>), Refusal> {
     // The generated type checks the payload's structure; the schema also bounds what serde
     // does not (a kind's pattern and length, a reference's members, a UTC instant).

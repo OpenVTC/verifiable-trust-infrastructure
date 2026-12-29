@@ -36,7 +36,8 @@ use super::helpers::{
     app_error_to_reject, parse_payload, reject_with, reject_with_code, success_response,
 };
 
-/// Handler for canonical `provision/integration/0.2`. Admin
+/// Handler for canonical `provision/integration/0.3` and `0.4` (0.3 plus the
+/// holder's `kemKey`, sealed v2 to). Admin
 /// role on the target context required; super-admin required if the
 /// request asks to create the context inline, or if it asks for an
 /// `unrestricted` admin scope — an admin may not confer authority it does
@@ -92,8 +93,46 @@ pub(super) async fn handle_request(
         }
     };
 
+    // `kemKey` is a 0.4 member (and 0.5's), `mlKem1024Key` a 0.5 one. Older
+    // schemas already refuse them; refused here too, so a request can never
+    // ask for a suite by a member its own version does not define.
+    let type_uri = doc.type_uri.to_string();
+    let is_0_5 = type_uri == vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_5;
+    let is_0_4 = type_uri == vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_4;
+    if verified.as_wire().kem_key.is_some() && !(is_0_4 || is_0_5) {
+        return reject_with(
+            &doc,
+            trust_tasks_rs::RejectReason::MalformedRequest {
+                reason: "kemKey is a provision/integration/0.4 member".into(),
+            },
+        );
+    }
+    if verified.as_wire().ml_kem_1024_key.is_some() && !is_0_5 {
+        return reject_with(
+            &doc,
+            trust_tasks_rs::RejectReason::MalformedRequest {
+                reason: "mlKem1024Key is a provision/integration/0.5 member".into(),
+            },
+        );
+    }
+
     let assertion_mode = req.assertion.unwrap_or_default();
-    let vc_validity = req.vc_validity_seconds.map(chrono::Duration::seconds);
+    // A validity of no time at all, or less, names no credential anyone could
+    // use; refused rather than issued already expired.
+    let vc_validity = match req.vc_validity_seconds {
+        None => None,
+        Some(secs) => match u64::try_from(secs) {
+            Ok(secs) if secs > 0 => Some(std::time::Duration::from_secs(secs)),
+            _ => {
+                return reject_with(
+                    &doc,
+                    trust_tasks_rs::RejectReason::MalformedRequest {
+                        reason: "vcValiditySeconds must be positive".into(),
+                    },
+                );
+            }
+        },
+    };
     let deps = ProvisionIntegrationDeps::from(state);
 
     // Resolve the target context. When the caller sent one, use it verbatim;
@@ -150,6 +189,8 @@ pub(super) async fn handle_request(
         &deps,
         auth,
         ProvisionIntegrationParams {
+            origin_id: Some(doc.id.to_string()),
+            origin_task: Some(doc.type_uri.to_string()),
             request: verified,
             context,
             admin_scope: req.admin_scope,
@@ -164,11 +205,25 @@ pub(super) async fn handle_request(
     };
     // The integration's holder collects for its DID; the VTA never does
     // (VTI-NTF-080 item 2). Recorded before the bundle is answered.
-    if let Some(did) = output.summary.integration_did.as_deref()
-        && let Err(e) =
+    if let Some(did) = output.summary.integration_did.as_deref() {
+        if let Err(e) =
             crate::operations::collection::mark_provisioned(&state.collection_ks, did).await
-    {
-        return app_error_to_reject(&doc, e);
+        {
+            return app_error_to_reject(&doc, e);
+        }
+        #[cfg(feature = "webvh")]
+        if let Err(e) = crate::operations::dids::holder_record::record_taken(
+            &state.webvh_ks,
+            &state.acl_ks,
+            did,
+            Some(&output.summary.admin_did),
+            output.summary.template_kind.as_deref(),
+            "provision-integration",
+        )
+        .await
+        {
+            return app_error_to_reject(&doc, e);
+        }
     }
 
     let body = ProvisionIntegrationResponse {

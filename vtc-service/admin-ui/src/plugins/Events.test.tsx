@@ -24,7 +24,8 @@ import {
 } from "@/lib/events";
 import { GROUPS_LIST_TASK } from "@/lib/groups";
 import { ROLES_LIST_TASK } from "@/lib/roles";
-import { Events, checkInLink, secondsUntil } from "@/plugins/events";
+import { jcsCanonicalize } from "@/lib/jcs";
+import { Events, checkInLink, eventPatch, secondsUntil } from "@/plugins/events";
 import { NAME_BOOK_ROUTES, mockFetch, renderWithProviders, sentPayloads, taskRoute, whoamiWith } from "@/test/render";
 
 vi.mock("@/lib/api", async (original) => ({
@@ -341,5 +342,34 @@ describe("phase 4: identity, guests, tickets and the door (VTI-EVT-140 – 186)"
     const now = Date.parse("2099-11-30T18:30:00Z");
     expect(secondsUntil("2099-11-30T18:35:00Z", now)).toBe(300);
     expect(secondsUntil("2099-11-30T18:00:00Z", now)).toBe(0);
+  });
+});
+
+describe("eventPatch", () => {
+  const rest = {
+    title: "Build night",
+    when: { start: "2026-12-10T18:00:00", timeZone: "Europe/London", duration: "PT2H" },
+    roster: "visible",
+    registrationScope: "occurrence",
+    recurrence: { recurrenceRules: [{ frequency: "weekly" }] },
+  };
+
+  // A published event's fixed fields are left out, never sent as `undefined` — the
+  // document is signed over its JCS form, which refuses an undefined member.
+  it("leaves a published event's fixed fields out, and the patch can be signed", () => {
+    const patch = eventPatch("ev_1", rest, { status: "published" });
+    expect(patch).toEqual({ eventId: "ev_1", title: "Build night", when: rest.when });
+    expect(Object.values(patch)).not.toContain(undefined);
+    expect(() => jcsCanonicalize(patch)).not.toThrow();
+  });
+
+  it("leaves a published series' when out too", () => {
+    const patch = eventPatch("ev_1", rest, { status: "published", recurrence: {} });
+    expect(patch).toEqual({ eventId: "ev_1", title: "Build night" });
+    expect(() => jcsCanonicalize(patch)).not.toThrow();
+  });
+
+  it("sends everything for a draft", () => {
+    expect(eventPatch("ev_1", rest, { status: "draft" })).toEqual({ eventId: "ev_1", ...rest });
   });
 });

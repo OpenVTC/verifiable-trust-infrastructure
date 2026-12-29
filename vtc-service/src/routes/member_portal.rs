@@ -19,20 +19,21 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use tracing::{info, warn};
 use trust_tasks_rs::TrustTask;
 use uuid::Uuid;
 use vta_sdk::protocols::auth::{AuthenticateResponse, ChallengeRequest, ChallengeResponse};
 use vtc_audit::{AuditEvent, MemberPasskeyData};
-use vti_common::auth::passkey::store::{
-    PasskeyUser, get_all_passkeys, get_passkey_user_by_cred, get_passkey_user_by_did, get_pending,
-    store_auth_state, store_credential_mapping, store_passkey_user, store_pending,
-    store_registration_state, take_auth_state, take_registration_state,
-};
 use vti_common::auth::session::{
     Session, SessionState, delete_session, now_epoch, store_refresh_index, store_session,
+};
+use vti_passkey::store::{CeremonyFailure, finish_authentication, finish_registration};
+use vti_passkey::store::{
+    PasskeyUser, get_all_passkeys, get_passkey_user_by_cred, get_passkey_user_by_did, get_pending,
+    store_auth_state, store_credential_mapping, store_passkey_user, store_pending,
+    store_registration_state,
 };
 use vti_specs::auth::refresh::v0_2 as refresh_spec;
 
@@ -310,10 +311,24 @@ pub async fn cookie_refresh(
     if let Some(csrf) = cookies::csrf_value(&headers) {
         set.push(cookies::csrf_cookie(&csrf, refresh_ttl));
     }
+    // The access token's own expiry, as the shared handler minted it from its
+    // one clock reading (`session.expiresAt`). Adding `expires_in` to a second
+    // `now_epoch()` here reported a second late whenever the two readings
+    // straddled a second boundary — past the session's `notAfter` when the
+    // token was clamped to it.
+    let expires_at = affinidi_time::parse_rfc3339(&resp.session.expires_at)
+        .ok()
+        .and_then(|t| u64::try_from(affinidi_time::unix_seconds(t)).ok())
+        .ok_or_else(|| {
+            AppError::Internal(format!(
+                "member refresh: the renewed session's expiresAt {:?} is not a time",
+                resp.session.expires_at
+            ))
+        })?;
     let mut response = Json(MemberSessionResponse {
         session_id: resp.session.id.clone(),
         subject: resp.session.subject.clone(),
-        expires_at: now_epoch().saturating_add(resp.tokens.expires_in),
+        expires_at,
     })
     .into_response();
     cookies::append(response.headers_mut(), set)?;
@@ -360,7 +375,8 @@ pub struct MemberMeResponse {
     pub access_expires_at: u64,
     /// How this session was established: `did` (wallet) or `passkey`.
     pub amr: Vec<String>,
-    pub joined_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub joined_at: SystemTime,
     /// The member's community role (`member`, `moderator`, …) — what it is,
     /// not a grant of anything in the portal.
     pub role: String,
@@ -409,12 +425,17 @@ struct PasskeyMeta {
     passkeys: Vec<MemberPasskey>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A member's portal passkey: the stored row, as `GET /v1/member/passkeys`
+/// lists it (with [`ListedMemberPasskey`]).
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[schema(as = MemberPortalPasskeyRow)]
 pub struct MemberPasskey {
     pub credential_id: String,
     pub label: Option<String>,
-    pub registered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub registered_at: SystemTime,
 }
 
 fn meta_key(did: &str) -> String {
@@ -429,7 +450,7 @@ async fn load_meta(state: &AppState, did: &str) -> Result<PasskeyMeta, AppError>
         .unwrap_or_default())
 }
 
-fn require_webauthn(state: &AppState) -> Result<&webauthn_rs::prelude::Webauthn, AppError> {
+fn require_webauthn(state: &AppState) -> Result<&vti_passkey::RelyingParty, AppError> {
     state
         .webauthn
         .as_deref()
@@ -466,8 +487,56 @@ async fn audit_passkey(
 pub async fn list_passkeys(
     auth: MemberAuth,
     State(state): State<AppState>,
-) -> Result<Json<Vec<MemberPasskey>>, AppError> {
-    Ok(Json(load_meta(&state, &auth.did).await?.passkeys))
+) -> Result<Json<Vec<ListedMemberPasskey>>, AppError> {
+    let held = get_passkey_user_by_did(&state.member_passkey_ks, &auth.did)
+        .await?
+        .map(|u| u.credentials)
+        .unwrap_or_default();
+    let cfg = state.config.read().await.webauthn.attestation.clone();
+    let requirement = crate::webauthn::RoleRequirement::new(
+        &cfg,
+        crate::config::PasskeyRole::Member,
+        state.webauthn.as_deref(),
+    );
+    let required = requirement.requirement.is_required();
+    let listed = load_meta(&state, &auth.did)
+        .await?
+        .passkeys
+        .into_iter()
+        .map(|passkey| {
+            let held = held
+                .iter()
+                .find(|p| hex::encode(p.cred_id().as_slice()) == passkey.credential_id);
+            ListedMemberPasskey {
+                attestation: held.and_then(|p| p.attestation_info()),
+                meets_requirement: required
+                    .then(|| held.is_some_and(|p| requirement.check(p).is_ok())),
+                passkey,
+            }
+        })
+        .collect();
+    Ok(Json(listed))
+}
+
+/// A member's passkey as `GET /v1/member/passkeys` lists it: the stored
+/// [`MemberPasskey`] and, when its registration recorded one, what was
+/// established about its attestation.
+///
+/// A component of the OpenAPI document although the route is outside it, so
+/// the member portal reads its passkeys with a generated type.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = MemberPortalPasskey)]
+pub struct ListedMemberPasskey {
+    #[serde(flatten)]
+    pub passkey: MemberPasskey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<crate::passkey_attestation::PasskeyAttestation>)]
+    pub attestation: Option<vti_passkey::AttestationInfo>,
+    /// Whether it meets `[webauthn.attestation.require] member` now; absent
+    /// when nothing is required. A passkey that does not cannot sign in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meets_requirement: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -475,7 +544,7 @@ pub async fn list_passkeys(
 pub struct RegisterStartResponse {
     pub registration_id: String,
     /// For `navigator.credentials.create({ publicKey: … })`.
-    pub options: webauthn_rs_proto::PublicKeyCredentialCreationOptions,
+    pub options: vti_passkey::webauthn::PublicKeyCredentialCreationOptions,
 }
 
 /// `POST /v1/member/passkeys/register/start` — wallet-proven sessions only
@@ -494,9 +563,17 @@ pub async fn register_start(
         ),
         None => (Uuid::new_v4(), None),
     };
-    let name = vti_common::auth::passkey::AuthenticatorName::for_did(&auth.did);
-    let (options, reg_state) =
-        crate::webauthn::start_passkey_registration(webauthn, user_uuid, &name, exclude)?;
+    let name = vti_passkey::AuthenticatorName::for_did(&auth.did);
+    let conveyance = state
+        .config
+        .read()
+        .await
+        .webauthn
+        .attestation
+        .conveyance(crate::config::PasskeyRole::Member);
+    let (options, reg_state) = crate::webauthn::start_passkey_registration(
+        webauthn, user_uuid, &name, exclude, conveyance,
+    )?;
     let registration_id = Uuid::new_v4().to_string();
     store_registration_state(
         &state.member_passkey_ks,
@@ -523,7 +600,7 @@ pub async fn register_start(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RegisterFinishRequest {
     pub registration_id: String,
-    pub credential: webauthn_rs::prelude::RegisterPublicKeyCredential,
+    pub credential: vti_passkey::webauthn::RegisterPublicKeyCredential,
     #[serde(default)]
     pub label: Option<String>,
 }
@@ -553,11 +630,41 @@ pub async fn register_finish(
         ));
     }
     state.member_passkey_ks.remove(pin_key).await?;
-    let reg_state = take_registration_state(&state.member_passkey_ks, &req.registration_id)
-        .await?
-        .ok_or_else(|| AppError::Unauthorized("no registration in progress".into()))?;
-    let passkey =
-        crate::webauthn::finish_passkey_registration(webauthn, &req.credential, &reg_state)?;
+    // Taken atomically by the finish: the ceremony finishes at most once.
+    let passkey = match finish_registration(
+        webauthn,
+        &state.member_passkey_ks,
+        &req.registration_id,
+        &req.credential,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(CeremonyFailure::Rejected { error, .. }) => {
+            return Err(AppError::Authentication(format!(
+                "passkey registration failed: {error}"
+            )));
+        }
+        Err(CeremonyFailure::Store(e)) => return Err(e),
+        Err(_) => return Err(AppError::Unauthorized("no registration in progress".into())),
+    };
+    // WebAuthn L3 §7.1 step 26: one credential id, one credential.
+    if crate::webauthn::credential_id_taken(&state, &passkey).await? {
+        return Err(AppError::Conflict(
+            "that credential is already registered with this community".into(),
+        ));
+    }
+    // `[webauthn.attestation.require] member` (the `MemberAuth` extractor
+    // has already required an active member).
+    crate::webauthn::passkey_meets_requirement(
+        &state,
+        crate::config::PasskeyRole::Member,
+        &passkey,
+        &auth.did,
+        "register",
+    )
+    .await
+    .map_err(AppError::Forbidden)?;
     let credential_id = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
 
     let mut user = get_passkey_user_by_did(&state.member_passkey_ks, &auth.did)
@@ -575,7 +682,7 @@ pub async fn register_finish(
     let entry = MemberPasskey {
         credential_id: credential_id.clone(),
         label: label.clone(),
-        registered_at: Utc::now(),
+        registered_at: SystemTime::now(),
     };
     let mut meta = load_meta(&state, &auth.did).await?;
     meta.passkeys.push(entry.clone());
@@ -626,7 +733,7 @@ pub async fn remove_passkey(
 pub struct PasskeyLoginStartResponse {
     pub auth_id: String,
     /// For `navigator.credentials.get({ publicKey: … })`.
-    pub options: webauthn_rs_proto::PublicKeyCredentialRequestOptions,
+    pub options: vti_passkey::webauthn::PublicKeyCredentialRequestOptions,
 }
 
 /// `POST /v1/member/passkey-login/start` — a discoverable challenge across
@@ -656,7 +763,7 @@ pub async fn passkey_login_start(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PasskeyLoginFinishRequest {
     pub auth_id: String,
-    pub credential: webauthn_rs::prelude::PublicKeyCredential,
+    pub credential: vti_passkey::webauthn::PublicKeyCredential,
 }
 
 /// `POST /v1/member/passkey-login/finish` — verify, re-check active
@@ -666,15 +773,26 @@ pub async fn passkey_login_finish(
     Json(req): Json<PasskeyLoginFinishRequest>,
 ) -> Result<Response, AppError> {
     let webauthn = require_webauthn(&state)?;
-    let auth_state = take_auth_state(&state.member_passkey_ks, &req.auth_id)
-        .await?
-        .ok_or_else(|| AppError::Authentication("sign-in expired; try again".into()))?;
-    let result = webauthn
-        .finish_passkey_authentication(&req.credential, &auth_state)
-        .map_err(|e| {
-            warn!(error = %e, "member passkey authentication failed");
-            AppError::Authentication("passkey sign-in failed".into())
-        })?;
+    let result = match finish_authentication(
+        webauthn,
+        &state.member_passkey_ks,
+        &req.auth_id,
+        &req.credential,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(CeremonyFailure::Rejected { error, .. }) => {
+            warn!(error = %error, "member passkey authentication failed");
+            return Err(AppError::Authentication("passkey sign-in failed".into()));
+        }
+        Err(CeremonyFailure::Store(e)) => return Err(e),
+        Err(_) => {
+            return Err(AppError::Authentication(
+                "sign-in expired; try again".into(),
+            ));
+        }
+    };
     let cred_id = hex::encode(result.cred_id());
     let mut user = get_passkey_user_by_cred(&state.member_passkey_ks, &cred_id)
         .await?
@@ -686,6 +804,23 @@ pub async fn passkey_login_finish(
 
     // The passkey proves who; membership is decided now, not at enrolment.
     require_active_member(&state, &user.did).await?;
+
+    // `[webauthn.attestation.require] member`, re-checked at every sign-in —
+    // after membership, so a non-member never learns the configured level.
+    let used = user
+        .credentials
+        .iter()
+        .find(|c| hex::encode(c.cred_id().as_slice()) == cred_id)
+        .ok_or_else(|| AppError::Authentication("passkey not recognised".into()))?;
+    crate::webauthn::passkey_meets_requirement(
+        &state,
+        crate::config::PasskeyRole::Member,
+        used,
+        &user.did,
+        "signIn",
+    )
+    .await
+    .map_err(AppError::Forbidden)?;
 
     let backend = MemberAuthBackend::from_state(&state).await?;
     let session_id = Uuid::new_v4().to_string();

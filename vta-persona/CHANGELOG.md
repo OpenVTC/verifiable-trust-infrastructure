@@ -2,6 +2,135 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.75.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.74.0...vta-persona-v0.75.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
+## [0.74.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.73.0...vta-persona-v0.74.0) — 2026-12-27
+
+
+## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.72.0...vta-persona-v0.73.0) — 2026-12-26
+
+
+## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.71.0...vta-persona-v0.72.0) — 2026-12-23
+
+
+## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.70.0...vta-persona-v0.71.0) — 2026-12-20
+
+
+## [0.70.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.65.0...vta-persona-v0.70.0) — 2026-12-16
+
+
+## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.63.0...vta-persona-v0.65.0) — 2026-12-14
+
+
+## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.62.0...vta-persona-v0.63.0) — 2026-12-13
+
+
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.61.0...vta-persona-v0.62.0) — 2026-12-12
+
+
+### Security
+
+- **vtc-service**: Purge needs a step-up and cannot remove another administrator (SEC-4254) ([#3172](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3172))
+
+* security(vtc-service)!: purge refuses another administrator and takes a step-up (SEC-4254)
+
+  `vtc/members/purge/0.1` checked only `vtc.members.manage`. #1924 replaced
+  its super-admin check with that capability (as `vtc-admin-roles.md` section 4
+  assigns purge) and put nothing in its place for an administrator subject,
+  so a moderator could purge a community administrator that
+  `vtc/members/admin-remove` refuses it with VTI-ACL-050. A purge also runs no
+  removal policy, so it skipped VTI-APV-019's gesture and consent too.
+
+  - `purge_member` refuses another live administrator before any gesture and
+    names the way that has the gates: `vtc/members/admin-remove` with
+    `disposition: purge`. Self-purge and tombstones are unchanged.
+  - Every purge takes the actor's operation-bound gesture
+    (`bound_step_up::redeem_or_request`), since it cannot be undone
+    (VTI-B126). The attrition guard is checked first, so a purge that would
+    be refused `lastAdministrator` never asks for one.
+  - The console sends purge through `postSignedWithStepUp`: the console key
+    signs and redeems, and the administrator's passkey makes the gesture.
+  - `record_mark_for_test` is available under `test-support`.
+  - Stale super-admin docs corrected.
+
+
+
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.60.0...vta-persona-v0.61.0) — 2026-12-08
+
+
+### Fixed
+
+- **vta-persona**: Index disclosure reach so correlation reads no log (VTI-B046) ([#3150](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3150))
+
+Every correlation analysis rebuilt its (context, persona, claim type) to
+  verifiers map by reading the whole disclosure log across every context.
+  The log is append-only and context actors drive it through preview and
+  present, so each holder analysis grew slower without bound.
+
+  Disclosure reach is now an index: one `pdx:<context>:<digest>` row per
+  distinct (context, persona, claim type, verifier), written by
+  `record_disclosure` under the same lock as the record. The analysis reads
+  those rows, so its cost follows distinct reaches, not disclosures made.
+  Disclosures from before the index are backfilled once by the first
+  analysis, behind a `pdxv` marker, as the face-value index is. The family
+  is context-scoped, so a context deletion purges its edges with its
+  records, and declared in the persona keyspace layout.
+
+
+
+### Security
+
+- Close open low findings, slice 2 (SEC-4254) ([#3122](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3122))
+- Close open low findings, slice 1 (SEC-4254) ([#3126](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3126))
+- Close open low findings, slice 4 (SEC-4254) ([#3123](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3123))
+
+Fixed with tests:
+  - VTI-B166: authz-context guard strips cfg(test) items by brace matching
+    instead of truncating at the first marker; fixture tests run in CI.
+  - VTI-B168: a live memory record without key/value/version is a decode
+    error, not silently dropped (wipe could report a context empty).
+  - VTI-B170/B172: pushes to several profiles share one binding scan.
+  - VTI-B180: step-up approve-response authorizes the signer against a
+    peeked pending step-up before consuming it.
+  - VTI-B196: did:peer invitation keys must be assertionMethod Ed25519.
+
+  Rejected with reasons in the PR: B167, B175, B181, B185, B188, B189,
+  B190, B192, B194, B200.
+
+  Also removes a committed .pyc and ignores __pycache__/.
+
+
+
+## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.59.0...vta-persona-v0.60.0) — 2026-12-06
+
+
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.58.0...vta-persona-v0.59.0) — 2026-12-06
+
+
+### Added
+
+- **vta-keyspaces**: Declare every VTA keyspace's key layout and attach it at store open ([#3068](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3068))
+
+* feat(vti-common): attach declared key layouts by keyspace name
+
+
+
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.57.0...vta-persona-v0.58.0) — 2026-12-05
+
+
+## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.55.0...vta-persona-v0.57.0) — 2026-12-03
+
+
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.54.0...vta-persona-v0.55.0) — 2026-12-02
+
+
+## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.51.0...vta-persona-v0.54.0) — 2026-12-01
+
+
 ## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.49.0...vta-persona-v0.51.0) — 2026-11-28
 
 

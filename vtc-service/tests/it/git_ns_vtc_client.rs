@@ -55,6 +55,7 @@ async fn seed(state: &AppState, did: &str) {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -65,8 +66,8 @@ async fn seed(state: &AppState, did: &str) {
         .expect("install default policies");
 }
 
-/// The namespaces a `git-ns/view/0.6` answer lists, as `forge/owner`.
-fn listed(view: &specs::view::v0_6::Response) -> Vec<String> {
+/// The namespaces a `git-ns/view/0.7` answer lists, as `forge/owner`.
+fn listed(view: &specs::view::v0_7::Response) -> Vec<String> {
     let v = serde_json::to_value(view).unwrap();
     v["namespaces"]
         .as_array()
@@ -231,7 +232,8 @@ async fn git_ns_tasks_answer_over_https() {
     let (did, key) = did_key_from_seed(0x63);
     seed(&mock.vtc.state, &did).await;
     // No session and no token: each task is signed with the key and posted.
-    let client = VtcClient::anonymous(&format!("{}/v1", mock.base_url()), TEST_VTC_DID);
+    let client = VtcClient::anonymous(&format!("{}/v1", mock.base_url()), TEST_VTC_DID)
+        .with_reply_resolver(mock.vtc.reply_resolver().await);
     let holder = HolderKey::from_did_key(&did, &key).unwrap();
 
     bind_view_refuse_unbind(&client, &holder, "HTTPS").await;

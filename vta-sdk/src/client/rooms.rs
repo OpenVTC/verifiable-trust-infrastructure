@@ -5,7 +5,8 @@
 //!
 //! - [`VtaClient::room_present`] asks the VTA to mint a **presentation** for one
 //!   operation — attenuated from the member's own authority, one action, bound
-//!   to the caller, four hours. The presentation goes to the room's host; the
+//!   to the caller, four hours ([`VtaClient::room_present_v0_3`] can ask for an
+//!   earlier end and name the grant it acts under). The presentation goes to the room's host; the
 //!   credentials it was derived from never leave the VTA.
 //! - [`VtaClient::room_open`] hands the VTA a sealed record and gets the
 //!   plaintext back. The group key stays inside.
@@ -64,6 +65,51 @@ impl VtaClient {
         self.dispatch_trust_task(
             trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_2,
             payload,
+            ROOM_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `rooms/keys/present/0.3` — [`VtaClient::room_present`], optionally asking for a
+    /// leaf that ends **earlier** and naming the grant the caller acts under.
+    ///
+    /// - `valid_until` (RFC 3339): the VTA ends the leaf at the earliest of it, this
+    ///   caller's entry's end time for the room, the entry's leaf-lifetime cap and four
+    ///   hours. A later value changes nothing; one at or before the VTA's current time is
+    ///   refused with `malformedRequest` and nothing is minted.
+    /// - `grant_id`: 1 to 128 printable ASCII characters, no whitespace. The VTA records it
+    ///   in its audit row of the mint, as an opaque string, and nowhere else: it decides
+    ///   nothing and is never placed in the presentation. Make it random — never personal
+    ///   data.
+    ///
+    /// Never falls back to 0.2: a VTA that only serves 0.2 would ignore the earlier end.
+    /// Even from a 0.3 VTA, a caller that relies on the narrowing checks the returned
+    /// `expiresAt` against what it asked for (*An oracle that does not narrow*).
+    pub async fn room_present_v0_3(
+        &self,
+        room_id: &str,
+        action: &str,
+        valid_until: Option<&str>,
+        grant_id: Option<&str>,
+    ) -> Result<Value, VtaError> {
+        use vti_specs::rooms::keys::present::v0_3::Payload;
+        let mut payload = json!({
+            "roomId": room_id,
+            "action": action,
+        });
+        if let Some(until) = valid_until {
+            payload["validUntil"] = Value::String(until.to_string());
+        }
+        if let Some(grant_id) = grant_id {
+            payload["grantId"] = Value::String(grant_id.to_string());
+        }
+        // Checked against the generated type before it leaves: a malformed end or grant
+        // identifier is the caller's to fix, not a round trip's.
+        let payload: Payload = serde_json::from_value(payload)
+            .map_err(|e| VtaError::Validation(format!("rooms/keys/present request: {e}")))?;
+        self.dispatch_trust_task(
+            trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_3,
+            serde_json::to_value(payload)?,
             ROOM_TT_TIMEOUT,
         )
         .await
@@ -304,7 +350,7 @@ impl VtaClient {
         })
     }
 
-    /// `rooms/owner/group/create/0.1` — found a sealed room's group, with the owner as its
+    /// `rooms/owner/group/create/0.2` (0.1 at a VTA without it) — found a sealed room's group, with the owner as its
     /// only member, in this VTA.
     ///
     /// `signing_key_id` is the room's signing key, as named to the issuance tasks: control
@@ -318,14 +364,14 @@ impl VtaClient {
         room_id: &str,
         signing_key_id: &str,
         member: Option<&str>,
-    ) -> Result<vti_specs::rooms::owner::group::create::v0_1::Response, VtaError> {
+    ) -> Result<vti_specs::rooms::owner::group::create::v0_2::Response, VtaError> {
         let mut payload = json!({ "roomId": room_id, "signingKeyId": signing_key_id });
         if let Some(m) = member {
             payload["member"] = json!(m);
         }
         let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_OWNER_GROUP_CREATE_0_1,
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_OWNER_GROUP_CREATE_0_2,
                 payload,
                 ROOM_TT_TIMEOUT,
             )
@@ -337,7 +383,7 @@ impl VtaClient {
         })
     }
 
-    /// `rooms/owner/group/add/0.3` — admit `member` to a room's group from the KeyPackage
+    /// `rooms/owner/group/add/0.4` (0.3 at a VTA without it) — admit `member` to a room's group from the KeyPackage
     /// their key holder minted (base64url).
     ///
     /// An earlier removal the VTA was still settling, whose revocation list the host refused
@@ -362,7 +408,7 @@ impl VtaClient {
         member: &str,
         key_package: &str,
         reason: Option<&str>,
-    ) -> Result<vti_specs::rooms::owner::group::add::v0_3::Response, VtaError> {
+    ) -> Result<vti_specs::rooms::owner::group::add::v0_4::Response, VtaError> {
         let mut payload = json!({
             "roomId": room_id,
             "host": host_did,
@@ -376,8 +422,8 @@ impl VtaClient {
         // each over whatever transport the host speaks.
         let timeout = ROOM_TT_TIMEOUT * 4;
         let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_OWNER_GROUP_ADD_0_3,
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_OWNER_GROUP_ADD_0_4,
                 payload,
                 timeout,
             )
@@ -389,7 +435,7 @@ impl VtaClient {
         })
     }
 
-    /// `rooms/owner/group/remove/0.4` — remove `member` from a sealed room, `attributed` or
+    /// `rooms/owner/group/remove/0.5` (0.4 at a VTA without it) — remove `member` from a sealed room, `attributed` or
     /// `private` (trust-tasks-tf #975).
     ///
     /// On an `attributed` room it **withdraws their credentials at the host at once**: the
@@ -425,9 +471,9 @@ impl VtaClient {
         member: &str,
         signing_key_id: Option<&str>,
         mirrors: &[String],
-        until: Option<chrono::DateTime<chrono::Utc>>,
+        until: Option<std::time::SystemTime>,
         reason: Option<&str>,
-    ) -> Result<vti_specs::rooms::owner::group::remove::v0_4::Response, VtaError> {
+    ) -> Result<vti_specs::rooms::owner::group::remove::v0_5::Response, VtaError> {
         let mut payload = json!({
             "roomId": room_id,
             "host": host_did,
@@ -440,7 +486,9 @@ impl VtaClient {
             payload["mirrors"] = json!(mirrors);
         }
         if let Some(u) = until {
-            payload["until"] = json!(u.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            let until = crate::tt_time::rfc3339_secs(u)
+                .map_err(|e| VtaError::Validation(format!("until: {e}")))?;
+            payload["until"] = json!(until);
         }
         if let Some(r) = reason {
             payload["reason"] = json!(r);
@@ -449,8 +497,8 @@ impl VtaClient {
         // mirrors.
         let timeout = ROOM_TT_TIMEOUT * 6;
         let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_OWNER_GROUP_REMOVE_0_4,
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_OWNER_GROUP_REMOVE_0_5,
                 payload,
                 timeout,
             )
@@ -462,7 +510,7 @@ impl VtaClient {
         })
     }
 
-    /// `rooms/owner/revoke/0.1` — withdraw credentials a room issued: the VTA signs the
+    /// `rooms/owner/revoke/0.2` (0.1 at a VTA without it) — withdraw credentials a room issued: the VTA signs the
     /// room's next revocation list as the room with `signing_key_id`, keeps it, and
     /// delivers it to each of `hosts` (every host serving the room).
     ///
@@ -475,9 +523,9 @@ impl VtaClient {
         room_id: &str,
         signing_key_id: &str,
         hosts: &[String],
-        withdraw: &[vti_specs::rooms::owner::revoke::v0_1::Withdrawal],
+        withdraw: &[vti_specs::rooms::owner::revoke::v0_2::Withdrawal],
         reason: Option<&str>,
-    ) -> Result<vti_specs::rooms::owner::revoke::v0_1::Response, VtaError> {
+    ) -> Result<vti_specs::rooms::owner::revoke::v0_2::Response, VtaError> {
         let mut payload = json!({
             "roomId": room_id,
             "signingKeyId": signing_key_id,
@@ -491,8 +539,8 @@ impl VtaClient {
             payload["reason"] = json!(r);
         }
         let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_1,
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2,
                 payload,
                 // A read and a delivery per host, at most eight.
                 ROOM_TT_TIMEOUT * 8,
@@ -505,7 +553,49 @@ impl VtaClient {
         })
     }
 
-    /// `rooms/owner/group/renew/0.2` — renew a sealed room: advance its group with a
+    /// `rooms/owner/retire/0.1` — retire a room for good (VTI-VTA-021, VTI-KEY-064). The VTA,
+    /// which holds the room's keys, records the retirement, signs the room's final revocation
+    /// list (every live entry plus one `room` withdrawal) as the room with `signing_key_id`,
+    /// delivers it to each of `hosts`, deactivates the room's identifier, stops acting for
+    /// the room and destroys its keys. Irreversible.
+    ///
+    /// A repeat answers from the VTA's record — the same `retiredAt`, list, head and
+    /// deactivation, nothing signed again — and delivers the kept list to `hosts` once more,
+    /// so the task is `RetrySafe` and needs no [`VtaClient::idempotent`] wrapper. A serverless
+    /// room's `deactivation.logEntry` is the line its publisher must append; a hosted one's
+    /// `published: false` means the VTA is still publishing it. `reason` stays with the VTA's
+    /// caller: it is never kept, signed or published.
+    pub async fn room_owner_retire(
+        &self,
+        room_id: &str,
+        signing_key_id: &str,
+        hosts: &[String],
+        reason: Option<&str>,
+    ) -> Result<vti_specs::rooms::owner::retire::v0_1::Response, VtaError> {
+        let mut payload = json!({
+            "roomId": room_id,
+            "signingKeyId": signing_key_id,
+            "hosts": hosts,
+        });
+        if let Some(r) = reason {
+            payload["reason"] = json!(r);
+        }
+        let value = self
+            .dispatch_trust_task(
+                trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1,
+                payload,
+                // A delivery per host (at most eight), a signed entry and a publish.
+                ROOM_TT_TIMEOUT * 10,
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|e| {
+            VtaError::Protocol(format!(
+                "rooms/owner/retire response does not match its schema: {e}"
+            ))
+        })
+    }
+
+    /// `rooms/owner/group/renew/0.3` (0.2 at a VTA without it) — renew a sealed room: advance its group with a
     /// commit that adds and removes nobody, and the room's epoch at `host_did` with it.
     ///
     /// An earlier removal the VTA was still settling is reported as at
@@ -523,7 +613,7 @@ impl VtaClient {
         room_id: &str,
         host_did: &str,
         reason: Option<&str>,
-    ) -> Result<vti_specs::rooms::owner::group::renew::v0_2::Response, VtaError> {
+    ) -> Result<vti_specs::rooms::owner::group::renew::v0_3::Response, VtaError> {
         let mut payload = json!({
             "roomId": room_id,
             "host": host_did,
@@ -532,8 +622,8 @@ impl VtaClient {
             payload["reason"] = json!(r);
         }
         let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_2,
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_3,
                 payload,
                 // As for add: an earlier advance settled, then this one.
                 ROOM_TT_TIMEOUT * 4,
@@ -608,14 +698,14 @@ impl VtaClient {
         room_id: &str,
         signing_key_id: &str,
         subject: &str,
-        valid_until: Option<chrono::DateTime<chrono::Utc>>,
+        valid_until: Option<std::time::SystemTime>,
     ) -> Result<vti_specs::rooms::owner::invite::v0_1::Response, VtaError> {
         use vti_specs::rooms::owner::invite::v0_1::Payload;
         let payload = Payload::builder()
             .room_id(room_id)
             .signing_key_id(signing_key_id)
             .subject(subject)
-            .valid_until(valid_until);
+            .valid_until(valid_until.map(valid_until_timestamp).transpose()?);
         let payload = Payload::try_from(payload)
             .map_err(|e| VtaError::Validation(format!("rooms/owner/invite request: {e}")))?;
         let value = self
@@ -636,14 +726,14 @@ impl VtaClient {
         room_id: &str,
         signing_key_id: &str,
         subject: &str,
-        valid_until: Option<chrono::DateTime<chrono::Utc>>,
+        valid_until: Option<std::time::SystemTime>,
     ) -> Result<vti_specs::rooms::owner::issue_membership::v0_1::Response, VtaError> {
         use vti_specs::rooms::owner::issue_membership::v0_1::Payload;
         let payload = Payload::builder()
             .room_id(room_id)
             .signing_key_id(signing_key_id)
             .subject(subject)
-            .valid_until(valid_until);
+            .valid_until(valid_until.map(valid_until_timestamp).transpose()?);
         let payload = Payload::try_from(payload).map_err(|e| {
             VtaError::Validation(format!("rooms/owner/issue-membership request: {e}"))
         })?;
@@ -671,7 +761,7 @@ impl VtaClient {
         signing_key_id: &str,
         subject: &str,
         actions: Vec<RoomAction>,
-        valid_until: chrono::DateTime<chrono::Utc>,
+        valid_until: std::time::SystemTime,
     ) -> Result<vti_specs::rooms::owner::issue_authority::v0_2::Response, VtaError> {
         let payload =
             room_issue_authority_payload(room_id, signing_key_id, subject, actions, valid_until)?;
@@ -696,7 +786,7 @@ impl VtaClient {
         signing_key_id: &str,
         subject: &str,
         actions: Vec<RoomAction>,
-        valid_until: chrono::DateTime<chrono::Utc>,
+        valid_until: std::time::SystemTime,
         purposes: &crate::acl::PurposeScope,
     ) -> Result<vti_specs::rooms::owner::issue_authority::v0_3::Response, VtaError> {
         let mut payload = serde_json::to_value(room_issue_authority_payload(
@@ -823,7 +913,11 @@ impl VtaClient {
     /// before answering — it forgets every rung and key below it and never stores them
     /// again — and reports the floor it now holds (`epochFloor`). `earliestReadableEpoch`
     /// equal to it is the room's whole remaining history: the rest was pruned, by a
-    /// decision, rather than withheld (trust-tasks-tf #869).
+    /// decision, rather than withheld (trust-tasks-tf #869). The VTA raises its floor only on
+    /// the room's authority for it, the admin's prune request the host serves with
+    /// `rooms/epoch/chain/0.3`, verified (trust-tasks-tf #1477); 0.2 and 0.3 of this task
+    /// behave alike, and this sends 0.2.
+    #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served; the request is the same.
     pub async fn room_backfill(
         &self,
         room_id: &str,
@@ -851,7 +945,12 @@ impl VtaClient {
     /// room's epoch floor exactly as the host served it with them (`epoch_floor`; relaying
     /// it is a MUST when the host served one). With no `links` it relays the floor alone —
     /// how a member who has just learnt a higher floor tells a key holder that never reads
-    /// the chain itself. The VTA forgets what it holds below the floor before answering.
+    /// the chain itself.
+    ///
+    /// The VTA no longer raises its floor on a 0.2 `epochFloor`, which carries no authority
+    /// (`rooms/keys/chain/0.3`, trust-tasks-tf #1477): relay the floor with
+    /// [`room_chain_v0_3`](Self::room_chain_v0_3). Rungs are still kept.
+    #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
     pub async fn room_chain_v0_2(
         &self,
         room_id: &str,
@@ -880,39 +979,90 @@ impl VtaClient {
         parse_response(value, "rooms/keys/chain")
     }
 
-    /// `rooms/keys/list/0.2` — the rooms this VTA holds a group for, one entry per room
+    /// `rooms/keys/chain/0.3` — [`room_chain_v0_2`](Self::room_chain_v0_2), with the room's
+    /// authority for the floor: the `epochFloorAuthority` the host served with
+    /// `rooms/epoch/chain/0.3`, relayed exactly as received. The VTA verifies it — the room
+    /// admin's signed prune of this room — before raising its floor; a floor without it
+    /// raises nothing (trust-tasks-tf #1477).
+    pub async fn room_chain_v0_3(
+        &self,
+        room_id: &str,
+        links: &[serde_json::Value],
+        epoch_floor: Option<u32>,
+        epoch_floor_authority: Option<&serde_json::Value>,
+    ) -> Result<vti_specs::rooms::keys::chain::v0_3::Response, VtaError> {
+        let mut payload = json!({ "roomId": room_id });
+        if !links.is_empty() {
+            payload["links"] = json!(links);
+        }
+        if let Some(floor) = epoch_floor {
+            payload["epochFloor"] = json!(floor);
+        }
+        if let Some(authority) = epoch_floor_authority {
+            payload["epochFloorAuthority"] = authority.clone();
+        }
+        if links.is_empty() && epoch_floor.is_none() {
+            return Err(VtaError::Validation(
+                "rooms/keys/chain/0.3 carries rungs, a floor, or both".into(),
+            ));
+        }
+        let value = self
+            .dispatch_trust_task(
+                trust_tasks::TASK_ROOMS_KEYS_CHAIN_0_3,
+                payload,
+                ROOM_TT_TIMEOUT,
+            )
+            .await?;
+        parse_response(value, "rooms/keys/chain")
+    }
+
+    /// `rooms/keys/list/0.3` — the rooms this VTA holds a group for, one entry per room
     /// **and member** (each names its `member`), for the members this caller may act as;
     /// with `include_personal`, each entry carries the member's own label
-    /// ([`VtaClient::room_label`]) in `personal`.
+    /// ([`VtaClient::room_label`]) in `personal`, and its read marker in `readMarker`
+    /// where the VTA holds one.
     ///
     /// Ask with `include_personal: false` whenever the list will be passed on — to a web
-    /// page, a community, a room's host. A label is the member's alone, and a client that
-    /// never asked for it cannot leak it (`rooms/keys/list/0.2` consumer items 2–3).
+    /// page, a community, a room's host. A label or a read marker is the member's alone,
+    /// and a client that never asked for it cannot leak it (`rooms/keys/list` consumer
+    /// items 2–3).
+    ///
+    /// Asked at 0.4 (trust-tasks-tf #1552: each `member` admits a 4,096-character DID), and
+    /// at 0.3 of a VTA that does not serve it. A VTA that serves neither
+    /// (`unsupportedType` / `unsupportedVersion`) is asked at 0.2, whose request is 0.3's and
+    /// whose response is 0.3's without `readMarker`.
     ///
     /// Key custody, never membership: a room whose Welcome never arrived is absent even
     /// where a good membership credential is held.
     pub async fn room_list(
         &self,
         include_personal: bool,
-    ) -> Result<vti_specs::rooms::keys::list::v0_2::Response, VtaError> {
-        use vti_specs::rooms::keys::list::v0_2::Payload;
-        let mut payload = json!({});
-        if include_personal {
-            payload["includePersonal"] = Value::Bool(true);
+    ) -> Result<vti_specs::rooms::keys::list::v0_4::Response, VtaError> {
+        match self.room_list_v0_4(include_personal).await {
+            Err(VtaError::UnsupportedTaskType { .. }) => {}
+            other => return other,
         }
-        let payload: Payload = serde_json::from_value(payload)
-            .map_err(|e| VtaError::Validation(format!("rooms/keys/list request: {e}")))?;
+        #[allow(deprecated)] // 0.2, still served by older VTAs.
+        let payload = {
+            use vti_specs::rooms::keys::list::v0_2::Payload;
+            let mut payload = json!({});
+            if include_personal {
+                payload["includePersonal"] = Value::Bool(true);
+            }
+            let payload: Payload = serde_json::from_value(payload)
+                .map_err(|e| VtaError::Validation(format!("rooms/keys/list request: {e}")))?;
+            serde_json::to_value(payload)?
+        };
+        #[allow(deprecated)]
+        let task = trust_tasks::TASK_ROOMS_KEYS_LIST_0_2;
         let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_KEYS_LIST_0_2,
-                serde_json::to_value(payload)?,
-                ROOM_TT_TIMEOUT,
-            )
+            .dispatch_trust_task(task, payload, ROOM_TT_TIMEOUT)
             .await?;
+        // 0.2's response is 0.3's without `readMarker`.
         parse_response(value, "rooms/keys/list")
     }
 
-    /// `rooms/keys/label/0.1` — set, change or remove the member's own private name,
+    /// `rooms/keys/label/0.2` (0.1 at a VTA without it) — set, change or remove the member's own private name,
     /// description, notes and tags for one room they hold, kept by this VTA and sent
     /// nowhere else.
     ///
@@ -926,11 +1076,11 @@ impl VtaClient {
         room_id: &str,
         member: &str,
         edit: &RoomLabelEdit,
-    ) -> Result<vti_specs::rooms::keys::label::v0_1::Response, VtaError> {
+    ) -> Result<vti_specs::rooms::keys::label::v0_2::Response, VtaError> {
         let payload = room_label_payload(room_id, member, edit)?;
         let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_KEYS_LABEL_0_1,
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_KEYS_LABEL_0_2,
                 serde_json::to_value(payload)?,
                 ROOM_TT_TIMEOUT,
             )
@@ -938,14 +1088,15 @@ impl VtaClient {
         parse_response(value, "rooms/keys/label")
     }
 
-    /// `rooms/keys/list/0.3` — [`VtaClient::room_list`], with `include_personal` also
-    /// returning each entry's read marker ([`VtaClient::room_read_marker_set`]) in
+    /// `rooms/keys/list/0.3` alone, never falling back to 0.2 — [`VtaClient::room_list`],
+    /// with `include_personal` also returning each entry's read marker ([`VtaClient::room_read_marker_set`]) in
     /// `readMarker`, where the VTA holds one. Count unread messages against it; where it is
     /// absent, against the client's own.
     ///
     /// A read marker is the member's alone, as the label is: never pass it, or a read state
     /// derived from it, to a room's host, its owner, another member, a community or a
     /// website.
+    #[allow(deprecated)] // 0.3 is superseded by 0.4 and still served
     pub async fn room_list_v0_3(
         &self,
         include_personal: bool,
@@ -967,7 +1118,32 @@ impl VtaClient {
         parse_response(value, "rooms/keys/list")
     }
 
-    /// `rooms/keys/read-marker/set/0.1` — tell the VTA where `member` has now seen
+    /// `rooms/keys/list/0.4` — [`VtaClient::room_list_v0_3`], each entry's `member`
+    /// admitting a 4,096-character DID (trust-tasks-tf #1552): the one version that lists a
+    /// member whose DID is an ML-DSA-65 or -87 `did:key`, which 0.3 leaves out. Asked at
+    /// 0.3 of a VTA that does not serve 0.4, and never falling back to 0.2.
+    pub async fn room_list_v0_4(
+        &self,
+        include_personal: bool,
+    ) -> Result<vti_specs::rooms::keys::list::v0_4::Response, VtaError> {
+        use vti_specs::rooms::keys::list::v0_4::Payload;
+        let mut payload = json!({});
+        if include_personal {
+            payload["includePersonal"] = Value::Bool(true);
+        }
+        let payload: Payload = serde_json::from_value(payload)
+            .map_err(|e| VtaError::Validation(format!("rooms/keys/list request: {e}")))?;
+        let value = self
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_KEYS_LIST_0_4,
+                serde_json::to_value(payload)?,
+                ROOM_TT_TIMEOUT,
+            )
+            .await?;
+        parse_response(value, "rooms/keys/list")
+    }
+
+    /// `rooms/keys/read-marker/set/0.2` (0.1 at a VTA without it) — tell the VTA where `member` has now seen
     /// `room_id`'s conversation up to: `version`, the highest room version shown to them,
     /// and `created_at`, the host's `createdAt` of the newest message shown, exactly as the
     /// host returned it.
@@ -988,11 +1164,11 @@ impl VtaClient {
         version: u64,
         created_at: Option<&str>,
         rewind: bool,
-    ) -> Result<vti_specs::rooms::keys::read_marker::set::v0_1::Response, VtaError> {
+    ) -> Result<vti_specs::rooms::keys::read_marker::set::v0_2::Response, VtaError> {
         let payload = room_read_marker_payload(room_id, member, version, created_at, rewind)?;
         let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1,
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2,
                 payload,
                 ROOM_TT_TIMEOUT,
             )
@@ -1001,7 +1177,7 @@ impl VtaClient {
     }
 }
 
-/// The `rooms/keys/read-marker/set/0.1` payload, checked against its schema. `created_at`
+/// The `rooms/keys/read-marker/set/0.2` payload, checked against its schema. `created_at`
 /// is carried exactly as given — the string, never a reparsed timestamp.
 pub fn room_read_marker_payload(
     room_id: &str,
@@ -1019,12 +1195,12 @@ pub fn room_read_marker_payload(
         payload["rewind"] = Value::Bool(true);
     }
     // Checked as the generated type reads it, then sent as built.
-    serde_json::from_value::<vti_specs::rooms::keys::read_marker::set::v0_1::Payload>(
+    serde_json::from_value::<vti_specs::rooms::keys::read_marker::set::v0_2::Payload>(
         payload.clone(),
     )
     .map_err(|e| VtaError::Validation(format!("rooms/keys/read-marker/set request: {e}")))?;
     if let Some(schema) =
-        vti_specs::schema_index::schema_for(trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1)
+        vti_specs::schema_index::schema_for(trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2)
     {
         crate::schema_cache::check(schema, &payload).map_err(|e| {
             VtaError::Validation(format!("rooms/keys/read-marker/set request: {e}"))
@@ -1034,7 +1210,7 @@ pub fn room_read_marker_payload(
 }
 
 impl VtaClient {
-    /// `rooms/keys/profile/read/0.1` — what the room calls itself, as its members see it.
+    /// `rooms/keys/profile/read/0.2` (0.1 at a VTA without it) — what the room calls itself, as its members see it.
     ///
     /// The VTA finds the room's profile where only a key holder can compute it, fetches and
     /// opens it from `host_did` as the member, and returns the newest one whose author held
@@ -1054,12 +1230,12 @@ impl VtaClient {
         room_id: &str,
         host_did: &str,
         member: Option<&str>,
-    ) -> Result<vti_specs::rooms::keys::profile::read::v0_1::Response, VtaError> {
+    ) -> Result<vti_specs::rooms::keys::profile::read::v0_2::Response, VtaError> {
         let mut payload = json!({ "roomId": room_id, "host": host_did });
         name_member(&mut payload, member);
         let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_KEYS_PROFILE_READ_0_1,
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_KEYS_PROFILE_READ_0_2,
                 payload,
                 ROOM_TT_TIMEOUT,
             )
@@ -1067,7 +1243,7 @@ impl VtaClient {
         parse_response(value, "rooms/keys/profile/read")
     }
 
-    /// `rooms/keys/profile/write/0.1` — set the room's profile, as the member: the VTA signs
+    /// `rooms/keys/profile/write/0.2` (0.1 at a VTA without it) — set the room's profile, as the member: the VTA signs
     /// it as them with their authority chain inside, seals it under the room's current epoch
     /// and stores it at `host_did`, where on a sealed tier the host cannot tell it from any
     /// other record. `profile` replaces the whole profile: carry over what you do not mean to
@@ -1080,14 +1256,14 @@ impl VtaClient {
         &self,
         room_id: &str,
         host_did: &str,
-        profile: &vti_specs::rooms::keys::profile::write::v0_1::RoomProfile,
+        profile: &vti_specs::rooms::keys::profile::write::v0_2::RoomProfile,
         member: Option<&str>,
-    ) -> Result<vti_specs::rooms::keys::profile::write::v0_1::Response, VtaError> {
+    ) -> Result<vti_specs::rooms::keys::profile::write::v0_2::Response, VtaError> {
         let mut payload = json!({ "roomId": room_id, "host": host_did, "profile": profile });
         name_member(&mut payload, member);
         let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_KEYS_PROFILE_WRITE_0_1,
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_KEYS_PROFILE_WRITE_0_2,
                 payload,
                 ROOM_TT_TIMEOUT,
             )
@@ -1095,7 +1271,7 @@ impl VtaClient {
         parse_response(value, "rooms/keys/profile/write")
     }
 
-    /// `rooms/keys/profile/write/0.1` with `clear` — retract the room's profile at its
+    /// `rooms/keys/profile/write/0.2` (0.1 at a VTA without it) with `clear` — retract the room's profile at its
     /// current epoch, so members' surfaces fall back to a name they were given another way.
     /// Takes `curate`.
     pub async fn room_profile_clear(
@@ -1103,12 +1279,12 @@ impl VtaClient {
         room_id: &str,
         host_did: &str,
         member: Option<&str>,
-    ) -> Result<vti_specs::rooms::keys::profile::write::v0_1::Response, VtaError> {
+    ) -> Result<vti_specs::rooms::keys::profile::write::v0_2::Response, VtaError> {
         let mut payload = json!({ "roomId": room_id, "host": host_did, "clear": true });
         name_member(&mut payload, member);
         let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_KEYS_PROFILE_WRITE_0_1,
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_KEYS_PROFILE_WRITE_0_2,
                 payload,
                 ROOM_TT_TIMEOUT,
             )
@@ -1146,15 +1322,15 @@ pub struct RoomLabelEdit {
     pub remove_tags: bool,
 }
 
-/// The `rooms/keys/label/0.1` request for `edit`, checked against the generated type — so a
+/// The `rooms/keys/label/0.2` request for `edit`, checked against the generated type — so a
 /// detail too long, a line break in a name or a tag set out of bounds is refused here, with
 /// the schema's reason, rather than at the VTA.
 pub fn room_label_payload(
     room_id: &str,
     member: &str,
     edit: &RoomLabelEdit,
-) -> Result<vti_specs::rooms::keys::label::v0_1::Payload, VtaError> {
-    use vti_specs::rooms::keys::label::v0_1::Payload;
+) -> Result<vti_specs::rooms::keys::label::v0_2::Payload, VtaError> {
+    use vti_specs::rooms::keys::label::v0_2::Payload;
     let mut payload = json!({ "roomId": room_id, "member": member });
     let pairs = [
         (
@@ -1205,7 +1381,7 @@ pub fn room_label_payload(
         .map_err(|e| VtaError::Validation(format!("rooms/keys/label request: {e}")))?;
     // The rules typify cannot carry (`minProperties`, `uniqueItems`, `const: true`).
     if let Some(schema) =
-        vti_specs::schema_index::schema_for(trust_tasks::TASK_ROOMS_KEYS_LABEL_0_1)
+        vti_specs::schema_index::schema_for(trust_tasks::TASK_ROOMS_KEYS_LABEL_0_2)
     {
         crate::schema_cache::check(schema, &serde_json::to_value(&payload)?)
             .map_err(|e| VtaError::Validation(format!("rooms/keys/label request: {e}")))?;
@@ -1275,13 +1451,22 @@ fn room_register_payload(
         .map_err(|e| VtaError::Validation(format!("rooms/owner/register request: {e}")))
 }
 
+/// A caller's `valid_until` in the document's form. Refused, not clamped, if
+/// RFC 3339 cannot write it (a year past 9999).
+fn valid_until_timestamp(
+    valid_until: std::time::SystemTime,
+) -> Result<affinidi_time::Rfc3339Timestamp, VtaError> {
+    crate::tt_time::to_timestamp(valid_until)
+        .map_err(|e| VtaError::Validation(format!("validUntil: {e}")))
+}
+
 #[allow(deprecated)] // the 0.2 payload, which 0.3 extends with `purposes`
 fn room_issue_authority_payload(
     room_id: &str,
     signing_key_id: &str,
     subject: &str,
     actions: Vec<RoomAction>,
-    valid_until: chrono::DateTime<chrono::Utc>,
+    valid_until: std::time::SystemTime,
 ) -> Result<vti_specs::rooms::owner::issue_authority::v0_2::Payload, VtaError> {
     use vti_specs::rooms::owner::issue_authority::v0_2::Payload;
     // The schema requires at least one action; say so here, in words, rather than
@@ -1297,7 +1482,7 @@ fn room_issue_authority_payload(
         .signing_key_id(signing_key_id)
         .subject(subject)
         .actions(actions)
-        .valid_until(valid_until);
+        .valid_until(valid_until_timestamp(valid_until)?);
     Payload::try_from(payload)
         .map_err(|e| VtaError::Validation(format!("rooms/owner/issue-authority request: {e}")))
 }
@@ -1371,7 +1556,7 @@ mod tests {
     /// action list a careless consumer chooses between. Neither is sent.
     #[test]
     fn an_authority_grant_with_no_action_is_refused_before_it_is_sent() {
-        let until = chrono::Utc::now() + chrono::Duration::days(30);
+        let until = affinidi_time::now() + std::time::Duration::from_secs(86_400 * 30);
         let err =
             room_issue_authority_payload("did:key:zRoom", "key-1", "did:key:zA", vec![], until)
                 .expect_err("an empty action list is refused");
@@ -1444,7 +1629,7 @@ pub fn unsigned_room_request(
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
         "recipient": host,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::tt_time::now_rfc3339_secs(),
         "payload": payload,
     });
     if let Some(i) = issuer {
@@ -1508,7 +1693,7 @@ pub fn unsigned_community_request(
         "type": type_uri,
         "issuer": issuer,
         "recipient": community,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .map_err(|e| VtaError::Validation(format!("not a request act completes: {e}")))
@@ -1756,5 +1941,84 @@ mod label_tests {
             )
             .is_err()
         );
+    }
+}
+
+/// The version trust-tasks-tf #1552 superseded with `newest` — the same task, its DID
+/// members bounded at 2,048 characters rather than 4,096 — or `None` for any other URI.
+#[allow(deprecated)] // the superseded versions, asked of a VTA from before #1552
+pub(crate) fn before_1552(newest: &str) -> Option<&'static str> {
+    use crate::trust_tasks as t;
+    Some(match newest {
+        t::TASK_ROOMS_KEYS_READ_0_4 => t::TASK_ROOMS_KEYS_READ_0_3,
+        t::TASK_ROOMS_KEYS_BROWSE_0_7 => t::TASK_ROOMS_KEYS_BROWSE_0_6,
+        t::TASK_ROOMS_KEYS_ACT_0_13 => t::TASK_ROOMS_KEYS_ACT_0_12,
+        t::TASK_ROOMS_KEYS_WATCH_0_3 => t::TASK_ROOMS_KEYS_WATCH_0_2,
+        t::TASK_ROOMS_KEYS_LIST_0_4 => t::TASK_ROOMS_KEYS_LIST_0_3,
+        t::TASK_ROOMS_KEYS_LABEL_0_2 => t::TASK_ROOMS_KEYS_LABEL_0_1,
+        t::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2 => t::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1,
+        t::TASK_ROOMS_KEYS_PROFILE_READ_0_2 => t::TASK_ROOMS_KEYS_PROFILE_READ_0_1,
+        t::TASK_ROOMS_KEYS_PROFILE_WRITE_0_2 => t::TASK_ROOMS_KEYS_PROFILE_WRITE_0_1,
+        t::TASK_ROOMS_OWNER_GROUP_CREATE_0_2 => t::TASK_ROOMS_OWNER_GROUP_CREATE_0_1,
+        t::TASK_ROOMS_OWNER_GROUP_ADD_0_4 => t::TASK_ROOMS_OWNER_GROUP_ADD_0_3,
+        t::TASK_ROOMS_OWNER_GROUP_REMOVE_0_5 => t::TASK_ROOMS_OWNER_GROUP_REMOVE_0_4,
+        t::TASK_ROOMS_OWNER_REVOKE_0_2 => t::TASK_ROOMS_OWNER_REVOKE_0_1,
+        t::TASK_ROOMS_OWNER_GROUP_RENEW_0_3 => t::TASK_ROOMS_OWNER_GROUP_RENEW_0_2,
+        _ => return None,
+    })
+}
+
+impl VtaClient {
+    /// Ask `newest`, one of the `rooms/*` versions trust-tasks-tf #1552 published, and the
+    /// version it superseded of a VTA that does not serve it (`unsupportedType` /
+    /// `unsupportedVersion`: the VTA did nothing, so asking again is not a retry). The two
+    /// differ only in how long a DID they carry: a request naming a DID over 2,048
+    /// characters is refused by the older VTA's schema check, never answered as another
+    /// member. Each response is read as `newest`'s type, which admits the older one's.
+    pub(crate) async fn dispatch_rooms_1552(
+        &self,
+        newest: &str,
+        payload: Value,
+        timeout: u64,
+    ) -> Result<Value, VtaError> {
+        let first = self
+            .dispatch_trust_task(newest, payload.clone(), timeout)
+            .await;
+        match (first, before_1552(newest)) {
+            (Err(VtaError::UnsupportedTaskType { .. }), Some(older)) => {
+                self.dispatch_trust_task(older, payload, timeout).await
+            }
+            (other, _) => other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod before_1552_tests {
+    /// Every pair is the same task: the older version's slug is the newest's.
+    #[test]
+    fn each_superseded_version_is_the_same_task() {
+        use crate::trust_tasks as t;
+        for newest in [
+            t::TASK_ROOMS_KEYS_READ_0_4,
+            t::TASK_ROOMS_KEYS_BROWSE_0_7,
+            t::TASK_ROOMS_KEYS_ACT_0_13,
+            t::TASK_ROOMS_KEYS_WATCH_0_3,
+            t::TASK_ROOMS_KEYS_LIST_0_4,
+            t::TASK_ROOMS_KEYS_LABEL_0_2,
+            t::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2,
+            t::TASK_ROOMS_KEYS_PROFILE_READ_0_2,
+            t::TASK_ROOMS_KEYS_PROFILE_WRITE_0_2,
+            t::TASK_ROOMS_OWNER_GROUP_CREATE_0_2,
+            t::TASK_ROOMS_OWNER_GROUP_ADD_0_4,
+            t::TASK_ROOMS_OWNER_GROUP_REMOVE_0_5,
+            t::TASK_ROOMS_OWNER_REVOKE_0_2,
+            t::TASK_ROOMS_OWNER_GROUP_RENEW_0_3,
+        ] {
+            let older = super::before_1552(newest).expect(newest);
+            let slug = |u: &str| u.rsplit_once('/').map(|(s, _)| s.to_string());
+            assert_eq!(slug(newest), slug(older), "{newest} / {older}");
+            assert_ne!(newest, older);
+        }
     }
 }

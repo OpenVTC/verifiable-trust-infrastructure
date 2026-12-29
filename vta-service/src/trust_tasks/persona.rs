@@ -61,6 +61,26 @@ fn ext(slug: &str, local: &str) -> TrustTaskCode {
     TrustTaskCode::new_extended(slug, local).expect("persona extended code is grammar-valid")
 }
 
+/// Whether `doc` was asked at `uri`. For the persona tasks trust-tasks-tf
+/// #1552 widened: each newer version admits a DID of up to 4,096 characters,
+/// not 2,048, so an ML-DSA `did:key` fits, and is otherwise the same shape.
+/// A request asked at the older version is first parsed with that version's
+/// generated type; the handler then works on the newer one. The responses did
+/// not change.
+fn asked_at(doc: &TrustTask<Value>, uri: &str) -> bool {
+    doc.type_uri.to_string() == uri
+}
+
+/// The version a widened task was asked at, for the authorisation check: the
+/// task the caller named, never a version it did not.
+fn asked(doc: &TrustTask<Value>, old_uri: &'static str, new_uri: &'static str) -> &'static str {
+    if asked_at(doc, old_uri) {
+        old_uri
+    } else {
+        new_uri
+    }
+}
+
 /// Which side of the boundary a task sits on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
@@ -112,6 +132,7 @@ pub const REACH: &[(&str, Reach)] = &[
     // compose whose every claim is local. The context-callable way to make a
     // local face is `local/profile/put`, which cannot reach the pool at all.
     (uris::TASK_PERSONA_PROFILE_COMPOSE_1_1, Reach::Holder),
+    (uris::TASK_PERSONA_PROFILE_COMPOSE_1_2, Reach::Holder),
     // Take a face off every context, or make one wearable again — the holder's
     // decision about their own identity, including for a context-local face.
     (uris::TASK_PERSONA_PROFILE_RETIRE_1_0, Reach::Holder),
@@ -137,8 +158,10 @@ pub const REACH: &[(&str, Reach)] = &[
     // disclosure it requests of itself. Every other read leaks; this one is
     // directly exploitable.
     (uris::TASK_PERSONA_BINDING_SET_1_0, Reach::Holder),
+    (uris::TASK_PERSONA_BINDING_SET_1_1, Reach::Holder),
     // Reads across every context, so it cannot be context-callable.
     (uris::TASK_PERSONA_DISCLOSURE_HISTORY_1_0, Reach::Holder),
+    (uris::TASK_PERSONA_DISCLOSURE_HISTORY_1_1, Reach::Holder),
     // Returns the linkage map between the holder's identities — the artifact
     // the whole family exists to keep from being assembled by anyone else.
     (uris::TASK_PERSONA_CORRELATION_ANALYZE_1_2, Reach::Holder),
@@ -146,9 +169,11 @@ pub const REACH: &[(&str, Reach)] = &[
     // Thin by construction: whether a profile is bound, its label, a claim
     // count. Never contents.
     (uris::TASK_PERSONA_BINDING_GET_1_0, Reach::Context),
+    (uris::TASK_PERSONA_BINDING_GET_1_1, Reach::Context),
     (uris::TASK_PERSONA_BINDING_LIST_1_0, Reach::Context),
     (uris::TASK_PERSONA_CONTACT_DELETE_1_0, Reach::Context),
     (uris::TASK_PERSONA_CONTACT_PUT_1_2, Reach::Context),
+    (uris::TASK_PERSONA_CONTACT_PUT_1_3, Reach::Context),
     (uris::TASK_PERSONA_CONTACT_GET_1_1, Reach::Context),
     (uris::TASK_PERSONA_CONTACT_LIST_1_1, Reach::Context),
     (uris::TASK_PERSONA_CONTACT_LISTS_PUT_1_1, Reach::Context),
@@ -160,6 +185,7 @@ pub const REACH: &[(&str, Reach)] = &[
     // identity data: an application is a verifier, taking the same path as a
     // stranger's web page.
     (uris::TASK_PERSONA_DISCLOSURE_PREVIEW_1_0, Reach::Context),
+    (uris::TASK_PERSONA_DISCLOSURE_PREVIEW_1_1, Reach::Context),
     (uris::TASK_PERSONA_DISCLOSURE_PRESENT_1_0, Reach::Context),
     // ── Neither side: the agent's own advertised capabilities ─────────────
     (uris::TASK_PERSONA_RENDERERS_LIST_1_0, Reach::Any),
@@ -173,6 +199,7 @@ pub const REACH: &[(&str, Reach)] = &[
     // names live below the boundary. Its one load-bearing obligation is at the
     // handler: a `profileId` naming a POOL profile must be refused.
     (uris::TASK_PERSONA_LOCAL_BINDING_SET_1_0, Reach::Context),
+    (uris::TASK_PERSONA_LOCAL_BINDING_SET_1_1, Reach::Context),
 ];
 
 /// The reach of a task, or `None` if this build does not know the URI.
@@ -379,11 +406,8 @@ impl vta_persona::CredentialSource for VaultCredentials {
             // leave the credential usable is read as withdrawn.
             _ => return Ok(Derived::Stale(StaleReason::Revoked)),
         }
-        let now = chrono::Utc::now();
-        let parse = |t: &Option<String>| {
-            t.as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        };
+        let now = crate::clock::now();
+        let parse = |t: &Option<String>| t.as_deref().and_then(crate::clock::parse);
         if parse(&cred.valid_until).is_some_and(|u| u <= now) {
             return Ok(Derived::Stale(StaleReason::Expired));
         }
@@ -794,7 +818,7 @@ pub(super) async fn handle_attribute_put(
         "attributeId": attribute_id,
         "version": written.version,
         "wasCreated": written.created,
-        "updatedAt": chrono::Utc::now().to_rfc3339(),
+        "updatedAt": vta_sdk::tt_time::now_rfc3339_offset(),
         "correlation": {
             "severity": if shared > 0 { "high" } else { "none" },
             "sharedWithProfileCount": shared,
@@ -1284,7 +1308,7 @@ pub(super) async fn handle_profile_put(
             "profileId": profile_id,
             "version": written.version,
             "wasCreated": written.created,
-            "updatedAt": chrono::Utc::now().to_rfc3339(),
+            "updatedAt": vta_sdk::tt_time::now_rfc3339_offset(),
         }),
     )
 }
@@ -1292,20 +1316,39 @@ pub(super) async fn handle_profile_put(
 /// `persona/profile/compose` — a face made where it is asked for, local by
 /// default, and optionally worn in the same act. Design note
 /// `persona-context-first.md` §5.3.
+#[allow(deprecated)] // 1.1 is superseded by 1.2 and still served: its type judges a 1.1 request
 pub(super) async fn handle_profile_compose(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::profile::compose::v1_1::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_PROFILE_COMPOSE_1_1)
+        && let Err(resp) = parse_payload::<spec::profile::compose::v1_1::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::profile::compose::v1_2::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    if let Err(e) = authorize(state, auth, uris::TASK_PERSONA_PROFILE_COMPOSE_1_1, None).await {
+    if let Err(e) = authorize(
+        state,
+        auth,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_PROFILE_COMPOSE_1_1,
+            uris::TASK_PERSONA_PROFILE_COMPOSE_1_2,
+        ),
+        None,
+    )
+    .await
+    {
         return reject(&doc, e);
     }
 
-    use spec::profile::compose::v1_1 as wire;
+    use spec::profile::compose::v1_2 as wire;
     let mut claims = Vec::with_capacity(req.claims.len());
     for claim in &req.claims {
         claims.push(match claim {
@@ -1355,7 +1398,10 @@ pub(super) async fn handle_profile_compose(
         persona_did: req.persona_did.as_ref().map(|d| d.to_string()),
         wear: req.wear,
         label: req.label.as_ref().map(|l| l.to_string()),
-        until: req.until.map(|u| u.to_rfc3339()),
+        until: req
+            .until
+            .as_ref()
+            .map(|u| crate::clock::rfc3339_offset(u.system_time())),
     };
 
     let s = store(state);
@@ -1744,7 +1790,10 @@ pub(super) async fn handle_profile_timeline(
     }
     let id = req.profile_id.to_string();
     let ctx = req.context_id.as_ref().map(|c| c.to_string());
-    let since = req.since.map(|t| t.to_rfc3339());
+    let since = req
+        .since
+        .as_ref()
+        .map(|t| crate::clock::rfc3339_offset(t.system_time()));
     let limit = usize::try_from(req.limit.get()).unwrap_or(100).min(500);
     let page = match store(state)
         .face_timeline(
@@ -1968,19 +2017,38 @@ pub(super) async fn handle_profile_delete(
 
 // ─── Bindings ────────────────────────────────────────────────────────────
 
+#[allow(deprecated)] // 1.0 is superseded by 1.1 and still served: its type judges a 1.0 request
 pub(super) async fn handle_binding_set(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::binding::set::v1_0::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_BINDING_SET_1_0)
+        && let Err(resp) = parse_payload::<spec::binding::set::v1_0::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::binding::set::v1_1::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     // Holder-only, and the critical gate: an application able to call this
     // could bind any profile to a persona it controls and read the result back
     // through a disclosure it requests of itself.
-    if let Err(e) = authorize(state, auth, uris::TASK_PERSONA_BINDING_SET_1_0, None).await {
+    if let Err(e) = authorize(
+        state,
+        auth,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_BINDING_SET_1_0,
+            uris::TASK_PERSONA_BINDING_SET_1_1,
+        ),
+        None,
+    )
+    .await
+    {
         return reject(&doc, e);
     }
 
@@ -1996,7 +2064,10 @@ pub(super) async fn handle_binding_set(
         .flatten()
         .map(|e| e.to_string())
         .collect();
-    let until = req.until.map(|u| u.to_rfc3339());
+    let until = req
+        .until
+        .as_ref()
+        .map(|u| crate::clock::rfc3339_offset(u.system_time()));
     let s = store(state);
     // Named, or the persona the holder already uses here (§9.7). Never minted:
     // a DID has a lifecycle of its own, and a write that could half-create one
@@ -2088,7 +2159,7 @@ pub(super) async fn handle_binding_set(
             "severity": if bound.also_bound_persona_count > 0 { "high" } else { "none" },
             "alsoBoundPersonaCount": bound.also_bound_persona_count,
         },
-        "boundAt": chrono::Utc::now().to_rfc3339(),
+        "boundAt": vta_sdk::tt_time::now_rfc3339_offset(),
     });
     // Absent, not null — see `put_opt`.
     put_opt(&mut body, "until", until);
@@ -2112,7 +2183,7 @@ async fn refuse_binding(
 ) -> Option<TrustTaskOutcome> {
     let slug = slug_from_doc(doc);
     if let Some(u) = until {
-        let future = chrono::DateTime::parse_from_rfc3339(u).is_ok_and(|t| t > chrono::Utc::now());
+        let future = crate::clock::parse(u).is_some_and(|t| t > crate::clock::now());
         if profile_id.is_none() || !future {
             return Some(reject_with_code(
                 doc,
@@ -2148,17 +2219,36 @@ async fn refuse_binding(
     }
 }
 
+#[allow(deprecated)] // 1.0 is superseded by 1.1 and still served: its type judges a 1.0 request
 pub(super) async fn handle_binding_get(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::binding::get::v1_0::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_BINDING_GET_1_0)
+        && let Err(resp) = parse_payload::<spec::binding::get::v1_0::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::binding::get::v1_1::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let ctx = req.context_id.to_string();
-    if let Err(e) = authorize(state, auth, uris::TASK_PERSONA_BINDING_GET_1_0, Some(&ctx)).await {
+    if let Err(e) = authorize(
+        state,
+        auth,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_BINDING_GET_1_0,
+            uris::TASK_PERSONA_BINDING_GET_1_1,
+        ),
+        Some(&ctx),
+    )
+    .await
+    {
         return reject(&doc, e);
     }
 
@@ -2299,25 +2389,47 @@ pub(super) async fn handle_contact_delete(
 
 // ─── Disclosure history, correlation, renderers ──────────────────────────
 
+#[allow(deprecated)] // 1.0 is superseded by 1.1 and still served: its type judges a 1.0 request
 pub(super) async fn handle_disclosure_history(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::disclosure::history::v1_0::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_DISCLOSURE_HISTORY_1_0)
+        && let Err(resp) = parse_payload::<spec::disclosure::history::v1_0::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::disclosure::history::v1_1::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     // Holder-only: omitting contextId queries across every context, which only
     // the holder may do and is the reason this sits above the boundary.
-    if let Err(e) = authorize(state, auth, uris::TASK_PERSONA_DISCLOSURE_HISTORY_1_0, None).await {
+    if let Err(e) = authorize(
+        state,
+        auth,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_DISCLOSURE_HISTORY_1_0,
+            uris::TASK_PERSONA_DISCLOSURE_HISTORY_1_1,
+        ),
+        None,
+    )
+    .await
+    {
         return reject(&doc, e);
     }
 
     let ctx = req.context_id.as_ref().map(|c| c.to_string());
     let verifier = req.verifier_did.as_ref().map(|v| v.to_string());
     let claim = req.attribute_type.as_ref().map(|t| t.to_string());
-    let since = req.since.map(|s| s.to_rfc3339());
+    let since = req
+        .since
+        .as_ref()
+        .map(|s| crate::clock::rfc3339_offset(s.system_time()));
 
     let records = match store(state)
         .disclosure_history(&vta_persona::HistoryQuery {
@@ -2427,14 +2539,37 @@ pub(super) async fn handle_correlation_analyze(
             Err(e) => return reject(&doc, e),
         }
     }
-    findings.truncate(256);
+    // Most severe first, then capped; what the cap cost is reported rather
+    // than passed off as a complete analysis (VTI-B047).
+    let truncation = vta_persona::correlation::cap_findings(&mut findings);
 
     audit_persona(state, "persona.correlation.analyze", auth, None, None, None).await;
     let findings = findings
         .iter()
         .map(|f| serde_json::to_value(f).unwrap_or_else(|_| json!({})))
         .collect::<Vec<Value>>();
-    success_response(&doc, json!({ "findings": findings }))
+    let mut body = json!({ "findings": findings });
+    if let Some(ext) = correlation_truncation_ext(&truncation) {
+        body["ext"] = ext;
+    }
+    success_response(&doc, body)
+}
+
+/// The `ext` member reporting a capped correlation analysis, or `None` when
+/// nothing was cut.
+///
+/// In `ext` because the finding objects are closed by the published schema
+/// (`additionalProperties: false`), so a per-finding flag would fail the
+/// response's own validation (VTI-B047).
+fn correlation_truncation_ext(t: &vta_persona::correlation::Truncation) -> Option<Value> {
+    (!t.is_empty()).then(|| {
+        json!({
+            "org.openvtc.truncation": {
+                "findingsOmitted": t.findings_omitted,
+                "findingsWithPlacesOmitted": t.findings_with_places_omitted,
+            }
+        })
+    })
 }
 
 pub(super) async fn handle_renderers_list(
@@ -2526,8 +2661,11 @@ pub(super) async fn handle_claim_types_list(
     // resolves from the core table exactly as it would have with no file, and
     // the operator's intended tightening is quietly not in force. A log line is
     // where that goes to be missed — this is where a person is looking.
-    let rejected = vta_persona::claim_types::rejected_extensions();
-    let file_error = vta_persona::claim_types::extension_file_error();
+    //
+    // Only to a super-admin: the report is about this deployment's operator
+    // configuration (the rejected tokens and why, and the file's failure),
+    // and `Reach::Any` admits every authenticated caller (VTI-B106). Everyone
+    // else gets the vocabulary, which is what the task is for.
     let mut body = json!({
         "registryVersion": l.registry_version,
         "entries": l.entries.iter().map(|r| {
@@ -2542,25 +2680,45 @@ pub(super) async fn handle_claim_types_list(
             "mask": l.strictness.mask.iter().map(|v| wire_name(*v)).collect::<Vec<_>>(),
         },
     });
-    if !rejected.is_empty() || file_error.is_some() {
-        let mut report = serde_json::Map::new();
-        if !rejected.is_empty() {
-            report.insert(
-                "rejected".into(),
-                json!(
-                    rejected
-                        .iter()
-                        .map(|r| json!({ "type": r.token, "reason": r.why }))
-                        .collect::<Vec<_>>()
-                ),
-            );
-        }
-        if let Some(e) = file_error {
-            report.insert("fileError".into(), json!(e));
-        }
+    if let Some(report) = claim_types_operator_report(
+        auth.is_super_admin(),
+        vta_persona::claim_types::rejected_extensions(),
+        vta_persona::claim_types::extension_file_error(),
+    ) {
         body["ext"] = json!({ "org.openvtc.claim-types": report });
     }
     success_response(&doc, body)
+}
+
+/// The `ext` report of rows this deployment declared and the agent refused,
+/// and of the extension file's own failure — `None` when there is nothing to
+/// report **or the caller is not a super-admin**. The report is about operator
+/// configuration, and `persona/claim-types/list` admits every authenticated
+/// caller (VTI-B106).
+fn claim_types_operator_report(
+    operator: bool,
+    rejected: &[vta_persona::claim_types::RejectedEntry],
+    file_error: Option<&str>,
+) -> Option<Value> {
+    if !operator || (rejected.is_empty() && file_error.is_none()) {
+        return None;
+    }
+    let mut report = serde_json::Map::new();
+    if !rejected.is_empty() {
+        report.insert(
+            "rejected".into(),
+            json!(
+                rejected
+                    .iter()
+                    .map(|r| json!({ "type": r.token, "reason": r.why }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    if let Some(e) = file_error {
+        report.insert("fileError".into(), json!(e));
+    }
+    Some(Value::Object(report))
 }
 
 // ─── Context-local surface ───────────────────────────────────────────────
@@ -2925,12 +3083,20 @@ pub(super) async fn handle_local_profile_delete(
     success_response(&doc, json!({ "profileId": id, "existed": existed }))
 }
 
+#[allow(deprecated)] // 1.0 is superseded by 1.1 and still served: its type judges a 1.0 request
 pub(super) async fn handle_local_binding_set(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::local::binding::set::v1_0::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_LOCAL_BINDING_SET_1_0)
+        && let Err(resp) = parse_payload::<spec::local::binding::set::v1_0::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::local::binding::set::v1_1::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -2940,7 +3106,11 @@ pub(super) async fn handle_local_binding_set(
     if let Err(e) = authorize(
         state,
         auth,
-        uris::TASK_PERSONA_LOCAL_BINDING_SET_1_0,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_LOCAL_BINDING_SET_1_0,
+            uris::TASK_PERSONA_LOCAL_BINDING_SET_1_1,
+        ),
         Some(&ctx),
     )
     .await
@@ -2954,7 +3124,10 @@ pub(super) async fn handle_local_binding_set(
         .as_ref()
         .and_then(|p| p.as_ref())
         .map(|p| p.to_string());
-    let until = req.until.map(|u| u.to_rfc3339());
+    let until = req
+        .until
+        .as_ref()
+        .map(|u| crate::clock::rfc3339_offset(u.system_time()));
     let s = store(state);
     if let Some(refused) = refuse_binding(
         &doc,
@@ -3020,12 +3193,20 @@ pub(super) async fn handle_local_binding_set(
 
 // ─── Disclosure: preview, then present ───────────────────────────────────
 
+#[allow(deprecated)] // 1.0 is superseded by 1.1 and still served: its type judges a 1.0 request
 pub(super) async fn handle_disclosure_preview(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::disclosure::preview::v1_0::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_DISCLOSURE_PREVIEW_1_0)
+        && let Err(resp) = parse_payload::<spec::disclosure::preview::v1_0::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::disclosure::preview::v1_1::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -3033,7 +3214,11 @@ pub(super) async fn handle_disclosure_preview(
     if let Err(e) = authorize(
         state,
         auth,
-        uris::TASK_PERSONA_DISCLOSURE_PREVIEW_1_0,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_DISCLOSURE_PREVIEW_1_0,
+            uris::TASK_PERSONA_DISCLOSURE_PREVIEW_1_1,
+        ),
         Some(&ctx),
     )
     .await
@@ -3129,7 +3314,13 @@ pub(super) async fn handle_disclosure_present(
     // consume below re-reads under the store's own lock.
     match store(state).peek_preview(&preview_id).await {
         Ok(Some(preview)) => {
-            if PersonaStore::requires_step_up(&preview) && preview.approved_at.is_none() {
+            // The current release, not only the one frozen at preview time:
+            // a claim raised to `stepUp` since then is gated (VTI-B049).
+            let gated = match store(state).requires_step_up_now(&preview).await {
+                Ok(g) => g,
+                Err(e) => return reject(&doc, e),
+            };
+            if gated && preview.approved_at.is_none() {
                 let claim_types: Vec<String> =
                     preview.claims.iter().map(|c| c.r#type.clone()).collect();
                 return match super::step_up::initiate_disclosure_step_up(
@@ -3287,7 +3478,7 @@ pub(super) async fn handle_world_put(
             "worldId": world_id,
             "version": written.version,
             "wasCreated": written.created,
-            "updatedAt": chrono::Utc::now().to_rfc3339(),
+            "updatedAt": vta_sdk::tt_time::now_rfc3339_offset(),
         }),
     )
 }
@@ -3461,17 +3652,36 @@ async fn held_lists(
         .collect())
 }
 
+#[allow(deprecated)] // 1.2 is superseded by 1.3 and still served: its type judges a 1.2 request
 pub(super) async fn handle_contact_put(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::contact::put::v1_2::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_CONTACT_PUT_1_2)
+        && let Err(resp) = parse_payload::<spec::contact::put::v1_2::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::contact::put::v1_3::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let ctx = req.context_id.to_string();
-    if let Err(e) = authorize(state, auth, uris::TASK_PERSONA_CONTACT_PUT_1_2, Some(&ctx)).await {
+    if let Err(e) = authorize(
+        state,
+        auth,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_CONTACT_PUT_1_2,
+            uris::TASK_PERSONA_CONTACT_PUT_1_3,
+        ),
+        Some(&ctx),
+    )
+    .await
+    {
         return reject(&doc, e);
     }
     let change = annotation_change(&doc.payload);
@@ -3720,7 +3930,7 @@ pub(super) async fn handle_contact_list(
     let since = p
         .get("changedSince")
         .and_then(Value::as_str)
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+        .and_then(crate::clock::parse);
     let starred = p.get("starred").and_then(Value::as_bool);
     let list_id = p.get("listId").and_then(Value::as_str);
     let vtc = p.get("directoryVtcDid").and_then(Value::as_str);
@@ -3776,7 +3986,7 @@ pub(super) async fn handle_contact_list(
             since.is_none_or(|t| {
                 c.received_at
                     .as_deref()
-                    .and_then(|r| chrono::DateTime::parse_from_rfc3339(r).ok())
+                    .and_then(crate::clock::parse)
                     .is_none_or(|r| r > t)
             }) && starred.is_none_or(|st| a.starred == st)
                 && list_id.is_none_or(|l| a.lists.iter().any(|x| x == l))
@@ -3795,7 +4005,7 @@ pub(super) async fn handle_contact_list(
                 "knownByPersona": c.known_by_persona,
                 "rev": c.rev,
                 "claimCount": c.document.claims.len(),
-                "receivedAt": c.received_at.clone().unwrap_or_else(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                "receivedAt": c.received_at.clone().unwrap_or_else(vta_sdk::tt_time::now_rfc3339_secs),
                 "hasUnreviewedChange": c.has_unreviewed_change,
             });
             if !c.subject_did.is_empty() {
@@ -4065,6 +4275,41 @@ pub(super) async fn handle_contact_lists_delete(
 mod tests {
     use super::*;
     use vti_common::acl::Role;
+
+    /// VTI-B047: a capped correlation analysis says so in `ext`, under a
+    /// reverse-DNS namespace the schema's `Ext` accepts; a complete one adds
+    /// nothing.
+    #[test]
+    fn a_capped_correlation_analysis_reports_its_truncation() {
+        use vta_persona::correlation::Truncation;
+        assert!(correlation_truncation_ext(&Truncation::default()).is_none());
+        let ext = correlation_truncation_ext(&Truncation {
+            findings_omitted: 4,
+            findings_with_places_omitted: 1,
+        })
+        .expect("ext");
+        assert_eq!(ext["org.openvtc.truncation"]["findingsOmitted"], 4);
+        assert_eq!(
+            ext["org.openvtc.truncation"]["findingsWithPlacesOmitted"],
+            1
+        );
+    }
+
+    /// VTI-B106: the operator-configuration report — refused tokens, and the
+    /// extension file's failure — goes to a super-admin only.
+    #[test]
+    fn the_claim_type_operator_report_is_for_super_admins_only() {
+        let rejected = [vta_persona::claim_types::RejectedEntry {
+            token: "internal.payroll-id".into(),
+            why: "loosens a core axis".into(),
+        }];
+        let file_error = Some("the file VTA_CLAIM_TYPE_EXTENSIONS names: denied");
+        assert!(claim_types_operator_report(false, &rejected, file_error).is_none());
+        let report = claim_types_operator_report(true, &rejected, file_error).expect("report");
+        assert_eq!(report["rejected"][0]["type"], "internal.payroll-id");
+        assert!(report["fileError"].is_string());
+        assert!(claim_types_operator_report(true, &[], None).is_none());
+    }
 
     fn claims(role: Role, contexts: &[&str]) -> AuthClaims {
         AuthClaims {

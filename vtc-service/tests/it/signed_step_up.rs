@@ -18,12 +18,14 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
 use uuid::Uuid;
-use vti_common::auth::passkey::build_webauthn;
-use vti_common::auth::passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
+use vtc_service::clock;
+use vti_passkey::build_webauthn;
+use vti_passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
+use vti_passkey::webauthn::{PublicKeyCredential, RequestChallengeResponse};
 use vti_rooms_dtg::test_support::Party;
-use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
 use vtc_service::acl::{VtcAclEntry, VtcRole, get_acl_entry, store_acl_entry};
 use vtc_service::test_support::{TEST_VTC_DID, TestVtc};
@@ -89,6 +91,7 @@ fn row(did: &str, role: VtcRole) -> VtcAclEntry {
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     }
 }
@@ -99,13 +102,18 @@ async fn enrol_passkey(fix: &mut Fixture, did: &str) {
     let (ccr, reg_state) = vtc_service::webauthn::start_passkey_registration(
         &webauthn,
         user_uuid,
-        &vti_common::auth::passkey::AuthenticatorName::for_did(did),
+        &vti_passkey::AuthenticatorName::for_did(did),
         None,
+        vti_passkey::AttestationConveyance::None,
     )
     .unwrap();
     let (cred, _) = fix.authenticator.register(&ccr, RP_ORIGIN);
-    let passkey =
-        vtc_service::webauthn::finish_passkey_registration(&webauthn, &cred, &reg_state).unwrap();
+    let passkey = vtc_service::webauthn::finish_passkey_registration(
+        &webauthn,
+        &cred,
+        vti_webauthn::rp::ceremony::MemoryStore::taken(&reg_state),
+    )
+    .unwrap();
     let cred_hex = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
     let ks = &fix.vtc.state.passkey_ks;
     store_passkey_user(
@@ -176,17 +184,17 @@ fn step_up_request(refusal: &Value) -> Value {
     req
 }
 
-/// The WebAuthn options as webauthn-rs's `{publicKey: …}` wrapper, which the
+/// The WebAuthn options as the relying party's `{publicKey: …}` wrapper, which the
 /// soft authenticator reads — the re-wrap a browser client does.
 fn options(request: &Value) -> RequestChallengeResponse {
     let mut inner = request["webauthn"].clone();
-    // Members the published component leaves optional and webauthn-rs's
+    // Members the published component leaves optional and the relying party's
     // struct does not.
     inner["timeout"] = inner.get("timeout").cloned().unwrap_or(json!(60000));
     serde_json::from_value(json!({ "publicKey": inner })).expect("options re-wrap")
 }
 
-/// The published `AssertionResponse` for a webauthn-rs credential.
+/// The published `AssertionResponse` for a relying-party credential.
 fn assertion(cred: &PublicKeyCredential) -> Value {
     let v = serde_json::to_value(cred).unwrap();
     let mut response = json!({
@@ -970,9 +978,8 @@ async fn a_signing_key_is_enrolled_by_the_identitys_bound_gesture() {
     assert_eq!(enrolled["scope"], "console");
     assert_eq!(enrolled["active"], true);
     // Always an expiry, and never more than 30 days out (item 6).
-    let expires: chrono::DateTime<chrono::Utc> =
-        serde_json::from_value(enrolled["expiresAt"].clone()).unwrap();
-    assert!(expires <= chrono::Utc::now() + chrono::Duration::days(30));
+    let expires = affinidi_time::parse_rfc3339(enrolled["expiresAt"].as_str().unwrap()).unwrap();
+    assert!(expires <= SystemTime::now() + clock::days(30));
 
     // The key now signs as the admin, and lists the admin's keys.
     let (status, listed) = post(&fix, &signed(&key, ACL_LIST, json!({})).await).await;
@@ -992,7 +999,7 @@ async fn a_requested_lifetime_is_capped() {
     let admin = admin_with_passkey(&mut fix).await;
     let key = Party::new();
     let mut body = enrolment(&key, &admin.did, "Laptop");
-    body["expiresAt"] = json!((chrono::Utc::now() + chrono::Duration::days(365)).to_rfc3339());
+    body["expiresAt"] = json!(clock::rfc3339_offset(SystemTime::now() + clock::days(365)));
     let doc = signed(&key, ENROLL, body).await;
     let (_, refusal) = post(&fix, &doc).await;
     let request = step_up_request(&refusal);
@@ -1002,12 +1009,9 @@ async fn a_requested_lifetime_is_capped() {
     approve_unsigned(&fix, &request, &cred).await;
     let (status, reply) = post(&fix, &doc).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    let expires: chrono::DateTime<chrono::Utc> =
-        serde_json::from_value(reply["signingKey"]["expiresAt"].clone()).unwrap();
-    assert!(
-        expires <= chrono::Utc::now() + chrono::Duration::days(30),
-        "{reply}"
-    );
+    let expires =
+        affinidi_time::parse_rfc3339(reply["signingKey"]["expiresAt"].as_str().unwrap()).unwrap();
+    assert!(expires <= SystemTime::now() + clock::days(30), "{reply}");
 }
 
 /// The first answer is the same whoever the identity is (item 5, *not an
@@ -1308,7 +1312,7 @@ async fn at_the_cap_an_enrolment_can_replace_a_listed_key() {
     let replaced = get_delegation(ks, &old).await.unwrap().unwrap();
     assert!(replaced.revoked_at.is_some(), "the replaced key is revoked");
     assert_eq!(
-        active_count(ks, &admin.did, chrono::Utc::now())
+        active_count(ks, &admin.did, SystemTime::now())
             .await
             .unwrap(),
         MAX_ACTIVE_PER_IDENTITY

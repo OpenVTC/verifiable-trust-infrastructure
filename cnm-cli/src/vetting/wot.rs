@@ -29,7 +29,7 @@ use std::fmt;
 use pgp::composed::{CleartextSignedMessage, PublicOrSecret, SignedPublicKey, SignedPublicSubKey};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::{Signature, SignatureType};
-use pgp::types::{KeyDetails, Tag};
+use pgp::types::{ExpirationDuration, KeyDetails, Tag};
 
 /// Clock skew tolerated for a signature's creation time.
 pub const CLOCK_SKEW_SECS: u64 = 300;
@@ -44,8 +44,8 @@ pub const SHA1_CERTIFICATION_CUTOFF: u64 = 1_547_856_000;
 /// The line prefix a link statement carries.
 pub const LINK_PREFIX: &str = "openvtc-link:";
 
-/// Longest DID a link may name.
-const MAX_DID_CHARS: usize = 2048;
+/// Longest DID a link may name: the convention's 8,192 (trust-tasks-tf #1648).
+const MAX_DID_CHARS: usize = vta_sdk::identifier::MAX_DID_LEN;
 
 /// Why the keyring or the roots could not be used at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -929,10 +929,8 @@ fn evaluate_key(
         Some(KeyProblem::Revoked)
     } else if newest_self
         .and_then(Signature::key_expiration_time)
-        .is_some_and(|d| {
-            d.as_secs() > 0
-                && u64::from(primary.created_at().as_secs()) + u64::from(d.as_secs()) <= now
-        })
+        .and_then(ExpirationDuration::as_secs)
+        .is_some_and(|secs| u64::from(primary.created_at().as_secs()) + u64::from(secs) <= now)
     {
         Some(KeyProblem::Expired)
     } else {
@@ -962,10 +960,12 @@ fn signing_subkey_bound(key: &SignedPublicKey, subkey: &SignedPublicSubKey, now:
                 back.verify_primary_key_binding(&subkey.key, primary)
                     .is_ok()
             })
-            && sig.key_expiration_time().is_none_or(|d| {
-                d.as_secs() == 0
-                    || u64::from(subkey.key.created_at().as_secs()) + u64::from(d.as_secs()) > now
-            })
+            && sig
+                .key_expiration_time()
+                .and_then(ExpirationDuration::as_secs)
+                .is_none_or(|secs| {
+                    u64::from(subkey.key.created_at().as_secs()) + u64::from(secs) > now
+                })
     })
 }
 
@@ -1012,7 +1012,8 @@ fn is_live(sig: &Signature, now: u64) -> bool {
         return false;
     }
     sig.signature_expiration_time()
-        .is_none_or(|d| d.as_secs() == 0 || created + u64::from(d.as_secs()) > now)
+        .and_then(ExpirationDuration::as_secs)
+        .is_none_or(|secs| created + u64::from(secs) > now)
 }
 
 fn looks_like_did(did: &str) -> bool {

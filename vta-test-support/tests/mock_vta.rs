@@ -629,6 +629,114 @@ async fn a_stale_caller_still_conflicts() {
     mock.shutdown().await;
 }
 
+/// VTI-B078: a publish lands but the marker write after it is lost, so the
+/// local marker still names the version a stale caller is pinned to, and the
+/// marker rule alone would excuse it. The host's own head (`did/info`) shows
+/// the caller is behind: it is refused, and the marker is healed.
+#[tokio::test]
+async fn a_publish_whose_marker_write_was_lost_still_refuses_a_stale_caller() {
+    use vta_sdk::client::CreateDidWebvhRequest;
+    use vta_sdk::protocols::did_management::create::WebvhPathMode;
+    use vta_sdk::protocols::did_management::update::UpdateDidWebvhBody;
+
+    let mock = MockVta::start_with_webvh_host().await;
+    let client = signing_client(&mock, 0x11, "admin", vec![]).await;
+
+    let create = client
+        .create_did_webvh(CreateDidWebvhRequest {
+            context_id: "ctx1".into(),
+            server_id: Some(MockVta::WEBVH_SERVER_ID.into()),
+            url: None,
+            path: None,
+            path_mode: Some(WebvhPathMode::AutoAssign),
+            domain: None,
+            label: None,
+            portable: false,
+            add_mediator_service: false,
+            add_tsp_service: false,
+            additional_services: None,
+            pre_rotation_count: 0,
+            did_document: None,
+            did_log: None,
+            set_primary: false,
+            signing_key_id: None,
+            ka_key_id: None,
+            template: None,
+            template_context: None,
+            template_vars: Default::default(),
+        })
+        .await
+        .expect("create server-managed DID against the stub host");
+    let did = create.did;
+
+    let confirmed = |did: &str| {
+        let did = did.to_string();
+        let ks = mock.ctx.webvh_ks.clone();
+        async move {
+            vta_service::webvh_store::get_published_version(&ks, &did)
+                .await
+                .unwrap()
+        }
+    };
+    let update = |label: &str, expected: Option<String>| {
+        let did = did.clone();
+        let client = &client;
+        let body = UpdateDidWebvhBody {
+            document: Some(serde_json::json!({
+                "@context": ["https://www.w3.org/ns/did/v1"],
+                "id": did,
+                "verificationMethod": [{
+                    "id": format!("{did}#key-0"),
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": "z6MkExternalPubForTest",
+                }],
+            })),
+            label: Some(label.into()),
+            expected_version_id: expected,
+            ..Default::default()
+        };
+        async move { client.update_did_webvh_by_did(&did, body).await }
+    };
+
+    update("u1", None).await.expect("first update succeeds");
+    let stale = confirmed(&did).await.expect("a landed update confirms");
+
+    // Somebody else updates the DID; both the host and the local head move on,
+    // so `stale` is now genuinely behind rather than merely unpublished.
+    update("u2-by-someone-else", None)
+        .await
+        .expect("second update succeeds");
+    assert_ne!(
+        confirmed(&did).await.as_deref(),
+        Some(stale.as_str()),
+        "the host really did move past the version our caller is pinned to"
+    );
+
+    let landed = confirmed(&did).await.expect("the second update confirmed");
+
+    // The marker write after that publish is lost: the marker still names the
+    // version the caller is pinned to, though the host serves `landed`.
+    vta_service::webvh_store::set_published_version(&mock.ctx.webvh_ks, &did, &stale)
+        .await
+        .unwrap();
+
+    let err = update("u3-stale", Some(stale.clone()))
+        .await
+        .expect_err("the host serves a later version, so the caller is stale (VTI-B078)");
+    assert!(
+        format!("{err:?}").contains(&stale),
+        "the refusal names the stale version the caller sent: {err:?}"
+    );
+    assert_eq!(
+        confirmed(&did).await.as_deref(),
+        Some(landed.as_str()),
+        "the lost marker is healed from the host's head"
+    );
+
+    mock.shutdown().await;
+}
+
 /// Backward-recovery: a DID whose signing-key handle was superseded out of the
 /// active prefix (the state a pre-#730 failed-publish loop left) still updates,
 /// because the resolver re-derives the committed key from the seed.
@@ -825,7 +933,11 @@ async fn webvh_family_response_shapes_inner() {
     assert!(
         names.names.iter().any(|n| n.name == "coverage-agent"
             && n.enabled
-            && n.created_at.map(|t| t.timestamp()) == Some(1_767_225_600)),
+            && n.created_at
+                .as_ref()
+                .and_then(|t| t.system_time().duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                == Some(1_767_225_600)),
         "the host's RFC 3339 createdAt is relayed as RFC 3339: {names:?}"
     );
     client
@@ -865,12 +977,18 @@ async fn webvh_family_response_shapes_inner() {
     }
     let challenge = client
         .dispatch_trust_task(
-            vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1,
+            vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2,
             serde_json::json!({ "did": did, "label": "coverage-key" }),
             30,
         )
         .await
-        .expect("passkey-vms/enroll-challenge");
+        .expect("passkey-vms/enroll-challenge/0.2");
+    // 0.2 states the VTA's conveyance: `[webauthn.attestation] passkey_vm`,
+    // `direct` by default.
+    assert_eq!(
+        challenge["attestation"], "direct",
+        "the 0.2 challenge carries the default conveyance: {challenge}"
+    );
 
     // `enroll-submit` runs full WebAuthn verification, so the attestation has
     // to be real — `SoftAuthenticator` is an authenticator in software rather
@@ -901,6 +1019,66 @@ async fn webvh_family_response_shapes_inner() {
         )
         .await
         .expect("passkey-vms/enroll-submit");
+
+    // An older wallet on enroll-challenge 0.1 still enrols: its response has
+    // no member for the conveyance (0.1's schema is closed), so none is sent,
+    // and the attestation it chooses — the soft authenticator's is `none` — is
+    // verified and accepted whatever the VTA would have asked for.
+    let old_challenge = client
+        .dispatch_trust_task(
+            vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1,
+            serde_json::json!({ "did": did, "label": "older-wallet-key" }),
+            30,
+        )
+        .await
+        .expect("passkey-vms/enroll-challenge/0.1");
+    assert!(
+        old_challenge.get("attestation").is_none(),
+        "a 0.1 response carries no conveyance: {old_challenge}"
+    );
+    let old_registration = vta_test_support::SoftAuthenticator::new(0x61).register(
+        "vta.test",
+        "https://vta.test",
+        old_challenge["challenge"].as_str().expect("a challenge"),
+    );
+    client
+        .dispatch_trust_task(
+            vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_SUBMIT_0_2,
+            serde_json::json!({
+                "did": did,
+                "ceremonyId": old_challenge["ceremonyId"].as_str().expect("a ceremony id"),
+                "credentialId": old_registration.credential_id,
+                "publicKeyMultibase": old_registration.public_key_multibase,
+                "coseAlgorithm": old_registration.cose_algorithm,
+                "attestationObject": old_registration.attestation_object,
+                "clientDataJSON": old_registration.client_data_json,
+                "authenticatorData": old_registration.authenticator_data,
+            }),
+            30,
+        )
+        .await
+        .expect("an older wallet's enrolment is accepted");
+
+    // An operator who sets the conveyance to `none` gets `none` stated.
+    {
+        let mut cfg = mock.ctx.config.write().await;
+        // Read as the TOML value an operator writes, not built from a type
+        // this crate does not depend on.
+        cfg.webauthn.attestation.passkey_vm =
+            serde_json::from_value(serde_json::json!("none")).expect("a conveyance");
+    }
+    let quiet = client
+        .dispatch_trust_task(
+            vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2,
+            serde_json::json!({ "did": did }),
+            30,
+        )
+        .await
+        .expect("passkey-vms/enroll-challenge/0.2 with conveyance none");
+    assert_eq!(
+        quiet["attestation"], "none",
+        "the configured conveyance is stated: {quiet}"
+    );
 
     // And now `revoke` has something to remove. It refuses a fragment the
     // document does not carry (`fragmentNotFound`), so this is only reachable
@@ -1151,7 +1329,7 @@ async fn consent_family_response_shapes() {
 /// Used only by [`services_write_paths_against_a_hosted_vta_did`], and only
 /// after it repoints `vta_did`. That test hands the agent a `did:webvh` at
 /// runtime, and the agent's *response-signing* identity does not follow:
-/// `signing_vm_id` is fixed at boot (`server.rs` computes `{vta_did}#key-0`
+/// its live own key ids (`AppState::own_keys`) are set at boot (`server.rs` computes `{vta_did}#key-0`
 /// there, and `config_registry_round_trips_and_identity_stays_read_only`
 /// records that identity is read-only through config, so no live VTA reaches
 /// this state). The mock therefore answers signed as its `did:key` while
@@ -1621,18 +1799,17 @@ async fn a_context_delete_is_refused_when_an_outside_context_acts_as_one_of_its_
         })
         .await
         .expect("create a sibling context");
-    // Through `contexts/update`, the super-admin's unchecked write:
-    // `update-did/1.2` refuses a DID the context does not hold, but a record
-    // written before it, or by that path, can still point here — and that is
-    // the state this blocker exists for.
-    client
-        .update_context(
-            "other",
-            vta_sdk::client::UpdateContextRequest {
-                did: Some(did.clone()),
-                ..Default::default()
-            },
-        )
+    // Written straight to the store: `contexts/update` and `update-did/1.2`
+    // both refuse a DID the context does not hold, but a record written
+    // before those checks (or by the offline `vta contexts update --did`) can
+    // still point here — and that is the state this blocker exists for.
+    let ks = &mock.ctx.contexts_ks;
+    let mut other = vta_service::contexts::get_context(ks, "other")
+        .await
+        .expect("read the sibling context")
+        .expect("the sibling context exists");
+    other.did = Some(did.clone());
+    vta_service::contexts::store_context(ks, &other)
         .await
         .expect("point it at ctx1's DID");
 
@@ -1886,15 +2063,16 @@ async fn versioned_memory_round_trips_through_the_client() {
 ///
 /// - `server/info/0.2` asked anonymously (no proof, no issuer), as setup does
 ///   before the VTA's DID exists, still verified against the host's key;
-/// - `account/register/0.1` with an invite, sent over HTTPS only;
+/// - `account/register/0.2` with an invite, sent over HTTPS only, and `0.1`
+///   at a host that answers 0.2 `unsupportedType`;
 /// - a wrong invite refused as `admissionRefused` → 403;
 /// - `account/renew/0.1` and `account/status/0.1` read into one account record.
 #[tokio::test]
 async fn self_registration_round_trips_against_stub_host() {
     use vta_service::webvh_host::{AccountAdmission, AccountReferral, WebvhHostClient};
     use vta_test_support::{
-        STUB_INVITE_CLAIM_CODE, STUB_INVITE_TOKEN, STUB_SELF_REGISTRATION_PREFIX,
-        STUB_WEBVH_SERVER_DID,
+        STUB_INVITE_CLAIM_CODE, STUB_INVITE_TOKEN, STUB_INVITE_TOKEN_PRE_0_2,
+        STUB_SELF_REGISTRATION_PREFIX, STUB_WEBVH_SERVER_DID,
     };
 
     let mock = MockVta::start_with_webvh_host().await;
@@ -1935,6 +2113,18 @@ async fn self_registration_round_trips_against_stub_host() {
         .expect("account/register with a valid invite");
     assert_eq!(slot.mnemonic, path);
     assert_eq!(account.role.to_string(), "owner");
+
+    // A host without 0.2 refuses it `unsupportedType`; the same request is
+    // asked once at 0.1, which it admits.
+    let pre_0_2 = AccountAdmission::Invite {
+        token: STUB_INVITE_TOKEN_PRE_0_2.into(),
+        claim_code: STUB_INVITE_CLAIM_CODE.into(),
+    };
+    let (slot, _) = client
+        .register_account("webvh-host.test", &path, "{}\n", &pre_0_2, None)
+        .await
+        .expect("account/register falls back to 0.1");
+    assert_eq!(slot.mnemonic, path);
 
     // A token the schema refuses (under 16 characters) never leaves this VTA.
     let malformed = AccountAdmission::Invite {

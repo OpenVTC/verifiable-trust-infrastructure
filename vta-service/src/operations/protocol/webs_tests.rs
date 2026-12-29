@@ -32,6 +32,9 @@ const REST_URL: &str = "https://vta.example/";
 #[derive(Default)]
 struct RecordingHost {
     published: Mutex<Vec<String>>,
+    /// A config file to make unwritable at the next publication: the write
+    /// that follows it fails, whatever was checked before.
+    break_config: Mutex<Option<std::path::PathBuf>>,
 }
 
 impl WebsHost for RecordingHost {
@@ -46,6 +49,10 @@ impl WebsHost for RecordingHost {
         domain: Option<&str>,
     ) -> Result<RequestUriResponse, AppError> {
         self.published.lock().unwrap().push(keri_cesr.to_string());
+        if let Some(path) = self.break_config.lock().unwrap().take() {
+            std::fs::rename(&path, path.with_extension("kept")).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
         let label = domain.unwrap_or("hosting.example").replace(':', "%3A");
         Ok(RequestUriResponse {
             did_url: format!(
@@ -72,7 +79,7 @@ struct Env {
     ts: TestStore,
     did: String,
     config: Arc<RwLock<AppConfig>>,
-    seed: PlaintextSeedStore,
+    engine: crate::keys::engine::KeyEngine,
     resolver: DIDCacheClient,
     bridge: Arc<DIDCommBridge>,
     telemetry: SharedTelemetrySink,
@@ -125,7 +132,6 @@ impl Env {
         let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
             .await
             .expect("resolver");
-        let seed = PlaintextSeedStore::new(&ts.data_dir);
         let host = RecordingHost::default();
 
         let mut params = CreateDidWebsParams::new("acme", "host-1");
@@ -149,9 +155,12 @@ impl Env {
                 webs_ks: &ts.webs_ks,
                 acl_ks: Some(&ts.acl_ks),
                 audit: &ts.audit,
-                seed_store: &seed,
+                key_engine: &crate::keys::engine::KeyEngine::new(Arc::new(
+                    PlaintextSeedStore::new(&ts.data_dir),
+                )),
                 config: &cfg,
                 did_resolver: &resolver,
+                identity_secrets: None,
                 did_templates_ks: None,
             },
             &super_admin_claims(),
@@ -189,7 +198,9 @@ impl Env {
         Self {
             did: created.did,
             config: Arc::new(RwLock::new(cfg)),
-            seed,
+            engine: crate::keys::engine::KeyEngine::new(Arc::new(PlaintextSeedStore::new(
+                &ts.data_dir,
+            ))),
             resolver,
             bridge: Arc::new(DIDCommBridge::placeholder()),
             telemetry,
@@ -209,13 +220,14 @@ impl Env {
             imported_ks: &self.ts.imported_ks,
             contexts_ks: &self.ts.contexts_ks,
             webvh_ks: &self.ts.webvh_ks,
+            plans_ks: &self.ts.dids_plans_ks,
             webs_ks: &self.ts.webs_ks,
             webs_host: Some(&self.host),
             audit: &self.ts.audit,
             snapshot_ks: &self.ts.snapshot_ks,
             service_state_ks: &self.ts.service_state_ks,
             drains_ks: &self.ts.drains_ks,
-            seed_store: &self.seed,
+            key_engine: &self.engine,
             did_resolver: &self.resolver,
             didcomm_bridge: &self.bridge,
             telemetry: &self.telemetry,
@@ -605,4 +617,236 @@ async fn services_list_reports_the_designated_services() {
     assert_eq!(by_kind("rest")["enabled"], json!(true));
     assert_eq!(by_kind("rest")["url"], json!(REST_URL));
     assert_eq!(by_kind("tsp")["enabled"], json!(false));
+}
+
+impl Env {
+    async fn path(&self) -> std::path::PathBuf {
+        self.config.read().await.config_path.clone()
+    }
+
+    /// The config file fails the write that follows the next publication.
+    async fn break_config_on_publish(&self) {
+        *self.host.break_config.lock().unwrap() = Some(self.path().await);
+    }
+
+    async fn mend_config(&self) {
+        let path = self.path().await;
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(path.with_extension("kept"), &path).unwrap();
+    }
+
+    /// What the running config and the file each say of WebAuthn and the
+    /// mediator, which must be the same.
+    async fn in_force(&self) -> (bool, Option<String>) {
+        let of = |c: &AppConfig| {
+            (
+                c.services.webauthn,
+                c.messaging.as_ref().map(|m| m.mediator_did.clone()),
+            )
+        };
+        let live = of(&*self.config.read().await);
+        let file = std::fs::read_to_string(self.path().await).unwrap();
+        assert_eq!(live, of(&toml::from_str(&file).unwrap()));
+        live
+    }
+
+    async fn enable_webauthn(&self) -> Result<(), String> {
+        use super::enable_webauthn::{EnableWebauthnParams, enable_webauthn};
+        let params = EnableWebauthnParams {
+            url: "https://vta.example/auth/portal".into(),
+        };
+        enable_webauthn(
+            &self.deps(),
+            &super_admin_claims(),
+            params,
+            OpContext::Direct,
+            "test",
+        )
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
+    }
+
+    async fn disable_webauthn(&self) -> Result<(), String> {
+        use super::disable_webauthn::{DisableWebauthnParams, disable_webauthn};
+        disable_webauthn(
+            &self.deps(),
+            &super_admin_claims(),
+            DisableWebauthnParams::default(),
+            OpContext::Direct,
+            "test",
+        )
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
+    }
+
+    #[cfg(feature = "didcomm")]
+    async fn enable_didcomm(&self, mediator: &str) -> Result<(), String> {
+        use super::enable_didcomm::{EnableDidcommParams, enable_didcomm};
+        enable_didcomm(
+            &self.deps(),
+            &crate::messaging::handshake::AlwaysOkProver,
+            &super_admin_claims(),
+            EnableDidcommParams {
+                mediator_did: mediator.into(),
+                setup_acl: false,
+                force: false,
+                handshake_timeout: Duration::from_secs(1),
+            },
+            OpContext::Direct,
+            "test",
+        )
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
+    }
+
+    #[cfg(feature = "didcomm")]
+    async fn update_didcomm(&self, mediator: &str) -> Result<(), String> {
+        use super::disable_didcomm::DisableTransport;
+        use super::update_didcomm::{MigrateAuditKind, UpdateDidcommParams, update_didcomm};
+        update_didcomm(
+            &self.deps(),
+            &crate::messaging::handshake::AlwaysOkProver,
+            &super_admin_claims(),
+            UpdateDidcommParams {
+                new_mediator_did: mediator.into(),
+                drain_ttl: Duration::from_secs(3600),
+                setup_acl: false,
+                force: false,
+                handshake_timeout: Duration::from_secs(1),
+                audit_kind: MigrateAuditKind::Forward,
+                transport: DisableTransport::Rest,
+            },
+            OpContext::Direct,
+            "test",
+        )
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[track_caller]
+fn refused(out: Result<(), String>, told: &str) {
+    let err = out.expect_err("refused");
+    assert!(err.contains(told), "{err}");
+    assert!(!err.contains("toml"), "the path stays in the log: {err}");
+}
+
+/// A service whose setting lives in the config file is not touched when that
+/// file cannot be written: nothing is published and the running config stays.
+#[tokio::test]
+async fn an_unwritable_config_file_refuses_before_anything_is_published() {
+    use crate::operations::config::CONFIG_FILE_REFUSED;
+    let env = Env::new(true, true).await;
+    let good = env.path().await;
+    let bad = good.with_file_name("no-such-dir").join("vta.toml");
+
+    let before = env.host.publications();
+    env.config.write().await.config_path = bad.clone();
+    refused(env.enable_webauthn().await, CONFIG_FILE_REFUSED);
+    #[cfg(feature = "didcomm")]
+    refused(
+        env.update_didcomm(OTHER_MEDIATOR).await,
+        CONFIG_FILE_REFUSED,
+    );
+    assert_eq!(env.host.publications(), before);
+    env.config.write().await.config_path = good.clone();
+    assert_eq!(env.in_force().await, (false, Some(MEDIATOR.into())));
+
+    env.enable_webauthn().await.expect("enabled");
+    let before = env.host.publications();
+    env.config.write().await.config_path = bad.clone();
+    refused(env.disable_webauthn().await, CONFIG_FILE_REFUSED);
+    assert_eq!(env.host.publications(), before);
+    env.config.write().await.config_path = good;
+    assert!(env.in_force().await.0);
+
+    #[cfg(feature = "didcomm")]
+    {
+        let env = Env::new(false, true).await;
+        let before = env.host.publications();
+        env.config.write().await.config_path = bad;
+        refused(env.enable_didcomm(MEDIATOR).await, CONFIG_FILE_REFUSED);
+        assert_eq!(env.host.publications(), before);
+        assert!(!env.config.read().await.services.didcomm);
+    }
+}
+
+/// The write that fails only after the document is published leaves the running
+/// config and the file as they were, and the operator can finish or undo it.
+#[tokio::test]
+async fn a_webauthn_change_that_stops_after_publishing_can_be_completed() {
+    use crate::operations::config::CONFIG_FILE_REFUSED_AFTER_PUBLISH as TOLD;
+    let env = Env::new(true, true).await;
+
+    env.break_config_on_publish().await;
+    refused(env.enable_webauthn().await, TOLD);
+    env.mend_config().await;
+    assert!(!env.in_force().await.0);
+    env.enable_webauthn()
+        .await
+        .expect("enabling again completes it");
+    assert!(env.in_force().await.0);
+
+    env.break_config_on_publish().await;
+    refused(env.disable_webauthn().await, TOLD);
+    env.mend_config().await;
+    assert!(env.in_force().await.0);
+    env.enable_webauthn().await.expect("back to one state");
+    env.disable_webauthn().await.expect("disabled");
+    assert!(!env.in_force().await.0);
+    assert_eq!(env.published_services(), didcomm_rest());
+}
+
+#[cfg(feature = "didcomm")]
+#[tokio::test]
+async fn a_mediator_change_that_stops_after_publishing_can_be_completed() {
+    use super::runtime_state::{is_didcomm_enabled, set_didcomm_enabled};
+    use crate::operations::config::CONFIG_FILE_REFUSED_AFTER_PUBLISH as TOLD;
+
+    // Enable: DIDComm stays off, also for the next boot, until it is repeated.
+    let env = Env::new(false, true).await;
+    set_didcomm_enabled(&env.ts.service_state_ks, false)
+        .await
+        .unwrap();
+    env.break_config_on_publish().await;
+    refused(env.enable_didcomm(OTHER_MEDIATOR).await, TOLD);
+    env.mend_config().await;
+    assert_eq!(env.in_force().await.1, Some(MEDIATOR.into()));
+    assert!(!env.config.read().await.services.didcomm);
+    assert!(!is_didcomm_enabled(&env.ts.service_state_ks).await.unwrap());
+    env.enable_didcomm(OTHER_MEDIATOR).await.expect("enabled");
+    assert_eq!(env.in_force().await.1, Some(OTHER_MEDIATOR.into()));
+    assert!(is_didcomm_enabled(&env.ts.service_state_ks).await.unwrap());
+
+    // Update: this VTA stays on the prior mediator, and a rollback names it in
+    // the document again.
+    env.break_config_on_publish().await;
+    refused(env.update_didcomm(MEDIATOR).await, TOLD);
+    env.mend_config().await;
+    assert_eq!(env.in_force().await.1, Some(OTHER_MEDIATOR.into()));
+    assert_eq!(
+        env.registry.active_listener_id().await.as_deref(),
+        Some(OTHER_MEDIATOR)
+    );
+    super::rollback_didcomm::rollback_didcomm(
+        &env.deps(),
+        &crate::messaging::handshake::AlwaysOkProver,
+        &super_admin_claims(),
+        super::rollback_didcomm::RollbackDidcommParams {
+            drain_ttl: Duration::from_secs(3600),
+            transport: super::disable_didcomm::DisableTransport::Rest,
+        },
+        "test",
+    )
+    .await
+    .expect("rolled back");
+    assert_eq!(env.in_force().await.1, Some(OTHER_MEDIATOR.into()));
+    assert_eq!(
+        endpoint(&env.published_document(), &env.did, "#didcomm")[0]["uri"],
+        json!(OTHER_MEDIATOR)
+    );
 }

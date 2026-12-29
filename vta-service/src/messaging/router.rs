@@ -26,7 +26,6 @@ use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 
 use crate::config::AppConfig;
 use crate::didcomm_bridge::DIDCommBridge;
-use crate::keys::seed_store::SeedStore;
 use crate::messaging::shim::{DIDCommResponse, DIDCommServiceError, HandlerContext, ProblemReport};
 #[cfg(feature = "didcomm")]
 use crate::messaging::shim::{Extension, ServiceProblemReport};
@@ -45,10 +44,11 @@ use vta_sdk::protocols;
 const TRUST_PING_TYPE: &str = "https://didcomm.org/trust-ping/2.0/ping";
 #[cfg(feature = "didcomm")]
 const TRUST_PONG_TYPE: &str = "https://didcomm.org/trust-ping/2.0/ping-response";
-/// The high-frequency message-pickup status heartbeat (was the framework's
-/// `MESSAGE_PICKUP_STATUS_TYPE`, routed to `ignore_handler`). Dispatched as a
-/// silent no-op.
-pub(crate) const MESSAGE_PICKUP_STATUS_TYPE: &str = "https://didcomm.org/messagepickup/3.0/status";
+/// The message-pickup status (was the framework's `MESSAGE_PICKUP_STATUS_TYPE`,
+/// routed to `ignore_handler`). Dispatched as a silent no-op: the one status
+/// that means anything here — the mediator's resync signal — is handed to the
+/// inbox watch before dispatch (`service::handle_didcomm`).
+pub(crate) const MESSAGE_PICKUP_STATUS_TYPE: &str = vti_common::inbox::PICKUP_STATUS_TYPE;
 
 /// Shared state injected into all DIDComm handlers via `Extension<Arc<VtaState>>`.
 #[derive(Clone)]
@@ -77,6 +77,10 @@ pub struct VtaState {
     pub service_state_ks: KeyspaceHandle,
     #[cfg(feature = "webvh")]
     pub webvh_ks: KeyspaceHandle,
+    /// The key-role plans, mirrored from `AppState`: the single-key update
+    /// path refuses while a key-role change to the identity is in flight.
+    #[cfg(feature = "webvh")]
+    pub dids_plans_ks: KeyspaceHandle,
     /// `did:webs` records, mirrored from `AppState`: a did:webs VTA's own key
     /// event log, which its keys by role, its trust bundle and its runtime
     /// services are read from and written to.
@@ -110,30 +114,28 @@ pub struct VtaState {
     /// transport handlers so `mediator report` is consistent
     /// regardless of which transport posted the inbound event.
     pub telemetry: vti_common::telemetry::SharedTelemetrySink,
-    pub seed_store: Arc<dyn SeedStore>,
+    /// Mirrored from `AppState::key_engine`.
+    pub key_engine: Arc<crate::keys::engine::KeyEngine>,
     pub config: Arc<RwLock<AppConfig>>,
     pub did_resolver: Option<DIDCacheClient>,
     /// DIDComm bridge for outbound WebVH server communication.
     pub didcomm_bridge: Arc<DIDCommBridge>,
     /// Secrets resolver — present iff DIDComm is configured. Used
-    /// (alongside `signing_vm_id` / `ka_vm_id`) by service-management
+    /// (alongside `own_keys`) by service-management
     /// rollback over DIDComm transport to assemble a live
     /// `ListenerProver` for re-promotion handshakes.
     #[cfg(feature = "didcomm")]
     pub secrets_resolver: Option<Arc<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>>,
-    /// VM id of the VTA's signing key. Threaded through to the live
-    /// prover for service-management ops dispatched over DIDComm.
+    /// The VTA's live own key ids (`AppState::own_keys`): its signing and
+    /// key-agreement keys, threaded through to the live prover for
+    /// service-management ops dispatched over DIDComm. Read once per use.
     #[cfg(feature = "didcomm")]
-    pub signing_vm_id: Option<String>,
-    /// VM id of the VTA's key-agreement key.
-    #[cfg(feature = "didcomm")]
-    pub ka_vm_id: Option<String>,
+    pub own_keys: crate::operations::own_identity::LiveOwnKeys,
     #[cfg(feature = "tee")]
     pub tee_state: Option<crate::tee::TeeState>,
     /// Mirrored from `AppState` for backup and restore, which read every
     /// keyspace and stage into the unencrypted `bootstrap` one.
     pub store: vti_common::store::Store,
-    pub storage_encryption_key: Option<[u8; 32]>,
     pub in_enclave: bool,
 }
 
@@ -142,9 +144,8 @@ impl VtaState {
     pub fn backup_access(&self) -> crate::restore::BackupAccess<'_> {
         crate::restore::BackupAccess {
             store: &self.store,
-            storage_key: self.storage_encryption_key,
             in_enclave: self.in_enclave,
-            seed_store: self.seed_store.as_ref(),
+            seed_store: self.key_engine.instance_seed_store().as_ref(),
             config: &self.config,
         }
     }
@@ -170,7 +171,10 @@ impl From<&VtaState> for crate::operations::provision_integration::ProvisionInte
             webvh_ks: state.webvh_ks.clone(),
             webs_ks: state.webs_ks.clone(),
             sealed_nonces_ks: state.sealed_nonces_ks.clone(),
-            seed_store: state.seed_store.clone(),
+            internal_ks: state.internal_ks.clone(),
+            issued_credentials_ks: state.issued_credentials_ks.clone(),
+            dids_plans_ks: state.dids_plans_ks.clone(),
+            key_engine: state.key_engine.clone(),
             config: state.config.clone(),
             did_resolver: state.did_resolver.clone(),
             didcomm_bridge: state.didcomm_bridge.clone(),
@@ -203,6 +207,8 @@ impl From<&AppState> for VtaState {
             service_state_ks: state.service_state_ks.clone(),
             #[cfg(feature = "webvh")]
             webvh_ks: state.webvh_ks.clone(),
+            #[cfg(feature = "webvh")]
+            dids_plans_ks: state.dids_plans_ks.clone(),
             webs_ks: state.webs_ks.clone(),
             issued_credentials_ks: state.issued_credentials_ks.clone(),
             sealed_nonces_ks: state.sealed_nonces_ks.clone(),
@@ -215,20 +221,17 @@ impl From<&AppState> for VtaState {
             #[cfg(feature = "webvh")]
             drain_sweeper: Arc::clone(&state.drain_sweeper),
             telemetry: Arc::clone(&state.telemetry),
-            seed_store: state.seed_store.clone(),
+            key_engine: Arc::clone(&state.key_engine),
             config: Arc::clone(&state.config),
             did_resolver: state.did_resolver.clone(),
             didcomm_bridge: Arc::clone(&state.didcomm_bridge),
             #[cfg(feature = "didcomm")]
             secrets_resolver: state.secrets_resolver.clone(),
             #[cfg(feature = "didcomm")]
-            signing_vm_id: state.signing_vm_id.clone(),
-            #[cfg(feature = "didcomm")]
-            ka_vm_id: state.ka_vm_id.clone(),
+            own_keys: state.own_keys.clone(),
             #[cfg(feature = "tee")]
             tee_state: state.tee.as_ref().map(|tc| tc.state.clone()),
             store: state.store.clone(),
-            storage_encryption_key: state.storage_encryption_key,
             in_enclave: state.tee.is_some(),
         }
     }
@@ -297,7 +300,8 @@ pub async fn dispatch(
     let t = msg.typ.clone();
     let t = t.as_str();
 
-    // Message-pickup status heartbeat: silent no-op (was `ignore_handler`).
+    // Message-pickup status: silent no-op (was `ignore_handler`). The
+    // mediator's resync signal was already handed to the inbox watch.
     if t == MESSAGE_PICKUP_STATUS_TYPE {
         return None;
     }

@@ -25,10 +25,11 @@
 //! that opens it, the audience and the event's period — never its title, place, hosts or anyone
 //! else invited (VTI-NTF-003).
 
+use crate::clock;
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
 use base64::Engine as _;
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -156,11 +157,11 @@ impl Notice {
 
 /// The period a notification of `ev` states (VTI-EVT-198): the event's, or on a series its next
 /// occurrence not yet ended and not cancelled — never beyond it.
-fn period(ev: &EventRecord) -> Option<(DateTime<Utc>, DateTime<Utc>, Option<String>)> {
+fn period(ev: &EventRecord) -> Option<(SystemTime, SystemTime, Option<String>)> {
     if ev.recurrence.is_none() {
         return ev.interval().ok().map(|(s, e)| (s, e, None));
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     super::series::all(ev)
         .ok()?
         .into_iter()
@@ -184,10 +185,12 @@ pub struct Invitation {
     pub reply_expected: bool,
     pub answer: Answer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answered_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub answered_at: Option<SystemTime>,
     #[serde(default)]
     pub revoked: bool,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     pub notice: Notice,
 }
 
@@ -218,10 +221,13 @@ pub struct Link {
     pub label: Option<String>,
     pub max_redemptions: u32,
     pub redemptions: u32,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub revoked_at: Option<SystemTime>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     pub digest: String,
     /// A link for guests, which admits no member — and a member's link admits no guest
     /// (VTI-EVT-151).
@@ -237,7 +243,8 @@ pub struct OptOut {
     pub scope: String,
     /// The event's or the calendar's identifier.
     pub id: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 /// A host's announcement to an event's registrants (VTI-EVT-120).
@@ -249,7 +256,8 @@ pub struct Announcement {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posted_by: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 // ─── storage ─────────────────────────────────────────────────────────────
@@ -378,7 +386,7 @@ pub async fn invite(
     did: &str,
     by: Inviter,
     inviter_entry: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(Invitation, bool), AppError> {
     if let Some(existing) = get_invitation(ks, &ev.event_id, entry).await? {
         return Ok((existing, false));
@@ -410,7 +418,7 @@ pub async fn record_answer(
     event: &str,
     entry: &str,
     answer: Answer,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<Invitation>, AppError> {
     let Some(mut inv) = get_invitation(ks, event, entry).await? else {
         return Ok(None);
@@ -431,7 +439,7 @@ pub async fn record_answer(
 pub async fn member_invitations_since(
     ks: &KeyspaceHandle,
     entry: &str,
-    since: DateTime<Utc>,
+    since: SystemTime,
 ) -> Result<usize, AppError> {
     Ok(values::<Invitation>(ks, "inv:")
         .await?
@@ -528,7 +536,7 @@ pub async fn set_opt_out(
     scope: &str,
     id: &str,
     out: bool,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<OptOut>, AppError> {
     let key = opt_key(entry, scope, id);
     if !out {
@@ -621,8 +629,8 @@ pub fn announcement_wire(a: &Announcement) -> Value {
 
 // ── wire ──
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// `EventInvitation`; `inviterEntryId` only for hosts (VTI-EVT-106).
@@ -750,7 +758,7 @@ pub async fn partner_valid(state: &AppState, partner: &str) -> Result<bool, AppE
         &state.relationships_ks,
         &state.relationships_by_did_ks,
         &community,
-        Utc::now(),
+        SystemTime::now(),
     )
     .await?
     .contains(partner))
@@ -780,7 +788,7 @@ async fn send(
     to: &str,
     notice: &mut Notice,
     concerned: bool,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     if notice.queued_revision >= notice.revision || (!notice.withdrawn && !concerned) {
         return Ok(false);
@@ -821,7 +829,7 @@ async fn still_in_audience(
 ///
 /// # Errors
 /// A store failure.
-pub async fn settle(state: &AppState, now: DateTime<Utc>) -> Result<(), AppError> {
+pub async fn settle(state: &AppState, now: SystemTime) -> Result<(), AppError> {
     let Some(community) = crate::notifications::own_did(state).await else {
         return Ok(());
     };
@@ -930,6 +938,6 @@ pub async fn partner_notices(
 
 /// The day a daily limit counts back to.
 #[must_use]
-pub fn a_day_before(now: DateTime<Utc>) -> DateTime<Utc> {
-    now - Duration::days(1)
+pub fn a_day_before(now: SystemTime) -> SystemTime {
+    now - clock::days(1)
 }

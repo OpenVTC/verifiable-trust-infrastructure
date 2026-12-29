@@ -9,16 +9,7 @@ use crate::config::AppConfig;
 use crate::didcomm_bridge::DIDCommBridge;
 use crate::keys::seed_store::create_seed_store;
 use crate::operations;
-
-/// Format a UTC `DateTime` as a readable local-timezone string with ISO offset.
-///
-/// The service stores timestamps in UTC internally (wire format, storage);
-/// operator-facing CLI output converts to the local timezone for readability.
-fn format_local_datetime(dt: chrono::DateTime<chrono::Utc>) -> String {
-    dt.with_timezone(&chrono::Local)
-        .format("%Y-%m-%d %H:%M:%S %:z")
-        .to_string()
-}
+use vta_cli_common::time_fmt::{Layout, format_local};
 
 /// Create a synthetic super-admin AuthClaims for CLI operations.
 ///
@@ -43,9 +34,11 @@ async fn offline_signing_bridge(
     contexts_ks: &crate::store::KeyspaceHandle,
     webvh_ks: &crate::store::KeyspaceHandle,
     webs_ks: Option<&crate::store::KeyspaceHandle>,
-    seed_store: &dyn crate::keys::seed_store::SeedStore,
+    service_state_ks: crate::store::KeyspaceHandle,
+    seed_store: &Arc<dyn crate::keys::seed_store::SeedStore>,
     audit: &vta_audit::SharedAuditSink,
 ) -> Arc<DIDCommBridge> {
+    let engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
     match DIDCommBridge::signing_only(
         config.vta_did.as_deref(),
         keys_ks,
@@ -53,12 +46,15 @@ async fn offline_signing_bridge(
         contexts_ks,
         Some(webvh_ks),
         webs_ks,
-        seed_store,
+        &engine,
         audit,
     )
     .await
     {
-        Ok(bridge) => Arc::new(bridge),
+        Ok(bridge) => {
+            bridge.set_proof_set_peers(service_state_ks);
+            Arc::new(bridge)
+        }
         Err(e) => {
             eprintln!(
                 "warning: could not load this VTA's signing key ({e}); nothing sent to a DID \
@@ -124,7 +120,10 @@ pub async fn run_list_servers(
         if let Some(label) = &server.label {
             eprintln!("  Label:   {label}");
         }
-        eprintln!("  Created: {}", format_local_datetime(server.created_at));
+        eprintln!(
+            "  Created: {}",
+            format_local(server.created_at, Layout::Full)
+        );
         eprintln!();
     }
     Ok(())
@@ -280,10 +279,12 @@ pub async fn run_create_did(
         &contexts_ks,
         &webvh_ks,
         cs.keyspace(crate::keyspaces::WEBS).ok().as_ref(),
-        &*seed_store,
+        cs.keyspace(crate::keyspaces::SERVICE_STATE)?,
+        &seed_store,
         &audit,
     )
     .await;
+    let key_engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
     let deps = operations::did_webvh::CreateDidWebvhDeps {
         keys_ks: &keys_ks,
         imported_ks: &imported_ks,
@@ -291,7 +292,7 @@ pub async fn run_create_did(
         webvh_ks: &webvh_ks,
         did_templates_ks: &did_templates_ks,
         audit: &audit,
-        seed_store: &*seed_store,
+        key_engine: &key_engine,
         config: &config,
         did_resolver: &did_resolver,
         didcomm_bridge: &signing_bridge,
@@ -369,7 +370,7 @@ pub async fn run_list_dids(
         eprintln!("  Server:   {}", d.server_id);
         eprintln!("  SCID:     {}", d.scid);
         eprintln!("  Portable: {}", d.portable);
-        eprintln!("  Created:  {}", format_local_datetime(d.created_at));
+        eprintln!("  Created:  {}", format_local(d.created_at, Layout::Full));
         eprintln!();
     }
     Ok(())
@@ -386,6 +387,9 @@ fn render_did_deletion_plan(
     plan: &operations::did_webvh::DidDeletionPlan,
     local_only: bool,
 ) {
+    if let Some(owner) = &plan.other_owner {
+        println!("The key changes of {did} belong to {owner}, not to this VTA.");
+    }
     println!("Deleting {did} would:");
     if plan.has_acl_entry {
         println!("  - remove its ACL entry (its authorization at this VTA)");
@@ -403,6 +407,17 @@ fn render_did_deletion_plan(
         );
         for id in &plan.credentials_to_revoke {
             println!("      {id}");
+        }
+    }
+    if !plan.unreadable_credential_rows.is_empty() {
+        // VTI-B077: rows the deletion cannot read cannot be revoked by it.
+        println!(
+            "  - SKIP {} issued-credential row(s) it cannot read; any issued to this DID will \
+             NOT be revoked. Inspect them first:",
+            plan.unreadable_credential_rows.len()
+        );
+        for row in &plan.unreadable_credential_rows {
+            println!("      {row}");
         }
     }
     if local_only {
@@ -439,6 +454,7 @@ pub async fn run_delete_did(
     let audit_ks = cs.keyspace(crate::keyspaces::AUDIT)?;
     let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks.clone());
     let webvh_ks = cs.keyspace(crate::keyspaces::WEBVH)?;
+    let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
     // The offline delete cascades exactly as the online one does. An operator
     // reaching for the break-glass CLI is the *last* person who should be left
     // with a half-deleted DID.
@@ -457,7 +473,8 @@ pub async fn run_delete_did(
         &contexts_ks,
         &webvh_ks,
         cs.keyspace(crate::keyspaces::WEBS).ok().as_ref(),
-        &*seed_store,
+        cs.keyspace(crate::keyspaces::SERVICE_STATE)?,
+        &seed_store,
         &audit,
     )
     .await;
@@ -471,10 +488,11 @@ pub async fn run_delete_did(
         imported_ks: &imported_ks,
         contexts_ks: &contexts_ks,
         webvh_ks: &webvh_ks,
+        plans_ks: &plans_ks,
         // Never compares a host's listing.
         webs_ks: None,
         audit: &audit,
-        seed_store: &*seed_store,
+        key_engine: &crate::keys::engine::KeyEngine::new(seed_store.clone()),
         did_resolver: &did_resolver,
         didcomm_bridge: &signing_bridge,
         // Offline: no mediator session to lend, so the seam cannot choose
@@ -593,6 +611,7 @@ pub async fn run_edit_did(
     let config = AppConfig::load(config_path)?;
     let cs = CliStore::open(&config).await?;
     let webvh_ks = cs.keyspace(crate::keyspaces::WEBVH)?;
+    let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
     let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
     let imported_ks = cs.keyspace(crate::keyspaces::IMPORTED_SECRETS)?;
     let contexts_ks = cs.keyspace(crate::keyspaces::CONTEXTS)?;
@@ -608,7 +627,8 @@ pub async fn run_edit_did(
         &contexts_ks,
         &webvh_ks,
         cs.keyspace(crate::keyspaces::WEBS).ok().as_ref(),
-        &*seed_store,
+        cs.keyspace(crate::keyspaces::SERVICE_STATE)?,
+        &seed_store,
         &audit,
     )
     .await;
@@ -701,6 +721,13 @@ pub async fn run_edit_did(
         label: body.label,
         expected_version_id: body.expected_version_id,
         scid_also_known_as: body.scid_also_known_as,
+        xwing_key_agreement: body.xwing_key_agreement,
+        ml_kem_1024_key_agreement: body.ml_kem_1024_key_agreement,
+        pq_hybrid_didcomm: body.pq_hybrid_didcomm,
+        // Offline: the daemon's configuration is not this command's to read;
+        // an explicit `pqHybridDidcomm: true` is refused.
+        own_pq_hybrid: None,
+        refuse_unasked_xwing: false,
     };
 
     let auth = cli_super_admin();
@@ -712,10 +739,11 @@ pub async fn run_edit_did(
         imported_ks: &imported_ks,
         contexts_ks: &contexts_ks,
         webvh_ks: &webvh_ks,
+        plans_ks: &plans_ks,
         // Never compares a host's listing.
         webs_ks: None,
         audit: &audit,
-        seed_store: &*seed_store,
+        key_engine: &crate::keys::engine::KeyEngine::new(seed_store.clone()),
         did_resolver: &did_resolver,
         didcomm_bridge: &didcomm_bridge,
         // Offline: no mediator session to lend, so the seam cannot choose
@@ -854,6 +882,7 @@ pub async fn run_register_did(
     let config = AppConfig::load(config_path)?;
     let cs = CliStore::open(&config).await?;
     let webvh_ks = cs.keyspace(crate::keyspaces::WEBVH)?;
+    let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
     let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
     let imported_ks = cs.keyspace(crate::keyspaces::IMPORTED_SECRETS)?;
     let contexts_ks = cs.keyspace(crate::keyspaces::CONTEXTS)?;
@@ -869,7 +898,8 @@ pub async fn run_register_did(
         &contexts_ks,
         &webvh_ks,
         cs.keyspace(crate::keyspaces::WEBS).ok().as_ref(),
-        &*seed_store,
+        cs.keyspace(crate::keyspaces::SERVICE_STATE)?,
+        &seed_store,
         &audit,
     )
     .await;
@@ -882,10 +912,11 @@ pub async fn run_register_did(
         imported_ks: &imported_ks,
         contexts_ks: &contexts_ks,
         webvh_ks: &webvh_ks,
+        plans_ks: &plans_ks,
         // Never compares a host's listing.
         webs_ks: None,
         audit: &audit,
-        seed_store: &*seed_store,
+        key_engine: &crate::keys::engine::KeyEngine::new(seed_store.clone()),
         did_resolver: &did_resolver,
         didcomm_bridge: &didcomm_bridge,
         // Offline: no mediator session to lend, so the seam cannot choose
@@ -914,6 +945,9 @@ pub async fn run_register_did(
     eprintln!("  DID:         {}", result.did);
     eprintln!("  Server:      {}", result.server_id);
     eprintln!("  Log entries: {}", result.log_entry_count);
+    for warning in &result.warnings {
+        eprintln!("  Warning: {warning}");
+    }
     eprintln!();
     eprintln!(
         "Future `pnm services …` mutations will auto-publish to `{}`.",

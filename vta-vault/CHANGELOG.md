@@ -2,6 +2,207 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.72.0...vta-vault-v0.73.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
+## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.71.0...vta-vault-v0.72.0) — 2026-12-27
+
+
+## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.70.0...vta-vault-v0.71.0) — 2026-12-26
+
+
+## [0.70.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.69.0...vta-vault-v0.70.0) — 2026-12-23
+
+
+## [0.69.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.68.0...vta-vault-v0.69.0) — 2026-12-20
+
+
+## [0.68.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.66.0...vta-vault-v0.68.0) — 2026-12-18
+
+
+## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.65.0...vta-vault-v0.66.0) — 2026-12-17
+
+
+## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.63.0...vta-vault-v0.65.0) — 2026-12-16
+
+
+## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.62.0...vta-vault-v0.63.0) — 2026-12-15
+
+
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.61.0...vta-vault-v0.62.0) — 2026-12-14
+
+
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.60.0...vta-vault-v0.61.0) — 2026-12-13
+
+
+## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.59.0...vta-vault-v0.60.0) — 2026-12-12
+
+
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.58.0...vta-vault-v0.59.0) — 2026-12-08
+
+
+### Changed
+
+- **vta-vault**: Holder keys sign through custody, not as raw secrets ([#3145](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3145))
+
+Presenting a credential signed with the holder key extracted out of key
+  custody: an ed25519-dalek or p256 SigningKey for the SD-JWT kb-jwt, an
+  affinidi Secret for the Data Integrity consent receipt and presentation
+  proof, and raw SEC1 bytes for an mdoc DeviceAuth. The derived key lived
+  on, three times over, wherever those values went.
+
+  `HolderSigner` now holds the custody door's `RecordKey` and implements
+  the three libraries' signer traits (`JwtSigner`, the Data Integrity
+  `Signer`, mdoc's `CoseSigner`) over `RecordKey::sign_message`, so only a
+  signature leaves. `HolderKeys` and `MdocHolderKeys` carry that one
+  signer in place of `consent_secret` and `device_private`.
+
+  Breaking (vta-vault): `consent::create`, `consent::withdraw`,
+  `consent::holder_suite` and `present::present_di_vc` take
+  `&dyn affinidi_data_integrity::signer::Signer` instead of `&Secret`. A
+  `&Secret` still coerces at the call site.
+
+
+
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.57.0...vta-vault-v0.58.0) — 2026-12-06
+
+
+## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.56.0...vta-vault-v0.57.0) — 2026-12-06
+
+
+### Added
+
+- **vta-keyspaces**: Declare every VTA keyspace's key layout and attach it at store open ([#3068](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3068))
+
+* feat(vti-common): attach declared key layouts by keyspace name
+
+- **vta-sdk**: Require a proof under every published attestation algorithm (VTI-KEY-222) ([#3066](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3066))
+
+* feat(vta-sdk)!: require a proof under every published attestation algorithm (VTI-KEY-222)
+
+  Where a signer's DID document binds attestation keys of more than one
+  algorithm, verify_proof_set now requires a verifying proof under each
+  one whose cryptosuite this build implements. A hybrid Ed25519 +
+  ML-DSA-44 set with either proof stripped is refused, although the
+  remaining proof verifies.
+
+  PurposeVmResolver gains a required `published_key_types` method (the
+  breaking change): TrustTaskVmResolver reads it from the resolved DID
+  document (did:key publishes one algorithm), and the vault, VTC and
+  witness resolvers delegate to it. A single-algorithm signer is
+  unaffected.
+
+- **hcp**: Re-check VC Evidence status before disclosure, credential states and import (H3) ([#3063](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3063))
+
+HCP 14.7, 14.6, 5.4.3 on top of the H3 ingest verifier:
+
+  - Every status list goes into one bounded process-wide cache. A disclosure to
+    a Context Client (query and get) reads only that cache, never fetching, and
+    withholds an entry whose lists are not cached within the policy's
+    credential_status_interval ([hcp] credential_status_interval_secs, 60 to
+    86400, default 3600; out of range refuses to start).
+  - The HCP sweep re-reads each list in use at half the interval and moves
+    entries to revoked (terminal for the sweep) or suspended and back, flipping
+    revoked or suspended supporting credentials to failed. Each change records
+    the new context.credentialStatus event before its compare-and-set. A revoked
+    or suspended entry is left by the issuer's revision only with a new
+    credential.
+  - An active entry whose credential has expired reads expired to the
+    Management Client and is kept from get as well as query.
+  - Import re-verifies every credential; a failed content credential is rejected
+    as credential invalid.
+  - The vault's status-list resolver refuses a list credential outside its own
+    validity period.
+
+
+
+### Security
+
+- Opaque internal errors with correlation ids, uniform not-found answers, capped listings (SEC-4254) ([#3069](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3069))
+
+Fixes a batch of Low findings from the SEC-4254 review. Each falls under one of
+  two themes.
+
+  Errors and existence oracles
+  - Every routed `internalError` passes through one funnel
+    (vti-trust-task-server `reject_with`). The cause a handler wrote is logged
+    under the error document's id. The wire carries the opaque sentence plus
+    "(correlation id urn:uuid:...)" (B113 and every hand-built reason like it).
+  - REST: `AppError`'s internal-fault variants (Internal, Config, Io, Store,
+    Serialization, SecretStore, Secrets, Vsock) answer 500 with
+    `{"error": "internal error (correlation id ...)", "correlationId": ...}`.
+    The cause is logged under the same id.
+  - The rooms signing and oracle paths keep source chains, serde errors and
+    host-chosen reply types in the log, not the message (B094, B095, B176).
+  - A body-parse refusal keeps the parser's verdict, which keyring VTI-09
+    requires. It drops the line and column, is capped at 160 chars, escapes
+    control characters and carries a correlation id (B103).
+  - webvh: "absent" and "in a context you cannot reach" now give the same 404
+    message, and that message names no context (B114, plus the agent-name
+    lookup).
+  - keys show, rename, revoke and set-exportable use
+    `load_record_in_caller_scope`, so absent and out-of-scope keys get the same
+    answer. The internal-key refusal comes after the scope check (B085).
+  - persona/claim-types/list sends its operator report (rejected rows, file
+    error) to super-admins only. The file error no longer names a path (B106).
+  - Reflected peer text is bounded and control-escaped with the new
+    `vti_common::error::quote_untrusted`. This covers webvh library rejections
+    (B081) and vault format tags (B116).
+
+  Caps
+  - `vti_common::pagination::clamp_limit` (default and max, saturating).
+    keys/list clamps to 200 instead of accepting a `u64::MAX` limit (B082).
+  - rooms/epoch/chain applies `fromEpoch` and `limit` in a descending store
+    scan. An absent limit means 500, the schema maximum (B149, B193).
+  - vtc/rooms/list pages by keyset in the store
+    (`vti_rooms::storage::list_rooms_page`) instead of loading and sorting
+    every room per call. The cursor is now `k<base64url room id>`, and an old
+    offset cursor is refused as foreign (B157, B199).
+  - A presentation may carry at most 16 witness statements, because each one
+    scans every relationship (B128, which also bounds B129).
+
+- **vta-sdk**: Accept only the cryptosuites VTI verifies policy for ([#3065](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3065))
+
+Data Integrity verification across the workspace now restricts the proof cryptosuite to the JCS suites (eddsa-jcs-2022, ecdsa-jcs-2019, mldsa44-jcs-2024), listed once in vta_sdk::data_integrity_suites. Proofs in other suites, including RDFC-canonicalized ones, no longer verify. The vault records a received DI credential's format from its verified proof suites.
+
+
+
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.55.0...vta-vault-v0.56.0) — 2026-12-05
+
+
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.54.0...vta-vault-v0.55.0) — 2026-12-04
+
+
+## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.53.0...vta-vault-v0.54.0) — 2026-12-03
+
+
+## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.52.0...vta-vault-v0.53.0) — 2026-12-02
+
+
+## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.51.0...vta-vault-v0.52.0) — 2026-12-02
+
+
+## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.50.0...vta-vault-v0.51.0) — 2026-12-01
+
+
+### Fixed
+
+- **vault**: A held credential past its validUntil no longer reports valid ([#2971](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2971))
+
+Nothing wrote `CredentialStatus::Expired` to a stored credential: receive
+  stores `Valid` or `Unknown`, and the status task reads status lists, which
+  do not decide time expiry. So a credential that lapsed on its own
+  `validUntil` read `valid` forever, and query's §14 invariant 5 exclusion of
+  expired credentials never fired ([#2970](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2970)).
+
+
+
+## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.49.0...vta-vault-v0.50.0) — 2026-12-01
+
+
 ## [0.49.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.48.0...vta-vault-v0.49.0) — 2026-11-28
 
 

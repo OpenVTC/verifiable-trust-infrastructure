@@ -63,7 +63,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -229,6 +228,11 @@ pub enum AppStateError {
     /// A malformed request the schema did not catch (bad namespace, bad key,
     /// both/neither of `value` and `mergePatch`, too many items).
     Validation(String),
+    /// The caller may not make this write, whatever its capabilities: an item
+    /// of the person's HCP context that holds an issuer-attested entry's
+    /// content credential is never rewritten through `vta/memory`
+    /// (hcp-memory-one-store.md §10 item 12). The standard `permissionDenied`.
+    PermissionDenied(String),
     /// A store or encoding failure.
     Internal(String),
 }
@@ -309,6 +313,7 @@ impl std::fmt::Display for AppStateError {
                 "cursor is not valid for this query; restart the enumeration without one"
             ),
             Self::Validation(m) => write!(f, "{m}"),
+            Self::PermissionDenied(m) => write!(f, "{m}"),
             Self::Internal(m) => write!(f, "internal error: {m}"),
         }
     }
@@ -354,7 +359,7 @@ impl NamespaceLocks {
 // Storage keys
 // ---------------------------------------------------------------------------
 
-fn record_key(context_id: &str, namespace: &str, key: &str) -> String {
+pub(super) fn record_key(context_id: &str, namespace: &str, key: &str) -> String {
     format!("app:{context_id}:{namespace}:{key}")
 }
 
@@ -427,6 +432,14 @@ struct StoredRecord {
     updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deleted_at: Option<String>,
+    /// The DID that wrote this version — the put's or, on a tombstone, the
+    /// delete's authenticated caller (`AuthClaims::did`), never anything the
+    /// request carried. Recorded only by callers that pass one (agent memory,
+    /// `docs/05-design-notes/hcp-memory-one-store.md` §9 phase 1); `None` reads
+    /// as an unknown writer, which is what every record written before this
+    /// field existed is. Not on the wire: [`to_wire`](Self::to_wire) drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    writer: Option<String>,
 }
 
 impl StoredRecord {
@@ -465,6 +478,38 @@ async fn read_record(
             .map(Some)
             .map_err(|e| AppStateError::Internal(format!("decode app-state record: {e}"))),
     }
+}
+
+/// The stored writer of `(context_id, namespace, key)` when its current
+/// version or tombstone is still `version`: `None` when there is no record, it
+/// has been rewritten since, or its writer is unknown. A reader that listed a
+/// version never attributes it to a later version's writer.
+pub(crate) async fn stored_writer_at(
+    ks: &KeyspaceHandle,
+    context_id: &str,
+    namespace: &str,
+    key: &str,
+    version: u64,
+) -> Result<Option<String>, AppStateError> {
+    Ok(read_record(ks, context_id, namespace, key)
+        .await?
+        .filter(|r| r.version == version)
+        .and_then(|r| r.writer))
+}
+
+/// The stored writer of `(context_id, namespace, key)`'s current version or
+/// tombstone: `None` when there is no record, `Some(None)` when it was written
+/// by an unknown writer.
+#[cfg(test)]
+pub(crate) async fn stored_writer(
+    ks: &KeyspaceHandle,
+    context_id: &str,
+    namespace: &str,
+    key: &str,
+) -> Result<Option<Option<String>>, AppStateError> {
+    Ok(read_record(ks, context_id, namespace, key)
+        .await?
+        .map(|r| r.writer))
 }
 
 async fn read_counter(
@@ -753,6 +798,7 @@ async fn put_locked(
     version: u64,
     now: &str,
     measure: ValueMeasure,
+    writer: Option<&str>,
 ) -> Result<PutOutcome, AppStateError> {
     let mut batch = Batch::new();
     let outcome = stage_put(
@@ -767,6 +813,7 @@ async fn put_locked(
         version,
         now,
         measure,
+        writer,
     )
     .await?;
     ks.apply_batch(batch).await?;
@@ -790,6 +837,7 @@ async fn stage_put(
     version: u64,
     now: &str,
     measure: ValueMeasure,
+    writer: Option<&str>,
 ) -> Result<PutOutcome, AppStateError> {
     validate_address(context_id, namespace, key)?;
 
@@ -880,6 +928,7 @@ async fn stage_put(
         created_at,
         updated_at: now.to_string(),
         deleted_at: None,
+        writer: writer.map(str::to_owned),
     };
 
     // The counter was already advanced and fsynced by `reserve_versions`
@@ -927,11 +976,14 @@ pub async fn put(
         patch,
         expected_version,
         ValueMeasure::CompactJson,
+        None,
     )
     .await
 }
 
-/// [`put`], measuring the value with `measure` ([`ValueMeasure`]).
+/// [`put`], measuring the value with `measure` ([`ValueMeasure`]) and
+/// recording `writer` (the caller's authenticated DID, or `None` for unknown)
+/// on the version it writes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn put_measured(
     ks: &KeyspaceHandle,
@@ -943,6 +995,7 @@ pub(crate) async fn put_measured(
     patch: Option<&Value>,
     expected_version: Option<u64>,
     measure: ValueMeasure,
+    writer: Option<&str>,
 ) -> Result<PutOutcome, AppStateError> {
     // Validate before reserving. A reservation is a durable write, so a
     // malformed namespace would otherwise leave an `appc:` counter behind for
@@ -950,7 +1003,7 @@ pub(crate) async fn put_measured(
     validate_address(context_id, namespace, key)?;
 
     let _guard = locks.acquire(context_id, namespace).await;
-    let now = Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     let version = reserve_versions(ks, context_id, namespace, 1).await?;
     put_locked(
         ks,
@@ -963,6 +1016,7 @@ pub(crate) async fn put_measured(
         version,
         &now,
         measure,
+        writer,
     )
     .await
 }
@@ -1031,7 +1085,7 @@ pub async fn put_many(
     }
 
     let _guard = locks.acquire(context_id, namespace).await;
-    let now = Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
 
     if mode == PutManyMode::Atomic {
         // Dry run: find the first write that would fail, and report every
@@ -1079,6 +1133,7 @@ pub async fn put_many(
                 first + i as u64,
                 &now,
                 ValueMeasure::CompactJson,
+                None,
             )
             .await
             {
@@ -1123,6 +1178,7 @@ pub async fn put_many(
             first + i as u64,
             &now,
             ValueMeasure::CompactJson,
+            None,
         )
         .await;
         results.push(write_result(&w.key, outcome)?);
@@ -1335,6 +1391,30 @@ pub async fn delete(
     key: &str,
     expected_version: Option<u64>,
 ) -> Result<DeleteOutcome, AppStateError> {
+    delete_by(
+        ks,
+        locks,
+        context_id,
+        namespace,
+        key,
+        expected_version,
+        None,
+    )
+    .await
+}
+
+/// [`delete`], recording `writer` (the deleting caller's authenticated DID, or
+/// `None` for unknown) on the tombstone it writes. The no-op cases write
+/// nothing, so they record nothing.
+pub(crate) async fn delete_by(
+    ks: &KeyspaceHandle,
+    locks: &NamespaceLocks,
+    context_id: &str,
+    namespace: &str,
+    key: &str,
+    expected_version: Option<u64>,
+    writer: Option<&str>,
+) -> Result<DeleteOutcome, AppStateError> {
     validate_address(context_id, namespace, key)?;
     if expected_version == Some(0) {
         return Err(AppStateError::VersionConflict {
@@ -1346,6 +1426,47 @@ pub async fn delete(
     }
 
     let _guard = locks.acquire(context_id, namespace).await;
+    let mut batch = Batch::new();
+    let out = stage_delete(
+        ks,
+        &mut batch,
+        context_id,
+        namespace,
+        key,
+        expected_version,
+        writer,
+    )
+    .await?;
+    if out.existed {
+        ks.apply_batch(batch).await?;
+    }
+    Ok(out)
+}
+
+/// [`delete_by`]'s checks and tombstone, staged into `batch` rather than
+/// applied, for a caller that commits more rows in the same store batch (the
+/// HCP one store's sidecar, `docs/05-design-notes/hcp-memory-one-store.md`
+/// §3.3). The caller **must** hold the namespace lock until the batch is
+/// applied, and applies it only when `existed` is true (the no-op cases stage
+/// nothing).
+pub(crate) async fn stage_delete(
+    ks: &KeyspaceHandle,
+    batch: &mut Batch,
+    context_id: &str,
+    namespace: &str,
+    key: &str,
+    expected_version: Option<u64>,
+    writer: Option<&str>,
+) -> Result<DeleteOutcome, AppStateError> {
+    validate_address(context_id, namespace, key)?;
+    if expected_version == Some(0) {
+        return Err(AppStateError::VersionConflict {
+            reason: ConflictReason::CreateOnlyNotApplicable,
+            current_version: None,
+            current_value: None,
+            current_deleted: None,
+        });
+    }
     let existing = read_record(ks, context_id, namespace, key).await?;
     let live = existing.as_ref().filter(|r| !r.deleted);
 
@@ -1386,7 +1507,7 @@ pub async fn delete(
         });
     }
 
-    let now = Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     // Reserved only once a tombstone is actually going to be written — the
     // no-op paths above return before this, so a repeated delete consumes
     // nothing and presents no change to a watching consumer.
@@ -1402,10 +1523,10 @@ pub async fn delete(
         created_at: prev.created_at,
         updated_at: now.clone(),
         deleted_at: Some(now.clone()),
+        writer: writer.map(str::to_owned),
     };
 
     // One store batch, as in `put`: the tombstone and its index move together.
-    let mut batch = Batch::new();
     batch
         .remove(index_key(context_id, namespace, prev.version))
         .insert_raw(
@@ -1413,13 +1534,68 @@ pub async fn delete(
             key.as_bytes().to_vec(),
         )
         .insert(record_key(context_id, namespace, key), &tombstone)?;
-    ks.apply_batch(batch).await?;
 
     Ok(DeleteOutcome {
         existed: true,
         version: Some(next),
         deleted_at: Some(now),
     })
+}
+
+/// Stage a put of `value` at `(context_id, namespace, key)` into `batch`,
+/// reserving its version: [`put_measured`] for a caller that commits more rows
+/// in the same store batch (the HCP one store's sidecar,
+/// `docs/05-design-notes/hcp-memory-one-store.md` §3.3). The caller **must**
+/// hold the namespace lock ([`NamespaceLocks::acquire`]) until the batch is
+/// applied. A version reserved for a write that is then not applied is a gap,
+/// which costs nothing ([`reserve_versions`]).
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "hcp"), allow(dead_code))] // the HCP one store
+pub(crate) async fn stage_put_one(
+    ks: &KeyspaceHandle,
+    batch: &mut Batch,
+    context_id: &str,
+    namespace: &str,
+    key: &str,
+    value: &Value,
+    expected_version: Option<u64>,
+    measure: ValueMeasure,
+    writer: Option<&str>,
+) -> Result<PutOutcome, AppStateError> {
+    validate_address(context_id, namespace, key)?;
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
+    let version = reserve_versions(ks, context_id, namespace, 1).await?;
+    stage_put(
+        ks,
+        batch,
+        context_id,
+        namespace,
+        key,
+        Some(value),
+        None,
+        expected_version,
+        version,
+        &now,
+        measure,
+        writer,
+    )
+    .await
+}
+
+/// The record at `(context_id, namespace, key)`, live or a tombstone, with
+/// its recorded writer: what the HCP one store reads under the namespace lock
+/// before it stages a write.
+#[cfg_attr(not(feature = "hcp"), allow(dead_code))] // the HCP one store
+pub(crate) async fn read_with_writer(
+    ks: &KeyspaceHandle,
+    context_id: &str,
+    namespace: &str,
+    key: &str,
+) -> Result<Option<(AppStateRecord, Option<String>)>, AppStateError> {
+    validate_address(context_id, namespace, key)?;
+    Ok(read_record(ks, context_id, namespace, key)
+        .await?
+        .map(|r| (r.to_wire(true), r.writer)))
 }
 
 /// Reap tombstones at or below `through`, and record that the namespace's feed
@@ -1541,7 +1717,10 @@ pub async fn sweep_expired_tombstones(
     audit: &vta_audit::SharedAuditSink,
     retention_seconds: u64,
 ) -> Result<usize, AppStateError> {
-    let cutoff = Utc::now() - chrono::Duration::seconds(retention_seconds as i64);
+    let cutoff = crate::clock::sub(
+        crate::clock::now(),
+        std::time::Duration::from_secs(retention_seconds),
+    );
 
     // Collect (contextId, namespace) -> tombstones, reading the address from
     // the record rather than parsing the storage key: a context id may contain
@@ -1592,8 +1771,8 @@ pub async fn sweep_expired_tombstones(
         for (version, deleted_at) in &tombstones {
             let expired = deleted_at
                 .as_deref()
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .is_some_and(|t| t.with_timezone(&Utc) < cutoff);
+                .and_then(crate::clock::parse)
+                .is_some_and(|t| t < cutoff);
             if !expired {
                 break;
             }
@@ -1717,7 +1896,7 @@ pub async fn list(
         ),
     };
     let limit = page_size.unwrap_or(50).clamp(1, MAX_LIMIT);
-    let snapshot = Utc::now().timestamp().max(0) as u64;
+    let snapshot = crate::clock::now_secs().max(0) as u64;
 
     // **Read the watermark BEFORE scanning**, and do not reorder these. No lock
     // is held across a read, so a write can land in between, and the two orders
@@ -1904,7 +2083,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::APP_STATE).unwrap();
         (dir, ks, NamespaceLocks::default())
     }
@@ -2447,10 +2627,18 @@ mod tests {
         );
     }
 
-    /// A real sink over a scratch keyspace — the sweeper audits each reap, and
-    /// a sink that swallowed the call would leave that path untested.
-    fn test_audit_sink(ks: &KeyspaceHandle) -> vta_audit::SharedAuditSink {
-        vta_audit::shared_keyspace_sink(ks.clone())
+    /// A real sink — the sweeper audits each reap, and a sink that swallowed
+    /// the call would leave that path untested. It writes to an audit keyspace
+    /// of its own store, as production does: audit rows in the app-state
+    /// keyspace would be keys of no app-state family.
+    fn test_audit_sink(_ks: &KeyspaceHandle) -> vta_audit::SharedAuditSink {
+        let dir: &'static tempfile::TempDir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let store = Store::open(&StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        vta_audit::shared_keyspace_sink(store.keyspace(crate::keyspaces::AUDIT).unwrap())
     }
 
     #[tokio::test]
@@ -2559,7 +2747,9 @@ mod tests {
             .await
             .unwrap()
             .expect("tombstone");
-        rec.deleted_at = Some((Utc::now() - chrono::Duration::days(90)).to_rfc3339());
+        rec.deleted_at = Some(crate::clock::rfc3339_offset(
+            crate::clock::now() - std::time::Duration::from_secs(90 * 86_400),
+        ));
         ks.insert(record_key("ctx", "openvtc", "old"), &rec)
             .await
             .unwrap();

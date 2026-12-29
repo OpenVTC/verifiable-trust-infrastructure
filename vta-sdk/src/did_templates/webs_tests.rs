@@ -265,9 +265,11 @@ fn each_rule_refuses_with_its_reason_and_members() {
         ),
         (
             "a member the derivation does not render",
-            |t| t["document"]["keyAssurance"] = json!(2),
+            // Not `keyAssurance`: a single-key template's document may not
+            // declare it at all (`validate::check_key_roles`).
+            |t| t["document"]["profile"] = json!("x"),
             NotRepresentableReason::DocumentMember,
-            &["/document/keyAssurance"],
+            &["/document/profile"],
         ),
     ];
     for (what, edit, reason, members) in cases {
@@ -369,7 +371,7 @@ fn the_builtins_as_section_9_2_reads_them_today() {
 /// A did:webs VTC (VTI-KEY-001, level 1 per VTI-KEY-146): `vtc-host-classical`
 /// maps onto exactly the designations a VTC needs — every vtc-host service,
 /// ids reduced to fragments, the messaging transports when supplied — and
-/// `vtc-host` itself stays refused for its post-quantum slot, by the key rule,
+/// `vtc-host` itself stays refused for its post-quantum slots, by the key rule,
 /// before anything renders.
 #[test]
 fn vti_key_001_a_did_webs_vtc_is_shaped_by_vtc_host_classical() {

@@ -14,8 +14,8 @@
 //! prefix (the same keyspace the credx-pending issuance store uses; the prefixes
 //! never collide).
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -24,7 +24,7 @@ use vti_common::store::KeyspaceHandle;
 const PREFIX: &str = "present-challenge:";
 
 /// Default lifetime of a presentation challenge.
-pub const DEFAULT_CHALLENGE_TTL: Duration = Duration::minutes(5);
+pub const DEFAULT_CHALLENGE_TTL: Duration = Duration::from_secs(300);
 
 fn key(thread_id: &str) -> Vec<u8> {
     format!("{PREFIX}{thread_id}").into_bytes()
@@ -34,7 +34,8 @@ fn key(thread_id: &str) -> Vec<u8> {
 struct PresentChallenge {
     nonce: String,
     aud: String,
-    expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    expires_at: SystemTime,
     /// The join criterion the query was built from, which the presentation is
     /// decided under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,7 +63,7 @@ pub async fn issue(
     aud: &str,
     criterion: Option<&str>,
     ttl: Duration,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, AppError> {
     let nonce = Uuid::new_v4().to_string();
     let rec = PresentChallenge {
@@ -81,7 +82,7 @@ pub async fn issue(
 pub async fn consume(
     ks: &KeyspaceHandle,
     thread_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<ConsumedChallenge, AppError> {
     // Read and remove as one atomic take — single-use, even on the expired
     // path, and of two presentations racing on one thread exactly one finds it.
@@ -94,7 +95,7 @@ pub async fn consume(
     if now >= rec.expires_at {
         return Err(AppError::Validation(format!(
             "presentation challenge for thread `{thread_id}` expired at {}",
-            rec.expires_at
+            vta_sdk::tt_time::display_utc(rec.expires_at)
         )));
     }
     Ok(ConsumedChallenge {
@@ -109,7 +110,7 @@ pub async fn consume(
 /// that is *never* answered (a `query` sent to a holder who walks away) would
 /// otherwise linger in the keyspace past its TTL forever. Returns the count
 /// purged. Called by the daemon's retention sweeper.
-pub async fn sweep_expired(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn sweep_expired(ks: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
     let mut purged = 0usize;
     for (k, raw) in ks.prefix_iter_raw(PREFIX.as_bytes().to_vec()).await? {
         // A row we can't parse is left alone — don't delete data we don't
@@ -143,7 +144,7 @@ mod tests {
     #[tokio::test]
     async fn issue_then_consume_round_trips() {
         let (_dir, ks) = fresh_ks();
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let nonce = issue(
             &ks,
             "thread-1",
@@ -163,7 +164,7 @@ mod tests {
     #[tokio::test]
     async fn consume_is_single_use() {
         let (_dir, ks) = fresh_ks();
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         issue(
             &ks,
             "thread-1",
@@ -187,7 +188,8 @@ mod tests {
     #[tokio::test]
     async fn consume_rejects_an_expired_challenge() {
         let (_dir, ks) = fresh_ks();
-        let issued_at = Utc::now() - Duration::minutes(10);
+        let issued_at =
+            vti_rooms::clock::sub(vti_rooms::clock::now(), std::time::Duration::from_secs(600));
         issue(
             &ks,
             "thread-1",
@@ -199,20 +201,26 @@ mod tests {
         .await
         .unwrap();
 
-        let err = consume(&ks, "thread-1", Utc::now()).await.unwrap_err();
+        let err = consume(&ks, "thread-1", vti_rooms::clock::now())
+            .await
+            .unwrap_err();
         assert!(
             matches!(&err, AppError::Validation(m) if m.contains("expired")),
             "{err:?}"
         );
         // Even expired, it was consumed (single-use cleanup).
-        let again = consume(&ks, "thread-1", Utc::now()).await.unwrap_err();
+        let again = consume(&ks, "thread-1", vti_rooms::clock::now())
+            .await
+            .unwrap_err();
         assert!(matches!(&again, AppError::Validation(m) if m.contains("already consumed")));
     }
 
     #[tokio::test]
     async fn consume_rejects_an_unknown_thread() {
         let (_dir, ks) = fresh_ks();
-        let err = consume(&ks, "never-issued", Utc::now()).await.unwrap_err();
+        let err = consume(&ks, "never-issued", vti_rooms::clock::now())
+            .await
+            .unwrap_err();
         assert!(
             matches!(&err, AppError::Validation(m) if m.contains("unknown")),
             "{err:?}"
@@ -222,7 +230,7 @@ mod tests {
     #[tokio::test]
     async fn sweep_expired_removes_only_expired() {
         let (_dir, ks) = fresh_ks();
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         // Stale: issued 10 min ago with the 5-min TTL → expired.
         issue(
             &ks,
@@ -230,7 +238,7 @@ mod tests {
             "did:web:v",
             None,
             DEFAULT_CHALLENGE_TTL,
-            now - Duration::minutes(10),
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(600)),
         )
         .await
         .unwrap();
@@ -252,7 +260,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn concurrent_consumes_succeed_exactly_once() {
         let (_dir, ks) = fresh_ks();
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         for _ in 0..40 {
             issue(
                 &ks,
@@ -280,5 +288,26 @@ mod tests {
             }
             assert_eq!(ok, 1, "a challenge must be consumed exactly once");
         }
+    }
+}
+
+#[cfg(test)]
+mod chrono_fixtures {
+    use super::*;
+
+    /// Reads `json` as chrono wrote it and writes it back: it must come out unchanged.
+    fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>(json: &str) {
+        let parsed: T = serde_json::from_str(json).expect(json);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn a_stored_challenge_written_by_chrono_round_trips() {
+        round_trips::<PresentChallenge>(
+            r#"{"nonce":"n-1","aud":"did:web:vtc.example","expires_at":"2026-03-04T05:06:07.250Z","criterion":"residence"}"#,
+        );
+        round_trips::<PresentChallenge>(
+            r#"{"nonce":"n-2","aud":"did:web:vtc.example","expires_at":"2026-03-04T05:06:07Z"}"#,
+        );
     }
 }

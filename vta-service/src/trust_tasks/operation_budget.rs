@@ -63,8 +63,8 @@
 use std::time::Duration;
 use vta_config::ServerConfig;
 use vta_sdk::trust_tasks::{
-    TASK_ROOMS_KEYS_WATCH_0_1, TASK_ROOMS_KEYS_WATCH_0_2, TASK_VAULT_RELEASE_0_2,
-    TASK_WEBVH_DIDS_CREATE_1_2, TASK_WEBVH_DIDS_DELETE_1_0,
+    TASK_ROOMS_KEYS_WATCH_0_1, TASK_ROOMS_KEYS_WATCH_0_2, TASK_ROOMS_KEYS_WATCH_0_3,
+    TASK_VAULT_RELEASE_0_2, TASK_WEBVH_DIDS_CREATE_1_2, TASK_WEBVH_DIDS_DELETE_1_0,
 };
 pub use vti_trust_task_server::budget::{BudgetClock, Caller, Refused, Scope};
 use vti_trust_task_server::budget::{BudgetConfig, BudgetSpec};
@@ -84,7 +84,9 @@ pub(crate) fn weight(type_uri: &str) -> u32 {
         // Up to 64 rooms, each a presentation minted and signed as the member, a host
         // request and an address minted: not measured, and charged as the heaviest task
         // so one request cannot spend 64 signs for the price of one.
-        TASK_ROOMS_KEYS_WATCH_0_1 | TASK_ROOMS_KEYS_WATCH_0_2 => MAX_WEIGHT,
+        TASK_ROOMS_KEYS_WATCH_0_1 | TASK_ROOMS_KEYS_WATCH_0_2 | TASK_ROOMS_KEYS_WATCH_0_3 => {
+            MAX_WEIGHT
+        }
         _ => 1,
     }
 }
@@ -130,8 +132,25 @@ impl OperationBudget {
     /// Charge one request for `type_uri` from `caller`: a client to its own
     /// share first, then to the appliance budget; a sender without standing to
     /// the unauthenticated budget only.
+    ///
+    /// A task on the code-level [`super::UNCONDITIONED_URIS`] list (the
+    /// person's HCP revocation, HCP 6.2.1) is never charged to a client: no
+    /// bound may refuse it. A sender without standing is charged as ever, so
+    /// the list is no way for a stranger past the unauthenticated budget.
     pub(crate) fn charge(&self, caller: Caller<'_>, type_uri: &str) -> Result<(), Refused> {
+        if matches!(caller, Caller::Client(_)) && super::is_unconditioned(type_uri) {
+            return Ok(());
+        }
         self.0.charge(caller, type_uri)
+    }
+
+    /// Charge one request for `type_uri` to a bucket of its own named `key`
+    /// (a client's share as quota), never to the appliance budget or the one
+    /// shared by senders without standing: an `hcp/grants/relinquish` whose
+    /// token verifies, per grant (`super::separate_budget_key`, the suite's
+    /// question 62).
+    pub(crate) fn charge_separately(&self, key: &str, type_uri: &str) -> Result<(), Refused> {
+        self.0.charge_separately(key, type_uri)
     }
 }
 

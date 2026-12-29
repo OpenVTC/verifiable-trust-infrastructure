@@ -4,26 +4,29 @@
 //! their key and delivered out-of-band (the relayer≠holder / air-gap pattern;
 //! the transport itself is Phase 3). This module is the **issuance op**: it
 //! allocates a revocation-list slot (so the invite is revocable), issues the
-//! VIC through the DTG catalog ([`super::dtg::issue_invitation`]) signed by the
-//! community's local key, and persists the status-list state only after the VIC
-//! builds — so a build failure never permanently burns a slot.
+//! VIC through the DTG catalog ([`super::dtg::issue_invitation`]), attested by
+//! the community's issuer like every credential it issues (VTI-KEY-080 item 5):
+//! at level 2 or 3 the VTA signs it. The slot is reserved under the status-list
+//! lock and the VIC signed outside it ([`crate::status_list::reserve`], S3); a
+//! definitive failure releases the slot, and one where the VTA may have signed
+//! keeps it (L-A).
 
 use affinidi_status_list::StatusPurpose;
-use chrono::Duration;
 use serde_json::Value;
+use std::time::Duration;
 use uuid::Uuid;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
 use crate::status_list;
 
+use super::Issuer;
 use super::dtg;
-use super::signer::LocalSigner;
 use super::vmc::CredentialStatusRef;
 
 /// Default validity for an invitation — short-lived, since an invite is a
 /// one-shot onboarding artifact.
-pub const DEFAULT_INVITATION_VALIDITY: Duration = Duration::days(7);
+pub const DEFAULT_INVITATION_VALIDITY: Duration = Duration::from_secs(604800);
 
 /// Issue a revocable Invitation credential to `subject_did` (a non-member).
 ///
@@ -31,69 +34,79 @@ pub const DEFAULT_INVITATION_VALIDITY: Duration = Duration::days(7);
 /// VIC via the catalog, and stores the updated status-list state. Returns the
 /// signed VIC as JSON.
 ///
+/// The slot stays reserved after a success: the caller MUST store the
+/// invitation's record and then call [`crate::status_list::confirm_issued`]
+/// for it (or [`crate::status_list::settle_unissued`] if storing fails).
+/// A slot left unsettled is kept, revoked, by the next boot's sweep unless an
+/// invitation record names it.
+///
 /// Errors: [`AppError::Internal`] if the revocation list is not provisioned or
 /// is exhausted.
 pub async fn issue_invitation(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     status_lists_ks: &KeyspaceHandle,
     schemas_ks: &KeyspaceHandle,
     subject_did: &str,
     validity: Duration,
     role: Option<&str>,
 ) -> Result<Value, AppError> {
-    // Hold the status-list write lock across allocate → build → store
-    // (P0.1). The raw guard (not `with_locked`) is needed because the VIC
-    // build sits between the allocate and the store so a build failure
-    // doesn't burn the slot (see below) — the guard keeps a concurrent
-    // writer from clobbering this allocation in that window.
-    let _sl_guard = status_list::lock().await;
-    let mut row = status_list::get_state(status_lists_ks, StatusPurpose::Revocation)
-        .await?
-        .ok_or_else(|| {
-            AppError::Internal(
-                "revocation status list not provisioned — set `public_url` + restart".into(),
-            )
-        })?;
+    // Reserve the slot under the status-list lock and let the lock go before
+    // signing (S3): the slot is persisted as assigned (which publishes
+    // nothing), so no concurrent writer can hand it out, and a revocation
+    // never waits on this credential's signature. A failed build or schema
+    // check gives the slot back, so it is not burned.
+    let signed_before = issuer.vta_signatures();
+    // Held while signing: a request cancelled meanwhile keeps the slot rather
+    // than leaving its bit clear until the next boot.
+    let reservation =
+        status_list::pending::Reservation::take(status_lists_ks, StatusPurpose::Revocation).await?;
+    let issued = async {
+        let status_ref = CredentialStatusRef::revocation(
+            reservation.list_credential_id().to_string(),
+            reservation.slot(),
+        );
+        let id = format!("urn:uuid:{}", Uuid::new_v4());
 
-    let slot = status_list::allocate(&mut row).ok_or_else(|| {
-        AppError::Internal(format!(
-            "revocation status list exhausted (capacity = {})",
-            row.capacity
-        ))
-    })?;
+        // An optional role grant rides in `credentialSubject.scopes` as
+        // `role:<name>` — the join policy reads it to admit the invitee at that
+        // role (bounded by the host's no-admin-via-join privilege ceiling).
+        let scopes: Vec<String> = role.map(|r| vec![format!("role:{r}")]).unwrap_or_default();
 
-    let status_ref = CredentialStatusRef::revocation(row.list_credential_id.clone(), slot);
-    let id = format!("urn:uuid:{}", Uuid::new_v4());
+        let vic = dtg::issue_invitation(
+            issuer,
+            subject_did,
+            Some(&id),
+            Some(&status_ref),
+            validity,
+            &scopes,
+        )
+        .await?;
 
-    // An optional role grant rides in `credentialSubject.scopes` as
-    // `role:<name>` — the join policy reads it to admit the invitee at that
-    // role (bounded by the host's no-admin-via-join privilege ceiling).
-    let scopes: Vec<String> = role.map(|r| vec![format!("role:{r}")]).unwrap_or_default();
-
-    // Build first; persist the burned slot only on success.
-    let vic = dtg::issue_invitation(
-        signer,
-        subject_did,
-        Some(&id),
-        Some(&status_ref),
-        validity,
-        &scopes,
-    )
-    .await?;
-
-    // Issue-time schema validation (task 2.3): if an InvitationCredential schema
-    // is registered in the schema store, the VIC must conform before the slot is
-    // committed — so a non-conforming invite never burns a revocation slot.
-    crate::schemas::validate_issued(schemas_ks, &vic).await?;
-
-    status_list::store_state(status_lists_ks, &row).await?;
-
-    Ok(vic)
+        // Issue-time schema validation (task 2.3): if an InvitationCredential
+        // schema is registered in the schema store, the VIC must conform — so a
+        // non-conforming invite never keeps a revocation slot.
+        crate::schemas::validate_issued(schemas_ks, &vic).await?;
+        Ok::<_, AppError>(vic)
+    }
+    .await;
+    if issued.is_err() {
+        // Released only if the VTA cannot have signed anything naming the
+        // slot (L-A); kept, never reused, otherwise.
+        reservation
+            .settle(issuer.vta_signatures() > signed_before)
+            .await;
+    } else {
+        // The caller stores the invitation and then settles the slot
+        // (`confirm_issued`); until then it stays pending (L-B).
+        reservation.hand_over();
+    }
+    issued
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::LocalSigner;
     use crate::status_list::{StatusListState, get_state};
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
@@ -137,11 +150,11 @@ mod tests {
             .count_assigned();
 
         let vic = issue_invitation(
-            &s,
+            &s.issuer(),
             &ks,
             &schemas_ks,
             "did:key:zInvitee",
-            Duration::days(7),
+            Duration::from_secs(604800),
             None,
         )
         .await
@@ -185,11 +198,11 @@ mod tests {
         let schemas_ks = store.keyspace("schemas").unwrap();
         let s = signer();
         let err = issue_invitation(
-            &s,
+            &s.issuer(),
             &ks,
             &schemas_ks,
             "did:key:zInvitee",
-            Duration::days(7),
+            Duration::from_secs(604800),
             None,
         )
         .await
@@ -218,7 +231,7 @@ mod tests {
                 })),
                 kind: SchemaKind::Issues,
                 description: None,
-                created_at: chrono::Utc::now(),
+                created_at: std::time::SystemTime::now(),
                 created_by_did: "did:key:zAdmin".into(),
             },
         )
@@ -232,11 +245,11 @@ mod tests {
             .count_assigned();
 
         let err = issue_invitation(
-            &s,
+            &s.issuer(),
             &ks,
             &schemas_ks,
             "did:key:zInvitee",
-            Duration::days(7),
+            Duration::from_secs(604800),
             None,
         )
         .await

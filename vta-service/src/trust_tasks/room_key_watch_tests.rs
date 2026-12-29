@@ -35,7 +35,7 @@ impl vti_rooms::watch::Signals for ToVta {
             "type": vti_rooms::watch::CHANGED_TYPE,
             "issuer": self.host_did,
             "recipient": address,
-            "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         });
         receive_signal(
@@ -220,6 +220,52 @@ async fn a_watch_through_the_vta_passes_one_signal_on_and_is_forgotten() {
     );
 }
 
+/// A watch armed while its room was in the caller's scope passes nothing on once the room's
+/// end time (`until` on the caller's entry) has passed — before any sweep forgets it. The
+/// signal is dropped before the one-shot watch is spent, so the watch stays for the sweep;
+/// with no end time the same signal fires it (the control).
+#[tokio::test]
+async fn a_watch_passes_nothing_on_after_the_rooms_end_time() {
+    let (host, room, member) = watched_open_room().await;
+    let answer = watch(&member, arm(&member, &host, &[&room.did])).await;
+    assert_eq!(answer["payload"]["watches"][0]["armed"], true, "{answer}");
+    let address = held(&member).await[0].address.clone();
+
+    let caller = admin().did;
+    let original = crate::acl::get_acl_entry(&member.state.acl_ks, &caller)
+        .await
+        .unwrap()
+        .expect("the caller's entry");
+    let mut ended = original.clone();
+    ended.presentation_rooms = Some([room.did.clone()].into());
+    ended.presentation_room_until =
+        [(room.did.clone(), vti_common::auth::session::now_epoch() - 1)].into();
+    vti_common::acl::store_acl_entry(&member.state.acl_ks, &ended)
+        .await
+        .unwrap();
+
+    // The host's signal, straight to the watch's address.
+    let doc = json!({
+        "type": vti_rooms::watch::CHANGED_TYPE, "issuer": host.did, "recipient": address,
+        "payload": { "roomId": room.did, "latestVersion": 1 },
+    });
+    let body = serde_json::to_vec(&doc).unwrap();
+    receive_signal(&member.state, &address, &host.did, &body).await;
+    assert_eq!(
+        held(&member).await.len(),
+        1,
+        "dropped before the watch was spent: nothing passed on"
+    );
+    assert!(passed_on(&member).is_empty());
+
+    // The control: with the entry as it was, the same signal fires the watch.
+    vti_common::acl::store_acl_entry(&member.state.acl_ks, &original)
+        .await
+        .unwrap();
+    receive_signal(&member.state, &address, &host.did, &body).await;
+    assert!(held(&member).await.is_empty(), "the watch fired");
+}
+
 /// Item 5: a re-arm of a watch that has not fired keeps its address (the host's watch is
 /// replaced, not added to); after a signal the next arming takes a new one.
 #[tokio::test]
@@ -303,7 +349,7 @@ async fn past_the_vtas_own_bound_a_room_is_limit_reached() {
                 &format!("did:example:room-{i}"),
                 &host.did,
                 MEDIATOR,
-                Utc::now().timestamp() + 3600,
+                affinidi_time::unix_seconds(crate::clock::now()) + 3600,
             )
             .unwrap();
             member.state.room_key_watches.put(&r).await.unwrap();
@@ -417,7 +463,7 @@ async fn the_sweep_forgets_lapsed_watches_and_those_whose_caller_lost_standing()
     assert_eq!(held(&member).await.len(), 1);
 
     let mut lapsed = held(&member).await.remove(0);
-    lapsed.expires_at = Utc::now().timestamp() - 1;
+    lapsed.expires_at = affinidi_time::unix_seconds(crate::clock::now()) - 1;
     {
         let _g = member.state.room_key_watches.lock().await;
         member.state.room_key_watches.put(&lapsed).await.unwrap();
@@ -453,7 +499,7 @@ async fn act_0_12_completes_a_watch_passing_its_address_through_unaltered() {
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": vti_rooms::watch::WATCH_TYPE,
             "recipient": host.did,
-            "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {
                 "roomId": room.did, "address": address,
                 "sinceVersion": 7, "leaseSeconds": 3600,
@@ -556,9 +602,10 @@ async fn vti_keys_watch_v2_a_live_watch_passes_every_signal_on() {
     let outcome = &answer["payload"]["watches"][0];
     assert_eq!(outcome["armed"], true, "{answer}");
     assert_eq!(outcome["live"], true, "{answer}");
-    let until: chrono::DateTime<Utc> = outcome["expiresAt"].as_str().unwrap().parse().unwrap();
+    let until: std::time::SystemTime =
+        crate::clock::parse(outcome["expiresAt"].as_str().unwrap()).unwrap();
     assert!(
-        until <= Utc::now() + chrono::Duration::seconds(121),
+        until <= crate::clock::now() + std::time::Duration::from_secs(121),
         "the host's 120 s lease"
     );
     assert_eq!(host.received(vti_rooms::watch::WATCH_V2_TYPE), 1);

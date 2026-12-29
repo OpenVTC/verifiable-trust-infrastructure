@@ -355,7 +355,26 @@ impl AuditLog {
 
 /// UTC timestamp in RFC 3339, the format the nodes' own audit rows use.
 pub fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    rfc3339_millis(affinidi_time::now())
+}
+
+/// `instant` in RFC 3339 UTC with exactly three fractional digits
+/// (`2026-12-16T09:30:00.250Z`): the form chrono's
+/// `to_rfc3339_opts(SecondsFormat::Millis, true)` wrote. A finer fraction is
+/// dropped, not rounded. An instant RFC 3339 cannot write (a year past 9999)
+/// gets its `Debug` form rather than a panic: this is a log line.
+fn rfc3339_millis(instant: std::time::SystemTime) -> String {
+    let Ok(secs) = affinidi_time::format_rfc3339_secs(instant) else {
+        return format!("{instant:?}");
+    };
+    // The fraction past the whole second `format_rfc3339_secs` wrote, which
+    // rounds toward the earlier second before the epoch too.
+    let nanos = match instant.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => after.subsec_nanos(),
+        Err(before) => (1_000_000_000 - before.duration().subsec_nanos()) % 1_000_000_000,
+    };
+    let whole = secs.strip_suffix('Z').unwrap_or(&secs);
+    format!("{whole}.{:03}Z", nanos / 1_000_000)
 }
 
 /// Monotonic call ids, shared by the stderr and audit logs.
@@ -440,6 +459,23 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_keep_three_fractional_digits() {
+        use std::time::{Duration, UNIX_EPOCH};
+        // 2026-12-13T05:00:00Z
+        let t = UNIX_EPOCH + Duration::from_secs(1_797_138_000);
+        assert_eq!(rfc3339_millis(t), "2026-12-13T05:00:00.000Z");
+        assert_eq!(
+            rfc3339_millis(t + Duration::from_nanos(250_999_999)),
+            "2026-12-13T05:00:00.250Z"
+        );
+        assert_eq!(
+            rfc3339_millis(UNIX_EPOCH - Duration::from_millis(250)),
+            "1969-12-31T23:59:59.750Z"
+        );
+        assert_eq!(now_rfc3339().len(), "2026-12-13T05:00:00.000Z".len());
+    }
 
     #[test]
     fn unnamed_strings_are_elided() {

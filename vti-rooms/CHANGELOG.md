@@ -2,6 +2,379 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.68.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.67.0...vti-rooms-v0.68.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.66.0...vti-rooms-v0.67.0) — 2026-12-27
+
+
+## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.65.0...vti-rooms-v0.66.0) — 2026-12-26
+
+
+## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.64.0...vti-rooms-v0.65.0) — 2026-12-23
+
+
+## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.63.0...vti-rooms-v0.64.0) — 2026-12-20
+
+
+## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.61.0...vti-rooms-v0.63.0) — 2026-12-18
+
+
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.59.0...vti-rooms-v0.61.0) — 2026-12-17
+
+
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.58.0...vti-rooms-v0.59.0) — 2026-12-16
+
+
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.57.0...vti-rooms-v0.58.0) — 2026-12-15
+
+
+## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.56.0...vti-rooms-v0.57.0) — 2026-12-14
+
+
+### Changed
+
+- Affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common ([#3282](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3282))
+
+* refactor!: affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common
+
+  Moves the did:webs stack to affinidi-did-webs 0.17 (affinidi-keri 0.11,
+  did-scid 0.8, affinidi-did-resolver-cache-sdk 0.11.1) and affinidi-vc 0.4,
+  and removes chrono from vta-sdk and vti-common, so a consumer of those two
+  (webvh-service, trust-registry) no longer needs the RUSTSEC-2026-0543 ignore
+  on VTI's account. Time is std `SystemTime` / `Duration` and the first-party
+  `affinidi-time` crate.
+
+  affinidi-tdk stays at 0.55: 0.56 changes only the optional did-webs / did-scid
+  dependencies VTI does not enable, and test-mediator 0.62 (a dev-dependency)
+  needs ^0.55, so 0.56 would put two affinidi-tdk copies in the graph. VTI takes
+  did-webs 0.17 directly; every crate above resolves to one copy, with no new
+  cargo-deny skip. deploy/nitro/enclave-proxy moves with it.
+
+  Wire formats are unchanged:
+  - Trust Task `issuedAt` / `expiresAt` and every `_secs` stamp keep whole
+    seconds with `Z`; serde timestamps keep chrono's form (`Z`, 0/3/6/9
+    fractional digits).
+  - Audit chain digests, checkpoint signatures, audit storage keys and the
+    audit-log `recordedAt` keep chrono's `to_rfc3339` form (`+00:00`), so
+    existing chains and checkpoints verify unchanged.
+  - Response bodies built with `json!` (chunked backup and HCP transfer,
+    room blob targets, website uploads, the MCP bridge's `retryAfter`) write
+    RFC 3339, never `SystemTime`'s own serde form.
+  - Expiry, freshness and window checks compare instants and refuse on
+    overflow (fail closed): card and statement windows, auth retry windows,
+    provisioning credential and request validity, the acceptance window,
+    presigned-URL reuse, idempotency grace.
+
+  Behaviour changes:
+  - Timestamps are parsed as strict RFC 3339: chrono's lenient forms (a space
+    for `T`) are refused. An HTTP-date `Retry-After` is read by a std parser
+    (IMF-fixdate and `+hhmm` offsets; RFC 850 and asctime forms are refused).
+  - A timestamp past year 9999 cannot be written: where a request states one,
+    it is refused (`BadIssuedAt`, `Validation`) instead of formatted as
+    `+10000-…`.
+  - `VtaError::Unavailable` / `RateLimited` and `TaskConsentError::Expired`
+    display their instant as RFC 3339 instead of chrono's `… UTC` form.
+  - provision/integration refuses a `vcValiditySeconds` that is not positive
+    rather than issuing an already-expired credential, and the VTA's
+    `--vc-validity-hours` refuses one that is not positive and finite.
+
+  Breaking API changes (vta-sdk, vti-common and the crates on them):
+  - Every `chrono::DateTime<Utc>` in a public type, field or signature is
+    `std::time::SystemTime`; every `chrono::Duration` is `std::time::Duration`.
+    This includes the SDK's wire and client types, `VtaError::Unavailable` /
+    `RateLimited` (`retry_after`), `TaskConsentError::Expired`,
+    `vetting::card::{MAX_CARD_VALIDITY, CLOCK_SKEW}`,
+    `vetting::max_statement_age` / `parse_iso8601_duration`,
+    `provision_integration::{DEFAULT_VALIDITY, VtaAuthorizationParams::with_validity}`,
+    `ProvisionRequestBuilder::validity`, `BootstrapRequest::sign`,
+    `verify_template_bootstrap`, vti-common's `trust_task::ACCEPTANCE_WINDOW`,
+    `AcceptanceWindow { max_age, clock_skew, expiry_horizon }`,
+    `acceptance::retain_until`, `IdempotencyStore::claim_retained`'s grace,
+    `blob_store` presigned requests, the telemetry filter and the backup
+    bundle records.
+  - `vta_sdk::tt_time`: `to_chrono`, `to_naive_date` and `to_rfc3339_date` are
+    gone; `to_timestamp` / `stamp` take `impl Into<SystemTime>`; new
+    `rfc3339_secs`, `stamp_secs`, `now_rfc3339_secs`, `rfc3339_offset`,
+    `now_rfc3339_offset`, `truncate_to_seconds` and `parse_http_date`.
+  - `vti_common::backup_transfer::sweeper::RETENTION_DURATION_HOURS` is `u64`.
+  - vta-sdk's `vetting` feature still pulls chrono through dtg-credentials 0.18,
+    whose API is chrono's; it is used only at that boundary. vti-common's
+    `policy` (regorus) and `blob-s3` / `blob-gcs` (object_store) features pull it
+    through those crates.
+  - vta-audit, vti-trust-task-server, vti-oob-server, vta-test-support and
+    vta-webvh drop chrono too. The other crates keep it internally and convert
+    at the SDK boundary.
+
+
+
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.55.0...vti-rooms-v0.56.0) — 2026-12-13
+
+
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.54.0...vti-rooms-v0.55.0) — 2026-12-12
+
+
+## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.53.0...vti-rooms-v0.54.0) — 2026-12-08
+
+
+### Fixed
+
+- **rooms**: Validate index builds against writes; fix(store): flush only replayed bytes at start ([#3128](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3128))
+
+Two intermittent CI failures.
+
+  1. Journal-seqno tests saw one record too many (vti-common
+     moves_commit_as_one_journal_record, vtc-service
+     an_entry_and_its_index_commit_as_one_journal_record, vta-service
+     a_write_commits_its_record_and_index_as_one_journal_record).
+
+     The flusher measured "what the journal replay put back" on its own
+     thread, after #3103's first disk-use report. A thread scheduled late
+     counted the caller's own first writes as replayed and sealed them;
+     when fjall's flush worker registers the new table it allocates a
+     sequence number (lsm-tree upgrade_version), so the database seqno moved
+     between a test's two reads of it. The startup figure is now read in
+     Flusher::spawn, before the caller has the store. Every journal_seqno
+     test opens a fresh store, so none sees a flush any more.
+
+  2. vti-rooms vti_b158_an_unlocked_head_during_writes_is_over_one_state
+     (a real bug in the VTI-B158 fix). An unlocked head() reaches ensure(),
+     whose build() listed the records, then read the leaf keys in a later
+     snapshot and removed every leaf the listing did not account for, with
+     no precondition. A record written between the two (the writer having
+     indexed the room itself) lost its leaf and version rows for good, and
+     every later head left it out. A build now claims the head row with a
+     `building` marker before listing, and every batch it writes requires
+     that marker: a write (which always replaces the head row), a forget or
+     a migration stops a stale build. Callers finding a build under way
+     finish it under the same marker; readers treat the marker as unindexed.
+
+
+
+### Security
+
+- Close open low findings, slice 3 (SEC-4254) ([#3121](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3121))
+
+* security: close open low findings, slice 3 (SEC-4254)
+
+  Fix VTI-B093 (caught-host gate is now a read allowlist), B096 (durable
+  audit row for passkey login), B101 (per-approver NoRoute warn throttle),
+  B121 (retry invite revoke, report a live old invite), B122 (npm installs
+  with --ignore-scripts), B135 (amortised limiter sweep), B153 (length bound
+  before multibase decode), B165 (shell-quote pasteable command values).
+
+  B107, B109, B115, B123, B133, B137, B138, B148, B150, B161 and B162 are
+  rejected with reasons in the PR description.
+
+
+
+## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.52.0...vti-rooms-v0.53.0) — 2026-12-06
+
+
+## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.51.0...vti-rooms-v0.52.0) — 2026-12-06
+
+
+### Security
+
+- Close remaining low findings in wipe, vault retry, room head, auth challenge and counters (SEC-4254) ([#3080](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3080))
+
+- VTI-B029: memory wipe re-lists after each delete pass (at most 4 passes)
+    and fails naming the survivors if the context is still not empty.
+  - VTI-B062: vault/upsert/0.4 is classified Keyed, not RetrySafe, so it is
+    never blind-resent after a lost reply and is deduped on the idempotency key.
+  - VTI-B158: the room head scan is validated against the head row (the
+    room's sequence lock) and rescanned if a write landed during it.
+  - VTI-B142: the unenrolled-challenge warning is bounded by a process-wide
+    windowed budget, with a summary line per window.
+  - VTI-B143: unenrolled subjects take the per-DID cap lock, make the same
+    pending-challenge read and an empty take_session claim, so both paths do
+    equivalent store work. Nothing is persisted.
+  - VTI-B191: counter allocation locks per counter key (weak-reference map)
+    instead of one process-wide mutex, with concurrency tests.
+  - cnm-cli: the config-session warning prints sessions_path(), which fixes
+    the dead-code clippy failure and the wrong path on macOS.
+
+- Close check-then-act races with atomic store writes (SEC-4254) ([#3074](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3074))
+
+Replace read-then-write sequences with the store's existing atomic
+  primitives (insert_if_absent, move_if_unchanged, conditional batches) or,
+  where none fits, a per-key serialisation, and add concurrency tests that
+  race the operations.
+
+  - VTI-B083: internal key create. vta-keys `internal::generate` stores the
+    secret with insert_raw_if_absent; the KeyRecord write is insert_if_absent.
+    Concurrent creates of one id no longer overwrite the winner's secret.
+  - VTI-B098: acl/swap-key checks newSubject against the verified holder
+    inside the operation (new `swap_acl_to`) before anything is written, and
+    the rotation is one move_acl_entry_if_unchanged instead of store+delete.
+  - VTI-B173: acl create is one conditional batch: subject absent and the
+    granter's own row unchanged since its authority was checked.
+  - VTI-B064: the SDK's file session backend replaces sessions.json by
+    temp file + fsync + rename under an exclusive lock file, and refuses to
+    overwrite a file that does not parse.
+  - VTI-B125: member departure re-checks "nothing left to remove" under the
+    executor's lock, so a racing second removal is notFound rather than a
+    second departure, audit row and notice.
+  - VTI-B132 (and B183): join submit is serialised per applicant from the
+    open-request check to the store, so one applicant cannot hold two open
+    requests.
+  - VTI-B147: every write of a room row is a compare-and-set (update_room),
+    so an epoch prune and a record write cannot roll back each other's
+    next_version / epoch_floor; advance_epoch is atomic too, and
+    create_room uses insert_if_absent.
+  - VTI-B155: put_record and curate_record make the record write
+    conditional on the row they checked, so expected_version / create-only
+    hold without relying on the caller's lock.
+  - VTI-B091: room anchor publish pins expected_version_id to the log head
+    its witness check read.
+
+- Opaque internal errors with correlation ids, uniform not-found answers, capped listings (SEC-4254) ([#3069](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3069))
+
+Fixes a batch of Low findings from the SEC-4254 review. Each falls under one of
+  two themes.
+
+  Errors and existence oracles
+  - Every routed `internalError` passes through one funnel
+    (vti-trust-task-server `reject_with`). The cause a handler wrote is logged
+    under the error document's id. The wire carries the opaque sentence plus
+    "(correlation id urn:uuid:...)" (B113 and every hand-built reason like it).
+  - REST: `AppError`'s internal-fault variants (Internal, Config, Io, Store,
+    Serialization, SecretStore, Secrets, Vsock) answer 500 with
+    `{"error": "internal error (correlation id ...)", "correlationId": ...}`.
+    The cause is logged under the same id.
+  - The rooms signing and oracle paths keep source chains, serde errors and
+    host-chosen reply types in the log, not the message (B094, B095, B176).
+  - A body-parse refusal keeps the parser's verdict, which keyring VTI-09
+    requires. It drops the line and column, is capped at 160 chars, escapes
+    control characters and carries a correlation id (B103).
+  - webvh: "absent" and "in a context you cannot reach" now give the same 404
+    message, and that message names no context (B114, plus the agent-name
+    lookup).
+  - keys show, rename, revoke and set-exportable use
+    `load_record_in_caller_scope`, so absent and out-of-scope keys get the same
+    answer. The internal-key refusal comes after the scope check (B085).
+  - persona/claim-types/list sends its operator report (rejected rows, file
+    error) to super-admins only. The file error no longer names a path (B106).
+  - Reflected peer text is bounded and control-escaped with the new
+    `vti_common::error::quote_untrusted`. This covers webvh library rejections
+    (B081) and vault format tags (B116).
+
+  Caps
+  - `vti_common::pagination::clamp_limit` (default and max, saturating).
+    keys/list clamps to 200 instead of accepting a `u64::MAX` limit (B082).
+  - rooms/epoch/chain applies `fromEpoch` and `limit` in a descending store
+    scan. An absent limit means 500, the schema maximum (B149, B193).
+  - vtc/rooms/list pages by keyset in the store
+    (`vti_rooms::storage::list_rooms_page`) instead of loading and sorting
+    every room per call. The cursor is now `k<base64url room id>`, and an old
+    offset cursor is refused as foreign (B157, B199).
+  - A presentation may carry at most 16 witness statements, because each one
+    scans every relationship (B128, which also bounds B129).
+
+
+
+## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.50.0...vti-rooms-v0.51.0) — 2026-12-05
+
+
+### Added
+
+- **specs**: Pin the latest trust task versions ([#3024](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3024))
+
+Re-resolve every pin against https://trusttasks.org and pin the newer
+  versions of tasks VTI already speaks.
+
+  - Drafts changed in place, re-pinned: the auth/oob request, claim,
+    identify, prove, respond, grant and redeem versions served now,
+    auth/step-up/approve-request 0.5, push/register 0.2, rooms/keys/list
+    0.2 and rooms/records/put 0.1-0.5 (deprecation notes only), and
+    rooms/{epoch,keys}/chain 0.3, whose EpochFloorAuthority text adds the
+    notAhead check and states that its recipient and age are not checked.
+    The key holder already does all three (room_group::verify_floor_authority).
+  - Newly pinned beside the versions served: auth/oob claim 0.3, grant 0.4,
+    identify 0.2, prove 0.4, redeem 0.3, request 0.3 and respond 0.4 (device
+    enrolment, 4-digit match numbers); auth/step-up/approve-request 0.6;
+    push/register 0.3 (selfControl); rooms/records/put 0.6 (2 MiB request
+    documents); vta/did-templates/{create,get,list,update} 3.2 (keyRoles,
+    schemaVersion 3). None is served or sent yet; the versions still
+    served carry allow(deprecated) with the reason.
+  - vta-sdk: room_list asks rooms/keys/list 0.3, falling back to 0.2 at a
+    VTA without it, and answers the 0.3 response (readMarker under
+    includePersonal).
+  - vti-rooms holds an open record's members to put 0.6's schema, whose
+    members are 0.5's.
+
+  Not pinned: vta/webvh/dids/rotate-keys 2.0 and update 2.1, retired in the
+  registry in favour of vta/dids/keys/rotate and vta/dids/update.
+
+
+
+## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.49.0...vti-rooms-v0.50.0) — 2026-12-04
+
+
+### Fixed
+
+- **specs**: Require vti-specs-rooms 0.13.1, which the rooms chain 0.3 types first ship in ([#3021](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3021))
+
+vti-specs 0.25 re-exports vti_specs_rooms::rooms, and vta-sdk 0.102 names rooms::keys::chain::v0_3 through it; vti-rooms names rooms::epoch::chain::v0_3 directly. Both modules first shipped in vti-specs-rooms 0.13.1 ([#2994](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2994)), but both crates required ^0.13, so a lock holding 0.13.0 satisfied the requirement and failed to compile (unresolved import chain::v0_3). Seen adopting vta-sdk 0.102 in the mediator, where the fix was a manual cargo update -p vti-specs-rooms. The workspace lock is already on 0.13.1 and does not change.
+
+
+
+## [0.49.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.48.0...vti-rooms-v0.49.0) — 2026-12-03
+
+
+## [0.48.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.47.0...vti-rooms-v0.48.0) — 2026-12-02
+
+
+### Security
+
+- **rooms**: Raise an epoch floor only on the room admin's prune ([#2994](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2994))
+
+A floor makes a member's key holder discard keys for good, and until now it
+  was raised on a bare number: relayed by the member's client on
+  rooms/keys/chain/0.2, or served by whichever host the caller named on backfill
+  and catch-up. Nothing maps a room to its host, so a host's number is not the
+  room's decision (trust-tasks-tf #1477, EpochFloorAuthority).
+
+  Hosts keep each prune request exactly as received and serve it as
+  epochFloorAuthority on rooms/epoch/chain/0.3 (vti_rooms_host::dispatch_received).
+  The VTA raises its floor only on a verified authority: a prune of this room,
+  its proof made by its issuer, a chain from the room conferring admin at its
+  issuedAt, not withdrawn (vti_rooms_dtg::floor, room_group::verified_floor).
+  rooms/keys/chain/0.3 and rooms/keys/backfill/0.3 are served; 0.2 keeps rungs
+  and raises no floor; #2947's cap is removed; backfill and catch-up fetch with
+  epoch/chain 0.3, falling back to 0.2.
+
+
+
+## [0.47.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.45.0...vti-rooms-v0.47.0) — 2026-12-01
+
+
+## [0.45.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.44.0...vti-rooms-v0.45.0) — 2026-12-01
+
+
+### Fixed
+
+- **vtc-service**: Subscribe to unprocessable-frame reports before the mediator socket opens ([#2936](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2936))
+
+The SDK reports a frame it could not unpack on a broadcast channel, which
+  reaches only the receivers that exist when it is sent. The VTC subscribed
+  after build_messaging had connected the websocket and after publishing its
+  messaging handle, so a frame reported in between was never counted in
+  unprocessable_seen. inbox_collection::an_unreadable_frame_is_deleted_by_the_sdk_and_counted
+  hit exactly that window (SDK deleted 3, VTC counted 0). build_messaging now
+  subscribes right after ATM::new and hands the receiver on.
+
+  vti-rooms' watch tests waited a fixed 400 ms for a signal sent from a
+  spawned task; on a loaded runner it had not run yet
+  (vti_watch_v2_a_request_without_live_makes_the_watch_one_shot). Tests that
+  expect a signal now wait for it (up to 10 s), then settle 400 ms so a
+  signal too many still shows.
+
+
+
 ## [0.44.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.42.0...vti-rooms-v0.44.0) — 2026-11-28
 
 

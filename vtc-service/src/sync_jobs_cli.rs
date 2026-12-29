@@ -29,8 +29,8 @@
 //! shape for the same reason.
 
 use std::path::PathBuf;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use vti_common::store::KeyspaceHandle;
 
@@ -43,10 +43,15 @@ use vta_sdk::display_name::shorten_did;
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Open the `sync_queue` keyspace on a stopped daemon.
-fn open(config_path: Option<PathBuf>) -> Result<KeyspaceHandle, Box<dyn std::error::Error>> {
+/// Open the `sync_queue` keyspace on a stopped daemon, encrypted under the
+/// storage key as the daemon opens it (SEC-4254).
+async fn open(config_path: Option<PathBuf>) -> Result<KeyspaceHandle, Box<dyn std::error::Error>> {
     let config = AppConfig::load(config_path)?;
-    let store = crate::store::offline::open_offline(&config.store)?;
+    let store = crate::store::at_rest::AtRestStore::offline_from_config(
+        crate::store::offline::open_offline(&config.store)?,
+        &config,
+    )
+    .await?;
     Ok(store.keyspace(keyspaces::SYNC_QUEUE)?)
 }
 
@@ -74,7 +79,7 @@ fn state_label(state: SyncJobState) -> &'static str {
 /// scheduled when it was, and the RTBF timer identifies its own jobs by it.
 /// Clearing it would hide an erasure-batched removal from the timer that is
 /// meant to be holding it.
-pub fn requeue(job: &mut SyncJob, now: DateTime<Utc>) {
+pub fn requeue(job: &mut SyncJob, now: SystemTime) {
     job.state = SyncJobState::Pending;
     job.attempts = 0;
     job.next_attempt_at = now;
@@ -86,7 +91,7 @@ pub fn requeue(job: &mut SyncJob, now: DateTime<Utc>) {
 /// Defaults to `Failed` rows only, because those are the ones that need a
 /// human: everything else is either moving or will move on its own.
 pub async fn run_list(config_path: Option<PathBuf>, all: bool) -> CliResult {
-    let ks = open(config_path)?;
+    let ks = open(config_path).await?;
     let mut jobs = list_sync_jobs(&ks).await?;
     if !all {
         jobs.retain(|j| j.state == SyncJobState::Failed);
@@ -123,7 +128,7 @@ pub async fn run_list(config_path: Option<PathBuf>, all: bool) -> CliResult {
             println!("    error:  {err}");
         }
         if let Some(at) = j.last_attempted_at {
-            println!("    last attempt: {at}");
+            println!("    last attempt: {}", crate::clock::display(at));
         }
     }
 
@@ -158,7 +163,7 @@ pub async fn run_retry(
     if job_id.is_none() && !all {
         return Err("pass --job-id <id>, or --all to retry every failed job".into());
     }
-    let ks = open(config_path)?;
+    let ks = open(config_path).await?;
 
     let targets: Vec<SyncJob> = match &job_id {
         Some(id) => {
@@ -186,7 +191,7 @@ pub async fn run_retry(
         return Ok(());
     }
 
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut requeued = 0usize;
     for mut job in targets {
         // Only `Failed` rows are eligible. A pending or in-flight row belongs
@@ -227,7 +232,7 @@ pub async fn run_retry(
 /// stays as the registry currently has them; discarding changes nothing
 /// upstream.
 pub async fn run_discard(config_path: Option<PathBuf>, job_id: String) -> CliResult {
-    let ks = open(config_path)?;
+    let ks = open(config_path).await?;
     let uuid = Uuid::parse_str(&job_id).map_err(|e| format!("not a job id: {e}"))?;
 
     let Some(job) = get_sync_job(&ks, uuid).await? else {
@@ -259,6 +264,7 @@ pub async fn run_discard(config_path: Option<PathBuf>, job_id: String) -> CliRes
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use crate::clock;
 
     use super::*;
     use crate::registry::SyncJobKind;
@@ -283,7 +289,7 @@ mod tests {
             "permanent registry failure: registry rejected registry/record/put: unsupportedType"
                 .into(),
         );
-        job.next_attempt_at = Utc::now() + chrono::Duration::days(1);
+        job.next_attempt_at = SystemTime::now() + clock::days(1);
         job
     }
 
@@ -296,14 +302,14 @@ mod tests {
         let mut job = failed(SyncJobKind::PublishMember, "did:key:zMember");
         store_sync_job(&ks, &job).await.unwrap();
 
-        requeue(&mut job, Utc::now());
+        requeue(&mut job, SystemTime::now());
         store_sync_job(&ks, &job).await.unwrap();
 
         let back = get_sync_job(&ks, job.id).await.unwrap().unwrap();
         assert_eq!(back.state, SyncJobState::Pending);
         assert_eq!(back.attempts, 0);
         assert!(back.last_error.is_none());
-        assert!(back.is_dispatchable(Utc::now()));
+        assert!(back.is_dispatchable(SystemTime::now()));
     }
 
     /// `rtbf_batched` survives a requeue. It is how the RTBF timer recognises
@@ -314,7 +320,7 @@ mod tests {
         let mut job = failed(SyncJobKind::MarkDeparted, "did:key:zGone");
         job.rtbf_batched = true;
 
-        requeue(&mut job, Utc::now());
+        requeue(&mut job, SystemTime::now());
 
         assert!(job.rtbf_batched, "RTBF marker must survive a retry");
     }
@@ -353,14 +359,14 @@ mod tests {
         drop(ks);
 
         // `run_discard` opens the store itself, so this asserts the guard
-        // through the real entry point rather than a re-implementation.
+        // through the real entry point rather than a re-implementation. No
+        // `vtc_did`: a set-up VTC's offline commands open the store under the
+        // storage key from its secret store (SEC-4254), which this fixture
+        // does not have; the guard is the same either way.
         let config = dir.path().join("config.toml");
         std::fs::write(
             &config,
-            format!(
-                "vtc_did = \"did:key:zVtc\"\n[store]\ndata_dir = \"{}\"\n",
-                dir.path().display()
-            ),
+            format!("[store]\ndata_dir = \"{}\"\n", dir.path().display()),
         )
         .unwrap();
         let err = run_discard(Some(config), in_flight.id.to_string())

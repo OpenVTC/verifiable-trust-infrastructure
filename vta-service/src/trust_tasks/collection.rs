@@ -62,8 +62,9 @@ fn respond<R: serde::de::DeserializeOwned + serde::Serialize>(
     }
 }
 
-fn rfc3339(t: chrono::DateTime<chrono::Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+/// Whole seconds with `Z`. Takes the engine's instants as they are.
+fn rfc3339(t: impl Into<std::time::SystemTime>) -> String {
+    crate::clock::rfc3339_secs(t.into())
 }
 
 async fn audit(state: &AppState, action: &str, actor: &str, context: &str, detail: &str) {
@@ -109,7 +110,7 @@ pub(super) async fn handle_claim(
         &context,
         &identifier,
         duration,
-        chrono::Utc::now(),
+        crate::clock::now(),
     )
     .await
     {
@@ -175,7 +176,7 @@ pub(super) async fn handle_release(
     let p = &doc.payload;
     let context = str_of(p, "contextId").unwrap_or_default().to_string();
     let identifier = str_of(p, "identifier").unwrap_or_default().to_string();
-    match engine::release(state, auth, &context, &identifier, chrono::Utc::now()).await {
+    match engine::release(state, auth, &context, &identifier, crate::clock::now()).await {
         Ok(released) => {
             let mut body = json!({ "identifier": released.identifier });
             if let (Some(ends_at), Some(claimant)) = (released.ends_at, &released.claimant) {
@@ -236,7 +237,7 @@ pub(super) async fn handle_list(
         &filter,
         str_of(p, "cursor"),
         limit,
-        chrono::Utc::now(),
+        crate::clock::now(),
     )
     .await
     {
@@ -313,7 +314,7 @@ pub(super) async fn handle_settings_set(
         auth,
         &context,
         parsed.collect_by_default,
-        chrono::Utc::now(),
+        crate::clock::now(),
     )
     .await
     {
@@ -447,8 +448,11 @@ pub(crate) async fn answer_collected(
         }
     };
     if !matches!(classify(&received), Inbound::Request) {
-        // The VTA sends nothing as a persona, so no reply is awaited, and an
-        // error is terminal.
+        // A reply to a request this VTA sent as the identifier
+        // (`operations::send_as::send_as_and_wait`) goes to its waiter, if the
+        // party it went to signed it; anything else that is not a request is
+        // terminal and is not answered.
+        super::deliver_reply(state, body).await;
         return None;
     }
     let recipient = received["recipient"].as_str().map(str::to_string);
@@ -457,13 +461,15 @@ pub(crate) async fn answer_collected(
     // One bound for the node, whatever identifier a message was collected for
     // (VTI-NTF-088): a sender with no entry here counts against the bound for
     // senders without standing.
-    let now_unix = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or_default();
-    let has_standing = vti_common::acl::get_acl_entry(&state.acl_ks, sender)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|e| !e.is_expired(now_unix));
-    let caller = if has_standing {
+    let now_unix = crate::clock::now_secs_u64();
+    let has_standing = match vti_common::acl::get_acl_entry(&state.acl_ks, sender).await {
+        Ok(Some(e)) => vti_common::acl::entry_stands(&state.acl_ks, &e, now_unix).await,
+        _ => false,
+    };
+    // VTI-PEV-021: an invitee's operation is charged to the budget for senders without
+    // standing, whatever the invitee's relationship with the principal.
+    let invitee = is_invitee_task(&type_uri);
+    let caller = if has_standing && !invitee {
         super::operation_budget::Caller::Client(sender)
     } else {
         super::operation_budget::Caller::Unauthenticated
@@ -472,9 +478,9 @@ pub(crate) async fn answer_collected(
         if refused.scope == super::operation_budget::Scope::Unauthenticated {
             return None;
         }
-        let retry_after = chrono::Duration::from_std(refused.retry_after)
-            .ok()
-            .and_then(|d| chrono::Utc::now().checked_add_signed(d));
+        let retry_after = crate::clock::now()
+            .checked_add(refused.retry_after)
+            .and_then(|t| vta_sdk::tt_time::to_timestamp(t).ok());
         let outcome = super::reject_trust_task(body, RejectReason::Unavailable { retry_after });
         return as_persona(me, recipient.as_deref(), outcome).await;
     }
@@ -493,7 +499,15 @@ pub(crate) async fn answer_collected(
     };
     let relay = type_uri == vta_sdk::trust_tasks::TASK_NOTIFICATIONS_RELAY_0_1;
     let notify = type_uri == vta_sdk::trust_tasks::TASK_NOTIFICATIONS_NOTIFY_0_1;
-    let outcome = if !(notify || relay) {
+    let outcome = if invitee && me.addressed_here(recipient.as_deref()) {
+        // VTI-NTF-087's exception: an operation of the person-hosted events chapter addressed
+        // to a host this VTA holds is served, as the host (VTI-PEV-020 – 031).
+        if let Err(reason) = super::bind_document_to_sender(state, sender, body).await {
+            reject_with(&doc, reason)
+        } else {
+            answer_invitee(state, me, sender, doc).await
+        }
+    } else if !(notify || relay) {
         // VTI-NTF-087: not performed, not held, not relayed — refused as an
         // operation this identifier does not serve (VTI-OPS-081).
         tracing::info!(identifier = %me.identifier, %type_uri,
@@ -515,6 +529,57 @@ pub(crate) async fn answer_collected(
         take_delivery(state, me, sender, &doc, (&received, body), relay).await
     };
     as_persona(me, recipient.as_deref(), outcome).await
+}
+
+/// Whether `type_uri` is an invitee operation of the person-hosted events chapter
+/// (`vta/events/invitee/*`, `vta/findtime/invitee/*`), which VTI-NTF-087 lets a collected host
+/// serve.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+fn is_invitee_task(type_uri: &str) -> bool {
+    [
+        vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_SHOW_0_1,
+        vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_REGISTER_0_1,
+        vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_WITHDRAW_0_1,
+        vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_ACCESS_SHOW_0_1,
+        vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_MINE_LIST_0_1,
+        // A request to find a time (VTI-PEV-052): the exception extended to this family.
+        vta_sdk::trust_tasks::TASK_VTA_FINDTIME_INVITEE_SHOW_0_1,
+        vta_sdk::trust_tasks::TASK_VTA_FINDTIME_INVITEE_ANSWER_0_1,
+    ]
+    .contains(&type_uri)
+}
+
+/// An invitee operation addressed to `me`, the host, from the proven `sender`.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+async fn answer_invitee(
+    state: &AppState,
+    me: &CollectedIdentity,
+    sender: &str,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use super::hosted_invitations as hi;
+    let call = hi::InviteeCall {
+        context_id: &me.context_id,
+        host: &me.identifier,
+        sender,
+    };
+    let uri = doc.type_uri.to_string();
+    let uri = uri.as_str();
+    if uri == vta_sdk::trust_tasks::TASK_VTA_FINDTIME_INVITEE_SHOW_0_1 {
+        super::findtime::handle_invitee_show(state, &call, doc).await
+    } else if uri == vta_sdk::trust_tasks::TASK_VTA_FINDTIME_INVITEE_ANSWER_0_1 {
+        super::findtime::handle_invitee_answer(state, &call, doc).await
+    } else if uri == vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_SHOW_0_1 {
+        hi::handle_invitee_show(state, &call, doc).await
+    } else if uri == vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_REGISTER_0_1 {
+        hi::handle_invitee_register(state, &call, doc).await
+    } else if uri == vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_WITHDRAW_0_1 {
+        hi::handle_invitee_withdraw(state, &call, doc).await
+    } else if uri == vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_ACCESS_SHOW_0_1 {
+        hi::handle_invitee_access_show(state, &call, doc).await
+    } else {
+        hi::handle_invitee_mine_list(state, &call, doc).await
+    }
 }
 
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
@@ -544,7 +609,7 @@ async fn take_delivery(
         Ok(d) => d,
         Err(e) => return super::notifications::refuse_chain(doc, &e, relay),
     };
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     // This node's own receipt checks, at the time of collection in the place
     // of the hand-over (VTI-NTF-055 as VTI-NTF-086 applies it).
     let first_seen = match super::admit_carried_document(state, doc, now).await {

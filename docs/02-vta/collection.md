@@ -159,7 +159,7 @@ pnm collection list    --context personal [--collector none]
   cleaning up after a lost device — the claim becomes **unrenewable** and still ends at its end
   (`claimNotRenewable` on the next renewal); the VTA resumes only after the end plus its skew. A
   claim whose claimant loses standing (entry removed, expired, or narrowed) is unrenewable too. A
-  rollover of the claimant's entry or a key swap (`acl/swap-key`) carries the claim.
+  key swap of the claimant's entry (`acl/swap-key`) carries the claim.
 - **List** (VTI-NTF-091): every identifier above, with its collector, the claim's claimant, end
   and renewability, or why nobody collects for it. Nothing about another context.
 
@@ -202,15 +202,48 @@ pnm collection list    --context personal [--collector none]
   keys and leaves any claim in place. When the document names a different mediator the VTA
   collects at the new one; it does **not** yet keep collecting at the previous one for a period
   (a SHOULD of VTI-NTF-090).
+- **An identifier that no longer resolves.** The mediator authenticates a session by resolving
+  the identifier, so the VTA resolves it first, before it loads any key (and writes any
+  `key.internal_use` row). One that does not resolve is retried with the usual backoff, capped at
+  10 minutes, loading nothing. After **6** failures in a row it is **parked**: the VTA logs one
+  warning naming the identifier and the command that deletes it, then tries it only every
+  **6 hours**, so it starts collecting again by itself if the identifier comes back. A pass in
+  which no identifier resolves at all (two or more tried) is read as the resolver or the VTA's
+  network being down: it backs off, and counts only towards parking after **36** such passes (about six hours), so a VTA whose only collected identifiers are all gone still parks them. A session already open is closed
+  after its identifier fails to resolve **3** times in a row (or through **36** outage passes), counted at most once per retry interval. A VTA collecting for a single identifier cannot tell an outage from a retired identifier, so its failures always count. The VTA never deletes an identifier
+  because it does not resolve: a log that is no longer served looks the same as a host that is
+  down. The usual case is a purged community room whose DID the community could not retire
+  (#3179). Delete it, as an administrator of its context, with
+  `pnm did-mgmt dids delete <did> --yes`; the community also lists such a DID in its action list.
 - **Deletion** (VTI-NTF-090). Deleting a context ends its claims and drops its setting, so a
   context created again under the same id starts enabled; a deleted or deactivated DID
   stops being collected for on the collector's next pass, and its claims are swept.
+
+## Sending as an identifier
+
+A VTA also *sends* as one of the principal's identifiers — an event's invitations, signed as its
+host (VTI-PEV-011). `operations::send_as` carries such a document (VTI-TRN-023, 024):
+
+- **As the identifier, never as the VTA.** The transport is the highest-preference one both the
+  identifier's document and the recipient's advertise, matched on service `type`: TSP from the
+  identifier, else DIDComm authenticated encryption with the identifier's own key, else HTTPS where
+  the recipient advertises it, the document's proof being the authentication there. With nothing in
+  common the answer is the typed `NoMatchingProtocol`; the VTA does not fall back to its own DID.
+- **No connection.** The identifier's keys are loaded into an ATM of their own, routed through the
+  mediator its document names, with **no** websocket: a TSP message is posted to the mediator, a
+  DIDComm message is posted wrapped in a `forward` to the recipient. Whoever collects for the
+  identifier — this VTA or a claimant — keeps the mediator's one socket for it.
+- **The keys** come through the collection path's internal authority (purpose `collection`), so
+  only keys held in the identifier's own context are used.
+- **`Ok` is the first hop**, not delivery (R1.1): a caller whose message must arrive records it
+  first and sends it again until it has evidence.
 
 ## Code
 
 `vta-service/src/operations/collection.rs` (candidates, claims, the plan, each context's setting,
 the suspension, the upgrade backfill, the shared control),
 `vta-service/src/messaging/collector.rs` (the sessions),
+`vta-service/src/operations/send_as.rs` (sending as an identifier),
 `vta-service/src/trust_tasks/collection.rs` (the tasks, and the answer as a persona),
 `vta_sdk::client` (`collection_{claim,release,list,settings_show,settings_set}` and their `_json`
 forms),

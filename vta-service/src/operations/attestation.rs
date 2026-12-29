@@ -182,7 +182,8 @@ pub async fn generate_config_attestation(
 static MNEMONIC_EXPORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Release the TEE VTA's BIP-39 mnemonic **sealed** to the requester
-/// (`spec/vta/attestation/mnemonic-export/1.1`): super admin holding
+/// (`spec/vta/attestation/mnemonic-export/1.1`, and `1.2` sealed v2 to the
+/// requester's `kemKey`): super admin holding
 /// `key-export`, inside the first-boot export window, one time.
 ///
 /// `channel` is the audit channel of an end-to-end transport (DIDComm authcrypt
@@ -200,12 +201,13 @@ pub async fn export_mnemonic_sealed(
     state: &crate::server::AppState,
     auth: &crate::auth::AuthClaims,
     req: vta_sdk::sealed_transfer::BootstrapRequest,
+    pq_recipient: Option<vta_sdk::sealed_transfer::Recipient>,
     channel: &str,
 ) -> Result<vta_sdk::protocols::attestation_management::MnemonicExportResultBody, AppError> {
     use sha2::{Digest, Sha256};
     use vta_sdk::sealed_transfer::{
-        AssertionProof, AttestationQuoteAssertion, ProducerAssertion, SealedPayloadV1,
-        SeedMnemonicBundle, armor, bundle_digest, generate_ed25519_keypair, seal_payload,
+        AssertionProof, AttestationQuoteAssertion, ProducerAssertion, Recipient, SealedPayloadV1,
+        SeedMnemonicBundle, armor, bundle_digest, generate_ed25519_keypair, seal_payload_to,
     };
 
     auth.require_super_admin()?;
@@ -229,6 +231,12 @@ pub async fn export_mnemonic_sealed(
     let bundle_id = req
         .decode_nonce()
         .map_err(|e| AppError::Validation(format!("invalid nonce: {e}")))?;
+    // `vta/attestation/mnemonic-export/1.2`'s `kemKey` asks for the
+    // post-quantum v2 seal and 1.3's `mlKem1024Key` for v3, and the requester
+    // refuses anything else. The mnemonic is the root of every key this VTA
+    // holds, valuable for as long as they are — the harvest-now-decrypt-later
+    // case.
+    let recipient = pq_recipient.unwrap_or(Recipient::X25519(client_x25519_pub));
 
     let tee = state.tee.as_ref().ok_or_else(|| {
         tee_attestation_error("mnemonic export not available (TEE mode not active)")
@@ -270,14 +278,7 @@ pub async fn export_mnemonic_sealed(
     }));
     let nonce_store =
         crate::sealed_nonce_store::PersistentNonceStore::new(state.sealed_nonces_ks.clone());
-    let sealed = seal_payload(
-        &client_x25519_pub,
-        bundle_id,
-        assertion,
-        &payload,
-        &nonce_store,
-    )
-    .await;
+    let sealed = seal_payload_to(&recipient, bundle_id, assertion, &payload, &nonce_store).await;
     drop(payload);
     let bundle =
         sealed.map_err(|e| AppError::Internal(format!("sealed-transfer seal failed: {e}")))?;

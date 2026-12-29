@@ -15,22 +15,38 @@
 //! image (`--expect-pcr0`), not a digest.
 
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
 use vta_sdk::sealed_transfer::SealedPayloadV1;
 use vta_sdk::tee_bootstrap::{FirstBootAck, FirstBootClaim, FirstBootClaimInfo};
 
+use zeroize::Zeroizing;
+
 use crate::auth;
 use crate::config;
 
-/// `pnm bootstrap request --out <PATH> [--label <NAME>]`
+/// `pnm bootstrap request --out <PATH> [--label <NAME>] [--classical | --suite <v1|v2|v3>] [--no-admin-grant]`
 pub async fn run_request(
     out: PathBuf,
     label: Option<String>,
+    suite: vta_cli_common::sealed_consumer::SuiteArg,
+    admin_grant: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let classical = suite == vta_cli_common::sealed_consumer::SuiteArg::V1;
     let config_dir = config::config_dir()?;
-    let created = vta_cli_common::sealed_consumer::create_bootstrap_request(&config_dir, label)?;
+    // `bootstrap open --out` takes a context admin grant up, so say so,
+    // signed by the request key (`BootstrapRequest::accepts`).
+    let accepts: &[&str] = if admin_grant {
+        &[vta_sdk::sealed_transfer::ACCEPTS_CONTEXT_ADMIN_GRANT]
+    } else {
+        &[]
+    };
+    let created = vta_cli_common::sealed_consumer::create_bootstrap_request_accepting(
+        &config_dir,
+        label,
+        suite.requested(),
+        accepts,
+    )?;
     let json = serde_json::to_string_pretty(&created.request)?;
     fs::write(&out, json.as_bytes())?;
 
@@ -39,8 +55,21 @@ pub async fn run_request(
     println!("  Bundle-Id:  {}", created.bundle_id_hex);
     println!("  Client DID: {}", created.request.client_did);
     println!("  Seed saved: {}", created.secret_path.display());
+    println!("  Suite:      {}", suite.describe());
     println!();
-    println!("Hand the request to the producer. They will return an armored bundle.");
+    if classical {
+        println!("Hand the Client DID and Bundle-Id to the producer.");
+        if admin_grant {
+            println!(
+                "(Hand over the file instead if the producer will reprovision a context to you: \
+                 only the file carries the declaration that lets it send a grant, not a key.)"
+            );
+        }
+    } else {
+        println!("Hand the request file itself to the producer (it carries the post-quantum key;");
+        println!("the Client DID and Bundle-Id alone are not enough).");
+    }
+    println!("They will return an armored bundle.");
     println!("Verify the SHA-256 digest they print to you out-of-band, then run:");
     println!("  pnm bootstrap open --bundle <file> --expect-digest <hex>");
     Ok(())
@@ -62,6 +91,7 @@ pub async fn run_provision_request(
     context_hint: Option<String>,
     admin_template: Option<String>,
     validity_hours: f64,
+    suite: vta_cli_common::sealed_consumer::SuiteArg,
     label: Option<String>,
     out: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -73,9 +103,12 @@ pub async fn run_provision_request(
         )
         .into());
     }
-    let validity = chrono::Duration::seconds((validity_hours * 3600.0) as i64);
+    // Positive and finite (checked above); `as` saturates a value too large.
+    let validity = std::time::Duration::from_secs((validity_hours * 3600.0) as u64);
 
-    let mut builder = ProvisionRequestBuilder::new(template).validity(validity);
+    let mut builder = ProvisionRequestBuilder::new(template)
+        .validity(validity)
+        .sealed_transfer_suite(suite.requested());
     for raw in &vars {
         let (k, v) = parse_var(raw)?;
         builder = builder.var(k, v);
@@ -130,6 +163,7 @@ fn parse_var(raw: &str) -> Result<(String, serde_json::Value), Box<dyn std::erro
 pub async fn run_open(
     bundle_path: PathBuf,
     out: Option<PathBuf>,
+    force: bool,
     expect_digest: Option<String>,
     no_verify_digest: bool,
     expect_vta_did: Option<String>,
@@ -186,6 +220,31 @@ pub async fn run_open(
                 );
             }
         }
+        SealedPayloadV1::ContextAdminGrant(g) => {
+            println!("Payload: ContextAdminGrant");
+            println!("  Context:   {} ({})", g.context_id, g.context_name);
+            println!("  Admin DID: {} (this request's own key)", g.admin_did);
+            println!("  VTA DID:   {}", g.vta_did);
+            if let Some(ref u) = g.vta_url {
+                println!("  VTA URL:   {u}");
+            }
+            if let Some(ref d) = g.did {
+                println!("  DID:       {} ({} secrets)", d.id, d.secrets.len());
+            }
+            println!(
+                "  Provisional until {}.",
+                vta_cli_common::duration::format_local_time(g.expires_at)
+            );
+            if out.is_none() {
+                println!();
+                println!(
+                    "Nothing was written. This bundle carries no admin private key: it enrols \
+                     this request's key provisionally. Re-open with --out <path> before it \
+                     lapses to sign in, roll the entry over to a long-term key minted here, and \
+                     write that key's credential."
+                );
+            }
+        }
         SealedPayloadV1::DidSecrets(s) => {
             println!("Payload: DidSecrets");
             println!("  DID:     {}", s.did);
@@ -212,7 +271,11 @@ pub async fn run_open(
             match expect_vta_did.as_deref() {
                 Some(pinned) => {
                     use vta_sdk::provision_integration::template_verify::verify_template_bootstrap;
-                    verify_template_bootstrap((**p).clone(), pinned, chrono::Duration::minutes(5))?;
+                    verify_template_bootstrap(
+                        (**p).clone(),
+                        pinned,
+                        std::time::Duration::from_secs(5 * 60),
+                    )?;
                     println!();
                     println!("  \x1b[1;32m✓ VC verified against pinned VTA DID\x1b[0m");
                 }
@@ -223,6 +286,45 @@ pub async fn run_open(
                         "    Re-run with --expect-vta-did <did> to verify the authorization VC."
                     );
                 }
+            }
+            println!();
+            println!("Install via the provision-integration flow on the integration host.");
+        }
+        SealedPayloadV1::TemplateBootstrapKeyRoles(p) => {
+            // Checked before anything is listed: a bundle carrying an
+            // attestation or update key (VTI-VTA-033) is refused, never
+            // described as one that does not, and nothing of it is written.
+            p.integration
+                .check_deliverable()
+                .map_err(|refusal| format!("refusing this bundle: {refusal}"))?;
+            println!("Payload: TemplateBootstrapKeyRoles");
+            println!("  Template:     {}", p.config.template_name);
+            println!("  Kind:         {}", p.config.template_kind);
+            println!(
+                "  Integration:  {} (key assurance level {})",
+                p.integration.did, p.integration.assurance_level
+            );
+            println!("  Outputs:      {}", p.config.outputs.len());
+            // Name every key by role: the bundle carries only operational and
+            // messaging keys; the attestation and update keys stay in the VTA
+            // (VTI-VTA-033), and an operator should see that before installing.
+            for key in &p.integration.keys {
+                println!("    {} ({:?}) {}", key.role, key.key_type, key.key_id);
+            }
+            println!("    attestation and update keys: held by the VTA, not in this bundle");
+            for (did, material) in &p.secrets {
+                println!("  {did}");
+                println!(
+                    "    {} (signing, {:?})",
+                    material.signing_key.slot, material.signing_key.key_type
+                );
+                println!(
+                    "    {} (key agreement, {:?})",
+                    material.ka_key.slot, material.ka_key.key_type
+                );
+            }
+            if let Some(ref u) = p.config.vta_url {
+                println!("  VTA URL:      {u}");
             }
             println!();
             println!("Install via the provision-integration flow on the integration host.");
@@ -331,7 +433,46 @@ pub async fn run_open(
         }
     }
 
-    if let Some(path) = out {
+    if let (Some(path), SealedPayloadV1::ContextAdminGrant(_)) = (&out, &opened.payload) {
+        // No credential travelled: the request key is the provisional admin,
+        // and taking it up rolls that entry over to a key minted here
+        // (VTI-CLT-017). Anchored first, like any install. The take-up
+        // removes the seed itself, and only once the long-term key is
+        // confirmed and written (VTI-CLT-034); on an error it is kept, with
+        // the long-term key, so the same command resumes (VTI-CLT-035, #3248).
+        let verified = vta_cli_common::sealed_consumer::verify_context_admin_grant(
+            opened,
+            expect_digest.as_deref(),
+            expect_vta_did.as_deref(),
+            &secret,
+        )?;
+        println!();
+        match verified.pending_successor_did()? {
+            Some(pending) => println!(
+                "Resuming the take-up of the grant of context '{}' with {pending}...",
+                verified.grant.context_id
+            ),
+            None => println!(
+                "Taking up the grant of context '{}'...",
+                verified.grant.context_id
+            ),
+        }
+        let did =
+            vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, path, force)
+                .await?;
+        println!(
+            "Admin of context '{}' is now {did}. Its credential is in {} (0600); the request \
+             key's provisional entry is gone.",
+            verified.grant.context_id,
+            path.display()
+        );
+        if verified.grant.did.is_some() {
+            println!(
+                "The context DID's secrets in the bundle were not written; open it without --out \
+                 to see them listed, as for a ContextProvision bundle."
+            );
+        }
+    } else if let Some(path) = out {
         // Writing the credential out installs it for a file-based consumer, so
         // the bundle must be anchored first: the out-of-band digest, or a
         // signature by `--expect-vta-did` (see `verify_admin_bundle`). This
@@ -343,7 +484,7 @@ pub async fn run_open(
             expect_digest.as_deref(),
             expect_vta_did.as_deref(),
         )?;
-        write_credential_bundle(&path, &bundle)?;
+        vta_cli_common::sealed_consumer::write_credential_file(&path, &bundle)?;
         vta_cli_common::sealed_consumer::consume_request_secret(&secret);
         println!();
         println!("Credential written to {} (0600).", path.display());
@@ -355,42 +496,6 @@ pub async fn run_open(
         );
     }
 
-    Ok(())
-}
-
-/// Serialize a [`CredentialBundle`] to `path`, owner-readable only.
-///
-/// Field names come from the type's serde renames (`privateKeyMultibase`,
-/// `vtaDid`, `vtaUrl`), so the output is exactly the shape file-based
-/// consumers expect — e.g. the trust registry's `TR_VTA_CREDENTIAL`.
-fn write_credential_bundle(
-    path: &std::path::Path,
-    bundle: &vta_sdk::credentials::CredentialBundle,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let json = serde_json::to_vec_pretty(bundle)?;
-
-    let mut opts = fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    // Open at 0600 so the private key is never briefly world-readable
-    // between create and chmod — same rationale as `write_secret` in
-    // vta-cli-common's sealed_consumer.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(&json)?;
-    file.write_all(b"\n")?;
-    drop(file);
-
-    if let Err(e) = vta_cli_common::secure_file::restrict_file_to_owner(path) {
-        eprintln!(
-            "warning: could not restrict {} to owner ({e}) — the private key may be \
-             readable by other local users",
-            path.display()
-        );
-    }
     Ok(())
 }
 
@@ -469,10 +574,16 @@ async fn resolve_connect_url_with_policy(
 /// *before* it answers (`routes/bootstrap.rs`). A pin that is only rejected
 /// later, at `VerifiedAttestation::check_pcrs`, is rejected after the VTA's
 /// one-shot first boot has already been spent. Malformed in, nothing sent.
+///
+/// `--expect-key-arn` (VTI-B034) is syntax-checked here for the same reason,
+/// and needs `--expect-pcr0`: the KMS key is read from the configuration the
+/// attested image reports, and an unpinned image could report anything. Without
+/// it, a warning: see [`MISSING_KEY_ARN_WARNING`].
 fn validate_connect_anchor(
     no_verify_pcr0: bool,
     expect_pcr0: Option<&str>,
     expect_pcr8: Option<&str>,
+    expect_key_arn: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(pcr0) = expect_pcr0 {
         vta_sdk::attestation::validate_expected_pcr(0, pcr0)?;
@@ -480,8 +591,24 @@ fn validate_connect_anchor(
     if let Some(pcr8) = expect_pcr8 {
         vta_sdk::attestation::validate_expected_pcr(8, pcr8)?;
     }
+    if let Some(arn) = expect_key_arn {
+        validate_expected_key_arn(arn)?;
+        if expect_pcr0.is_none() {
+            return Err(
+                "--expect-key-arn needs --expect-pcr0: the key is read from the \
+                        configuration the attested image reports, so the image must be pinned \
+                        for the key check to mean anything."
+                    .into(),
+            );
+        }
+    }
     match (expect_pcr0.is_some(), no_verify_pcr0) {
-        (true, false) => Ok(()),
+        (true, false) => {
+            if expect_key_arn.is_none() {
+                eprintln!("{MISSING_KEY_ARN_WARNING}");
+            }
+            Ok(())
+        }
         (true, true) => Err("--expect-pcr0 and --no-verify-pcr0 are mutually exclusive".into()),
         (false, true) => {
             eprintln!(
@@ -498,6 +625,175 @@ fn validate_connect_anchor(
                 .into(),
         ),
     }
+}
+
+/// Printed by `connect` when `--expect-pcr0` is given without `--expect-key-arn`.
+///
+/// A warning, not a refusal. For a baked image (the default build) the KMS key
+/// ARN is part of the configuration PCR0 measures, so the PCR0 pin already
+/// fixes it; refusing would break those operators for no gain. For a fleet
+/// image (`BAKE_CONFIG=false`) PCR0 is shared by every tenant and the parent
+/// supplies `tee.kms.key_arn` at boot, and nothing visible to `connect` before
+/// the check tells the two apart. The cost of skipping the check in fleet mode
+/// is a first-boot seed sealed under a key the parent controls, which cannot be
+/// undone after onboarding, so the warning is loud and names the flag.
+const MISSING_KEY_ARN_WARNING: &str = "WARNING: no --expect-key-arn. The KMS key this VTA \
+     sealed its seed under is not checked. On a fleet (un-baked, BAKE_CONFIG=false) image the \
+     parent host chooses that key at boot, and PCR0 does not cover it: a hostile parent can \
+     seal the seed under a key it controls. Fleet-mode tenants MUST pass --expect-key-arn \
+     <your KMS key ARN>. On a baked image the key is part of the pinned PCR0 and this check \
+     is redundant.";
+
+/// Syntax of an `--expect-key-arn`: the shape the tenant overlay accepts for
+/// `tee.kms.key_arn` (`vta-config`'s `tenant_overlay`),
+/// `arn:aws:kms:<region>:<12-digit account>:key/<id>`. Any other value can
+/// never match an attested key, so it is refused before any network I/O
+/// instead of failing after a round trip.
+fn validate_expected_key_arn(arn: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let parts: Vec<&str> = arn.splitn(6, ':').collect();
+    let ok = matches!(
+        parts.as_slice(),
+        ["arn", "aws", "kms", region, account, resource]
+            if !region.is_empty()
+                && account.len() == 12
+                && account.bytes().all(|b| b.is_ascii_digit())
+                && resource.strip_prefix("key/").is_some_and(|id| {
+                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "--expect-key-arn {arn:?} is not a KMS key ARN \
+             (arn:aws:kms:<region>:<12-digit account>:key/<key id>; aliases are not accepted)"
+        )
+        .into())
+    }
+}
+
+/// Fetch a fresh `vta/attestation/config-report/0.1` from the VTA at
+/// `base_url`, binding `nonce`. A public Trust Task: no session, no proof; the
+/// evidence is what is trusted, not the transport or the response's signature.
+async fn fetch_config_report(
+    client: &reqwest::Client,
+    base_url: &str,
+    vta_did: &str,
+    nonce: &[u8],
+) -> Result<vta_sdk::attestation_report::ConfigAttestationReport, Box<dyn std::error::Error>> {
+    let body = config_report_request(vta_did, nonce)?;
+    let url = format!("{base_url}/trust-tasks");
+    let resp = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            "Trust-Task",
+            vta_sdk::trust_tasks::TASK_ATTESTATION_CONFIG_REPORT_0_1,
+        )
+        .body(body)
+        .send()
+        .await?;
+    let status = resp.status();
+    let bytes = vta_sdk::http::read_body_capped(resp, MAX_BOOTSTRAP_RESPONSE_BYTES)
+        .await
+        .map_err(|e| format!("config attestation ({status}): {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "the VTA did not return a config attestation ({status}): {}. --expect-key-arn \
+             cannot be checked, so nothing was claimed.",
+            String::from_utf8_lossy(&bytes)
+        )
+        .into());
+    }
+    parse_config_report(&bytes)
+}
+
+/// The anonymous request document: no `issuer` and no proof (the task is
+/// public), `recipient` and `issuedAt` set, as the VTA requires of every
+/// document.
+fn config_report_request(
+    vta_did: &str,
+    nonce: &[u8],
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut doc = vta_sdk::trust_task_sign::build_unsigned(
+        vta_sdk::trust_tasks::TASK_ATTESTATION_CONFIG_REPORT_0_1,
+        serde_json::json!({ "nonce": hex::encode(nonce) }),
+        vta_did,
+        vta_did,
+    )?;
+    doc.issuer = None;
+    Ok(serde_json::to_string(&doc)?)
+}
+
+/// The report from the VTA's `#response` document, read as the generated
+/// `vta/attestation/config-report/0.1` response (so a refusal or any other
+/// shape fails here) and handed to the SDK's verifier form. The task carries
+/// `generatedAt` as an RFC 3339 `date-time`, where the verifier form (the
+/// REST-era report) holds Unix seconds; both treat it as informational.
+fn parse_config_report(
+    bytes: &[u8],
+) -> Result<vta_sdk::attestation_report::ConfigAttestationReport, Box<dyn std::error::Error>> {
+    use vta_sdk::specs::vta::attestation::config_report::v0_1 as spec;
+
+    let mut doc: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("config attestation: not a Trust Task document: {e}"))?;
+    let payload = doc
+        .get_mut("payload")
+        .map(serde_json::Value::take)
+        .ok_or("config attestation: the response has no payload")?;
+    let response: spec::Response = serde_json::from_value(payload)
+        .map_err(|e| format!("config attestation: the payload is not a config report: {e}"))?;
+    let wire = serde_json::to_value(&response)?;
+    let field = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+        wire.get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("config attestation: the report has no `{name}`").into())
+    };
+    let generated_at = affinidi_time::parse_rfc3339(&field("generatedAt")?)
+        .map(affinidi_time::unix_seconds)
+        .map_err(|e| format!("config attestation: `generatedAt` is not a date-time: {e}"))?;
+    Ok(vta_sdk::attestation_report::ConfigAttestationReport {
+        config_digest_sha384: field("configDigestSha384")?,
+        config_view: field("configView")?,
+        nonce: field("nonce")?,
+        tee_type: field("teeType")?,
+        evidence: field("evidence")?,
+        // Informational only (freshness is the signed nonce); a pre-1970
+        // stamp is no reason to refuse a report that verifies.
+        generated_at: u64::try_from(generated_at).unwrap_or(0),
+    })
+}
+
+/// VTI-B034: before anything is claimed, check that the enclave sealed its
+/// first-boot seed under the tenant's own KMS key. Fetch a fresh config
+/// attestation and verify it with [`vta_sdk::attestation::verify_config_attestation`]
+/// (through `ConfigAttestationReport::verify`): the evidence chains to the AWS
+/// Nitro root, binds this nonce, measures the pinned image, and commits to a
+/// configuration whose `tee.kms.key_arn` is `expected_key_arn`. Any failure
+/// refuses the connect, before `/bootstrap/request` spends the one-shot
+/// carve-out or enrols the claim DID.
+async fn verify_attested_key_arn(
+    client: &reqwest::Client,
+    base_url: &str,
+    vta_did: &str,
+    expect_pcr0: &str,
+    expect_pcr8: Option<&str>,
+    expected_key_arn: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let nonce: [u8; 32] = rand::random();
+    let report = fetch_config_report(client, base_url, vta_did, &nonce).await?;
+    let verified = report
+        .verify(&nonce, expect_pcr0, expect_pcr8, expected_key_arn)
+        .map_err(|e| {
+            format!(
+                "{e}. The VTA's configuration attestation does not show the pinned image sealing \
+                 its seed under {expected_key_arn} — refusing to claim it. If the key differs, \
+                 the host that started this enclave chose it: do not use this VTA."
+            )
+        })?;
+    println!("KMS key verified: {} (pinned ✓)", verified.key_arn());
+    Ok(())
 }
 
 /// For a VTA whose enclave predates claim wire version 2 (vta-service 0.63).
@@ -556,20 +852,24 @@ async fn fetch_claim_vta_did(
 }
 
 /// `pnm bootstrap connect (--vta-did <DID> | --vta-url <URL> --slug <SLUG>)
-///   --claim-did <DID> (--expect-pcr0 <HEX> | --no-verify-pcr0) [--expect-pcr8 <HEX>]`
+///   --claim-did <DID> (--expect-pcr0 <HEX> | --no-verify-pcr0) [--expect-pcr8 <HEX>]
+///   [--expect-key-arn <ARN>]`
 ///
 /// Online TEE first-boot bootstrap (#2066):
 ///
 /// 1. Load the key of `--claim-did`, created by `pnm bootstrap claim-did
-///    create`, from the OS keyring.
+///    create`, from the OS keyring. With `--expect-key-arn`, verify a fresh
+///    config attestation pins the tenant's KMS key ([`verify_attested_key_arn`],
+///    VTI-B034) before anything is sent.
 /// 2. Sign a claim on the VTA's DID with it and POST it to
-///    `/bootstrap/request`. The VTA enrols the claim DID itself as an
-///    expiring, hand-off-marked bootstrap admin — it mints no key for us
-///    (VTI-CLT-002) — and answers with an attested acknowledgement, which is
-///    checked against the claim and the pinned enclave image.
+///    `/bootstrap/request`. The VTA enrols the claim DID itself as a bootstrap
+///    admin with a claim deadline (`claimBy`, VTI-CLT-014, VTI-ACL-059) — it
+///    mints no key for us (VTI-CLT-002) — and answers with an attested
+///    acknowledgement, which is checked against the claim and the pinned
+///    enclave image.
 /// 3. Mint the long-term did:key here, persist it, and — authenticated as the
-///    claim DID — exercise the hand-off onto it (VTI-CLT-017; see
-///    [`hand_over_claim`]).
+///    claim DID — rotate the entry onto it with `acl/swap-key` (VTI-CLT-025;
+///    see [`hand_over_claim`]).
 /// 4. Destroy the claim key (VTI-CLT-034).
 ///
 /// A 403 at step 2 is the substitution signal (VTI-CLT-016). A 410 means the
@@ -585,6 +885,7 @@ pub async fn run_connect(
     no_verify_pcr0: bool,
     expect_pcr0: Option<String>,
     expect_pcr8: Option<String>,
+    expect_key_arn: Option<String>,
     claim_did: Option<String>,
     vta_slug: Option<String>,
     pnm_config: &mut crate::config::PnmConfig,
@@ -593,6 +894,7 @@ pub async fn run_connect(
         no_verify_pcr0,
         expect_pcr0.as_deref(),
         expect_pcr8.as_deref(),
+        expect_key_arn.as_deref(),
     )?;
 
     // Resolved before any network I/O: the slug only names the VTA locally.
@@ -620,6 +922,22 @@ pub async fn run_connect(
         }
         _ => return Err("provide exactly one of --vta-did or --vta-url".into()),
     };
+
+    // VTI-B034: the KMS key, checked before the claim is sent, so a VTA whose
+    // seed a hostile parent can unseal is never claimed and its carve-out is
+    // left unspent. `validate_connect_anchor` made `--expect-pcr0` a
+    // precondition.
+    if let (Some(arn), Some(pcr0)) = (expect_key_arn.as_deref(), expect_pcr0.as_deref()) {
+        verify_attested_key_arn(
+            &client,
+            &base_url,
+            &target_vta_did,
+            pcr0,
+            expect_pcr8.as_deref(),
+            arn,
+        )
+        .await?;
+    }
 
     let nonce: [u8; 16] = rand::random();
     // The claim is checked locally too: the typed claim is what the
@@ -663,7 +981,8 @@ pub async fn run_connect(
                     "The claim on {target_vta_did} was already accepted by an earlier run; \
                      resuming the hand-over."
                 );
-                return finish_connect(&slug, &claim, &target_vta_did, &base_url).await;
+                return finish_connect(&slug, &claim, &target_vta_did, &base_url, Resume::Yes)
+                    .await;
             }
             eprintln!(
                 "This VTA's first-boot claim is already used. If its claim DID is no longer \
@@ -757,7 +1076,7 @@ pub async fn run_connect(
     }
     crate::config::save_config(pnm_config)?;
 
-    finish_connect(&slug, &claim, &target_vta_did, &base_url).await
+    finish_connect(&slug, &claim, &target_vta_did, &base_url, Resume::No).await
 }
 
 /// The hand-over and the summary — shared by a fresh connect and a resumed one.
@@ -766,8 +1085,9 @@ async fn finish_connect(
     claim: &crate::bootstrap_claim::ClaimKey,
     vta_did: &str,
     base_url: &str,
+    resume: Resume,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let admin_did = hand_over_claim(slug, claim, vta_did, base_url).await?;
+    let admin_did = hand_over_claim(slug, claim, vta_did, base_url, resume).await?;
     println!();
     println!("Bootstrap complete.");
     println!("  VTA slug:   {slug}");
@@ -784,47 +1104,151 @@ fn pending_hand_over(pnm_config: &crate::config::PnmConfig, slug: &str, vta_did:
     pnm_config.vtas.get(slug).and_then(|v| v.vta_did.as_deref()) == Some(vta_did)
 }
 
+/// Whether [`hand_over_claim`] continues an interrupted run (the VTA answered
+/// 410 and this machine recorded an attested acknowledgement) or follows an
+/// acknowledgement received just now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resume {
+    Yes,
+    No,
+}
+
+/// Where the long-term key is staged until the hand-over is verified: bound to
+/// the claim it is the successor for, not to the slug, so that a key this
+/// machine holds for some other reason can never be taken for it (VTI-CLT-036).
+fn handover_keyring_key(claim_did: &str) -> String {
+    format!("bootstrap-handover:{claim_did}")
+}
+
+/// The long-term key staged by an earlier, interrupted run of this hand-over,
+/// if it may be reused.
+///
+/// Only on a resume: an acknowledgement received just now means the carve-out
+/// was free, so no earlier run of this claim can have committed, and a key
+/// found in place is not this hand-over's (#3248: a key found in place was a
+/// revoked one, and the VTA re-enrolled it). On a resume the key staged under
+/// the claim is the one; a session left under the slug by an older pnm is
+/// considered only when it is for this VTA and is not the claim key itself,
+/// and — like every reuse — is accepted only once the VTA shows the entry it
+/// holds is this claim's rotated bootstrap entry ([`check_handed_over`]).
+fn reusable_successor(
+    resume: Resume,
+    bound: Option<vta_sdk::session::SessionInfo>,
+    legacy: Option<vta_sdk::session::SessionInfo>,
+    claim_did: &str,
+    vta_did: &str,
+) -> Option<vta_sdk::session::SessionInfo> {
+    if resume == Resume::No {
+        return None;
+    }
+    let for_this = |s: &vta_sdk::session::SessionInfo| {
+        s.vta_did.as_deref() == Some(vta_did) && s.client_did != claim_did
+    };
+    bound.filter(for_this).or_else(|| legacy.filter(for_this))
+}
+
+/// The writer the VTA records on the Mode B bootstrap entry, which a rotation
+/// keeps (VTI-CLT-029). The carve-out is single-use, so a VTA holds at most
+/// one entry ever written by it.
+const MODE_B_WRITER: &str = "tee:mode-b";
+
+/// The evidence a hand-over completed: the VTA's entry for the long-term DID
+/// exists, is an administrator's, is the claim's bootstrap entry — written by
+/// the Mode B enrolment and kept by the rotation, or by this claim's hand-off
+/// rollover on a VTA from before it was withdrawn — and has been rotated
+/// (`claimBy` cleared, VTI-CLT-029). Authenticating as the long-term DID alone
+/// proves only that *some* entry exists for it — one left by an earlier
+/// enrolment would pass, and the claim key would be destroyed with the
+/// bootstrap entry never rotated.
+fn check_handed_over(
+    entry: &vta_sdk::client::AclEntryResponse,
+    claim_did: &str,
+    admin_did: &str,
+) -> Result<(), String> {
+    if entry.did != admin_did {
+        return Err(format!(
+            "the VTA answered for {} when asked for {admin_did}",
+            entry.did
+        ));
+    }
+    if entry.created_by != MODE_B_WRITER && entry.created_by != claim_did {
+        return Err(format!(
+            "the VTA's entry for {admin_did} was written by {}, not by this claim's enrolment \
+             ({MODE_B_WRITER}): it is not the entry this command hands over",
+            if entry.created_by.is_empty() {
+                "an unnamed writer"
+            } else {
+                entry.created_by.as_str()
+            }
+        ));
+    }
+    if entry.role != "admin" {
+        return Err(format!(
+            "the VTA's entry for {admin_did} has role {}, not admin",
+            entry.role
+        ));
+    }
+    match entry.claim_by() {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(format!(
+            "the VTA's entry for {admin_did} still carries a claim deadline: it was not rotated"
+        )),
+        Err(e) => Err(format!("the VTA's entry for {admin_did}: {e}")),
+    }
+}
+
 /// Hand the claim DID's bootstrap entry over to a long-term did:key minted
 /// here, then destroy the claim key. Returns the long-term DID.
 ///
-/// Ordering (VTI-CLT-033 – VTI-CLT-035):
+/// Ordering (VTI-CLT-033 – VTI-CLT-036):
 ///
-/// 1. **Mint and persist** the long-term key as this slug's session *before*
-///    anything is committed. If a previous run already staged one for this
-///    VTA, reuse it — it may be the DID a lost-response commit already
-///    enrolled. Persisting first closes the window VTI-CLT-033 is about: at
-///    the commit the replacement key is already durable.
-/// 2. **Commit**: authenticated as the claim DID, `acl/grant` with the
-///    hand-off rollover (VTI-ACL-054 – VTI-ACL-057). Not `acl/swap-key`: a
-///    rotation preserves expiry exactly (VTI-CLT-029), so rotating off the
-///    expiring bootstrap entry would leave the VTA's only administrator
-///    expiring with it. The rollover writes the successor bounded by the
-///    first-boot authority instead — a permanent unrestricted admin.
-/// 3. **Confirm** by authenticating as the long-term DID. This, not the
-///    grant's answer, is the evidence: a retried grant after a lost response
-///    is refused (the claim DID no longer has an entry) although the commit
-///    happened.
-/// 4. **Destroy** the claim key (VTI-CLT-034).
+/// 1. **Mint and persist** the long-term key *before* anything is committed,
+///    staged under the claim it succeeds ([`handover_keyring_key`]). Only a
+///    resumed run reuses a staged key ([`reusable_successor`]) — it may be the
+///    DID a lost-response commit already enrolled. Persisting first closes the
+///    window VTI-CLT-033 is about: at the commit the replacement key is
+///    already durable.
+/// 2. **Commit**: authenticated as the claim DID, `acl/swap-key` onto the
+///    long-term DID, with a link proof signed by its key (VTI-CLT-025 –
+///    VTI-CLT-028). The bootstrap entry carries `claimBy` and no expiry; the
+///    rotation clears `claimBy` and keeps everything else (VTI-CLT-029), so
+///    the long-term admin is a permanent unrestricted one.
+/// 3. **Confirm** by authenticating as the long-term DID and reading its
+///    entry back: it must be the claim's admin entry, rotated
+///    ([`check_handed_over`]). This, not the swap's answer, is the evidence:
+///    a retried swap after a lost response is refused (the claim DID no
+///    longer has an entry) although the commit happened.
+/// 4. **Install** the long-term key as this slug's session, and **destroy**
+///    the claim key (VTI-CLT-034).
 async fn hand_over_claim(
     slug: &str,
     claim: &crate::bootstrap_claim::ClaimKey,
     vta_did: &str,
     base_url: &str,
+    resume: Resume,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let keyring_key = crate::config::vta_keyring_key(slug);
+    let staging_key = handover_keyring_key(&claim.did);
 
     // 1. Stage the long-term key.
-    let staged = auth::loaded_session(&keyring_key)
-        .filter(|s| s.vta_did.as_deref() == Some(vta_did) && s.client_did != claim.did);
-    let admin_did = match staged {
-        Some(s) => s.client_did,
+    let staged = reusable_successor(
+        resume,
+        auth::loaded_session(&staging_key),
+        auth::loaded_session(&keyring_key),
+        &claim.did,
+        vta_did,
+    );
+    let (admin_did, admin_key) = match staged {
+        Some(s) => (s.client_did, Zeroizing::new(s.private_key_multibase)),
         None => {
             let (did, private_key_multibase) =
                 vta_cli_common::local_keygen::generate_unbound_admin_did_key();
-            auth::store_session(&keyring_key, &did, &private_key_multibase, vta_did)?;
-            did
+            (did, Zeroizing::new(private_key_multibase))
         }
     };
+    // Re-stored even when reused, so a key found under the slug by an older
+    // pnm is from now on bound to this claim.
+    auth::store_session(&staging_key, &admin_did, &admin_key, vta_did)?;
 
     // 2. Commit, as the claim DID.
     let committed = async {
@@ -842,51 +1266,55 @@ async fn hand_over_claim(
                 private_key_multibase: claim.private_key_multibase.to_string(),
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             token.access_token,
         )
         .await;
         client
-            .roll_over_handoff(
-                &admin_did,
-                "admin",
-                Vec::new(),
-                Some("TEE first-boot admin".to_string()),
-                // A first-boot admin entry predates any narrowing: `any`.
-                vta_sdk::acl::PurposeScope::Any,
-            )
+            .claim_bootstrap_entry(&claim.did, &admin_did, &admin_key, vta_did)
             .await?;
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;
 
-    // 3. Confirm as the long-term DID, whatever the commit reported.
-    match auth::ensure_authenticated(base_url, &keyring_key).await {
-        Ok(_) => {}
-        Err(confirm) => {
-            let cause = match committed {
-                Err(e) => e.to_string(),
-                Ok(()) => confirm.to_string(),
-            };
-            return Err(format!(
-                "the VTA enrolled the claim DID, but handing its entry over to the long-term \
-                 DID {admin_did} did not complete: {cause}\n\n\
-                 The claim key is kept. Re-run the same `pnm bootstrap connect` command before \
-                 the bootstrap entry expires to resume the hand-over."
-            )
-            .into());
-        }
+    // 3. Confirm as the long-term DID, whatever the commit reported, and read
+    //    back the entry the rotation moved.
+    let confirmed = async {
+        let client = auth::authenticated_client(base_url, &staging_key).await?;
+        let entry = client.get_acl(&admin_did).await?;
+        check_handed_over(&entry, &claim.did, &admin_did)?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    if let Err(confirm) = confirmed {
+        let cause = match committed {
+            Err(e) => e.to_string(),
+            Ok(()) => confirm.to_string(),
+        };
+        return Err(format!(
+            "the VTA enrolled the claim DID, but handing its entry over to the long-term \
+             DID {admin_did} did not complete: {cause}\n\n\
+             The claim key is kept. Re-run the same `pnm bootstrap connect` command before \
+             the bootstrap entry's claim deadline to resume the hand-over."
+        )
+        .into());
     }
 
-    // 4. The claim DID has no standing left; its key goes (VTI-CLT-034).
+    // 4. The long-term key becomes this slug's session; the claim DID has no
+    //    standing left, and its key goes (VTI-CLT-034).
+    auth::store_session(&keyring_key, &admin_did, &admin_key, vta_did)?;
+    auth::store().logout(&staging_key);
     crate::bootstrap_claim::discard_after_claim(claim);
     Ok(admin_did)
 }
 
 /// Epoch seconds as RFC 3339, for messages.
 fn format_epoch(epoch: u64) -> String {
-    chrono::DateTime::from_timestamp(epoch as i64, 0)
-        .map(|t| t.to_rfc3339())
+    i64::try_from(epoch)
+        .ok()
+        .and_then(affinidi_time::from_unix_seconds)
+        .and_then(|t| vta_sdk::tt_time::rfc3339_offset(t).ok())
         .unwrap_or_else(|| epoch.to_string())
 }
 
@@ -1101,8 +1529,17 @@ fn default_slug(vta_did: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_var;
+    use super::{format_epoch, parse_var};
     use serde_json::Value;
+
+    /// chrono's `DateTime::from_timestamp(..).to_rfc3339()`: `+00:00`; past
+    /// what it could write, the number.
+    #[test]
+    fn format_epoch_writes_chronos_form() {
+        assert_eq!(format_epoch(1_797_138_000), "2026-12-13T05:00:00+00:00");
+        assert_eq!(format_epoch(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(format_epoch(u64::MAX), u64::MAX.to_string());
+    }
 
     const CLAIM_DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
     const VTA_DID: &str =
@@ -1240,6 +1677,130 @@ mod tests {
         assert!(error.contains("--vta-url"));
     }
 
+    // ── the hand-over's successor key (VTI-CLT-036, #3248 class) ────────
+
+    const ADMIN_DID: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+
+    fn session(client_did: &str, vta_did: &str) -> vta_sdk::session::SessionInfo {
+        vta_sdk::session::SessionInfo {
+            client_did: client_did.into(),
+            vta_did: Some(vta_did.into()),
+            private_key_multibase: "z-not-a-real-key".into(),
+        }
+    }
+
+    /// A fresh acknowledgement means no earlier run of this claim committed:
+    /// whatever key sits under the slug or the claim is not this hand-over's,
+    /// and a new one is minted.
+    #[test]
+    fn a_fresh_hand_over_never_reuses_a_key_found_in_place() {
+        use super::{Resume, reusable_successor};
+        assert!(
+            reusable_successor(
+                Resume::No,
+                Some(session(ADMIN_DID, VTA_DID)),
+                Some(session(ADMIN_DID, VTA_DID)),
+                CLAIM_DID,
+                VTA_DID,
+            )
+            .is_none()
+        );
+    }
+
+    /// A resume reuses the key staged for this claim first, an older pnm's
+    /// slug session only for this VTA, and never the claim key itself.
+    #[test]
+    fn a_resumed_hand_over_reuses_only_a_key_staged_for_this_vta() {
+        use super::{Resume, reusable_successor};
+        let other = "did:key:z6MkOther";
+        let pick = |bound, legacy| {
+            reusable_successor(Resume::Yes, bound, legacy, CLAIM_DID, VTA_DID).map(|s| s.client_did)
+        };
+        assert_eq!(
+            pick(
+                Some(session(ADMIN_DID, VTA_DID)),
+                Some(session(other, VTA_DID))
+            )
+            .as_deref(),
+            Some(ADMIN_DID)
+        );
+        assert_eq!(
+            pick(None, Some(session(other, VTA_DID))).as_deref(),
+            Some(other)
+        );
+        assert_eq!(
+            pick(None, Some(session(other, "did:webvh:x:elsewhere"))),
+            None
+        );
+        assert_eq!(pick(Some(session(CLAIM_DID, VTA_DID)), None), None);
+        assert_eq!(pick(None, None), None);
+    }
+
+    fn entry(subject: &str, role: &str, created_by: &str) -> vta_sdk::client::AclEntryResponse {
+        serde_json::from_value(serde_json::json!({
+            "subject": subject,
+            "role": role,
+            "scopes": [],
+            "createdAt": "2026-12-12T00:00:00Z",
+            "createdBy": created_by,
+        }))
+        .expect("an AclEntry")
+    }
+
+    /// The hand-over is complete only when the long-term DID's entry is the
+    /// claim's bootstrap entry, rotated. An entry some earlier enrolment left
+    /// for the same key authenticates just as well, and would otherwise be
+    /// reported as success with the claim key destroyed; so would the
+    /// bootstrap entry itself, unrotated (VTI-CLT-031).
+    #[test]
+    fn a_hand_over_is_confirmed_only_by_the_entry_this_claim_wrote() {
+        use super::{MODE_B_WRITER, check_handed_over};
+        assert!(
+            check_handed_over(
+                &entry(ADMIN_DID, "admin", MODE_B_WRITER),
+                CLAIM_DID,
+                ADMIN_DID
+            )
+            .is_ok()
+        );
+        // A VTA from before the hand-off was withdrawn recorded the claim DID.
+        assert!(
+            check_handed_over(&entry(ADMIN_DID, "admin", CLAIM_DID), CLAIM_DID, ADMIN_DID).is_ok()
+        );
+        let unrotated: vta_sdk::client::AclEntryResponse =
+            serde_json::from_value(serde_json::json!({
+                "subject": ADMIN_DID,
+                "role": "admin",
+                "scopes": [],
+                "createdAt": "2026-12-12T00:00:00Z",
+                "createdBy": MODE_B_WRITER,
+                "ext": { "org.openvtc.claim-by": "2027-01-15T08:00:00Z" },
+            }))
+            .expect("an AclEntry");
+        let pending = check_handed_over(&unrotated, CLAIM_DID, ADMIN_DID).unwrap_err();
+        assert!(pending.contains("not rotated"), "{pending}");
+        let foreign = check_handed_over(
+            &entry(ADMIN_DID, "admin", "did:key:z6MkSomeOtherAdmin"),
+            CLAIM_DID,
+            ADMIN_DID,
+        )
+        .unwrap_err();
+        assert!(foreign.contains("not by this claim"), "{foreign}");
+        assert!(check_handed_over(&entry(ADMIN_DID, "admin", ""), CLAIM_DID, ADMIN_DID).is_err());
+        assert!(
+            check_handed_over(&entry(ADMIN_DID, "reader", CLAIM_DID), CLAIM_DID, ADMIN_DID)
+                .is_err()
+        );
+        assert!(
+            check_handed_over(
+                &entry("did:key:z6MkElse", "admin", CLAIM_DID),
+                CLAIM_DID,
+                ADMIN_DID
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn connect_slug_needs_a_source() {
         assert_eq!(
@@ -1264,7 +1825,7 @@ mod tests {
                 for pcr8 in [None, Some(valid.as_str())] {
                     let expected = pcr0.is_some() != opt_out;
                     assert_eq!(
-                        super::validate_connect_anchor(opt_out, pcr0, pcr8).is_ok(),
+                        super::validate_connect_anchor(opt_out, pcr0, pcr8, None).is_ok(),
                         expected,
                         "opt_out={opt_out}, pcr0={pcr0:?}, pcr8={pcr8:?}",
                     );
@@ -1282,8 +1843,8 @@ mod tests {
             format!("0x{pcr0}"),
             format!(" \t0X{}\n ", "AB12 \t".repeat(24)),
         ] {
-            super::validate_connect_anchor(false, Some(&value), None).unwrap();
-            super::validate_connect_anchor(false, Some(&value), Some(&value)).unwrap();
+            super::validate_connect_anchor(false, Some(&value), None, None).unwrap();
+            super::validate_connect_anchor(false, Some(&value), Some(&value), None).unwrap();
         }
     }
 
@@ -1326,6 +1887,7 @@ mod tests {
                             opt_out,
                             pcr0.clone(),
                             pcr8.clone(),
+                            None,
                             Some(CLAIM_DID.into()),
                             None,
                             &mut config,
@@ -1365,6 +1927,7 @@ mod tests {
                 false,
                 Some(pcr0.clone()),
                 None,
+                None,
                 Some(bad.into()),
                 None,
                 &mut config,
@@ -1383,7 +1946,7 @@ mod tests {
         // PCR8 alone leaves the image unpinned, so it must land on the same
         // error rather than reading as a satisfied anchor.
         for pcr8 in [None, Some("ab12".repeat(24))] {
-            let error = super::validate_connect_anchor(false, None, pcr8.as_deref())
+            let error = super::validate_connect_anchor(false, None, pcr8.as_deref(), None)
                 .unwrap_err()
                 .to_string();
             for route in ["--expect-pcr0", "--no-verify-pcr0"] {
@@ -1391,6 +1954,148 @@ mod tests {
             }
             assert!(error.contains("no key material"), "{error}");
         }
+    }
+
+    const KEY_ARN: &str =
+        "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab";
+
+    /// VTI-B034: `--expect-key-arn` is syntax-checked with the PCR pins, before
+    /// any network I/O, and needs `--expect-pcr0` (an unpinned image could
+    /// report any configuration).
+    #[test]
+    fn connect_key_arn_is_checked_before_anything_is_sent() {
+        let pcr0 = "ab12".repeat(24);
+        super::validate_connect_anchor(false, Some(&pcr0), None, Some(KEY_ARN)).unwrap();
+        for bad in [
+            "",
+            "arn:aws:kms:us-east-1:111122223333:alias/tenant",
+            "arn:aws:kms:us-east-1:1111:key/abcd",
+            "arn:aws:kms::111122223333:key/abcd",
+            "arn:aws:kms:us-east-1:111122223333:key/",
+            "arn:aws:s3:::bucket",
+            " arn:aws:kms:us-east-1:111122223333:key/abcd",
+        ] {
+            let error = super::validate_connect_anchor(false, Some(&pcr0), None, Some(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not a KMS key ARN"), "{bad:?}: {error}");
+        }
+        for opt_out in [false, true] {
+            let error = super::validate_connect_anchor(opt_out, None, None, Some(KEY_ARN))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("--expect-pcr0"), "{error}");
+        }
+    }
+
+    #[test]
+    fn config_report_request_is_anonymous_and_addressed() {
+        let nonce = [7u8; 32];
+        let doc: Value =
+            serde_json::from_str(&super::config_report_request(VTA_DID, &nonce).unwrap()).unwrap();
+        assert_eq!(
+            doc["type"],
+            vta_sdk::trust_tasks::TASK_ATTESTATION_CONFIG_REPORT_0_1
+        );
+        assert_eq!(doc["recipient"], VTA_DID);
+        assert!(doc.get("issuer").is_none(), "{doc}");
+        assert!(doc.get("proof").is_none(), "{doc}");
+        assert!(doc["issuedAt"].is_string(), "{doc}");
+        assert_eq!(doc["payload"]["nonce"], hex::encode(nonce));
+    }
+
+    #[test]
+    fn config_report_parsing_fails_closed() {
+        // What the VTA sends (vta-service `handle_config_report`): the
+        // schema's patterns, and `generatedAt` as an RFC 3339 date-time.
+        let report = serde_json::json!({
+            "configDigestSha384": "A".repeat(64),
+            "configView": "e30=",
+            "nonce": "0".repeat(64),
+            "teeType": "nitro",
+            "evidence": "AAAA",
+            "generatedAt": "2026-12-16T17:01:52Z"
+        });
+        let ok = serde_json::json!({ "type": "x#response", "payload": report });
+        let parsed = super::parse_config_report(ok.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.generated_at, 1_797_440_512);
+        assert_eq!(parsed.tee_type, "nitro");
+        assert_eq!(parsed.config_view, "e30=");
+        let mut unix_seconds = report.clone();
+        unix_seconds["generatedAt"] = serde_json::json!(0);
+        for bad in [
+            serde_json::json!({ "type": "x#response", "payload": unix_seconds }),
+            serde_json::json!({ "type": "x#error", "payload": { "code": "notAttested" } }),
+            serde_json::json!({ "type": "x#response" }),
+            serde_json::json!({ "type": "x#response", "payload": { "extra": 1 } }),
+        ] {
+            assert!(
+                super::parse_config_report(bad.to_string().as_bytes()).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(super::parse_config_report(b"not json").is_err());
+    }
+
+    /// A config attestation that does not verify is a refusal. `run_connect`
+    /// runs this before `/bootstrap/request`, so such a VTA is never claimed.
+    /// (The key comparison itself is `verify_config_attestation`'s, tested in
+    /// vta-sdk against synthetic Nitro quotes.)
+    #[tokio::test]
+    async fn unverifiable_config_attestation_refuses_before_the_claim() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            while let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
+            {
+                let mut buf = vec![0u8; 64 * 1024];
+                let n = sock.read(&mut buf).await.unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                paths.push(head.lines().next().unwrap_or_default().to_string());
+                // A well-formed report whose evidence is not a Nitro quote.
+                let body = serde_json::json!({
+                    "type": "https://trusttasks.org/spec/vta/attestation/config-report/0.1#response",
+                    "payload": {
+                        "configDigestSha384": "A".repeat(64),
+                        "configView": "e30=",
+                        "nonce": "0".repeat(64),
+                        "teeType": "nitro",
+                        "evidence": "AAAA",
+                        "generatedAt": "2026-12-16T17:01:52Z"
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            paths
+        });
+
+        let error = super::verify_attested_key_arn(
+            &vta_sdk::http::rest_client(),
+            &base_url,
+            VTA_DID,
+            &"ab12".repeat(24),
+            None,
+            KEY_ARN,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("refusing to claim"), "{error}");
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0].starts_with("POST /trust-tasks "),
+            "{requests:?}"
+        );
     }
 
     /// A resume is offered only for a VTA this slug registered — which pnm
@@ -1468,7 +2173,7 @@ mod tests {
     #[test]
     fn written_credential_uses_wire_field_names() {
         let path = scratch_path("fields");
-        super::write_credential_bundle(&path, &sample_bundle()).unwrap();
+        vta_cli_common::sealed_consumer::write_credential_file(&path, &sample_bundle()).unwrap();
 
         let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(v["did"], "did:key:z6MkTest");
@@ -1487,7 +2192,7 @@ mod tests {
         let path = scratch_path("nourl");
         let mut bundle = sample_bundle();
         bundle.vta_url = None;
-        super::write_credential_bundle(&path, &bundle).unwrap();
+        vta_cli_common::sealed_consumer::write_credential_file(&path, &bundle).unwrap();
 
         let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(v.get("vtaUrl").is_none());
@@ -1501,7 +2206,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let path = scratch_path("perms");
-        super::write_credential_bundle(&path, &sample_bundle()).unwrap();
+        vta_cli_common::sealed_consumer::write_credential_file(&path, &sample_bundle()).unwrap();
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(
@@ -1520,7 +2225,7 @@ mod tests {
     fn written_credential_truncates_existing_file() {
         let path = scratch_path("truncate");
         std::fs::write(&path, vec![b'x'; 4096]).unwrap();
-        super::write_credential_bundle(&path, &sample_bundle()).unwrap();
+        vta_cli_common::sealed_consumer::write_credential_file(&path, &sample_bundle()).unwrap();
 
         // Parses cleanly => no leftover bytes from the longer previous file.
         let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

@@ -40,7 +40,7 @@ const DEFAULT_PAGE_SIZE: usize = 50;
 const MAX_PAGE_SIZE: usize = 200;
 
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    vta_sdk::tt_time::now_rfc3339_offset()
 }
 
 fn view(row: PolicyModule) -> PolicyModuleView {
@@ -394,7 +394,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         (
             store.keyspace(vta_keyspaces::POLICY).unwrap(),
             vta_audit::shared_keyspace_sink(store.keyspace(vta_keyspaces::AUDIT).unwrap()),

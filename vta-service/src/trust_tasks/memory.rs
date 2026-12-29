@@ -193,7 +193,11 @@ async fn memory_reject_for(
                 .await;
             if may_read && let Some((context_id, key, requested)) = item {
                 let decision = decide_purpose(state, auth, requested).await;
-                may_read = decision.is_granted();
+                may_read = decision.is_granted()
+                    && narrowed_away(state, context_id, &[key], Some(&decision))
+                        .await
+                        .map(|w| w.is_empty())
+                        .unwrap_or(false);
                 if may_read {
                     audit_read(
                         state,
@@ -262,11 +266,164 @@ fn memory_record(r: &AppStateRecord) -> Value {
     m
 }
 
+/// `records` as `MemoryRecord`s, with each one's `writer` when `with_writer`
+/// (`vta/_shared/0.10/memory-record`): the DID the VTA recorded for the write
+/// that produced that version, from the store and never from any request, or
+/// null where it holds none (`list/0.4`, "The writer").
+async fn records_json(
+    state: &AppState,
+    context_id: &str,
+    records: &[AppStateRecord],
+    with_writer: bool,
+) -> Result<Vec<Value>, AppStateError> {
+    let mut items: Vec<Value> = records.iter().map(memory_record).collect();
+    if with_writer {
+        let asked: Vec<(&str, u64)> = records
+            .iter()
+            .map(|r| (r.key.as_str(), r.version))
+            .collect();
+        let writers = memory::writers(&state.memory_ks, context_id, &asked).await?;
+        for (item, writer) in items.iter_mut().zip(writers) {
+            item["writer"] = json!(writer);
+        }
+    }
+    Ok(items)
+}
+
 /// The tombstone retention this VTA reports to change-feed callers, `None`
 /// when reaping is disabled (0 days).
 async fn retention_seconds(state: &AppState) -> Option<u64> {
     let days = state.config.read().await.app_state.tombstone_retention_days;
     (days > 0).then(|| u64::from(days) * 24 * 60 * 60)
+}
+
+// ─── the one write path (hcp-memory-one-store.md §3.4) ───────────────────
+
+/// Put an item for the authenticated `writer`. With feature `hcp`, every put
+/// goes through the one store (`OneStore::memory_put_with`), which decides
+/// under the namespace lock whether the item is or becomes an HCP entry and
+/// writes its sidecar in the same batch; without it, as always.
+async fn put_item(
+    state: &AppState,
+    context_id: &str,
+    key: &str,
+    value: &str,
+    expected_version: Option<u64>,
+    writer: &str,
+) -> Result<crate::operations::app_state::PutOutcome, AppStateError> {
+    #[cfg(feature = "hcp")]
+    {
+        crate::operations::hcp::one_store(state)
+            .memory_put_with(context_id, key, value, expected_version, writer, || {
+                super::hcp::memory_writer(state, writer)
+            })
+            .await
+    }
+    #[cfg(not(feature = "hcp"))]
+    memory::put_by(
+        &state.memory_ks,
+        &state.memory_locks,
+        context_id,
+        key,
+        value,
+        expected_version,
+        writer,
+    )
+    .await
+}
+
+/// Delete an item for the authenticated `writer`; with feature `hcp` through
+/// the one store, so an item that is an HCP entry is withdrawn
+/// (`OneStore::memory_delete_with`), decided under the namespace lock, and
+/// only by the person's Management Client or the entry's writer
+/// (hcp-memory-one-store.md §10 item 22); anyone else is `permissionDenied`.
+async fn delete_item(
+    state: &AppState,
+    context_id: &str,
+    key: &str,
+    expected_version: Option<u64>,
+    writer: &str,
+) -> Result<crate::operations::app_state::DeleteOutcome, AppStateError> {
+    #[cfg(feature = "hcp")]
+    {
+        crate::operations::hcp::one_store(state)
+            .memory_delete_with(context_id, key, expected_version, writer, || {
+                super::hcp::is_management_key(state, writer)
+            })
+            .await
+    }
+    #[cfg(not(feature = "hcp"))]
+    memory::delete_by(
+        &state.memory_ks,
+        &state.memory_locks,
+        context_id,
+        key,
+        expected_version,
+        writer,
+    )
+    .await
+}
+
+/// The keys among `keys` whose value and writer a read served for
+/// `decision` may not carry: HCP entries whose purposes the person (or the
+/// asserter) narrowed, read for a purpose that narrowing does not permit
+/// (hcp-memory-one-store.md §6, §10 item 21). The read's purpose maps to a
+/// DTG purpose IRI through `[[hcp.purposes]]`; unstated or unmapped is
+/// withheld. A store fault fails the read (closed). Empty without `hcp`.
+async fn narrowed_away(
+    state: &AppState,
+    context_id: &str,
+    keys: &[&str],
+    decision: Option<&vti_common::acl::PurposeDecision>,
+) -> Result<std::collections::BTreeSet<String>, AppStateError> {
+    #[cfg(feature = "hcp")]
+    {
+        let purpose = match decision {
+            Some(vti_common::acl::PurposeDecision::Granted(p)) => Some(p.as_str()),
+            _ => None,
+        };
+        let configured: Vec<String> = state
+            .config
+            .read()
+            .await
+            .hcp
+            .purposes
+            .iter()
+            .map(|p| p.code.clone())
+            .collect();
+        crate::operations::hcp::one_store(state)
+            .withheld(context_id, keys, purpose, &configured)
+            .await
+            .map_err(|e| AppStateError::Internal(format!("hcp one store: {e}")))
+    }
+    #[cfg(not(feature = "hcp"))]
+    {
+        let _ = (state, context_id, keys, decision);
+        Ok(std::collections::BTreeSet::new())
+    }
+}
+
+/// `items` (as [`records_json`] built them) with the value, its size and the
+/// writer of each key in `withheld` left out: the item is still listed, as a
+/// write-only caller sees it.
+fn withhold(items: &mut [Value], withheld: &std::collections::BTreeSet<String>) {
+    if withheld.is_empty() {
+        return;
+    }
+    for item in items {
+        if item
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|k| withheld.contains(k))
+            && let Some(o) = item.as_object_mut()
+        {
+            o.remove("value");
+            o.remove("valueBytes");
+            if o.contains_key("writer") {
+                o.insert("writer".into(), Value::Null);
+            }
+        }
+    }
 }
 
 // ─── 0.1, on the versioned store ──────────────────────────────────────────
@@ -287,13 +444,13 @@ pub(super) async fn handle_put(
     if let Err(e) = auth.require_context(&req.context_id) {
         return app_error_to_reject(&doc, e);
     }
-    if let Err(e) = memory::put(
-        &state.memory_ks,
-        &state.memory_locks,
+    if let Err(e) = put_item(
+        state,
         &req.context_id,
         &req.key,
         &req.value,
         None,
+        &auth.did,
     )
     .await
     {
@@ -334,10 +491,18 @@ pub(super) async fn handle_list(
         Ok(d) => d,
         Err(r) => return r,
     };
-    let items = match memory::list_all_live(&state.memory_ks, &req.context_id).await {
+    let mut items = match memory::list_all_live(&state.memory_ks, &req.context_id).await {
         Ok(items) => items,
         Err(e) => return memory_reject(state, auth, &doc, e).await,
     };
+    // 0.1's item requires its value, so one the person's narrowing withholds
+    // is left out (hcp-memory-one-store.md §10 item 21).
+    let all: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+    let withheld = match narrowed_away(state, &req.context_id, &all, Some(&decision)).await {
+        Ok(w) => w,
+        Err(e) => return memory_reject(state, auth, &doc, e).await,
+    };
+    items.retain(|i| !withheld.contains(&i.key));
     let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
     audit_read(
         state,
@@ -370,15 +535,7 @@ pub(super) async fn handle_delete(
     if let Err(e) = auth.require_context(&req.context_id) {
         return app_error_to_reject(&doc, e);
     }
-    match memory::delete(
-        &state.memory_ks,
-        &state.memory_locks,
-        &req.context_id,
-        &req.key,
-        None,
-    )
-    .await
-    {
+    match delete_item(state, &req.context_id, &req.key, None, &auth.did).await {
         Ok(out) if out.existed => {}
         Ok(_) => {
             return super::helpers::reject_declared(
@@ -467,13 +624,13 @@ async fn put_v0_2(
             return purpose_refusal(&doc, &decision, codes.purpose);
         }
     }
-    let out = match memory::put(
-        &state.memory_ks,
-        &state.memory_locks,
+    let out = match put_item(
+        state,
         &context_id,
         &key,
         &req.value.0,
         req.expected_version.map(|v| v.0),
+        &auth.did,
     )
     .await
     {
@@ -565,12 +722,12 @@ async fn delete_v0_2(
             return purpose_refusal(&doc, &decision, codes.purpose);
         }
     }
-    let out = match memory::delete(
-        &state.memory_ks,
-        &state.memory_locks,
+    let out = match delete_item(
+        state,
         &context_id,
         &key,
         req.expected_version.map(|v| v.0.get()),
+        &auth.did,
     )
     .await
     {
@@ -604,11 +761,12 @@ pub(super) async fn handle_list_v0_2(
         forbidden: t::error_codes::CONTEXT_FORBIDDEN,
         purpose: None,
     };
-    list_v0_2(state, auth, doc, codes, None).await
+    list_v0_2(state, auth, doc, codes, None, false).await
 }
 
 /// Handler for `spec/vta/memory/list/0.3`: 0.2's, purpose-bound when it
 /// returns values.
+#[allow(deprecated)] // superseded by 0.4, and still served: the plugin and pnm send 0.3
 pub(super) async fn handle_list_v0_3(
     state: &AppState,
     auth: &AuthClaims,
@@ -623,19 +781,39 @@ pub(super) async fn handle_list_v0_3(
         purpose: Some(t::error_codes::PURPOSE_NOT_GRANTED),
     };
     let requested = requested_purpose(&doc);
-    list_v0_2(state, auth, without_purpose(&doc), codes, requested).await
+    list_v0_2(state, auth, without_purpose(&doc), codes, requested, false).await
 }
 
-/// `list` 0.2 and 0.3. A listing with values is purpose-bound; one without
-/// (`includeValues: false`) shows keys and versions only and is not
-/// (`list/0.3` item 9).
-#[allow(deprecated)] // the 0.2 payload type reads 0.3's too (`extends`)
+/// Handler for `spec/vta/memory/list/0.4`: 0.3's, each item naming its
+/// `writer` (read-only; the stored writer DID, or null where none is known).
+pub(super) async fn handle_list_v0_4(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use spec::list::v0_4 as t;
+    if let Err(resp) = parse_payload::<t::Payload>(&doc) {
+        return resp;
+    }
+    let codes = Codes {
+        forbidden: t::error_codes::CONTEXT_FORBIDDEN,
+        purpose: Some(t::error_codes::PURPOSE_NOT_GRANTED),
+    };
+    let requested = requested_purpose(&doc);
+    list_v0_2(state, auth, without_purpose(&doc), codes, requested, true).await
+}
+
+/// `list` 0.2, 0.3 and 0.4. A listing with values is purpose-bound; one
+/// without (`includeValues: false`) shows keys and versions only and is not
+/// (`list/0.3` item 9). `with_writer` (0.4) adds each item's `writer`.
+#[allow(deprecated)] // the 0.2 payload type reads 0.3's and 0.4's too (`extends`)
 async fn list_v0_2(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
     codes: Codes,
     requested: Option<String>,
+    with_writer: bool,
 ) -> TrustTaskOutcome {
     use spec::list::v0_2 as t;
     let req = match parse_payload::<t::Payload>(&doc) {
@@ -705,7 +883,16 @@ async fn list_v0_2(
         decision.as_ref(),
     )
     .await;
-    let items: Vec<Value> = page.records.iter().map(memory_record).collect();
+    let mut items = match records_json(state, &context_id, &page.records, with_writer).await {
+        Ok(items) => items,
+        Err(e) => return memory_reject(state, auth, &doc, e).await,
+    };
+    if include_values || with_writer {
+        match narrowed_away(state, &context_id, &keys, decision.as_ref()).await {
+            Ok(w) => withhold(&mut items, &w),
+            Err(e) => return memory_reject(state, auth, &doc, e).await,
+        }
+    }
     let mut body = json!({
         "items": items,
         // Always present: the namespace is fixed, so there is always one
@@ -721,7 +908,11 @@ async fn list_v0_2(
     if let Some(r) = page.tombstone_retention_seconds {
         o.insert("tombstoneRetentionSeconds".into(), json!(r));
     }
-    respond::<t::Response>(&doc, body)
+    if with_writer {
+        respond::<spec::list::v0_4::Response>(&doc, body)
+    } else {
+        respond::<t::Response>(&doc, body)
+    }
 }
 
 /// Handler for `spec/vta/memory/get/0.1`: named items, each answered once.
@@ -736,11 +927,12 @@ pub(super) async fn handle_get_v0_1(
         forbidden: t::error_codes::CONTEXT_FORBIDDEN,
         purpose: None,
     };
-    get_v0_1(state, auth, doc, codes, None).await
+    get_v0_1(state, auth, doc, codes, None, false).await
 }
 
 /// Handler for `spec/vta/memory/get/0.2`: 0.1's, for a purpose the caller's
 /// entry grants.
+#[allow(deprecated)] // superseded by 0.3, and still served: the plugin and pnm send 0.2
 pub(super) async fn handle_get_v0_2(
     state: &AppState,
     auth: &AuthClaims,
@@ -755,17 +947,38 @@ pub(super) async fn handle_get_v0_2(
         purpose: Some(t::error_codes::PURPOSE_NOT_GRANTED),
     };
     let requested = requested_purpose(&doc);
-    get_v0_1(state, auth, without_purpose(&doc), codes, requested).await
+    get_v0_1(state, auth, without_purpose(&doc), codes, requested, false).await
 }
 
-/// `get` 0.1 and 0.2: every recall is purpose-bound.
-#[allow(deprecated)] // the 0.1 payload type reads 0.2's too (`extends`)
+/// Handler for `spec/vta/memory/get/0.3`: 0.2's, each item naming its
+/// `writer`, as [`handle_list_v0_4`].
+pub(super) async fn handle_get_v0_3(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use spec::get::v0_3 as t;
+    if let Err(resp) = parse_payload::<t::Payload>(&doc) {
+        return resp;
+    }
+    let codes = Codes {
+        forbidden: t::error_codes::CONTEXT_FORBIDDEN,
+        purpose: Some(t::error_codes::PURPOSE_NOT_GRANTED),
+    };
+    let requested = requested_purpose(&doc);
+    get_v0_1(state, auth, without_purpose(&doc), codes, requested, true).await
+}
+
+/// `get` 0.1, 0.2 and 0.3: every recall is purpose-bound. `with_writer`
+/// (0.3) adds each item's `writer`.
+#[allow(deprecated)] // the 0.1 payload type reads 0.2's and 0.3's too (`extends`)
 async fn get_v0_1(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
     codes: Codes,
     requested: Option<String>,
+    with_writer: bool,
 ) -> TrustTaskOutcome {
     use spec::get::v0_1 as t;
     let req = match parse_payload::<t::Payload>(&doc) {
@@ -825,14 +1038,25 @@ async fn get_v0_1(
         Some(&decision),
     )
     .await;
-    let items: Vec<Value> = found.iter().map(memory_record).collect();
+    let mut items = match records_json(state, &context_id, &found, with_writer).await {
+        Ok(items) => items,
+        Err(e) => return memory_reject(state, auth, &doc, e).await,
+    };
+    match narrowed_away(state, &context_id, &keys, Some(&decision)).await {
+        Ok(w) => withhold(&mut items, &w),
+        Err(e) => return memory_reject(state, auth, &doc, e).await,
+    }
     let mut body = json!({ "items": items, "missing": missing });
     if !deferred.is_empty() {
         body.as_object_mut()
             .expect("just built an object")
             .insert("deferred".into(), json!(deferred));
     }
-    respond::<t::Response>(&doc, body)
+    if with_writer {
+        respond::<spec::get::v0_3::Response>(&doc, body)
+    } else {
+        respond::<t::Response>(&doc, body)
+    }
 }
 
 // ─── Audit ────────────────────────────────────────────────────────────────
@@ -2105,6 +2329,406 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("memory.get") && r.contains("purpose=analytics")),
             "a disclosing conflict is recorded as a read"
+        );
+    }
+
+    /// The stored writer of `(ctx, key)` in `state`'s memory.
+    async fn stored_writer(state: &AppState, ctx: &str, key: &str) -> Option<Option<String>> {
+        crate::operations::app_state::stored_writer(
+            &state.memory_ks,
+            ctx,
+            crate::operations::memory::NAMESPACE,
+            key,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The writer is the authenticated caller, whatever the document claims:
+    /// a forged `issuer`, an `ext` member or a payload member naming another
+    /// DID changes nothing (hcp-memory-one-store §9 phase 1).
+    #[tokio::test]
+    async fn the_writer_is_the_authenticated_caller_not_what_the_document_claims() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let auth = seeded(&state, admin_of("acme")).await;
+        let forged = "did:key:zForged";
+
+        // 0.2/0.3 shape: `issuer` and `ext` naming someone else.
+        let mut d = doc(
+            TASK_VTA_MEMORY_PUT_0_2,
+            json!({"contextId": "acme", "key": "k", "value": "v"}),
+        );
+        d.issuer = Some(forged.into());
+        d.extra
+            .insert("ext".into(), json!({ "writer": forged, "author": forged }));
+        let out = handle_put_v0_2(&state, &auth, d).await;
+        assert!(
+            out.status.is_success(),
+            "{}",
+            String::from_utf8_lossy(&out.body)
+        );
+        assert_eq!(
+            stored_writer(&state, "acme", "k").await,
+            Some(Some(auth.did.clone()))
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.body).contains("writer"),
+            "no wire change: the response names no writer"
+        );
+
+        // A payload member naming a writer is refused or ignored — never stored.
+        let out = handle_put_v0_2(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_PUT_0_2,
+                json!({"contextId": "acme", "key": "p", "value": "v", "writer": forged}),
+            ),
+        )
+        .await;
+        let w = stored_writer(&state, "acme", "p").await;
+        assert!(
+            w.is_none() || w == Some(Some(auth.did.clone())),
+            "payload writer stored: {w:?} ({})",
+            String::from_utf8_lossy(&out.body)
+        );
+        let out = handle_put(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_PUT_0_1,
+                json!({"contextId": "acme", "key": "q", "value": "v", "writer": forged}),
+            ),
+        )
+        .await;
+        let w = stored_writer(&state, "acme", "q").await;
+        assert!(
+            w.is_none() || w == Some(Some(auth.did.clone())),
+            "payload writer stored: {w:?} ({})",
+            String::from_utf8_lossy(&out.body)
+        );
+
+        // A delete by another caller records that caller on the tombstone.
+        let other = seeded(&state, claims_for(Role::Application, "acme")).await;
+        let mut d = doc(
+            TASK_VTA_MEMORY_DELETE_0_2,
+            json!({"contextId": "acme", "key": "k"}),
+        );
+        d.extra.insert("ext".into(), json!({ "writer": forged }));
+        let out = handle_delete_v0_2(&state, &other, d).await;
+        assert!(
+            out.status.is_success(),
+            "{}",
+            String::from_utf8_lossy(&out.body)
+        );
+        assert_eq!(
+            stored_writer(&state, "acme", "k").await,
+            Some(Some(other.did.clone()))
+        );
+    }
+
+    // ─── The writer (list 0.4, get 0.3) ─────────────────────────────────
+
+    use vta_sdk::trust_tasks::{TASK_VTA_MEMORY_GET_0_3, TASK_VTA_MEMORY_LIST_0_4};
+
+    /// `list/0.4` and `get/0.3`, "The writer": each item names the DID
+    /// authenticated as the caller of the write that produced it — a delete's
+    /// on a tombstone — or null where none is recorded; older versions carry
+    /// no `writer`.
+    #[tokio::test]
+    async fn list_0_4_and_get_0_3_name_the_writer_and_older_versions_do_not() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let auth = seeded(&state, admin_of("acme")).await;
+        put2(
+            &state,
+            &auth,
+            json!({"contextId": "acme", "key": "mine", "value": "v"}),
+        )
+        .await;
+        put2(
+            &state,
+            &auth,
+            json!({"contextId": "acme", "key": "gone", "value": "v"}),
+        )
+        .await;
+        handle_delete_v0_2(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_DELETE_0_2,
+                json!({"contextId": "acme", "key": "gone"}),
+            ),
+        )
+        .await;
+        // Written before writers were recorded.
+        memory::put(
+            &state.memory_ks,
+            &state.memory_locks,
+            "acme",
+            "old",
+            "v",
+            None,
+        )
+        .await
+        .unwrap();
+
+        let out = handle_list_v0_4(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_LIST_0_4,
+                json!({"contextId": "acme", "sinceVersion": 0}),
+            ),
+        )
+        .await;
+        assert!(
+            out.status.is_success(),
+            "{}",
+            String::from_utf8_lossy(&out.body)
+        );
+        let items = response_payload(&out)["items"].as_array().unwrap().clone();
+        let writer = |k: &str| {
+            items
+                .iter()
+                .find(|i| i["key"] == k)
+                .map(|i| i["writer"].clone())
+                .unwrap_or_else(|| panic!("{k} not listed"))
+        };
+        assert_eq!(writer("mine"), json!(auth.did));
+        assert_eq!(writer("gone"), json!(auth.did), "the delete's caller");
+        assert_eq!(writer("old"), Value::Null);
+
+        let out = handle_get_v0_3(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_GET_0_3,
+                json!({"contextId": "acme", "keys": ["mine", "old"]}),
+            ),
+        )
+        .await;
+        assert!(
+            out.status.is_success(),
+            "{}",
+            String::from_utf8_lossy(&out.body)
+        );
+        let items = response_payload(&out)["items"].clone();
+        assert_eq!(items[0]["writer"], json!(auth.did));
+        assert_eq!(items[1]["writer"], Value::Null);
+
+        for out in [
+            handle_list_v0_3(
+                &state,
+                &auth,
+                doc(TASK_VTA_MEMORY_LIST_0_3, json!({"contextId": "acme"})),
+            )
+            .await,
+            handle_get_v0_2(
+                &state,
+                &auth,
+                doc(
+                    TASK_VTA_MEMORY_GET_0_2,
+                    json!({"contextId": "acme", "keys": ["mine"]}),
+                ),
+            )
+            .await,
+        ] {
+            let items = response_payload(&out)["items"].as_array().unwrap().clone();
+            assert!(!items.is_empty());
+            assert!(items.iter().all(|i| i.get("writer").is_none()), "{items:?}");
+        }
+    }
+
+    /// `list/0.4`, "The writer": a put carrying `writer` fails the closed put
+    /// schema and is `malformedRequest`, writing nothing; a `writer` in `ext`
+    /// is ignored, and the item names the authenticated caller.
+    #[tokio::test]
+    async fn a_forged_writer_is_refused_and_one_in_ext_is_ignored() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let auth = seeded(&state, admin_of("acme")).await;
+        let forged = json!({
+            "contextId": "acme", "key": "k", "value": "v", "writer": "did:key:zPerson"
+        });
+        for out in [
+            put2(&state, &auth, forged.clone()).await,
+            handle_put_v0_3(&state, &auth, doc(TASK_VTA_MEMORY_PUT_0_3, forged.clone())).await,
+        ] {
+            assert_eq!(
+                code(&out),
+                "malformedRequest",
+                "{}",
+                String::from_utf8_lossy(&out.body)
+            );
+        }
+        let (found, _, _) = memory::get_many(&state.memory_ks, "acme", &["k".to_string()], true)
+            .await
+            .unwrap();
+        assert!(found.is_empty(), "nothing was written");
+
+        let out = handle_put_v0_3(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_PUT_0_3,
+                json!({
+                    "contextId": "acme", "key": "k", "value": "v",
+                    "ext": { "org.example.writer": "did:key:zPerson" }
+                }),
+            ),
+        )
+        .await;
+        assert!(
+            out.status.is_success(),
+            "{}",
+            String::from_utf8_lossy(&out.body)
+        );
+        let out = handle_get_v0_3(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_GET_0_3,
+                json!({"contextId": "acme", "keys": ["k"]}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            response_payload(&out)["items"][0]["writer"],
+            json!(auth.did)
+        );
+    }
+
+    // ─── The person's narrowing (hcp-memory-one-store.md §6) ─────────────
+
+    /// Review finding 1 (design §6, §10 item 21): an item of the person's HCP
+    /// context whose purposes the person narrowed is read through
+    /// `vta/memory` without its value or writer for any other purpose — the
+    /// item still listed, as a write-only caller sees it; `list/0.1`, whose
+    /// item requires a value, leaves it out; a conflict does not disclose it.
+    /// For a permitted purpose it is read as before.
+    #[cfg(feature = "hcp")]
+    #[allow(deprecated)] // an entry's write is create 0.1's shape
+    #[tokio::test]
+    async fn the_persons_narrowing_binds_memory_reads() {
+        use vta_hcp::context_sources::{ContextSource, ContextSourcesRecord};
+        let (state, _dir) = build_signing_test_app_state().await;
+        state
+            .hcp
+            .stores
+            .put_context_sources(&ContextSourcesRecord {
+                sources: vec![ContextSource {
+                    context_id: "acme".into(),
+                    prefixes: vec![],
+                    excluded_prefixes: None,
+                    default_category: "general_preferences".into(),
+                }],
+                set_by: "did:key:z6MkPerson".into(),
+                set_at: std::time::SystemTime::now(),
+                request: None,
+            })
+            .await
+            .unwrap();
+        let v = plant(&state, "acme", "seat", "Window").await;
+        plant(&state, "acme", "open", "Aisle").await;
+        let stores = &state.hcp.stores;
+        let entry = stores
+            .entries_managed()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| serde_json::to_value(&e.write.content.value).unwrap() == json!("Window"))
+            .expect("the item is an entry");
+        let read = stores.entry_for_update(&entry.id).await.unwrap().unwrap();
+        let mut narrowed = read.record.clone();
+        narrowed.restricted_purposes = Some(vec![vta_config::HCP_PURPOSE_TASK_EXECUTION.into()]);
+        assert!(stores.replace_entry(&read, &narrowed).await.unwrap());
+
+        let agent = agent_for(
+            &state,
+            "acme",
+            listed(&["taskExecution", "personalisation"]),
+        )
+        .await;
+        let get3 = |purpose: &str| {
+            handle_get_v0_3(
+                &state,
+                &agent,
+                doc(
+                    TASK_VTA_MEMORY_GET_0_3,
+                    json!({"contextId": "acme", "keys": ["seat", "open"], "purpose": purpose}),
+                ),
+            )
+        };
+        let out = get3("taskExecution").await;
+        let items = response_payload(&out)["items"].clone();
+        assert_eq!(items[0]["value"], "Window", "permitted: {items}");
+
+        let out = get3("personalisation").await;
+        let items = response_payload(&out)["items"].clone();
+        let seat = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["key"] == "seat")
+            .unwrap();
+        let open = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["key"] == "open")
+            .unwrap();
+        assert!(
+            seat.get("value").is_none() && seat.get("valueBytes").is_none(),
+            "{seat}"
+        );
+        assert_eq!(seat["writer"], Value::Null, "{seat}");
+        assert_eq!(
+            open["value"], "Aisle",
+            "an unnarrowed item is read as before"
+        );
+
+        let out = handle_list_v0_3(
+            &state,
+            &agent,
+            doc(
+                TASK_VTA_MEMORY_LIST_0_3,
+                json!({"contextId": "acme", "purpose": "personalisation"}),
+            ),
+        )
+        .await;
+        let items = response_payload(&out)["items"].clone();
+        assert!(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["key"] == "seat" && i.get("value").is_none()),
+            "listed without its value: {items}"
+        );
+
+        let one = agent_for(&state, "acme", listed(&["personalisation"])).await;
+        let out = handle_list(&state, &one, list_doc("acme")).await;
+        let items = response_payload(&out)["items"].clone();
+        assert!(
+            items.as_array().unwrap().iter().all(|i| i["key"] != "seat"),
+            "0.1 leaves it out: {items}"
+        );
+
+        // A stale write's conflict does not carry the narrowed value.
+        let writer = agent_for(&state, "acme", listed(&["personalisation"])).await;
+        let out = handle_put_v0_3(
+            &state,
+            &writer,
+            doc(
+                TASK_VTA_MEMORY_PUT_0_3,
+                json!({"contextId": "acme", "key": "seat", "value": "x",
+                       "expectedVersion": v + 100, "purpose": "personalisation"}),
+            ),
+        )
+        .await;
+        assert!(
+            !String::from_utf8_lossy(&out.body).contains("Window"),
+            "{}",
+            String::from_utf8_lossy(&out.body)
         );
     }
 }

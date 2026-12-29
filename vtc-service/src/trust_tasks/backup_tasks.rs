@@ -43,6 +43,7 @@
 
 use super::routing::{Routes, on};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use trust_tasks_rs::{RejectReason, TrustTask, TrustTaskCode};
@@ -307,7 +308,7 @@ async fn handle_get_chunk(
             "index": served.index,
             "digestMultibase": served.digest_multibase,
             "data": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&served.data),
-            "expiresAt": served.expires_at,
+            "expiresAt": affinidi_time::format_rfc3339(served.expires_at).ok(),
         }),
     )
 }
@@ -440,7 +441,7 @@ async fn handle_put_chunk(
             "index": index,
             "stored": outcome.stored,
             "remainingCount": outcome.remaining_count,
-            "expiresAt": outcome.expires_at,
+            "expiresAt": affinidi_time::format_rfc3339(outcome.expires_at).ok(),
         }),
     )
 }
@@ -592,7 +593,7 @@ enum RestoreGate {
     Refused(TrustTaskOutcome),
     /// Parked for approval: the error the dispatcher answers with, and the
     /// action's expiry.
-    Parked(AppError, Option<chrono::DateTime<chrono::Utc>>),
+    Parked(AppError, Option<SystemTime>),
 }
 
 /// The consent a restore needs before it commits (`vtc-admin-roles.md` §4,
@@ -658,8 +659,7 @@ async fn restore_consent(
             let expires = match &e {
                 AppError::ApprovalRequired { details, .. } => details["expiresAt"]
                     .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|t| t.with_timezone(&chrono::Utc)),
+                    .and_then(vti_rooms::clock::parse_rfc3339),
                 _ => None,
             };
             Err(RestoreGate::Parked(e, expires))
@@ -789,9 +789,10 @@ fn chunked_reject(doc: &TrustTask<Value>, err: ChunkedError) -> TrustTaskOutcome
             return reject_with(
                 doc,
                 RejectReason::Unavailable {
-                    retry_after: Some(
-                        chrono::Utc::now() + chrono::Duration::seconds(retry_after_secs as i64),
-                    ),
+                    retry_after: Some(vta_sdk::tt_time::stamp(vti_rooms::clock::add(
+                        vti_rooms::clock::now(),
+                        Duration::from_secs(retry_after_secs),
+                    ))),
                 },
             );
         }
@@ -842,9 +843,11 @@ fn task_error_reject(doc: &TrustTask<Value>, err: TaskError) -> TrustTaskOutcome
         {
             refuse(doc, "decryptionFailed", error.to_string(), None)
         }
-        TaskError::Declared { error, .. }
-        | TaskError::App(error)
-        | TaskError::StepUp { error, .. } => app_error_to_reject(doc, &error),
+        // With the step-up itself, so that a client can answer it.
+        err @ TaskError::StepUp { .. } => super::helpers::task_error_to_reject(doc, &err),
+        TaskError::Declared { error, .. } | TaskError::App(error) => {
+            app_error_to_reject(doc, &error)
+        }
     }
 }
 
@@ -859,7 +862,7 @@ fn manifest_json(bundle: &chunked::ChunkedBundle) -> Value {
         },
         "expectedSha256": bundle.expected_sha256,
         "expectedSizeBytes": bundle.expected_size_bytes,
-        "expiresAt": bundle.expires_at,
+        "expiresAt": affinidi_time::format_rfc3339(bundle.expires_at).ok(),
     })
 }
 
@@ -1201,7 +1204,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(
-            staged.expires_at.timestamp() as u64 >= rec.expires_at,
+            affinidi_time::unix_seconds(staged.expires_at) as u64 >= rec.expires_at,
             "the staged bytes outlive the approval they wait for"
         );
 

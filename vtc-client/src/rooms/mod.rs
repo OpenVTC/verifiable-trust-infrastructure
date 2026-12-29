@@ -583,6 +583,7 @@ impl VtcClient {
     /// (`epochFloor`). A caller keeping rungs or keys applies it — discards what it holds
     /// below it — and one relaying rungs to a key holder relays the floor with them
     /// (`rooms/keys/chain/0.2`).
+    #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served by both hosts.
     pub async fn epoch_chain_v2(
         &self,
         session: &RoomSession,
@@ -815,6 +816,7 @@ impl VtcClient {
             0
         };
         let mut attempt = 0;
+        let mut request_id: String;
         let resp = loop {
             // Signed afresh for every attempt: a document's `id` is spent once it runs, and
             // a read is only ever retried because the host refused it before it ran.
@@ -828,6 +830,7 @@ impl VtcClient {
             .await
             .map_err(|e| VtcError::Signing(e.to_string()))?;
 
+            request_id = crate::reply::request_id_of_text(&doc)?;
             let resp = self.post_room_document(doc).await?;
             if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
                 && attempt < retries
@@ -839,7 +842,7 @@ impl VtcClient {
             }
             break resp;
         };
-        Self::room_response_payload(resp).await
+        self.room_response_payload(resp, &request_id).await
     }
 
     /// Send a `rooms/*` document that is **already signed** — one the member's own VTA
@@ -861,6 +864,7 @@ impl VtcClient {
         } else {
             0
         };
+        let request_id = crate::reply::request_id(document)?;
         let body = serde_json::to_string(document).map_err(|e| VtcError::Url(e.to_string()))?;
         let mut attempt = 0;
         let resp = loop {
@@ -875,7 +879,7 @@ impl VtcClient {
             }
             break resp;
         };
-        Self::room_response_payload(resp).await
+        self.room_response_payload(resp, &request_id).await
     }
 
     async fn post_room_document(&self, body: String) -> Result<reqwest::Response, VtcError> {
@@ -888,20 +892,23 @@ impl VtcClient {
             .await?)
     }
 
-    async fn room_response_payload(resp: reqwest::Response) -> Result<serde_json::Value, VtcError> {
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(VtcError::Http { status, body });
-        }
-
+    /// The answer's payload, once the reply to the document with `request_id`
+    /// is verified as the community's own (see `reply`).
+    async fn room_response_payload(
+        &self,
+        resp: reqwest::Response,
+        request_id: &str,
+    ) -> Result<serde_json::Value, VtcError> {
+        let status = resp.status().as_u16();
         let text = resp.text().await?;
-        let response_doc: trust_tasks_rs::TrustTask<serde_json::Value> =
-            serde_json::from_str(&text).map_err(|e| VtcError::Http {
-                status: 200,
-                body: format!("unexpected room response (not a Trust Task document): {e}: {text}"),
-            })?;
-        Ok(response_doc.payload)
+        let reply = self
+            .verify_https_reply(request_id, status, &text)
+            .await?
+            .into_verified()?;
+        if !reply.is_success() {
+            return Err(reply.into_refusal());
+        }
+        Ok(reply.trust_task()?.payload)
     }
 }
 
@@ -1000,13 +1007,13 @@ fn is_room_read(type_uri: &str) -> bool {
 /// `Retry-After` (`vta_sdk::rate_limit`'s parse, so both forms are read), at least a
 /// second when it names none. `None` past [`MAX_READ_RETRY_AFTER`].
 fn rate_limit_wait(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let wait = headers
         .get(vta_sdk::rate_limit::RETRY_AFTER_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| vta_sdk::rate_limit::parse_retry_after(v, now))
         .map_or(std::time::Duration::from_secs(1), |at| {
-            (at - now).to_std().unwrap_or_default()
+            at.duration_since(now).unwrap_or_default()
         });
     (wait <= MAX_READ_RETRY_AFTER).then_some(wait)
 }
@@ -1190,20 +1197,19 @@ mod tests {
                 }
                 let doc: serde_json::Value = serde_json::from_slice(&buf[head_end..]).unwrap();
                 let ty = doc["type"].as_str().unwrap().to_string();
+                let thread = doc["id"].as_str().unwrap().to_string();
+                let host = crate::test_support::FakeVtc::classical().await;
                 let (status, body) = if serves.contains(&ty.as_str()) {
-                    let reply = serde_json::json!({
-                        "id": "urn:uuid:4d2c3f4e-1b2a-4c3d-8e9f-0a1b2c3d4e5f",
-                        "type": format!("{ty}#response"),
-                        "issuer": "did:key:zHost",
-                        "payload": answer,
-                    });
+                    let reply = host.answer(&ty, &thread, answer.clone()).await;
                     ("200 OK", reply.to_string())
                 } else {
-                    let refusal = serde_json::json!({
-                        "type": "https://trusttasks.org/spec/trust-task-error/0.6",
-                        "payload": { "code": "unsupportedType", "message": "not served" },
-                    });
-                    ("400 Bad Request", refusal.to_string())
+                    let mut refusal = host.reply(
+                        "https://trusttasks.org/spec/trust-task-error/0.6",
+                        &thread,
+                        serde_json::json!({ "code": "unsupportedType", "message": "not served" }),
+                    );
+                    refusal["type"] = "https://trusttasks.org/spec/trust-task-error/0.6".into();
+                    ("400 Bad Request", host.sign(refusal).await.to_string())
                 };
                 asked.push(ty);
                 sock.write_all(
@@ -1218,8 +1224,12 @@ mod tests {
             }
             asked
         });
+        let host = crate::test_support::FakeVtc::classical().await;
         (
-            VtcClient::anonymous(&format!("http://127.0.0.1:{port}"), "did:key:zHost"),
+            host.trusted_by(VtcClient::anonymous(
+                &format!("http://127.0.0.1:{port}"),
+                &host.did,
+            )),
             asked,
         )
     }
@@ -1363,8 +1373,22 @@ mod tests {
             {
                 n += 1;
                 let mut chunk = [0u8; 16384];
-                let _ = sock.read(&mut chunk).await;
-                let body = r#"{"payload":{"code":"permissionDenied","message":"no"}}"#;
+                let read = sock.read(&mut chunk).await.unwrap();
+                let head_end = chunk[..read]
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .unwrap()
+                    + 4;
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&chunk[head_end..read]).unwrap();
+                let host = crate::test_support::FakeVtc::classical().await;
+                let mut refusal = host.reply(
+                    "https://trusttasks.org/spec/trust-task-error/0.6",
+                    doc["id"].as_str().unwrap(),
+                    serde_json::json!({ "code": "permissionDenied", "message": "no" }),
+                );
+                refusal["type"] = "https://trusttasks.org/spec/trust-task-error/0.6".into();
+                let body = host.sign(refusal).await.to_string();
                 let _ = sock
                     .write_all(
                         format!(
@@ -1377,7 +1401,11 @@ mod tests {
             }
             n
         });
-        let client = VtcClient::anonymous(&format!("http://127.0.0.1:{port}"), "did:key:zHost");
+        let host = crate::test_support::FakeVtc::classical().await;
+        let client = host.trusted_by(VtcClient::anonymous(
+            &format!("http://127.0.0.1:{port}"),
+            &host.did,
+        ));
         let err = client
             .get_record(&session(), "k1", &did, &key)
             .await

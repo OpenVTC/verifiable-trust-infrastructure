@@ -21,6 +21,7 @@ mod cli;
 mod commands;
 mod config;
 mod exit;
+mod picker;
 mod rooms_profile;
 mod setup;
 
@@ -149,8 +150,19 @@ async fn main() {
     //
     // Respects any value the operator set in their environment — only
     // sets from config when the env var is absent (or empty).
+    //
+    // A config value that fails the `pnm config resolver-url` check (a
+    // hand-edited `ws://` to a remote host) is not used: resolution stays
+    // in-process rather than going out in plaintext (VTI-B018).
     if let Some(url) = pnm_config.resolver_url.as_deref()
         && !url.is_empty()
+        && match commands::config::check_resolver_url(url) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("warning: ignoring [resolver_url]: {e}");
+                false
+            }
+        }
         && std::env::var_os("PNM_RESOLVER_URL")
             .map(|v| v.is_empty())
             .unwrap_or(true)
@@ -348,11 +360,30 @@ async fn main() {
         Commands::Vta {
             command: VtaCommands::Restart,
         } => commands::vta::run_restart(&client).await,
-        Commands::Vta { .. } => unreachable!("VTA non-restart handled in pre-auth dispatch"),
+        Commands::Vta {
+            command: VtaCommands::Tasks { check },
+        } => vta_cli_common::commands::tasks::cmd_vta_tasks(&client, &check).await,
+        Commands::Vta { .. } => unreachable!("other VTA commands handled in pre-auth dispatch"),
         Commands::Health { fresh } => {
-            commands::health::run(effective_url_override, &keyring_key, fresh).await
+            // Health is read by people far more often than by pipelines, and
+            // is often piped (`| less`, an agent's shell): JSON only when
+            // `--json` asks for it, not because stdout is not a terminal.
+            if !cli.json {
+                vta_cli_common::render::set_output_format(
+                    vta_cli_common::render::OutputFormat::Human,
+                );
+            }
+            commands::health::run(effective_url_override, &keyring_key, fresh, cli.verbose).await
         }
-        Commands::Auth { command } => commands::auth::run(&keyring_key, command).await,
+        Commands::Auth { command } => {
+            commands::auth::run(
+                &keyring_key,
+                effective_url_override,
+                transport_override.into(),
+                command,
+            )
+            .await
+        }
         Commands::Config { command } => commands::config::run(&client, command).await,
         Commands::Services { command } => commands::services::run(&client, command).await,
         Commands::Contexts { command } => commands::contexts::run(&client, command).await,
@@ -388,6 +419,8 @@ async fn main() {
         Commands::Keys { command } => commands::keys::run(&client, command).await,
         Commands::Memory { command } => commands::memory::run(&client, command).await,
         Commands::Calendar { command } => commands::calendar::run(&client, command).await,
+        Commands::Findtime { command } => commands::findtime::run(&client, command).await,
+        Commands::Hcp { command } => commands::hcp::run(&client, command).await,
         Commands::Notifications { command } => commands::notifications::run(&client, command).await,
         Commands::Collection { command } => commands::collection::run(&client, command).await,
         Commands::External { command } => commands::external::run(&client, command).await,
@@ -514,6 +547,328 @@ mod tests {
         Cli::try_parse_from(args).expect("should parse")
     }
 
+    /// `pnm did-mgmt dids upgrade` defaults to level 2 and `previousKeys:
+    /// keep`, and `revoke` needs its compromise time.
+    #[test]
+    fn dids_upgrade_parses_with_non_destructive_defaults() {
+        use crate::cli::{DidMgmtCommands, DidMgmtDidCommands};
+        let cli = parse(&[
+            "pnm",
+            "did-mgmt",
+            "dids",
+            "upgrade",
+            "--did",
+            "did:webvh:x:h.example",
+        ]);
+        let Commands::DidMgmt {
+            command:
+                DidMgmtCommands::Dids {
+                    command:
+                        DidMgmtDidCommands::Upgrade {
+                            level,
+                            previous_keys,
+                            compromised_since,
+                            no_confirm,
+                            ..
+                        },
+                },
+        } = cli.command
+        else {
+            panic!("not `did-mgmt dids upgrade`");
+        };
+        assert_eq!(level, "2");
+        assert_eq!(previous_keys, "keep");
+        assert!(compromised_since.is_none());
+        assert!(!no_confirm);
+
+        let base = [
+            "pnm",
+            "did-mgmt",
+            "dids",
+            "upgrade",
+            "--did",
+            "did:webvh:x:h.example",
+        ];
+        let with = |extra: &[&'static str]| -> Vec<&'static str> {
+            base.iter().chain(extra).copied().collect()
+        };
+        for ok in [
+            with(&["--previous-keys", "retire", "--yes", "--reason", "split"]),
+            with(&[
+                "--previous-keys",
+                "revoke",
+                "--compromised-since",
+                "2026-12-01T00:00:00Z",
+            ]),
+            with(&["--level", "2", "--no-confirm"]),
+            with(&["--yes", "--approve"]),
+        ] {
+            Cli::try_parse_from(&ok).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+        }
+        for bad in [
+            with(&["--previous-keys", "revoke"]),
+            with(&["--previous-keys", "destroy"]),
+            with(&["--level", "3"]),
+            with(&["--level", "1"]),
+        ] {
+            assert!(
+                Cli::try_parse_from(&bad).is_err(),
+                "{bad:?} should not parse"
+            );
+        }
+    }
+
+    /// `dids upgrade --layout … --acknowledge-holder-break`: the raise of a
+    /// held service DID (did-hosting's) to hybrid post-quantum keys. The
+    /// layout is read role by role against `vta-key-roles`' registry; a role a
+    /// raise does not mint, or an algorithm its role cannot take, is refused
+    /// before anything is sent.
+    #[test]
+    fn dids_upgrade_takes_a_layout_and_the_holder_break_acknowledgement() {
+        use crate::cli::{DidMgmtCommands, DidMgmtDidCommands};
+        let cli = parse(&[
+            "pnm",
+            "did-mgmt",
+            "dids",
+            "upgrade",
+            "--did",
+            "did:webvh:x:h.example",
+            "--layout",
+            "operational=ed25519,mldsa65",
+            "messaging=x25519,mlkem768x25519,mlkem1024",
+            "--acknowledge-holder-break",
+            "--reason",
+            "hybrid",
+        ]);
+        let Commands::DidMgmt {
+            command:
+                DidMgmtCommands::Dids {
+                    command:
+                        DidMgmtDidCommands::Upgrade {
+                            layout,
+                            acknowledge_holder_break,
+                            reason,
+                            ..
+                        },
+                },
+        } = cli.command
+        else {
+            panic!("not `did-mgmt dids upgrade`");
+        };
+        assert!(acknowledge_holder_break);
+        assert_eq!(reason.as_deref(), Some("hybrid"));
+        assert_eq!(
+            serde_json::to_value(&layout).unwrap(),
+            serde_json::json!([
+                { "role": "operational", "algorithms": ["ed25519", "mldsa65"] },
+                { "role": "messaging", "algorithms": ["x25519", "mlkem768x25519", "mlkem1024"] },
+            ])
+        );
+
+        let bare = parse(&[
+            "pnm",
+            "did-mgmt",
+            "dids",
+            "upgrade",
+            "--did",
+            "did:webvh:x:h.example",
+        ]);
+        let Commands::DidMgmt {
+            command:
+                DidMgmtCommands::Dids {
+                    command:
+                        DidMgmtDidCommands::Upgrade {
+                            layout,
+                            acknowledge_holder_break,
+                            ..
+                        },
+                },
+        } = bare.command
+        else {
+            panic!("not `did-mgmt dids upgrade`");
+        };
+        assert!(layout.is_empty(), "no layout: the VTA's default");
+        assert!(!acknowledge_holder_break, "never acknowledged by default");
+
+        for bad in [
+            "operational=x25519",
+            "messaging=ed25519",
+            "update=ed25519",
+            "authenticator=ed25519",
+            "operational",
+            "operational=rsa",
+        ] {
+            let argv = [
+                "pnm",
+                "did-mgmt",
+                "dids",
+                "upgrade",
+                "--did",
+                "did:webvh:x:h.example",
+                "--layout",
+                bad,
+            ];
+            assert!(
+                Cli::try_parse_from(argv).is_err(),
+                "--layout {bad} should not parse"
+            );
+        }
+    }
+
+    /// `dids posture --acknowledge-holder-break`, off unless given.
+    #[test]
+    fn dids_posture_takes_the_holder_break_acknowledgement() {
+        use crate::cli::{DidMgmtCommands, DidMgmtDidCommands};
+        for (extra, expected) in [(None, false), (Some("--acknowledge-holder-break"), true)] {
+            let mut argv = vec![
+                "pnm",
+                "did-mgmt",
+                "dids",
+                "posture",
+                "--did",
+                "did:webvh:x:h.example",
+                "hybrid",
+            ];
+            argv.extend(extra);
+            let Commands::DidMgmt {
+                command:
+                    DidMgmtCommands::Dids {
+                        command:
+                            DidMgmtDidCommands::Posture {
+                                posture,
+                                acknowledge_holder_break,
+                                ..
+                            },
+                    },
+            } = parse(&argv).command
+            else {
+                panic!("not `did-mgmt dids posture`");
+            };
+            assert_eq!(posture, "hybrid");
+            assert_eq!(acknowledge_holder_break, expected, "{argv:?}");
+        }
+    }
+
+    /// Every `pnm hcp` governance command parses, `--json` included, and
+    /// the context-sources flags hold together.
+    #[test]
+    fn hcp_governance_commands_parse() {
+        for args in [
+            &[
+                "pnm", "hcp", "grants", "list", "--status", "revoked", "--json",
+            ][..],
+            &["pnm", "hcp", "grants", "revoke", "urn:uuid:g"],
+            &[
+                "pnm",
+                "hcp",
+                "audit",
+                "--client",
+                "did:example:c",
+                "--event-type",
+                "context.read",
+            ],
+            &["pnm", "hcp", "disclosures", "--limit", "10"],
+            &["pnm", "hcp", "directives", "list"],
+            &["pnm", "hcp", "directives", "remove", "urn:uuid:d"],
+            &[
+                "pnm",
+                "hcp",
+                "rules",
+                "set",
+                "--operator",
+                "example.org",
+                "--category",
+                "health_context",
+            ],
+            &["pnm", "hcp", "rules", "list"],
+            &["pnm", "hcp", "rules", "remove", "urn:uuid:r"],
+            &["pnm", "hcp", "entries", "hard-delete", "urn:uuid:e"],
+            &[
+                "pnm",
+                "hcp",
+                "entries",
+                "confirm",
+                "urn:uuid:e",
+                "--version",
+                "2",
+                "--reject",
+            ],
+            &[
+                "pnm",
+                "hcp",
+                "entries",
+                "set-categories",
+                "urn:uuid:e",
+                "--version",
+                "2",
+                "--category",
+                "a",
+            ],
+            &[
+                "pnm",
+                "hcp",
+                "entries",
+                "restrict-purposes",
+                "urn:uuid:e",
+                "--version",
+                "2",
+            ],
+            &["pnm", "hcp", "export", "--out", "x.json", "--include-audit"],
+            &[
+                "pnm",
+                "hcp",
+                "import",
+                "--file",
+                "x.json",
+                "--dry-run",
+                "--chunked",
+            ],
+            &["pnm", "hcp", "context-sources", "get"],
+            &[
+                "pnm",
+                "hcp",
+                "context-sources",
+                "set",
+                "--context",
+                "c",
+                "--default-category",
+                "general_preferences",
+                "--map",
+                "health/=health_context",
+            ],
+            &["pnm", "hcp", "context-sources", "set", "--clear"],
+        ] {
+            Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+        for bad in [
+            &["pnm", "hcp", "context-sources", "set"][..],
+            &[
+                "pnm",
+                "hcp",
+                "context-sources",
+                "set",
+                "--clear",
+                "--context",
+                "c",
+            ],
+            &[
+                "pnm",
+                "hcp",
+                "entries",
+                "set-categories",
+                "urn:uuid:e",
+                "--version",
+                "2",
+            ],
+            &["pnm", "hcp", "grants", "list", "--status", "lapsed"],
+        ] {
+            assert!(
+                Cli::try_parse_from(bad).is_err(),
+                "{bad:?} should not parse"
+            );
+        }
+    }
+
     /// Every `pnm` command an operator-facing error or help string tells the
     /// operator to run must parse: a remediation that is itself a parse error
     /// is worse than none (root CLAUDE.md, "Operator errors should suggest the
@@ -618,6 +973,16 @@ mod tests {
                 "did-mgmt",
                 "dids",
                 "get-log",
+                "did:webvh:x:h.example",
+            ],
+            // vta-service/src/operations/did_webvh/key_roles_posture.rs
+            // (`postureUnsupported` for a level-1 identity)
+            &[
+                "pnm",
+                "did-mgmt",
+                "dids",
+                "upgrade",
+                "--did",
                 "did:webvh:x:h.example",
             ],
         ];
@@ -761,6 +1126,7 @@ mod tests {
                 cursor: None,
                 status: None,
                 context: None,
+                owner: None,
             },
         };
         assert!(requires_auth(&cmd));

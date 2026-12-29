@@ -18,7 +18,6 @@
 //! VTA's answer back into [`crate::client::AclEntryResponse`] is in
 //! `client::types`.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -170,6 +169,18 @@ impl CapabilityGrant {
             additive,
         }
     }
+
+    /// A grant of `capability` qualified by `resource` (VTI-ACL-035): it
+    /// covers that one resource and no other. A VTA accepts a qualifier on
+    /// `sign-attestation` alone, naming the DID of the identity it covers
+    /// (Appendix C.2).
+    pub fn qualified(capability: impl Into<String>, resource: impl Into<String>) -> Self {
+        Self {
+            capability: capability.into(),
+            resource: Some(resource.into()),
+            additive: false,
+        }
+    }
 }
 
 /// `capabilities` — `#CapabilityScope`.
@@ -217,15 +228,18 @@ pub struct AclEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub created_at: Option<std::time::SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub updated_at: Option<std::time::SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub expires_at: Option<std::time::SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_up: Option<StepUp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,20 +291,11 @@ impl AclEntry {
 // types; these build them as JSON from the shared components above, so a
 // client and the VTA spell each member one way.
 
-/// An `acl/grant/0.2` payload granting `entry`. `rollover` asks the VTA to
-/// exercise the caller's hand-off marker instead (VTI-ACL-054), flagged by
-/// [`HANDOFF_ROLLOVER_EXT_MEMBER`](super::create::HANDOFF_ROLLOVER_EXT_MEMBER).
-pub fn grant_payload(entry: &AclEntry, reason: Option<&str>, rollover: bool) -> Value {
+/// An `acl/grant/0.2` payload granting `entry`.
+pub fn grant_payload(entry: &AclEntry, reason: Option<&str>) -> Value {
     let mut p = serde_json::json!({ "entry": entry });
     if let Some(r) = reason {
         p["reason"] = Value::String(r.to_string());
-    }
-    if rollover {
-        p["ext"] = serde_json::json!({
-            super::create::OPENVTC_EXT_NAMESPACE: {
-                super::create::HANDOFF_ROLLOVER_EXT_MEMBER: true
-            }
-        });
     }
     p
 }
@@ -532,11 +537,11 @@ mod tests {
         let listed = crate::acl::PurposeScope::listed(["taskExecution"]).unwrap();
         check(
             TASK_ACL_GRANT_0_3,
-            granted(grant_payload(&e, Some("onboarding"), false), &any),
+            granted(grant_payload(&e, Some("onboarding")), &any),
         );
         check(
             TASK_ACL_GRANT_0_3,
-            granted(grant_payload(&e, None, true), &listed),
+            granted(grant_payload(&e, None), &listed),
         );
         check(TASK_ACL_SHOW_0_3, show_payload("did:key:zA"));
         check(

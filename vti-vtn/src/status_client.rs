@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::status::Bitstring;
 use crate::verify::{ASSERTION_METHOD, KeyResolver, verify_document};
-use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
+use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
 
 use crate::client::{ClientError, VtnClient};
@@ -21,7 +21,7 @@ pub enum CredentialState {
 
 /// Default time a fetched status list is trusted before refetching. A revocation can take
 /// this long to be seen here.
-pub const DEFAULT_CACHE_TTL: Duration = Duration::minutes(5);
+pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// The most status lists the cache holds. Its keys are URLs credentials name, so
 /// without a bound anyone presenting credentials could grow it without limit
@@ -36,7 +36,7 @@ pub const MAX_CACHED_LISTS: usize = 1024;
 pub struct StatusChecker {
     client: VtnClient,
     resolver: Arc<dyn KeyResolver>,
-    cache: Arc<Mutex<HashMap<String, (DateTime<Utc>, String, Bitstring)>>>,
+    cache: Arc<Mutex<HashMap<String, (SystemTime, String, Bitstring)>>>,
     ttl: Duration,
 }
 
@@ -112,9 +112,9 @@ impl StatusChecker {
     }
 
     async fn list(&self, url: &str, issuer: &str, purpose: &str) -> Result<Bitstring, ClientError> {
-        let now = Utc::now();
+        let now = SystemTime::now();
         if let Some((at, cached_issuer, bits)) = self.cache.lock().await.get(url)
-            && now - *at < self.ttl
+            && fresh(now, *at, self.ttl)
             && cached_issuer == issuer
         {
             return Ok(bits.clone());
@@ -146,14 +146,20 @@ impl StatusChecker {
     }
 }
 
+/// Whether a list fetched `at` is still trusted at `now`. A fetch time ahead of
+/// `now` (the clock stepped back) counts as fresh, as a negative age always did.
+fn fresh(now: SystemTime, at: SystemTime, ttl: Duration) -> bool {
+    now.duration_since(at).map_or(true, |age| age < ttl)
+}
+
 /// Free at least one slot in a full cache: every lapsed entry, or else the
 /// oldest.
 fn make_room(
-    cache: &mut HashMap<String, (DateTime<Utc>, String, Bitstring)>,
-    now: DateTime<Utc>,
+    cache: &mut HashMap<String, (SystemTime, String, Bitstring)>,
+    now: SystemTime,
     ttl: Duration,
 ) {
-    cache.retain(|_, (at, _, _)| now - *at < ttl);
+    cache.retain(|_, (at, _, _)| fresh(now, *at, ttl));
     if cache.len() >= MAX_CACHED_LISTS
         && let Some(oldest) = cache
             .iter()
@@ -220,7 +226,7 @@ mod tests {
             "http://placeholder",
             Purpose::Revocation,
             &bits,
-            Utc::now(),
+            SystemTime::now(),
         )
         .unwrap();
         let signed = issuer.sign_document(unsigned).await.unwrap();
@@ -230,7 +236,7 @@ mod tests {
             VtnClient::new("").allow_private_endpoints(true),
             Arc::new(LocalDidKeyResolver),
         )
-        .with_cache_ttl(Duration::zero());
+        .with_cache_ttl(Duration::ZERO);
 
         let credential = |index: usize| {
             json!({
@@ -267,11 +273,11 @@ mod tests {
     /// #2662: the cache never holds more than [`MAX_CACHED_LISTS`] lists.
     #[test]
     fn the_cache_is_bounded() {
-        let now = Utc::now();
-        let ttl = Duration::hours(2);
+        let now = SystemTime::now();
+        let ttl = Duration::from_secs(2 * 3600);
         let mut cache = HashMap::new();
         for i in 0..MAX_CACHED_LISTS {
-            let at = now - Duration::seconds(i as i64);
+            let at = now - Duration::from_secs(i as u64);
             cache.insert(format!("u{i}"), (at, "did:x".into(), Bitstring::default()));
         }
         make_room(&mut cache, now, ttl);
@@ -284,7 +290,7 @@ mod tests {
         cache.insert(
             "old".into(),
             (
-                now - Duration::hours(3),
+                now - Duration::from_secs(3 * 3600),
                 "did:x".into(),
                 Bitstring::default(),
             ),

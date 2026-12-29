@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vti_rooms_dtg::test_support::Party;
-use vti_specs::git_ns::bridge::job::v0_7 as job_wire;
-use vti_specs::git_ns::namespace::reseat::v0_4 as reseat3;
+use vti_specs::git_ns::bridge::job::v0_8 as job_wire;
+use vti_specs::git_ns::namespace::reseat::v0_5 as reseat3;
 
 use crate::acl::{VtcAclEntry, VtcRole, store_acl_entry};
 use crate::registry::MockRegistryClient;
@@ -29,30 +29,46 @@ use super::projection::{self, Backoff};
 use super::store::{self, Snapshot};
 
 const URI: &str = "https://trusttasks.org/spec/git-ns";
-/// `git-ns/namespace/reseat/0.4`, the only reseat version served.
+/// `git-ns/namespace/reseat/0.5`, the current reseat version.
 const RESEAT_URI: &str = <reseat3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// The current version of each task, the one these tests send. Every task is
-/// served at it only.
+/// The current version of each task, the one these tests send. The versions
+/// trust-tasks-tf #1544 superseded are served beside it
+/// (`superseded_versions_are_still_answered`).
 fn uri(task: &str) -> String {
     let version = match task {
-        "namespace/bind" | "namespace/list" | "repo/list" | "account/list" | "bridge/result"
-        | "right/break-glass" | "right/ratify" | "roles/reproject" => "0.2",
+        "namespace/bind" | "bridge/result" | "roles/reproject" => "0.2",
+        "namespace/list" | "repo/list" | "account/list" | "right/break-glass" | "right/ratify" => {
+            "0.3"
+        }
         "repo/adopt"
         | "repo/transfer"
         | "repo/archive"
         | "right/list"
         | "right/issued-by-departed"
         | "projection/show"
-        | "activity/list" => "0.3",
+        | "activity/list" => "0.4",
         "right/grant" | "right/revoke" | "repo/create" | "drift/resolve" | "namespace/reseat"
-        | "bridge/job/list" => "0.4",
+        | "bridge/job/list" => "0.5",
         "bridge/event" => "0.6",
-        "view" => "0.6",
-        "bridge/job" => "0.7",
+        "view" => "0.7",
+        "bridge/job" => "0.8",
         _ => "0.1",
     };
     format!("{URI}/{task}/{version}")
+}
+
+/// The `did:key` of an ML-DSA-87 key: 3,552 characters, more than the 2,048
+/// every `git-ns` DID admitted before `git-ns/_shared/0.7` (trust-tasks-tf
+/// #1541, #1544) and within the 4,096 it admits.
+pub(crate) fn ml_dsa_87_did_key() -> String {
+    use vta_signing::Signer as _;
+    let key =
+        vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[7; 32])
+            .unwrap();
+    let did = key.public_key().to_did_key();
+    assert!(did.len() > 2048 && did.len() <= 4096, "{}", did.len());
+    did
 }
 
 #[test]
@@ -557,9 +573,9 @@ async fn bind_completed_without_supersedes_records_none() {
     }
 }
 
-/// The bind job goes out as `git-ns/bridge/job/0.7`.
+/// The bind job goes out as `git-ns/bridge/job/0.8` to a bridge that lists it.
 #[tokio::test]
-async fn the_bind_job_goes_out_as_job_0_7() {
+async fn the_bind_job_goes_out_as_job_0_8() {
     let f = fixture().await;
     ok(&send(
         &f.vtc.state,
@@ -570,7 +586,7 @@ async fn the_bind_job_goes_out_as_job_0_7() {
     .await);
     assert_eq!(
         f.bridge.types.lock().unwrap().as_slice(),
-        ["https://trusttasks.org/spec/git-ns/bridge/job/0.7"]
+        ["https://trusttasks.org/spec/git-ns/bridge/job/0.8"]
     );
 }
 
@@ -1511,7 +1527,7 @@ async fn a_lapsed_right_is_withdrawn_and_recorded() {
     let mut row = set.rows[0].clone();
     row.subject = f.carol.did.clone();
     row.right = super::model::Right::CommitSign;
-    row.expires_at = Some("2020-01-01T00:00:00Z".parse().unwrap());
+    row.expires_at = Some(vti_rooms::clock::parse_rfc3339("2020-01-01T00:00:00Z").unwrap());
     set.rows.push(row);
     store::put_rights(&f.vtc.state.git_ns, &scope, &set)
         .await
@@ -1891,7 +1907,7 @@ async fn a_departed_member_with_no_rights_loses_their_linked_accounts() {
     let ns = bind_bridge(&f).await;
     link_account(&f, &ns, &f.carol, "5550001", "carol-c").await;
     crate::members::storage::edit_member(&f.vtc.state.members_ks, &f.carol.did, |m| {
-        m.removed_at = Some(chrono::Utc::now());
+        m.removed_at = Some(std::time::SystemTime::now());
         true
     })
     .await
@@ -1933,8 +1949,15 @@ fn every_git_ns_task_is_served() {
     ] {
         assert!(served.contains(&uri(task).as_str()), "{task} is not served");
     }
-    assert!(served.contains(&RESEAT_URI), "reseat 0.4 is not served");
-    // Only the current version of a member- or administrator-facing task.
+    assert!(served.contains(&RESEAT_URI), "reseat 0.5 is not served");
+    // The versions trust-tasks-tf #1544 superseded are still answered
+    // (`tasks::superseded`), and nothing older.
+    for (task, old) in SUPERSEDED {
+        assert!(
+            served.contains(&format!("{URI}/{task}/{old}").as_str()),
+            "{task} {old} is not served"
+        );
+    }
     for (task, old) in [
         ("namespace/bind", "0.1"),
         ("namespace/reseat", "0.3"),
@@ -1965,8 +1988,8 @@ fn every_git_ns_task_is_served() {
     assert!(served.contains(&uri("roles/reproject").as_str()));
     // `bridge/job` is the VTC's to send, never to serve.
     assert!(!served.contains(&uri("bridge/job").as_str()));
-    // Grant and revoke are served at 0.4 only: an older version would skip
-    // fixed rule 7 and the `breakGlass` flag on the records it answers.
+    // Grant and revoke are served at 0.5 and 0.4 only: an older version would
+    // skip fixed rule 7 and the `breakGlass` flag on the records it answers.
     for task in ["right/grant", "right/revoke"] {
         for old in ["0.1", "0.2", "0.3"] {
             assert!(
@@ -1975,6 +1998,100 @@ fn every_git_ns_task_is_served() {
             );
         }
     }
+}
+
+/// Each task trust-tasks-tf #1544 gave a new version, at the version before
+/// it, which the VTC still answers.
+const SUPERSEDED: [(&str, &str); 19] = [
+    ("namespace/list", "0.2"),
+    ("repo/list", "0.2"),
+    ("account/list", "0.2"),
+    ("right/break-glass", "0.2"),
+    ("right/ratify", "0.2"),
+    ("repo/adopt", "0.3"),
+    ("repo/transfer", "0.3"),
+    ("repo/archive", "0.3"),
+    ("right/list", "0.3"),
+    ("right/issued-by-departed", "0.3"),
+    ("projection/show", "0.3"),
+    ("activity/list", "0.3"),
+    ("right/grant", "0.4"),
+    ("right/revoke", "0.4"),
+    ("repo/create", "0.4"),
+    ("drift/resolve", "0.4"),
+    ("namespace/reseat", "0.4"),
+    ("bridge/job/list", "0.4"),
+    ("view", "0.6"),
+];
+
+/// An ML-DSA-87 member: their DID, 3,552 characters, fits `git-ns/_shared/0.7`
+/// and not the 2,048 the versions before it admitted (trust-tasks-tf #1544).
+async fn pq_member(f: &Fixture) -> String {
+    let did = ml_dsa_87_did_key();
+    seed_acl(&f.vtc.state, &did, VtcRole::Member).await;
+    did
+}
+
+#[tokio::test]
+async fn an_ml_dsa_87_subject_is_granted_at_grant_0_5() {
+    let f = fixture().await;
+    bind_manual(&f).await;
+    let did = pq_member(&f).await;
+    let out = grant(&f, &f.admin, &did, "git.commit.sign", "github.com/acme").await;
+    assert_eq!(ok(&out)["right"]["subject"], did);
+}
+
+#[tokio::test]
+async fn an_ml_dsa_87_subject_is_refused_at_grant_0_4() {
+    let f = fixture().await;
+    bind_manual(&f).await;
+    let did = pq_member(&f).await;
+    let out = send_v(
+        &f.vtc.state,
+        &f.admin,
+        &format!("{URI}/right/grant/0.4"),
+        json!({ "subject": did, "right": "git.commit.sign", "resource": "github.com/acme" }),
+    )
+    .await;
+    assert_eq!(code(&out), "malformedRequest");
+    // Nothing was recorded: the grant is answered at 0.5 as new.
+    let out = grant(&f, &f.admin, &did, "git.commit.sign", "github.com/acme").await;
+    ok(&out);
+}
+
+#[tokio::test]
+async fn grant_0_4_is_still_answered_at_0_4() {
+    let f = fixture().await;
+    bind_manual(&f).await;
+    let out = send_v(
+        &f.vtc.state,
+        &f.admin,
+        &format!("{URI}/right/grant/0.4"),
+        json!({ "subject": f.bob.did, "right": "git.commit.sign", "resource": "github.com/acme" }),
+    )
+    .await;
+    assert_eq!(ok(&out)["right"]["subject"], f.bob.did);
+    let doc: Value = serde_json::from_slice(&out.body).unwrap();
+    assert_eq!(doc["type"], format!("{URI}/right/grant/0.4#response"));
+}
+
+/// `git-ns/view/0.6` answers a view naming only short DIDs, and refuses one
+/// naming an ML-DSA-87 member's as `unsupportedVersion`, pointing at 0.7 —
+/// never an answer its schema does not admit.
+#[tokio::test]
+async fn view_0_6_refuses_an_answer_it_cannot_carry() {
+    let f = fixture().await;
+    bind_manual(&f).await;
+    let admin_view = json!({ "scope": "administrator" });
+    let old = format!("{URI}/view/0.6");
+    ok(&send_v(&f.vtc.state, &f.admin, &old, admin_view.clone()).await);
+    let did = pq_member(&f).await;
+    ok(&grant(&f, &f.admin, &did, "git.commit.sign", "github.com/acme").await);
+    let out = send_v(&f.vtc.state, &f.admin, &old, admin_view.clone()).await;
+    assert_eq!(code(&out), "unsupportedVersion");
+    assert!(message(&out).contains("view/0.7"), "{}", message(&out));
+    let current = ok(&send(&f.vtc.state, &f.admin, "view", admin_view).await);
+    assert!(current.to_string().contains(&did));
 }
 
 #[tokio::test]
@@ -2686,6 +2803,7 @@ async fn finding_4_the_console_reads_refuse_a_context_scoped_admin() {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -2803,7 +2921,7 @@ async fn finding_6_account_linked_is_refused_on_another_forge_or_after_expiry() 
         .await
         .unwrap()
         .unwrap();
-    attempt.expires_at = "2020-01-01T00:00:00Z".parse().unwrap();
+    attempt.expires_at = vti_rooms::clock::parse_rfc3339("2020-01-01T00:00:00Z").unwrap();
     store::put_link(&f.vtc.state.git_ns.ks, &attempt)
         .await
         .unwrap();
@@ -3390,7 +3508,7 @@ async fn r4_a_transfer_leaves_the_recipient_as_permanent_an_owner_as_the_caller_
     assert_eq!(admin.len(), 1);
     assert_eq!(
         admin[0].expires_at,
-        Some(later.parse().unwrap()),
+        Some(vti_rooms::clock::parse_rfc3339(later).unwrap()),
         "the recipient inherits the caller's expiry"
     );
 }
@@ -4295,7 +4413,7 @@ async fn activate_git_policy(f: &Fixture, source: &str) {
         2,
     );
     policy.id = id;
-    policy.activated_at = Some(chrono::Utc::now());
+    policy.activated_at = Some(std::time::SystemTime::now());
     store_policy(&f.vtc.state.policies_ks, &policy)
         .await
         .unwrap();
@@ -4441,7 +4559,7 @@ async fn reseat_refuses_a_pending_namespace_and_counts_a_lapsed_admin_as_gone() 
         .await
         .unwrap();
     for r in &mut set.rows {
-        r.expires_at = Some("2020-01-01T00:00:00Z".parse().unwrap());
+        r.expires_at = Some(vti_rooms::clock::parse_rfc3339("2020-01-01T00:00:00Z").unwrap());
     }
     store::put_rights(&f.vtc.state.git_ns, &scope, &set)
         .await
@@ -4837,7 +4955,7 @@ async fn a_namespace_admin_alone_has_no_projected_right() {
 async fn an_adopted_grant_rechecks_the_link_where_it_is_written() {
     let (f, _ns) = drift_fixture(json!([])).await;
     let holds = |_: &Snapshot| -> super::ops::OpResult<()> { Ok(()) };
-    let grant_to = |subject: String| -> vti_specs::git_ns::right::grant::v0_4::Payload {
+    let grant_to = |subject: String| -> vti_specs::git_ns::right::grant::v0_5::Payload {
         serde_json::from_value(
             json!({ "subject": subject, "right": "git.repo.maintain", "resource": RES }),
         )
@@ -5623,7 +5741,7 @@ async fn an_adoption_whose_item_changed_grants_nothing() {
             message: "changed".into(),
         })
     };
-    let payload: vti_specs::git_ns::right::grant::v0_4::Payload = serde_json::from_value(
+    let payload: vti_specs::git_ns::right::grant::v0_5::Payload = serde_json::from_value(
         json!({ "subject": f.carol.did, "right": "git.repo.maintain", "resource": RES }),
     )
     .unwrap();
@@ -5698,7 +5816,7 @@ async fn reseat_evidence_reports_revocations_and_replaces_a_lapsed_record() {
         .unwrap();
     let mut lapsed = set.rows[0].clone();
     lapsed.subject = f.bob.did.clone();
-    lapsed.expires_at = Some("2020-01-01T00:00:00Z".parse().unwrap());
+    lapsed.expires_at = Some(vti_rooms::clock::parse_rfc3339("2020-01-01T00:00:00Z").unwrap());
     set.rows.push(lapsed);
     store::put_rights(&f.vtc.state.git_ns, &scope, &set)
         .await
@@ -5916,7 +6034,7 @@ async fn grant_rule_7_counts_a_right_the_role_map_projects_to_admin() {
         &f.bridge_party,
         &ns,
         json!({ "type": "roleMapReported", "roleMap": { "own": "admin", "maintain": "admin", "commit": "none" } }),
-        chrono::TimeDelta::zero(),
+        Duration::ZERO,
     )
     .await);
     let out = grant(&f, &f.bob, &f.bob.did, "git.repo.maintain", RES).await;
@@ -6368,7 +6486,7 @@ async fn report_role_map_from(
     bridge: &Party,
     ns: &str,
     mut event: Value,
-    ago: chrono::TimeDelta,
+    ago: Duration,
 ) -> TrustTaskOutcome {
     if event.get("ladder").is_none() {
         event["ladder"] = org_ladder();
@@ -6380,7 +6498,10 @@ async fn report_role_map_from(
         TEST_VTC_DID,
     )
     .unwrap();
-    doc.issued_at = doc.issued_at.map(|t| t - ago);
+    doc.issued_at = doc
+        .issued_at
+        .as_ref()
+        .map(|t| vta_sdk::tt_time::stamp(t.system_time() - ago));
     let key =
         vta_sdk::trust_task_sign::HolderKey::from_did_key(&bridge.did, &bridge.secret_multibase)
             .unwrap();
@@ -6392,7 +6513,7 @@ async fn report_role_map_from(
 }
 
 async fn report_role_map(f: &Fixture, ns: &str, event: Value) -> TrustTaskOutcome {
-    report_role_map_from(f, &f.bridge_party, ns, event, chrono::TimeDelta::zero()).await
+    report_role_map_from(f, &f.bridge_party, ns, event, Duration::ZERO).await
 }
 
 /// The default map, as a bridge on a GitHub organisation reports it.
@@ -6760,7 +6881,7 @@ async fn adopt_is_refused_after_the_namespace_changes_bridge_until_the_new_one_r
         &new_bridge,
         &ns,
         json!({ "type": "roleMapReported", "roleMap": { "own": "admin", "maintain": "maintain", "commit": "none" } }),
-        chrono::TimeDelta::seconds(30),
+        Duration::from_secs(30),
     )
     .await);
     let body = ok(&resolve(&f, &f.bob, maintain_adopt(), "adopt").await);
@@ -6778,7 +6899,7 @@ async fn a_role_map_report_issued_before_the_one_held_is_acknowledged_and_ignore
         &f.bridge_party,
         &ns,
         json!({ "type": "roleMapReported", "roleMap": { "own": "write", "maintain": "write", "commit": "none" }, "stale": [RES] }),
-        chrono::TimeDelta::seconds(60),
+        Duration::from_secs(60),
     )
     .await);
     let n = namespace_now(&f, &ns).await;
@@ -7018,7 +7139,7 @@ async fn an_admin_whose_own_lapses_falls_back_to_no_role() {
         .await
         .unwrap();
     for r in set.rows.iter_mut().filter(|r| r.subject == f.carol.did) {
-        r.expires_at = Some("2020-01-01T00:00:00Z".parse().unwrap());
+        r.expires_at = Some(vti_rooms::clock::parse_rfc3339("2020-01-01T00:00:00Z").unwrap());
     }
     store::put_rights(&f.vtc.state.git_ns, &scope, &set)
         .await
@@ -7796,8 +7917,8 @@ async fn namespace_list_signed_by_a_console_key_answers_its_administrator() {
             admin_did: f.carol.did.clone(),
             scope: crate::acl::console_key::DelegationScope::Console,
             label: None,
-            created_at: chrono::Utc::now(),
-            expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+            created_at: std::time::SystemTime::now(),
+            expires_at: crate::clock::add(std::time::SystemTime::now(), crate::clock::days(1)),
             last_used_at: None,
             revoked_at: None,
             revoked_by: None,

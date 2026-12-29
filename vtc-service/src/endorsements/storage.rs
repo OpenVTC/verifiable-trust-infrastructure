@@ -1,6 +1,7 @@
 //! CRUD helpers for [`super::Endorsement`] over the
 //! `endorsements:` keyspace.
 
+use std::time::SystemTime;
 use uuid::Uuid;
 use vtc_audit::AuditKey;
 use vti_common::error::AppError;
@@ -20,6 +21,20 @@ fn key(id: Uuid) -> Vec<u8> {
 fn decode(bytes: &[u8]) -> Result<Endorsement, AppError> {
     serde_json::from_slice(bytes)
         .map_err(|e| AppError::Internal(format!("Endorsement decode: {e}")))
+}
+
+/// Every row's revocation slot, for the status list's boot sweep
+/// (`status_list::pending::sweep`). A row that does not decode is skipped
+/// (logged): its slot is then kept, never handed out again.
+pub(crate) async fn status_list_indexes(ks: &KeyspaceHandle) -> Result<Vec<u32>, AppError> {
+    let mut out = Vec::new();
+    for (_, raw) in ks.prefix_iter_raw(ENDORSEMENTS_PREFIX.to_vec()).await? {
+        match decode(&raw) {
+            Ok(row) => out.push(row.status_list_index),
+            Err(e) => tracing::warn!(error = %e, "skipping an unreadable endorsement row"),
+        }
+    }
+    Ok(out)
 }
 
 pub async fn get_endorsement(
@@ -82,7 +97,7 @@ pub async fn mark_revoked(ks: &KeyspaceHandle, id: Uuid) -> Result<Option<Endors
         return Ok(None);
     };
     if row.revoked_at.is_none() {
-        row.revoked_at = Some(chrono::Utc::now());
+        row.revoked_at = Some(SystemTime::now());
         store_endorsement(ks, &row).await?;
     }
     Ok(Some(row))
@@ -187,7 +202,6 @@ pub async fn list_endorsements_matching(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use vtc_audit::AuditKeyStore;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
@@ -216,7 +230,7 @@ mod tests {
             claim: serde_json::json!({ "level": "expert" }),
             status_list_index: 0,
             credential_id: format!("urn:uuid:{id}"),
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             revoked_at: None,
             valid_until: None,
             auto_granted: false,

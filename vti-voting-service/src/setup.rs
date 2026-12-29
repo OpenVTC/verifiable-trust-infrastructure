@@ -44,7 +44,7 @@ impl OperatorMessages for VotingMessages {
     fn pnm_admin_command_hint(&self, context_id: &str, setup_did: &str) -> String {
         format!(
             "pnm contexts create --id {context_id} --name \"Voting service\" \\\n  \
-             --admin-did {setup_did} --admin-expires 1h --admin-handoff"
+             --admin-did {setup_did} --admin-expires 1h"
         )
     }
 }
@@ -333,6 +333,8 @@ pub async fn run_from_file(path: &Path) -> anyhow::Result<()> {
             mediator_did: inputs.mediator_did.clone(),
         }),
         communities: Default::default(),
+        rate_limits: Default::default(),
+        trust_xff_cidrs: Vec::new(),
     };
     config.validate()?;
     if let Some(parent) = inputs

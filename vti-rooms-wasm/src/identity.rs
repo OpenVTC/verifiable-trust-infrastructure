@@ -25,17 +25,19 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use chrono::{Duration, Utc};
+use std::time::Duration;
+
 use dtg_credentials::DTGCredential;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use vti_rooms::clock;
 
 /// How long a minted presentation is good for.
 ///
 /// Deliberately not a parameter. A caller that could ask for a year would be asking for the
 /// standing credential a presentation exists not to be — "the page needed longer" is a
 /// reason to mint again, not to mint longer. Matches `vta-service`'s oracle.
-const PRESENTATION_LIFETIME: Duration = Duration::hours(4);
+const PRESENTATION_LIFETIME: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// A member's signing identity: an Ed25519 key and the `did:key` it names.
 ///
@@ -204,8 +206,8 @@ impl MemberIdentity {
         // Parsed only to fail early on something malformed — the *string* is what travels.
         serde_json::from_str::<Value>(vmc).map_err(|e| format!("membership credential: {e}"))?;
 
-        let now = Utc::now();
-        let expires = now + PRESENTATION_LIFETIME;
+        let now = clock::now();
+        let expires = clock::add(now, PRESENTATION_LIFETIME);
         // `issuerScope: directed`: the member issues the leaf under the DID the room
         // admitted — one identifier the room and its host recognise, neither
         // per-counterparty nor a public identity. `None` takes the library's default

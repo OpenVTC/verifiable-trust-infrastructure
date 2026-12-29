@@ -88,6 +88,7 @@ fn hint_trustee(text: String, trustee: &str) -> Box<dyn std::error::Error> {
 }
 
 /// One of the trustee's two reads, signed as the trustee by the VTA and sent to the ballot box.
+#[allow(deprecated)] // the vta/pcs/trustee/* versions this CLI sends until it moves to those of voting/_shared/0.5
 async fn read(
     client: &VtaClient,
     bb: &BallotBox,
@@ -198,6 +199,7 @@ struct Pass {
 }
 
 /// One pass: every step the ceremony needs of this trustee now.
+#[allow(deprecated)] // the vta/pcs/trustee/* versions this CLI sends until it moves to those of voting/_shared/0.5
 async fn pass(
     client: &VtaClient,
     bb: &BallotBox,

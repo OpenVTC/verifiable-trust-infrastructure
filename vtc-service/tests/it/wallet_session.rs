@@ -16,11 +16,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
 use uuid::Uuid;
+use vtc_service::clock;
 
 use vta_sdk::protocols::join_requests as jr;
 use vta_sdk::protocols::join_requests::{
@@ -93,7 +94,7 @@ async fn fixture_built_with(
             credential_schema: None,
             kind: vtc_service::schemas::SchemaKind::Accepts,
             description: None,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             created_by_did: "did:key:zAdmin".into(),
         },
     )
@@ -136,7 +137,7 @@ async fn signed(seed: &[u8; 32], typ: &str, payload: Value) -> Value {
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "issuer": did,
         "recipient": vtc_service::test_support::TEST_VTC_DID,
-        "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": clock::secs(SystemTime::now()),
         "expiresAt": "2099-01-01T00:00:00Z",
         "payload": payload,
     });
@@ -272,14 +273,14 @@ fn presentation_by(
     x5c: Option<Vec<String>>,
 ) -> (String, String) {
     use affinidi_sd_jwt::holder::{KbJwtInput, present, select_disclosures};
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
+    let now = SystemTime::now();
+    let iat = clock::unix_secs(now) as u64;
     let (issuer_priv, _, _) = p256(0x51);
     let issuer_did = iss;
     let (holder_priv, holder_jwk, holder_did) = p256(0x52);
     let claims = json!({
         "iss": issuer_did, "vct": vct, "iat": iat,
-        "exp": (now + Duration::hours(1)).timestamp(), "givenName": "Alice"
+        "exp": clock::unix_secs(now + clock::hours(1)), "givenName": "Alice"
     });
     let hasher = Sha256Hasher;
     let sd = affinidi_sd_jwt::issuer::issue(
@@ -345,7 +346,7 @@ async fn a_wallet_presentation_becomes_evidence_the_applicant_can_read() {
             .append_pair("request_uri", &request_uri)
             .finish()
     );
-    assert_eq!(started.wallet_uri, expected_uri);
+    assert_eq!(started.wallet_uri.as_str(), expected_uri);
     // Consumer rule 6: the criterion's query, unchanged.
     assert_eq!(
         Value::Object(started.dcql_query.clone())["credentials"][0]["meta"]["vct_values"][0],
@@ -457,6 +458,7 @@ impl vtc_service::oid4vp::VtaJwsSigner for FakeVta {
     async fn sign_jws(
         &self,
         key_id: &str,
+        _key_owner: Option<&str>,
         header: serde_json::Map<String, Value>,
         claims: serde_json::Map<String, Value>,
     ) -> Result<String, vti_common::error::AppError> {
@@ -528,7 +530,7 @@ async fn a_swiyu_identity_carries_its_current_trust_statements() {
             enc(json!({ "sub": TEST_VERIFIER_DID, "exp": exp, "jti": typ }))
         )
     };
-    let now = Utc::now().timestamp();
+    let now = clock::unix_secs(SystemTime::now());
     let identity_ts = statement(IDENTITY_TYP, now + 3600);
     let mut swiyu = oid4vp_test_identity("swiyu", 0x31);
     swiyu.verifier_info = Some(vec![
@@ -576,7 +578,7 @@ async fn an_eudi_wallet_is_asked_under_the_access_certificate() {
     assert!(
         started.wallet_uri.starts_with("haip-vp://?"),
         "{}",
-        started.wallet_uri
+        started.wallet_uri.as_str()
     );
     let session_id = started.session_id.to_string();
 
@@ -1059,7 +1061,7 @@ async fn seed_lacking(f: &Fixture, status: JoinStatus) -> Uuid {
             cited: true,
             superseded: false,
         },
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
     .unwrap();
@@ -1112,4 +1114,101 @@ async fn wallet_evidence_on_a_pending_request_is_recorded_not_decided() {
     assert_eq!(request_status(&f, id).await, JoinStatus::Pending);
     assert_eq!(recorded_wallet_items(&f, id).await, 1);
     assert!(!recorded_criterion(&f, id).await.met, "not re-decided");
+}
+
+/// A Data Integrity presentation answers a wallet session (#2868's finding): the
+/// response's `vp_token` is already the DCQL map, so each of its presentations is
+/// verified as one presentation — handing a bare Data Integrity VP to the map
+/// reader verified its fields as presentations and refused every one. The
+/// criterion offers either an SD-JWT VC (what opens a session) or an `ldp_vc`,
+/// and the wallet answers with the second.
+#[tokio::test]
+async fn a_data_integrity_presentation_answers_a_wallet_session() {
+    use vti_rooms_dtg::test_support::Party;
+    let f = fixture().await;
+    let mut criterion = AcceptsCriterion::new("membership", Admission::Review, "did:key:zAdmin");
+    criterion.query = Some(json!({
+        "credentials": [{
+            "id": "residence",
+            "format": "dc+sd-jwt",
+            "meta": { "vct_values": [VCT] },
+            "claims": [{ "path": ["givenName"] }]
+        }, {
+            "id": "membership",
+            "format": "ldp_vc",
+            "meta": { "type_values": ["MembershipCredential"] },
+            "claims": [{ "path": ["givenName"] }]
+        }],
+        "credential_sets": [{ "options": [["residence"], ["membership"]] }]
+    }));
+    criterion.credential_issuers = Some(CredentialIssuers::Any);
+    let stored = vtc_service::schemas::accepts::store_accepts(&f.vtc.state.schemas_ks, &criterion)
+        .await
+        .expect("store the criterion");
+    let digest = vtc_service::join::ops::manifest::manifest_criterion(stored)
+        .expect("served criterion")
+        .digest;
+
+    let (code, body) = start_session(&f, &APPLICANT_SEED, json!({ "criterion": digest })).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let session_id = body["payload"]["sessionId"].as_str().unwrap().to_string();
+    let (code, _, bytes) = get_request_object(&f, &session_id).await;
+    assert_eq!(code, StatusCode::OK);
+    let request = decode_segment(&String::from_utf8(bytes).unwrap(), 1);
+
+    // A credential from an Ed25519 `did:key` issuer, about the holder.
+    let (issuer, holder) = (Party::new(), Party::new());
+    let now = SystemTime::now();
+    let mut vc = json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "id": format!("urn:uuid:{}", Uuid::new_v4()),
+        "type": ["VerifiableCredential", "MembershipCredential"],
+        "issuer": issuer.did,
+        "validFrom": clock::rfc3339_offset(now - clock::minutes(1)),
+        "validUntil": clock::rfc3339_offset(now + clock::days(30)),
+        "credentialSubject": { "id": holder.did, "givenName": "Alice" },
+    });
+    let proof = DataIntegrityProof::sign(
+        &vc,
+        &issuer.secret,
+        SignOptions::new().with_proof_purpose("assertionMethod"),
+    )
+    .await
+    .unwrap();
+    vc["proof"] = serde_json::to_value(proof).unwrap();
+    // The holder's presentation, bound to the request's nonce and client identifier.
+    let mut vp = json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiablePresentation"],
+        "holder": holder.did,
+        "verifiableCredential": [vc],
+    });
+    let proof = DataIntegrityProof::sign(
+        &vp,
+        &holder.secret,
+        SignOptions::new()
+            .with_proof_purpose("authentication")
+            .with_challenge(request["nonce"].as_str().unwrap())
+            .with_domain(request["client_id"].as_str().unwrap().to_string()),
+    )
+    .await
+    .unwrap();
+    vp["proof"] = serde_json::to_value(proof).unwrap();
+
+    let form = encrypted_response(
+        &request,
+        &json!({ "vp_token": { "membership": [vp] }, "state": request["state"] }),
+    );
+    let (code, body) = post_response(&f, &session_id, form).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    let (code, body) = session_status(&f, &APPLICANT_SEED, &session_id).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let read: status::Response = serde_json::from_value(body["payload"].clone()).unwrap();
+    assert_eq!(read.state, status::ResponseState::Presented, "{body}");
+    let evidence = read.evidence.expect("evidence when presented");
+    assert!(evidence.satisfied);
+    assert_eq!(evidence.holder.as_str(), holder.did);
+    assert_eq!(evidence.credentials.len(), 1);
+    assert_eq!(evidence.credentials[0].format.as_str(), "ldp_vc");
 }

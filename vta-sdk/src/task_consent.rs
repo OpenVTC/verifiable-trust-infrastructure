@@ -98,8 +98,8 @@ pub enum TaskConsentError {
         actual: String,
     },
     /// The request's window has closed; the node has discarded it.
-    #[error("the request expired at {0}")]
-    Expired(chrono::DateTime<chrono::Utc>),
+    #[error("the request expired at {}", crate::error::instant_text(*.0))]
+    Expired(std::time::SystemTime),
 }
 
 /// The operator's comparison code for a `payloadDigest`: the first
@@ -181,7 +181,7 @@ impl ConsentRequest {
         expected_issuer: &str,
         approver: &str,
         resolver: &crate::trust_task_proof::TrustTaskVmResolver,
-        now: chrono::DateTime<chrono::Utc>,
+        now: std::time::SystemTime,
     ) -> Result<VerifiedConsentRequest, TaskConsentError> {
         let doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(self.raw.clone())
             .map_err(|e| TaskConsentError::Malformed(e.to_string()))?;
@@ -230,8 +230,10 @@ impl ConsentRequest {
             .map_err(|e| TaskConsentError::Malformed(e.to_string()))?;
         let payload: request::Payload = serde_json::from_value(doc.payload.clone())
             .map_err(|e| TaskConsentError::Malformed(e.to_string()))?;
-        if payload.expires_at <= now {
-            return Err(TaskConsentError::Expired(payload.expires_at));
+        // As an instant: the received text may carry any offset.
+        let expires_at = payload.expires_at.system_time();
+        if expires_at <= now {
+            return Err(TaskConsentError::Expired(expires_at));
         }
         let match_code = match_code(&payload.payload_digest)?;
 
@@ -401,7 +403,7 @@ mod tests {
                 &node,
                 approver,
                 &crate::trust_task_proof::TrustTaskVmResolver::did_key_only(),
-                chrono::Utc::now(),
+                affinidi_time::now(),
             )
             .await;
         assert!(

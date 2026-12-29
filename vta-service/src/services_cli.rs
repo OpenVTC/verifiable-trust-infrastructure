@@ -46,7 +46,7 @@ use crate::auth::AuthClaims;
 use crate::cli_store::CliStore;
 use crate::config::AppConfig;
 use crate::didcomm_bridge::DIDCommBridge;
-use crate::keys::seed_store::{SeedStore, create_seed_store};
+use crate::keys::seed_store::create_seed_store;
 #[cfg(feature = "didcomm")]
 use crate::messaging::drain_sweeper::{DrainSweeper, teardown_channel};
 #[cfg(feature = "didcomm")]
@@ -95,12 +95,13 @@ struct OfflineDeps {
     imported_ks: KeyspaceHandle,
     contexts_ks: KeyspaceHandle,
     webvh_ks: KeyspaceHandle,
+    plans_ks: KeyspaceHandle,
     webs_ks: KeyspaceHandle,
     audit_sink: vta_audit::SharedAuditSink,
     drains_ks: KeyspaceHandle,
     snapshot_ks: KeyspaceHandle,
     service_state_ks: KeyspaceHandle,
-    seed_store: Box<dyn SeedStore>,
+    key_engine: crate::keys::engine::KeyEngine,
     did_resolver: DIDCacheClient,
     didcomm_bridge: Arc<DIDCommBridge>,
     telemetry: SharedTelemetrySink,
@@ -123,13 +124,14 @@ impl OfflineDeps {
             imported_ks: &self.imported_ks,
             contexts_ks: &self.contexts_ks,
             webvh_ks: &self.webvh_ks,
+            plans_ks: &self.plans_ks,
             webs_ks: &self.webs_ks,
             webs_host: None,
             audit: &self.audit_sink,
             snapshot_ks: &self.snapshot_ks,
             service_state_ks: &self.service_state_ks,
             drains_ks: &self.drains_ks,
-            seed_store: &*self.seed_store,
+            key_engine: &self.key_engine,
             did_resolver: &self.did_resolver,
             didcomm_bridge: &self.didcomm_bridge,
             telemetry: &self.telemetry,
@@ -168,6 +170,7 @@ async fn build_offline_deps(
     let audit_sink: vta_audit::SharedAuditSink =
         vta_audit::shared_keyspace_sink(cs.keyspace(crate::keyspaces::AUDIT)?);
     let webvh_ks = cs.keyspace(crate::keyspaces::WEBVH)?;
+    let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
     let webs_ks = cs.keyspace(crate::keyspaces::WEBS)?;
     let drains_ks = cs.keyspace(crate::keyspaces::DRAINS)?;
     let snapshot_ks = cs.keyspace(snapshot::KEYSPACE_NAME)?;
@@ -191,7 +194,7 @@ async fn build_offline_deps(
     // the master seed; hardcoding `PlaintextSeedStore(data_dir)`
     // meant any non-plaintext backend failed with
     // "no seed found in external store" (#564).
-    let seed_store = create_seed_store(&config)?;
+    let key_engine = crate::keys::engine::KeyEngine::new(Arc::from(create_seed_store(&config)?));
     let did_resolver = vta_sdk::resolver::shared_did_resolver_from_env().await?;
     let didcomm_bridge = Arc::new(DIDCommBridge::placeholder());
     let telemetry: SharedTelemetrySink = Arc::new(RingBufferTelemetry::new());
@@ -219,12 +222,13 @@ async fn build_offline_deps(
         imported_ks,
         contexts_ks,
         webvh_ks,
+        plans_ks,
         webs_ks,
         audit_sink,
         drains_ks,
         snapshot_ks,
         service_state_ks,
-        seed_store,
+        key_engine,
         did_resolver,
         didcomm_bridge,
         telemetry,
@@ -560,7 +564,7 @@ pub async fn run_services_didcomm_update(
     println!("  Prior mediator:  {}", result.prior_mediator_did);
     println!("  Active mediator: {}", result.active_mediator_did);
     println!("  New version ID:  {}", result.new_version_id);
-    println!("  Drain deadline:  {}", result.drains_until);
+    println!("  Drain deadline:  {}", shown(result.drains_until));
     print_serverless_hint(result.serverless, &result.vta_did);
     Ok(())
 }
@@ -591,7 +595,7 @@ pub async fn run_services_didcomm_disable(
     println!("  Prior mediator: {}", result.prior_mediator_did);
     println!("  New version ID: {}", result.new_version_id);
     if let Some(deadline) = result.drains_until {
-        println!("  Drain deadline: {deadline}");
+        println!("  Drain deadline: {}", shown(deadline));
     } else {
         println!("  Listener torn down immediately (drain TTL 0).");
     }
@@ -697,14 +701,13 @@ pub async fn run_services_report(
     format: String,
 ) -> CliResult {
     use crate::operations::protocol::report::{ReportParams, mediator_report};
-    use chrono::DateTime;
     let d = build_offline_deps(config_path).await?;
 
-    let parse_ts = |s: Option<String>| -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    let parse_ts = |s: Option<String>| -> Result<Option<std::time::SystemTime>, String> {
         match s {
             None => Ok(None),
-            Some(s) => DateTime::parse_from_rfc3339(&s)
-                .map(|dt| Some(dt.with_timezone(&chrono::Utc)))
+            Some(s) => affinidi_time::parse_rfc3339(&s)
+                .map(Some)
                 .map_err(|e| format!("invalid RFC 3339 timestamp `{s}`: {e}")),
         }
     };
@@ -720,9 +723,9 @@ pub async fn run_services_report(
         "table" => {
             println!("Service-management report");
             if let Some(ref s) = report.since {
-                println!("  Window: {s} → {}", report.until);
+                println!("  Window: {} → {}", shown(*s), shown(report.until));
             } else {
-                println!("  Window: (all time) → {}", report.until);
+                println!("  Window: (all time) → {}", shown(report.until));
             }
             println!();
             // The offline binary's telemetry sink is fresh per
@@ -738,7 +741,9 @@ pub async fn run_services_report(
                 for m in &report.mediators {
                     println!(
                         "    {}  {:>10}  {}",
-                        m.mediator_did, m.inbound_count, m.last_seen
+                        m.mediator_did,
+                        m.inbound_count,
+                        shown(m.last_seen)
                     );
                 }
             }
@@ -746,4 +751,14 @@ pub async fn run_services_report(
         other => return Err(format!("unknown format `{other}` — use `json` or `table`").into()),
     }
     Ok(())
+}
+
+/// `t` as chrono's `Display` for a `DateTime<Utc>` showed it, the form these
+/// lines always printed: `2026-12-13 05:00:00.500 UTC` (as many fraction digits
+/// as the instant needs). An instant RFC 3339 cannot write shows its `Debug` form.
+fn shown(t: std::time::SystemTime) -> String {
+    match affinidi_time::format_rfc3339(t) {
+        Ok(text) => format!("{} UTC", text.trim_end_matches('Z').replacen('T', " ", 1)),
+        Err(_) => format!("{t:?}"),
+    }
 }

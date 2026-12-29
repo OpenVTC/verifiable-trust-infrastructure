@@ -755,10 +755,10 @@ fn membership_context(record: &RegistryRecord) -> Value {
     let recognised = matches!(record.status, RegistryStatus::Active);
     let mut context = json!({
         "status": if recognised { "active" } else { "departed" },
-        "activeFrom": record.active_from.to_rfc3339(),
+        "activeFrom": vta_sdk::tt_time::stamp_offset(record.active_from),
     });
     if let Some(active_to) = record.active_to {
-        context["activeTo"] = json!(active_to.to_rfc3339());
+        context["activeTo"] = json!(vta_sdk::tt_time::stamp_offset(active_to));
     }
     // Only on a record that says the member belongs: a departure withdraws the
     // card before anything else (VTI-DIR-120).
@@ -803,10 +803,10 @@ fn trust_record_v0_3(authority_did: &str, record: &RegistryRecord) -> Value {
         "recordType": "recognition",
         "recognized": matches!(record.status, RegistryStatus::Active),
         "context": membership_context(record),
-        "validFrom": record.active_from.to_rfc3339(),
+        "validFrom": vta_sdk::tt_time::stamp_offset(record.active_from),
     });
     if let Some(active_to) = record.active_to.filter(|to| *to > record.active_from) {
-        out["validUntil"] = json!(active_to.to_rfc3339());
+        out["validUntil"] = json!(vta_sdk::tt_time::stamp_offset(active_to));
     }
     out
 }
@@ -833,13 +833,12 @@ fn registry_record_from(value: &Value) -> Option<RegistryRecord> {
     let context = value.get("context");
     let parse = |v: Option<&Value>| {
         v.and_then(Value::as_str)
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&chrono::Utc))
+            .and_then(vti_rooms::clock::parse_rfc3339)
     };
     let window_or_context = |window: &str, ctx: &str| {
         parse(value.get(window)).or_else(|| parse(context.and_then(|c| c.get(ctx))))
     };
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     Some(RegistryRecord {
         member_did,
         status: if recognised {
@@ -1212,11 +1211,13 @@ impl TrustRegistryClient for MessagingRegistryClient {
         match self.select().await? {
             Protocol::Rest => self.rest()?.health().await,
             protocol => {
-                // A read-only `record/query` round trip. It needs no proof and
-                // no admin ACL, so it works on a registry that would refuse our
-                // writes — but unlike an HTTP GET of a static document it
-                // exercises the whole path we actually depend on: mediator,
-                // transport, dispatcher, storage.
+                // A read-only `record/query` round trip under this community's
+                // own authority. The registry gates it as it gates writes (a
+                // proof, an admin, an `authority_id`), so a query naming no
+                // authority is refused as malformed and lands in its audit log
+                // as a failure on every tick. Unlike an HTTP GET of a static
+                // document it exercises the whole path we actually depend on:
+                // mediator, transport, dispatcher, storage.
                 //
                 // A correlated reply proves liveness, **including a rejection**
                 // — the registry read our document, routed it, and refused it.
@@ -1235,13 +1236,18 @@ impl TrustRegistryClient for MessagingRegistryClient {
                 //
                 // Still re-falsifiable: upgrade the registry and the next tick
                 // flips back to active on its own.
-                let payload = json!({ "limit": 1 });
+                //
+                // With no authority configured the probe still goes out without
+                // one: the registry's refusal is still a correlated reply.
+                let (new, old) = match self.authority_did.as_deref() {
+                    Some(authority) => (
+                        json!({ "authorityId": authority, "limit": 1 }),
+                        json!({ "authority_id": authority, "limit": 1 }),
+                    ),
+                    None => (json!({ "limit": 1 }), json!({ "limit": 1 })),
+                };
                 let probe = self
-                    .round_trip_versioned(
-                        (RECORD_QUERY_0_3, payload.clone()),
-                        (RECORD_QUERY, payload),
-                        protocol,
-                    )
+                    .round_trip_versioned((RECORD_QUERY_0_3, new), (RECORD_QUERY, old), protocol)
                     .await
                     .map(|(reply, _)| reply);
                 match probe {
@@ -1354,7 +1360,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use chrono::{TimeZone, Utc};
+    use vti_rooms::clock;
 
     /// The `#response` to `request_type`.
     ///
@@ -1543,7 +1549,7 @@ mod tests {
     #[test]
     fn published_record_carries_the_query_tuple_and_recognition() {
         let mut record = RegistryRecord::fresh_active("did:key:zMember");
-        record.active_from = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
+        record.active_from = vti_rooms::clock::parse_rfc3339("2026-08-01T00:00:00Z").unwrap();
         let value = trust_record("did:webvh:vtc", &record);
 
         // The four key parts must equal the tuple `recognise()` queries with,
@@ -1581,7 +1587,7 @@ mod tests {
             record.directory_card
         );
         // A departed record never points to a card.
-        let mut gone = RegistryRecord::departed("did:key:zMember", Utc::now(), None);
+        let mut gone = RegistryRecord::departed("did:key:zMember", clock::now(), None);
         gone.directory_card = record.directory_card.clone();
         assert!(
             trust_record("did:webvh:vtc", &gone)["context"]
@@ -1592,8 +1598,8 @@ mod tests {
 
     #[test]
     fn a_departed_member_is_published_as_not_recognised() {
-        let from = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let to = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
+        let from = vti_rooms::clock::parse_rfc3339("2026-01-01T00:00:00Z").unwrap();
+        let to = vti_rooms::clock::parse_rfc3339("2026-08-01T00:00:00Z").unwrap();
         let record = RegistryRecord::departed("did:key:zGone", from, Some(to));
         let value = trust_record("did:webvh:vtc", &record);
         assert_eq!(value["recognized"], false);
@@ -1623,7 +1629,10 @@ mod tests {
         let back = registry_record_from(&wire).unwrap();
         assert_eq!(back.member_did, record.member_did);
         assert_eq!(back.status, RegistryStatus::Active);
-        assert_eq!(back.active_from.timestamp(), record.active_from.timestamp());
+        assert_eq!(
+            affinidi_time::unix_seconds(back.active_from),
+            affinidi_time::unix_seconds(record.active_from)
+        );
     }
 
     /// The projection's records keep their 0.1 shape on either side of the
@@ -1650,8 +1659,8 @@ mod tests {
 
     #[test]
     fn the_0_3_record_carries_the_membership_period_as_its_window() {
-        let from = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let to = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
+        let from = vti_rooms::clock::parse_rfc3339("2026-01-01T00:00:00Z").unwrap();
+        let to = vti_rooms::clock::parse_rfc3339("2026-08-01T00:00:00Z").unwrap();
         let departed = RegistryRecord::departed("did:key:zGone", from, Some(to));
         let value = trust_record_v0_3("did:webvh:vtc", &departed);
         assert_eq!(value["entityId"], "did:key:zGone");
@@ -1673,8 +1682,8 @@ mod tests {
     /// so the end is left off instead.
     #[test]
     fn an_end_not_after_the_start_is_not_sent_as_valid_until() {
-        let at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        for to in [at, at - chrono::Duration::days(1)] {
+        let at = vti_rooms::clock::parse_rfc3339("2026-01-01T00:00:00Z").unwrap();
+        for to in [at, clock::sub(at, std::time::Duration::from_secs(86_400))] {
             let record = RegistryRecord::departed("did:key:zOdd", at, Some(to));
             let value = trust_record_v0_3("did:webvh:vtc", &record);
             assert!(value.get("validUntil").is_none(), "{value}");
@@ -1686,8 +1695,8 @@ mod tests {
     fn a_0_3_record_reads_back_with_its_window() {
         let record = RegistryRecord::departed(
             "did:key:zMember",
-            Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
-            Some(Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap()),
+            vti_rooms::clock::parse_rfc3339("2026-01-01T00:00:00Z").unwrap(),
+            Some(vti_rooms::clock::parse_rfc3339("2026-08-01T00:00:00Z").unwrap()),
         );
         let back = registry_record_from(&trust_record_v0_3("did:webvh:vtc", &record)).unwrap();
         assert_eq!(back.member_did, "did:key:zMember");
@@ -1707,7 +1716,10 @@ mod tests {
             "context": { "activeFrom": "2025-01-01T00:00:00Z" },
         }))
         .unwrap();
-        assert_eq!(parsed.active_from.to_rfc3339(), "2026-02-01T00:00:00+00:00");
+        assert_eq!(
+            vta_sdk::tt_time::stamp_offset(parsed.active_from),
+            "2026-02-01T00:00:00+00:00"
+        );
     }
 
     /// A client with no messaging, no resolver and no REST arm — enough to

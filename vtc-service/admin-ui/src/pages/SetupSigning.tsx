@@ -62,12 +62,21 @@ export function suggestedLabel(userAgent: string = navigator.userAgent): string 
 
 function whyLine(status: SigningStatus): string {
   switch (status.state) {
-    case "not-enrolled":
+    // The VTC answers a key it never enrolled and one whose delegation lapsed
+    // alike, so this must not claim either: on a fresh install the key is
+    // usually one left from an earlier install at this address.
+    case "unrecognised":
       return (
-        "This browser's signing key is no longer accepted here — it expired, was " +
-        "revoked, or the community was restored from a backup. Setting up makes a " +
-        "new one."
+        "This browser has no signing key for this community yet. The key it " +
+        "already holds is not one this community recognises — it may be left " +
+        "from an earlier install at this address. Setting up makes a new one."
       );
+    case "lapsed":
+      return status.revokedAt
+        ? `This browser's signing key was revoked on ${formatIso(status.revokedAt)}. ` +
+            "Setting up makes a new one."
+        : `This browser's signing key expired on ${formatIso(status.expiresAt)}. ` +
+            "Setting up makes a new one.";
     case "other-identity":
       return (
         `This browser's signing key belongs to another administrator ` +
@@ -77,6 +86,39 @@ function whyLine(status: SigningStatus): string {
     default:
       return "This browser has no signing key for this community yet.";
   }
+}
+
+/**
+ * What the passkey confirmation asks for. It is an assertion with a passkey
+ * already registered for this administrator (`navigator.credentials.get` with
+ * their credentials in `allowCredentials`), never a new one. When that passkey
+ * is not on this device, the browser offers only a phone (QR code) or a
+ * security key, and without this line that dialog reads as "set up a passkey".
+ */
+function PasskeyHint({
+  signedInWithPasskey,
+  canUseWallet,
+}: {
+  signedInWithPasskey: boolean;
+  canUseWallet: boolean;
+}) {
+  return (
+    <p className="muted">
+      Use the passkey you already registered as an administrator of this community
+      — this does not create a new one. If that passkey is on another device or in
+      another browser, your browser shows a QR code: scan it with that device. If
+      none of your devices has it, ask another administrator to help you enrol a
+      new factor.
+      {!signedInWithPasskey && !canUseWallet && (
+        <>
+          {" "}
+          If you signed in with your wallet and your step-up approver is in your
+          wallet app, the confirmation shows a code to scan with it instead. Or open
+          the console in a browser that has the VTA wallet extension and approve there.
+        </>
+      )}
+    </p>
+  );
 }
 
 export function SetupSigning({
@@ -100,6 +142,8 @@ export function SetupSigning({
       enrolThisBrowser(label, gestureFromConfirm(confirm), {
         evidence,
         replaces: opts.replaces,
+        // Only a key the VTC listed as active has a delegation to withdraw.
+        revokePrevious: status.state === "other-identity" ? status.consoleDid : undefined,
       }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: [SIGNING_STATUS_KEY] });
@@ -146,6 +190,12 @@ export function SetupSigning({
           , and lasts up to 30 days — the console reminds you to renew before then.
         </p>
         <p className="lead">{whyLine(status)}</p>
+        {evidence === "passkey" && (
+          <PasskeyHint
+            signedInWithPasskey={whoami.session.amr?.includes("passkey") ?? false}
+            canUseWallet={canUseWallet}
+          />
+        )}
         <p className="login-did">
           <span className="muted">Signed in as</span>
           <code title={whoami.session.subject}>{whoami.session.subject}</code>

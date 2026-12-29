@@ -134,53 +134,47 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::external::accounts::resume::v0_2::error_codes::INVALID_TRANSITION,
         s::external::accounts::secret::set::v0_1::error_codes::NOT_STATIC_MODEL,
         s::external::accounts::suspend::v0_2::error_codes::INVALID_TRANSITION,
-        s::external::credentials::issue::v0_3::error_codes::NO_KEY_AGREEMENT,
-        s::external::credentials::issue::v0_3::error_codes::NOT_BROKERED,
-        s::external::credentials::issue::v0_3::error_codes::NOT_ACTIVE,
-        s::external::credentials::issue::v0_3::error_codes::NOT_BOUND,
-        s::external::credentials::issue::v0_3::error_codes::PROVIDER_REFUSED,
-        s::external::credentials::issue::v0_3::error_codes::PROVIDER_SETUP_REQUIRED,
-        s::external::credentials::issue::v0_3::error_codes::PROVIDER_UNAVAILABLE,
-        s::keys::export_secret::v0_1::error_codes::NEVER_EXPORTABLE,
-        s::keys::export_secret::v0_1::error_codes::NOT_EXPORTABLE,
+        s::external::credentials::issue::v0_4::error_codes::NO_KEY_AGREEMENT,
+        s::external::credentials::issue::v0_4::error_codes::NOT_BROKERED,
+        s::external::credentials::issue::v0_4::error_codes::NOT_ACTIVE,
+        s::external::credentials::issue::v0_4::error_codes::NOT_BOUND,
+        s::external::credentials::issue::v0_4::error_codes::PROVIDER_REFUSED,
+        s::external::credentials::issue::v0_4::error_codes::PROVIDER_SETUP_REQUIRED,
+        s::external::credentials::issue::v0_4::error_codes::PROVIDER_UNAVAILABLE,
         s::keys::revoke::v0_1::error_codes::BOUND_TO_IDENTIFIER,
         s::keys::set_exportability::v0_1::error_codes::NOT_PERMITTED_FOR_THIS_KEY,
         s::keys::sign_csr::v0_1::error_codes::FAILED_PRECONDITION,
-        s::keys::sign_csr::v0_1::error_codes::KEY_TYPE_UNSUPPORTED,
         s::keys::sign_csr::v0_1::error_codes::SUBJECT_INVALID,
         s::keys::sign_jws::v0_1::error_codes::FAILED_PRECONDITION,
         s::keys::sign_jws::v0_1::error_codes::HEADER_MEMBER_FORBIDDEN,
-        s::keys::sign_jws::v0_1::error_codes::KEY_TYPE_UNSUPPORTED,
         s::keys::sign_jws::v0_1::error_codes::PAYLOAD_INVALID,
         s::keys::sign_sshsig::v0_1::error_codes::FAILED_PRECONDITION,
-        s::keys::sign::v0_1::error_codes::FAILED_PRECONDITION,
-        s::keys::rename::v0_1::error_codes::ALREADY_EXISTS,
         s::persona::attribute::delete::v1_0::error_codes::REFERENCED,
         s::persona::attribute::delete::v1_0::error_codes::VERSION_CONFLICT,
         s::persona::attribute::list::v1_0::error_codes::CURSOR_INVALID,
         s::persona::attribute::put::v1_1::error_codes::VALUE_TYPE_MISMATCH,
         s::persona::attribute::put::v1_1::error_codes::VERSION_CONFLICT,
         s::persona::binding::list::v1_0::error_codes::CURSOR_INVALID,
-        s::persona::binding::set::v1_0::error_codes::CONTEXT_NOT_FOUND,
-        s::persona::binding::set::v1_0::error_codes::NO_PERSONA_HERE,
-        s::persona::binding::set::v1_0::error_codes::PROFILE_NOT_FOUND,
-        s::persona::binding::set::v1_0::error_codes::VERSION_CONFLICT,
+        s::persona::binding::set::v1_1::error_codes::CONTEXT_NOT_FOUND,
+        s::persona::binding::set::v1_1::error_codes::NO_PERSONA_HERE,
+        s::persona::binding::set::v1_1::error_codes::PROFILE_NOT_FOUND,
+        s::persona::binding::set::v1_1::error_codes::VERSION_CONFLICT,
         s::persona::contact::get::v1_1::error_codes::REVISION_REAPED,
-        s::persona::contact::put::v1_2::error_codes::DOCUMENT_TOO_LARGE,
-        s::persona::disclosure::history::v1_0::error_codes::CURSOR_INVALID,
+        s::persona::contact::put::v1_3::error_codes::DOCUMENT_TOO_LARGE,
+        s::persona::disclosure::history::v1_1::error_codes::CURSOR_INVALID,
         s::persona::disclosure::present::v1_0::error_codes::PREVIEW_NOT_FOUND,
         s::persona::disclosure::present::v1_0::error_codes::STALE_CLAIM,
-        s::persona::disclosure::preview::v1_0::error_codes::NOT_BOUND,
-        s::persona::disclosure::preview::v1_0::error_codes::RENDERER_CANNOT_CARRY,
-        s::persona::disclosure::preview::v1_0::error_codes::RENDERER_UNAVAILABLE,
-        s::persona::local::binding::set::v1_0::error_codes::NOT_LOCAL_PROFILE,
-        s::persona::local::binding::set::v1_0::error_codes::PROFILE_RETIRED,
-        s::persona::local::binding::set::v1_0::error_codes::UNTIL_NOT_FUTURE,
+        s::persona::disclosure::preview::v1_1::error_codes::NOT_BOUND,
+        s::persona::disclosure::preview::v1_1::error_codes::RENDERER_CANNOT_CARRY,
+        s::persona::disclosure::preview::v1_1::error_codes::RENDERER_UNAVAILABLE,
+        s::persona::local::binding::set::v1_1::error_codes::NOT_LOCAL_PROFILE,
+        s::persona::local::binding::set::v1_1::error_codes::PROFILE_RETIRED,
+        s::persona::local::binding::set::v1_1::error_codes::UNTIL_NOT_FUTURE,
         s::persona::local::profile::delete::v1_0::error_codes::BOUND,
         s::persona::local::profile::put::v1_1::error_codes::REFERENCE_NOT_PERMITTED,
-        s::persona::profile::compose::v1_1::error_codes::DUPLICATE_SLOT,
-        s::persona::profile::compose::v1_1::error_codes::PERSONA_AMBIGUOUS,
-        s::persona::profile::compose::v1_1::error_codes::UNTIL_NOT_FUTURE,
+        s::persona::profile::compose::v1_2::error_codes::DUPLICATE_SLOT,
+        s::persona::profile::compose::v1_2::error_codes::PERSONA_AMBIGUOUS,
+        s::persona::profile::compose::v1_2::error_codes::UNTIL_NOT_FUTURE,
         s::persona::profile::delete::v1_0::error_codes::BOUND,
         s::persona::profile::delete::v1_0::error_codes::VERSION_CONFLICT,
         s::persona::profile::get::v1_0::error_codes::NOT_FOUND,
@@ -216,21 +210,22 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::rooms::keys::commit::v0_1::error_codes::NOT_A_MEMBER,
         s::rooms::keys::key_package::v0_2::error_codes::NOT_INVITED,
         s::rooms::keys::open::v0_2::error_codes::DID_NOT_OPEN,
-        s::rooms::keys::present::v0_2::error_codes::ACTION_NOT_HELD,
         s::rooms::keys::welcome::v0_1::error_codes::NOT_INVITED,
         s::rooms::owner::anchor::v0_1::error_codes::HOST_REFUSED,
         s::rooms::owner::anchor::v0_1::error_codes::HOST_UNREACHABLE,
         s::rooms::owner::anchor::v0_1::error_codes::NOT_THE_OWNER,
         s::rooms::owner::anchor::v0_1::error_codes::NOT_WITNESSED,
-        s::rooms::owner::invite::v0_1::error_codes::NO_SIGNING_KEY,
         s::rooms::owner::issue_authority::v0_2::error_codes::EMPTY_ACTIONS,
-        s::rooms::owner::issue_authority::v0_2::error_codes::NO_SIGNING_KEY,
-        s::rooms::owner::issue_membership::v0_1::error_codes::NO_SIGNING_KEY,
         s::task_consent::decision::v0_2::error_codes::CHALLENGE_MISMATCH,
         // This VTA states no evidence policy, so it never asks for a kind
         // (`evidenceRequired`); and it offers no `approverSigned` gate, so the
         // two approver-statement codes above are unreachable here.
         s::task_consent::decision::v0_2::error_codes::EVIDENCE_REQUIRED,
+        // decision/0.3's `evidenceLocked` answers a `pin` refused under a
+        // locked PIN verifier. This consent gate holds no PIN verifier — it
+        // refuses `pin`, like every kind, as `evidenceInvalid` — so it can
+        // never be locked. The vault follow-up that verifies PINs witnesses it.
+        s::task_consent::decision::v0_3::error_codes::EVIDENCE_LOCKED,
         s::task_consent::decision::v0_2::error_codes::NO_PENDING,
         s::task_consent::decision::v0_2::error_codes::NOT_AN_APPROVER,
         s::task_consent::decision::v0_2::error_codes::REQUESTER_EXCLUDED,
@@ -255,13 +250,11 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vault::list::v0_1::error_codes::CURSOR_INVALID,
         s::vault::list::v0_1::error_codes::FILTER_CONFLICT,
         s::vault::proxy_login::v0_1::error_codes::CREDENTIAL_REJECTED,
-        s::vault::proxy_login::v0_1::error_codes::ENVELOPE_UNSUPPORTED,
         s::vault::proxy_login::v0_1::error_codes::NOT_FOUND,
         s::vault::proxy_login::v0_1::error_codes::NOT_PROXYABLE,
         s::vault::proxy_login::v0_1::error_codes::POLICY_DENY,
         s::vault::proxy_login::v0_1::error_codes::STEP_UP_REQUIRED,
         s::vault::proxy_login::v0_1::error_codes::TARGET_UNREACHABLE,
-        s::vault::release::v0_1::error_codes::ENVELOPE_UNSUPPORTED,
         s::vault::release::v0_1::error_codes::NOT_FOUND,
         s::vault::release::v0_1::error_codes::POLICY_DENY,
         s::vault::release::v0_1::error_codes::STEP_UP_REQUIRED,
@@ -275,7 +268,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vault::sign_trust_task::v0_1::error_codes::STEP_UP_REQUIRED,
         s::vault::upsert::v0_1::error_codes::CONTEXT_CHANGE_FORBIDDEN,
         s::vault::upsert::v0_1::error_codes::CONTEXT_NOT_FOUND,
-        s::vault::upsert::v0_1::error_codes::ENVELOPE_UNSUPPORTED,
         s::vault::upsert::v0_1::error_codes::NOT_FOUND,
         s::vault::upsert::v0_1::error_codes::SEALED_SECRET_INVALID,
         s::vault::upsert::v0_1::error_codes::SECRET_REQUIRED,
@@ -320,8 +312,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::backup::put_chunk::v1_0::error_codes::TERMINAL_STATE,
         s::vta::contexts::create::v1_0::error_codes::PARENT_NOT_FOUND,
         s::vta::contexts::preview_delete::v2_0::error_codes::NOT_FOUND,
-        s::vta::contexts::secrets::v1_0::error_codes::NOT_FOUND,
-        s::vta::contexts::secrets::v1_0::error_codes::NOT_RELEASABLE,
         s::vta::contexts::update::v1_0::error_codes::NOT_FOUND,
         s::vta::credentials::issue::v0_2::error_codes::HOLDER_INVALID,
         s::vta::credentials::issue::v0_2::error_codes::PROFILE_VIOLATION,
@@ -340,7 +330,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::management::reload_services::v1_0::error_codes::RELOAD_FAILED,
         s::vta::memory::delete::v0_1::error_codes::NOT_FOUND,
         s::vta::memory::put::v0_1::error_codes::VALUE_TOO_LARGE,
-        s::vta::passkey_vms::enroll_challenge::v0_1::error_codes::DID_NOT_FOUND,
         s::vta::passkey_vms::revoke::v0_1::error_codes::DID_NOT_FOUND,
         s::vta::pcs::applications::create::v0_1::error_codes::PARAMETERS_INVALID,
         s::vta::pcs::applications::create::v0_1::error_codes::UNSUPPORTED_SUITE,
@@ -402,7 +391,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::webvh::agent_name::set::v1_0::error_codes::NOT_FOUND,
         s::vta::webvh::dids::create::v1_2::error_codes::PATH_TAKEN,
         s::vta::webvh::dids::create::v1_2::error_codes::TEMPLATE_NOT_FOUND,
-        s::vta::webvh::dids::delete::v1_0::error_codes::NOT_FOUND,
         s::vta::webvh::dids::get::v1_0::error_codes::NOT_FOUND,
         s::vta::webvh::dids::realign_keys::v1_0::error_codes::CONFLICT,
         s::vta::webvh::dids::realign_keys::v1_0::error_codes::NOT_FOUND,
@@ -415,7 +403,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::webvh::servers::remove::v1_0::error_codes::NOT_FOUND,
         s::vta::webvh::servers::retire_orphan::v0_1::error_codes::DID_MISMATCH,
         s::vta::webvh::servers::retire_orphan::v0_1::error_codes::LISTING_UNAVAILABLE,
-        s::vta::webvh::servers::retire_orphan::v0_1::error_codes::NOT_ORPHANED,
         s::vta::witness::open::v0_2::error_codes::WITNESS_UNRESOLVABLE,
         s::vta::witness::present::v0_2::error_codes::NOT_FOUND,
         // Dispatched only when a workspace build unifies features in; a
@@ -426,6 +413,36 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::attestation::report::v0_1::error_codes::EVIDENCE_UNAVAILABLE,
         s::vta::attestation::report::v0_1::error_codes::NOT_ATTESTED,
         s::vta::attestation::status::v0_1::error_codes::NOT_ATTESTED,
+        // vta/dids/create/1.2 at level 2 only (key-roles step 7): a level-3
+        // request is refused `unsupportedKeyType` before its commitment is
+        // read, and this VTA has no witness policy to require one.
+        // Witnessed when level 3 (step 8) and witness policy land.
+        s::vta::dids::create::v1_2::error_codes::RECOVERY_COMMITMENT_REQUIRED,
+        s::vta::dids::create::v1_2::error_codes::WITNESS_REQUIRED,
+        // vta/dids/update/1.2 (key-roles step 8b) serves did:webvh only, whose
+        // document is the controller's to write: no method this VTA updates a
+        // key-role identity under has a document it cannot write. Witnessed
+        // when a profile without a writable document (did:webs) is served.
+        // Offset by `keys/export-secret`'s two codes, witnessed in the same
+        // change, so the ceiling still falls.
+        s::vta::dids::update::v1_2::error_codes::DOCUMENT_NOT_WRITABLE,
+        // vta/dids/keys/rotate/1.2 (key-roles step 9) at level 2 only: a
+        // `recoveryProof` is answered only after `awaitingRecoveryProof`, which
+        // needs level 3's recovery key (step 6). Every request carrying one is
+        // refused before it is read — `malformedRequest` without a commitment
+        // and `useRecoveryKey: true`, `assuranceLevelMismatch` below level 3,
+        // `unsupportedKeyType` at it — so no proof is ever verified. Witnessed
+        // when step 6 lands. (`recoveryCommitmentRequired` is rotate's too,
+        // baselined above for create.)
+        s::vta::dids::keys::rotate::v1_2::error_codes::RECOVERY_PROOF_INVALID,
+        // `vta/dids/_shared/0.6` §22 (upgrade/1.5, posture/set/1.1, keys/retire/1.5,
+        // keys/revoke/1.5): the VTA serves these versions for the held-key
+        // guard's codes (`holder_guard`), which are witnessed, `notOwner`
+        // included. `capabilityStranded` (a change leaving a published
+        // capability no key) needs the lifecycle's capability check, design
+        // note `did-key-change-lifecycle.md` phase A, not built yet.
+        // Witnessed when it is.
+        s::vta::dids::upgrade::v1_5::error_codes::CAPABILITY_STRANDED,
         // BASELINE-END
     ]
 }
@@ -433,7 +450,18 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
 /// The ceiling [`unwitnessed`]'s length may never exceed — a ratchet, not a
 /// count. Only *growing* the baseline past it needs an edit, which always
 /// wants a human decision.
-const UNWITNESSED_CEILING: usize = 371;
+///
+/// 352: raised by one for `vta/dids/keys/rotate`'s `recoveryProofInvalid`,
+/// unreachable until key-roles step 6 builds the recovery key (see its row).
+/// Approved by a maintainer on 2026-12-12 (#3244).
+///
+/// 354: raised by two for `vta/dids/_shared/0.6` §22's `notOwner` and
+/// `capabilityStranded` (see their rows), pending a maintainer's approval on
+/// the PR that serves those versions.
+///
+/// 353: `notOwner` is emitted and witnessed (`dids::holder_record`).
+/// 352: `retire-orphan:notOrphaned` is witnessed (a slot another party owns).
+const UNWITNESSED_CEILING: usize = 352;
 
 /// Every declared code in scope, keyed by code, with the URI declaring it.
 fn declared_in_scope() -> BTreeMap<&'static str, (&'static str, DeclaredErrorCode)> {

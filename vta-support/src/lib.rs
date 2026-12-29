@@ -18,4 +18,5 @@ pub mod did_templates;
 pub mod restore_stage;
 pub mod seal;
 pub mod sealed_nonce_store;
+pub mod store_format;
 pub mod version_time;

@@ -4,6 +4,7 @@ pub mod auth;
 pub(crate) mod community;
 pub(crate) mod credential_exchange;
 pub(crate) mod did_log;
+pub(crate) mod events_public;
 pub(crate) mod health;
 pub(crate) mod member_portal;
 pub(crate) mod oid4vp;
@@ -68,8 +69,8 @@ use crate::server::AppState;
         crate::git_ns::admin_reads::GitNsProjection,
         crate::git_ns::admin_reads::GitNsAccountList,
         crate::git_ns::admin_reads::GitNsActivity,
-        // A repository's drift, as `git-ns/view/0.6`'s `repos[].sync` carries it.
-        vta_sdk::openapi::GitNsView06DriftItem,
+        // A repository's drift, as `git-ns/view/0.7`'s `repos[].sync` carries it.
+        vta_sdk::openapi::GitNsView07DriftItem,
         crate::acl::ops::AclEntryEnvelope,
         vta_sdk::openapi::VetterList01Payload,
         vta_sdk::openapi::VetterList01Response,
@@ -102,6 +103,16 @@ use crate::server::AppState;
         vta_sdk::openapi::RoomsCommunityUnarchive01Response,
         vta_sdk::openapi::RoomsCommunityRemove01Payload,
         vta_sdk::openapi::RoomsCommunityRemove01Response,
+        vta_sdk::openapi::RoomsCommunityList05Payload,
+        vta_sdk::openapi::RoomsCommunityList05Response,
+        vta_sdk::openapi::RoomsCommunityGet07Response,
+        vta_sdk::openapi::RoomsCommunityRemove02Payload,
+        vta_sdk::openapi::RoomsCommunityRemove02Response,
+        vta_sdk::openapi::RoomsCommunityRemovalCancel02Payload,
+        vta_sdk::openapi::RoomsCommunityRemovalCancel02Response,
+        vta_sdk::openapi::RoomsCommunityRemovalSettingsShow01Response,
+        vta_sdk::openapi::RoomsCommunityRemovalSettingsUpdate01Payload,
+        vta_sdk::openapi::RoomsCommunityRemovalSettingsUpdate01Response,
         vta_sdk::openapi::RoomsCommunityRemovalCancel01Payload,
         vta_sdk::openapi::RoomsCommunityRemovalCancel01Response,
         vta_sdk::openapi::RoomsCommunityUpdate05Payload,
@@ -335,6 +346,130 @@ use crate::server::AppState;
         vta_sdk::openapi::EventsAnnouncementsSend01Response,
         vta_sdk::openapi::EventsAnnouncementsList01Payload,
         vta_sdk::openapi::EventsAnnouncementsList01Response,
+        vta_sdk::openapi::BookingBookingsBook01Payload,
+        vta_sdk::openapi::BookingBookingsBook01Response,
+        vta_sdk::openapi::BookingBookingsCancel01Payload,
+        vta_sdk::openapi::BookingBookingsCancel01Response,
+        vta_sdk::openapi::BookingBookingsList01Payload,
+        vta_sdk::openapi::BookingBookingsList01Response,
+        vta_sdk::openapi::BookingBookingsReschedule01Payload,
+        vta_sdk::openapi::BookingBookingsReschedule01Response,
+        vta_sdk::openapi::BookingBusyPut01Payload,
+        vta_sdk::openapi::BookingBusyPut01Response,
+        vta_sdk::openapi::BookingPagesCreate02Payload,
+        vta_sdk::openapi::BookingPagesCreate02Response,
+        vta_sdk::openapi::BookingPagesDelete01Payload,
+        vta_sdk::openapi::BookingPagesDelete01Response,
+        vta_sdk::openapi::BookingPagesHostsAccept01Payload,
+        vta_sdk::openapi::BookingPagesHostsAccept01Response,
+        vta_sdk::openapi::BookingPagesHostsLeave01Payload,
+        vta_sdk::openapi::BookingPagesHostsLeave01Response,
+        vta_sdk::openapi::BookingPagesList02Payload,
+        vta_sdk::openapi::BookingPagesList02Response,
+        vta_sdk::openapi::BookingPagesShow02Payload,
+        vta_sdk::openapi::BookingPagesShow02Response,
+        vta_sdk::openapi::BookingPagesUpdate02Payload,
+        vta_sdk::openapi::BookingPagesUpdate02Response,
+        vta_sdk::openapi::BookingSlotsList01Payload,
+        vta_sdk::openapi::BookingSlotsList01Response,
+        vta_sdk::openapi::ResourcesCreate02Payload,
+        vta_sdk::openapi::ResourcesCreate02Response,
+        vta_sdk::openapi::ResourcesUpdate02Payload,
+        vta_sdk::openapi::ResourcesUpdate02Response,
+        vta_sdk::openapi::ResourcesRetire01Payload,
+        vta_sdk::openapi::ResourcesRetire01Response,
+        vta_sdk::openapi::ResourcesShow02Payload,
+        vta_sdk::openapi::ResourcesShow02Response,
+        vta_sdk::openapi::ResourcesList02Payload,
+        vta_sdk::openapi::ResourcesList02Response,
+        vta_sdk::openapi::ResourcesSlotsList01Payload,
+        vta_sdk::openapi::ResourcesSlotsList01Response,
+        vta_sdk::openapi::ResourcesBookingsBook01Payload,
+        vta_sdk::openapi::ResourcesBookingsBook01Response,
+        vta_sdk::openapi::ResourcesBookingsDecide01Payload,
+        vta_sdk::openapi::ResourcesBookingsDecide01Response,
+        vta_sdk::openapi::ResourcesBookingsCancel01Payload,
+        vta_sdk::openapi::ResourcesBookingsCancel01Response,
+        vta_sdk::openapi::ResourcesBookingsList01Payload,
+        vta_sdk::openapi::ResourcesBookingsList01Response,
+        vta_sdk::openapi::EventsAttachmentsAdd01Payload,
+        vta_sdk::openapi::EventsAttachmentsAdd01Response,
+        vta_sdk::openapi::EventsAttachmentsEnter01Payload,
+        vta_sdk::openapi::EventsAttachmentsEnter01Response,
+        vta_sdk::openapi::EventsAttachmentsLeave01Payload,
+        vta_sdk::openapi::EventsAttachmentsLeave01Response,
+        vta_sdk::openapi::EventsAttachmentsList01Payload,
+        vta_sdk::openapi::EventsAttachmentsList01Response,
+        vta_sdk::openapi::EventsAttachmentsRemove01Payload,
+        vta_sdk::openapi::EventsAttachmentsRemove01Response,
+        vta_sdk::openapi::EventsMeetingActionsAdd01Payload,
+        vta_sdk::openapi::EventsMeetingActionsAdd01Response,
+        vta_sdk::openapi::EventsMeetingActionsList01Payload,
+        vta_sdk::openapi::EventsMeetingActionsList01Response,
+        vta_sdk::openapi::EventsMeetingActionsUpdate01Payload,
+        vta_sdk::openapi::EventsMeetingActionsUpdate01Response,
+        vta_sdk::openapi::EventsMeetingAgendaUpdate01Payload,
+        vta_sdk::openapi::EventsMeetingAgendaUpdate01Response,
+        vta_sdk::openapi::EventsMeetingMinutesApprove01Payload,
+        vta_sdk::openapi::EventsMeetingMinutesApprove01Response,
+        vta_sdk::openapi::EventsMeetingMinutesRecord01Payload,
+        vta_sdk::openapi::EventsMeetingMinutesRecord01Response,
+        vta_sdk::openapi::EventsMeetingMotionsOpen01Payload,
+        vta_sdk::openapi::EventsMeetingMotionsOpen01Response,
+        vta_sdk::openapi::EventsMeetingQuorumSet01Payload,
+        vta_sdk::openapi::EventsMeetingQuorumSet01Response,
+        vta_sdk::openapi::EventsMeetingQuorumShow01Payload,
+        vta_sdk::openapi::EventsMeetingQuorumShow01Response,
+        vta_sdk::openapi::EventsMeetingRolesAppoint01Payload,
+        vta_sdk::openapi::EventsMeetingRolesAppoint01Response,
+        vta_sdk::openapi::EventsMeetingRolesRemove01Payload,
+        vta_sdk::openapi::EventsMeetingRolesRemove01Response,
+        vta_sdk::openapi::EventsFeedbackAnswer01Payload,
+        vta_sdk::openapi::EventsFeedbackAnswer01Response,
+        vta_sdk::openapi::EventsFeedbackClose01Payload,
+        vta_sdk::openapi::EventsFeedbackClose01Response,
+        vta_sdk::openapi::EventsFeedbackCreate01Payload,
+        vta_sdk::openapi::EventsFeedbackCreate01Response,
+        vta_sdk::openapi::EventsFeedbackResults01Payload,
+        vta_sdk::openapi::EventsFeedbackResults01Response,
+        vta_sdk::openapi::EventsFeedbackShow01Payload,
+        vta_sdk::openapi::EventsFeedbackShow01Response,
+        vta_sdk::openapi::EventsSessionsCreate01Payload,
+        vta_sdk::openapi::EventsSessionsCreate01Response,
+        vta_sdk::openapi::EventsSessionsList01Payload,
+        vta_sdk::openapi::EventsSessionsList01Response,
+        vta_sdk::openapi::EventsSessionsRemove01Payload,
+        vta_sdk::openapi::EventsSessionsRemove01Response,
+        vta_sdk::openapi::EventsSessionsSeatsRelease01Payload,
+        vta_sdk::openapi::EventsSessionsSeatsRelease01Response,
+        vta_sdk::openapi::EventsSessionsSeatsReserve01Payload,
+        vta_sdk::openapi::EventsSessionsSeatsReserve01Response,
+        vta_sdk::openapi::EventsSessionsShow01Payload,
+        vta_sdk::openapi::EventsSessionsShow01Response,
+        vta_sdk::openapi::EventsSessionsUpdate01Payload,
+        vta_sdk::openapi::EventsSessionsUpdate01Response,
+        vta_sdk::openapi::EventsSpeakersAccept01Payload,
+        vta_sdk::openapi::EventsSpeakersAccept01Response,
+        vta_sdk::openapi::EventsSpeakersAppoint01Payload,
+        vta_sdk::openapi::EventsSpeakersAppoint01Response,
+        vta_sdk::openapi::EventsSpeakersDecline01Payload,
+        vta_sdk::openapi::EventsSpeakersDecline01Response,
+        vta_sdk::openapi::EventsSpeakersList01Payload,
+        vta_sdk::openapi::EventsSpeakersList01Response,
+        vta_sdk::openapi::EventsSpeakersRemove01Payload,
+        vta_sdk::openapi::EventsSpeakersRemove01Response,
+        vta_sdk::openapi::EventsMeetingShow01Payload,
+        vta_sdk::openapi::EventsMeetingShow01Response,
+        vta_sdk::openapi::EventsPollsAnswer02Payload,
+        vta_sdk::openapi::EventsPollsAnswer02Response,
+        vta_sdk::openapi::EventsPollsClose01Payload,
+        vta_sdk::openapi::EventsPollsClose01Response,
+        vta_sdk::openapi::EventsPollsCreate01Payload,
+        vta_sdk::openapi::EventsPollsCreate01Response,
+        vta_sdk::openapi::EventsPollsShow02Payload,
+        vta_sdk::openapi::EventsPollsShow02Response,
+        vta_sdk::openapi::EventsPublicationSet01Payload,
+        vta_sdk::openapi::EventsPublicationSet01Response,
         vta_sdk::openapi::BadgesWallShow01Payload,
         vta_sdk::openapi::BadgesWallShow01Response,
         vta_sdk::openapi::BadgesMineList01Payload,
@@ -395,6 +530,8 @@ use crate::server::AppState;
         vta_sdk::openapi::StorageCredentialsSet03Response,
         vta_sdk::openapi::StorageCredentialsSet03Cleartext,
         vta_sdk::openapi::StorageCredentialsRecipient01Response,
+        vta_sdk::openapi::StorageCredentialsRecipient02Response,
+        vta_sdk::openapi::StorageCredentialsRecipient04Response,
         vta_sdk::openapi::StorageConfigsUpdate03Payload,
         vta_sdk::openapi::StorageConfigsUpdate03Response,
         vta_sdk::openapi::StorageConfigsRetire03Response,
@@ -417,6 +554,21 @@ use crate::server::AppState;
         auth::SessionView,
         crate::auth::admin_passkeys::ListResponse,
         crate::auth::admin_passkeys::RegisteredCredential,
+        // A passkey's attestation record, as the listings carry it (the
+        // console's admin-list and member-portal views read it too).
+        crate::passkey_attestation::PasskeyListingExt,
+        crate::passkey_attestation::PasskeyListingWebauthnExt,
+        crate::passkey_attestation::PasskeyRequirementStatus,
+        crate::passkey_attestation::PasskeyRequirementRole,
+        crate::passkey_attestation::PasskeyRequirementLevel,
+        // The member portal's passkey listing (`GET /v1/member/passkeys`).
+        crate::routes::member_portal::MemberPasskey,
+        crate::routes::member_portal::ListedMemberPasskey,
+        crate::passkey_attestation::PasskeyAttestation,
+        crate::passkey_attestation::PasskeyAttestationTrust,
+        crate::passkey_attestation::PasskeyAttestationReason,
+        crate::passkey_attestation::PasskeyAttestationType,
+        crate::passkey_attestation::PasskeyAttestationTrustSource,
         crate::auth::admin_passkeys::RegisterStartResponse,
         crate::auth::admin_passkeys::RegisterFinishResponse,
         crate::auth::admin_passkeys::RevokeStartResponse,
@@ -1207,11 +1359,18 @@ fn build_unauth_routes(trust_xff_cidrs: &[IpNetwork]) -> OpenApiRouter<AppState>
         // the signed request object, post the encrypted response. A declared
         // foreign-protocol exception (VTI-OPS-095) — the wallet speaks
         // OpenID4VP and signs no Trust Task; the session is opened and read
-        // through `vtc/join-requests/wallet-session/*`. Unbound, and behind
+        // through `vtc/join-requests/wallet-session/*` — or, for an event's door,
+        // `vtc/events/checkin/ticket-session/*` (VTI-EVT-173). Unbound, and behind
         // the governor. The response reads its own body against
         // `[oid4vp] max_response_bytes`, not this chain's cap.
         .routes(routes!(oid4vp::request_object))
         .routes(routes!(oid4vp::response))
+        // The community's public event pages (VTI-EVT-280 – 282): the events made public, as
+        // an iCalendar feed and as schema.org data for its website. Read without a Trust Task
+        // by calendar applications and search engines, so unauthenticated, and behind the
+        // governor: each read projects every public event.
+        .routes(routes!(events_public::public_ics))
+        .routes(routes!(events_public::public_json_ld))
         // The bearer → cookie bridge (`vtc/auth/admin-session/0.2`) has no
         // route: its specification declares `proof` REQUIRED, so it is served
         // only as a signed document on `POST /v1/trust-tasks`
@@ -1334,10 +1493,10 @@ fn assemble(routing: &RoutingConfig, api: Router<AppState>) -> Router<AppState> 
         // operator just curls `/health` on whichever host the
         // daemon is reachable on).
         .route("/health", get(health::health))
-        // Orchestrator probes (`vti_common::health`): liveness checks
-        // nothing but the server; readiness answers 503 while the store is
+        // Orchestrator probes (`vti_common::health`): liveness answers 503
+        // only once the store is poisoned; readiness while the store is
         // unavailable. Parent root, like `/health`.
-        .route("/livez", get(vti_common::health::livez))
+        .route("/livez", get(health::livez))
         .route("/readyz", get(health::readyz))
         // Machine-readable API description for black-box conformance / fuzz
         // tooling. Unauthenticated (API shape, not secrets); served at the
@@ -1493,10 +1652,10 @@ pub fn assemble_with_website(
     let spec = openapi_spec();
     let mut app: Router<AppState> = Router::new()
         .route("/health", get(health::health))
-        // Orchestrator probes (`vti_common::health`): liveness checks
-        // nothing but the server; readiness answers 503 while the store is
+        // Orchestrator probes (`vti_common::health`): liveness answers 503
+        // only once the store is poisoned; readiness while the store is
         // unavailable. Parent root, like `/health`.
-        .route("/livez", get(vti_common::health::livez))
+        .route("/livez", get(health::livez))
         .route("/readyz", get(health::readyz))
         // Machine-readable API description — see the matching comment in
         // `assemble`.
@@ -1645,6 +1804,16 @@ mod openapi_tests {
             "/v1/oid4vp/response/{session}",
             "OpenID4VP response_uri: the wallet posts its encrypted direct_post.jwt answer              (VTI-OPS-095). Its twin is vtc/join-requests/wallet-session/status/0.1",
         ),
+        (
+            "GET",
+            "/v1/events/public.ics",
+            "the public calendar feed (iCalendar, RFC 5545): read by calendar applications,              which sign nothing (VTI-EVT-282). Its twin is vtc/events/publication/set/0.1",
+        ),
+        (
+            "GET",
+            "/v1/events/public.jsonld",
+            "the public events as schema.org data for the community's website, read by              browsers and search engines without a Trust Task (VTI-EVT-282)",
+        ),
     ];
 
     /// A WebAuthn ceremony step: the browser's `navigator.credentials` API
@@ -1780,6 +1949,10 @@ mod openapi_tests {
         // and single-use, and the response decrypts only under its key.
         ("GET", "/v1/oid4vp/request/{session}"),
         ("POST", "/v1/oid4vp/response/{session}"),
+        // The public event pages (VTI-EVT-282): unauthenticated by design, and each read
+        // projects every public event, so behind the governor.
+        ("GET", "/v1/events/public.ics"),
+        ("GET", "/v1/events/public.jsonld"),
     ];
 
     /// Unauthenticated operations intentionally left OFF the governed chain
@@ -1797,7 +1970,10 @@ mod openapi_tests {
         ("GET", "/v1/community/logo"),
         // (The join manifest is now the `join-requests/manifest/1.0` Trust
         // Task verb on `POST /v1/trust-tasks`, not a bespoke public GET.)
-        // Verifier-facing status list — public by the W3C BitstringStatusList model.
+        // Verifier-facing status list — public by the W3C BitstringStatusList
+        // model. Served from the stored signed copy: a request never signs and
+        // never waits for a signature (`status_list::publish::serve`), so it
+        // costs a keyspace read; verifiers poll it, often from one address.
         ("GET", "/v1/status-lists/{purpose}"),
     ];
 

@@ -1,6 +1,12 @@
-//! `auth/signing-key/enroll/0.2` and `auth/signing-key/{list,revoke}/0.1` —
-//! the administration console's
+//! `auth/signing-key/enroll/0.2` and `/0.3`, `auth/signing-key/list/0.1` and
+//! `/0.2`, and `auth/signing-key/revoke/0.1` — the administration console's
 //! signing keys, as delegations of an identity ([`crate::acl::console_key`]).
+//!
+//! The later versions (over `auth/_shared/0.4`, trust-tasks-tf #1552) admit an
+//! `identityDid` of up to 4,096 characters — a post-quantum `did:key` — where
+//! their predecessors stop at 2,048; each version is read and answered under
+//! its own bounds, and an enrolment's `authorization` may be
+//! `auth/signing-key/authorize/0.1` or `/0.2`.
 //!
 //! These replace `/v1/admin/console-keys`. The console can now enrol a key
 //! with nothing but the key and a passkey: the enrolment is a document the new
@@ -40,15 +46,22 @@
 use super::routing::{Routes, on};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use trust_tasks_rs::validate::ValidatedPayload;
 use trust_tasks_rs::{Payload, RejectReason, StandardCode, TrustTask, TrustTaskCode};
 use vtc_audit::{AdminConsoleKeyData, AuditEvent};
 use vti_specs::auth::signing_key::{
-    authorize::v0_1 as authorize, enroll::v0_2 as enroll, list::v0_1 as list,
+    authorize::v0_2 as authorize, enroll::v0_3 as enroll, list::v0_2 as list,
     revoke::v0_1 as revoke,
+};
+// Superseded by the versions above and still served (authorize: still
+// accepted inside an enrolment), each under its own bounds.
+#[allow(deprecated)]
+use vti_specs::auth::signing_key::{
+    authorize::v0_1 as authorize_v1, enroll::v0_2 as enroll_v2, list::v0_1 as list_v1,
 };
 
 use super::helpers::{
@@ -61,8 +74,11 @@ use crate::acl::console_key::{self, ConsoleKeyDelegation, EnrolError};
 use crate::error::AppError;
 use crate::server::AppState;
 
-/// Never dispatched: carried inside an `enroll/0.2` as its `authorization`.
+/// Never dispatched: carried inside an enrolment as its `authorization`.
 pub(crate) const AUTHORIZE_TYPE: &str = <authorize::Payload as Payload>::TYPE_URI;
+/// `authorize/0.1`, still accepted as an enrolment's `authorization`.
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still accepted.
+pub(crate) const AUTHORIZE_V0_1_TYPE: &str = <authorize_v1::Payload as Payload>::TYPE_URI;
 
 pub(crate) const ENROLL_ERR_KEY_NOT_ISSUER: &str = enroll::error_codes::KEY_NOT_ISSUER.code;
 pub(crate) const ENROLL_ERR_SELF_DELEGATION: &str = enroll::error_codes::SELF_DELEGATION.code;
@@ -79,10 +95,15 @@ pub(crate) const ENROLL_ERR_REPLACE_NOT_FOUND: &str = enroll::error_codes::REPLA
 const MAX_LISTED_ACTIVE_KEYS: usize = 16;
 pub(crate) const REVOKE_ERR_NOT_FOUND: &str = revoke::error_codes::NOT_FOUND.code;
 
-/// Register every task this family serves (#2579).
+/// Register every task this family serves (#2579): `enroll/0.3` and its
+/// predecessor 0.2, `list/0.2` and its predecessor 0.1, on one handler each.
+#[allow(deprecated)] // the predecessors are registered on purpose.
 pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, enroll::Payload => |state, ctx, doc| handle_enroll(state, ctx, doc));
+    let routes =
+        on!(routes, enroll_v2::Payload => |state, ctx, doc| handle_enroll(state, ctx, doc));
     let routes = on!(routes, list::Payload => |state, ctx, doc| handle_list(state, ctx, doc));
+    let routes = on!(routes, list_v1::Payload => |state, ctx, doc| handle_list(state, ctx, doc));
     on!(routes, revoke::Payload => |state, ctx, doc| handle_revoke(state, ctx, doc))
 }
 
@@ -104,7 +125,7 @@ static ATTEMPTS: LazyLock<Mutex<HashMap<String, (Instant, u32)>>> =
 
 /// Count one enrolment attempt against every bucket it falls in, or say when
 /// the first full one frees up. Nothing is counted when any bucket is full.
-fn admit_attempt(identity: &str, key: &str) -> Result<(), DateTime<Utc>> {
+fn admit_attempt(identity: &str, key: &str) -> Result<(), SystemTime> {
     let now = Instant::now();
     let mut buckets = ATTEMPTS.lock().unwrap_or_else(|p| p.into_inner());
     if buckets.len() > MAX_TRACKED {
@@ -121,7 +142,7 @@ fn admit_attempt(identity: &str, key: &str) -> Result<(), DateTime<Utc>> {
             && *count >= *limit
         {
             let wait = WINDOW.saturating_sub(now.duration_since(*start));
-            return Err(Utc::now() + chrono::Duration::from_std(wait).unwrap_or_default());
+            return Err(SystemTime::now() + wait);
         }
     }
     for (bucket, _) in keys {
@@ -146,23 +167,23 @@ fn declared(doc: &TrustTask<Value>, code: &str, message: impl Into<String>) -> T
 }
 
 /// A delegation as `auth/_shared/0.1/signing-key.schema.json` describes it.
-fn view(d: &ConsoleKeyDelegation, now: DateTime<Utc>) -> Value {
+fn view(d: &ConsoleKeyDelegation, now: SystemTime) -> Value {
     let mut v = json!({
         "signingKeyDid": d.console_did,
         "identityDid": d.admin_did,
         "scope": d.scope.as_str(),
-        "createdAt": d.created_at,
-        "expiresAt": d.expires_at,
+        "createdAt": crate::clock::rfc3339(d.created_at),
+        "expiresAt": crate::clock::rfc3339(d.expires_at),
         "active": d.is_active_at(now),
     });
     if let Some(label) = &d.label {
         v["deviceLabel"] = json!(label);
     }
     if let Some(t) = d.last_used_at {
-        v["lastUsedAt"] = json!(t);
+        v["lastUsedAt"] = json!(crate::clock::rfc3339(t));
     }
     if let Some(t) = d.revoked_at {
-        v["revokedAt"] = json!(t);
+        v["revokedAt"] = json!(crate::clock::rfc3339(t));
     }
     v
 }
@@ -207,20 +228,35 @@ struct EnrolTerms {
     key: String,
     identity: String,
     label: Option<String>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<SystemTime>,
     /// An active key of the same identity to revoke in the same step.
     replaces: Option<String>,
     /// The enrolment can list active keys in `tooManyKeys`.
     lists_active_keys: bool,
 }
 
+/// Read under the schema of the version received: `identityDid` of at most
+/// 2,048 characters at 0.2, 4,096 at 0.3.
 fn enrol_terms(doc: &TrustTask<Value>) -> Result<EnrolTerms, TrustTaskOutcome> {
+    if doc.type_uri.to_string() != <enroll::Payload as Payload>::TYPE_URI {
+        #[allow(deprecated)] // enroll/0.2 is read under its own bounds.
+        let p: enroll_v2::Payload = parse_spec_payload(doc)?;
+        #[allow(deprecated)]
+        return Ok(EnrolTerms {
+            key: p.signing_key_did.to_string(),
+            identity: p.identity_did.to_string(),
+            label: p.device_label.as_ref().map(|l| l.to_string()),
+            expires_at: p.expires_at.as_ref().map(|t| t.system_time()),
+            replaces: p.replaces.as_ref().map(|k| k.to_string()),
+            lists_active_keys: true,
+        });
+    }
     let p: enroll::Payload = parse_spec_payload(doc)?;
     Ok(EnrolTerms {
         key: p.signing_key_did.to_string(),
         identity: p.identity_did.to_string(),
         label: p.device_label.as_ref().map(|l| l.to_string()),
-        expires_at: p.expires_at,
+        expires_at: p.expires_at.as_ref().map(|t| t.system_time()),
         replaces: p.replaces.as_ref().map(|k| k.to_string()),
         lists_active_keys: true,
     })
@@ -242,7 +278,7 @@ async fn handle_enroll(
         ..
     } = &terms;
     let (key, identity, label) = (key.clone(), identity.clone(), label.clone());
-    let now = Utc::now();
+    let now = SystemTime::now();
 
     // Item 1 — the enrolment is signed by the key being enrolled.
     let Some(signer) = ctx.verified_signer.clone() else {
@@ -273,7 +309,7 @@ async fn handle_enroll(
         return reject_with(
             &doc,
             RejectReason::Unavailable {
-                retry_after: Some(retry_after),
+                retry_after: Some(vta_sdk::tt_time::stamp(retry_after)),
             },
         );
     }
@@ -502,7 +538,10 @@ async fn handle_enroll(
         evidence = if by_authorization { "authorization" } else { "passkey" },
         "signing key enrolled"
     );
-    success_response(&doc, json!({ "signingKey": view(&delegation, Utc::now()) }))
+    success_response(
+        &doc,
+        json!({ "signingKey": view(&delegation, SystemTime::now()) }),
+    )
 }
 
 /// Verify an `enroll/0.2` document's `authorization` — the identity's own
@@ -518,7 +557,7 @@ async fn verify_authorization(
     outer: &TrustTask<Value>,
     raw: &Value,
     identity: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<TrustTask<Value>, TrustTaskOutcome> {
     let invalid = |why: &str| {
         declared(
@@ -530,9 +569,10 @@ async fn verify_authorization(
     let inner: TrustTask<Value> = serde_json::from_value(raw.clone())
         .map_err(|_| invalid("it is not a Trust Task document"))?;
     let inner_type = inner.type_uri.to_string();
-    if inner_type != AUTHORIZE_TYPE && inner_type != format!("{AUTHORIZE_TYPE}#request") {
+    let is_authorize = |t: &str| inner_type == t || inner_type == format!("{t}#request");
+    if !is_authorize(AUTHORIZE_TYPE) && !is_authorize(AUTHORIZE_V0_1_TYPE) {
         return Err(invalid(
-            "it is not an auth/signing-key/authorize/0.1 document",
+            "it is not an auth/signing-key/authorize/0.1 or 0.2 document",
         ));
     }
     if inner.issuer.as_deref() != Some(identity) {
@@ -585,7 +625,7 @@ async fn verify_authorization(
 async fn active_keys_summary(
     state: &AppState,
     identity: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, AppError> {
     let mut active: Vec<ConsoleKeyDelegation> =
         console_key::list_delegations_for_admin(&state.console_keys_ks, identity)
@@ -601,14 +641,14 @@ async fn active_keys_summary(
             .map(|d| {
                 let mut v = json!({
                     "signingKeyDid": d.console_did,
-                    "createdAt": d.created_at,
-                    "expiresAt": d.expires_at,
+                    "createdAt": crate::clock::rfc3339(d.created_at),
+                    "expiresAt": crate::clock::rfc3339(d.expires_at),
                 });
                 if let Some(label) = &d.label {
                     v["deviceLabel"] = json!(label);
                 }
                 if let Some(t) = d.last_used_at {
-                    v["lastUsedAt"] = json!(t);
+                    v["lastUsedAt"] = json!(crate::clock::rfc3339(t));
                 }
                 v
             })
@@ -648,7 +688,14 @@ async fn handle_list(
     ctx: &JoinAuthCtx,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    if let Err(reject) = parse_spec_payload::<list::Payload>(&doc) {
+    let current = doc.type_uri.to_string() == <list::Payload as Payload>::TYPE_URI;
+    let parsed = if current {
+        parse_spec_payload::<list::Payload>(&doc).map(|_| ())
+    } else {
+        #[allow(deprecated)] // list/0.1 is read under its own bounds.
+        parse_spec_payload::<list_v1::Payload>(&doc).map(|_| ())
+    };
+    if let Err(reject) = parsed {
         return reject;
     }
     let Some(signer) = ctx.verified_signer.clone() else {
@@ -664,12 +711,30 @@ async fn handle_list(
         }
         Err(e) => return app_error_to_reject(&doc, &e),
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     match console_key::list_delegations_for_admin(&state.console_keys_ks, &identity).await {
-        Ok(keys) => success_response(
-            &doc,
-            json!({ "signingKeys": keys.iter().take(256).map(|d| view(d, now)).collect::<Vec<_>>() }),
-        ),
+        Ok(keys) => {
+            let body = json!({ "signingKeys": keys.iter().take(256).map(|d| view(d, now)).collect::<Vec<_>>() });
+            // list/0.1 carries an `identityDid` of at most 2,048 characters:
+            // an identity longer than that is answered at 0.2 only.
+            #[allow(deprecated)] // list/0.1 is answered under its own schema.
+            let fits = current || list_v1::Response::validate_value(&body).is_ok();
+            if !fits {
+                return reject_with(
+                    &doc,
+                    RejectReason::TaskFailed {
+                        reason: format!(
+                            "this identity's DID is longer than {} carries; send this request \
+                             as {}",
+                            doc.type_uri,
+                            <list::Payload as Payload>::TYPE_URI
+                        ),
+                        details: None,
+                    },
+                );
+            }
+            success_response(&doc, body)
+        }
         Err(e) => app_error_to_reject(&doc, &e),
     }
 }
@@ -751,7 +816,7 @@ async fn handle_revoke(
         Ok(None) => return not_found(&doc),
         Err(e) => return app_error_to_reject(&doc, &e),
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let remaining =
         match console_key::active_count(&state.console_keys_ks, &revoked.admin_did, now).await {
             Ok(n) => n,
@@ -776,7 +841,7 @@ async fn handle_revoke(
         &doc,
         json!({
             "signingKeyDid": revoked.console_did,
-            "revokedAt": revoked.revoked_at.unwrap_or(now),
+            "revokedAt": crate::clock::rfc3339(revoked.revoked_at.unwrap_or(now)),
             "remainingActive": remaining,
         }),
     )
@@ -794,7 +859,7 @@ mod tests {
             assert!(admit_attempt(identity, &format!("did:key:z6MkKey{i}")).is_ok());
         }
         let retry = admit_attempt(identity, "did:key:z6MkOneMore").unwrap_err();
-        assert!(retry > Utc::now());
+        assert!(retry > SystemTime::now());
         // A different identity is unaffected by the first one's bucket.
         assert!(admit_attempt("did:key:z6MkAnotherIdentity", "did:key:z6MkKeyX").is_ok());
         let key = "did:key:z6MkBusyKey";

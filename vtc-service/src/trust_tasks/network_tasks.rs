@@ -61,6 +61,7 @@ pub(crate) const DELIVER_ERR_ROLE_UNREGISTERED: &str = "vtc/networks/deliver:rol
 pub(crate) const DELIVER_ERR_ENVELOPE_INVALID: &str = "vtc/networks/deliver:envelopeInvalid";
 pub(crate) const PREVIEW_ERR_NETWORK_UNREACHABLE: &str = "vtc/networks/preview:networkUnreachable";
 pub(crate) const PREVIEW_ERR_NETWORK_MISMATCH: &str = "vtc/networks/preview:networkMismatch";
+pub(crate) const SHOW_ERR_NOT_FOUND: &str = "vtc/networks/show:notFound";
 
 const DECLARED: &[&str] = &[
     JOIN_ERR_NOT_LISTED,
@@ -82,6 +83,7 @@ const DECLARED: &[&str] = &[
     DELIVER_ERR_ENVELOPE_INVALID,
     PREVIEW_ERR_NETWORK_UNREACHABLE,
     PREVIEW_ERR_NETWORK_MISMATCH,
+    SHOW_ERR_NOT_FOUND,
 ];
 
 const DEFAULT_LIMIT: usize = 50;
@@ -130,6 +132,7 @@ fn refuse(doc: &TrustTask<Value>, slug: &str, e: NetError) -> TrustTaskOutcome {
             extended("networkRefused", Some(json!({ "message": message })))
         }
         NetError::NotMember => extended("notMember", None),
+        NetError::NotFound => extended("notFound", None),
         NetError::IsMember => extended("isMember", None),
         NetError::RoleUnregistered(_) => extended("roleUnregistered", None),
         NetError::Rejected(message) => {

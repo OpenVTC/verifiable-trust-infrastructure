@@ -46,7 +46,8 @@ pub struct UpdateDidWebvhBody {
     pub pre_rotation_count: Option<u32>,
     /// New witness configuration as raw JSON (matches the library's
     /// `Witnesses` enum on the wire). The vta-service handler
-    /// deserializes into the typed shape.
+    /// deserializes into the typed shape, and refuses one that names a
+    /// witness: the VTA does not yet collect witness proofs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub witnesses: Option<Value>,
     /// New watcher URLs. `None` = keep current; `Some(vec![])` disables.
@@ -86,6 +87,54 @@ pub struct UpdateDidWebvhBody {
     /// sends 1.1 only when this is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scid_also_known_as: Option<bool>,
+    /// `vta/webvh/dids/update/1.4`: list (`Some(true)`) an X-Wing
+    /// key-agreement key (`keys/_shared/0.4` CONVENTIONS §7) the VTA mints, or
+    /// remove (`Some(false)`) every `XWingKeyAgreementKey2026` method — the
+    /// ones versions 1.2 and 1.3 derived from the DID's X25519 secret included,
+    /// which a quantum adversary recovers from the published X25519 key.
+    ///
+    /// This VTA publishes no X-Wing key and refuses `Some(true)` with
+    /// `xwingKeyNotOffered`: a party that wants the post-quantum sealed transfer
+    /// v3 names a key in each request instead, as
+    /// `external/credentials/issue/0.5` does. `Some(false)` is what removes a
+    /// derived key. `None` leaves X-Wing methods alone; the SDK sends 1.4 when
+    /// this is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xwing_key_agreement: Option<bool>,
+    /// `vta/webvh/dids/update/1.4` (first in 1.3): list (`Some(true)`) an ML-KEM-1024
+    /// key-agreement key (`keys/_shared/0.4` CONVENTIONS §8) the VTA mints and
+    /// holds for the DID, or remove (`Some(false)`) every one — and, in the same
+    /// entry, the `didcomm/v2;env=pq-hybrid` profile when none is left. A key
+    /// the document already lists must be one the VTA holds. The caller never
+    /// sends a key. Changing it publishes an entry and so **rotates the update
+    /// key**.
+    ///
+    /// `None` leaves ML-KEM-1024 DIDComm methods alone; the SDK sends 1.4 when
+    /// this or [`Self::pq_hybrid_didcomm`] is set.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "mlKem1024KeyAgreement"
+    )]
+    pub ml_kem_1024_key_agreement: Option<bool>,
+    /// `vta/webvh/dids/update/1.4`: add (`Some(true)`) or remove
+    /// (`Some(false)`) `didcomm/v2;env=pq-hybrid` in every `DIDCommMessaging`
+    /// service's `accept` list, applied after
+    /// [`Self::ml_kem_1024_key_agreement`]. Adding it is a promise that whoever
+    /// receives the DID's DIDComm opens the hybrid envelope: ask for it only for
+    /// a DID whose messages the VTA receives, or a party it delivers the DID's
+    /// key-agreement secrets to (a mediator whose DID it manages). Changing it
+    /// publishes an entry and so **rotates the update key**.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_hybrid_didcomm: Option<bool>,
+    /// `vta/webvh/dids/update/1.5`: apply an update that drops or replaces a
+    /// key although a holder of the DID's keys outside the VTA loses a key it
+    /// uses (`acknowledgeHolderBreak`, `vta/dids/_shared/0.6` §22.5). Audited
+    /// by the VTA, and never honoured for the mediator it connects through.
+    /// The SDK sends 1.5 when this is set, and to a VTA without 1.5 the
+    /// version before with the interim `ext["org.openvtc.holder-break"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledge_holder_break: Option<bool>,
 }
 
 /// Caller-supplied parameters for a rotate-keys call.
@@ -106,6 +155,14 @@ pub struct RotateDidWebvhKeysBody {
     /// Operator-facing audit label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// `vta/webvh/dids/rotate-keys/1.1`: rotate although a holder of the
+    /// DID's keys outside the VTA loses every key it uses
+    /// (`acknowledgeHolderBreak`, `vta/dids/_shared/0.6` §22.5). Audited by
+    /// the VTA, and never honoured for the mediator it connects through. The
+    /// SDK sends 1.1 when this is set, and to a VTA without 1.1 rotate-keys
+    /// 1.0 with the interim `ext["org.openvtc.holder-break"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledge_holder_break: Option<bool>,
 }
 
 /// Result of a successful update or rotate-keys call.
@@ -152,6 +209,37 @@ pub struct UpdateDidWebvhResultBody {
     /// when [`Self::scid_also_known_as`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scid_did_url: Option<String>,
+    /// `vta/webvh/dids/update/1.4`: whether the published document lists an
+    /// `XWingKeyAgreementKey2026` method. A 1.4 response always carries it;
+    /// `None` from an earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xwing_key_agreement: Option<bool>,
+    /// `vta/webvh/dids/update/1.4`: the DID URL of the X-Wing method the
+    /// published document lists, when it lists one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xwing_verification_method: Option<String>,
+    /// `vta/webvh/dids/update/1.4`: whether the published document lists an
+    /// ML-KEM-1024 key-agreement method the VTA holds. A 1.3 response always
+    /// carries it; `None` from an earlier version.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "mlKem1024KeyAgreement"
+    )]
+    pub ml_kem_1024_key_agreement: Option<bool>,
+    /// `vta/webvh/dids/update/1.4`: the DID URL of the ML-KEM-1024
+    /// key-agreement method the published document lists, when it lists one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "mlKem1024VerificationMethod"
+    )]
+    pub ml_kem_1024_verification_method: Option<String>,
+    /// `vta/webvh/dids/update/1.4`: whether every `DIDCommMessaging` service
+    /// of the published document accepts `didcomm/v2;env=pq-hybrid`. A 1.3
+    /// response always carries it; `None` from an earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_hybrid_didcomm: Option<bool>,
 }
 
 #[cfg(test)]
@@ -178,6 +266,10 @@ mod tests {
             label: Some("rotate after audit".into()),
             expected_version_id: None,
             scid_also_known_as: None,
+            xwing_key_agreement: None,
+            ml_kem_1024_key_agreement: None,
+            pq_hybrid_didcomm: None,
+            acknowledge_holder_break: None,
         };
         let json = serde_json::to_string(&body).unwrap();
         let restored: UpdateDidWebvhBody = serde_json::from_str(&json).unwrap();
@@ -208,6 +300,7 @@ mod tests {
         let body = RotateDidWebvhKeysBody {
             pre_rotation_count: Some(3),
             label: Some("scheduled".into()),
+            acknowledge_holder_break: None,
         };
         let json = serde_json::to_string(&body).unwrap();
         let restored: RotateDidWebvhKeysBody = serde_json::from_str(&json).unwrap();
@@ -226,6 +319,11 @@ mod tests {
             serverless: true,
             scid_also_known_as: None,
             scid_did_url: None,
+            xwing_key_agreement: None,
+            xwing_verification_method: None,
+            ml_kem_1024_key_agreement: None,
+            ml_kem_1024_verification_method: None,
+            pq_hybrid_didcomm: None,
         };
         let json = serde_json::to_string(&r).unwrap();
         let restored: UpdateDidWebvhResultBody = serde_json::from_str(&json).unwrap();
@@ -409,6 +507,11 @@ mod casing_tests {
             serverless: false,
             scid_also_known_as: None,
             scid_did_url: None,
+            xwing_key_agreement: None,
+            xwing_verification_method: None,
+            ml_kem_1024_key_agreement: None,
+            ml_kem_1024_verification_method: None,
+            pq_hybrid_didcomm: None,
         };
         let v = serde_json::to_value(&r).unwrap();
         assert!(v.get("scidAlsoKnownAs").is_none() && v.get("scidDidUrl").is_none());

@@ -17,16 +17,17 @@
 //! Closes the Phase-0 behavioural gate (Checkpoint E in the plan).
 
 use std::sync::Arc;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{Duration as ChronoDuration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 use vtc_audit::{AuditEnvelope, AuditEvent};
-use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
+use vti_passkey::webauthn::{CreationChallengeResponse, RequestChallengeResponse};
 
 use vtc_service::install::{
     InstallTokenSigner, InstallTokenStore, InvitedAuthority, mint_passkey_install_token,
@@ -37,12 +38,12 @@ use vtc_service::test_support::TestVtc;
 use crate::common::signed::call;
 use crate::common::webauthn_harness::SoftEd25519Authenticator;
 
-/// Re-wrap the inner WebAuthn options as webauthn-rs's `{publicKey: …}`.
+/// Re-wrap the inner WebAuthn options as the relying party's `{publicKey: …}`.
 ///
 /// The `auth/passkey/*/start` tasks send the *inner* options — the value a
 /// browser passes as `get({ publicKey: … })` — because that is what the
 /// canonical `CredentialRequestOptions` component describes. The
-/// soft-authenticator harness deserialises webauthn-rs's wrapper type, so the
+/// soft-authenticator harness deserialises the relying party's wrapper type, so the
 /// test does the same re-wrap a real client does.
 fn wrap_options<T: serde::de::DeserializeOwned>(inner: &serde_json::Value) -> T {
     serde_json::from_value(serde_json::json!({ "publicKey": inner })).expect("options re-wrap")
@@ -118,7 +119,7 @@ async fn post_document(fix: &Fixture, type_uri: &str, payload: Value) -> (Status
     let doc = json!({
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": clock::secs(SystemTime::now()),
         "recipient": fix.recipient,
         "issuer": "did:key:z6MkAnonymousInstallCaller",
         "payload": payload,
@@ -152,7 +153,7 @@ async fn mint_install(fix: &Fixture) -> String {
     let minted =
         mint_passkey_install_token(&fix.install_signer, "did:webvh:vtc.example.com:abc", 600)
             .expect("mint install token");
-    let exp = Utc::now() + ChronoDuration::seconds(600);
+    let exp = SystemTime::now() + clock::seconds(600);
     fix.install_store
         .record_issued_passkey(
             &minted.jti,
@@ -171,7 +172,7 @@ async fn mint_install(fix: &Fixture) -> String {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// A webauthn-rs result as the browser's published JSON — what the console's
+/// A relying-party result as the browser's published JSON — what the console's
 /// `serializeRegistration` / `serializeAssertion` send.
 fn published(v: impl serde::Serialize) -> Value {
     fn strip_nulls(v: &mut Value) {

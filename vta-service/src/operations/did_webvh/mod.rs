@@ -8,15 +8,34 @@
 
 mod concurrency;
 pub(crate) mod document;
+pub mod holder_guard;
 pub(crate) mod host;
+pub mod key_role_append;
+pub mod key_role_reconcile;
+pub mod key_roles;
+pub mod key_roles_add;
+pub mod key_roles_auto_retire;
+pub mod key_roles_list;
+pub mod key_roles_posture;
+pub mod key_roles_retire;
+pub mod key_roles_revoke;
+pub mod key_roles_rotate;
+pub mod key_roles_update;
+pub mod key_roles_upgrade;
 mod lifecycle;
 pub(crate) mod log_authority;
+pub mod own_raise;
+pub(crate) mod pq_accept;
 pub(crate) mod presentation;
 mod realign;
 mod register_server;
 mod servers;
+pub mod sign_in_services;
 pub(crate) mod transport;
 mod update;
+pub(crate) use update::{
+    HeldKeys, OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
+};
 pub(crate) mod webvh_keys;
 
 pub(crate) use host::{
@@ -28,7 +47,9 @@ pub(crate) use host::{
 pub(crate) use concurrency::{RaceDetected, RecordSnapshot};
 
 pub use document::{build_did_document, build_vta_did_document_with_sealed_transfer};
-pub(crate) use document::{build_did_document_with_options, with_tsp_service};
+pub(crate) use document::{
+    build_did_document_with_options, check_caller_services, with_tsp_service,
+};
 pub use lifecycle::{get_did_webvh, list_dids_webvh};
 pub use realign::{RealignDidKeysResultBody, RealignedKey, realign_did_key_records};
 pub use register_server::{
@@ -39,18 +60,27 @@ pub use servers::{
     list_webvh_server_domains, list_webvh_servers, reconcile_webvh_server_dids,
     register_webvh_server, remove_webvh_server, retire_orphan_slot,
 };
+pub(crate) use update::own_head_unconfirmed;
 pub use update::{
-    AgentNameVerb, Commit, RotateDidWebvhKeysOptions, StagedRotationRecovery, UpdateDidWebvhError,
-    UpdateDidWebvhOptions, UpdateDidWebvhResult, UpdatePlan, agent_name_op, check_agent_name,
-    list_agent_names, plan_did_webvh_update, recover_staged_rotations, resolve_webvh_did,
-    rotate_did_webvh_keys, state_from_jsonl_pub, update_did_webvh,
-    update_did_webvh_reporting_commit,
+    AgentNameVerb, Commit, DID_NOT_REACHABLE, OwnPqHybrid, RotateDidWebvhKeysOptions,
+    StagedRotationRecovery, UpdateDidWebvhError, UpdateDidWebvhOptions, UpdateDidWebvhResult,
+    UpdatePlan, agent_name_op, any_own_rotation_pending, check_agent_name, list_agent_names,
+    own_recovery_failed, own_rotation_pending, plan_did_webvh_update, recover_staged_rotations,
+    resolve_webvh_did, rotate_did_webvh_keys, set_own_rotation_pending, state_from_jsonl_pub,
+    update_did_webvh, update_did_webvh_reporting_commit,
 };
+pub(crate) use update::{ml_kem_1024_report, publishes_xwing_key_agreement};
+/// Deactivating a single-key identity (VTI-KEY-064), for `rooms/owner/retire`.
+pub mod deactivation {
+    pub(crate) use super::update::{DeactivateFailure, deactivate_classified};
+    pub use super::update::{
+        Deactivated, NotDeactivatable, check_deactivatable, deactivate, publish_deactivation,
+    };
+}
 
 use std::sync::Arc;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use chrono::Utc;
 use didwebvh_rs::create::{CreateDIDConfig, create_did};
 use didwebvh_rs::log_entry::{LogEntry, LogEntryMethods};
 use didwebvh_rs::parameters::Parameters as WebVHParameters;
@@ -71,10 +101,9 @@ use vta_sdk::webvh::{WebvhDidRecord, WebvhServerRecord};
 use crate::auth::AuthClaims;
 use crate::config::AppConfig;
 use crate::error::AppError;
-use crate::keys::imported;
-use crate::keys::seed_store::SeedStore;
-use crate::keys::seeds::{get_active_seed_id, load_seed_bytes};
+use crate::keys::seeds::get_active_seed_id;
 use crate::keys::{self, KeyType as SdkKeyType, encode_private_multibase};
+use crate::operations::dids::holder_record::{self, Owner, other_owner};
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
@@ -119,6 +148,11 @@ pub struct WebvhDeps<'a> {
     pub imported_ks: &'a KeyspaceHandle,
     pub contexts_ks: &'a KeyspaceHandle,
     pub webvh_ks: &'a KeyspaceHandle,
+    /// The key-role plans (`dids_plans`): a single-key update or rotation is
+    /// refused while a key-role change to the identity — a raise held for
+    /// publish — is in flight, since signing beside it would fork the log
+    /// (CONVENTIONS §6.4).
+    pub plans_ks: &'a KeyspaceHandle,
     /// The did:webs records, for what must see every slot this VTA holds on a
     /// server — reconcile and retire-orphan, where a did:webs slot read as
     /// missing from this VTA would be offered up for removal. `None` only on
@@ -134,7 +168,8 @@ pub struct WebvhDeps<'a> {
     /// is not something a construction site gets to opt into by omission.
     pub delete_cascade: Option<DeleteCascadeDeps<'a>>,
     pub audit: &'a vta_audit::SharedAuditSink,
-    pub seed_store: &'a dyn SeedStore,
+    /// Derivation through the key engine and key custody.
+    pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub did_resolver: &'a DIDCacheClient,
     pub didcomm_bridge: &'a Arc<DIDCommBridge>,
     /// What lets the outbound seam choose TSP when talking to a webvh host.
@@ -170,6 +205,7 @@ impl<'a> WebvhDeps<'a> {
             imported_ks: &s.imported_ks,
             contexts_ks: &s.contexts_ks,
             webvh_ks: &s.webvh_ks,
+            plans_ks: &s.dids_plans_ks,
             webs_ks: Some(&s.webs_ks),
             delete_cascade: Some(DeleteCascadeDeps {
                 acl_ks: &s.acl_ks,
@@ -177,7 +213,7 @@ impl<'a> WebvhDeps<'a> {
                 issued_credentials_ks: &s.issued_credentials_ks,
             }),
             audit: &s.audit_sink,
-            seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]
             didcomm_bridge: &s.didcomm_bridge,
@@ -200,6 +236,7 @@ impl<'a> WebvhDeps<'a> {
             imported_ks: &s.imported_ks,
             contexts_ks: &s.contexts_ks,
             webvh_ks: &s.webvh_ks,
+            plans_ks: &s.dids_plans_ks,
             webs_ks: Some(&s.webs_ks),
             delete_cascade: Some(DeleteCascadeDeps {
                 acl_ks: &s.acl_ks,
@@ -207,7 +244,7 @@ impl<'a> WebvhDeps<'a> {
                 issued_credentials_ks: &s.issued_credentials_ks,
             }),
             audit: &s.audit_sink,
-            seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]
             didcomm_bridge: &s.didcomm_bridge,
@@ -244,7 +281,8 @@ pub struct CreateDidWebvhDeps<'a> {
     /// (`load_vta_webvh_signing_identity`) when authenticating a
     /// server publish. Only touched on the non-serverless path.
     pub audit: &'a vta_audit::SharedAuditSink,
-    pub seed_store: &'a dyn SeedStore,
+    /// Derivation through the custody doors, for a caller-named key.
+    pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub config: &'a AppConfig,
     pub did_resolver: &'a DIDCacheClient,
     pub didcomm_bridge: &'a Arc<DIDCommBridge>,
@@ -286,7 +324,7 @@ impl<'a> CreateDidWebvhDeps<'a> {
             webvh_ks: &s.webvh_ks,
             did_templates_ks: &s.did_templates_ks,
             audit: &s.audit_sink,
-            seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             config,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]
@@ -314,7 +352,7 @@ impl<'a> CreateDidWebvhDeps<'a> {
             webvh_ks: &s.webvh_ks,
             did_templates_ks: &s.did_templates_ks,
             audit: &s.audit_sink,
-            seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             config,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]
@@ -425,6 +463,9 @@ struct KeySlotPlan {
     signing: Vec<KeyType>,
     /// Extra signing slots, in the template's own (sorted) slot order.
     additional_signing: Vec<(String, Vec<KeyType>)>,
+    /// An ML-KEM-1024 key-agreement slot, minted at a path of its own and
+    /// published beside the `ka` slot's X25519 key.
+    ml_kem_slot: Option<String>,
 }
 
 impl Default for KeySlotPlan {
@@ -433,6 +474,7 @@ impl Default for KeySlotPlan {
         Self {
             signing: vec![KeyType::Ed25519],
             additional_signing: Vec::new(),
+            ml_kem_slot: None,
         }
     }
 }
@@ -487,7 +529,9 @@ fn log_entry_capable_signing(preference: &[KeyType]) -> Result<Vec<KeyType>, App
 /// slot is refused here instead of silently ignored — a second `keyAgreement`
 /// entry changes which key an inbound JWE resolves to
 /// (`did_secrets::select_secret_kid`), and minting one without answering that is
-/// how a message becomes undecryptable at a mediator rather than here.
+/// how a message becomes undecryptable at a mediator rather than here. The
+/// exception is one `["mlkem1024"]` slot: the VTA holds every secret behind
+/// it, so whichever key a sender picks opens.
 fn plan_key_slots(
     slots: &std::collections::BTreeMap<String, vta_sdk::did_templates::KeySlot>,
 ) -> Result<KeySlotPlan, AppError> {
@@ -517,6 +561,7 @@ fn plan_key_slots(
     let mut plan = KeySlotPlan {
         signing: Vec::new(),
         additional_signing: Vec::new(),
+        ml_kem_slot: None,
     };
 
     for (slot, spec) in slots {
@@ -526,6 +571,15 @@ fn plan_key_slots(
             (_, KeyPurpose::Signing) => {
                 plan.additional_signing
                     .push((slot.clone(), parse(slot, spec)?));
+            }
+            // A post-quantum key-agreement key beside the X25519 one. A sender
+            // that can use it picks it; any other still has the X25519 key,
+            // and the VTA holds both secrets, so either envelope opens.
+            (_, KeyPurpose::KeyAgreement)
+                if spec.algorithms == [KeyType::MlKem1024.to_string()]
+                    && plan.ml_kem_slot.is_none() =>
+            {
+                plan.ml_kem_slot = Some(slot.clone());
             }
             (_, KeyPurpose::KeyAgreement) => {
                 return Err(AppError::Validation(format!(
@@ -594,6 +648,14 @@ pub(crate) async fn resolve_template_for_render(
             .unwrap_or_default()
     )))
 }
+
+/// Next update keys committed when a caller does not say how many
+/// (VTI-KEY-224): one, so every identity the VTA creates has a successor whose
+/// public half is unpublished. Against compromise, a successor held by the same
+/// VTA adds nothing; against an adversary who can forge from a published
+/// public key (a quantum-capable one), the hash commitment is the defence.
+/// A caller that wants none says `0` explicitly.
+pub const DEFAULT_PRE_ROTATION_COUNT: u32 = 1;
 
 pub struct CreateDidWebvhParams {
     pub context_id: String,
@@ -668,7 +730,9 @@ pub struct CreateDidWebvhParams {
     pub template_context: Option<String>,
     /// Caller-supplied template variables. Server injects `DID`,
     /// `SIGNING_KEY_MB`, `KA_KEY_MB`, `VTA_DID`, `VTA_URL`, `CONTEXT_ID`,
-    /// `CONTEXT_DID`, `NOW` automatically.
+    /// `CONTEXT_DID`, `NOW` and every key slot's placeholders itself; a
+    /// request naming any of them is refused
+    /// (`did_templates::refuse_reserved_caller_vars`).
     pub template_vars: std::collections::HashMap<String, serde_json::Value>,
     /// When `true`, this DID *is* the VTA's own identity — mint a third
     /// key (`{did}#sealed-transfer-0`) and add it to the DID document.
@@ -702,7 +766,9 @@ impl From<CreateDidWebvhBody> for CreateDidWebvhParams {
             // Absent means "decide from capability" — not "no". See the field.
             add_tsp_service: body.add_tsp_service,
             additional_services: body.additional_services,
-            pre_rotation_count: body.pre_rotation_count.unwrap_or(0),
+            pre_rotation_count: body
+                .pre_rotation_count
+                .unwrap_or(DEFAULT_PRE_ROTATION_COUNT),
             did_document: body.did_document,
             did_log: body.did_log,
             // No wire field by design — see the field docs.
@@ -726,22 +792,56 @@ impl From<CreateDidWebvhBody> for CreateDidWebvhParams {
 
 /// Load an existing key record and return it as a `Secret` for use in DID creation.
 ///
-/// Validates key type, status, and context access. Returns the Secret,
-/// public key multibase, and the original KeyRecord.
+/// Validates key type, status, and context access, and that the key is
+/// `target_context`'s own (`key_custody::require_key_of_context`): the DID's
+/// records are written in `target_context` carrying this key's derivation
+/// path. Returns the Secret, public key multibase, and the original KeyRecord.
+#[allow(clippy::too_many_arguments)]
 async fn load_key_as_secret(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     key_id: &str,
     expected_type: KeyType,
     auth: &AuthClaims,
+    acl_ks: Option<&KeyspaceHandle>,
+    target_context: &str,
 ) -> Result<(Secret, String, KeyRecord), AppError> {
-    let record: KeyRecord = keys_ks
-        .get(keys::store_key(key_id))
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
+    // Scope first, through the keys surface's own door: it resolves a name the
+    // caller gave a key in its own namespace (VTI-B084), so a key `keys/create`
+    // returned is reachable here by that name; it answers a key out of the
+    // caller's reach as it answers a missing one; and it holds the key to the
+    // caller's own `allowed_keys` filter, live from the ACL row, as signing
+    // does — naming a key as a DID's verification method is controlling it.
+    // Only the on-host offline CLI principal runs without an ACL keyspace (it
+    // has no row to narrow it). Anyone else arriving without one is a wiring
+    // mistake that would silently drop the `allowed_keys` filter, so it is
+    // refused rather than trusted — checked here, in release builds too.
+    let record = match acl_ks {
+        Some(acl_ks) => {
+            crate::operations::keys::require_key_nameable(keys_ks, acl_ks, auth, key_id).await?
+        }
+        None if auth.is_local_cli_principal() => {
+            crate::operations::keys::load_record_in_caller_scope(keys_ks, auth, key_id).await?
+        }
+        None => {
+            tracing::error!(
+                security_alert = true,
+                actor = %auth.did,
+                key_id,
+                "a caller-named key reached did:webvh create without an ACL keyspace; \
+                 refusing, since the caller's allowed_keys filter could not be read"
+            );
+            return Err(AppError::Internal(
+                "a named key cannot be checked against the caller's allowed keys here; \
+                 refusing"
+                    .into(),
+            ));
+        }
+    };
+    let key_id = record.key_id.as_str();
 
     // Validate key type
     if record.key_type != expected_type {
@@ -759,14 +859,36 @@ async fn load_key_as_secret(
         )));
     }
 
-    // Validate context access
-    if let Some(ref ctx) = record.context_id {
-        auth.require_context(ctx)?;
-    } else if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only super admin can use keys without a context".into(),
-        ));
-    }
+    // The new DID's records live in `target_context` and carry this key's
+    // derivation path, so the key must be that context's own: a key from
+    // another context the caller also reaches would otherwise be planted under
+    // `target_context`'s holders, and every later release or export there would
+    // hand out the other context's key (VTI-KEY-030, VTI-KEY-032; custody
+    // rule 9). After the scope check, so a refusal says nothing about a key the
+    // caller could not reach.
+    let custody_contexts = crate::operations::key_custody::list_custody_contexts(
+        contexts_ks,
+        audit,
+        &auth.did,
+        "did-webvh",
+    )
+    .await?;
+    crate::operations::key_custody::require_key_of_context(
+        &custody_contexts,
+        &record,
+        target_context,
+        audit,
+        &auth.did,
+        "did-webvh",
+    )
+    .await?;
+
+    // A key bound to a role of an identity serves that identity alone
+    // (CONVENTIONS §2.1 item 3; VTI-KEY-113): it never becomes the update
+    // authority or a method of a new one. After the scope check, so a caller
+    // learns this only of a key it could already reach.
+    crate::operations::key_custody::require_unbound(keys_ks, audit, &auth.did, key_id, "did-webvh")
+        .await?;
 
     // Load private key material
     let private_key_multibase = match record.origin {
@@ -793,17 +915,9 @@ async fn load_key_as_secret(
             )));
         }
         KeyOrigin::Imported => {
-            let seed = load_seed_bytes(keys_ks, seed_store, None)
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?;
-            let mut secret_bytes = imported::load_secret(
-                imported_ks,
-                keys_ks,
-                &seed,
-                key_id,
-                &record.key_type.to_string(),
-            )
-            .await?;
+            let mut secret_bytes = engine
+                .imported_secret(imported_ks, keys_ks, key_id, &record.key_type.to_string())
+                .await?;
             let priv_mb = encode_private_multibase(&record.key_type, &secret_bytes);
             secret_bytes.zeroize();
             priv_mb
@@ -815,7 +929,7 @@ async fn load_key_as_secret(
             let key = crate::operations::key_custody::derive_record_key(
                 contexts_ks,
                 keys_ks,
-                seed_store,
+                engine,
                 audit,
                 &auth.did,
                 &record,
@@ -909,6 +1023,51 @@ pub(crate) fn hide_unreachable(
     }
 }
 
+/// The most pre-rotation keys one `did:webvh` log entry may commit to.
+///
+/// Every key counted here is derived (BIP-32 + Ed25519), hashed and, in an
+/// executing update or create, persisted before anything else can refuse the
+/// request — and a plan derives them too, before any approval. A caller-chosen
+/// count therefore needs a ceiling, enforced where a request enters (create,
+/// update, setup's TOML) rather than trusted to the derivation below. 32 is the
+/// figure setup already enforced and the bound `delete` sweeps.
+pub const MAX_PRE_ROTATION_COUNT: u32 = 32;
+
+/// Refuse a caller-supplied pre-rotation count above
+/// [`MAX_PRE_ROTATION_COUNT`]. The message names the field in its wire
+/// spelling, since that is what the caller sent.
+pub(crate) fn check_pre_rotation_count(count: u32) -> Result<(), String> {
+    if count > MAX_PRE_ROTATION_COUNT {
+        Err(format!(
+            "preRotationCount {count} exceeds the maximum of {MAX_PRE_ROTATION_COUNT}"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// The longest `ttl` a request may give a DID document, in seconds: 30 days.
+///
+/// A key removed from the document stays readable, and its removal or switch
+/// waits, for as long as somebody may still rely on an old copy
+/// (`vta_key_roles::rotate::horizon_secs`). Without a ceiling one request could
+/// hold a replaced key for 136 years. A longer `ttl` already published is
+/// honoured. An update can shorten it on a single-key identity; on one with key
+/// roles no update changes it yet (`key_roles_update`, VTI-KEY-180).
+pub const MAX_DOCUMENT_TTL_SECS: u32 = 30 * 86_400;
+
+/// Refuse a caller-supplied `ttl` above [`MAX_DOCUMENT_TTL_SECS`].
+pub(crate) fn check_document_ttl(ttl: u32) -> Result<(), String> {
+    if ttl > MAX_DOCUMENT_TTL_SECS {
+        Err(format!(
+            "ttl {ttl} exceeds the maximum of {MAX_DOCUMENT_TTL_SECS} seconds (30 days): a \
+             replaced key is kept until the last cached copy of the document has expired"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) async fn ensure_may_mint(
     acl_ks: Option<&KeyspaceHandle>,
     auth: &AuthClaims,
@@ -941,6 +1100,57 @@ pub(crate) async fn ensure_may_mint(
     }
 }
 
+/// Refuse, audited, a single-key create whose document declares key roles.
+///
+/// The single-key create path mints one signing key (and a key-agreement
+/// key), in operational custody, with no role bindings, no preview and no
+/// step-up. A document it publishes that declares `keyRoles`, or a key
+/// assurance level above 1, would hand verifiers a claim this VTA's custody
+/// does not back (VTI-KEY-195, VTI-KEY-197), and would leave an identity that
+/// neither write path can change. A key-role identity is created by
+/// `vta/dids/create` (#3238 review). Fails closed: an unreadable
+/// `keyAssurance` is refused too. `source` names where the document came
+/// from: `didDocument`, `template` or `didLog`.
+async fn refuse_key_role_document(
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    context_id: &str,
+    document: &serde_json::Value,
+    source: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    if vta_key_roles::is_single_key_identity(document) {
+        return Ok(());
+    }
+    let did = document.get("id").and_then(serde_json::Value::as_str);
+    tracing::warn!(
+        security_alert = true,
+        did = did.unwrap_or("-"),
+        caller = %auth.did,
+        context = context_id,
+        source,
+        channel,
+        "refused a single-key create whose document declares key roles"
+    );
+    vta_audit::record_with_detail_best_effort(
+        audit,
+        "did.create",
+        &auth.did,
+        did,
+        "denied",
+        Some(channel),
+        Some(context_id),
+        Some(&format!(
+            "code=keyRoleIdentity path=single-key source={source}"
+        )),
+    )
+    .await;
+    Err(AppError::Validation(format!(
+        "the {source} declares `keyRoles` or a key assurance level above 1; this single-key \
+         create cannot make a key-role identity — create it with vta/dids/create"
+    )))
+}
+
 pub async fn create_did_webvh(
     deps: &CreateDidWebvhDeps<'_>,
     auth: &AuthClaims,
@@ -957,7 +1167,7 @@ pub async fn create_did_webvh(
         webvh_ks,
         did_templates_ks,
         audit,
-        seed_store,
+        key_engine,
         config,
         did_resolver,
         didcomm_bridge,
@@ -980,9 +1190,59 @@ pub async fn create_did_webvh(
     // added to.
     let tsp_requested = params.add_tsp_service == Some(true);
 
+    // A bound on caller-chosen work, checked before anything derives a key.
+    check_pre_rotation_count(params.pre_rotation_count).map_err(AppError::Validation)?;
+
     // `KeyMint` decides *whether*; the context check below still bounds *where*.
     ensure_may_mint(acl_ks, auth).await?;
     auth.require_context(&params.context_id)?;
+
+    // Minting is not naming: setting (or replacing) the context's primary DID
+    // is an administrator's act (VTI-CTX-028), and `setPrimary` is true unless
+    // sent false, so without this every `key-mint` holder repointed the primary
+    // DID of each context it reaches. Checked before anything is minted.
+    //
+    // VTI-CTX-043: a service entry holding `context-did-create` may instead
+    // name, on a context in its reach with no primary DID, the identity this
+    // create mints from that context's own keys. Decided here, before
+    // anything is minted; the DID is set below only while the context still
+    // has none (`set_primary_if_unset`).
+    // No ACL store (an internal create) means no entry to hold the capability.
+    let did_create_entry = if let Some(acl_ks) = acl_ks
+        && params.set_primary
+        && auth.require_admin().is_err()
+    {
+        let mints_every_key = params.signing_key_id.is_none()
+            && params.ka_key_id.is_none()
+            && params.did_document.is_none()
+            && params.did_log.is_none()
+            && params.template.is_none()
+            && params.pre_derived.is_none()
+            && !params.is_vta_identity;
+        crate::operations::dids::primary::context_did_create_entry(
+            acl_ks,
+            contexts_ks,
+            auth,
+            audit,
+            &params.context_id,
+            "did:webvh",
+            mints_every_key,
+            channel,
+        )
+        .await?
+    } else {
+        None
+    };
+    if params.set_primary && did_create_entry.is_none() {
+        crate::operations::dids::primary::require_primary_authority(
+            auth,
+            audit,
+            &params.context_id,
+            "did:webvh",
+            channel,
+        )
+        .await?;
+    }
 
     // No create repoints the context that holds this VTA's own identity: that
     // is a re-identification (new keys installed, peers told), which setup
@@ -1016,6 +1276,12 @@ pub async fn create_did_webvh(
         ));
     }
 
+    // A caller-supplied document is checked before anything is minted for it.
+    if let Some(doc) = &params.did_document {
+        refuse_key_role_document(audit, auth, &params.context_id, doc, "didDocument", channel)
+            .await?;
+    }
+
     // Validate ka_key_id requires signing_key_id
     if params.ka_key_id.is_some() && params.signing_key_id.is_none() {
         return Err(AppError::Validation(
@@ -1044,7 +1310,7 @@ pub async fn create_did_webvh(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("context not found: {}", params.context_id)))?;
 
-    let now = Utc::now();
+    let now = crate::clock::now();
 
     // ── Final mode: client-provided pre-signed log entry ────────────
     if let Some(ref did_log) = params.did_log {
@@ -1071,6 +1337,17 @@ pub async fn create_did_webvh(
         let final_did_document = log_entry.get_did_document().map_err(|e| {
             AppError::Validation(format!("failed to extract DID document from log: {e}"))
         })?;
+        // A pre-signed log is imported as it is: there is no import of a
+        // foreign key-role log, so one that declares key roles is refused.
+        refuse_key_role_document(
+            audit,
+            auth,
+            &params.context_id,
+            &final_did_document,
+            "didLog",
+            channel,
+        )
+        .await?;
         let final_did = final_did_document["id"]
             .as_str()
             .ok_or_else(|| AppError::Validation("DID document missing 'id' field".into()))?
@@ -1114,6 +1391,10 @@ pub async fn create_did_webvh(
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, did_log).await?;
+        // Setup importing this VTA's own identity: nobody else can own it.
+        if !params.is_vta_identity {
+            holder_record::record_imported(webvh_ks, &final_did).await?;
+        }
         record_scid_identity(webvh_ks, &final_did, applied).await?;
         refresh_resolver_doc_from_log(did_resolver, &final_did, did_log, channel).await;
 
@@ -1177,6 +1458,33 @@ pub async fn create_did_webvh(
         ),
         None => None,
     };
+    // A template stored before upload refused it may still declare key roles
+    // in its document; refused before its keys are minted. The rendered
+    // document is checked again below, once it is final.
+    if let Some(record) = &template_record {
+        if record.template.is_key_role() {
+            return Err(AppError::Validation(format!(
+                "template '{}' is a key-role template; create its identity with vta/dids/create",
+                record.template.name
+            )));
+        }
+        refuse_key_role_document(
+            audit,
+            auth,
+            &params.context_id,
+            &record.template.document,
+            "template",
+            channel,
+        )
+        .await?;
+        // The DID, its keys and the VTA's own values are the VTA's to fill in:
+        // the document must publish the keys minted below, which this VTA
+        // holds. Refused before any key is minted.
+        crate::operations::did_templates::refuse_reserved_caller_vars(
+            &record.template,
+            params.template_vars.keys().map(String::as_str),
+        )?;
+    }
 
     // A template that says `defaults.portable: false` is binding, not a hint:
     // a profile that requires a non-portable DID (the Swiss Profile Anchor
@@ -1208,20 +1516,20 @@ pub async fn create_did_webvh(
         .map(|r| r.template.key_slots())
         .unwrap_or_default();
     let slot_plan = plan_key_slots(&key_slots)?;
-
     // Extra slots are minted from the VTA's own seed. When the caller brings its
     // own keys — `signing_key_id` or `pre_derived` — there is nothing to mint
     // them from and nothing that may invent one on the caller's behalf, so the
     // combination is refused by name. Without this the render fails anyway (the
     // slot's placeholder goes unresolved) but says only that a token was left
     // over, which does not point at the template/caller mismatch that caused it.
-    if !slot_plan.additional_signing.is_empty()
+    if (!slot_plan.additional_signing.is_empty() || slot_plan.ml_kem_slot.is_some())
         && (user_specified_keys || params.pre_derived.is_some())
     {
         let slots: Vec<&str> = slot_plan
             .additional_signing
             .iter()
             .map(|(s, _)| s.as_str())
+            .chain(slot_plan.ml_kem_slot.as_deref())
             .collect();
         return Err(AppError::Validation(format!(
             "template declares key slot(s) {slots:?} beyond the signing/key-agreement pair, but \
@@ -1231,6 +1539,11 @@ pub async fn create_did_webvh(
         )));
     }
 
+    // The seed generation of a caller-named key-agreement key, which its
+    // `{did}#key-1` record carries (not the signing key's): a record names
+    // the generation its own key was derived under.
+    let mut named_ka_seed_id: Option<Option<u32>> = None;
+    let mut ml_kem_key: Option<keys::DerivedSlotKey> = None;
     // Load or derive entity keys
     let (derived, active_seed_id) = if let Some(mut pre) = params.pre_derived.take() {
         // ── Caller-derived keys ─────────────────────────────────────
@@ -1256,11 +1569,13 @@ pub async fn create_did_webvh(
             keys_ks,
             imported_ks,
             contexts_ks,
-            seed_store,
+            key_engine,
             audit,
             signing_key_id,
             KeyType::Ed25519,
             auth,
+            acl_ks,
+            &params.context_id,
         )
         .await?;
 
@@ -1276,13 +1591,16 @@ pub async fn create_did_webvh(
                     keys_ks,
                     imported_ks,
                     contexts_ks,
-                    seed_store,
+                    key_engine,
                     audit,
                     ka_key_id,
                     KeyType::X25519,
                     auth,
+                    acl_ks,
+                    &params.context_id,
                 )
                 .await?;
+                named_ka_seed_id = Some(ka_record.seed_id);
                 (
                     ka_secret,
                     ka_pub,
@@ -1333,39 +1651,46 @@ pub async fn create_did_webvh(
         (derived, signing_record.seed_id)
     } else {
         // ── VTA-derived keys ────────────────────────────────────────
-        let active_seed_id = get_active_seed_id(keys_ks)
-            .await
-            .map_err(|e| AppError::Internal(format!("{e}")))?;
-        let seed = load_seed_bytes(keys_ks, seed_store, Some(active_seed_id))
-            .await
-            .map_err(|e| AppError::Internal(format!("{e}")))?;
-
-        let mut derived = keys::derive_entity_keys_with_preference(
-            &seed,
-            &ctx.base_path,
-            &format!("{label} signing key"),
-            &format!("{label} key-agreement key"),
-            keys_ks,
-            &log_entry_capable_signing(&slot_plan.signing)?,
-        )
-        .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
+        let active_seed_id = key_engine.active_seed_id(keys_ks).await?;
+        let mut derived = key_engine
+            .entity_keys_with_preference(
+                keys_ks,
+                active_seed_id,
+                &ctx.base_path,
+                &format!("{label} signing key"),
+                &format!("{label} key-agreement key"),
+                &log_entry_capable_signing(&slot_plan.signing)?,
+            )
+            .await?;
 
         // Slots beyond the pair — a post-quantum signing key alongside the
         // classical one, which is what lets the holder issue a credential
         // carrying a proof from each.
         for (slot, preference) in &slot_plan.additional_signing {
-            let key = keys::derive_additional_signing_key(
-                &seed,
-                &ctx.base_path,
-                slot,
-                &format!("{label} {slot} key"),
-                keys_ks,
-                preference,
-            )
-            .await
-            .map_err(|e| AppError::Internal(format!("{e}")))?;
+            let key = key_engine
+                .additional_signing_key(
+                    keys_ks,
+                    active_seed_id,
+                    &ctx.base_path,
+                    slot,
+                    &format!("{label} {slot} key"),
+                    preference,
+                )
+                .await?;
             derived.additional_signing.push(key);
+        }
+        if let Some(slot) = &slot_plan.ml_kem_slot {
+            ml_kem_key = Some(
+                key_engine
+                    .ml_kem_1024_slot_key(
+                        keys_ks,
+                        active_seed_id,
+                        &ctx.base_path,
+                        slot,
+                        &format!("{label} {slot} key"),
+                    )
+                    .await?,
+            );
         }
 
         // Convert signing key ID to did:key format (required by didwebvh-rs)
@@ -1385,25 +1710,21 @@ pub async fn create_did_webvh(
     // rev needed later. Only applies to the VTA's own identity; every
     // other webvh DID (integrations, mediators) doesn't need it.
     let sealed_transfer = if params.is_vta_identity && !user_specified_keys {
-        let seed_for_st = if let Some(sid) = active_seed_id {
-            load_seed_bytes(keys_ks, seed_store, Some(sid))
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?
-        } else {
+        let Some(sid) = active_seed_id else {
             return Err(AppError::Internal(
                 "is_vta_identity set but no active seed — VTA identity requires seed-derived keys"
                     .into(),
             ));
         };
         Some(
-            keys::derive_sealed_transfer_key(
-                &seed_for_st,
-                &ctx.base_path,
-                &format!("{label} sealed-transfer producer-assertion key"),
-                keys_ks,
-            )
-            .await
-            .map_err(|e| AppError::Internal(format!("{e}")))?,
+            key_engine
+                .sealed_transfer_key(
+                    keys_ks,
+                    sid,
+                    &ctx.base_path,
+                    &format!("{label} sealed-transfer producer-assertion key"),
+                )
+                .await?,
         )
     } else {
         None
@@ -1477,7 +1798,13 @@ pub async fn create_did_webvh(
     // `{DID}` is passed through as a sentinel — `didwebvh-rs` substitutes
     // it with the computed DID after SCID generation.
     if let (Some(template_name), Some(record)) = (params.template.as_ref(), template_record) {
+        // The caller's variables first, so every value the VTA supplies below
+        // is the one rendered. A caller naming one of them was refused above
+        // (`refuse_reserved_caller_vars`); this order is the second guard.
         let mut vars = vta_sdk::did_templates::TemplateVars::new();
+        for (k, v) in &params.template_vars {
+            vars.insert(k.clone(), v.clone());
+        }
         vars.insert_string("DID", "{DID}");
         vars.insert_string("SIGNING_KEY_MB", derived.signing_pub.clone());
         // A JWK form is offered where the key has one; ML-DSA keys have none,
@@ -1521,9 +1848,13 @@ pub async fn create_did_webvh(
         if let Some(ref did) = ctx.did {
             vars.insert_string("CONTEXT_DID", did.clone());
         }
-        vars.insert_string("NOW", Utc::now().to_rfc3339());
-        for (k, v) in &params.template_vars {
-            vars.insert(k.clone(), v.clone());
+        vars.insert_string("NOW", vta_sdk::tt_time::now_rfc3339_offset());
+        // The ML-KEM-1024 key-agreement key this VTA minted.
+        if let Some(key) = &ml_kem_key {
+            vars.insert_string(
+                vta_sdk::did_templates::DidTemplate::slot_var(&key.slot),
+                key.public_multibase.clone(),
+            );
         }
 
         let mut rendered = record.template.render(&vars).map_err(|e| {
@@ -1573,6 +1904,21 @@ pub async fn create_did_webvh(
         ),
     };
 
+    // The document is final here, whichever branch built it.
+    refuse_key_role_document(
+        audit,
+        auth,
+        &params.context_id,
+        &did_document,
+        if params.template.is_some() {
+            "template"
+        } else {
+            "didDocument"
+        },
+        channel,
+    )
+    .await?;
+
     // Validate DIDComm services require a KA key
     if !has_ka && (params.add_mediator_service || document_has_didcomm_service(&did_document)) {
         return Err(AppError::Validation(
@@ -1581,30 +1927,20 @@ pub async fn create_did_webvh(
     }
 
     // Derive pre-rotation keys (requires seed)
-    let seed_for_pre_rotation = if params.pre_rotation_count > 0 {
+    let (next_key_hashes, pre_rotation_keys) = if params.pre_rotation_count > 0 {
         let sid = match active_seed_id {
             Some(id) => id,
-            None => get_active_seed_id(keys_ks)
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?,
+            None => key_engine.active_seed_id(keys_ks).await?,
         };
-        Some(
-            load_seed_bytes(keys_ks, seed_store, Some(sid))
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?,
-        )
-    } else {
-        None
-    };
-    let (next_key_hashes, pre_rotation_keys) = if let Some(ref seed) = seed_for_pre_rotation {
-        derive_pre_rotation_keys(
-            seed,
-            &ctx.base_path,
-            label,
-            keys_ks,
-            params.pre_rotation_count,
-        )
-        .await?
+        key_engine
+            .pre_rotation_keys(
+                keys_ks,
+                sid,
+                &ctx.base_path,
+                label,
+                params.pre_rotation_count,
+            )
+            .await?
     } else {
         (vec![], vec![])
     };
@@ -1660,9 +1996,12 @@ pub async fn create_did_webvh(
     // differently — `room` and `room-host` number from `#key-1` — stored records
     // under names its own document does not carry. See `document::minted_vm_ids`
     // for what that costs.
+    // The ML-KEM-1024 slot is found the same way, by public key; slot names
+    // are unique, so it shares the map.
     let additional_pubs: Vec<(String, String)> = derived
         .additional_signing
         .iter()
+        .chain(&ml_kem_key)
         .map(|k| (k.slot.clone(), k.public_multibase.clone()))
         .collect();
     let mut vm_ids = document::minted_vm_ids(
@@ -1712,6 +2051,7 @@ pub async fn create_did_webvh(
                 &vm_ids.signing,
                 Some(&params.context_id),
                 active_seed_id,
+                vta_sdk::keys::KeyPurpose::DidVerificationMethod,
             )
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -1723,7 +2063,7 @@ pub async fn create_did_webvh(
         // shape at authoring time, so reaching it here means the rendered
         // document and the template disagree, and storing the key under a
         // guessed id would hide that. Fail instead.
-        for key in &derived.additional_signing {
+        for key in derived.additional_signing.iter().chain(&ml_kem_key) {
             let vm_id = vm_ids.additional_signing.get(&key.slot).ok_or_else(|| {
                 AppError::Internal(format!(
                     "key slot '{}' was minted but the published document for '{final_did}' has \
@@ -1771,6 +2111,7 @@ pub async fn create_did_webvh(
             &derived.signing_label,
             Some(&params.context_id),
             active_seed_id,
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
         )
         .await
         .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -1784,7 +2125,8 @@ pub async fn create_did_webvh(
                 &derived.ka_pub,
                 &derived.ka_label,
                 Some(&params.context_id),
-                active_seed_id,
+                named_ka_seed_id.unwrap_or(active_seed_id),
+                vta_sdk::keys::KeyPurpose::DidVerificationMethod,
             )
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -1803,6 +2145,7 @@ pub async fn create_did_webvh(
             &pk.label,
             Some(&params.context_id),
             Some(pre_rotation_seed_id),
+            vta_sdk::keys::KeyPurpose::DidUpdate,
         )
         .await
         .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -1823,7 +2166,7 @@ pub async fn create_did_webvh(
 
     let signing_hash = Secret::base58_hash_string(&derived.signing_pub)
         .map_err(|e| AppError::Internal(format!("hash genesis signing pubkey: {e}")))?;
-    let now_ts = Utc::now();
+    let now_ts = crate::clock::now();
     let signing_handle = webvh_keys::WebvhKeyHandle {
         scid: scid.clone(),
         version_id: genesis_version_id.clone(),
@@ -1866,7 +2209,20 @@ pub async fn create_did_webvh(
     let identity = presented_identity(&final_did, applied);
 
     // Optionally set as primary DID
-    if params.set_primary {
+    if let Some(entry_id) = did_create_entry.as_deref() {
+        crate::operations::dids::primary::set_primary_if_unset(
+            contexts_ks,
+            audit,
+            auth,
+            entry_id,
+            &params.context_id,
+            &identity.context_did(),
+            now,
+            channel,
+        )
+        .await?;
+        ctx.did = Some(identity.context_did());
+    } else if params.set_primary {
         ctx.did = Some(identity.context_did());
         ctx.updated_at = now;
         crate::contexts::store_context(contexts_ks, &ctx)
@@ -2087,9 +2443,10 @@ async fn record_scid_identity(
 #[non_exhaustive]
 pub struct DeleteDidOptions<'a> {
     /// Delete the local record even though its hosting server is no longer
-    /// registered, leaving the published log on that host. Refused for a DID
-    /// whose server *is* registered (the host copy can be deleted there) and
-    /// for a serverless DID (there is no host copy).
+    /// registered, or another party owns the DID's key changes (VTI-KEY-226),
+    /// leaving the published log on that host. Refused for any other DID whose
+    /// server *is* registered (the host copy can be deleted there) and for a
+    /// serverless DID (there is no host copy).
     pub local_only: bool,
     /// Contexts going away in the same operation as this DID.
     ///
@@ -2117,7 +2474,7 @@ pub struct DeleteDidOptions<'a> {
 
 impl<'a> DeleteDidOptions<'a> {
     /// Opt in to deleting only the local record of a DID whose hosting server
-    /// is no longer registered. See [`DeleteDidOptions::local_only`].
+    /// is no longer registered, or whose log another party owns. See [`DeleteDidOptions::local_only`].
     #[must_use]
     pub fn local_only() -> Self {
         Self {
@@ -2166,8 +2523,9 @@ pub enum HostCopy {
 /// Remove `did`'s published log from its hosting server, and say what
 /// happened rather than failing.
 ///
-/// Every way the host copy can fail to go — the server no longer registered
-/// here, no VTA DID to authenticate as, the host refusing or not answering —
+/// Every way the host copy can fail to go — another party owning it (then the
+/// host is not contacted: the log is not this VTA's to end), the server no
+/// longer registered here, no VTA DID to authenticate as, the host refusing or not answering —
 /// is [`HostCopy::Unconfirmed`], because the caller decides what an orphan
 /// means; an `Err` is reserved for this VTA's own store failing. A host that
 /// answers `notFound` or `alreadyDeleted` has, for this purpose, removed it:
@@ -2189,6 +2547,9 @@ pub async fn remove_host_copy(
         server: Some(record.server_id.clone()),
         reason,
     };
+    if let Some(owner) = other_owner(deps.webvh_ks, &record.did).await? {
+        return Ok(unconfirmed(left_with_owner(&owner)));
+    }
     let Some(server) = webvh_store::get_server(deps.webvh_ks, &record.server_id).await? else {
         return Ok(unconfirmed(format!(
             "hosting server `{}` is no longer registered here, so the log could not be \
@@ -2324,7 +2685,16 @@ pub async fn delete_did_webvh_with(
     // failure on the result body.)
     let mut daemon_cleanup_error: Option<String> = None;
     // Already removed (or knowingly left) by the caller, who reports it.
+    let owner = other_owner(deps.webvh_ks, &record.did).await?;
     let server = if record.server_id == SERVERLESS_SERVER_ID || options.host_copy_settled {
+        None
+    } else if let Some(owner) = owner {
+        // Only ever reached with `local_only`: the pre-flight check refuses
+        // every other deletion of it. Never the host's copy, whatever the
+        // options say.
+        let msg = format!("deleted locally only: {}", left_with_owner(&owner));
+        tracing::warn!(did = %did, server_id = %record.server_id, "{msg}");
+        daemon_cleanup_error = Some(msg);
         None
     } else {
         match webvh_store::get_server(deps.webvh_ks, &record.server_id).await? {
@@ -2385,13 +2755,8 @@ pub async fn delete_did_webvh_with(
         }
     }
 
-    // Remove local DID record and log
-    webvh_store::delete_did(deps.webvh_ks, did).await?;
-    if let Some(identity) = webvh_store::get_scid_identity(deps.webvh_ks, did).await? {
-        webvh_store::delete_scid_identity(deps.webvh_ks, &identity.scid_did).await?;
-    }
-
-    // Clean up associated key records (best-effort).
+    // Clean up associated key records — before the DID record, and failing
+    // closed.
     //
     // Over every `#key-N` the record says this DID ever allocated, not the two
     // create used to assume: a template names its methods where it likes, and a
@@ -2399,12 +2764,18 @@ pub async fn delete_did_webvh_with(
     // of a room, a room host, and every rotated DID behind — orphaned material
     // for an identifier that no longer resolves. No early break, because the
     // ids a rotation leaves behind are not contiguous with the live ones.
+    //
+    // Each deleted record leaves a tombstone (`key_custody::delete_key_record`:
+    // its derivation path, or an imported or internal key's material), so the
+    // identity's keys are never derived or imported again (VTI-KEY-125). A
+    // record that kept changing while it was deleted (`Conflict`) fails the
+    // deletion here, while the DID record still stands: the next attempt
+    // finds the DID and finishes, where deleting the DID first would have left
+    // an active key of an identity no request can name again (#3253 review).
     let key_bound = record.next_fragment_id.clamp(2, 1024);
     for i in 0..key_bound {
-        let _ = deps
-            .keys_ks
-            .remove(keys::store_key(&format!("{did}#key-{i}")))
-            .await;
+        crate::operations::key_custody::delete_key_record(deps.keys_ks, &format!("{did}#key-{i}"))
+            .await?;
     }
     // Clean up pre-rotation key records (M4: bound to the record's
     // declared count so a DID created with a high pre_rotation_count
@@ -2416,7 +2787,27 @@ pub async fn delete_did_webvh_with(
         if deps.keys_ks.get_raw(store_key.clone()).await?.is_none() {
             break;
         }
-        let _ = deps.keys_ks.remove(store_key).await;
+        crate::operations::key_custody::delete_key_record(deps.keys_ks, &key_id).await?;
+    }
+    // ML-KEM-1024 key-agreement keys `vta/webvh/dids/update/1.4` minted
+    // (`#mlkem1024-N`, the first N unused when minted). No early break: the
+    // document may have kept a later N while an earlier one was removed.
+    for i in 0..32 {
+        let key_id = format!("{did}#mlkem1024-{i}");
+        if deps
+            .keys_ks
+            .get_raw(keys::store_key(&key_id))
+            .await?
+            .is_some()
+        {
+            crate::operations::key_custody::delete_key_record(deps.keys_ks, &key_id).await?;
+        }
+    }
+
+    // Remove local DID record and log
+    webvh_store::delete_did(deps.webvh_ks, did).await?;
+    if let Some(identity) = webvh_store::get_scid_identity(deps.webvh_ks, did).await? {
+        webvh_store::delete_scid_identity(deps.webvh_ks, &identity.scid_did).await?;
     }
 
     // ---- Cascade the authorization that named it --------------------------
@@ -2427,7 +2818,27 @@ pub async fn delete_did_webvh_with(
     // issued and go the same way.
     let mut sessions_revoked = 0;
     for name in &names {
-        vti_common::acl::delete_acl_entry(cascade.acl_ks, name).await?;
+        // A removal, and so a departure (VTI-ACL-074): what the entry wrote is
+        // suspended with it, never left standing on it (VTI-ACL-075).
+        let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
+        while let Some((_, bytes)) =
+            vti_common::acl::get_acl_entry_with_bytes(cascade.acl_ks, name).await?
+        {
+            if crate::operations::acl::remove_entry_departing(
+                cascade.acl_ks,
+                name,
+                bytes,
+                None,
+                "system:did-delete",
+            )
+            .await?
+            {
+                break;
+            }
+            if !retry.another() {
+                return Err(retry.exhausted(name));
+            }
+        }
         sessions_revoked += revoke_sessions_for_did(cascade.sessions_ks, name).await?;
     }
 
@@ -2462,10 +2873,20 @@ pub struct DidDeletionPlan {
     /// proceed is deciding about *these*, and a number cannot be checked
     /// against what they expected.
     pub credentials_to_revoke: Vec<String>,
+    /// Storage keys of issued-credential rows this build cannot decode.
+    ///
+    /// Any of them may have been issued to this DID, and the deletion cannot
+    /// revoke what it cannot read. Named so the operator can inspect them
+    /// before proceeding, rather than finding out from a log line afterwards
+    /// (VTI-B077).
+    pub unreadable_credential_rows: Vec<String>,
     /// How many live sessions would be ended.
     pub sessions_to_revoke: usize,
     /// Whether an ACL entry names this DID, and would go with it.
     pub has_acl_entry: bool,
+    /// The other party that owns the DID's key changes, if one does
+    /// (VTI-KEY-226). Its published log is then never deleted from here.
+    pub other_owner: Option<Owner>,
 }
 
 impl DidDeletionPlan {
@@ -2474,7 +2895,10 @@ impl DidDeletionPlan {
     /// nothing else touches does not need a ceremony.
     #[must_use]
     pub fn touches_anything_else(&self) -> bool {
-        !self.credentials_to_revoke.is_empty() || self.sessions_to_revoke > 0 || self.has_acl_entry
+        !self.credentials_to_revoke.is_empty()
+            || !self.unreadable_credential_rows.is_empty()
+            || self.sessions_to_revoke > 0
+            || self.has_acl_entry
     }
 }
 
@@ -2498,12 +2922,14 @@ pub async fn plan_did_deletion_with(
     options: DeleteDidOptions<'_>,
 ) -> Result<DidDeletionPlan, AppError> {
     let blockers = delete_blockers(deps, auth, did, vta_did, options).await?;
+    let other_owner = other_owner(deps.webvh_ks, did).await?;
 
     // Without the cascade keyspaces there is nothing further to report — and
     // the deletion itself will refuse for the same reason.
     let Some(cascade) = deps.delete_cascade.as_ref() else {
         return Ok(DidDeletionPlan {
             blockers,
+            other_owner,
             ..Default::default()
         });
     };
@@ -2519,12 +2945,32 @@ pub async fn plan_did_deletion_with(
             .await?
             .is_some();
     }
+    let unreadable_credential_rows =
+        unreadable_credential_rows(cascade.issued_credentials_ks).await?;
     Ok(DidDeletionPlan {
         blockers,
         credentials_to_revoke,
+        unreadable_credential_rows,
         sessions_to_revoke,
         has_acl_entry,
+        other_owner,
     })
+}
+
+/// Storage keys of the issued-credential rows that do not decode. Whose they
+/// are cannot be read, so the plan names them all (VTI-B077).
+async fn unreadable_credential_rows(
+    issued_credentials_ks: &KeyspaceHandle,
+) -> Result<Vec<String>, AppError> {
+    use crate::operations::credentials::IssuedCredentialRecord;
+
+    Ok(issued_credentials_ks
+        .prefix_iter_raw(b"cred:".to_vec())
+        .await?
+        .into_iter()
+        .filter(|(_, raw)| serde_json::from_slice::<IssuedCredentialRecord>(raw).is_err())
+        .map(|(key, _)| String::from_utf8_lossy(&key).into_owned())
+        .collect())
 }
 
 /// Every name a log is known by here: its did:webvh DID, and the did:scid DID
@@ -2568,17 +3014,33 @@ async fn delete_blockers(
             || webvh_store::get_server(deps.webvh_ks, &record.server_id)
                 .await?
                 .is_some();
-        match (registered, options.local_only) {
-            (false, false) => blockers.push(unregistered_server_refusal(did, &record.server_id)),
-            (false, true) | (true, false) => {}
-            // `local_only` exists for the unregistered case alone. Honoured
+        let owner = if serverless {
+            None
+        } else {
+            other_owner(deps.webvh_ks, &record.did).await?
+        };
+        match (&owner, registered, options.local_only) {
+            // Its published log is another party's to end, whether or not the
+            // host would still take this VTA's word for it.
+            (Some(owner), _, false) => blockers.push(format!(
+                "its key changes, and so its published log, belong to {owner} (VTI-KEY-226): \
+                 deleting it here would take the DID away from its owner. To forget only the \
+                 record here, leaving the published log, use \
+                 `vta did-mgmt dids delete {did} --local-only` (offline, VTA stopped)"
+            )),
+            (Some(_), _, true) => {}
+            (None, false, false) => {
+                blockers.push(unregistered_server_refusal(did, &record.server_id))
+            }
+            (None, false, true) | (None, true, false) => {}
+            // `local_only` exists for those two cases alone. Honoured
             // anywhere else it would orphan a host copy that can be deleted,
             // so it is refused rather than quietly ignored.
-            (true, true) if serverless => blockers.push(format!(
+            (None, true, true) if serverless => blockers.push(format!(
                 "--local-only was given, but {did} is serverless: there is no host copy to \
                  leave behind. Delete it without --local-only"
             )),
-            (true, true) => blockers.push(format!(
+            (None, true, true) => blockers.push(format!(
                 "--local-only was given, but hosting server `{}` is still registered, so the \
                  published log can be deleted there. Delete {did} without --local-only",
                 record.server_id
@@ -2621,7 +3083,13 @@ async fn delete_blockers(
 }
 
 /// The `server_id` a DID record stores when no hosting server publishes it.
-const SERVERLESS_SERVER_ID: &str = "serverless";
+pub(crate) const SERVERLESS_SERVER_ID: &str = "serverless";
+
+/// What is said of the published log of a DID `owner` owns, when the DID is
+/// deleted here.
+fn left_with_owner(owner: &Owner) -> String {
+    format!("the published log belongs to {owner} (VTI-KEY-226) and was left in place")
+}
 
 /// The refusal for a DID whose hosting server is no longer registered, naming
 /// the commands that get the operator unstuck.
@@ -2703,6 +3171,7 @@ async fn revoke_credentials_for_did(
         // it for the operator to look at.
         let Ok(mut record) = serde_json::from_slice::<IssuedCredentialRecord>(&raw) else {
             tracing::warn!(
+                row = %String::from_utf8_lossy(&key),
                 "unparseable issued-credential record skipped during DID deletion; \
                  it may name the deleted DID and will not have been revoked"
             );
@@ -2711,7 +3180,7 @@ async fn revoke_credentials_for_did(
         if record.holder != did || record.revoked_at.is_some() {
             continue;
         }
-        record.revoked_at = Some(chrono::Utc::now().to_rfc3339());
+        record.revoked_at = Some(vta_sdk::tt_time::now_rfc3339_offset());
         record.revocation_reason = Some("holder DID deleted".to_string());
         let bytes = serde_json::to_vec(&record)
             .map_err(|e| AppError::Internal(format!("re-encode credential record: {e}")))?;
@@ -2738,10 +3207,6 @@ async fn revoke_sessions_for_did(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-// `derive_pre_rotation_keys` moved to `vta_keys::derivation` (a pure BIP-32 key
-// operation reused by TEE first-boot DID autogen); imported below.
-pub(crate) use crate::keys::derivation::derive_pre_rotation_keys;
 
 /// The keyspaces `delete_did_webvh_with` reaches, and what it does in each — the cascade's own
 /// statement, beside the code that does it.
@@ -2825,10 +3290,11 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).expect("keyspace");
 
-        let now = Utc::now();
+        let now = crate::clock::now();
         let did = "did:webvh:QmTest:example.com:abc";
         webvh_store::store_did(
             &webvh_ks,
@@ -2907,7 +3373,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::ACL).expect("acl keyspace");
         (dir, ks)
     }
@@ -3093,7 +3560,8 @@ mod delete_cascade_tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store
             .keyspace(crate::keyspaces::ISSUED_CREDENTIALS)
             .expect("issued_credentials ks");
@@ -3155,6 +3623,33 @@ mod delete_cascade_tests {
             .await
             .unwrap();
         assert_eq!(revoked, planned.len());
+    }
+
+    /// VTI-B077: a row that cannot be decoded is named by the plan, not
+    /// silently left out of it, and its presence makes the plan prompt.
+    #[tokio::test]
+    async fn the_plan_names_issued_credential_rows_it_cannot_read() {
+        let (ks, _dir) = credential_ks();
+        seed(&ks, "a", "did:key:zGone", None).await;
+        ks.insert_raw(b"cred:corrupt".to_vec(), b"not json".to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            unreadable_credential_rows(&ks).await.unwrap(),
+            vec!["cred:corrupt".to_string()]
+        );
+        assert_eq!(
+            credentials_issued_to(&ks, "did:key:zGone").await.unwrap(),
+            vec!["a".to_string()]
+        );
+        assert!(
+            DidDeletionPlan {
+                unreadable_credential_rows: vec!["cred:corrupt".into()],
+                ..Default::default()
+            }
+            .touches_anything_else()
+        );
     }
 
     /// A DID nothing else touches needs no ceremony — the prompt is for
@@ -3413,6 +3908,413 @@ mod key_slot_plan_tests {
         assert!(
             msg.contains("ed25519") && msg.contains("additional signing slot"),
             "the refusal must say why and what to do instead: {msg}"
+        );
+    }
+}
+
+/// Reserved template variables cannot be supplied by the caller: a DID made
+/// from a template publishes the keys this VTA minted and holds, under the DID
+/// it computed, whatever the request's `template_vars` say.
+#[cfg(test)]
+mod reserved_template_vars_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+    use serde_json::{Value, json};
+    use vta_sdk::did_templates::{DidTemplate, DidTemplateRecord, Scope};
+
+    use super::*;
+    use crate::didcomm_bridge::DIDCommBridge;
+    use crate::keys::seed_store::PlaintextSeedStore;
+    use crate::test_support::{TestStore, open_test_store, test_app_config};
+
+    const CTX: &str = "reserved";
+    const TEMPLATE: &str = "three-slot";
+    /// A key nobody here holds.
+    const FOREIGN_MB: &str = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+    struct Fx {
+        ts: TestStore,
+        engine: crate::keys::engine::KeyEngine,
+        resolver: DIDCacheClient,
+        bridge: Arc<DIDCommBridge>,
+    }
+
+    impl Fx {
+        async fn new() -> Self {
+            let ts = open_test_store().await;
+            let seed_store = PlaintextSeedStore::new(&ts.data_dir);
+            crate::keys::seed_store::SeedStore::set(&seed_store, &[0x5Au8; 64])
+                .await
+                .unwrap();
+            crate::keys::seeds::save_seed_record(
+                &ts.keys_ks,
+                &crate::keys::seeds::SeedRecord {
+                    id: 0,
+                    seed_hex: None,
+                    seed_enc: None,
+                    created_at: crate::clock::now(),
+                    retired_at: None,
+                },
+            )
+            .await
+            .unwrap();
+            crate::keys::seeds::set_active_seed_id(&ts.keys_ks, 0)
+                .await
+                .unwrap();
+            crate::contexts::create_context(&ts.contexts_ks, CTX, "reserved vars")
+                .await
+                .unwrap();
+            // Signing, key agreement and a third (post-quantum) signing slot.
+            let template = DidTemplate::from_json(json!({
+                "schemaVersion": 2,
+                "name": TEMPLATE,
+                "kind": "vtc-host",
+                "requiredVars": [],
+                "optionalVars": { "LABEL": "node" },
+                "keys": {
+                    "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+                    "ka": { "purpose": "keyAgreement", "algorithms": ["x25519"] },
+                    "pq-signing": { "purpose": "signing", "algorithms": ["mldsa44"] }
+                },
+                "document": {
+                    "id": "{DID}",
+                    "verificationMethod": [
+                        { "id": "{DID}#key-0", "type": "Multikey", "controller": "{DID}",
+                          "publicKeyMultibase": "{SIGNING_KEY_MB}" },
+                        { "id": "{DID}#key-1", "type": "Multikey", "controller": "{DID}",
+                          "publicKeyMultibase": "{KA_KEY_MB}" },
+                        { "id": "{DID}#key-2", "type": "Multikey", "controller": "{DID}",
+                          "publicKeyMultibase": "{PQ_SIGNING_KEY_MB}" }
+                    ],
+                    "authentication": ["{DID}#key-0"],
+                    "assertionMethod": ["{DID}#key-0", "{DID}#key-2"],
+                    "keyAgreement": ["{DID}#key-1"]
+                }
+            }))
+            .expect("template");
+            crate::did_templates::store_global_template(
+                &ts.did_templates_ks,
+                &DidTemplateRecord {
+                    template,
+                    scope: Scope::Global,
+                    created_at: 0,
+                    updated_at: 0,
+                    created_by: "did:key:z6MkTest".into(),
+                },
+            )
+            .await
+            .unwrap();
+            let engine = crate::keys::engine::KeyEngine::new(Arc::new(seed_store));
+            let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .unwrap();
+            Self {
+                ts,
+                engine,
+                resolver,
+                bridge: Arc::new(DIDCommBridge::placeholder()),
+            }
+        }
+
+        async fn create(
+            &self,
+            template_vars: HashMap<String, Value>,
+        ) -> Result<CreateDidWebvhResultBody, AppError> {
+            self.create_from(TEMPLATE, template_vars).await
+        }
+
+        async fn create_from(
+            &self,
+            template: &str,
+            template_vars: HashMap<String, Value>,
+        ) -> Result<CreateDidWebvhResultBody, AppError> {
+            let config = test_app_config(self.ts.data_dir.clone());
+            let deps = CreateDidWebvhDeps {
+                keys_ks: &self.ts.keys_ks,
+                imported_ks: &self.ts.imported_ks,
+                contexts_ks: &self.ts.contexts_ks,
+                webvh_ks: &self.ts.webvh_ks,
+                did_templates_ks: &self.ts.did_templates_ks,
+                audit: &self.ts.audit,
+                key_engine: &self.engine,
+                config: &config,
+                did_resolver: &self.resolver,
+                didcomm_bridge: &self.bridge,
+                acl_ks: None,
+                #[cfg(feature = "tsp")]
+                tsp: None,
+            };
+            create_did_webvh(
+                &deps,
+                &crate::test_support::admin_claims_for_context(CTX),
+                CreateDidWebvhParams {
+                    context_id: CTX.into(),
+                    server_id: None,
+                    url: Some("https://node.example.com".into()),
+                    path_mode: Default::default(),
+                    domain: None,
+                    label: Some("node".into()),
+                    portable: true,
+                    add_mediator_service: false,
+                    add_tsp_service: Some(false),
+                    additional_services: None,
+                    pre_rotation_count: 0,
+                    did_document: None,
+                    did_log: None,
+                    set_primary: false,
+                    pre_derived: None,
+                    signing_key_id: None,
+                    ka_key_id: None,
+                    template: Some(template.into()),
+                    template_context: None,
+                    template_vars,
+                    is_vta_identity: false,
+                    did_method: None,
+                    scid_also_known_as: Some(false),
+                },
+                "test",
+            )
+            .await
+        }
+
+        /// Every public key this VTA holds a record for.
+        async fn held_keys(&self) -> Vec<String> {
+            self.ts
+                .keys_ks
+                .prefix_iter_raw("key:")
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|(_, v)| serde_json::from_slice::<KeyRecord>(v).ok())
+                .map(|r| r.public_key)
+                .collect()
+        }
+    }
+
+    fn vars(pairs: &[(&str, Value)]) -> HashMap<String, Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
+    }
+
+    /// Each VTA-supplied name is refused, by name, before anything is minted
+    /// or recorded.
+    #[tokio::test]
+    async fn a_caller_value_for_a_reserved_variable_is_refused() {
+        let fx = Fx::new().await;
+        for name in [
+            "SIGNING_KEY_MB",
+            "KA_KEY_MB",
+            "PQ_SIGNING_KEY_MB",
+            "SIGNING_KEY_JWK",
+            "PQ_SIGNING_KEY_JWK",
+            "DID",
+            "VTA_DID",
+            "VTA_URL",
+            "CONTEXT_ID",
+            "CONTEXT_DID",
+            "NOW",
+        ] {
+            let err = fx
+                .create(vars(&[(name, json!(FOREIGN_MB)), ("LABEL", json!("x"))]))
+                .await
+                .expect_err("a reserved variable from the caller is refused");
+            assert!(
+                matches!(&err, AppError::Validation(m) if m.contains(name)),
+                "{name}: {err}"
+            );
+        }
+        assert!(
+            webvh_store::list_dids(&fx.ts.webvh_ks)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a refused request records no DID"
+        );
+        assert!(
+            fx.held_keys().await.is_empty(),
+            "a refused request mints no key"
+        );
+    }
+
+    /// The built-ins that once took `WITNESSES` and dropped it refuse it: no
+    /// DID is created without the witnesses its caller asked for.
+    #[tokio::test]
+    async fn a_template_witnesses_value_is_refused_and_creates_no_did() {
+        let fx = Fx::new().await;
+        for name in ["room", "vtc-group", "vtc-event"] {
+            let err = fx
+                .create_from(
+                    name,
+                    vars(&[
+                        ("WEBVH_SERVER", json!("host-1")),
+                        ("MEDIATOR_DID", json!("did:example:mediator")),
+                        ("WITNESSES", json!(["did:key:z6MkWitness"])),
+                    ]),
+                )
+                .await
+                .expect_err("WITNESSES is refused");
+            assert!(
+                matches!(&err, AppError::Validation(m) if m.contains("aren't supported yet")),
+                "{name}: {err}"
+            );
+        }
+        assert!(
+            webvh_store::list_dids(&fx.ts.webvh_ks)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a refused request records no DID"
+        );
+    }
+
+    /// A community minted from the built-in `vtc-host` publishes its X25519
+    /// key as its one key-agreement key — no sealing key and no X-Wing key:
+    /// the VTA seals its storage credentials v3 to a key the community names
+    /// in each `external/credentials/issue/0.5` request — and a DIDComm or TSP
+    /// peer finds it. This runs the real resolver and negotiation on the
+    /// minted document.
+    #[tokio::test]
+    async fn a_vtc_host_community_publishes_only_its_x25519_key_agreement_key() {
+        use affinidi_crypto::jose::key_agreement::Curve;
+        use affinidi_did_common::key_negotiation::{DEFAULT_CURVE_PREFERENCE, negotiate_authcrypt};
+
+        let fx = Fx::new().await;
+        let created = fx
+            .create_from(
+                "vtc-host",
+                vars(&[("URL", json!("https://vtc.example.com"))]),
+            )
+            .await
+            .expect("create");
+        let did = created.did.clone();
+        let doc = created.did_document.expect("document");
+
+        let ka: Vec<&str> = doc["keyAgreement"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        let method = |id: &str| {
+            doc["verificationMethod"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|vm| vm["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(ka.len(), 1, "{doc}");
+        assert_eq!(method(ka[0])["type"], "Multikey", "X25519");
+        assert_eq!(
+            doc["verificationMethod"].as_array().unwrap().len(),
+            3,
+            "{doc}"
+        );
+
+        let x25519_mb = method(ka[0])["publicKeyMultibase"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let document: affinidi_did_common::Document =
+            serde_json::from_value(doc.clone()).expect("a DID document");
+
+        // DIDComm: negotiation lands on the X25519 key.
+        let found =
+            negotiate_authcrypt(&[Curve::X25519], &document, &ka, &DEFAULT_CURVE_PREFERENCE)
+                .expect("an X25519 recipient key");
+        assert_eq!(found.recipient_kid, ka[0]);
+
+        // TSP: the resolver reads the X25519 key as the encryption key.
+        let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        client.add_did_document(&did, document).await;
+        let vid = affinidi_tsp::DidVidResolver::new(client)
+            .resolve_did(&did)
+            .await
+            .expect("TSP resolves the community");
+        // A multikey: the varint of `x25519-pub` (0xec 0x01), then the key.
+        let (_, multikey) = multibase::decode(&x25519_mb).unwrap();
+        assert_eq!(&multikey[..2], &[0xec, 0x01]);
+        assert_eq!(vid.encryption_key.as_slice(), &multikey[2..]);
+    }
+
+    /// The same request without the reserved names succeeds, and every key the
+    /// document publishes is one this VTA holds.
+    #[tokio::test]
+    async fn the_published_document_carries_the_keys_the_vta_minted() {
+        let fx = Fx::new().await;
+        let created = fx
+            .create(vars(&[("LABEL", json!("x"))]))
+            .await
+            .expect("create");
+        let doc = created.did_document.expect("document");
+        let held = fx.held_keys().await;
+        let published: Vec<&str> = doc["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|vm| vm["publicKeyMultibase"].as_str().unwrap())
+            .collect();
+        assert_eq!(published.len(), 3, "{doc}");
+        for key in published {
+            assert_ne!(key, FOREIGN_MB);
+            assert!(
+                held.iter().any(|h| h == key),
+                "{key} is not a key this VTA holds"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reserved_set_is_the_ambient_names_and_the_slot_placeholders() {
+        let tpl = DidTemplate::from_json(json!({
+            "schemaVersion": 2,
+            "name": "t",
+            "kind": "vtc-host",
+            "requiredVars": ["URL"],
+            "keys": {
+                "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+                "pq-signing": { "purpose": "signing", "algorithms": ["mldsa44"] }
+            },
+            "document": {
+                "id": "{DID}",
+                "verificationMethod": [
+                    { "id": "{DID}#a", "publicKeyMultibase": "{SIGNING_KEY_MB}" },
+                    { "id": "{DID}#b", "publicKeyMultibase": "{PQ_SIGNING_KEY_MB}" }
+                ],
+                "service": [{ "id": "#s", "type": "X", "serviceEndpoint": "{URL}" }]
+            }
+        }))
+        .unwrap();
+        let reserved = crate::operations::did_templates::reserved_caller_vars(
+            &tpl,
+            [
+                "URL",
+                "OTHER",
+                "PQ_SIGNING_KEY_MB",
+                "PQ_SIGNING_KEY_JWK",
+                "KA_KEY_JWK",
+                "NOW",
+            ],
+        );
+        assert_eq!(
+            reserved,
+            [
+                "KA_KEY_JWK",
+                "NOW",
+                "PQ_SIGNING_KEY_JWK",
+                "PQ_SIGNING_KEY_MB"
+            ]
+        );
+        assert!(
+            crate::operations::did_templates::refuse_reserved_caller_vars(&tpl, ["URL"]).is_ok()
         );
     }
 }

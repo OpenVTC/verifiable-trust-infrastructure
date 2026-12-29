@@ -11,14 +11,16 @@ use affinidi_sd_jwt::verifier::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use vta_sdk::jws::{JwsKey, sd_jwt_issuer_method};
 use vta_sdk::x509_issuer::X509TrustAnchors;
 use vti_common::auth::PurposeVmResolver;
 use vti_common::error::AppError;
 
-use crate::credentials::vm_resolver::{DidVmResolver, check_issuer_binding};
+use crate::credentials::vm_resolver::DidVmResolver;
+#[cfg(feature = "bbs")]
+use crate::credentials::vm_resolver::check_issuer_binding;
 
 // ── Verifier side: verify a presented vp_token (Phase 3, task 3.4) ──
 //
@@ -98,7 +100,7 @@ pub struct VerifiedPresentation {
     /// When the credential stops being valid, where it says (`exp`, or
     /// `validUntil` / `expirationDate`). A top-level property, read before
     /// [`Self::claims`] narrows to the subject.
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<SystemTime>,
 }
 
 /// Every `type` of a DI / bbs credential.
@@ -115,7 +117,7 @@ fn credential_types(vc: &Value) -> Vec<String> {
 }
 
 /// A DI / bbs credential's stated end, either spelling.
-fn w3c_valid_until(vc: &Value) -> Option<DateTime<Utc>> {
+fn w3c_valid_until(vc: &Value) -> Option<SystemTime> {
     crate::credentials::ingress::validity_window(vc, "credential")
         .ok()
         .and_then(|w| w.valid_until)
@@ -272,7 +274,7 @@ pub async fn verify_presentation(
     expected_aud: &str,
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<VerifiedPresentation, AppError> {
     verify_presentation_with_anchors(
         vp_token,
@@ -294,7 +296,7 @@ pub async fn verify_presentation_with_anchors(
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
     anchors: &X509TrustAnchors,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<VerifiedPresentation, AppError> {
     let compact = vp_token.as_str().ok_or_else(|| {
         AppError::Validation("vp_token must be a compact SD-JWT-VC string".into())
@@ -326,7 +328,7 @@ pub async fn verify_presentation_with_anchors(
                 &issuer_header,
                 &issuer_did,
                 anchors,
-                now.timestamp(),
+                affinidi_time::unix_seconds(now),
             )
             .map_err(|e| AppError::Validation(format!("issuer certificate: {e}")))?;
             issuer_authority_key_ids = issuer
@@ -351,7 +353,7 @@ pub async fn verify_presentation_with_anchors(
     let options = VerificationOptions::with_key_binding(KeyBindingCheck::new(
         expected_aud,
         expected_nonce,
-        KbFreshness::new(now.timestamp(), KB_JWT_MAX_AGE_SECS),
+        KbFreshness::new(affinidi_time::unix_seconds(now), KB_JWT_MAX_AGE_SECS),
         &holder_key_verifier,
     ));
     let result = verify_sd_jwt(&sd, &issuer_verifier, &hasher, &options)
@@ -376,7 +378,9 @@ pub async fn verify_presentation_with_anchors(
         .claims
         .get("exp")
         .and_then(Value::as_i64)
-        .and_then(|t| DateTime::<Utc>::from_timestamp(t, 0));
+        .and_then(affinidi_time::from_unix_seconds)
+        // Kept inside what RFC 3339 writes, so the facts it feeds serialize.
+        .map(|t| t.clamp(std::time::UNIX_EPOCH, vti_rooms::clock::latest()));
     Ok(VerifiedPresentation {
         issuer_did,
         holder_did,
@@ -463,7 +467,7 @@ pub async fn verify_vp_token(
     expected_aud: &str,
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<VerifiedPresentationSet, AppError> {
     verify_vp_token_with_anchors(
         vp_token,
@@ -484,7 +488,7 @@ pub async fn verify_vp_token_with_anchors(
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
     anchors: &X509TrustAnchors,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<VerifiedPresentationSet, AppError> {
     // Flatten the vp_token into the individual presentation values to verify.
     let entries = flatten_vp_token(vp_token)?;
@@ -492,28 +496,15 @@ pub async fn verify_vp_token_with_anchors(
     let mut presentations = Vec::with_capacity(entries.len());
     let mut holder: Option<String> = None;
     for entry in entries {
-        // A JSON **object** is a W3C Data-Integrity VP (eddsa-jcs-2022 holder
-        // proof, may carry several VCs) **or** a bbs-2023 derived-proof VC; a
-        // **string** is one SD-JWT-VC presentation.
-        let verified: Vec<VerifiedPresentation> = if entry.is_object() {
-            if is_bbs_2023_presentation(entry) {
-                verify_bbs_dispatch(entry, expected_aud, expected_nonce, did_resolver, now).await?
-            } else {
-                verify_di_vp(entry, expected_aud, expected_nonce, did_resolver, now).await?
-            }
-        } else {
-            vec![
-                verify_presentation_with_anchors(
-                    entry,
-                    expected_aud,
-                    expected_nonce,
-                    did_resolver,
-                    anchors,
-                    now,
-                )
-                .await?,
-            ]
-        };
+        let verified = verify_presentation_entry(
+            entry,
+            expected_aud,
+            expected_nonce,
+            did_resolver,
+            anchors,
+            now,
+        )
+        .await?;
         for v in verified {
             match &holder {
                 None => holder = Some(v.holder_did.clone()),
@@ -537,6 +528,44 @@ pub async fn verify_vp_token_with_anchors(
         holder,
         presentations,
     })
+}
+
+/// Verify **one** presentation — a single entry of a DCQL `vp_token`, never the
+/// map itself — against `expected_aud` + `expected_nonce`.
+///
+/// A JSON **object** is a W3C Data Integrity VP (`eddsa-jcs-2022` holder proof,
+/// may carry several VCs) **or** a `bbs-2023` derived-proof VC; a **string** is
+/// one SD-JWT-VC presentation. Use this where the DCQL map has already been
+/// parsed (an OpenID4VP `direct_post.jwt` response): handing one presentation to
+/// [`verify_vp_token_with_anchors`] would read a bare Data Integrity VP as a map
+/// of presentations and verify its fields.
+pub async fn verify_presentation_entry(
+    entry: &Value,
+    expected_aud: &str,
+    expected_nonce: &str,
+    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    anchors: &X509TrustAnchors,
+    now: SystemTime,
+) -> Result<Vec<VerifiedPresentation>, AppError> {
+    if entry.is_object() {
+        if is_bbs_2023_presentation(entry) {
+            verify_bbs_dispatch(entry, expected_aud, expected_nonce, did_resolver, now).await
+        } else {
+            verify_di_vp(entry, expected_aud, expected_nonce, did_resolver, now).await
+        }
+    } else {
+        Ok(vec![
+            verify_presentation_with_anchors(
+                entry,
+                expected_aud,
+                expected_nonce,
+                did_resolver,
+                anchors,
+                now,
+            )
+            .await?,
+        ])
+    }
 }
 
 /// The verifier's nonce and audience, bound into a Data Integrity VP
@@ -631,20 +660,30 @@ pub(crate) fn check_di_binding(
 /// Checks, in order: the holder `eddsa-jcs-2022` proof over the VP (minus its
 /// proof), with `proofPurpose` `authentication`; the nonce + audience bind
 /// `expected_nonce` + `expected_aud` ([`check_di_binding`]); then, for each `verifiableCredential`, the
-/// issuer's `eddsa-jcs-2022` proof (verification method **bound to the VC
-/// `issuer`**) and W3C temporal validity (`validFrom` / `validUntil`). Issuer
-/// and holder keys resolve through `did_resolver` (`did:key` locally).
+/// issuer's proof set (every proof's verification method **bound to the VC
+/// `issuer`**, and a proof under each algorithm the issuer publishes for
+/// attestation, VTI-KEY-222) and W3C temporal validity (`validFrom` /
+/// `validUntil`). Issuer and holder keys resolve through `did_resolver`
+/// (`did:key` locally).
 async fn verify_di_vp(
     vp: &Value,
     expected_aud: &str,
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<VerifiedPresentation>, AppError> {
-    use affinidi_data_integrity::DataIntegrityProof;
-
     let resolver = DidVmResolver::new(did_resolver.cloned());
+    verify_di_vp_with(vp, expected_aud, expected_nonce, &resolver, now).await
+}
 
+/// [`verify_di_vp`] over a resolver the caller supplies.
+pub(super) async fn verify_di_vp_with(
+    vp: &Value,
+    expected_aud: &str,
+    expected_nonce: &str,
+    resolver: &dyn vti_common::auth::PurposeVmResolver,
+    now: SystemTime,
+) -> Result<Vec<VerifiedPresentation>, AppError> {
     // 1. Holder proof over the VP (minus its proof).
     let proof_val = vp
         .get("proof")
@@ -678,7 +717,7 @@ async fn verify_di_vp(
         let r = crate::credentials::proof_set::verify_one(
             proof,
             &vp_unsigned,
-            &resolver,
+            resolver,
             vti_common::auth::ProofPurpose::Authentication,
         )
         .await;
@@ -715,27 +754,15 @@ async fn verify_di_vp(
             })
             .ok_or_else(|| AppError::Validation("DI VC has no `issuer`".into()))?;
 
-        let vc_proof_val = vc
-            .get("proof")
-            .ok_or_else(|| AppError::Validation("DI VC has no issuer `proof`".into()))?;
-        let vc_proof: DataIntegrityProof =
-            serde_json::from_value(vc_proof_val.clone()).map_err(|e| {
-                AppError::Validation(format!("DI VC proof is not a Data-Integrity proof: {e}"))
-            })?;
-        // Bind the signing key to the VC issuer.
-        check_issuer_binding(&vc_proof.verification_method, &issuer_did)?;
-        let mut vc_unsigned = vc.clone();
-        if let Some(obj) = vc_unsigned.as_object_mut() {
-            obj.remove("proof");
+        if vc.get("proof").is_none() {
+            return Err(AppError::Validation("DI VC has no issuer `proof`".into()));
         }
-        crate::credentials::proof_set::verify_one(
-            &vc_proof,
-            &vc_unsigned,
-            &resolver,
-            vti_common::auth::ProofPurpose::AssertionMethod,
-        )
-        .await
-        .map_err(|e| AppError::Validation(format!("DI VC issuer proof did not verify: {e}")))?;
+        // The issuer's proof set, read as every other VTC credential verifier
+        // reads it: each proof bound to the VC issuer, every evaluated proof
+        // valid, and none stripped from a hybrid issuer's set (VTI-KEY-222).
+        crate::credentials::proof_set::verify_issued(vc, &issuer_did, resolver)
+            .await
+            .map_err(|e| AppError::Validation(format!("DI VC issuer proof did not verify: {e}")))?;
 
         check_w3c_temporal(vc, now)?;
         // Also the VC 1.1 names, and a credential stating both refused.
@@ -789,7 +816,7 @@ async fn verify_bbs_dispatch(
     expected_aud: &str,
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<VerifiedPresentation>, AppError> {
     #[cfg(feature = "bbs")]
     {
@@ -889,7 +916,7 @@ async fn verify_bbs_presentation(
     expected_aud: &str,
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<VerifiedPresentation, AppError> {
     use affinidi_bbs::PublicKey;
     use affinidi_data_integrity::bbs_2023_transform;

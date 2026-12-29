@@ -36,9 +36,14 @@ use crate::error::AppError;
 use crate::server::AppState;
 
 use super::helpers::{
-    app_error_to_reject, parse_payload, reject_declared, reject_with, success_response,
+    app_error_to_reject, parse_payload, reject_declared, reject_with, reject_with_code,
+    success_response,
 };
+use super::room_group::declared;
+use affinidi_tdk::messaging::ATM;
 use trust_tasks_rs::RejectReason;
+use vti_specs::vault::proxy_login::v0_2::error_codes as proxy_login_codes;
+use vti_specs::vault::release::v0_2::error_codes as release_codes;
 
 /// Archival-lifecycle view selector on `vault/list`. Omitted → `Active`
 /// (archived and soft-deleted entries are hidden from the normal listing).
@@ -199,14 +204,65 @@ enum SealedEnvelope {
     },
 }
 
-/// Envelope variants this VTA can actually unseal, surfaced in the
-/// `envelope_unsupported` reject so a consumer knows its options. With the
-/// `tsp` feature on, `tsp-message` joins `didcomm-authcrypt`; off, only the
-/// latter is supported (byte-identical to pre-TSP behaviour).
-#[cfg(feature = "tsp")]
-const SUPPORTED_ENVELOPES: &[&str] = &["didcomm-authcrypt", "tsp-message"];
-#[cfg(not(feature = "tsp"))]
-const SUPPORTED_ENVELOPES: &[&str] = &["didcomm-authcrypt"];
+/// Envelope variants this VTA can unseal now, as `vault/upsert:envelopeUnsupported`
+/// tells the caller. DIDComm needs the unpacker `init_auth` builds, which a VTA
+/// that is not set up lacks; TSP needs a live mediator session.
+fn supported_envelopes(state: &AppState) -> Vec<&'static str> {
+    let mut supported = Vec::new();
+    if state.atm.is_some() {
+        supported.push("didcomm-authcrypt");
+    }
+    #[cfg(feature = "tsp")]
+    if state.tsp_transport().is_some() {
+        supported.push("tsp-message");
+    }
+    supported
+}
+
+/// Refuse a sealed secret in an envelope this VTA does not unseal.
+fn envelope_unsupported(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    received: &SealedEnvelope,
+) -> TrustTaskOutcome {
+    let supported = supported_envelopes(state);
+    let received = received.kind_name();
+    let accepts = if supported.is_empty() {
+        "no sealed envelope: its messaging is not set up".to_string()
+    } else {
+        supported.join(", ")
+    };
+    reject_with_code(
+        doc,
+        declared(vti_specs::vault::upsert::v0_4::error_codes::ENVELOPE_UNSUPPORTED),
+        format!("received {received}; this VTA accepts {accepts}"),
+        Some(serde_json::json!({
+            "receivedEnvelope": received,
+            "supportedEnvelopes": supported,
+        })),
+    )
+}
+
+/// What seals a released secret or a session to the caller: the packer
+/// `init_auth` builds and this VTA's own DID. A VTA whose messaging is not set
+/// up has neither, so it can emit no envelope, and is refused as that with
+/// `code`, the task's `envelopeUnsupported`.
+async fn secret_sealer<'a>(
+    state: &'a AppState,
+    doc: &TrustTask<Value>,
+    code: trust_tasks_rs::DeclaredErrorCode,
+) -> Result<(&'a ATM, String), TrustTaskOutcome> {
+    let vta_did = state.config.read().await.vta_did.clone();
+    match (state.atm.as_ref(), vta_did) {
+        (Some(atm), Some(vta_did)) => Ok((atm, vta_did)),
+        _ => Err(reject_with_code(
+            doc,
+            declared(code),
+            "this VTA cannot seal a secret to you: its messaging is not set up",
+            Some(serde_json::json!({ "supportedEnvelopes": [] })),
+        )),
+    }
+}
 
 impl SealedEnvelope {
     fn kind_name(&self) -> &'static str {
@@ -942,7 +998,7 @@ pub(super) async fn handle_upsert(
     //   - sealed_secret supplied → unseal it.
     //   - no sealed_secret, existing entry → reuse existing secret.
     //   - no sealed_secret, create → secret_required.
-    let secret: VaultSecret = match (&req.sealed_secret, existing.as_ref()) {
+    let mut secret: VaultSecret = match (&req.sealed_secret, existing.as_ref()) {
         // The `'unseal` label is only `break`-targeted by the cfg-gated TSP arm
         // below; with the `tsp` feature off it is unused (the didcomm path falls
         // through to the block's tail value), so silence the lint there.
@@ -956,7 +1012,7 @@ pub(super) async fn handle_upsert(
             // success it `break`s the resolved secret out of the `'unseal`
             // block; on failure it `return`s a reject. With the feature off,
             // `TspMessage` falls through to `other =>` and is rejected as
-            // `envelope_unsupported`, exactly as before.
+            // `envelopeUnsupported`.
             #[cfg(feature = "tsp")]
             if let SealedEnvelope::TspMessage { message } = env {
                 // Unsealing looks like it should need no route — the
@@ -967,15 +1023,12 @@ pub(super) async fn handle_upsert(
                 // cannot unseal either. See `TspTransport`.
                 let transport = match state.tsp_transport() {
                     Some(t) => t,
-                    None => {
-                        return reject_with(
-                            &doc,
-                            RejectReason::InternalError {
-                                reason: "TSP not configured — VTA cannot unpack TSP envelopes"
-                                    .into(),
-                            },
-                        );
+                    // With a mediator configured the session is down for now;
+                    // without one this VTA takes no TSP.
+                    None if state.config.read().await.messaging.is_some() => {
+                        return reject_with(&doc, RejectReason::Unavailable { retry_after: None });
                     }
+                    None => return envelope_unsupported(state, &doc, env),
                 };
                 use crate::operations::vault::upsert::UnsealError;
                 match crate::operations::vault::upsert::unseal_tsp_secret(
@@ -1033,33 +1086,11 @@ pub(super) async fn handle_upsert(
             }
             let jwe = match env {
                 SealedEnvelope::DidcommAuthcrypt { jwe } => jwe,
-                other => {
-                    return reject_with(
-                        &doc,
-                        RejectReason::TaskFailed {
-                            reason: format!(
-                                "vault/upsert:envelopeUnsupported — received {kind}; this maintainer accepts only didcomm-authcrypt in M2A",
-                                kind = other.kind_name()
-                            ),
-                            details: Some(serde_json::json!({
-                                "receivedEnvelope": other.kind_name(),
-                                "supportedEnvelopes": SUPPORTED_ENVELOPES,
-                            })),
-                        },
-                    );
-                }
+                other => return envelope_unsupported(state, &doc, other),
             };
             let atm = match state.atm.as_ref() {
                 Some(atm) => atm,
-                None => {
-                    return reject_with(
-                        &doc,
-                        RejectReason::InternalError {
-                            reason: "ATM not configured — server cannot unpack DIDComm envelopes"
-                                .into(),
-                        },
-                    );
-                }
+                None => return envelope_unsupported(state, &doc, env),
             };
             use crate::operations::vault::upsert::UnsealError;
             match crate::operations::vault::upsert::unseal_secret(atm, &auth.did, jwe).await {
@@ -1125,6 +1156,35 @@ pub(super) async fn handle_upsert(
         }
     };
 
+    // A free-standing `signingKeyId` names a key in the writer's own namespace
+    // (`keys/_shared/0.2` CONVENTIONS §6.3, VTI-B084). The entry is signed
+    // later with no caller to resolve it for, so it keeps the key as stored.
+    if let VaultSecret::DidSelfIssued { signing_key_id, .. }
+    | VaultSecret::DidcommPeer { signing_key_id, .. } = &mut secret
+        && !vta_keys::owner::is_did_url(signing_key_id)
+    {
+        let vta_did = super::key_names::vta_did(state).await;
+        let resolved = async {
+            let handle =
+                vta_keys::owner::handle_of(&state.keys_ks, &auth.did, vta_did.as_deref()).await?;
+            vta_keys::owner::resolve(&state.keys_ks, handle.as_deref(), signing_key_id).await
+        }
+        .await;
+        match resolved {
+            Ok(storage) => {
+                if state
+                    .keys_ks
+                    .get_raw(crate::keys::store_key(&storage))
+                    .await
+                    .is_ok_and(|r| r.is_some())
+                {
+                    *signing_key_id = storage;
+                }
+            }
+            Err(e) => return app_error_to_reject(&doc, e),
+        }
+    }
+
     // Key custody rule 7, at write time: a DID-anchored entry's `signingKeyId`
     // must be a key in this entry's context subtree. The signing path checks it
     // again at use (which also covers entries written before this check); this
@@ -1187,7 +1247,7 @@ pub(super) async fn handle_upsert(
 
     // Build the resulting VaultEntry. Some fields come from `existing`
     // (immutable / sticky), some from the request, some are computed.
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     let is_create = existing.is_none();
     let secret_rotated_password =
         req.sealed_secret.is_some() && matches!(req.secret_kind, SecretKind::Password);
@@ -1341,8 +1401,8 @@ pub(super) async fn handle_delete(
         return r;
     }
 
-    let now = chrono::Utc::now();
-    let now_str = now.to_rfc3339();
+    let now = crate::clock::now();
+    let now_str = crate::clock::rfc3339_offset(now);
 
     // Forced hard delete (== purge): irreversible, zeroises the secret.
     if req.force {
@@ -1361,7 +1421,10 @@ pub(super) async fn handle_delete(
 
     // Recoverable soft delete (tombstone with a real grace window).
     let grace_days = state.config.read().await.vault.grace_days;
-    let grace_until = (now + chrono::Duration::days(grace_days as i64)).to_rfc3339();
+    let grace_until = crate::clock::rfc3339_offset(crate::clock::add(
+        now,
+        crate::clock::days(grace_days.into()),
+    ));
     if let Err(e) = existing
         .entry
         .soft_delete(&now_str, &grace_until, Some(&auth.did))
@@ -1454,7 +1517,7 @@ async fn handle_lifecycle_transition(
     {
         return r;
     }
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     if let Err(e) = transition(&mut existing.entry, &now, Some(&auth.did)) {
         return lifecycle_reject(&doc, verb, &req.id, e);
     }
@@ -1520,11 +1583,10 @@ pub(super) async fn handle_purge(
 /// 5. Cap TTL at 60 s (the maintainer-policy ceiling; client
 ///    `ttlSecondsHint` is honoured up to that cap).
 /// 6. Build a DIDComm `Message` carrying the `VaultSecret` JSON as
-///    body. Pack via `atm.pack_encrypted(msg, recipient=auth.did,
-///    signer=vta_did, key_holder=vta_did)` — ATM resolves the
-///    consumer's X25519 keyAgreement from their DID document
-///    (cached on `state.did_resolver`) and signs with the VTA's
-///    pre-loaded secrets resolver.
+///    body. Authcrypt it from the VTA to `auth.did`
+///    (`vti_common::didcomm_pack::pack_authcrypt`, never signed first) —
+///    ATM resolves the consumer's X25519 keyAgreement from their DID
+///    document (cached on `state.did_resolver`).
 /// 7. Update the stored entry's `last_used_at` (NOT a version bump
 ///    — that's reserved for user-visible mutations; `last_used_at`
 ///    is server-managed metadata).
@@ -1565,6 +1627,14 @@ pub(super) async fn handle_release(
     if let Err(r) = enforce_context_scope(auth, Some(&stored.entry.context_id), &doc) {
         return r;
     }
+
+    // Before the daily quota below, so a release this VTA cannot answer does not
+    // use one up.
+    let (atm, vta_did) = match secret_sealer(state, &doc, release_codes::ENVELOPE_UNSUPPORTED).await
+    {
+        Ok(sealer) => sealer,
+        Err(r) => return r,
+    };
 
     // Context policy is a resource-bound guardrail: release (secret export) is
     // gated by the entry's context regardless of the actor — even the
@@ -1607,32 +1677,6 @@ pub(super) async fn handle_release(
 
     // Step-up gate (P0.13): honour an operator-configured `vault/release`
     // Step-up (vault/release floor) is enforced centrally by the PDP gate.
-
-    // ATM + vta_did readiness — checked here so the error is clearly
-    // "infrastructure not configured" rather than a packing failure mid-flow.
-    let atm = match state.atm.as_ref() {
-        Some(atm) => atm,
-        None => {
-            return reject_with(
-                &doc,
-                RejectReason::InternalError {
-                    reason: "ATM not configured — server cannot pack DIDComm envelopes".into(),
-                },
-            );
-        }
-    };
-    let vta_did = match state.config.read().await.vta_did.clone() {
-        Some(d) => d,
-        None => {
-            return reject_with(
-                &doc,
-                RejectReason::InternalError {
-                    reason: "vta_did not configured — server cannot identify itself as signer"
-                        .into(),
-                },
-            );
-        }
-    };
 
     // Seal the secret to the holder (operations layer; P2.4). The seal step
     // camelCases the `VaultSecret.kind` sealed inside the JWE — the edge
@@ -1744,31 +1788,11 @@ pub(super) async fn handle_proxy_login(
 
     // Step-up (vault/proxy-login floor) is enforced centrally by the PDP gate.
 
-    // ATM + vta_did readiness — checked here so the error is clearly
-    // "infrastructure not configured" rather than a packing failure mid-flow.
-    let atm = match state.atm.as_ref() {
-        Some(atm) => atm,
-        None => {
-            return reject_with(
-                &doc,
-                RejectReason::InternalError {
-                    reason: "ATM not configured — server cannot pack DIDComm envelopes".into(),
-                },
-            );
-        }
-    };
-    let vta_did = match state.config.read().await.vta_did.clone() {
-        Some(d) => d,
-        None => {
-            return reject_with(
-                &doc,
-                RejectReason::InternalError {
-                    reason: "vta_did not configured — server cannot identify itself as signer"
-                        .into(),
-                },
-            );
-        }
-    };
+    let (atm, vta_did) =
+        match secret_sealer(state, &doc, proxy_login_codes::ENVELOPE_UNSUPPORTED).await {
+            Ok(sealer) => sealer,
+            Err(r) => return r,
+        };
 
     // Driver dispatch + session-blob sealing (operations layer; P2.4). The
     // typed `ProxyLoginError` maps back to the canonical spec reject codes.
@@ -1776,11 +1800,11 @@ pub(super) async fn handle_proxy_login(
     match crate::operations::vault::proxy_login::proxy_login(
         atm,
         &state.vault_ks,
-        &state.keys_ks,
+        crate::operations::persona::PersonaStores::from_state(state),
         &state.imported_ks,
         &state.contexts_ks,
         &state.audit_sink,
-        &*state.seed_store,
+        &state.key_engine,
         &vta_did,
         &auth.did,
         stored,
@@ -1887,12 +1911,30 @@ struct VaultSignTrustTaskResponseBody {
 /// The sentence the phone shows: where, from which browser, until when. At
 /// most 500 characters, the schema's bound on an effect's `summary`.
 fn sign_in_summary(ask: &crate::operations::vault::oob_sign_in::RemoteAsk, until: &str) -> String {
-    let text = format!(
-        "Sign in to {} from your browser \"{}\". That browser can then act as you on {} \
-         until {until}.",
-        ask.origin, ask.device_name, ask.origin
-    );
+    let text = match &ask.authorized_did {
+        Some(key) => format!(
+            "Let the key ending {} sign as you at {}, asked for from \"{}\". It can then act \
+             as you there until {until}.",
+            key_fingerprint(key),
+            ask.origin,
+            ask.device_name
+        ),
+        None => format!(
+            "Sign in to {} from your browser \"{}\". That browser can then act as you on {} \
+             until {until}.",
+            ask.origin, ask.device_name, ask.origin
+        ),
+    };
     text.chars().take(500).collect()
+}
+
+/// The last eight characters of a `did:key`'s multibase, in two groups of
+/// four: the form wallets show a key in.
+fn key_fingerprint(did_key: &str) -> String {
+    let tail: Vec<char> = did_key.chars().rev().take(8).collect::<Vec<_>>();
+    let tail: String = tail.into_iter().rev().collect();
+    let (a, b) = tail.split_at(tail.len().min(4));
+    format!("{a} {b}")
 }
 
 struct StateRemoteApproval<'a> {
@@ -1907,7 +1949,7 @@ impl crate::operations::vault::oob_sign_in::RemoteApproval for StateRemoteApprov
         approver: &str,
     ) -> Result<bool, crate::error::AppError> {
         let named = super::policy_gate::all_named_approvers(self.state).await?;
-        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        let now = crate::clock::now_secs_u64();
         crate::operations::device::uv_approver_permitted(
             &self.state.acl_ks,
             device_did,
@@ -1931,16 +1973,28 @@ impl crate::operations::vault::oob_sign_in::RemoteApproval for StateRemoteApprov
         };
         let until = i64::try_from(ask.not_after)
             .ok()
-            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-            .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+            .and_then(crate::clock::from_unix_secs)
+            // `%Y-%m-%d %H:%M UTC`
+            .map(|t| {
+                format!(
+                    "{} UTC",
+                    crate::clock::rfc3339_secs(t)[..16].replacen('T', " ", 1)
+                )
+            })
             .unwrap_or_else(|| "the grant expires".into());
         let mut detail = serde_json::Map::new();
         detail.insert("origin".into(), serde_json::json!(ask.origin));
         detail.insert("device".into(), serde_json::json!(ask.device_name));
         detail.insert("notAfter".into(), serde_json::json!(ask.not_after));
+        let kind = match &ask.authorized_did {
+            Some(key) => {
+                detail.insert("signingKeyDid".into(), serde_json::json!(key));
+                "authorizeSigningKey"
+            }
+            None => "signIn",
+        };
         let effects = vec![
-            crate::policy::effects::Effect::new("signIn", sign_in_summary(ask, &until))
-                .detail(detail),
+            crate::policy::effects::Effect::new(kind, sign_in_summary(ask, &until)).detail(detail),
         ];
         let requests = super::consent_request::mint_signed_requests(
             self.state,
@@ -1950,12 +2004,62 @@ impl crate::operations::vault::oob_sign_in::RemoteApproval for StateRemoteApprov
             &effects,
             Some(&ask.persona),
             Some(&ask.origin),
+            None,
+            None,
         )
         .await?;
         super::consent_request::push_signed_requests(self.state, &requests).await;
         Ok(())
     }
 }
+
+/// The refusal to sign as an entry's principal whose document is `pq`: every
+/// recipient refuses the one classical proof this task attaches from such a
+/// signer. `None` for any other principal, and for an entry with none, which
+/// the signer refuses. `policyDeny`, which every served version declares.
+async fn refuse_pq_principal(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    entry_id: &str,
+    stored: &StoredVaultEntry,
+) -> Option<TrustTaskOutcome> {
+    let principal = VaultEntry::principal_did_from_secret(&stored.secret)?;
+    let persona = crate::operations::persona::PersonaStores::from_state(state);
+    match crate::operations::vault::pq_principal::declares_pq(persona, &principal).await {
+        Ok(false) => return None,
+        Ok(true) => {}
+        Err(e) => return Some(app_error_to_reject(doc, e)),
+    }
+    crate::audit::record_with_detail_best_effort(
+        &state.audit_sink,
+        "vault.sign-trust-task.refused",
+        &auth.did,
+        Some(entry_id),
+        "denied",
+        Some(super::helpers::TRANSPORT_TRUST_TASK),
+        Some(&stored.entry.context_id),
+        Some("policyDeny pq-principal"),
+    )
+    .await;
+    Some(reject_with(
+        doc,
+        RejectReason::TaskFailed {
+            reason: format!(
+                "vault/sign-trust-task:policyDeny — {principal} is a `pq` identity: every \
+                 recipient requires an ML-DSA proof from it, and the vault signs with one \
+                 classical proof. Set the identity to `hybrid`, or sign with a client that holds \
+                 its keys"
+            ),
+            details: Some(serde_json::json!({ "principalDid": principal })),
+        },
+    ))
+}
+
+/// The audit action of a `vault/sign-trust-task` signature: what the dispatch
+/// spine's generic vault row names it, so the trail reads as it did when the
+/// spine wrote it.
+pub(super) const SIGN_TRUST_TASK_ACTION: &str = "vault.sign-trust-task";
 
 /// Handler for `spec/vault/sign-trust-task/0.2`. Attaches an
 /// `eddsa-jcs-2022` Data Integrity proof to a Trust Task envelope,
@@ -1982,6 +2086,100 @@ pub(super) async fn handle_sign_trust_task(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
+    sign_trust_task(state, auth, doc, false).await
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Set by a test to have a concurrent request spend this request's
+    /// user verification between its verification and its own spend.
+    pub(crate) static LOSE_UV_SPEND_RACE: bool;
+}
+
+/// Handler for `spec/vault/sign-trust-task/0.4`: 0.2's, with item 7a.
+///
+/// An approval signed for `authentication` (`auth/oob/grant/0.5`,
+/// `auth/step-up/approve-response/0.8`, `task-consent/decision/0.3`) that
+/// does not decline is signed — with the principal's `operational` key where it
+/// separates its keys by role — only on the principal's user verification for
+/// exactly that envelope, carried in `userVerification` and verified by
+/// [`crate::operations::vault::user_verification::verify`] (VTI-KEY-089). The
+/// decision it rests on is spent once, when the signature is made, and only
+/// then. A version item 9 signs for `assertionMethod`, as a principal whose
+/// keys are separated by role, is `notSignable` (`assertionMethodVersion`).
+/// Every other envelope is signed exactly as on 0.2.
+pub(super) async fn handle_sign_trust_task_v0_4(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    sign_trust_task(state, auth, doc, true).await
+}
+
+/// What a `vault/sign-trust-task` request asks, read from its version's
+/// payload: the entry, the namespaced `ext`, and on 0.4 `userVerification` as
+/// received.
+struct SignTrustTaskRequest {
+    entry_id: String,
+    unsigned_envelope: Value,
+    ext: Option<Value>,
+    user_verification: Option<Value>,
+}
+
+/// Read a `vault/sign-trust-task/0.4` payload through its generated type.
+///
+/// The generated `userVerification` cannot hold a decision: the schema's form 1
+/// is an open object, but the generated variant denies every member but `type`
+/// and `proof`. The dispatch spine has already validated the payload against
+/// the schema, so the member is taken out, kept exactly as received (its proof
+/// covers it), and the rest parsed as the generated payload.
+fn read_sign_trust_task_v0_4(
+    doc: &TrustTask<Value>,
+) -> Result<SignTrustTaskRequest, TrustTaskOutcome> {
+    use vti_specs::vault::sign_trust_task::v0_4 as spec;
+    let mut payload = doc.payload.clone();
+    let user_verification = payload
+        .as_object_mut()
+        .and_then(|o| o.remove("userVerification"));
+    let unsigned_envelope = payload
+        .get("unsignedEnvelope")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let parsed: spec::Payload = serde_json::from_value(payload).map_err(|e| {
+        reject_with(
+            doc,
+            RejectReason::MalformedRequest {
+                reason: format!("payload parse: {e}"),
+            },
+        )
+    })?;
+    Ok(SignTrustTaskRequest {
+        entry_id: parsed.entry_id.to_string(),
+        unsigned_envelope,
+        ext: parsed
+            .ext
+            .map(|e| serde_json::to_value(e).unwrap_or(Value::Null)),
+        user_verification,
+    })
+}
+
+/// `vault/sign-trust-task:notSignable` with a 0.4 `details.reason`.
+fn not_signable_v0_4(doc: &TrustTask<Value>, message: &str, details: Value) -> TrustTaskOutcome {
+    reject_with(
+        doc,
+        RejectReason::TaskFailed {
+            reason: format!("vault/sign-trust-task:notSignable — {message}"),
+            details: Some(details),
+        },
+    )
+}
+
+async fn sign_trust_task(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+    v0_4: bool,
+) -> TrustTaskOutcome {
     if let Err(r) = require_capability(
         state,
         auth,
@@ -1993,10 +2191,23 @@ pub(super) async fn handle_sign_trust_task(
     {
         return r;
     }
-    let req: VaultSignTrustTaskBody = match parse_payload(&doc) {
-        Ok(v) => v,
-        Err(r) => return r,
+    let req = if v0_4 {
+        match read_sign_trust_task_v0_4(&doc) {
+            Ok(r) => r,
+            Err(r) => return r,
+        }
+    } else {
+        match parse_payload::<VaultSignTrustTaskBody>(&doc) {
+            Ok(v) => SignTrustTaskRequest {
+                entry_id: v.entry_id,
+                unsigned_envelope: v.unsigned_envelope,
+                ext: v.ext,
+                user_verification: None,
+            },
+            Err(r) => return r,
+        }
     };
+    let unsigned_envelope = req.unsigned_envelope.clone();
 
     // Load entry — conflate not-found with permission-denied to deny
     // enumeration (matches handle_release / handle_proxy_login).
@@ -2027,39 +2238,191 @@ pub(super) async fn handle_sign_trust_task(
         return reject;
     }
 
-    // Step-up (vault/sign-trust-task floor) is enforced centrally by the PDP gate.
+    // A step-up applies here only where the operator's policy rules ask for
+    // one (the PDP gate, before dispatch); no floor applies by default.
 
-    // Wallet sign-in documents (`auth/oob/identify`, `auth/oob/grant`) carry
-    // the default policy of the key-grant sign-in design: an exact schema, an
-    // enrolled device, the entry's own principal and target, and for a grant
-    // the device's UV approval and a never-reused id. Every other envelope
-    // passes through unchanged (`Ok(None)`).
+    // Documents that carry the member's authority (`auth/oob/identify`,
+    // `auth/oob/grant`, `auth/signing-key/authorize`) carry the default policy
+    // of the key-grant sign-in design: an exact schema, an enrolled device,
+    // the entry's own principal and target, and for a grant or a key
+    // authorization the device's UV approval and a never-reused id. Every
+    // other envelope passes through unchanged (`Ok(None)`).
     use crate::operations::vault::oob_sign_in;
+    use crate::operations::vault::user_verification as uv7a;
+    let vta_did = state.config.read().await.vta_did.clone();
+    let uv_deps = uv7a::UvDeps::new(
+        &state.acl_ks,
+        &state.task_consent_ks,
+        vta_did.as_deref(),
+        &state.audit_sink,
+    );
+
+    // 0.4 item 7a, before anything else is spent: an approval signed for
+    // `authentication` that does not decline is signed only on the principal's
+    // user verification for exactly this envelope (VTI-KEY-089). Of the
+    // versions item 9 signs for `assertionMethod`, an approval
+    // (approve-response 0.7, decision 0.2) is held to the same rule — the
+    // maintainer's policy, read from `signing_classification` — and a sign-in
+    // grant keeps the sign-in gate (below); both are refused as a key-role
+    // principal's.
+    let mut verified_uv: Option<uv7a::VerifiedUserVerification> = None;
+    if v0_4 {
+        // Item 2 first: an entry with no signing identity is refused as such,
+        // before any user verification is looked at.
+        if !matches!(
+            stored.secret,
+            VaultSecret::DidSelfIssued { .. } | VaultSecret::DidcommPeer { .. }
+        ) {
+            let kind = crate::operations::vault::secret_kind_label(stored.secret.kind());
+            return not_signable_v0_4(
+                &doc,
+                &format!("entry kind '{kind}' has no DID-based signing identity"),
+                serde_json::json!({ "reason": "secretKind" }),
+            );
+        }
+        let envelope_type = unsigned_envelope
+            .get("type")
+            .and_then(Value::as_str)
+            .and_then(|t| t.parse::<trust_tasks_rs::TypeUri>().ok());
+        let signed_for_authentication = envelope_type
+            .as_ref()
+            .and_then(|t| vti_common::auth::required_proof_purpose(t).ok())
+            .is_some_and(|p| p == vti_common::auth::ProofPurpose::Authentication);
+        // An approval the registry classifies `UserVerified` needs item 7a in
+        // every version, its `assertionMethod` ones (approve-response 0.7,
+        // decision 0.2) included; a sign-in grant signed for `assertionMethod`
+        // keeps the sign-in gate's own UV decision (item 9).
+        let user_verified = envelope_type.as_ref().is_some_and(|t| {
+            matches!(
+                crate::operations::signing_classification::vault_gate(t),
+                crate::operations::signing_classification::VaultGate::UserVerified { .. }
+            )
+        });
+        if (signed_for_authentication || user_verified)
+            && uv7a::requirement(&unsigned_envelope) == uv7a::Requirement::Needed
+        {
+            match uv7a::verify(
+                &uv_deps,
+                &auth.did,
+                req.user_verification.as_ref(),
+                &unsigned_envelope,
+                crate::clock::now(),
+            )
+            .await
+            {
+                Ok(v) => verified_uv = Some(v),
+                Err(uv7a::UvRefusal::App(e)) => return app_error_to_reject(&doc, e),
+                Err(refusal) => {
+                    return refuse_user_verification(
+                        state,
+                        auth,
+                        &doc,
+                        &req.entry_id,
+                        &stored.entry.context_id,
+                        &unsigned_envelope,
+                        &refusal,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
     let oob = {
-        let vta_did = state.config.read().await.vta_did.clone();
         let remote = StateRemoteApproval { state };
         let deps = oob_sign_in::OobDeps {
             acl_ks: &state.acl_ks,
             task_consent_ks: &state.task_consent_ks,
             #[cfg(feature = "webvh")]
             webvh_ks: &state.webvh_ks,
-            vta_did,
+            vta_did: vta_did.clone(),
             audit: &state.audit_sink,
             remote: Some(&remote),
         };
-        match oob_sign_in::authorize(
-            &deps,
-            &auth.did,
-            &stored.entry,
-            &stored.secret,
-            &req.unsigned_envelope,
-            req.ext.as_ref(),
-            chrono::Utc::now(),
-        )
-        .await
-        {
+        // The key a grant would be signed with, chosen as the signing path
+        // chooses it: it follows the persona's rotations, and at level 2 it
+        // is an `attestation` key the gate refuses before any UV decision is
+        // spent (VTI-VTA-009, VTI-KEY-081).
+        let grant_key = match &stored.secret {
+            VaultSecret::DidSelfIssued {
+                did,
+                signing_key_id,
+                ..
+            }
+            | VaultSecret::DidcommPeer {
+                peer_did: did,
+                signing_key_id,
+                ..
+            } => {
+                let chosen = match crate::operations::vault::entry_signing_key(
+                    crate::operations::persona::PersonaStores::from_state(state),
+                    did,
+                    signing_key_id,
+                    crate::operations::persona::Relationship::AssertionMethod,
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(e) => return app_error_to_reject(&doc, e),
+                };
+                let attestation_role = match crate::operations::dids::role_keys::binding(
+                    &state.keys_ks,
+                    &chosen.key_id,
+                )
+                .await
+                {
+                    Ok(b) => b.is_some_and(|b| b.role == "attestation"),
+                    Err(e) => return app_error_to_reject(&doc, e),
+                };
+                Some(oob_sign_in::GrantKey::new(
+                    chosen.verification_method,
+                    attestation_role,
+                ))
+            }
+            _ => None,
+        };
+        let gated = if v0_4 {
+            oob_sign_in::authorize_v0_4(
+                &deps,
+                grant_key.as_ref(),
+                &auth.did,
+                &stored.entry,
+                &stored.secret,
+                &unsigned_envelope,
+                req.ext.as_ref(),
+                verified_uv.as_ref(),
+                crate::clock::now(),
+            )
+            .await
+        } else {
+            oob_sign_in::authorize_with_key(
+                &deps,
+                grant_key.as_ref(),
+                &auth.did,
+                &stored.entry,
+                &stored.secret,
+                &unsigned_envelope,
+                req.ext.as_ref(),
+                crate::clock::now(),
+            )
+            .await
+        };
+        match gated {
             Ok(o) => o,
             Err(oob_sign_in::OobError::App(e)) => return app_error_to_reject(&doc, e),
+            // 0.4 answers a listed grant version as a key-role principal's
+            // with `notSignable` (item 9); 0.1 / 0.2 with `policyDeny`.
+            Err(oob_sign_in::OobError::AssertionMethodNeedsAttestationKey) if v0_4 => {
+                return refuse_assertion_method_version(
+                    state,
+                    auth,
+                    &doc,
+                    &req.entry_id,
+                    &stored.entry.context_id,
+                    &unsigned_envelope,
+                )
+                .await;
+            }
             Err(e) => {
                 let (code, message) = e.code_and_message();
                 tracing::warn!(
@@ -2090,24 +2453,65 @@ pub(super) async fn handle_sign_trust_task(
         }
     };
 
+    if let Some(refusal) = refuse_pq_principal(state, auth, &doc, &req.entry_id, &stored).await {
+        return refusal;
+    }
+
     // Validate the envelope against the entry's principal identity and sign
     // (operations layer; P2.4). The typed `SignTrustTaskError` maps back to the
     // canonical spec reject codes.
+    use crate::operations::vault::sign_trust_task::ApprovalUserVerification;
     use crate::operations::vault::sign_trust_task::SignTrustTaskError;
-    let signed = match crate::operations::vault::sign_trust_task::sign_envelope(
+    let approval_uv = if v0_4 {
+        ApprovalUserVerification::ItemSevenA(verified_uv.as_ref())
+    } else {
+        ApprovalUserVerification::NotTaken
+    };
+    let signed = match crate::operations::vault::sign_trust_task::sign_envelope_with_uv(
         &state.keys_ks,
         &state.imported_ks,
         &state.contexts_ks,
         &state.audit_sink,
-        &*state.seed_store,
+        &state.key_engine,
         crate::operations::persona::PersonaStores::from_state(state),
         &stored.entry.context_id,
         &stored.secret,
-        &req.unsigned_envelope,
+        &unsigned_envelope,
+        approval_uv,
     )
     .await
     {
         Ok(s) => s,
+        Err(SignTrustTaskError::NotSignable { kind }) if v0_4 => {
+            return not_signable_v0_4(
+                &doc,
+                &format!("entry kind '{kind}' has no DID-based signing identity"),
+                serde_json::json!({ "reason": "secretKind" }),
+            );
+        }
+        Err(SignTrustTaskError::AssertionMethodNeedsAttestationKey { .. }) if v0_4 => {
+            return refuse_assertion_method_version(
+                state,
+                auth,
+                &doc,
+                &req.entry_id,
+                &stored.entry.context_id,
+                &unsigned_envelope,
+            )
+            .await;
+        }
+        Err(SignTrustTaskError::UserVerificationRequired { .. }) => {
+            return refuse_user_verification(
+                state,
+                auth,
+                &doc,
+                &req.entry_id,
+                &stored.entry.context_id,
+                &unsigned_envelope,
+                &uv7a::UvRefusal::Required,
+            )
+            .await;
+        }
         Err(SignTrustTaskError::NotSignable { kind }) => {
             return reject_with(
                 &doc,
@@ -2204,8 +2608,112 @@ pub(super) async fn handle_sign_trust_task(
                 },
             );
         }
+        Err(SignTrustTaskError::AssertionMethodNeedsAttestationKey {
+            envelope_type,
+            principal_did,
+        }) => {
+            tracing::warn!(
+                actor = %auth.did,
+                entry_id = %req.entry_id,
+                envelope_type = %envelope_type,
+                "vault/sign-trust-task: an assertionMethod document as a key-role identity refused"
+            );
+            crate::audit::record_with_detail_best_effort(
+                &state.audit_sink,
+                "vault.sign-trust-task.refused",
+                &auth.did,
+                Some(&req.entry_id),
+                "denied",
+                Some(super::helpers::TRANSPORT_TRUST_TASK),
+                Some(&stored.entry.context_id),
+                Some(&format!("policyDeny attestation-key type={envelope_type}")),
+            )
+            .await;
+            return reject_with(
+                &doc,
+                RejectReason::TaskFailed {
+                    reason: format!(
+                        "vault/sign-trust-task:policyDeny — {principal_did} is a key-role identity \
+                         (key assurance level 2 or higher): a `{envelope_type}` document is signed \
+                         for assertionMethod, which lists only its attestation keys, and a vault \
+                         entry never signs with an attestation key (VTI-VTA-009, VTI-KEY-081). \
+                         Approve with an identity at level 1, or with a client that holds its own key"
+                    ),
+                    details: Some(serde_json::json!({
+                        "envelopeType": envelope_type,
+                        "principalDid": principal_did,
+                        "proofPurpose": "assertionMethod",
+                    })),
+                },
+            );
+        }
         Err(SignTrustTaskError::App(e)) => return app_error_to_reject(&doc, e),
     };
+
+    // Item 7a, single use: the decision is spent now that the signature is
+    // made, and only now — every refusal above left it usable. A spend that
+    // loses a race (the same decision on a concurrent request) withholds this
+    // signature (R2.1).
+    if let Some(uv) = verified_uv {
+        let (kind, signer, decision_id, digest) = (
+            uv.kind(),
+            uv.signer().to_string(),
+            uv.decision_id().to_string(),
+            uv.digest_multibase(),
+        );
+        let envelope_id = unsigned_envelope
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        #[cfg(test)]
+        if LOSE_UV_SPEND_RACE.try_with(|lose| *lose).unwrap_or(false) {
+            uv7a::spend_ahead(&state.task_consent_ks, &decision_id).await;
+        }
+        match uv7a::spend(&uv_deps, uv, &envelope_id, crate::clock::now()).await {
+            Ok(()) => {}
+            Err(uv7a::UvRefusal::App(e)) => return app_error_to_reject(&doc, e),
+            Err(refusal) => {
+                return refuse_user_verification(
+                    state,
+                    auth,
+                    &doc,
+                    &req.entry_id,
+                    &stored.entry.context_id,
+                    &unsigned_envelope,
+                    &refusal,
+                )
+                .await;
+            }
+        }
+        // The approval the signature rests on, before it is released: which
+        // factor, by whom, over which digest — never the proof (a PIN proof
+        // is dropped once checked, decision/0.3 consumer item 7).
+        if let Err(e) = crate::audit::record_with_detail(
+            &state.audit_sink,
+            "vault.sign-trust-task.user-verification",
+            &auth.did,
+            Some(&req.entry_id),
+            "success",
+            Some(super::helpers::TRANSPORT_TRUST_TASK),
+            Some(&stored.entry.context_id),
+            Some(
+                &serde_json::json!({
+                    "envelopeId": envelope_id,
+                    "kind": kind,
+                    "signer": signer,
+                    "decisionId": decision_id,
+                    "digest": digest,
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        {
+            tracing::error!(error = %e, "vault/sign-trust-task: user-verification audit write failed; signature withheld");
+            return app_error_to_reject(&doc, e);
+        }
+    }
 
     // A sign-in signature that the audit trail cannot show is not released
     // (base design §11 item 7).
@@ -2244,11 +2752,178 @@ pub(super) async fn handle_sign_trust_task(
         "vault/sign-trust-task: signed"
     );
 
+    // The method the proof names, beside the key the entry names: they differ
+    // where the identity signs with another key now
+    // (`operations::vault::entry_signing_key`, which also writes a
+    // `vault.entry_key_followed` row then).
+    let signing_method = signed.signed["proof"]["verificationMethod"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let entry_key = match &stored.secret {
+        VaultSecret::DidSelfIssued { signing_key_id, .. }
+        | VaultSecret::DidcommPeer { signing_key_id, .. } => Some(signing_key_id.as_str()),
+        _ => None,
+    };
+    // The record behind the method, read the way the signer chose it; named
+    // only where it is still the method the proof carries.
+    let signing_record = match entry_key {
+        Some(entry_key) => {
+            let relationship = match signed.proof_purpose {
+                vti_common::auth::ProofPurpose::AssertionMethod => {
+                    crate::operations::persona::Relationship::AssertionMethod
+                }
+                _ => crate::operations::persona::Relationship::Authentication,
+            };
+            crate::operations::vault::entry_signing_key(
+                crate::operations::persona::PersonaStores::from_state(state),
+                &signed.principal_did,
+                entry_key,
+                relationship,
+            )
+            .await
+            .ok()
+            .filter(|c| c.verification_method == signing_method)
+            .map(|c| c.key_id)
+        }
+        None => None,
+    };
+    // The durable row, before the signature leaves (VTI-VTA-006: what was
+    // signed, for which caller, under which authority). The dispatch spine
+    // writes every other vault row after the handler returns, best effort; by
+    // then this response is already in the duplicate-execution record and a
+    // resend would replay it, so the spine cannot withhold it. Written here,
+    // and the spine skips its success row for this task (`DispatchAudit`).
+    // The payload is omitted, as above.
+    if let Err(e) = crate::audit::record_with_detail_or_withhold(
+        &state.audit_sink,
+        SIGN_TRUST_TASK_ACTION,
+        &auth.did,
+        Some(&req.entry_id),
+        "success",
+        Some(super::helpers::TRANSPORT_TRUST_TASK),
+        Some(&stored.entry.context_id),
+        Some(&format!(
+            "envelope id={} type={} recipient={} principal={} purpose={} method={} key={} \
+             entry_key={}",
+            str_field("id"),
+            str_field("type"),
+            str_field("recipient"),
+            signed.principal_did,
+            signed.proof_purpose.as_str(),
+            signing_method,
+            signing_record.as_deref().unwrap_or("unknown"),
+            entry_key.unwrap_or_default(),
+        )),
+    )
+    .await
+    {
+        return app_error_to_reject(&doc, e);
+    }
+
     success_response(
         &doc,
         VaultSignTrustTaskResponseBody {
             signed_envelope: signed.signed,
         },
+    )
+}
+
+/// Refuse an envelope under item 7a: `notSignable` with its `details.reason`,
+/// audited, and logged as a security alert where a presented user
+/// verification failed or was replayed. Counts and reasons only — never the
+/// decision, its proof or the envelope's payload.
+async fn refuse_user_verification(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    entry_id: &str,
+    context_id: &str,
+    envelope: &Value,
+    refusal: &crate::operations::vault::user_verification::UvRefusal,
+) -> TrustTaskOutcome {
+    let envelope_type = envelope
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let reason = refusal.reason();
+    if refusal.security_alert() {
+        tracing::warn!(
+            security_alert = true,
+            actor = %auth.did,
+            entry_id = %entry_id,
+            envelope_type = %envelope_type,
+            reason,
+            "vault/sign-trust-task: approval refused under item 7a"
+        );
+    } else {
+        tracing::info!(
+            actor = %auth.did,
+            entry_id = %entry_id,
+            envelope_type = %envelope_type,
+            reason,
+            "vault/sign-trust-task: approval refused under item 7a"
+        );
+    }
+    crate::audit::record_with_detail_best_effort(
+        &state.audit_sink,
+        "vault.sign-trust-task.uv-refused",
+        &auth.did,
+        Some(entry_id),
+        "denied",
+        Some(super::helpers::TRANSPORT_TRUST_TASK),
+        Some(context_id),
+        Some(&format!("notSignable reason={reason} type={envelope_type}")),
+    )
+    .await;
+    not_signable_v0_4(doc, &refusal.message(), refusal.details())
+}
+
+/// Refuse, on 0.4, a version item 9 signs for `assertionMethod` as a principal
+/// whose keys are separated by role: its `assertionMethod` lists only
+/// `attestation` keys, which never sign a Trust Task document (VTI-KEY-081,
+/// VTI-VTA-009). `notSignable`, `assertionMethodVersion`; the producer uses
+/// the later version. Refused before any user verification is spent.
+async fn refuse_assertion_method_version(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    entry_id: &str,
+    context_id: &str,
+    envelope: &Value,
+) -> TrustTaskOutcome {
+    let envelope_type = envelope
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    tracing::warn!(
+        actor = %auth.did,
+        entry_id = %entry_id,
+        envelope_type = %envelope_type,
+        "vault/sign-trust-task: an assertionMethod version as a key-role identity refused"
+    );
+    crate::audit::record_with_detail_best_effort(
+        &state.audit_sink,
+        "vault.sign-trust-task.refused",
+        auth.did.as_str(),
+        Some(entry_id),
+        "denied",
+        Some(super::helpers::TRANSPORT_TRUST_TASK),
+        Some(context_id),
+        Some(&format!(
+            "notSignable reason=assertionMethodVersion type={envelope_type}"
+        )),
+    )
+    .await;
+    not_signable_v0_4(
+        doc,
+        &format!(
+            "`{envelope_type}` is signed for assertionMethod, which a key-role identity (key \
+             assurance level 2 or higher) lists only its attestation keys under, and a vault \
+             entry never signs with an attestation key (VTI-KEY-081, VTI-VTA-009); use the \
+             later version of the task, signed for authentication"
+        ),
+        serde_json::json!({ "reason": "assertionMethodVersion" }),
     )
 }
 
@@ -2449,28 +3124,115 @@ mod tsp_unseal_tests {
         TrustTask::new(format!("urn:uuid:{}", uuid::Uuid::new_v4()), uri, payload)
     }
 
-    /// With the `tsp` feature on but no mediator session (the default test
-    /// state), a `tspMessage` envelope must be refused with an `InternalError`
-    /// "TSP not configured" reject rather than panicking or attempting an
-    /// unpack. This exercises the configuration gate in the TSP arm —
-    /// `state.tsp_transport()` is `None` here, because the harness leaves the
-    /// bridge a placeholder.
-    #[tokio::test]
-    async fn tsp_message_without_tsp_configured_is_rejected() {
-        let (state, _dir) = build_signing_test_app_state().await;
-        let auth = super_admin_claims();
-        let out = handle_upsert(&state, &auth, upsert_tsp_doc()).await;
+    async fn refusal(
+        state: &crate::server::AppState,
+        envelope: serde_json::Value,
+    ) -> (String, serde_json::Value) {
+        let mut doc = upsert_tsp_doc();
+        doc.payload["sealedSecret"] = envelope;
+        let out = handle_upsert(state, &super_admin_claims(), doc).await;
+        let body: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
+        let code = body["payload"]["code"].as_str().unwrap().to_string();
+        (code, body["payload"].clone())
+    }
 
-        assert!(
-            !out.status.is_success(),
-            "tspMessage with no TSP configured must be rejected, got {}",
-            out.status
+    /// A VTA with no messaging set up takes no sealed envelope, and says so:
+    /// `envelopeUnsupported` with what it does accept, not an internal error.
+    /// Nothing is stored.
+    #[tokio::test]
+    async fn a_sealed_secret_is_refused_where_no_messaging_is_set_up() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        for envelope in [
+            json!({ "envelope": "tspMessage", "message": "not-a-real-tsp-message" }),
+            json!({ "envelope": "didcommAuthcrypt", "jwe": "eyJ0eXAiOiJKV0UifQ" }),
+        ] {
+            let (code, payload) = refusal(&state, envelope).await;
+            assert_eq!(code, "vault/upsert:envelopeUnsupported", "{payload}");
+            assert_eq!(payload["details"]["supportedEnvelopes"], json!([]));
+        }
+        assert!(state.vault_ks.prefix_keys("").await.unwrap().is_empty());
+    }
+
+    /// With a mediator configured but no session to it, TSP is only down for
+    /// now, which the caller is told in a code it may retry on.
+    #[tokio::test]
+    async fn a_tsp_secret_is_unavailable_while_the_mediator_session_is_down() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        state.config.write().await.messaging = Some(
+            serde_json::from_value(json!({ "mediator_did": "did:web:mediator.example" })).unwrap(),
         );
-        let body = String::from_utf8_lossy(&out.body);
-        assert!(
-            body.contains("TSP not configured"),
-            "rejection should explain TSP isn't configured, got: {body}"
-        );
+        let envelope = json!({ "envelope": "tspMessage", "message": "not-a-real-tsp-message" });
+        let (code, payload) = refusal(&state, envelope).await;
+        assert_eq!(code, "unavailable", "{payload}");
+    }
+}
+
+/// A VTA whose messaging is not set up cannot seal a secret or a session to the
+/// caller. It says so in each task's `envelopeUnsupported`, and a refused
+/// release does not use up the context's daily quota.
+#[cfg(test)]
+mod unsealable_answer_tests {
+    use super::*;
+    use crate::test_support::{build_signing_test_app_state, super_admin_claims};
+    use serde_json::json;
+    use vta_sdk::context_policy::ContextPolicy;
+
+    fn payload(out: TrustTaskOutcome) -> Value {
+        let body: Value = serde_json::from_slice(&out.body).unwrap();
+        body["payload"].clone()
+    }
+
+    fn doc(uri: &str) -> TrustTask<Value> {
+        TrustTask::new(
+            format!("urn:uuid:{}", Uuid::new_v4()),
+            uri.parse().unwrap(),
+            json!({ "entryId": "entry-1" }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_release_or_proxy_login_is_refused_where_no_messaging_is_set_up() {
+        use vta_sdk::trust_tasks::{TASK_VAULT_PROXY_LOGIN_0_2, TASK_VAULT_RELEASE_0_2};
+        let (state, _dir) = build_signing_test_app_state().await;
+        let mut context = crate::contexts::create_context(&state.contexts_ks, "vaulted", "Vaulted")
+            .await
+            .unwrap();
+        context.context_policy = Some(ContextPolicy {
+            quotas: serde_json::from_value(json!({ "perDay": { "vault/release": 1 } })).unwrap(),
+            ..ContextPolicy::unrestricted()
+        });
+        crate::contexts::store_context(&state.contexts_ks, &context)
+            .await
+            .unwrap();
+        let entry: StoredVaultEntry = serde_json::from_value(json!({
+            "entry": {
+                "id": "entry-1",
+                "contextId": "vaulted",
+                "targets": [{ "kind": "web-origin", "origin": "https://example.com" }],
+                "label": "test entry",
+                "secretKind": "password",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "version": 1,
+            },
+            "secret": { "kind": "password", "password": "hunter2" },
+        }))
+        .unwrap();
+        put_stored_vault_entry(&state.vault_ks, &entry)
+            .await
+            .unwrap();
+        let auth = super_admin_claims();
+
+        for _ in 0..2 {
+            let out = handle_release(&state, &auth, doc(TASK_VAULT_RELEASE_0_2)).await;
+            let p = payload(out);
+            assert_eq!(p["code"], "vault/release:envelopeUnsupported", "{p}");
+            assert_eq!(p["details"], json!({ "supportedEnvelopes": [] }));
+        }
+        let out = handle_proxy_login(&state, &auth, doc(TASK_VAULT_PROXY_LOGIN_0_2)).await;
+        let p = payload(out);
+        assert_eq!(p["code"], "vault/proxy-login:envelopeUnsupported", "{p}");
+        assert_eq!(p["details"], json!({ "supportedEnvelopes": [] }));
     }
 }
 
@@ -2515,7 +3277,7 @@ mod remote_approval_tests {
             serde_json::json!({ "grantDigest": "zQmX", "device": BROWSER, "approver": PHONE });
         let type_uri = "https://trusttasks.org/spec/auth/oob/grant/0.3";
         let challenge = "0123456789abcdef0123456789abcdef".to_string();
-        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+        let now = u64::try_from(crate::clock::now_secs()).unwrap();
         let pending = PendingTaskConsent {
             digest: consent::payload_digest(type_uri, &task).unwrap(),
             wire_digest: consent::wire_digest(type_uri, &task, &challenge).unwrap(),
@@ -2532,6 +3294,7 @@ mod remote_approval_tests {
             subject_context: None,
             requester_authorized: true,
             bound_approver: Some(PHONE.into()),
+            approval_reach: None,
             created_at: now,
             expires_at: now + 120,
         };
@@ -2540,6 +3303,7 @@ mod remote_approval_tests {
             device_name: "Chromium on Linux".into(),
             persona: "did:key:zPersona".into(),
             not_after: now + 3600,
+            authorized_did: None,
         };
         StateRemoteApproval { state: &state }
             .ask(&pending, &ask)
@@ -2554,7 +3318,7 @@ mod remote_approval_tests {
                 &vta_did,
                 PHONE,
                 &state.trust_task_vm_resolver(),
-                chrono::Utc::now(),
+                affinidi_time::now(),
             )
             .await
             .expect("the phone verifies the request");
@@ -2571,6 +3335,27 @@ mod remote_approval_tests {
         assert!(summary.contains("https://portal.vtc.example"), "{summary}");
         assert!(summary.contains("Chromium on Linux"), "{summary}");
         assert!(summary.starts_with("Sign in"), "{summary}");
+    }
+
+    /// A key authorization asks the phone about the key, not a sign-in: the
+    /// key's fingerprint, the community, the device that asked, and the end.
+    #[test]
+    fn a_key_authorization_is_shown_as_the_key_it_enrols() {
+        let ask = RemoteAsk {
+            origin: "did:web:vtc.example".into(),
+            device_name: "Chromium on Linux".into(),
+            persona: "did:key:zPersona".into(),
+            not_after: 0,
+            authorized_did: Some("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into()),
+        };
+        let summary = super::sign_in_summary(&ask, "2026-12-17 00:00 UTC");
+        assert!(
+            summary.starts_with("Let the key ending EGta 2doK"),
+            "{summary}"
+        );
+        assert!(summary.contains("did:web:vtc.example"), "{summary}");
+        assert!(summary.contains("Chromium on Linux"), "{summary}");
+        assert!(summary.contains("2026-12-17 00:00 UTC"), "{summary}");
     }
 }
 

@@ -9,10 +9,10 @@
 //! SigV4 rules here rather than formatted into a string.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::{Duration, SystemTime};
 use url::Url;
 
 use vta_sdk::sealed_transfer::ExternalCredentialPayload;
@@ -197,7 +197,7 @@ fn presign(
     method: &'static str,
     key: &str,
     expires_seconds: u32,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Presigned {
     presign_with(s, secret, method, key, &[], &[], expires_seconds, now).0
 }
@@ -215,7 +215,7 @@ fn presign_with(
     query: &[(&str, String)],
     headers: &[(&'static str, String)],
     expires_seconds: u32,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> (Presigned, std::collections::BTreeMap<String, String>) {
     let host = match (s.path_style, s.endpoint.host_str()) {
         (_, None) => unreachable!("validated: endpoint has a host"),
@@ -233,8 +233,12 @@ fn presign_with(
     };
     let canonical_uri = uri_encode(&path, true);
 
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date = now.format("%Y%m%d").to_string();
+    // SigV4's basic ISO 8601 forms: `20130524T000000Z` and `20130524`.
+    let amz_date: String = rfc3339(now)
+        .chars()
+        .filter(|c| !matches!(c, '-' | ':'))
+        .collect();
+    let date = amz_date[..8].to_string();
     let scope = format!("{date}/{}/s3/aws4_request", s.region);
     let credential = format!("{}/{scope}", s.access_key_id);
 
@@ -376,11 +380,11 @@ fn presign_batch(
     secret: &str,
     batch: &crate::batch::PresignBatch,
     ttl: u32,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Vec<vta_sdk::sealed_transfer::PresignedEntry> {
     let key = format!("{}{}", batch.prefix.as_str(), batch.object_key.as_str());
     let upload_id = batch.upload_id.as_ref().map(|u| u.as_str());
-    let expires_at = rfc3339(now + Duration::seconds(i64::from(ttl)));
+    let expires_at = rfc3339(now + Duration::from_secs(u64::from(ttl)));
     batch
         .requests
         .iter()
@@ -589,7 +593,7 @@ impl ExternalAuthDriver for S3StaticPresign {
         };
         let key = format!("{prefix}{object}");
         let p = presign(&s, secret, method, &key, req.ttl_seconds, req.now);
-        let expires_at = req.now + Duration::seconds(i64::from(req.ttl_seconds));
+        let expires_at = req.now + Duration::from_secs(u64::from(req.ttl_seconds));
         Ok(Issued {
             credential: ExternalCredentialPayload::PresignedRequest {
                 method: p.method.to_string(),
@@ -610,7 +614,7 @@ impl ExternalAuthDriver for S3StaticPresign {
             ));
         };
         let requests = presign_batch(&s, secret, req.batch, req.ttl_seconds, req.now);
-        let expires_at = req.now + Duration::seconds(i64::from(req.ttl_seconds));
+        let expires_at = req.now + Duration::from_secs(u64::from(req.ttl_seconds));
         Ok(Issued {
             credential: ExternalCredentialPayload::PresignedRequests {
                 requests,
@@ -627,7 +631,7 @@ impl ExternalAuthDriver for S3StaticPresign {
         account: &AccountRecord,
         secret: Option<&str>,
         http: &reqwest::Client,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Value {
         probe_with(
             account,
@@ -646,7 +650,7 @@ async fn probe_with(
     secret: Option<&str>,
     http: &reqwest::Client,
     policy: vta_sdk::http::EndpointPolicy,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Value {
     let mut steps: Vec<Value> = Vec::new();
     // `complete` is true only when the canary steps ran: put, get and
@@ -679,7 +683,7 @@ async fn probe_with(
         let key = format!(
             "{}vta-probe-{}",
             prefix.as_deref().unwrap_or("vta-probe/"),
-            now.timestamp()
+            affinidi_time::unix_seconds(now)
         );
         Ok::<_, String>((
             prefix.is_some(),
@@ -849,7 +853,7 @@ mod tests {
     /// nothing else is signed.
     #[test]
     fn a_batch_signs_exactly_the_specifications_headers_and_query() {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mp = batch(json!({
             "prefix": "rooms/abc/", "objectKey": "zBlob-u1", "uploadId": "up/load+id=",
             "requests": [
@@ -983,9 +987,7 @@ mod tests {
             "accessKeyId": "AKIAIOSFODNN7EXAMPLE",
         }))
         .unwrap();
-        let now = DateTime::parse_from_rfc3339("2013-05-24T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = affinidi_time::parse_rfc3339("2013-05-24T00:00:00Z").unwrap();
         let p = presign(
             &s,
             "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
@@ -1017,7 +1019,7 @@ mod tests {
             "accessKeyId": "MINIO",
         }))
         .unwrap();
-        let p = presign(&s, "k", "PUT", "rooms/ab/blob", 60, Utc::now());
+        let p = presign(&s, "k", "PUT", "rooms/ab/blob", 60, affinidi_time::now());
         assert!(
             p.url
                 .starts_with("https://minio.example.org:9000/rooms/rooms/ab/blob?"),
@@ -1062,7 +1064,7 @@ mod tests {
     /// after `sign`, ok but not complete, so it cannot make the account usable.
     #[tokio::test]
     async fn an_unbound_probe_without_a_probe_prefix_is_not_complete() {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let account = AccountRecord {
             id: "r2".into(),
             label: "R2".into(),
@@ -1089,7 +1091,7 @@ mod tests {
     }
 
     fn account(endpoint: &str, path_style: bool, prefixes: &[&[&str]]) -> AccountRecord {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         AccountRecord {
             id: "store".into(),
             label: "store".into(),
@@ -1206,7 +1208,7 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         let a = account(&format!("https://127.0.0.1:{port}"), true, &[&["rooms/"]]);
-        let now = Utc::now();
+        let now = affinidi_time::now();
 
         let public = EndpointPolicy::public_only();
         let report = probe_with(

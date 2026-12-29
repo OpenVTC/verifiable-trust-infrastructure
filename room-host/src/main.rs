@@ -58,7 +58,7 @@ fn parse_secrets_file(text: &str) -> anyhow::Result<(SecretsFile, Vec<String>)> 
     Ok((file, unknown_keys))
 }
 
-use room_host::{FilesConfig, open_state_with_files, router_with_origins};
+use room_host::{FilesConfig, open_state_with_files};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -123,12 +123,19 @@ struct Args {
 
     /// A TOML file carrying a `[secrets]` table, in the shape the VTA and VTC take.
     ///
-    /// Omitted, the host keeps its identity in a plaintext file under `--data-dir`. That is
-    /// the right default for running this on a laptop and the wrong one for a deployment: it
-    /// is a private key on whatever volume the container was given.
+    /// Required whenever this host holds an identity (`--mediator-did`, `--vta-did`), unless
+    /// `--allow-plaintext-identity` accepts keeping it in a cleartext file under `--data-dir`.
     #[cfg(any(feature = "didcomm", feature = "onboarding"))]
     #[arg(long)]
     secrets: Option<std::path::PathBuf>,
+
+    /// With no `--secrets`, keep this host's identity — its DID private keys — in a
+    /// cleartext file under `--data-dir`. For a laptop or a test; never a deployment, where
+    /// it is a private key on whatever volume the container was given. Without this flag a
+    /// host that needs an identity and has no `--secrets` refuses to start (SEC-4254).
+    #[cfg(any(feature = "didcomm", feature = "onboarding"))]
+    #[arg(long)]
+    allow_plaintext_identity: bool,
 
     /// Enrol with this VTA, so it can authorize this host to serve the rooms it governs.
     ///
@@ -200,6 +207,59 @@ struct Args {
 
     #[command(flatten)]
     files: FileArgs,
+
+    #[command(flatten)]
+    rate_limits: RateLimitArgs,
+}
+
+/// How many requests `POST /trust-tasks` takes (`room_host::limits`). Each value is at least
+/// 1, so neither limit can be turned off.
+///
+/// The client is the TCP peer, unless that peer is a reverse proxy named with
+/// `--trust-xff-cidrs`, when it is the client the proxy's `X-Forwarded-For` names.
+#[derive(clap::Args, Debug)]
+struct RateLimitArgs {
+    /// Requests one client address may send back to back.
+    #[arg(long, default_value_t = room_host::limits::DEFAULT_ADDRESS_BURST)]
+    address_rate_burst: std::num::NonZeroU32,
+    /// Then one request per this many milliseconds, per client address.
+    #[arg(long, default_value_t = room_host::limits::DEFAULT_ADDRESS_INTERVAL_MS)]
+    address_rate_interval_ms: std::num::NonZeroU64,
+    /// Requests a second across every client, sustained: a backstop against a flood.
+    #[arg(long, default_value_t = vti_trust_task_server::http::RequestLimit::DEFAULT.per_sec)]
+    total_rate_per_sec: std::num::NonZeroU32,
+    /// Requests across every client admitted at once after a quiet spell.
+    #[arg(long, default_value_t = vti_trust_task_server::http::RequestLimit::DEFAULT.burst)]
+    total_rate_burst: std::num::NonZeroU32,
+    /// A reverse proxy in front of `--listen`, by CIDR, whose `X-Forwarded-For` the
+    /// per-address limit reads. Repeatable, or comma-separated. None by default: every
+    /// request is charged to its TCP peer. `X-Forwarded-For` is read only when the TCP peer is
+    /// inside one of these ranges, walked from the right past each named proxy. A range
+    /// covering every address (`0.0.0.0/0`, `::/0`) is refused. Name only proxies that
+    /// overwrite or append to the header, never a layer-4 forwarder.
+    #[arg(long = "trust-xff-cidrs", value_name = "CIDR", value_delimiter = ',', value_parser = parse_trusted_proxy)]
+    trust_xff_cidrs: Vec<ipnetwork::IpNetwork>,
+}
+
+/// One `--trust-xff-cidrs` range, refused as the VTA and VTC refuse one in `trust_xff_cidrs`.
+fn parse_trusted_proxy(s: &str) -> Result<ipnetwork::IpNetwork, String> {
+    let cidr: ipnetwork::IpNetwork = s.trim().parse().map_err(|e| format!("{s:?}: {e}"))?;
+    vti_common::rate_limit::check_trusted_proxy_cidrs(&[cidr]).map_err(|e| e.to_string())?;
+    Ok(cidr)
+}
+
+impl RateLimitArgs {
+    fn limits(&self) -> room_host::limits::HttpLimits {
+        room_host::limits::HttpLimits {
+            address_burst: self.address_rate_burst,
+            address_interval_ms: self.address_rate_interval_ms,
+            total: vti_trust_task_server::http::RequestLimit {
+                per_sec: self.total_rate_per_sec,
+                burst: self.total_rate_burst,
+            },
+            trust_xff_cidrs: self.trust_xff_cidrs.clone(),
+        }
+    }
 }
 
 impl Args {
@@ -367,7 +427,13 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let resolver = if args.resolve_dids {
         use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
-        let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build()).await?;
+        // Over the SDK's 1,000 bytes: a caller may be a post-quantum did:peer
+        // holding a key for DIDComm and one for TSP. The same bound as the
+        // mediator's.
+        let config = DIDCacheConfigBuilder::default()
+            .with_max_did_size_in_bytes(4_096)
+            .build();
+        let client = DIDCacheClient::new(config).await?;
         vti_common::auth::TrustTaskVmResolver::new(client)
     } else {
         vti_common::auth::TrustTaskVmResolver::did_key_only()
@@ -486,22 +552,39 @@ async fn main() -> anyhow::Result<()> {
                 }
                 file.secrets
             }
-            // No `[secrets]` given: keep the identity in a cleartext file under `--data-dir`,
-            // and say so rather than doing it quietly. `vti-secrets` gates plaintext behind
-            // an explicit opt-in because for a VTA the secret is a BIP-32 master seed; for a
-            // host it is one service identity that holds no room keys and can read no record.
-            // That makes the default defensible, not invisible — an operator who is going to
-            // deploy this should be told once, here, rather than find out from the volume.
+            // No `[secrets]` given. The plaintext file under `--data-dir` holds the host's
+            // DID private keys, so it is used only when the operator says so (SEC-4254,
+            // VTI-B019); it used to be the silent default with a warning. A host that holds
+            // no identity never touches the store, and needs neither.
             None => {
+                #[cfg(feature = "didcomm")]
+                let needs_identity_dc = args.mediator_did.is_some();
+                #[cfg(not(feature = "didcomm"))]
+                let needs_identity_dc = false;
+                #[cfg(feature = "onboarding")]
+                let needs_identity_vta = args.vta_did.is_some();
+                #[cfg(not(feature = "onboarding"))]
+                let needs_identity_vta = false;
+                let needs_identity = needs_identity_dc || needs_identity_vta;
+                if needs_identity && !args.allow_plaintext_identity {
+                    anyhow::bail!(
+                        "this host needs an identity (--mediator-did or --vta-did) but no \
+                         --secrets was given. Pass --secrets with a `[secrets]` table (keyring, \
+                         encrypted_file or a secret manager, the same shape the VTA and VTC \
+                         take), or for a laptop or test only, --allow-plaintext-identity to keep its private keys in a \
+                         cleartext file under --data-dir"
+                    );
+                }
                 let mut config = vti_secrets::SecretsConfig::default();
                 config.backend = Some(vti_secrets::SecretBackend::Plaintext);
                 config.allow_plaintext = true;
-                tracing::warn!(
-                    data_dir = %args.data_dir.display(),
-                    "no --secrets given, so this host's identity is kept in a cleartext file \
-                     under --data-dir. Pass --secrets with a `[secrets]` table to use the \
-                     keyring or a secret manager, in the same shape the VTA and VTC take."
-                );
+                if needs_identity {
+                    tracing::warn!(
+                        data_dir = %args.data_dir.display(),
+                        "--allow-plaintext-identity: this host's identity is kept in a \
+                         cleartext file under --data-dir. Development only."
+                    );
+                }
                 config
             }
         };
@@ -554,6 +637,23 @@ async fn main() -> anyhow::Result<()> {
         },
     };
 
+    // This host's identity, from whichever source gives it one, bound before *any* carrier
+    // serves (framework SPEC §7.2 item 5). It used to be bound only inside the spawned
+    // mediator task, so a host on `--listen` with `--vta-did` and no mediator never bound
+    // it, and one with a mediator served HTTP for a moment before it did — either way
+    // accepting a document addressed to any `recipient`, which a hostile host could replay
+    // here within the freshness window.
+    #[cfg_attr(
+        not(any(feature = "didcomm", feature = "onboarding")),
+        allow(unused_mut)
+    )]
+    let mut host_did: Option<String> = None;
+    #[cfg(feature = "onboarding")]
+    if let Some(vta) = &vta_identity {
+        state.set_host_did(&vta.did)?;
+        host_did = Some(vta.did.clone());
+    }
+
     // Before the listener, for the same reason mirrors start first: a host that is going to
     // be reachable at a mediator should be reachable *by the time* it starts answering, and
     // an identity that will not load is a startup failure rather than something discovered
@@ -585,6 +685,10 @@ async fn main() -> anyhow::Result<()> {
         // Printed, not only logged. It is this host's *address* — the thing a member puts
         // after `?at=` — and an operator has to be able to copy it out of a terminal.
         println!("host DID: {}", identity.did);
+        // Bound here, before the task is spawned and before the listener below exists, so
+        // neither carrier answers a single request unbound.
+        room_host::didcomm::bind_identity(&state, &identity)?;
+        host_did = Some(identity.did.clone());
         let state = state.clone();
         mediator_task = Some(tokio::spawn(async move {
             if let Err(e) = room_host::didcomm::serve(state, identity, mediator_did).await {
@@ -635,6 +739,24 @@ async fn main() -> anyhow::Result<()> {
         );
     };
 
+    // The router is built — and with it the DID bound — before the socket is opened, so the
+    // first request this listener accepts is already held to the binding.
+    let app = room_host::serving_router(
+        state,
+        &args.allow_origin,
+        host_did.as_deref(),
+        &args.rate_limits.limits(),
+    )?;
+    if host_did.is_none() {
+        // The documented plain HTTP mode: no identity from any source, so nothing for a
+        // document's `recipient` to be compared against. Said once, so an operator who
+        // expected the binding learns at startup that this host does not have it.
+        tracing::warn!(
+            "this host has no DID, so it cannot hold a document's `recipient` to one \
+             (framework SPEC §7.2 item 5). Give it an identity (--vta-did or \
+             --mediator-did) to refuse documents addressed to another host"
+        );
+    }
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     tracing::info!(
         listen = %listen,
@@ -642,7 +764,12 @@ async fn main() -> anyhow::Result<()> {
         network_resolution = args.resolve_dids,
         "room host ready — storing records for rooms it does not govern"
     );
-    axum::serve(listener, router_with_origins(state, &args.allow_origin)).await?;
+    // With the peer's address: the door's per-address limit is keyed on it.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -673,6 +800,50 @@ mod tests {
     fn args(extra: &[&str]) -> Args {
         Args::try_parse_from(std::iter::once("room-host").chain(extra.iter().copied()))
             .expect("flags parse")
+    }
+
+    #[test]
+    fn rate_limits_default_to_the_vtc_room_ceiling_and_refuse_zero() {
+        assert_eq!(
+            args(&[]).rate_limits.limits(),
+            room_host::limits::HttpLimits::default()
+        );
+        let limits = args(&["--address-rate-burst", "50", "--total-rate-per-sec", "1000"])
+            .rate_limits
+            .limits();
+        assert_eq!(limits.address_burst.get(), 50);
+        assert_eq!(limits.address_interval_ms.get(), 10);
+        assert_eq!(limits.total.per_sec.get(), 1000);
+        assert_eq!(limits.total.burst.get(), 400);
+        for flag in [
+            "--address-rate-burst",
+            "--address-rate-interval-ms",
+            "--total-rate-per-sec",
+            "--total-rate-burst",
+        ] {
+            assert!(
+                Args::try_parse_from(["room-host", flag, "0"]).is_err(),
+                "{flag} 0"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_default_to_none_and_refuse_a_catch_all() {
+        assert!(args(&[]).rate_limits.trust_xff_cidrs.is_empty());
+        let named = args(&[
+            "--trust-xff-cidrs",
+            "10.0.0.0/8,192.168.1.1/32",
+            "--trust-xff-cidrs",
+            "::1/128",
+        ]);
+        assert_eq!(named.rate_limits.limits().trust_xff_cidrs.len(), 3);
+        for bad in ["0.0.0.0/0", "::/0", "not-a-cidr"] {
+            assert!(
+                Args::try_parse_from(["room-host", "--trust-xff-cidrs", bad]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

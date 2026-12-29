@@ -91,6 +91,9 @@ pub(crate) fn v0_1_lifecycle_entry(index: u64, entry: &serde_json::Value) -> Opt
 
 /// SHA-256 of the manifest's RFC 8785 (JCS) canonicalization, over the JSON as received.
 ///
+/// The digest of an election registered before `voting/election/register/0.5`;
+/// [`crate::rule_set::election_digest`] gives any election's, by the rules it runs under.
+///
 /// # Errors
 /// [`RuleError::Serialization`] if the value cannot be canonicalized.
 pub fn manifest_digest(manifest: &serde_json::Value) -> Result<[u8; 32], RuleError> {
@@ -248,7 +251,13 @@ pub fn check_manifest_serving(
     } else {
         check_trustees(m)?;
     }
-    if !(m.registration_opens_at <= m.voting_opens_at && m.voting_opens_at < m.voting_closes_at) {
+    // As instants: the manifest's text may spell any of them with an offset.
+    let (registration_opens, voting_opens, voting_closes) = (
+        m.registration_opens_at.system_time(),
+        m.voting_opens_at.system_time(),
+        m.voting_closes_at.system_time(),
+    );
+    if !(registration_opens <= voting_opens && voting_opens < voting_closes) {
         return Err(bad_manifest(
             "the times must satisfy registrationOpensAt <= votingOpensAt < votingClosesAt",
         ));
@@ -346,16 +355,26 @@ pub fn check_manifest_serving(
 /// parse, or one whose voting has already closed.
 pub fn check_new_manifest(
     manifest: &serde_json::Value,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Manifest, RuleError> {
     require_current_manifest(manifest)?;
     let m: Manifest =
         serde_json::from_value(manifest.clone()).map_err(|e| bad_manifest(e.to_string()))?;
     check_manifest(&m, None)?;
-    if m.voting_closes_at <= now {
+    check_not_closed(&m, now)?;
+    Ok(m)
+}
+
+/// Refuse a manifest whose voting has already closed at `now`: nobody could vote in it
+/// (`voting/election/register` consumer item 5).
+///
+/// # Errors
+/// [`RuleError::InvalidManifest`].
+pub fn check_not_closed(m: &Manifest, now: std::time::SystemTime) -> Result<(), RuleError> {
+    if m.voting_closes_at.system_time() <= now {
         return Err(bad_manifest("votingClosesAt is already past"));
     }
-    Ok(m)
+    Ok(())
 }
 
 fn bad_ballot(why: impl Into<String>) -> RuleError {

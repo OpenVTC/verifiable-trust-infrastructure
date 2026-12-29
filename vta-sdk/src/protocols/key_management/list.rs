@@ -16,6 +16,10 @@ pub struct ListKeysBody {
     pub status: Option<KeyStatus>,
     #[serde(default, alias = "context_id", skip_serializing_if = "Option::is_none")]
     pub context_id: Option<String>,
+    /// `keys/list/0.3`: only keys in this owner's namespace. Narrows what
+    /// the caller may already see; never sent on 0.2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

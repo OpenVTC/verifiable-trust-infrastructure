@@ -44,7 +44,8 @@ pub(super) async fn handle_revoke_statement(
         .await
         .and_then(|notice| {
             revoke_statement::Response::try_from(
-                revoke_statement::Response::builder().recorded_at(notice.recorded_at),
+                revoke_statement::Response::builder()
+                    .recorded_at(vta_sdk::tt_time::stamp(notice.recorded_at)),
             )
             .map_err(|e| AppError::Internal(format!("revoke-statement response: {e}")).into())
         });
@@ -127,7 +128,14 @@ pub(super) async fn handle_vetter_profile(
         Ok(b) => b,
         Err(reject) => return reject,
     };
-    match crate::vetting::profiles::publish(state, &vetter_did, &body, doc.issued_at).await {
+    match crate::vetting::profiles::publish(
+        state,
+        &vetter_did,
+        &body,
+        doc.issued_at.as_ref().map(|t| t.system_time()),
+    )
+    .await
+    {
         Ok(response) => success_response(&doc, response),
         Err(AppError::Forbidden(reason)) => reject_with_code(
             &doc,
@@ -290,6 +298,7 @@ mod vetter_grant_console_key_tests {
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             },
         )
@@ -305,8 +314,8 @@ mod vetter_grant_console_key_tests {
                 admin_did: admin_did.to_string(),
                 scope: DelegationScope::Console,
                 label: None,
-                created_at: chrono::Utc::now(),
-                expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+                created_at: std::time::SystemTime::now(),
+                expires_at: crate::clock::add(std::time::SystemTime::now(), crate::clock::days(1)),
                 last_used_at: None,
                 revoked_at: None,
                 revoked_by: None,

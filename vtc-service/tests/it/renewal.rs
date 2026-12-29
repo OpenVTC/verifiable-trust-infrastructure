@@ -13,6 +13,7 @@
 //! - Both signed VCs verify against the daemon's signer.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use affinidi_status_list::StatusPurpose;
 use axum::http::StatusCode;
@@ -191,7 +192,7 @@ async fn renew_preserves_personhood_when_already_asserted() {
         .unwrap()
         .unwrap();
     m.personhood = true;
-    m.personhood_asserted_at = Some(chrono::Utc::now());
+    m.personhood_asserted_at = Some(SystemTime::now());
     store_member(&fix.members_ks, &m).await.unwrap();
 
     let (status, body) = renew(&fix).await;
@@ -227,7 +228,7 @@ async fn renew_default_downgrades_when_policy_drops_flag() {
         .unwrap()
         .unwrap();
     m.personhood = true;
-    m.personhood_asserted_at = Some(chrono::Utc::now());
+    m.personhood_asserted_at = Some(SystemTime::now());
     store_member(&fix.members_ks, &m).await.unwrap();
 
     // Activate a strict deny-all personhood policy via the
@@ -242,9 +243,9 @@ async fn renew_default_downgrades_when_policy_drops_flag() {
         purpose: vtc_service::policy::PolicyPurpose::Personhood,
         rego_source: src.into(),
         sha256: sha,
-        activated_at: Some(chrono::Utc::now()),
+        activated_at: Some(SystemTime::now()),
         author_did: "did:key:test".into(),
-        created_at: chrono::Utc::now(),
+        created_at: SystemTime::now(),
         version: 1,
         name: None,
         description: None,

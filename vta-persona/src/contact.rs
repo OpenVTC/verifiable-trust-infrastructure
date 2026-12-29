@@ -471,7 +471,10 @@ impl PersonaStore {
         retain_days: i64,
     ) -> Result<usize, AppError> {
         let _guard = self.write_lock.lock().await;
-        let cutoff = chrono::Utc::now() - chrono::Duration::days(retain_days);
+        let cutoff = crate::time_fmt::shift(
+            std::time::SystemTime::now(),
+            retain_days.saturating_mul(-86_400),
+        );
 
         let rows = self
             .ks
@@ -488,7 +491,7 @@ impl PersonaStore {
             let superseded = r
                 .superseded_at
                 .as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+                .and_then(crate::time_fmt::parse_rfc3339);
             if superseded.is_some_and(|t| t < cutoff) {
                 self.ks.remove(k).await?;
                 removed += 1;
@@ -533,7 +536,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(vta_keyspaces::PERSONA).unwrap();
         (dir, PersonaStore::new(ks, [13u8; 32]))
     }

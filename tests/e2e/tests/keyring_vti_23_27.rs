@@ -212,17 +212,21 @@ fn vti_23_key_export_needs_key_export_over_tsp_didcomm_and_https() {
             .create_key(key_in_context("exportable-persona-key".into()))
             .await
             .expect("a context admin creates a key");
+        // The key is in its creator's namespace; every other caller names it
+        // with `keyOwner` (VTI-B084).
+        let (owner, _) = did_key_from_seed(0xC8);
+        let key_ref = || vta_sdk::keys::KeyRef::with_owner(&key.key_id, Some(owner.as_str()));
 
         for (transport, client) in admins.iter().filter(|(t, _)| *t != "https") {
             let secret = client
-                .get_key_secret(&key.key_id)
+                .get_key_secret(key_ref())
                 .await
                 .unwrap_or_else(|e| panic!("{transport}: a holder of key-export exports: {e}"));
             assert_eq!(secret.key_id, key.key_id, "{transport}");
         }
         for (transport, client) in &managers {
             let err = client
-                .get_key_secret(&key.key_id)
+                .get_key_secret(key_ref())
                 .await
                 .expect_err("an initiator does not carry key-export");
             assert!(err.is_auth(), "{transport}: {err}");

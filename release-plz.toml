@@ -46,12 +46,19 @@ git_release_enable = true
 # Label the Release PR so it is obvious in the queue and easy to filter.
 pr_labels = ["release"]
 
-# Publishing runs `cargo publish` per crate in dependency order, verify build
-# included. vtc-service once needed `--no-verify` here because its build.rs
-# npm-built the admin UI into the source tree, which cargo rejects. It no longer
-# does either: the package carries the web bundles pre-built (publish.yml runs
+# Publishing runs `cargo publish --no-verify` per crate in dependency order.
+# The verify build is not skipped, it is moved (SEC-4254): it compiles every
+# dependency's build script and proc macro, and the publishing job holds
+# `id-token: write`, which lets any process in it mint a crates.io token. So
+# publish.yml's `release-plz-verify` job, which holds nothing, packages and
+# verify-builds every crate about to publish (scripts/release-verify.py), and
+# the publishing job compiles nothing (it sets RUSTC=/bin/false, so removing
+# this line fails the release rather than building beside the token).
+#
+# vtc-service's package carries the web bundles pre-built (publish.yml runs
 # `scripts/build-vtc-web-bundles.sh` first), and build.rs bakes those without
 # touching npm when it finds no `admin-ui/package.json`.
+publish_no_verify = true
 
 
 # Which crates the API check covers is `EXCLUDED` in scripts/semver-report.sh:

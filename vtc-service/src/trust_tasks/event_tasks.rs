@@ -32,6 +32,7 @@
 //! `204` and opens nothing.
 
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
 use serde_json::Value;
 use trust_tasks_rs::{ErrorPayload, Payload, RejectReason, TrustTask};
@@ -59,7 +60,7 @@ pub(crate) const UNRECORDED_RESPONSES: &[&str] = &[SUBSCRIBE_TYPE];
 
 /// The subscribe acceptance window: four minutes of age plus the spine's
 /// 60 seconds of skew — five minutes in all (consumer rule 2).
-const MAX_SUBSCRIBE_AGE: chrono::TimeDelta = chrono::TimeDelta::minutes(4);
+const MAX_SUBSCRIBE_AGE: std::time::Duration = std::time::Duration::from_secs(4 * 60);
 
 fn refuse(doc: &TrustTask<Value>, code: &str, message: &str) -> TrustTaskOutcome {
     reject_with_code(doc, extended_code(code), message, None)
@@ -88,7 +89,7 @@ pub(super) async fn handle_subscribe(
 
     let mut window = super::freshness_policy();
     window.max_age = Some(MAX_SUBSCRIBE_AGE);
-    if let Err(reason) = doc.validate_freshness(chrono::Utc::now(), &window) {
+    if let Err(reason) = doc.validate_freshness(SystemTime::now(), &window) {
         return reject_with(&doc, reason);
     }
 
@@ -147,7 +148,7 @@ pub(super) async fn handle_subscribe(
         &requested,
         resume_token,
         parent_thread,
-        doc.expires_at,
+        doc.expires_at.as_ref().map(|t| t.system_time()),
     )
     .await
     {

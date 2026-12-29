@@ -74,8 +74,12 @@ struct State {
     settle: Duration,
 }
 
-/// One keyspace's write state, shared by every handle for that keyspace.
-pub(crate) struct KeyspaceWrites(Mutex<State>);
+/// One keyspace's write state, shared by every handle for that keyspace, and
+/// the scope its tickets are counted in ([`KeyspaceWrites::scope`]).
+pub(crate) struct KeyspaceWrites(Mutex<State>, u64);
+
+/// The next [`KeyspaceWrites::scope`]: unique in the process, never reused.
+static NEXT_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Default for KeyspaceWrites {
     fn default() -> Self {
@@ -85,12 +89,22 @@ impl Default for KeyspaceWrites {
 
 impl KeyspaceWrites {
     fn with_settle(settle: Duration) -> Self {
-        Self(Mutex::new(State {
-            generation: 0,
-            in_flight: 0,
-            unknown_since: None,
-            settle,
-        }))
+        Self(
+            Mutex::new(State {
+                generation: 0,
+                in_flight: 0,
+                unknown_since: None,
+                settle,
+            }),
+            NEXT_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Which keyspace a ticket was taken from: a ticket is a count of this
+    /// keyspace's writes, so two keyspaces (two stores in one process) can
+    /// hand out the same one. A cache kept outside the handle keys by both.
+    pub(crate) fn scope(&self) -> u64 {
+        self.1
     }
 
     fn state(&self) -> MutexGuard<'_, State> {

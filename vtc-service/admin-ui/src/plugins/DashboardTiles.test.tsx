@@ -18,6 +18,7 @@ const reads = vi.hoisted(() => ({
   failMembers: false,
   served: [] as string[],
   actions: [] as unknown[],
+  viewerLabel: null as string | null,
 }));
 
 vi.mock("@/lib/api", async (original) => ({
@@ -31,7 +32,10 @@ vi.mock("@/lib/api", async (original) => ({
       Array.from({ length: n }, (_, i) => ({ id: `x${i}`, did: `did:key:z${i}`, status }));
     if (type === MEMBERS) {
       if (reads.failMembers) throw { status: 403, message: "does not hold vtc.members.manage" };
-      return { items: rows(reads.members), nextCursor: null, totalEstimate: reads.members };
+      const items = reads.viewerLabel
+        ? [...rows(reads.members), { id: "me", did: "did:key:z6MkAdmin", label: reads.viewerLabel }]
+        : rows(reads.members);
+      return { items, nextCursor: null, totalEstimate: reads.members };
     }
     if (type === JOINS)
       return { items: rows(reads.pending, "pending"), nextCursor: null, totalEstimate: reads.pending };
@@ -72,6 +76,7 @@ beforeEach(() => {
   reads.failMembers = false;
   reads.served = [];
   reads.actions = [];
+  reads.viewerLabel = null;
 });
 
 describe("the dashboard's community tiles", () => {
@@ -152,6 +157,19 @@ describe("the redesigned dashboard", () => {
     const title = await screen.findByRole("heading", { level: 2 });
     expect(title.textContent).toMatch(/^Good (morning|afternoon|evening)/);
     expect(screen.getByRole("navigation", { name: "Breadcrumb" }).textContent).toBe("Overview");
+  });
+
+  // The install bootstrap labels the first administrator's ACL entry
+  // "first admin (install bootstrap)"; taking a label's first word greeted a
+  // fresh install with "Good morning, first". A label is no person's name.
+  it("greets nobody by an ACL label, the bootstrap administrator's included", async () => {
+    reads.viewerLabel = "first admin (install bootstrap)";
+    renderWithProviders(<Dashboard />, { whoami: viewer([]) });
+    await waitFor(() =>
+      expect(reads.calls.some(([t, p]) => t === MEMBERS && p.limit === 200)).toBe(true),
+    );
+    const title = await screen.findByRole("heading", { level: 2 });
+    await waitFor(() => expect(title.textContent).toMatch(/^Good (morning|afternoon|evening)$/));
   });
 
   it("offers Invite a member only to a viewer who can issue invitations", async () => {

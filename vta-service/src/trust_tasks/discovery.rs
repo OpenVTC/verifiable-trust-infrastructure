@@ -38,14 +38,30 @@ use super::helpers::{parse_payload, success_response};
 /// second source of truth, and an overstated discovery response is worse than
 /// none: a client believes a task is available and finds out on a live call,
 /// which on DIDComm is a 30-second timeout with no explanation.
+// trust-tasks-rs 0.45.3 marks trust-task-discovery/0.4 superseded by 0.5;
+// 0.4 is what this workspace speaks until it moves.
+#[allow(deprecated)]
 pub(super) async fn handle_trust_task_discovery(
-    _state: &AppState,
-    _auth: &AuthClaims,
+    #[cfg_attr(not(feature = "hcp"), allow(unused))] state: &AppState,
+    #[cfg_attr(not(feature = "hcp"), allow(unused))] auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
     #[allow(deprecated)] // 0.3 is superseded, and still answered
     use trust_tasks_rs::specs::trust_task_discovery::v0_3;
     use trust_tasks_rs::specs::trust_task_discovery::v0_4;
+
+    #[allow(unused_mut)]
+    let mut served = super::dispatched_uris();
+    // The HCP agent client reaches discovery with no ACL entry (hcp.md §9.4):
+    // a caller the ACL does not know is told only what it may invoke. A store
+    // error tells it the same — never more.
+    #[cfg(feature = "hcp")]
+    if !matches!(
+        vti_common::acl::get_acl_entry(&state.acl_ks, &auth.did).await,
+        Ok(Some(_))
+    ) {
+        served.retain(|u| super::hcp::stranger_may_invoke(u));
+    }
 
     if doc.type_uri.for_routing().to_string() == discovery::DISCOVERY_V0_3 {
         #[allow(deprecated)]
@@ -53,19 +69,13 @@ pub(super) async fn handle_trust_task_discovery(
             Ok(r) => r,
             Err(resp) => return resp,
         };
-        return success_response(
-            &doc,
-            discovery::respond_v0_3(super::dispatched_uris(), &req),
-        );
+        return success_response(&doc, discovery::respond_v0_3(served, &req));
     }
     let req: v0_4::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    success_response(
-        &doc,
-        discovery::respond_v0_4(super::dispatched_uris(), &req),
-    )
+    success_response(&doc, discovery::respond_v0_4(served, &req))
 }
 
 #[cfg(test)]
@@ -75,6 +85,9 @@ mod tests {
 
     /// What this VTA answers a discovery 0.4 query with, read back as a
     /// discoverer reads it.
+    // trust-tasks-rs 0.45.3 marks trust-task-discovery/0.4 superseded by 0.5;
+    // 0.4 is what this workspace speaks until it moves.
+    #[allow(deprecated)]
     fn advertised() -> AcceptanceWindow {
         let response = vti_common::trust_task::discovery::respond_v0_4(
             crate::trust_tasks::dispatched_uris(),
@@ -100,7 +113,7 @@ mod tests {
         let advertised = advertised();
         let applied = super::super::freshness_policy();
         assert_eq!(Some(advertised.max_age), applied.max_age);
-        assert_eq!(advertised.clock_skew, applied.skew);
+        assert_eq!(Some(advertised.clock_skew), Some(applied.skew));
         assert_eq!(advertised.expiry_horizon, applied.expiry_horizon);
     }
 
@@ -113,18 +126,18 @@ mod tests {
         let horizon = w
             .expiry_horizon
             .expect("VTI-OPS-028: a horizon is advertised");
-        let issued = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0);
+        let issued = vta_sdk::tt_time::truncate_to_seconds(crate::clock::now());
         let mut doc = trust_tasks_rs::TrustTask::new(
             "urn:uuid:00000000-0000-4000-8000-000000000000".to_string(),
             "https://trusttasks.org/spec/acl/list/0.4".parse().unwrap(),
             serde_json::json!({}),
         );
-        doc.issued_at = Some(issued);
-        doc.expires_at = Some(issued + chrono::TimeDelta::days(365));
+        doc.issued_at = Some(vta_sdk::tt_time::stamp(issued));
+        doc.expires_at = Some(vta_sdk::tt_time::stamp(issued + crate::clock::days(365)));
         let policy = super::super::freshness_policy();
         let edge = issued + horizon + w.clock_skew;
         assert!(
-            doc.validate_freshness(edge - chrono::TimeDelta::seconds(1), &policy)
+            doc.validate_freshness(edge - std::time::Duration::from_secs(1), &policy)
                 .is_ok()
         );
         assert!(doc.validate_freshness(edge, &policy).is_err());
@@ -138,7 +151,7 @@ mod tests {
     #[test]
     fn vti_trn_047_a_document_at_the_advertised_edge_is_accepted_and_one_past_it_refused() {
         let w = advertised();
-        let now = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0);
+        let now = vta_sdk::tt_time::truncate_to_seconds(crate::clock::now());
         let doc = |issued| {
             let mut d = trust_tasks_rs::TrustTask::new(
                 "urn:uuid:00000000-0000-4000-8000-000000000000".to_string(),
@@ -151,11 +164,52 @@ mod tests {
         let policy = super::super::freshness_policy();
         let edge = now - w.max_age - w.clock_skew;
         assert!(
-            doc(edge + chrono::TimeDelta::seconds(1))
-                .validate_freshness(now, &policy)
-                .is_ok()
+            doc(vta_sdk::tt_time::stamp(
+                edge + std::time::Duration::from_secs(1)
+            ))
+            .validate_freshness(now, &policy)
+            .is_ok()
         );
-        assert!(doc(edge).validate_freshness(now, &policy).is_err());
+        assert!(
+            doc(vta_sdk::tt_time::stamp(edge))
+                .validate_freshness(now, &policy)
+                .is_err()
+        );
+    }
+
+    /// VTI-B041: the published discovery schema bounds `patterns` at 16, and
+    /// this VTA validates every payload against its schema before a handler
+    /// runs, so an oversized pattern list is refused before any matching. The
+    /// bridge forwards what it is given; this is the bound that holds.
+    #[tokio::test]
+    async fn an_oversized_pattern_list_is_refused_before_matching() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        for uri in [
+            vta_sdk::trust_tasks::TASK_TRUST_TASK_DISCOVERY_0_4,
+            vta_sdk::trust_tasks::TASK_TRUST_TASK_DISCOVERY_0_3,
+        ] {
+            let doc = |n: usize| -> trust_tasks_rs::TrustTask<serde_json::Value> {
+                let patterns: Vec<String> = (0..n).map(|i| format!("p{i}/*")).collect();
+                serde_json::from_value(serde_json::json!({
+                    "id": "urn:uuid:00000000-0000-0000-0000-000000000041",
+                    "type": uri,
+                    "payload": { "patterns": patterns },
+                }))
+                .expect("valid trust task")
+            };
+            assert!(
+                super::super::validate_payload(&state, uri, &doc(16))
+                    .await
+                    .is_none(),
+                "{uri}: sixteen patterns are within the bound"
+            );
+            assert!(
+                super::super::validate_payload(&state, uri, &doc(17))
+                    .await
+                    .is_some(),
+                "{uri}: a seventeenth pattern is refused"
+            );
+        }
     }
 
     /// Discovery answers from the dispatch table, and that table is non-trivial.

@@ -59,6 +59,13 @@
 //!    (refused like rule 5) and `keys/derive-and-sign*` cannot reach it
 //!    (rule 5 confines it to [`DELEGATED_IDENTITY_ROOT`]), so the node itself
 //!    never leaves the VTA.
+//! 9. **An existing key is recorded again only in the context that owns it**
+//!    ([`check_key_of_context`]). Naming a key for a new record (a new DID's
+//!    verification method) must not move it into another context: the new
+//!    record would carry a path from the source context's hierarchy under the
+//!    target's holders. Export applies the same owner test to a stored record.
+//!    Ownership is evaluated against the contexts that exist at the time of the
+//!    check, read whole: an unreadable context row refuses, never skips.
 //!
 //! ## The doors
 //!
@@ -71,7 +78,14 @@
 //! | Derive a member's events key's seed (VTI-EVT-212, its own domain) | [`authorize_pcs_derivation`] → [`AuthorizedPcsDerivation::events_seed`] |
 //! | Search a context's PCS member keys for one identifier | [`authorize_pcs_search`] → [`AuthorizedPcsSearch::find`] (bounded by [`PCS_SEARCH_MAX_DERIVATIONS`]) |
 //! | Derive an instance secret (the HCP `subject.id` and `ref` keys) | [`derive_instance_secret`] → a domain-separated 32-byte key |
+//! | Delegated-identity key at an authorized path | [`derive_delegated_identity_key`] |
+//! | An imported key's secret | [`KeyEngine::imported_secret`] |
+//! | A key the VTA recorded outside the key store, at a path inside its context's base (a did:webvh authorization key, a rotated method) | [`derive_secret_in_base`] |
 //! | Raw seed bytes | [`crate::seeds::load_seed_bytes`]. **Restricted:** see below |
+//!
+//! Every door takes the [`KeyEngine`], not a `SeedStore`: the engine loads the
+//! seed for a door and hands it to nothing else (`KeyEngine::load_seed` is
+//! crate-private), so code given an engine can reach keys only through here.
 //!
 //! [`RecordKey`] deliberately holds its BIP-32 root privately and exposes only
 //! derivations at the record's own path, so a caller given one cannot derive
@@ -97,8 +111,7 @@ use vti_common::store::KeyspaceHandle;
 use zeroize::Zeroizing;
 
 use crate::derivation::{Bip32Extension, P256Secret};
-use crate::seed_store::SeedStore;
-use crate::seeds::load_seed_bytes;
+use crate::engine::KeyEngine;
 use crate::{KeyOrigin, KeyRecord, KeyType, encode_private_multibase, encode_public_multibase};
 
 /// The subtree reserved for delegated identities that `keys/derive-and-sign*`
@@ -149,6 +162,10 @@ pub enum CustodyViolation {
     RecordContextMissing { key_id: String, context_id: String },
     /// A record whose origin is not `Derived` was presented for derivation.
     NotDerived { key_id: String },
+    /// A key recorded outside the key store (a did:webvh authorization key's
+    /// handle, a rotated method's path) lies outside the base of the context
+    /// that holds it.
+    OutsideBase { path: String, base: String },
     /// A key referenced from a context-scoped resource (e.g. a vault entry's
     /// `signingKeyId`) is not in that resource's context or a descendant of it.
     /// Rule 7.
@@ -157,6 +174,18 @@ pub enum CustodyViolation {
         record_context: Option<String>,
         scope_context: String,
     },
+    /// A key named to serve a new record in `target_context` (an existing key
+    /// given as a new DID's verification method) is not that context's own:
+    /// its record names another context, or none. Rule 9.
+    KeyOfAnotherContext {
+        key_id: String,
+        record_context: Option<String>,
+        target_context: String,
+    },
+    /// A stored record's derivation path is not owned (rule 3) by the context
+    /// the record names, though it may lie inside that context's base: a
+    /// descendant's key recorded under its ancestor. Rule 9, at use or release.
+    RecordPathNotOwned { key_id: String, context_id: String },
 }
 
 impl fmt::Display for CustodyViolation {
@@ -215,6 +244,11 @@ impl fmt::Display for CustodyViolation {
             Self::NotDerived { key_id } => {
                 write!(f, "key `{key_id}` is not a derived key")
             }
+            Self::OutsideBase { path, base } => write!(
+                f,
+                "derivation path `{path}` is outside the context base `{base}` that holds it; \
+                 refusing to derive it"
+            ),
             Self::KeyOutsideScope {
                 key_id,
                 record_context,
@@ -225,6 +259,23 @@ impl fmt::Display for CustodyViolation {
                  `{scope_context}`: a key referenced from a context-scoped resource must \
                  be in that context or a descendant of it (VTI-CTX-002)",
                 describe_context(record_context.as_deref()),
+            ),
+            Self::KeyOfAnotherContext {
+                key_id,
+                record_context,
+                target_context,
+            } => write!(
+                f,
+                "key `{key_id}` belongs to {} and cannot be recorded under context \
+                 `{target_context}`: an existing key serves a new record only in the context \
+                 whose key hierarchy it was derived from (VTI-KEY-030, VTI-KEY-032). Mint a \
+                 key in `{target_context}` instead",
+                describe_context(record_context.as_deref()),
+            ),
+            Self::RecordPathNotOwned { key_id, context_id } => write!(
+                f,
+                "key `{key_id}` is recorded under context `{context_id}`, but its derivation \
+                 path is not that context's own; refusing it (VTI-KEY-032)"
             ),
         }
     }
@@ -348,6 +399,30 @@ pub fn check_delegated_identity_path(path: &str) -> Result<DerivationPath, Custo
     Ok(parsed)
 }
 
+/// Derive a delegated identity's Ed25519 signing key (seed form) at `path`,
+/// which [`check_delegated_identity_path`] confines to
+/// [`DELEGATED_IDENTITY_ROOT`] here as well as wherever the caller checked it.
+/// The seed and root are dropped (zeroized) before this returns; only the key
+/// at `path` leaves. The caller authorizes the *actor* (super-admin, audited)
+/// before asking.
+pub async fn derive_delegated_identity_key(
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    path: &str,
+) -> Result<Zeroizing<[u8; 32]>, AppError> {
+    let parsed = check_delegated_identity_path(path)?;
+    let seed = engine
+        .load_seed(keys_ks, None)
+        .await
+        .map_err(|e| AppError::Internal(format!("{e}")))?;
+    let root = ExtendedSigningKey::from_seed(&seed)
+        .map_err(|e| key_derivation_error(format!("failed to create BIP-32 root key: {e}")))?;
+    let node = root
+        .derive(&parsed)
+        .map_err(|e| key_derivation_error(format!("derivation failed: {e}")))?;
+    Ok(Zeroizing::new(*node.signing_key.as_bytes()))
+}
+
 /// Rule 7: a key referenced from a resource in `scope_context` must be in
 /// that context or one of its descendants. A context-less key (the VTA's own)
 /// is never in scope for a context-scoped resource.
@@ -366,6 +441,56 @@ pub fn check_key_in_scope(record: &KeyRecord, scope_context: &str) -> Result<(),
             scope_context: scope_context.to_string(),
         }),
     }
+}
+
+/// Rule 9: an existing key may be recorded again (as a new DID's verification
+/// method, say) only in the context that owns it: its record must name
+/// `context_id`, and a derived key's path must belong to `context_id` by rule 3
+/// (the deepest base strictly above it).
+///
+/// Checking the record's context alone is not enough. A caller that reaches two
+/// contexts could otherwise plant a record in one whose key derives from the
+/// other's hierarchy, and every later per-context use, release or export of the
+/// first would act on the second's key. Rule 6 catches a path outside the
+/// record's base at derivation time, but a child context's path sits inside its
+/// parent's base, so only the owner test here refuses that copy.
+///
+/// Also what an export applies to a stored record against its own context
+/// (`context_id` = the record's), so a record that rule 6 would pass but rule 3
+/// does not is never released.
+///
+/// `contexts` yields every context's `(id, base_path)`, as they exist **now**:
+/// ownership is evaluated against the current set of contexts, so the caller
+/// must read it whole (a skipped, unreadable child would hand its paths to its
+/// parent) and in the same request. A non-derived record (imported) has no
+/// path to check; its record's context is the whole test.
+pub fn check_key_of_context<'a, I>(
+    record: &KeyRecord,
+    context_id: &str,
+    contexts: I,
+) -> Result<(), CustodyViolation>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    if record.context_id.as_deref() != Some(context_id) {
+        return Err(CustodyViolation::KeyOfAnotherContext {
+            key_id: record.key_id.clone(),
+            record_context: record.context_id.clone(),
+            target_context: context_id.to_string(),
+        });
+    }
+    if record.origin == KeyOrigin::Derived {
+        let path = parse_path(&record.derivation_path)?;
+        // Neither reserved subtree is any context's base, so `owning_context`
+        // answers `None` there and the comparison below refuses it.
+        if owning_context(&path, contexts) != Some(context_id) {
+            return Err(CustodyViolation::RecordPathNotOwned {
+                key_id: record.key_id.clone(),
+                context_id: context_id.to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// A stored record whose derivation is authorized by the custody rules.
@@ -439,9 +564,10 @@ impl AuthorizedRecordDerivation {
     pub async fn load(
         self,
         keys_ks: &KeyspaceHandle,
-        seed_store: &dyn SeedStore,
+        engine: &KeyEngine,
     ) -> Result<RecordKey, AppError> {
-        let seed = load_seed_bytes(keys_ks, seed_store, self.seed_id)
+        let seed = engine
+            .load_seed(keys_ks, self.seed_id)
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
         let root = ExtendedSigningKey::from_seed(&seed)
@@ -519,9 +645,9 @@ impl AuthorizedPcsDerivation {
     pub async fn seed(
         self,
         keys_ks: &KeyspaceHandle,
-        seed_store: &dyn SeedStore,
+        engine: &KeyEngine,
     ) -> Result<Zeroizing<[u8; 32]>, AppError> {
-        Ok(pcs_member_seed_of(&self.node(keys_ks, seed_store).await?))
+        Ok(pcs_member_seed_of(&self.node(keys_ks, engine).await?))
     }
 
     /// The 32-byte seed a member's **events** engine builds its key from
@@ -530,11 +656,11 @@ impl AuthorizedPcsDerivation {
     pub async fn events_seed(
         self,
         keys_ks: &KeyspaceHandle,
-        seed_store: &dyn SeedStore,
+        engine: &KeyEngine,
     ) -> Result<Zeroizing<[u8; 32]>, AppError> {
         Ok(domain_seed_of(
             PCS_EVENTS_KEY_DOMAIN,
-            &self.node(keys_ks, seed_store).await?,
+            &self.node(keys_ks, engine).await?,
         ))
     }
 
@@ -543,9 +669,10 @@ impl AuthorizedPcsDerivation {
     async fn node(
         self,
         keys_ks: &KeyspaceHandle,
-        seed_store: &dyn SeedStore,
+        engine: &KeyEngine,
     ) -> Result<ExtendedSigningKey, AppError> {
-        let seed = load_seed_bytes(keys_ks, seed_store, self.seed_id)
+        let seed = engine
+            .load_seed(keys_ks, self.seed_id)
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
         let root = ExtendedSigningKey::from_seed(&seed)
@@ -622,12 +749,13 @@ impl InstanceSecret {
 /// rotation, and a backup and restore, unchanged.
 pub async fn derive_instance_secret(
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     which: InstanceSecret,
 ) -> Result<Zeroizing<[u8; 32]>, AppError> {
     use sha2::{Digest, Sha256};
     let path = parse_path(which.path()).map_err(AppError::from)?;
-    let seed = load_seed_bytes(keys_ks, seed_store, None)
+    let seed = engine
+        .load_seed(keys_ks, None)
         .await
         .map_err(|e| AppError::Internal(format!("{e}")))?;
     let root = ExtendedSigningKey::from_seed(&seed)
@@ -640,6 +768,58 @@ pub async fn derive_instance_secret(
     hasher.update(which.domain());
     hasher.update(node_bytes.as_slice());
     Ok(Zeroizing::new(hasher.finalize().into()))
+}
+
+/// A key at `path`, which must lie strictly inside `base`: rule 6 for keys
+/// the VTA allocated under a context's base and recorded outside the key store
+/// (a did:webvh authorization key's handle, a rotated verification method's
+/// path), where there is no [`KeyRecord`] for [`authorize_record_derivation`].
+///
+/// `base` is the holding context's base as stored, never a value from a
+/// request; `seed_id` the generation the key was minted from (`None`: the
+/// active one). A path outside `base`, or inside the reserved instance-secret
+/// subtree, is refused before the seed is read.
+pub async fn derive_secret_in_base(
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    seed_id: Option<u32>,
+    base: &str,
+    path: &str,
+    key_type: &KeyType,
+) -> Result<Secret, AppError> {
+    let base_path = parse_path(base).map_err(AppError::from)?;
+    let parsed = parse_path(path).map_err(AppError::from)?;
+    if is_in_instance_secret_root(&parsed) {
+        return Err(CustodyViolation::InsideInstanceSecretRoot {
+            path: path.to_string(),
+        }
+        .into());
+    }
+    if !is_strictly_within(&base_path, &parsed) {
+        return Err(CustodyViolation::OutsideBase {
+            path: path.to_string(),
+            base: base.to_string(),
+        }
+        .into());
+    }
+    let seed = engine
+        .load_seed(keys_ks, seed_id)
+        .await
+        .map_err(crate::engine::seed_load_error)?;
+    let root = ExtendedSigningKey::from_seed(&seed)
+        .map_err(|e| key_derivation_error(format!("failed to create BIP-32 root key: {e}")))?;
+    match key_type {
+        KeyType::Ed25519 => root.derive_ed25519(path),
+        KeyType::X25519 => root.derive_x25519(path),
+        KeyType::MlDsa44 => root.derive_ml_dsa_44(path),
+        KeyType::MlDsa65 => root.derive_ml_dsa_65(path),
+        KeyType::MlDsa87 => root.derive_ml_dsa_87(path),
+        KeyType::MlKem1024 => root.derive_ml_kem_1024(path),
+        KeyType::MlKem768X25519 => root.derive_mlkem768_x25519(path),
+        other => Err(AppError::Validation(format!(
+            "a {other} key cannot be derived as a resolver secret"
+        ))),
+    }
 }
 
 /// The most PCS member keys one [`AuthorizedPcsSearch`] derives: candidate
@@ -720,7 +900,7 @@ impl AuthorizedPcsSearch {
     pub async fn find<F>(
         self,
         keys_ks: &KeyspaceHandle,
-        seed_store: &dyn SeedStore,
+        engine: &KeyEngine,
         skip: &std::collections::HashSet<String>,
         matches: F,
     ) -> Result<PcsSearchOutcome, AppError>
@@ -754,7 +934,7 @@ impl AuthorizedPcsSearch {
         // (and zeroized) as soon as the base node is derived from it.
         let mut bases = Vec::with_capacity(generations.len());
         for seed_id in generations {
-            let seed = match load_seed_bytes(keys_ks, seed_store, Some(seed_id)).await {
+            let seed = match engine.load_seed(keys_ks, Some(seed_id)).await {
                 Ok(s) => s,
                 Err(e) if seed_id != active => {
                     tracing::warn!(
@@ -851,9 +1031,64 @@ impl RecordKey {
         self.root.derive_x25519(&self.path_str)
     }
 
+    /// ML-KEM-1024 [`Secret`] at the record's path: the key-agreement secret
+    /// that opens the hybrid post-quantum DIDComm envelope addressed to the
+    /// record's key. Refused for a record of any other type, since the
+    /// derivation would otherwise mint an ML-KEM key the record never named.
+    pub fn ml_kem_1024_secret(&self) -> Result<Secret, AppError> {
+        if self.key_type != KeyType::MlKem1024 {
+            return Err(AppError::Validation(format!(
+                "the record is a {} key, not an ML-KEM-1024 one",
+                self.key_type
+            )));
+        }
+        self.root.derive_ml_kem_1024(&self.path_str)
+    }
+
     /// P-256 secret at the record's path.
     pub fn p256_secret(&self) -> Result<P256Secret, AppError> {
         self.root.derive_p256(&self.path_str)
+    }
+
+    /// Sign `message` with the record's key, as its key type says: EdDSA for
+    /// Ed25519, ES256 for P-256, ML-DSA-44 / -65 / -87 (pure, empty context)
+    /// for an ML-DSA key, from the same seed its public key was derived from.
+    /// The secret is built in zeroizing memory and dropped here; only the
+    /// signature leaves. Any other key type is refused.
+    pub fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, AppError> {
+        let ml_dsa = |set, algorithm| -> Result<vta_signing::SigningSecret, AppError> {
+            let seed = crate::derivation::ml_dsa_seed(&self.root, &self.path_str, set)?;
+            vta_signing::SigningSecret::ml_dsa_from_seed(algorithm, seed.as_slice())
+                .map_err(|e| AppError::Internal(format!("invalid ML-DSA seed: {e}")))
+        };
+        let secret = match self.key_type {
+            KeyType::MlDsa44 => ml_dsa(
+                crate::derivation::MlDsaSet::MlDsa44,
+                vta_signing::Algorithm::MlDsa44,
+            )?,
+            KeyType::MlDsa65 => ml_dsa(
+                crate::derivation::MlDsaSet::MlDsa65,
+                vta_signing::Algorithm::MlDsa65,
+            )?,
+            KeyType::MlDsa87 => ml_dsa(
+                crate::derivation::MlDsaSet::MlDsa87,
+                vta_signing::Algorithm::MlDsa87,
+            )?,
+            KeyType::P256 => {
+                vta_signing::SigningSecret::from_p256_secret(&self.p256_secret()?.secret_key)
+            }
+            KeyType::Ed25519 => {
+                let bytes = self.ed25519_signing_key_bytes()?;
+                vta_signing::SigningSecret::ed25519_from_slice(bytes.as_slice())
+                    .map_err(|e| AppError::Internal(format!("invalid Ed25519 key: {e}")))?
+            }
+            ref other => {
+                return Err(AppError::Validation(format!(
+                    "signing with a {other} key is not supported"
+                )));
+            }
+        };
+        Ok(secret.sign_message(message))
     }
 
     /// `(public, private)` multibase for the record's key type. This is the one
@@ -864,6 +1099,21 @@ impl RecordKey {
             KeyType::X25519 => secret_pair(self.root.derive_x25519(&self.path_str)?)?,
             KeyType::MlDsa44 => secret_pair(self.root.derive_ml_dsa_44(&self.path_str)?)?,
             KeyType::MlDsa65 => secret_pair(self.root.derive_ml_dsa_65(&self.path_str)?)?,
+            KeyType::MlDsa87 => secret_pair(self.root.derive_ml_dsa_87(&self.path_str)?)?,
+            KeyType::MlKem1024 => secret_pair(self.root.derive_ml_kem_1024(&self.path_str)?)?,
+            // No private multicodec exists (keys/_shared/0.5 §10.4): the seed
+            // is exported unprefixed under `KeyType::private_multibase_base`.
+            KeyType::MlKem768X25519 => {
+                let seed = crate::derivation::mlkem768_x25519_seed(&self.root, &self.path_str)?;
+                let secret = Secret::generate_mlkem768_x25519(None, Some(&seed));
+                let public = secret
+                    .get_public_keymultibase()
+                    .map_err(|e| AppError::Internal(format!("{e}")))?;
+                (
+                    public,
+                    encode_private_multibase(&KeyType::MlKem768X25519, seed.as_slice()),
+                )
+            }
             KeyType::P256 => {
                 let p256 = self.root.derive_p256(&self.path_str)?;
                 let point = p256.secret_key.public_key().to_sec1_point(true);
@@ -904,7 +1154,6 @@ pub fn is_fully_hardened(path: &DerivationPath) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use vta_sdk::keys::KeyStatus;
 
     fn p(s: &str) -> DerivationPath {
@@ -920,6 +1169,8 @@ mod tests {
 
     fn record(ctx: Option<&str>, path: &str) -> KeyRecord {
         KeyRecord {
+            owner: None,
+            owner_handle: None,
             key_id: "k".into(),
             derivation_path: path.into(),
             key_type: KeyType::Ed25519,
@@ -930,8 +1181,9 @@ mod tests {
             exportable: None,
             seed_id: Some(0),
             origin: KeyOrigin::Derived,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            purpose: None,
+            created_at: affinidi_time::now(),
+            updated_at: affinidi_time::now(),
         }
     }
 
@@ -1028,6 +1280,55 @@ mod tests {
         ));
         // Context-less records are left to their (super-admin-only) callers.
         assert!(authorize_record_derivation(&record(None, "m/26'/0'/0'/0'"), None).is_ok());
+    }
+
+    /// Rule 9: a key named for a new record in a context must be that
+    /// context's own, by its record and by the owner of its path.
+    #[test]
+    fn rule_9_an_existing_key_is_recorded_again_only_in_its_own_context() {
+        let it = || CONTEXTS.iter().copied();
+        let own = record(Some("tenant-a"), "m/26'/2'/1'/4'");
+        assert!(check_key_of_context(&own, "tenant-a", it()).is_ok());
+
+        // Another context's key, recorded under that context.
+        assert!(matches!(
+            check_key_of_context(
+                &record(Some("tenant-j"), "m/26'/2'/10'/0'"),
+                "tenant-a",
+                it()
+            ),
+            Err(CustodyViolation::KeyOfAnotherContext { .. })
+        ));
+        // A child's key into its parent: inside the parent's base, so rule 6
+        // would pass a copy; the record names the child, and is refused.
+        assert!(matches!(
+            check_key_of_context(
+                &record(Some("tenant-a-child"), "m/26'/2'/1'/0'/2'"),
+                "tenant-a",
+                it()
+            ),
+            Err(CustodyViolation::KeyOfAnotherContext { .. })
+        ));
+        // A context-less (the VTA's) key into a tenant.
+        assert!(matches!(
+            check_key_of_context(&record(None, "m/26'/0'/0'/0'"), "tenant-a", it()),
+            Err(CustodyViolation::KeyOfAnotherContext { .. })
+        ));
+        // A record already planted with a child's path under the parent: its
+        // context matches, its path's owner does not.
+        assert!(matches!(
+            check_key_of_context(
+                &record(Some("tenant-a"), "m/26'/2'/1'/0'/2'"),
+                "tenant-a",
+                it()
+            ),
+            Err(CustodyViolation::RecordPathNotOwned { .. })
+        ));
+        // An imported key has no path: its record's context decides.
+        let mut imported = record(Some("tenant-a"), "");
+        imported.origin = KeyOrigin::Imported;
+        assert!(check_key_of_context(&imported, "tenant-a", it()).is_ok());
+        assert!(check_key_of_context(&imported, "tenant-j", it()).is_err());
     }
 
     /// Rule 7: a vault entry in `acme` may name a key in `acme` or below, never
@@ -1127,7 +1428,7 @@ mod tests {
         type Fut<'a, T> =
             std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, AppError>> + Send + 'a>>;
         struct Mem(Vec<u8>);
-        impl SeedStore for Mem {
+        impl crate::seed_store::SeedStore for Mem {
             fn get(&self) -> Fut<'_, Option<Vec<u8>>> {
                 let s = self.0.clone();
                 Box::pin(async move { Ok(Some(s)) })
@@ -1140,9 +1441,10 @@ mod tests {
         let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let keys = store.keyspace("keys").unwrap();
-        let seed = Mem(vec![7u8; 32]);
+        let seed = KeyEngine::new(std::sync::Arc::new(Mem(vec![7u8; 32])));
         let a = derive_instance_secret(&keys, &seed, InstanceSecret::HcpSubjectId)
             .await
             .unwrap();
@@ -1159,10 +1461,229 @@ mod tests {
             .derive(&p(InstanceSecret::HcpSubjectId.path()))
             .unwrap();
         assert_ne!(*a, *node.signing_key.as_bytes());
-        let other =
-            derive_instance_secret(&keys, &Mem(vec![8u8; 32]), InstanceSecret::HcpSubjectId)
+        let other_seed = KeyEngine::new(std::sync::Arc::new(Mem(vec![8u8; 32])));
+        let other = derive_instance_secret(&keys, &other_seed, InstanceSecret::HcpSubjectId)
+            .await
+            .unwrap();
+        assert_ne!(*a, *other);
+    }
+
+    /// A record key signs inside custody: the Ed25519 and P-256 signatures it
+    /// returns verify against the key at the record's path, and a key type it
+    /// cannot sign with is refused rather than signed with the wrong scheme.
+    #[tokio::test]
+    async fn a_record_key_signs_with_its_own_key_and_type() {
+        type Fut<'a, T> =
+            std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, AppError>> + Send + 'a>>;
+        struct Mem(Vec<u8>);
+        impl crate::seed_store::SeedStore for Mem {
+            fn get(&self) -> Fut<'_, Option<Vec<u8>>> {
+                let s = self.0.clone();
+                Box::pin(async move { Ok(Some(s)) })
+            }
+            fn set(&self, _: &[u8]) -> Fut<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
+        let keys = store.keyspace("keys").unwrap();
+        let engine = KeyEngine::new(std::sync::Arc::new(Mem(vec![7u8; 32])));
+        let root = ExtendedSigningKey::from_seed(&[7u8; 32]).unwrap();
+        let path = "m/26'/2'/1'/4'";
+        let message = b"the bytes a caller asked to have signed";
+
+        let mut ed = record(None, path);
+        ed.key_type = KeyType::Ed25519;
+        let sig = authorize_record_derivation(&ed, None)
+            .unwrap()
+            .load(&keys, &engine)
+            .await
+            .unwrap()
+            .sign_message(message)
+            .unwrap();
+        let node = root.derive(&p(path)).unwrap();
+        let vk = ed25519_dalek::SigningKey::from_bytes(node.signing_key.as_bytes()).verifying_key();
+        vk.verify_strict(
+            message,
+            &ed25519_dalek::Signature::from_slice(&sig).unwrap(),
+        )
+        .expect("the Ed25519 signature verifies under the record's key");
+
+        let mut ec = record(None, path);
+        ec.key_type = KeyType::P256;
+        let sig = authorize_record_derivation(&ec, None)
+            .unwrap()
+            .load(&keys, &engine)
+            .await
+            .unwrap()
+            .sign_message(message)
+            .unwrap();
+        let secret = root.derive_p256(path).unwrap().secret_key;
+        let vk = p256::ecdsa::VerifyingKey::from(secret.public_key());
+        use p256::ecdsa::signature::Verifier as _;
+        vk.verify(message, &p256::ecdsa::Signature::from_slice(&sig).unwrap())
+            .expect("the ES256 signature verifies under the record's key");
+
+        // ML-DSA: the signature verifies under the public key the record's
+        // derivation publishes (`multibase_pair`, through `affinidi-crypto`),
+        // so the signing seed and the published key cannot disagree.
+        for (key_type, algorithm) in [
+            (KeyType::MlDsa44, vta_signing::Algorithm::MlDsa44),
+            (KeyType::MlDsa65, vta_signing::Algorithm::MlDsa65),
+            (KeyType::MlDsa87, vta_signing::Algorithm::MlDsa87),
+        ] {
+            let mut pq = record(None, path);
+            pq.key_type = key_type.clone();
+            let key = authorize_record_derivation(&pq, None)
+                .unwrap()
+                .load(&keys, &engine)
                 .await
                 .unwrap();
-        assert_ne!(*a, *other);
+            let sig = key.sign_message(message).unwrap();
+            let (public, _) = key.multibase_pair().unwrap();
+            let public = vta_signing::PublicKey::from_did_key(&public).unwrap();
+            assert_eq!(public.algorithm(), algorithm);
+            public
+                .verify(message, &sig)
+                .unwrap_or_else(|e| panic!("the {key_type} signature verifies: {e}"));
+            assert_eq!(
+                public.verify(b"other bytes", &sig),
+                Err(vta_signing::VerifyError::Signature)
+            );
+        }
+
+        let mut x = record(None, path);
+        x.key_type = KeyType::X25519;
+        let err = authorize_record_derivation(&x, None)
+            .unwrap()
+            .load(&keys, &engine)
+            .await
+            .unwrap()
+            .sign_message(message)
+            .unwrap_err();
+        assert!(matches!(err, AppError::Validation(_)), "{err}");
+    }
+
+    /// `derive_secret_in_base` derives only inside the stored base, and never
+    /// in the instance-secret subtree; inside, it is the plain derivation.
+    #[tokio::test]
+    async fn a_key_outside_its_context_base_is_refused() {
+        type Fut<'a, T> =
+            std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, AppError>> + Send + 'a>>;
+        struct Mem(Vec<u8>);
+        impl crate::seed_store::SeedStore for Mem {
+            fn get(&self) -> Fut<'_, Option<Vec<u8>>> {
+                let s = self.0.clone();
+                Box::pin(async move { Ok(Some(s)) })
+            }
+            fn set(&self, _: &[u8]) -> Fut<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
+        let keys = store.keyspace("keys").unwrap();
+        let engine = KeyEngine::new(std::sync::Arc::new(Mem(vec![7u8; 32])));
+        let base = "m/26'/2'/1'";
+
+        let inside = derive_secret_in_base(
+            &keys,
+            &engine,
+            None,
+            base,
+            "m/26'/2'/1'/4'",
+            &KeyType::Ed25519,
+        )
+        .await
+        .unwrap();
+        let expected = ExtendedSigningKey::from_seed(&[7u8; 32])
+            .unwrap()
+            .derive_ed25519("m/26'/2'/1'/4'")
+            .unwrap();
+        assert_eq!(inside.get_private_bytes(), expected.get_private_bytes());
+
+        // Another context's key: a string prefix of the base is not inside it.
+        for path in ["m/26'/2'/10'/0'", "m/26'/2'/1'", "m/26'/2'/0'/3'"] {
+            let err = derive_secret_in_base(&keys, &engine, None, base, path, &KeyType::Ed25519)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AppError::Forbidden(_)), "{path}: {err}");
+        }
+        let err = derive_secret_in_base(
+            &keys,
+            &engine,
+            None,
+            "m/26'",
+            &format!("{}/0'", INSTANCE_SECRET_ROOT),
+            &KeyType::Ed25519,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Forbidden(_)), "{err}");
+    }
+    /// A retired seed generation whose archive no longer decrypts is a key derivation error —
+    /// deterministic — never `Internal`, which a caller reads as a read that may succeed if
+    /// retried.
+    #[tokio::test]
+    async fn an_undecryptable_seed_generation_is_a_derivation_error() {
+        type Fut<'a, T> =
+            std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, AppError>> + Send + 'a>>;
+        struct Mem(Vec<u8>);
+        impl crate::seed_store::SeedStore for Mem {
+            fn get(&self) -> Fut<'_, Option<Vec<u8>>> {
+                let s = self.0.clone();
+                Box::pin(async move { Ok(Some(s)) })
+            }
+            fn set(&self, _: &[u8]) -> Fut<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
+        let keys = store.keyspace("keys").unwrap();
+        let engine = KeyEngine::new(std::sync::Arc::new(Mem(vec![7u8; 32])));
+        // Generation 1 active; generation 0 retired, archived under some other seed's KEK.
+        crate::seeds::set_active_seed_id(&keys, 1).await.unwrap();
+        let salt = crate::imported::get_or_create_salt(&keys).await.unwrap();
+        crate::seeds::save_seed_record(
+            &keys,
+            &crate::seeds::SeedRecord {
+                id: 0,
+                seed_hex: None,
+                seed_enc: Some(
+                    crate::seeds::encrypt_archived_seed(&[0xEEu8; 32], &salt, 0, &[0u8; 32])
+                        .unwrap(),
+                ),
+                created_at: affinidi_time::now(),
+                retired_at: Some(affinidi_time::now()),
+            },
+        )
+        .await
+        .unwrap();
+        let err = derive_secret_in_base(
+            &keys,
+            &engine,
+            Some(0),
+            "m/26'/2'/1'",
+            "m/26'/2'/1'/4'",
+            &KeyType::Ed25519,
+        )
+        .await
+        .unwrap_err();
+        assert!(!matches!(err, AppError::Internal(_)), "{err}");
+        assert!(err.to_string().contains("key derivation error"), "{err}");
     }
 }

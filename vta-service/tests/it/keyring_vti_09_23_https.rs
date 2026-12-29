@@ -39,9 +39,9 @@ async fn post(router: &axum::Router, path: &str, token: &str, body: &Value) -> (
 fn keys_create(ctx: &TestAppContext, seed: u8) -> Value {
     let (did, _) = did_for_seed(seed);
     let mut doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
-        "id": format!("urn:uuid:vti-23-{seed}-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)),
+        "id": format!("urn:uuid:vti-23-{seed}-{}", affinidi_time::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())),
         "type": KEYS_CREATE,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": ctx.vta_did,
         "payload": { "keyType": "ed25519", "contextId": "ctx1", "label": "persona" },

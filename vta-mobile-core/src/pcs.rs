@@ -82,15 +82,19 @@ fn signed<P: Payload + Serialize + DeserializeOwned>(
     signer: &dyn Signer,
 ) -> Result<String, FfiError> {
     let payload: P = serde_json::from_str(payload_json).map_err(invalid)?;
-    let issued_at = chrono::DateTime::parse_from_rfc3339(&env.issued_at)
-        .map_err(|e| FfiError::InvalidInput {
+    let issued_at =
+        affinidi_time::parse_rfc3339(&env.issued_at).map_err(|e| FfiError::InvalidInput {
             reason: format!("issued_at is not an RFC 3339 timestamp: {e}"),
-        })?
-        .with_timezone(&chrono::Utc);
+        })?;
     let mut doc = TrustTask::for_payload(env.id.clone(), payload);
     doc.issuer = Some(env.holder_did.clone());
     doc.recipient = Some(env.vta_did.clone());
-    doc.issued_at = Some(issued_at);
+    doc.issued_at =
+        Some(
+            vta_sdk::tt_time::to_timestamp(issued_at).map_err(|e| FfiError::InvalidInput {
+                reason: format!("issued_at cannot be written as RFC 3339: {e}"),
+            })?,
+        );
     attach_did_signed_proof(&mut doc, signer, &env.issued_at)?;
     serde_json::to_string(&doc).map_err(invalid)
 }
@@ -130,13 +134,17 @@ pub fn build_pcs_task(
         PcsTask::TokensAbandon => signed::<pcs::tokens::abandon::v0_1::Payload>(&env, p, s),
         PcsTask::Attest => signed::<pcs::attest::v0_1::Payload>(&env, p, s),
         PcsTask::VetterShow => signed::<pcs::vetter::show::v0_1::Payload>(&env, p, s),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
         PcsTask::VoterRegister => signed::<pcs::voter::register::v0_5::Payload>(&env, p, s),
         PcsTask::VoterAccept => signed::<pcs::voter::accept::v0_1::Payload>(&env, p, s),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
         PcsTask::Vote => signed::<pcs::vote::v0_4::Payload>(&env, p, s),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
         PcsTask::VoterReceipt => signed::<pcs::voter::receipt::v0_1::Payload>(&env, p, s),
         // 0.6 still: every VTA a device may talk to serves it, and the device reads no tombstone.
         #[allow(deprecated)]
         PcsTask::VoterRead => signed::<pcs::voter::read::v0_6::Payload>(&env, p, s),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
         PcsTask::VoteEncrypted => signed::<pcs::vote_encrypted::v0_5::Payload>(&env, p, s),
         PcsTask::VetterRecover => signed::<pcs::vetter::recover::v0_1::Payload>(&env, p, s),
     }
@@ -161,12 +169,16 @@ pub fn parse_pcs_response(task: PcsTask, json: String) -> Result<String, FfiErro
         PcsTask::TokensAbandon => response::<pcs::tokens::abandon::v0_1::Response>(j),
         PcsTask::Attest => response::<pcs::attest::v0_1::Response>(j),
         PcsTask::VetterShow => response::<pcs::vetter::show::v0_1::Response>(j),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
         PcsTask::VoterRegister => response::<pcs::voter::register::v0_5::Response>(j),
         PcsTask::VoterAccept => response::<pcs::voter::accept::v0_1::Response>(j),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
         PcsTask::Vote => response::<pcs::vote::v0_4::Response>(j),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
         PcsTask::VoterReceipt => response::<pcs::voter::receipt::v0_1::Response>(j),
         #[allow(deprecated)]
         PcsTask::VoterRead => response::<pcs::voter::read::v0_6::Response>(j),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
         PcsTask::VoteEncrypted => response::<pcs::vote_encrypted::v0_5::Response>(j),
         PcsTask::VetterRecover => response::<pcs::vetter::recover::v0_1::Response>(j),
     }

@@ -29,6 +29,7 @@
 //! - **A count went down:** thank you. Lower the entry so it cannot silently
 //!   grow back.
 
+use super::source_scan::production_part;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -41,14 +42,14 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "defines load_seed_bytes; its one call is the external store read inside it",
     ),
     (
-        "vta-keys/src/custody.rs",
-        8,
-        "the custody doors: load the seed for an authorized record (holding the root privately), for an authorized PCS member key (returning only its domain-separated seed — the hidden-vetting domain, or the events key's own, VTI-EVT-212), for an authorized, bounded PCS key search inside one context's base (returning only which candidate matched), and for an instance secret at its fixed node in the reserved m/26'/10' subtree (returning only its domain-separated hash; rule 8, the HCP subject.id and ref keys)",
+        "vta-keys/src/engine.rs",
+        3,
+        "the key engine (post-quantum design note §5.8.1): the seed load the custody doors derive through (KeyEngine::load_seed, crate-private), and the BIP-32 root behind public_key_at. Minting (entity, pre-rotation, sealed-transfer, did:key and slot keys) happens here, at paths allocated under a base the caller authorized, and returns only the keys minted; imported keys are wrapped and unwrapped here under the seed KEK; and instance_seed_store, the one accessor of the store itself, for seed rotation, backup and restore",
     ),
     (
-        "vta-service/src/operations/key_custody.rs",
-        2,
-        "the delegated-identity door: derives only after authorize_delegated_identity_path",
+        "vta-keys/src/custody.rs",
+        6,
+        "the custody doors, deriving from the seed the key engine loads: the root for an authorized record (holding the root privately), for an authorized PCS member key (returning only its domain-separated seed — the hidden-vetting domain, or the events key's own, VTI-EVT-212), for an authorized, bounded PCS key search inside one context's base (returning only which candidate matched), and for an instance secret at its fixed node in the reserved m/26'/10' subtree (returning only its domain-separated hash; rule 8, the HCP subject.id and ref keys); and a key the VTA recorded outside the key store, re-derived only at a path strictly inside its stored context base (derive_secret_in_base: did:webvh authorization keys and rotated methods)",
     ),
     (
         "vta-keys/src/derivation.rs",
@@ -57,8 +58,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "vta-keys/src/lib.rs",
-        5,
-        "entity-key derivation helpers taking a caller-loaded seed at VTA-allocated bases",
+        6,
+        "entity-key derivation helpers (ML-KEM-1024 template slot keys included) taking a caller-loaded seed at VTA-allocated bases",
     ),
     // ── Seed-wide operations, gated on instance authority ────────────────
     (
@@ -66,63 +67,32 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         2,
         "seed rotation: old and new seed to re-encrypt imported keys; gated by require_instance_authority",
     ),
-    // ── Network-reachable, but no caller-chosen path or key id ───────────
     (
-        "vta-service/src/operations/keys/records.rs",
-        3,
-        "create_key (path authorized by authorize_explicit_key_path or allocated under the context base) and import_key (the imported-key KEK); derived keys go through derive_record_key",
-    ),
-    (
-        "vta-service/src/operations/keys/secret.rs",
-        2,
-        "the imported-key KEK in release_key_secret (behind get_key_secret) and get_key_secret_internal; derived keys go through derive_record_key",
-    ),
-    (
-        "vta-service/src/operations/keys/sign.rs",
+        "vta-service/src/trust_tasks/seeds.rs",
         1,
-        "the imported-key KEK in sign_payload; derived keys go through derive_record_key",
+        "seed rotation: hands the engine's seed store to operations::seeds::rotate_seed, gated by require_instance_authority",
     ),
-    (
-        "vta-service/src/operations/did_webvh/mod.rs",
-        4,
-        "imported-key KEK in load_key_as_secret, and fresh DID keys allocated under the target context's base (entity keys, sealed-transfer, pre-rotation)",
-    ),
-    (
-        "vta-service/src/operations/did_webs/mod.rs",
-        1,
-        "did:webs: one `active_seed` door for keys minted fresh at paths allocated under the DID's context base: create's signing, key-agreement and successor keys, a rotation's new successor, an update's new key-agreement key (the caller names the context or DID, never a path or key id); every event signs through derive_record_key",
-    ),
-    (
-        "vta-service/src/operations/did_webvh/update/keys.rs",
-        4,
-        "webvh update keys at allocate/peek paths under the DID's base, and re-derivation from a VTA-written WebvhKeyHandle",
-    ),
-    (
-        "vta-service/src/operations/did_webvh/update/rotate.rs",
-        2,
-        "rotate-keys: replacement keys at paths allocated under the DID's own context base; only methods under the DID whose records are in its context are rotated (validate_document_for_update refuses foreign method ids)",
-    ),
-    (
-        "vta-service/src/operations/provision_integration/mint.rs",
-        1,
-        "integration DID keys minted at paths allocated under the target context's base",
-    ),
-    (
-        "vta-service/src/did_key.rs",
-        1,
-        "did:key mint at a path allocated under the context's base",
-    ),
-    // ── Boot, setup, status, offline CLIs: no network caller ─────────────
     (
         "vta-service/src/server.rs",
-        2,
-        "boot: re-derives the VTA's own identity secrets from its own key record",
+        1,
+        "AppState::backup_access: the seed store for a backup's sealed seed and a restore's seed adoption, both instance-authority gated",
     ),
     (
-        "vta-service/src/status.rs",
-        2,
-        "offline `vta status`: re-derives the VTA's own #key-0 to check it matches the DID document",
+        "vta-service/src/messaging/router.rs",
+        1,
+        "VtaState::backup_access: the DIDComm twin of AppState::backup_access",
     ),
+    (
+        "vta-service/src/operations/mod.rs",
+        1,
+        "backup descriptor deps: the seed store a backup seals the seed from, instance-authority gated",
+    ),
+    (
+        "vta-service/src/trust_tasks/pcs_tests.rs",
+        1,
+        "test: rotates the seed under a PCS engine to prove its state still opens",
+    ),
+    // ── Boot, setup, status, offline CLIs: no network caller ─────────────
     (
         "vta-service/src/setup/from_toml.rs",
         2,
@@ -130,18 +100,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "vta-service/src/main.rs",
-        5,
-        "offline operator commands, daemon stopped: apply a staged restore at boot, `vta auth sign-challenge`, and admin-credential reconstruction",
-    ),
-    (
-        "vta-service/src/keys_cli.rs",
-        2,
-        "offline `vta keys` CLI, daemon stopped, operator on the host",
-    ),
-    (
-        "vta-service/src/did_webvh.rs",
-        2,
-        "offline `vta did-webvh` CLI, daemon stopped, operator on the host",
+        1,
+        "offline, daemon stopped: applies a staged backup restore at boot, before anything reads the store",
     ),
     (
         "vta-tee/src/did_autogen.rs",
@@ -153,16 +113,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         1,
         "enclave boot, non-KMS fallback: applies a staged backup restore before anything reads the store",
     ),
-    (
-        "vta-external/src/store.rs",
-        2,
-        "external-account secrets: the seed feeds only the imported-secret KEK (HKDF, no BIP-32 path), wrapping on set and unwrapping for one presign or probe; gated by external-accounts-manage / a binding",
-    ),
-    (
-        "vta-service/src/operations/pcs.rs",
-        2,
-        "PCS engine state: the seed feeds only the imported-secret KEK (HKDF, no BIP-32 path) that wraps and unwraps an engine's credentials, tokens and attestations; member keys come through key_custody::derive_pcs_member_seed; gated by pcs-vetter / pcs-applicant in the engine's context",
-    ),
 ];
 
 /// The raw primitives. `seed_store.get()` is matched by receiver name, which is
@@ -171,6 +121,7 @@ const PATTERNS: &[&str] = &[
     "load_seed_bytes(",
     "ExtendedSigningKey::from_seed(",
     "seed_store.get()",
+    "instance_seed_store(",
 ];
 
 /// Crates whose production code can reach the seed, relative to the workspace.
@@ -250,41 +201,60 @@ fn every_allowed_entry_states_a_reason() {
     }
 }
 
-/// Source with `#[cfg(test)]` modules removed. Test code builds roots from
-/// fixed seeds all the time, and none of it ships.
-fn production_part(text: &str) -> String {
-    let mut out = String::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.trim() == "#[cfg(test)]"
-            && lines
-                .peek()
-                .is_some_and(|next| next.trim_start().starts_with("mod "))
-        {
-            // Skip the module: track braces from its opening line.
-            let mut depth = 0i32;
-            let mut opened = false;
-            for inner in lines.by_ref() {
-                for c in inner.chars() {
-                    match c {
-                        '{' => {
-                            depth += 1;
-                            opened = true;
-                        }
-                        '}' => depth -= 1,
-                        _ => {}
-                    }
-                }
-                if opened && depth <= 0 {
-                    break;
+/// VTI-KEY-113, VTI-VTA-009: both internal-authority loaders pass
+/// `key_custody::require_internally_loadable`, and that gate refuses an
+/// `update` and an `attestation` key. An `update` key signs only its
+/// identity's history, through the history signer; an `attestation` key only
+/// attestation artefacts, through `vta/dids/attest`. A loader that handed
+/// either out would let the VTA sign as that role by any path.
+#[test]
+fn vti_key_113_vti_vta_009_the_internal_loaders_refuse_update_and_attestation_keys() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let read = |rel: &str| std::fs::read_to_string(workspace.join(rel)).unwrap();
+    let secret = read("vta-service/src/operations/keys/secret.rs");
+    for loader in ["get_key_secret_internal", "get_key_signer_internal"] {
+        let body = function_body(&secret, &format!("pub async fn {loader}"))
+            .unwrap_or_else(|| panic!("{loader} is not in keys/secret.rs"));
+        assert!(
+            count_calls(body, "require_internally_loadable(") == 1,
+            "{loader} must pass key_custody::require_internally_loadable (VTI-KEY-113)"
+        );
+    }
+    let custody = read("vta-service/src/operations/key_custody.rs");
+    let gate = function_body(&custody, "pub async fn require_internally_loadable")
+        .expect("key_custody::require_internally_loadable");
+    assert!(
+        gate.contains("IdentityKeyRole::Update"),
+        "require_internally_loadable must refuse the update role"
+    );
+    assert!(
+        gate.contains("IdentityKeyRole::Attestation"),
+        "require_internally_loadable must refuse the attestation role (VTI-VTA-009)"
+    );
+}
+
+/// The text of the function whose signature starts with `signature`, from it
+/// to the brace closing its body.
+fn function_body<'a>(text: &'a str, signature: &str) -> Option<&'a str> {
+    let start = text.find(signature)?;
+    let open = start + text[start..].find(") -> ")?;
+    let open = open + text[open..].find('{')?;
+    let mut depth = 0i32;
+    for (i, c) in text[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[start..open + i + 1]);
                 }
             }
-            continue;
+            _ => {}
         }
-        out.push_str(line);
-        out.push('\n');
     }
-    out
+    None
 }
 
 /// Occurrences of `pattern` outside `//` comments.
@@ -307,4 +277,54 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+/// `KeyUse::RaiseEntry` has one door (#3238 review): `require_raise_key_use`
+/// is called only by `sign_raise_entry`, and `sign_raise_entry` only by the
+/// key-role log append's raise signer. A second caller of either is a second
+/// way to sign with a level-1 identity's update key, and must be reviewed as
+/// such.
+#[test]
+fn the_raise_door_has_one_caller_each() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let callers = |name: &str| -> BTreeMap<String, usize> {
+        let call = format!("{name}(");
+        let definition = format!("fn {name}(");
+        let mut found = BTreeMap::new();
+        for krate in CRATES {
+            let dir = workspace.join(krate);
+            if !dir.exists() {
+                continue;
+            }
+            for file in rust_files(&dir) {
+                let rel = file
+                    .strip_prefix(workspace)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel.ends_with("_tests.rs") || rel.ends_with("test_support.rs") {
+                    continue;
+                }
+                let text = production_part(&std::fs::read_to_string(&file).unwrap());
+                let n = count_calls(&text, &call) - count_calls(&text, &definition);
+                if n > 0 {
+                    found.insert(rel, n);
+                }
+            }
+        }
+        found
+    };
+    assert_eq!(
+        callers("require_raise_key_use"),
+        BTreeMap::from([("vta-service/src/operations/keys/sign.rs".to_string(), 1)]),
+    );
+    assert_eq!(
+        callers("sign_raise_entry"),
+        BTreeMap::from([(
+            "vta-service/src/operations/did_webvh/key_role_append.rs".to_string(),
+            1
+        )]),
+    );
 }

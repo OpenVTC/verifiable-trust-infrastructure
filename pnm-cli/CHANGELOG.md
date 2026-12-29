@@ -2,6 +2,1828 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.93.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.92.0...pnm-cli-v0.93.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
+## [0.92.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.91.0...pnm-cli-v0.92.0) — 2026-12-27
+
+
+### Added
+
+- **vta-cli-common**: Confirm a service-owner grant before sending it (VTI-CTX-045 item 3) ([#3534](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3534))
+
+pnm and cnm acl create/update print what a service-owner grant reaches and ask
+  Proceed? [y/N], default no. --yes answers for scripts and still prints the
+  notice; with no terminal and no --yes the command refuses. vta-mcp vta_call
+  asks the operator before any acl/grant or acl/update naming service-owner,
+  whatever --confirm says, and refuses where the host cannot ask.
+
+- Receipts only to senders with standing, on messaging-sdk 0.60, affinidi-tdk 0.62 and delivery 0.4 (VTI-TRN-061) ([#3516](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3516))
+
+Prerequisite for VTI-KEY-152 (signed-anoncrypt senders), split out by decision: this PR moves the stack and installs the receipt policy; KEY-152 builds on it.
+
+  ## What
+
+  `affinidi-messaging-delivery` 0.4 sends **no** delivery receipt until the node installs a `ReceiptPolicy` (VTI-TRN-061: a receipt goes only to a transport-authenticated sender holding an ACL entry or a relationship of the kind VTI-NTF-030 / NTF-034 counts, charged to its VTI-TRN-029 bound; allow-all is forbidden). Every messaging service now installs one.
+
+  | Service | Policy | Standing |
+  |---|---|---|
+  | VTA main session, collector persona sessions, watch addresses | `messaging::receipt_policy::VtaReceiptPolicy` | live ACL entry by the sign-in rule (disabled/wiped device: none); membership or relationship credential in force, any context; `[notifications] accept_from`. **Not** `accept_any`. |
+  | VTC | `notifications::inbox::VtcReceiptPolicy` | the NTF-034 policy: live ACL entry, acknowledged network membership, relationship in force with the community DID |
+  | vta-sdk `DIDCommSession` | `PeerReceiptPolicy` | the peer node the session is for, compared as an identity |
+  | VTA transient handshake | none | its only peer is the VTA itself |
+
+  Budget (VTI-TRN-029): a sender with a live ACL entry, or (VTA) one named in `accept_from`, is answered without any lookup charge. The credential or relationship lookup for any other sender is charged to the bound of senders without standing *before* the lookup. A standing found that way is remembered for 60 s (`vti_common::standing_cache`, positive answers only, 4,096 parties at most), so a community pushing to a member's VTA is not charged to that shared bound on every receipt and strangers asking for receipts cannot starve it. The receipt itself is charged to the sender's own share. A refused charge declines the receipt.
+
+
+
+## [0.91.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.90.0...pnm-cli-v0.91.0) — 2026-12-26
+
+
+### Added
+
+- **acl**: Transfer or suspend what a departing writer wrote (VTI-ACL-074 – 079) ([#3515](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3515))
+
+* build(vti-specs-core): pin acl/revoke 0.4, acl/show 0.5 and acl/suspended/* 0.1
+
+  The When-a-writer-departs tasks (trustoverip/dtgwg-trust-tasks-tf#1663),
+  fetched from the published registry with `trust-tasks update` for these
+  slugs only. The registry also marks the older acl/list, acl/revoke and
+  acl/show bundles superseded; those bundles are refreshed in place.
+
+  acl/list 0.6, acl/grant 0.5, acl/update 0.6 and acl/swap-key 0.3 are not
+  pinned: they need AclEntry 0.5 delegations and expectedVersion, which this
+  VTA does not yet serve.
+
+- **acl**: Replace the withdrawn hand-off with claimBy bootstrap entries (VTI-ACL-004/053/059, CLT-014/029) ([#3503](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3503))
+
+* fix(bootstrap): refuse the TEE first-boot claim once any administrator exists (VTI-ACL-059)
+
+  VTI-ACL-059 item 3 says the node honours one claim only, "and none once
+  any administrator entry exists, whether the claim wrote it or not".
+  `enrol_mode_b` checked only the carve-out sentinel, so a host that
+  deleted the sentinel (or a torn write that lost it) reopened the claim
+  for the configured claim key on a node that already had an
+  administrator.
+
+  The claim is now also refused (410 Gone, as a consumed carve-out) when
+  the ACL holds any administrator entry: `Role::Admin` or
+  `Role::Initiator`, live or expired. The new
+  `vti_common::acl::any_administrator_entry` fails closed: a row that does
+  not deserialize counts as an administrator. The refusal is logged as a
+  security alert and audited (`bootstrap.claim`, denied).
+
+  A torn write that leaves {ACL entry, no sentinel} now stays closed; the
+  claim DID still holds its bootstrap entry and can roll it over.
+
+- **vta-cli-common**: Raise a held service DID with a layout and the holder-break acknowledgement ([#3498](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3498))
+
+Lets an operator raise a VTA-provisioned service DID (such as did-hosting's) to key assurance level 2, choosing its key types:
+
+  - `pnm did-mgmt dids upgrade --layout role=alg[,alg] …` sends `vta/dids/upgrade` 1.5's `layout`, checked against the vta-key-roles registry (operational and messaging required, each once). For example: `operational=ed25519,mldsa65 messaging=x25519,mlkem768x25519,mlkem1024 attestation=ed25519,mldsa44`. The SDK's `UpgradeRequest` gains `layout`; it is `#[non_exhaustive]`, so the addition is not breaking. A layout naming `mlkem768x25519` is refused before the fallback to 1.3, which cannot carry it.
+  - `--acknowledge-holder-break` on `dids upgrade` and `dids posture` (VTI-KEY-233). A `heldElsewhere` refusal prints the safe sequence and the operator's own command again with the flag added. Where no override exists (VTI-KEY-230/231, a revoke on a held DID), the refusal says so and offers no override.
+  - The did-key-change-lifecycle design note records that a VTA-provisioned service DID is owned by the VTA, which holds its update and pre-rotation keys, with the service as holder of the operating keys (VTI-KEY-226/227/114). A self-managed did-hosting daemon owns its DID and stays at level 1 (VTI-KEY-072/113). The acknowledged path runs inside the recorded Appendix F.6 row for VTI-KEY-147/228/229.
+
+
+
+### Security
+
+- **acl**: Let an ACL write set stepUp.require: self again (VTI-ACL-002) ([#3506](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3506))
+
+* security(acl): enforce an entry's own step-up requirement again (VTI-ACL-002, VTI-CTX-036)
+
+  An access control entry may carry a step-up requirement (VTI-ACL-002), and
+  a node must apply the entry's `stepUp` member (VTI-CTX-036). The VTA did,
+  until #914 (1bbd4bb91): the requirement was folded into the
+  `[auth.step_up]` floors by `resolve_step_up` (#329, 3c9dbc0e9), and when
+  the floors were retired the only code that read `step_up_require` went with
+  them. New writes were refused from then on, but an entry that already
+  carried the field -- written before #914, or restored from a backup -- kept
+  showing it on every read and gated nothing, on any transport.
+
+  The pre-dispatch gate every Trust Task passes through (HTTPS, DIDComm, TSP;
+  the consent-delegated execution included) now applies the caller's
+  entry's requirement, read from the stored entry, independently of the
+  approval rules and of `[policy] enforcement`:
+
+  - `self`: refused with `auth:step_up_required` and the VTA-signed
+    `auth/step-up/approve-request` -- the same refusal a `requireStepUp` rule
+    gives -- until the session row carries a live step-up elevation. A token's
+    `aal2` (a passkey sign-in) is not enough on its own.
+  - `delegated`, `delegated-any`: refused outright. Satisfying them would
+    elevate the subject's session on another party's approval, which
+    VTI-APV-005 forbids. The refusal names the replacement (a consent rule)
+    and how to clear the field.
+  - A store error reading the entry or session fails closed.
+
+  The passkey-VM REST routes, which never reach the gate, apply the same
+  check and refuse with `ApprovalRequired` carrying the same code and
+  approve-request. A scheduled request made on an entry's authority (key-role
+  auto-retire) is withheld, as it is for a `requireStepUp` rule. Not gated:
+  the step-up and consent answers, signing out, `auth/whoami`, public tasks
+  and the unconditioned HCP revocation.
+
+  `acl/update/0.3` `stepUp.require: null` now clears the field; it was
+  dropped, which left an administrator no remote way to remove a requirement
+  this VTA refuses to satisfy. Setting a value on a new write is still
+  refused (the message no longer claims a stored value is ignored).
+
+
+
+## [0.90.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.89.0...pnm-cli-v0.90.0) — 2026-12-23
+
+
+### Added
+
+- **pnm-cli**: Tidy pnm health output ([#3465](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3465))
+
+`pnm health` printed each fact up to three times: a Checks table repeating the
+  resolution and ping lines above it, one-line VTA DIDComm and VTA TSP sections,
+  an Authentication section restating Mode, and Crypto summary rows restating the
+  column table, with `raise:` hints inline that wrapped past the terminal.
+
+  The probes now record what they find and a pure renderer
+  (`pnm-cli/src/commands/health_render.rs`) prints it once: VTA (DID, transport,
+  reach, build), Mediator, Crypto (the table and one short line per leg used by
+  this run), and a numbered "To go post-quantum" or "Next steps" list whose every
+  command runs as printed. The checks table appears only as a "Failed" list, with
+  each failure's fix, when something failed. Long DIDs are abbreviated in the
+  middle for display (full with `--verbose` or `--full-display`), rules span the
+  terminal width, and a refused leg always shows its error. A progress note goes
+  to stderr on a terminal while probes run, never under `--json` or `--verbose`.
+
+  `--json` is unchanged byte for byte, pinned by a full-document golden test.
+
+- **vta-sdk**: Pnm's post-quantum client identity holds an ML-KEM-1024 key ([#3443](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3443))
+
+* build(deps): take affinidi-did-common 0.6.7 and affinidi-did-resolver-cache-sdk 0.11.4
+
+  affinidi-did-common 0.6.7 carries and resolves an ML-KEM-512/768/1024 or
+  X-Wing key under purpose E of a did:peer:2 (kept a Multikey on expansion),
+  keeps a resolved service's short-form a/r, and bounds service lists; it
+  requires affinidi-encoding 0.2.5. affinidi-did-resolver-cache-sdk 0.11.4
+  leaves one ML-KEM / X-Wing key per did:peer:2 uncounted by its size guard.
+  The floors are raised so both fixes are required, and the cache SDK's
+  ml-dsa feature is turned on (no new crate: affinidi-did-common/ml-dsa is
+  already on) so its one-ML-DSA-key allowance applies too: a post-quantum
+  client did:peer:2 resolves on the default 1,000-byte bound.
+
+  No VTI-side size override existed only for KEM keys. The
+  MAX_RESOLVABLE_DID_BYTES overrides stay: they cover DID URLs, did:webvh
+  and did:scid identifiers, did:peer:2s naming a did:peer mediator and DIDs
+  with more than one post-quantum key of a kind.
+
+
+
+### Fixed
+
+- **pnm**: A post-quantum identity carries a TSP key too ([#3474](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3474))
+
+* fix(pnm): a post-quantum identity carries a TSP key too
+
+  pnm auth upgrade-pq minted an identity with an ML-KEM-1024 key for DIDComm and only an X25519 key for TSP, so TSP to it, pnm's default, was sealed classically. It now also carries an MLKEM768-X25519 key. Running the command on an identity minted without it moves the session onto one that has it. Needs a mediator that resolves a DID with two key-encapsulation keys (0.71).
+
+- **pnm**: Auth upgrade-pq goes through the VTA's mediator ([#3471](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3471))
+
+* fix(pnm): auth upgrade-pq goes through the VTA's mediator
+
+- **pnm**: The messaging console releases pnm's own session before it opens ([#3470](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3470))
+
+
+## [0.89.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.88.0...pnm-cli-v0.89.0) — 2026-12-20
+
+
+### Added
+
+- **vta-sdk**: 8,192-character DID task versions (trust-tasks-tf #1648) ([#3439](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3439))
+
+* feat(vti-specs): pin the 8,192-character DID versions (trust-tasks-tf #1648)
+
+  Pins auth/authenticate 0.5, auth/revoke-session 0.4 and keys/sign-document
+  0.6 in vti-specs-core, and vta/dids/get 0.3 and vta/dids/resolve 0.3 in
+  vti-specs-vta. Each raises its DID members to 8,192 characters;
+  authenticate 0.5 keeps sessionKey at 4,096. The older bundles gain only
+  their 'superseded by' deprecation notes.
+
+- **pnm**: List likely mediator admins first in the console's identity picker ([#3437](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3437))
+
+The messaging console's identity picker listed every DID a session can act
+  as in context order: on a VTA holding many per-resource DIDs (rooms, groups)
+  the administrator was buried among them, and rows came in two layouts
+  depending on whether a context held one DID or several.
+
+  Every row is now `label · context · DID`, the label and context padded to a
+  common width and a long DID shortened in the middle; the search still
+  matches the full DID. Rows are grouped, each group under a dim header line
+  (headers are drawn, never selectable), in this order after the starred
+  identity:
+
+  - likely mediator admins: a DID whose last path segment is `admin`, or any
+    DID in the context that holds the mediator's own DID (`--mediator`, else
+    pnm's configured mediator). The mediator's admin_did is in its own
+    configuration, which pnm cannot read, so this is a documented guess;
+  - other context DIDs, each context's own DID first;
+  - this pnm session;
+  - per-resource DIDs: a `room-dids` or `group-dids` path segment, or a
+    context id ending `/rooms` or `/groups`.
+
+  `--context`, `--did` and `--as-session` narrow exactly as before.
+
+- **pnm-cli**: Show key assurance level and post-quantum status in health ([#3423](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3423))
+
+* feat(pnm-cli): show key assurance level and post-quantum status in health
+
+  `pnm health` gains a Crypto section. For the VTA's DID and its mediator's
+  DID, read from the documents health already resolved (no new network
+  calls), it shows the declared key assurance level
+  (`vta_sdk::key_assurance::read_declaration`, level 1 when absent), the
+  declared and effective `cryptoPosture` and per-channel post-quantum
+  capability (`affinidi_did_common::posture::crypto_posture`, the reading the
+  VTA, mediator and SDK share), the key-agreement and signing key types
+  (`vta_sdk::keys::KeyType::from_public_multibase`), and a one-line verdict
+  that names the fixing command: `pnm did-mgmt dids posture --did <did>
+  hybrid`, preceded for a single-key identity by `pnm did-mgmt dids upgrade
+  --did <did>` when this build has that command (read from the clap tree)
+  and by the `vta/dids/upgrade` task otherwise.
+
+  It also reports the protection of each leg the run used. DIDComm is
+  recomputed with `recipient_ml_kem_key` on both documents, as the messaging
+  SDK's pack path decides it. TSP is classical in every case: the SDK's TSP
+  send seals to the X25519 key its `ResolvedVid` holds and signs Ed25519,
+  whatever the VTA publishes. pnm's own identity is reported as classical
+  did:key (fix: `pnm auth upgrade-pq`) or post-quantum did:peer.
+
+  The section is informational and records no check, so a classical
+  deployment never makes `healthy` false.
+
+  Health now prints for people unless `--json` is given, even when stdout
+  is not a terminal, and ends with a section/check/ok/detail table of the
+  checks. `--json` adds a camelCase `crypto` member, and the Deployment rows
+  no longer print into the JSON document.
+
+- **vta-service**: Attestation grants on initiator entries, bounded by their writing entry (VTI-ACL-111, VTI-ACL-112) ([#3419](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3419))
+
+Implements trustoverip/dtgwg-vti-spec#200 (VTI-ACL-111, VTI-ACL-112, Appendix C.2) and the `vta/dids/attest/0.1` *Authorization* prose from trustoverip/dtgwg-trust-tasks-tf#1642. The bundle digest is unchanged, so there is no re-pin (`trust-tasks -C vti-specs-vta check` passes).
+
+  ## What changes
+
+  **1. `initiator` may hold a grant (VTI-ACL-111, Appendix C.2).**
+  - A DID-qualified `sign-attestation` grant is now accepted on `initiator` entries as well as `application` ones. It is still refused on `reader`, `monitor` and `admin`, and an unqualified grant is still refused.
+  - This applies at create, at update and at change of role. A change between `initiator` and `application` keeps the grant. A change to `reader`, `monitor` or `admin` that would keep a grant is refused. A write that changes the role and removes the grants together is accepted.
+  - The shared rule is `operations::attestation_grants::require_grants_admitted`. It replaces `require_attestation_grants_on_application` and the `Role::Application` check in `acl_v0_3::qualified_attestation`.
+
+  **2. The writer is an entry, not a subject (VTI-ACL-112).**
+  - `AclEntry` gains `entry_id`. It is assigned at creation and carried unchanged by rotation (`swap_acl` clones the entry). A hand-off rollover passes it to the successor (`prepare_handoff`), and the successor also records the marker's bound in `AclEntry::handoff_bounds` (VTI-ACL-055).
+  - `AttestationGrant` gains `writer_entry` (the writing entry's id) and `writer_unbound`.
+  - A grant stated anew takes the writing party's stored entry as its writer. A party with no stored entry is refused when it writes, because its grant could never be honoured.
+  - `did_attest::authorize` now checks the writer at every use, for every identity, not only the VTA's own. The check (`attestation_grants::writing_entry` and `holds_sign_attestation`) finds the writing entry by id, first under the subject that wrote the grant and then across the ACL if the writer has since rotated. The grant is honoured only while that entry is live, is an administrator holding `sign-attestation`, and reaches the identity's context; for the VTA's own identity it must have unrestricted act authority. Every hand-off bound on the entry must pass the same test.
+  - A removed entry is never found again, so its grants stay dead. A re-enrolled subject gets a new id, so it does not revive them. An entry renewed by `acl/update` after it expired also takes a new id (VTI-ACL-087, 088).
+  - `writer_is_unrestricted` (which looked the writer up by DID) and `may_confer_own_identity` are removed.
+
+  **3. Rewrites by another party (VTI-ACL-053, VTI-ACL-112).**
+  - `update_acl` and `change_role` now call `require_rewriter_holds_every_grant` on the resulting entry, inside their compare-and-swap loop. It refuses the write unless the writing party holds `sign-attestation` for the identity of every grant the entry will carry.
+  - A grant the entry already held stays unchanged and keeps its writer. A grant for a new identity takes the writing party as its writer. Which is which is decided inside the compare-and-swap loop, against the row that attempt actually read (`attestation_grants::reconcile_stated_grants`). A retry after a concurrent removal therefore states the grant anew with the writing party as writer; it never puts back the removed grant with its old writer.
+  - These are never refused: a write that only removes grants, an `acl/revoke` narrowing (`revoke_from_params`), removal of the entry, and the offline local-CLI principal.
+  - `acl/change-role/0.3` now builds an `AttestationGrantWriter`.
+
+  **3a. Restoring a grant that is not honoured.**
+  - Under #200, "stated anew" means a grant for an identity the entry did not carry before the write. Restating a grant the entry already carries keeps it unchanged, writer included. Restoring a dead grant therefore takes two writes: remove it, then state it again.
+  - `pnm acl update` gains `--remove-attestation-grant <did>` (repeatable). It reads the entry's grants, drops the named ones, and writes the rest. Naming a grant the entry does not hold is refused, not written as a no-op.
+  - Only a true no-op is refused (`Forbidden`, VTI-ACL-112): an update that states exactly the grant set the entry carries (the same identities, the same count), changes nothing else, and restates a grant that is not honoured. The refusal prints the two exact commands.
+  - Every other write is never refused for a dead grant it keeps. That includes removing one dead grant beside another, re-adding a grant beside a dead one, adding a new grant, and any narrowing. Such a write is judged only by the remove-only exemption and the rewriter check, and the kept grant is logged at `warn`.
+  - A grant whose identity the caller cannot see is treated as unknown, never as dead.
+  - **Remove-only means a grant actually goes.** The resulting grants must be a strict subset. So a no-op restatement is judged by the rewriter check (VTI-ACL-112: the party must hold every grant the entry carries) and is not exempt as vacuously remove-only.
+  - A kept dead grant is logged (best effort, never refusing) before the remove-only return, so a removal that keeps one reports it too.
+  - `reconcile_stated_grants` keeps an identity stated twice only once, so `[A, A]` over a stored `[A, B]` reads as a removal of B, not as the same grant set.
+  - The same two commands are given by the boot alert and audit detail for an unbound grant (`server.rs`), by the `vta/dids/attest` refusal (`did_attest.rs`), by the community node's fixes (`vta_access.rs`, a new step before the seal command), and in `docs/03-vtc/community-rooms.md` and `docs/02-vta/did-templates.md`. All of them use `attestation_grants::restate_advice`, apart from the community node and docs, which spell out the same commands.
+  - **Visibility.** The pinned AclEntry has no member for a grant's standing, so `render` still lists the grant as `sign-attestation@<did>`. It now also adds `ext["org.openvtc.unbound-attestation-grants"]`, which lists the grants with no writing entry. The wire shape is unchanged: this rides in `ext`, like the rooms and presentation-lifetime members. `AclEntryResponse::unbound_attestation_grants` reads it, and `pnm acl get`/`list`/`create`/`update` show such a grant as `NOT HONOURED`, followed by the two commands. One limit is documented: a grant whose writer lapsed *later* (expired, removed or narrowed) is not marked. Only a use, or a restating update, shows it.
+
+  **4. Storage migration.** See *Migration* below.
+
+  **4a. Smaller fixes from review.**
+  - Offline `vta acl update --role` now applies `require_grants_admitted` (VTI-ACL-111), like the service does.
+  - `AttestationGrant::legacy` is `#[cfg(test)]`.
+  - Stale `may_confer_own_identity` references in `vta-cli-common` and `client_round_trip.rs` are removed.
+  - `writing_entry` is not cached. Its docs say why: a stale index would honour a removed writer, and the common case is a single read.
+
+  **5. Community node.**
+  - `vtc-service/src/rooms/vta_access.rs` and `docs/03-vtc/community-rooms.md` now name the community's seal (`--attestation-grant <vtc-did>`) beside the room capabilities on its one `initiator` entry. They give the exact `pnm acl create … --role initiator … --attestation-grant <vtc-did>` command, plus `pnm acl update <vtc-did> --attestation-grant <vtc-did>` for an existing entry. For a grant that is not honoured, they give `pnm acl update <vtc-did> --remove-attestation-grant <vtc-did>` first.
+  - `vta-cli-common`'s `cmd_acl_create` used to refuse `--attestation-grant` on any role but `application`. It now accepts `initiator` (`role_admits_attestation_grant`), and the refusal text names both roles. The `pnm` help text is updated to match.
+
+  ## Migration (fails closed)
+
+  Existing rows record a grant's writer by DID only. `vti_common::acl::bind_attestation_grant_writers` runs once at boot, before anything is served (`server.rs`, beside `state_purposes_on_every_entry`):
+
+  1. Every entry without an `entry_id` gets a fresh one.
+  2. A legacy grant is **bound** to the entry stored under its writer's DID only if all of these hold:
+     - that entry is live;
+     - it is not the grantee itself;
+     - it was **created strictly before the grant was written** (`created_at < granted_at`).
+
+     Otherwise the grant is settled as **unbound** (`writer_unbound = true`) and is never honoured until an administrator holding the capability states it anew. That covers: no entry under the DID (the writer was removed, rotated, rolled over, or was an offline or configured writer), an expired writer, and an entry created at or after the grant (the DID was removed and enrolled again, so it is a different entry).
+
+  Why this choice:
+  - A DID maps to at most one stored entry. The creation-time test excludes the case a row can show, re-enrolment after the grant, and the use-time check still re-reads the bound writer every time.
+  - **Residual pre-upgrade cases.** A legacy row cannot show these, so a binding in these cases may name an entry that did not write the grant:
+    - a writer that expired and was renewed by an update before this upgrade (the row keeps its `created_at`);
+    - another entry rotated onto the writer's former DID (`swap_acl` keeps `created_at`);
+    - clock skew between the grant's and the entry's time stamps.
+
+    In each case the bound entry is an administrator that holds `sign-attestation` for the identity at every use, so the grant is never honoured beyond what that live entry could write itself. Legacy rows carry no renewal or rotation marker, so these cases cannot be tightened cheaply. They are recorded in the `bind_attestation_grant_writers` docs.
+  - Settling is recorded on the grant, so a later boot can never bind it to an entry enrolled afterwards. The same applies to one renewed after expiry, which keeps its `created_at`.
+  - `AttestationGrant::new` (the no-writer constructor) settles the grant as unbound immediately, so an offline-written grant is never bound by DID later.
+  - Each unbound grant is logged at `warn` with `security_alert = true` and audited as `acl.attestation_grant.unbound` (outcome `denied`, with the reason and the two restoring commands in `detail`). Each bound grant is audited as `acl.attestation_grant.bound` (outcome `success`), so an operator can review every binding the migration made, not only the refusals.
+  - If the migration itself fails, legacy grants have no writing entry and are not honoured. This follows the standing rule that anything retired or revoked is refused at every use.
+
+  ## Deliberately stricter than the specification (not divergences)
+
+  - **Flagged for a spec note.** Only an **administrator** writes a grant (`holds_by_role` requires `Role::Admin`). Appendix C.2 and VTI-ACL-112 ask only that the writer "holds `sign-attestation`". This check matters: `create_acl` admits an `initiator` through `require_manage`, and an initiator may now hold a grant. Without the check, a community's service process could create an `application` entry that carries its own seal, a re-delegation that VTI-ACL-053 and VTI-ACL-073 do not ask a node to admit. Test: `vti_acl_112_an_initiator_never_passes_its_grant_on`. Documented in `docs/02-vta/did-templates.md`. A successor or writer later reduced to a non-admin role stops counting as a writer.
+  - A grant written by a rollover's predecessor stays bounded by the marker's recorded authority, including its recorded expiry, even if an administrator later widens the successor.
+
+  ## Divergence register (Appendix F.1)
+
+  This PR closes every divergence in the F.1 row for VTI-ACL-111 / VTI-ACL-112 / Appendix C.2 (observed 2026-12-19 at 25740d64a), so a spec PR can move it to F.7:
+
+  1. **Closed.** The grant was refused on any role but `application` at create, update and change of role, so an `application` entry could not move to `initiator`. Now `initiator` admits the grant, and a change between the two keeps it.
+  2. **Closed.** The community node's guidance gave its entry `initiator` and the room capabilities with no way to hold its seal too. The guidance now names the grant on the same `initiator` entry, with the exact command.
+  3. **Closed.** The writer was re-checked at each use only for the VTA's own identity. Now every grant is checked, for every identity.
+  4. **Closed.** The writer was recorded by subject, so it was not followed through its rotation. It is now an entry id carried by rotation and handed to a rollover's successor, bounded by the marker.
+  5. **Closed.** A grant for the VTA's own identity whose writer was removed counted again if that DID was enrolled again. Removal and expiry are now final; a re-enrolled DID is a new entry.
+  6. **Closed.** A grant kept unchanged by a later write of the grantee's entry was not checked against the party making that write. Such a write now needs the capability for every grant the entry keeps.
+
+  ## Breaking changes
+
+  - `vti-common`: `AclEntry` gains the public fields `entry_id` and `handoff_bounds`. It is not `#[non_exhaustive]`, so this is breaking for struct literals. `AttestationGrant` is `#[non_exhaustive]`; its new fields are additive.
+  - `vta-service`: `update_from_params`, `change_role_by_subject` and `acl_v0_3::change_role` take an `Option<&AttestationGrantWriter>`. `did_attest::may_confer_own_identity` is removed.
+  - Additive: `vta-sdk` gains `UNBOUND_ATTESTATION_GRANTS_EXT_MEMBER`, its `ext` helpers and `AclEntryResponse::unbound_attestation_grants`. `vta-cli-common` gains `attestation_grants_without` and `format_entry_attestation_grants`.
+  - **Follow-up:** make `AclEntry` `#[non_exhaustive]`, so that the next field is not breaking. It is left out of this PR to keep its scope.
+
+  ## Tests
+
+  - **Review fixes:**
+    - `vta_keys` end to end, through the write path, for the own identity and a non-own one:
+      - a legacy unbound grant; restating it is refused with both commands;
+      - remove it, then state it anew, through `update_from_params`;
+      - the stored writer is the new entry, and `vta/dids/attest` honours it.
+    - `acl_v0_3`:
+      - a retry after a concurrent removal (injected by `write_hook`) states the grant anew with the writing party;
+      - an initiator holding a grant never writes one, for its own identity or any other;
+      - a grant with no writer is marked in `ext` and read back by the SDK.
+    - `attestation_grants`:
+      - `reconcile_stated_grants`;
+      - a removal that restates the role's ceiling as a list is still only a removal.
+    - `client_round_trip`: an entry-written grant is not marked.
+    - Re-review: `vti_acl_112_a_dead_grant_never_blocks_a_change_of_the_grants` and `vti_acl_112_a_scoped_administrators_removal_is_not_refused`:
+      - with two dead grants A and B, the no-op restatement is refused;
+      - removing A, then B, lands;
+      - re-adding A beside a dead B lands, with the writing party as A's writer;
+      - adding C beside a dead B is refused only by the rewriter check (scoped admin) and otherwise lands;
+      - a scoped admin's removals, including a grant for an identity it cannot see, land.
+    - Third review:
+      - `vti_acl_112_an_unseen_identity_reads_as_unknown_not_dead` pins `grant_is_honoured`'s `None` for an unseen identity, and that a scoped admin's no-op over one is refused by the rewriter check, not as a restatement;
+      - `vti_acl_112_a_no_op_restatement_is_judged_as_a_rewrite`: refused for a party lacking the capability, passes for one holding it;
+      - `vti_acl_112_a_repeated_grant_is_kept_once`;
+      - the remove-only unit test covers keeping every grant.
+  - **vti-common:** legacy binding (bound / re-enrolled / expired / missing / self-written, and a second run after re-enrolment binds nothing); a grant names its writing entry or none.
+  - **`attestation_grants` (unit):** role admission (initiator and application admitted; reader, monitor and admin refused); the writer test (scope, own identity, expiry, narrowing, demotion); hand-off bound; the removal-only exemption.
+  - **`acl_v0_3`:**
+    - qualified grant on initiator and application, beside the room powers on initiator;
+    - every role-change case: initiator↔application keeps the grant with its writer; to reader, monitor or admin is refused; a role change with the grants removed passes;
+    - third-party rewrite refused without the capability (relabel, change of role, no-writer path), while remove-only, act-scope revocation and entry removal pass;
+    - a grant stated anew takes the writing party, and an unchanged one keeps its writer;
+    - an entry renewed after expiry takes a new id, while a live one keeps its id.
+  - **`vta_keys`, end to end through `vta/dids/attest`, for both the own identity and a non-own one:**
+    - an initiator grant is honoured;
+    - it follows the writer's rotation;
+    - it lapses when the writer is narrowed (and counts again when restored), expired or removed;
+    - re-enrolling the writer's DID does not revive it;
+    - an offline-writer grant is never honoured;
+    - a hand-off rollover's successor carries the grant, and a successor narrowed past `sign-attestation` lapses it.
+  - **`vta-cli-common`:** `--attestation-grant` is accepted on initiator and refused on admin, reader and monitor.
+  - **`vtc-service`:** the room fixes name the seal command.
+
+  ## Local runs (at 3e41bcc13)
+
+  - `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` are clean. `python3 scripts/check-docs.py` passes.
+  - `cargo nextest run --workspace --exclude vtc-service --exclude vtc-client`: 10,410 of 10,412 passed.
+    - Two hit the 300 s cap under load, the same two as on every earlier run: `vta-backup` `restore_tests::every_backed_up_keyspace_survives_a_round_trip` and `vta-service` `audit_coverage::every_consequential_task_records_an_audit_entry`.
+    - The audit test passes on its own under `cargo test` (23 s). The backup test passed on its own on an earlier commit (191 s); this PR doesn't touch `vta-backup`.
+  - `cargo nextest run -p vtc-service -p vtc-client`: 4,266 of 4,266 passed.
+  - Doc tests (workspace and VTC) pass.
+  - The `release bump is large enough` check is a known misfire (`RELEASE_BOT_LOGINS` names the PR author). It is accepted, and no version is bumped.
+
+- **vta-cli-common**: Pnm vta tasks and cnm community tasks list and check served Trust Tasks ([#3421](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3421))
+
+Operators had no way to confirm what a node supports before relying on a task such as `rooms/owner/retire/0.1` or `vta/dids/attest/0.1`. This adds a discovery command to both CLIs, implemented once in `vta-cli-common`.
+
+  ## What it does
+
+  - `pnm vta tasks` lists every Trust Task the VTA serves, grouped by family (the slug's parent, e.g. `rooms/owner`), with the versions served for each slug.
+  - `pnm vta tasks --check <type>` can be repeated. A versioned query (`rooms/owner/retire/0.1`) reports served or missing. A bare slug (`rooms/owner/retire`) lists the versions served, and counts as missing only when no version is served. Any missing check exits `3` (`NOT_FOUND`); a malformed check exits `4` (`CONFIG`). Both CLIs validate checks before connecting, so the session state does not matter. A host without its scheme, or a bare version, counts as malformed.
+  - Queries can be the short form or the full Type URI. A `#response` fragment and a leading `spec/` are ignored.
+  - `--json`, or a stdout that is not a terminal (the existing global convention), prints `{"node","frameworkVersion","tasks":[{slug,family,versions}],"other":[]}` or `{"node","frameworkVersion","checks":[{query,typeUri,version,served,servedVersions}]}`. `other` is always present.
+  - `cnm community tasks [--check …]` does the same for the community's VTC. Like `cnm audit` and `cnm access`, it signs as the profile's identity, addresses the VTC (`--vtc-did`, else the profile's), and uses the transport `--transport` picks.
+
+  ## Discovery and authorization
+
+  - **VTA:** the command reuses `VtaClient::supported_trust_tasks` (`trust-task-discovery/0.3`). The VTA answers any authenticated caller from its dispatch table, so `pnm vta tasks` uses the normal authenticated connection (`requires_auth` now includes it). With the HCP provider on, the VTA tells an identity its ACL does not know only the tasks that identity may invoke.
+  - **VTC:** the command reuses `VtcClient::discover` (`trust-task-discovery/0.4`) and `vtc_client::supported_type_uris`. The VTC answers callers it can identify.
+  - No wire types were written by hand.
+
+  ## Operator-error pointers
+
+  - When `pnm` gets a `VtaError::UnsupportedTaskType` (the VTA's `unsupportedType`/`unsupportedVersion`), it now prints `See which versions this VTA serves: pnm vta tasks --check <slug>`. `cnm` is unchanged, because it has no VTA-side command.
+  - The refusal in `cnm rooms` for a task the VTC does not serve now points at `cnm community tasks`.
+
+  ## Compatibility
+
+  Additive only. The new module in `vta-cli-common` is public. The new enum variants are in the binaries' private CLI enums, so no published public enum changed.
+
+  ## Tests
+
+  - `vta-cli-common` `commands::tasks` (10 tests): query normalisation and refusal, catalog ordering (`0.10` after `0.9`), family grouping, list rendering, served/missing/bare-slug checks, JSON shapes, and exit codes. Plus `render` (hint wording) and `exit` (the new typed errors).
+  - `vta-test-support/tests/cli_tasks.rs`: `cmd_vta_tasks` against a real `MockVta`. It lists, checks served queries in both URI forms and as a bare slug, and checks that missing queries fail with exit `3`.
+  - Parse and auth tests for `pnm vta tasks` and `cnm community tasks`.
+
+  ## Docs
+
+  - `pnm-cli/README.md` (VTA Management)
+  - `cnm-cli/README.md` (Communities)
+
+- **pnm-cli**: Add `pnm did-mgmt dids upgrade` (vta/dids/upgrade/1.3) ([#3420](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3420))
+
+* feat(pnm-cli): add `pnm did-mgmt dids upgrade` (vta/dids/upgrade/1.3)
+
+  The posture refusal for a level-1 identity tells the operator to raise it
+  with `dids upgrade`, but pnm had no such command. Add it: preview, show the
+  plan, confirm, apply by previewId and wait out the step-up hold, as
+  `dids posture` does. Defaults: level 2, previousKeys keep.
+
+  - vta-sdk: UpgradeRequest + VtaClient::upgrade_did (upgrade/1.3)
+  - vta-cli-common: cmd_did_upgrade
+  - vta-service: the postureUnsupported message names the pnm command
+  - docs: did-webvh-update raise section; vta-service CLAUDE.md
+
+
+
+### Build & CI
+
+- **deps**: Affinidi-messaging-sdk 0.59 and affinidi-tdk 0.61 (hybrid post-quantum TSP) ([#3433](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3433))
+
+Move the workspace to the TDK release that adds hybrid post-quantum TSP
+  (affinidi-tdk-rs #1266): affinidi-messaging-sdk 0.59, affinidi-tdk 0.61 and
+  affinidi-tsp 0.7.5. No other crate enters Cargo.lock.
+
+  Why now: with 0.59 every TSP send seals to the key the recipient's DID
+  document says to seal to (the `encryptionKey` its TSPTransport service names,
+  else its MLKEM768-X25519 key ahead of X25519), signs ML-DSA-65 when either
+  posture is hybrid or pq and the profile holds an ML-DSA-65 key, and refuses a
+  classical send when either side is pq. Receive tries every key the profile
+  holds, the hybrid first. A peer on 0.58 cannot open hybrid-sealed TSP, so VTI
+  has to be on 0.59 before any DID publishes a hybrid TSP key.
+
+  Breaking for consumers: vta-sdk and the other published crates carry
+  affinidi-messaging-sdk and affinidi-tdk types in their public API, so a
+  consumer moves with them. No VTI source needed adapting: VTI implements no
+  `AsyncVidResolver` (the new `ml_dsa_65_key` has a default) and sends TSP only
+  through the SDK.
+
+  `pnm health`'s Crypto section said the messaging SDK had no hybrid TSP send
+  and reported the TSP leg as classical whatever the VTA published. It now
+  recomputes the leg with the functions the SDK's send calls
+  (`affinidi_tsp::vid::vid_keys` and `sender_signing_scheme`): `hybrid` when the
+  VTA's TSP encryption key is MLKEM768-X25519, `classical` when it is X25519, and
+  a new `refused` when a pq posture on either side leaves the SDK nothing
+  post-quantum to use (pnm's TSP sender signs Ed25519 only: its ML-DSA-65 key
+  signs Trust Task proofs, not messages). pnm-cli takes affinidi-tsp directly
+  behind its `tsp` feature; it was already in the tree through vta-sdk/tsp.
+
+  The mediator crates (affinidi-messaging-mediator, -admin, -tui and the test
+  mediator, 0.68) are still on affinidi-messaging-sdk 0.58, so the graph holds
+  0.58.1 beside 0.59.0 and affinidi-tdk 0.60 beside 0.61 until the mediator
+  releases on 0.59. deny.toml skips both, marked temporary, as #3403 did.
+
+- **deps**: Mediator 0.68; drop the trust-tasks 0.48 transition skips ([#3415](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3415))
+
+The mediator crates (test-mediator, mediator-admin, mediator-tui) move to
+  0.68, which is on trust-tasks-rs 0.48 / affinidi-messaging-sdk 0.58 /
+  affinidi-tdk 0.60. That removes the second copies of messaging-sdk,
+  tdk, trust-tasks-rs, trust-tasks-proof and trust-tasks-build, so the
+  temporary deny.toml skips for them go too.
+
+
+
+### Fixed
+
+- **vta-sdk**: Hosts load the hybrid TSP (MLKEM768-X25519) key from released secrets ([#3435](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3435))
+
+* fix(vta-sdk): hosts load the hybrid TSP (MLKEM768-X25519) key from released secrets
+
+  With affinidi-messaging-sdk 0.59 a peer seals TSP to the MLKEM768-X25519
+  key a DID publishes (the key `vta/dids/posture/set` mints for a managed
+  identity under `hybrid` or `pq`, named by the TSPTransport service's
+  `encryptionKey`, keys/_shared/0.5 section 10), and the receiver opens it
+  only if its secrets resolver holds that key's seed. No host could load it:
+  the seed has no multicodec (section 10.4), so `Secret::from_multibase`
+  refused it, and `secrets_from_bundle`'s 32-byte pre-check also refused the
+  64-byte ML-KEM-1024 seed.
+
+  - `vta_sdk::did_key::secret_from_entry` (new): one released entry to a
+    resolver secret, decoded by its `key_type` -- the X-Wing key from its
+    32-byte seed via `Secret::from_mlkem768_x25519_seed`, ML-KEM-1024 and
+    ML-DSA through their prefix, the classical keys as before.
+  - `secrets_from_bundle` uses it, so `vti-witness`, `vti-voting-service`,
+    `vta-hcp-client` and the SDK's bundle sessions load the X-Wing key (ML-DSA
+    stays out of messaging sessions, as before).
+  - `secret_from_key_response` (`fetch_context_secrets`, pnm's mediator
+    console) chooses the X-Wing key by `key_type` too.
+  - room-host's VTA identity (`onboarding::to_secrets`) failed outright on an
+    X-Wing entry; it goes through `secret_from_entry`.
+  - vta-sdk's `didcomm` feature enables affinidi-secrets-resolver directly, so
+    its `mlkem768-x25519` feature is compiled in without relying on another
+    crate turning it on.
+
+  The VTA itself is unchanged: `posture/set` refuses the own identity
+  (OWN_IDENTITY_POSTURE_REFUSAL), and the VTA's mediator session carries only
+  its own DID's secrets.
+
+- **pnm**: One screen from identity picker to messaging console; no black cells ([#3436](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3436))
+
+The picker never cleared the alternate screen, so cells ratatui skips
+  (spaces, rows a narrowed list stops covering) kept the screen's initial
+  black beside text drawn in the theme background. It now clears once
+  after init.
+
+  pnm messaging console now holds one terminal from the identity list to
+  the console's exit: the picker, a status line while loading and
+  connecting, and the console share it, instead of leaving to the shell
+  in between. Warnings go to the console's log view while it holds the
+  screen.
+
+- **vta-cli-common**: Stable frameworkVersion in tasks --json; refuse a bare spec check ([#3429](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3429))
+
+Follow-up to the LOW review items on #3421 (`pnm vta tasks` / `cnm community tasks`, `vta-cli-common/src/commands/tasks.rs`).
+
+  - **`frameworkVersion` always present in `--json`.** It is optional in trust-task-discovery, so a node may omit it; `list_json` / `checks_json` dropped the key in that case, while the READMEs showed it as always there. It is now emitted as `null` when the node states none, so the shape is stable. `pnm-cli/README.md` and `cnm-cli/README.md` say what `null` means. Test: `the_json_forms_carry_a_null_framework_version_when_none_is_stated`.
+  - **`--check spec` / `spec/` / `/spec/`** normalised to a slug `spec` and exited 3 (missing). They name the namespace with no task, so they are now malformed and exit 4 before connecting. Tests: extended `a_query_outside_the_spec_namespace_is_refused`, new `a_bare_spec_check_is_a_configuration_error_not_missing`.
+  - **Misplaced `use`** in `pnm-cli/src/commands/vta.rs` `mod tests` moved to the top of the module.
+
+  No public API change (signatures unchanged; the JSON gains a key only where it was missing).
+
+  Checked locally: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run -p vta-cli-common -p pnm-cli -p cnm-cli -p vta-test-support` (668 passed), `cargo test -p vta-cli-common --doc`, `python3 scripts/check-docs.py`.
+
+
+
+## [0.88.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.87.0...pnm-cli-v0.88.0) — 2026-12-18
+
+
+### Added
+
+- **vta-service**: Retire a data room through its owner (rooms/owner/retire/0.1, VTI-VTA-021) ([#3406](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3406))
+
+The room's owner ends a data room for good through the VTA holding its keys
+  (rooms/owner/retire/0.1, trust-tasks-tf #1638; VTI-VTA-021, VTI-KEY-064):
+  the final revocation list (every live entry plus one room withdrawal)
+  delivered to every host named, the room's did:webvh deactivated, collection,
+  watches and group state ended, and every room key destroyed. Authority is the
+  room's own chain, exactly as rooms/owner/revoke — never delete-identifier or
+  context-admin authority over the room's DID.
+
+  The named key must be the room's own (matched by key material against an
+  assertionMethod method the room's held document lists), else noSigningKey.
+  The room's keys are marked retiring as the first write and refused at every
+  door from then on (signing of every kind, export, key agreement, derivation,
+  the log's update keys; re-checked after signing); collection for the room DID
+  stops the moment the marks are written. Only a crate-private RetirementPass
+  admits the room's keys, for the final list and the deactivation alone. The
+  retirement record makes every other rooms/owner/* act refuse; a repeat answers
+  from the record, and a part-finished retirement resumes without signing a
+  second list or entry. room_list_delivery is the one retry owner for the
+  list's deliveries and a hosted deactivation's publish.
+
+  The final list, rooms/owner/revoke and group/remove name the verification
+  method the room's held document lists the key under (revocation::list_method,
+  sign_next_as), no longer #key-1 by assumption; the released sign_next keeps
+  its signature.
+
+
+
+## [0.87.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.86.0...pnm-cli-v0.87.0) — 2026-12-18
+
+
+### Added
+
+- **vta-sdk**: Post-quantum client did:peer, hybrid holder proofs and pq sessions ([#3399](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3399))
+
+* feat(vta-sdk): post-quantum client did:peer and hybrid holder proofs
+
+  A pq VTA requires a request that changes a posture or creates an
+  identity to carry a verifying ML-DSA proof from the issuer's own DID
+  (vta/dids/_shared/0.5 §21.5, pqRequired). A did:key holds one key, so a
+  client on one cannot sign that request.
+
+  - HolderKey::with_ml_dsa_65: the holder also signs with an ML-DSA-65
+    key of the same DID (VTI-KEY-103), and every proof it makes becomes a
+    proof set of its classical proof and an mldsa65-jcs-2024 one
+    (framework SPEC §4.7.4). signs_post_quantum says which.
+  - did_peer::mint_pq_client_peer: a did:peer:2 with an Ed25519
+    verification key (#key-1), an X25519 key-agreement key (#key-2) and an
+    ML-DSA-65 verification key (#key-3), no service; about 2,700
+    characters, inside auth/authenticate/0.4's 4,096.
+    pq_client_holder_key builds its hybrid holder key.
+
+  The set verifies all or nothing through the resolver that resolves
+  did:peer with no I/O. Sessions and pnm move onto it in follow-ups.
+
+
+
+### Build & CI
+
+- **deps**: Move to the mediator 0.67 crates and drop the transition skips ([#3392](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3392))
+
+The mediator 0.67 release (affinidi-messaging-mediator #435) is on
+  affinidi-messaging-sdk 0.57, trust-tasks-rs 0.47 and jiff 1, so the
+  test mediator (0.66 -> 0.67) and pnm's mediator admin and console
+  (0.65 -> 0.67) no longer pull the previous generation.
+
+  - deny.toml: remove the eleven "Mediator / trust-tasks 0.47 transition"
+    duplicate skips; the jiff 0.2 skip now names google-cloud-auth, its
+    only remaining source.
+  - vta-service: affinidi-tdk-common floor 0.10 -> 0.11, the version the
+    messaging SDK and the mediator now share.
+  - jsonschema 0.64 -> 0.66, the version trust-tasks-rs 0.47 validates
+    with, so the graph keeps one.
+
+  The mediator 0.67 release carries requirePq accounts, Trust Task proof
+  sets and the hybrid TSP key from the VTA.
+
+
+
+## [0.86.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.85.0...pnm-cli-v0.86.0) — 2026-12-17
+
+
+### Added
+
+- **vta-service**: Provision-integration mints key-role templates at level 2 ([#3378](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3378))
+
+provision-integration accepts a schemaVersion 3 key-role template and
+  mints a level-2 did:webvh integration through the VTA's own key-role
+  creation (preview, claim, publish, commit). Authority is unchanged: an
+  admin of the target context.
+
+  The operator's out-of-band context grant stands as the step-up (decision
+  D5, VTI-KEY-180 SHOULD) only when the caller is the holder the signed
+  request names: a ProvisioningGrant made by ProvisioningGrant::for_holder,
+  constructible only in provision-integration. A relayed request, by a
+  super-admin or a context admin, is refused before anything is minted, as
+  is a key-role template through the offline `vta bootstrap
+  provision-integration`.
+
+  The creation is recorded (dids_plans, provision:<holder>\0<nonce>) before
+  its claim, so a resubmission of the same signed request resumes it -
+  claims, re-publishes, commits or returns the committed identity - and
+  never mints twice (R2.1). The record goes when the bundle is sealed; a
+  spent nonce is refused before the mint. A failure between commit and
+  seal is audited.
+
+  The bundle is a new additive SealedPayloadV1 variant,
+  template_bootstrap_key_roles, carrying only the operational and
+  messaging keys (ML-KEM-1024 when the template has one), sealed at the
+  version the request names. It never carries an attestation key, the
+  update key or its successor (VTI-VTA-033, VTI-KEY-110/111/115); the
+  producer and both openers check it (check_deliverable), and the bootstrap
+  printers run the check before printing. The readback checks the published
+  publicKeyMultibase against the key. The vta-sdk opener and the VTC setup
+  accept it; the VTC default template is not switched. Level-1 templates
+  are untouched.
+
+
+
+## [0.85.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.84.0...pnm-cli-v0.85.0) — 2026-12-17
+
+
+## [0.84.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.83.0...pnm-cli-v0.84.0) — 2026-12-16
+
+
+### Added
+
+- **vta**: Serve vta/webvh/dids/update/1.3 — ML-KEM-1024 key and hybrid DIDComm profile on an existing did:webvh ([#3336](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3336))
+
+* build(vti-specs-vta): pin vta/webvh/dids/update/1.3
+
+  Pins vta/webvh/dids/update/1.3 (trust-tasks-tf #1570: mlKem1024KeyAgreement,
+  pqHybridDidcomm, mlKemKeyNotHeld, pqHybridKeyUnavailable) beside 1.0 - 1.2,
+  vendored with the trust-tasks CLI from trusttasks.org. 1.0 - 1.2 are
+  re-vendored because their bundles now state they are superseded by 1.3;
+  nothing else in them changed.
+
+- **vta**: Serve vta/webvh/dids/update/1.2 — list or remove the derived X-Wing key-agreement key ([#3333](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3333))
+
+A community minted before vtc-host carried an X-Wing key publishes none, so
+  a VTA at sealed-transfer floor 2 refuses it. `update/1.2`
+  (trustoverip/dtgwg-trust-tasks-tf#1569) adds `xwingKeyAgreement`. It lists
+  or removes the `XWingKeyAgreementKey2026` method whose key the VTA derives
+  from the DID's X25519 key-agreement secret (keys/_shared/0.2 CONVENTIONS §7).
+  The caller never computes or sends the key.
+
+  - `true`: the document must list exactly one X25519 key-agreement method
+    whose secret this VTA holds (else `xwingKeyUnavailable`). Any X-Wing
+    method publishing another key is replaced. The derived key is listed
+    under `keyAgreement` after every other entry, so a stack taking the first
+    entry that decodes as X25519 never takes it, and the term is defined in
+    `@context`.
+  - `false`: every X-Wing method, its references and the term are removed.
+  - Asking for what the document already has is `noChange`. A change rotates
+    the update key, as `document` does. The response reports
+    `xwingKeyAgreement` as published.
+  - Without the flag, a supplied document (any version) must list an X-Wing
+    method after the X25519 key, as well as publish the derived key
+    (item 4).
+  - 1.2 extends 1.1 and is served by the same handler. `gated_as` now follows
+    a chain, so an approval rule naming 1.0, 1.1 or 1.2 gates 1.2.
+
+- **sealed-transfer**: Trust Tasks carry the v3 ML-KEM-1024 recipient key ([#3327](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3327))
+
+The follow-ups to sealed transfer v3 (#3270, trust-tasks-tf #1558): every
+  Trust Task that names a sealed-transfer recipient now carries an ML-KEM-1024
+  key at its new version, so v3 is reachable end to end.
+
+  - provision/integration/0.5: the holder's VP carries `mlKem1024Key` under its
+    proof; the VTA seals v3 to it, and the holder refuses any other version. A
+    VP naming both `kemKey` and `mlKem1024Key` is refused.
+  - vta/attestation/mnemonic-export/1.3: a request may carry `mlKem1024Key`
+    (at most one KEM key); the seed is sealed v3 to it.
+  - keys/import-wrapping-key/0.3: the wrapping key publishes `mlKem1024Key`
+    beside `kemKey`; the custodian opens v1, v2 and v3. Producers seal v3 when
+    it is present (`Recipient::for_published_key`), and the DidSigned v3
+    assertion binds the wrapping key's ML-KEM key.
+  - vtc/storage/credentials/recipient/0.4: the community publishes an
+    ML-KEM-1024 key derived from its signing seed and opens v3 blocks; `cnm`
+    asks 0.4, then 0.3, then 0.2.
+  - `RequestedSuite::V3`, and v3 in `open_bundle_by_version`.
+  - `--suite v1|v2|v3` on `vta`/`pnm bootstrap provision-request` and
+    `bootstrap request` (`cnm` too); `ProvisionRequestBuilder::sealed_transfer_v3`.
+    Requests stay v2 by default: v3 is opt-in.
+  - `[crypto] min_sealed_transfer_version = 3` is accepted, with a boot warning
+    naming what it refuses (every external credential among them: no DID
+    publishes an ML-KEM-1024 key to seal to).
+  - Docs: the floor (security model, post-quantum design note), the suite
+    choice in provision-integration, and the VTC note on storage credentials:
+    the floor that matters for a `vta` config is the community's VTA's, which
+    at 2 refuses a community whose DID publishes no X-Wing key.
+
+
+
+### Fixed
+
+- **pnm**: Messaging console on mediator-admin and -tui 0.65 ([#3335](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3335))
+
+pnm's console embedded the 0.62 mediator console, which has no PQC
+  readiness screen and no post-quantum protection in live traffic or
+  lifetime counts. 0.65 has both, and speaks monitor/subscribe 0.3 and
+  stats/show 0.2, as mediator 0.65 and later serve them.
+
+  mediator-admin 0.65 calls the monitor/event 0.4 decoder added in
+  affinidi-messaging-sdk 0.55.3 but its manifest asks for 0.55.2, so the
+  workspace floor moves to 0.55.3 (locked at 0.55.4).
+
+
+
+## [0.83.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.82.0...pnm-cli-v0.83.0) — 2026-12-15
+
+
+### Added
+
+- **keys**: ML-KEM-1024 key-agreement keys ([#3265](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3265))
+
+* feat(keys)!: ML-KEM-1024 key-agreement keys
+
+  Add KeyType::MlKem1024 (FIPS 203), derived from the full 64-byte HMAC-SHA512
+  output under `ml-kem-1024-key-derivation`. An ML-KEM key only agrees keys:
+  the messaging role admits it beside X25519, a second (non-`ka`) template
+  key-agreement slot may name it, and it never signs.
+
+  Pin the Trust Task versions over keys/_shared/0.4 (keys list/0.5,
+  create/0.4, import/0.5, show/0.4, set-exportability/0.4, export-secret/0.4;
+  vta/dids create/1.4, keys/list/1.2, keys/add/1.4, update/1.3,
+  keys/rotate/1.3, upgrade/1.3; vta/did-templates 3.4). Earlier versions
+  leave such a key out, answer it absent or refuse it. The SDK client asks
+  the newest version first and falls back. Add `didcomm_service_post_quantum`
+  for the `didcomm/v2;env=pq-hybrid` accept profile, and `--key-type
+  mlkem1024` to the CLIs.
+
+  affinidi-tdk-rs is patched to a git rev until its ML-KEM-1024 release.
+
+
+
+### Fixed
+
+- **vta**: Contexts/update sets only a DID the context holds ([#3293](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3293))
+
+* fix(vta)!: contexts/update sets only a DID the context holds
+
+  `vta/contexts/update-did/1.2` refuses an administrator's DID that the VTA
+  does not hold in that context, or whose class may not be the context's
+  identity (VTI-KEY-193). `vta/contexts/update/1.0` still stored any `did`
+  it was sent, so `pnm contexts update <id> --did` bypassed that rule.
+
+  A `did` sent through `contexts/update` now passes the same check
+  (`require_held_identity`, shared with update-did). A refused request
+  changes nothing, its other fields included. 1.0 declares only `notFound`,
+  so the refusals are sent as the standard `malformedRequest` and
+  `taskFailed` codes, with update-did's wording.
+
+
+
+## [0.82.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.81.0...pnm-cli-v0.82.0) — 2026-12-14
+
+
+### Changed
+
+- Affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common ([#3282](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3282))
+
+* refactor!: affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common
+
+  Moves the did:webs stack to affinidi-did-webs 0.17 (affinidi-keri 0.11,
+  did-scid 0.8, affinidi-did-resolver-cache-sdk 0.11.1) and affinidi-vc 0.4,
+  and removes chrono from vta-sdk and vti-common, so a consumer of those two
+  (webvh-service, trust-registry) no longer needs the RUSTSEC-2026-0543 ignore
+  on VTI's account. Time is std `SystemTime` / `Duration` and the first-party
+  `affinidi-time` crate.
+
+  affinidi-tdk stays at 0.55: 0.56 changes only the optional did-webs / did-scid
+  dependencies VTI does not enable, and test-mediator 0.62 (a dev-dependency)
+  needs ^0.55, so 0.56 would put two affinidi-tdk copies in the graph. VTI takes
+  did-webs 0.17 directly; every crate above resolves to one copy, with no new
+  cargo-deny skip. deploy/nitro/enclave-proxy moves with it.
+
+  Wire formats are unchanged:
+  - Trust Task `issuedAt` / `expiresAt` and every `_secs` stamp keep whole
+    seconds with `Z`; serde timestamps keep chrono's form (`Z`, 0/3/6/9
+    fractional digits).
+  - Audit chain digests, checkpoint signatures, audit storage keys and the
+    audit-log `recordedAt` keep chrono's `to_rfc3339` form (`+00:00`), so
+    existing chains and checkpoints verify unchanged.
+  - Response bodies built with `json!` (chunked backup and HCP transfer,
+    room blob targets, website uploads, the MCP bridge's `retryAfter`) write
+    RFC 3339, never `SystemTime`'s own serde form.
+  - Expiry, freshness and window checks compare instants and refuse on
+    overflow (fail closed): card and statement windows, auth retry windows,
+    provisioning credential and request validity, the acceptance window,
+    presigned-URL reuse, idempotency grace.
+
+  Behaviour changes:
+  - Timestamps are parsed as strict RFC 3339: chrono's lenient forms (a space
+    for `T`) are refused. An HTTP-date `Retry-After` is read by a std parser
+    (IMF-fixdate and `+hhmm` offsets; RFC 850 and asctime forms are refused).
+  - A timestamp past year 9999 cannot be written: where a request states one,
+    it is refused (`BadIssuedAt`, `Validation`) instead of formatted as
+    `+10000-…`.
+  - `VtaError::Unavailable` / `RateLimited` and `TaskConsentError::Expired`
+    display their instant as RFC 3339 instead of chrono's `… UTC` form.
+  - provision/integration refuses a `vcValiditySeconds` that is not positive
+    rather than issuing an already-expired credential, and the VTA's
+    `--vc-validity-hours` refuses one that is not positive and finite.
+
+  Breaking API changes (vta-sdk, vti-common and the crates on them):
+  - Every `chrono::DateTime<Utc>` in a public type, field or signature is
+    `std::time::SystemTime`; every `chrono::Duration` is `std::time::Duration`.
+    This includes the SDK's wire and client types, `VtaError::Unavailable` /
+    `RateLimited` (`retry_after`), `TaskConsentError::Expired`,
+    `vetting::card::{MAX_CARD_VALIDITY, CLOCK_SKEW}`,
+    `vetting::max_statement_age` / `parse_iso8601_duration`,
+    `provision_integration::{DEFAULT_VALIDITY, VtaAuthorizationParams::with_validity}`,
+    `ProvisionRequestBuilder::validity`, `BootstrapRequest::sign`,
+    `verify_template_bootstrap`, vti-common's `trust_task::ACCEPTANCE_WINDOW`,
+    `AcceptanceWindow { max_age, clock_skew, expiry_horizon }`,
+    `acceptance::retain_until`, `IdempotencyStore::claim_retained`'s grace,
+    `blob_store` presigned requests, the telemetry filter and the backup
+    bundle records.
+  - `vta_sdk::tt_time`: `to_chrono`, `to_naive_date` and `to_rfc3339_date` are
+    gone; `to_timestamp` / `stamp` take `impl Into<SystemTime>`; new
+    `rfc3339_secs`, `stamp_secs`, `now_rfc3339_secs`, `rfc3339_offset`,
+    `now_rfc3339_offset`, `truncate_to_seconds` and `parse_http_date`.
+  - `vti_common::backup_transfer::sweeper::RETENTION_DURATION_HOURS` is `u64`.
+  - vta-sdk's `vetting` feature still pulls chrono through dtg-credentials 0.18,
+    whose API is chrono's; it is used only at that boundary. vti-common's
+    `policy` (regorus) and `blob-s3` / `blob-gcs` (object_store) features pull it
+    through those crates.
+  - vta-audit, vti-trust-task-server, vti-oob-server, vta-test-support and
+    vta-webvh drop chrono too. The other crates keep it internally and convert
+    at the SDK boundary.
+
+
+
+## [0.81.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.80.0...pnm-cli-v0.81.0) — 2026-12-13
+
+
+### Fixed
+
+- **pnm**: Bind the bootstrap connect successor key to its claim and verify the hand-over ([#3264](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3264))
+
+* fix(pnm): bind the bootstrap connect successor key to its claim and verify the hand-over
+
+  `pnm bootstrap connect` -> `hand_over_claim` reused whatever long-term key
+  sat in the OS keyring under `vta:<slug>` for the same VTA DID, on every run
+  and not only on a resume, and treated "can authenticate as it" as proof
+  that the hand-off happened. Both are the #3248 class:
+
+  - A key found in place (an earlier enrolment, a revoked admin of a VTA
+    restored under the same DID) was offered as the hand-off successor. A
+    revoked one could be re-enrolled; that is now also refused server-side.
+  - If that key still had a live entry, the rollover failed with a conflict
+    but authenticating as the key succeeded, so connect reported success,
+    destroyed the claim key and left the expiring bootstrap entry not handed
+    over.
+
+  Now (VTI-CLT-033 - VTI-CLT-036):
+  - The successor is staged under `bootstrap-handover:<claim DID>`, bound to
+    the claim. A fresh acknowledgement always mints a new key; only a resumed
+    run (410 after an attested ack) reuses the staged key, or an older pnm's
+    slug session for this VTA.
+  - The hand-over is confirmed by authenticating as the new key and reading
+    its entry back: it must be an admin entry `createdBy` the claim DID.
+    Otherwise the claim key is kept and the operator told to resume.
+  - Only then is the key installed as the slug's session and the staging
+    entry removed.
+
+- **pnm-cli**: Take a context admin grant up only with a key minted for it ([#3249](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3249))
+
+`pnm bootstrap open --out <file>` taking up a no-key context admin grant
+  wrote <file> before contacting the VTA so an interrupted take-up could
+  resume with the same key, but a later run reused the key in any existing
+  <file> for the same VTA without checking it had been minted for this
+  grant. With a credential left from an earlier provisioning still an
+  admin, the rollover was refused as a conflict, yet signing in as that key
+  succeeded, so the take-up reported success, deleted the request seed and
+  left the provisional entry. With a credential whose key had been revoked
+  by --revoke-previous, the rollover re-enrolled the revoked key.
+
+  The take-up now:
+
+  - stages the long-term key in pnm's bootstrap secret store, beside the
+    request seed and bound to the bundle id
+    (<bundle_id>.successor.key, 0600), before the commit (VTI-CLT-033), and
+    resumes only with that key (VTI-CLT-035). A key found in --out is never
+    used.
+  - refuses an --out that already exists before anything is sent or
+    minted, unless it holds exactly the staged key (this take-up wrote it
+    and was stopped before cleaning up) or --force is given. --force only
+    permits replacing the file, once the take-up has succeeded; the key is
+    still the staged or a freshly minted one.
+  - confirms whatever the commit answered: signs in as the long-term key
+    and, as it, checks that it is an admin of the grant's context and that
+    the request key's provisional entry is gone (VTI-CLT-031), and reports
+    success only then.
+  - writes --out only after that (create-new unless --force), then removes
+    the staged key and the request seed (VTI-CLT-034). Every failure keeps
+    both; a rollover that went through but whose credential could not be
+    written says so and names the new admin, and the retry writes it.
+
+  Breaking for vta-cli-common: take_up_context_admin_grant takes a force
+  flag and removes the request seed itself, and VerifiedContextAdminGrant
+  gains pending_successor_did. write_new_credential_file is added.
+
+  The VTA already refuses a rollover to a subject that holds an entry
+  (TargetExists, a conflict). Refusing one to a revoked subject would need
+  the node to remember removed subjects, which the specification does not
+  provide for (revocation is removal of the entry); that is left as a
+  specification follow-up rather than new wire behaviour.
+
+
+
+## [0.80.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.79.0...pnm-cli-v0.80.0) — 2026-12-12
+
+
+### Added
+
+- **keys**: ML-DSA-87 keys, keys/* over keys/_shared/0.3 and keys/sign-document/0.3 with mldsa87-jcs-2024 ([#3223](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3223))
+
+Pin the Trust Task versions tt-tf #1531 published for ML-DSA-87 and the
+  mldsa87-jcs-2024 suite, beside the versions they supersede, and serve them:
+
+  - keys/{create,show,set-exportability,export-secret,sign,sign-jws,
+    sign-document}/0.3, keys/{import,list}/0.4
+  - vta/dids/create/1.3, and vta/did-templates/{create,get,list,update}/3.3
+  - vta/dids/keys/*, recover, update and upgrade at their new versions are
+    pinned but not served: no version of them has a handler yet.
+
+  A version that cannot name mldsa87 never answers with it:
+
+  - keys/list < 0.4 leaves an mldsa87 key out.
+  - keys/show < 0.3 answers it absent.
+  - keys/export-secret and keys/set-exportability < 0.3 refuse it as not found
+    before acting.
+  - keys/sign-jws and keys/sign-document < 0.3 refuse it keyTypeUnsupported.
+  - vta/dids/create/1.2 refuses an mldsa87 layout with unsupportedKeyType.
+  - vta/did-templates < 3.3 neither accepts nor returns a template naming
+    mldsa87.
+
+- **cli**: Reprovision sends a no-key admin grant to recipients that can take it up ([#3204](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3204))
+
+* feat(cli)!: reprovision enrols the recipient's own key as a provisional admin
+
+  `pnm contexts reprovision` / `vta contexts reprovision` now default to the
+  recipient's own bootstrap-request key (`client_did`) as the context's admin,
+  and the sealed bundle carries no admin private key (VTI-CLT-001/002). The
+  entry acts in exactly the context, expires after 24h or `--admin-expires`
+  (VTI-CLT-014), and is marked as a hand-off (VTI-ACL-054). The payload is
+  the new additive variant `SealedPayloadV1::ContextAdminGrant`.
+
+  `pnm bootstrap open --out` takes the grant up. It signs in with the request
+  key and rolls the entry over to a long-term key minted there (VTI-CLT-017,
+  VTI-ACL-055..057), as the TEE hand-over already does. It does not use
+  `acl/swap-key`, which would keep the provisional expiry (VTI-CLT-029).
+  An interrupted run resumes (VTI-CLT-033..035). A grant that is never taken
+  up lapses.
+
+  The earlier sources remain behind flags: `--mint-admin-key` (mint
+  locally and seal the secret, #3200) and `--admin-key [<id>]` (export a key
+  the VTA holds, #3198's picker when no id is given).
+
+  A reprovision can revoke the admin entries that earlier reprovisions of the
+  context created. A candidate is labelled `admin-reprovision` and acts in
+  exactly this context, read through the act scope. Never revoked: the
+  caller, any other admin, and any other label. On a terminal it asks
+  (default: revoke). `--revoke-previous` / `--keep-previous` decide without
+  asking. With no terminal and no flag, the entries are kept and the
+  command prints the `acl delete` for each.
+
+- **sealed-transfer**: Trust Tasks carry the post-quantum v2 recipient key ([#3184](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3184))
+
+* feat(sealed-transfer): Trust Tasks carry the post-quantum v2 recipient key
+
+  Pins provision/integration/0.4, vta/attestation/mnemonic-export/1.2,
+  keys/import-wrapping-key/0.2, keys/import/0.3 and
+  vtc/storage/credentials/recipient/0.2 from trustoverip/dtgwg-trust-tasks-tf#1518's
+  branch, and serves the VTA's four:
+
+  - provision/integration/0.4: the holder's VP carries kemKey (derived from its
+    seed), the VTA seals v2 to it, and the holder refuses a v1 bundle.
+  - vta/attestation/mnemonic-export/1.2: a kemKey is sealed v2 to.
+  - keys/import-wrapping-key/0.2: an X-Wing key pair is generated with every
+    wrapping key and held like its private half; every opener opens v1 or v2
+    by the armor's version, and clients seal v2 when kemKey is present.
+  - keys/import/0.3: served without privateKeyJwe; 0.1/0.2 and their JWE
+    opener stay until they are unpinned.
+
+
+
+### Documentation
+
+- **vta**: Upgrade note for a current pnm request handed to a Fig producer ([#3232](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3232))
+
+* docs(vta): upgrade note for a current pnm request handed to a Fig producer
+
+  A Fig vta / pnm predates both the version 2 (X-Wing) bootstrap request
+  ([#3090](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3090)) and the signed admin-grant declaration ([#3204](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3204)), and its
+  BootstrapRequest is deny_unknown_fields. So a Fig producer (contexts
+  reprovision, keys bundle) refuses a request from a current
+  `pnm bootstrap request` at its first unknown field: `kem_key` for a
+  default request, `accepts` for one made with --classical. The workaround
+  is `pnm bootstrap request --classical --no-admin-grant`.
+
+  The note lives in docs/02-vta/provision-integration.md as an
+  "Upgrading:" subsection, next to the reprovision docs, as other
+  upgrade notes do (trust-registry.md, rate-limiting.md): symptom, cause,
+  workaround, and reprovision's changed defaults (no-key grant to declared
+  requesters, --grant / --mint-admin-key / --admin-key, --revoke-previous /
+  --keep-previous, take-up with `pnm bootstrap open --out`). docs/README.md
+  links it from the task index.
+
+  The refusal is printed by the producer's own tool from the request file,
+  so it never reaches the current pnm; there is no error to rewrite on
+  the current side.
+
+
+
+### Fixed
+
+- **cli**: Reprovision mints a new admin key locally, never at the VTA ([#3200](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3200))
+
+`pnm contexts reprovision` and `vta contexts reprovision`, when creating a
+  new admin key, had the VTA mint it (`keys/create`) and then exported its
+  private half (`keys/export-secret`) to build the admin credential, contrary
+  to VTI-CLT-001 / VTI-CLT-002. The key also stayed at the VTA as a record
+  that could be exported again. Over REST, where the export is refused, each
+  attempt left an orphan key record behind.
+
+  The new-key path now mints the key in the CLI with the helper `contexts
+  provision` uses (`local_keygen::generate_admin_did_key`). It registers only
+  the public did:key, as an admin ACL entry acting in exactly that context
+  (labelled `admin-reprovision` unless `--admin-label` is given), and seals
+  the bundle client-side from the locally held secret. There is no key record
+  and no secret export. The ACL entry is the only write and comes after every
+  read and the seal (R2.1). If the bundle cannot then be emitted, the entry is
+  withdrawn.
+
+  The offline path does the same. On the VTA host it still matters: the key no
+  longer becomes a seed-derived keystore record that outlives the command.
+
+  Reusing an existing admin key (`--admin-key`, or the menu) still exports a
+  VTA-held key and is unchanged. That remains server-side custody.
+
+  Additive API: `sealed_producer::{seal_context_provision_bundle,
+  emit_sealed_context_provision, SealedContextProvision}`,
+  `contexts::REPROVISION_ADMIN_LABEL`,
+  `export::build_context_provision_bundle_with_credential`.
+
+- **cli**: Reprovision offers only admin credential keys, never a DID's keys ([#3198](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3198))
+
+`pnm contexts reprovision` without `--admin-key` listed every active Ed25519
+  key in the context as a candidate admin credential. On a context with a DID
+  that included the DID's own verification-method keys (`<did>#key-0`), so
+  picking one exported the DID's signing key and turned it into an admin
+  `did:key` login: one key serving two purposes, which VTI-KEY-021 forbids.
+
+  Root cause: a key record states no purpose, and the picker treated "Ed25519
+  in this context" as "may be an admin credential".
+
+  What marks a key as an admin credential is that it already is one. The
+  picker now offers only active Ed25519 keys that are not a verification
+  method of another DID (a DID URL other than the key's own
+  `did:key:<mb>#<mb>`) and whose `did:key` holds an admin ACL entry acting in
+  exactly this context (written by an earlier reprovision or by
+  provision-integration's admin mint). A super-admin's or wider admin's key is
+  never offered. When none qualifies the menu is skipped and a new admin key
+  is created, saying so. If the ACL cannot be read, nothing is offered.
+
+  `--admin-key` naming a DID's verification-method key is refused, in
+  `pnm contexts reprovision` and in the offline `vta contexts reprovision`,
+  with the command to run instead (omit the flag).
+
+- **vta-cli-common**: Page keys/list by the cursor, never past 100 ([#3183](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3183))
+
+`pnm contexts reprovision` (choosing an admin key) and
+  `pnm keys secrets --context` refused before sending anything:
+  `keys/list/0.3 ... 10000 is greater than the maximum of 100`. Both asked one
+  page of 10000 keys. The specification caps a page at 100, and the client
+  checks every request against the pinned schema before sending it, so neither
+  path ever reached the VTA.
+
+  - vta-sdk: `VtaClient::list_all_keys(status, context_id)` reads every page by
+    the cursor at `KEYS_LIST_MAX_LIMIT` (100, held to the pinned schema's
+    `limit.maximum` by a test). It is bounded at 1000 pages and refuses a
+    listing that does not end, rather than returning part of it, as
+    `list_dids` does.
+  - vta-cli-common: both callers use it.
+  - Four hand-rolled cursor loops now call it too: `fetch_context_secrets` and
+    pnm's messaging console (`context_dids`, `export_did_keys`).
+  - `list_keys_limit_census` (vta-sdk/tests) reads every `list_keys(` /
+    `list_keys_of(` call in the workspace and fails on a literal page size
+    above the maximum. Checked against the old code: it names
+    `vta-cli-common/src/commands/keys.rs:863: limit 10000`.
+
+  A workspace sweep found no other sender over a pinned list task's maximum:
+  `vta/collection/list` 200 of 200, `vta/memory/list` 500 of 1000, `audit/list`
+  200 of 1000, `registry/record/query` 200 of 200, `voting/board/read` 1000 of
+  1000, `did-management/did/list` 1000 of 1000. CLI `--limit` defaults are 50.
+
+- **pnm**: Report setup's acceptance check by what the VTA said, not as "could not reach" ([#3182](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3182))
+
+`pnm setup` authenticates as the phase-1 temp DID to find out whether the
+  VTA already accepts it. Two failures were both reported as "Could not reach
+  <vta> ... tsp transport error" with the raw error appended:
+
+  - A VTA that answered and refused the temp DID. The rotation's
+    `acl/swap-key` refusal (`Forbidden: DID not in ACL`) was flattened into a
+    string by `rotate_key_over_client`, so `GrantCheck` could not see that it
+    was an authorization refusal. It is now a `SwapKeyFailed` error that keeps
+    the `VtaError` as its source (same Display), and pnm finds it through the
+    source chain: the expected pre-`import-did` state reads as "does not
+    accept ... yet".
+
+  - A mediator refusing the TSP relationship invite for the VTA
+    (`e.p.delivery.refused`, HTTP 403). The mediator refuses every
+    recipient-side reason identically and whoever the sender is — it does not
+    depend on the VTA's ACL: a fresh, ungranted did:key relates to a running
+    VTA without error. It means the VTA is not reachable through the mediator
+    its DID document names yet, which is where a new stack is when PNM is set
+    up before the VTA is up on its mediator. The SDK now classifies that
+    response as a new `VtaError::DeliveryRefused { recipient, detail }`
+    (VtaError is `#[non_exhaustive]`) at every TSP relate site, and pnm prints
+    a calm expected-state message with the `vta import-did` command instead
+    of the raw mediator body.
+
+  The full error, and the mediator's response, are logged at debug, so
+  `--verbose` still shows them. The stored-session summary now prints before
+  "Checking whether ...", so the result follows the line announcing the check.
+
+
+
+### Security
+
+- **keys**: Free-standing key names are unique per owner (VTI-B084) ([#3173](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3173))
+
+* security(keys)!: free-standing key names are unique per owner (VTI-B084)
+
+  keys/_shared/0.2 CONVENTIONS §6, served as keys/{create,import,show,rename,
+  revoke,set-exportability,export-secret,sign,sign-sshsig,sign-jws,sign-csr,
+  sign-document}/0.2 and keys/list/0.3 beside the earlier versions.
+
+  - A key created or imported is stored in the authenticated caller's owner
+    namespace, so another owner's name no longer refuses it, and
+    keys:alreadyExists speaks only of the caller's own names.
+  - A bare keyId resolves in the caller's namespace and nowhere else; keyOwner
+    names another owner's; a DID URL names its key on its own (keyOwner beside
+    it is keys:invalidArgument).
+  - On every 0.2 door a key out of reach is answered exactly as an absent one
+    (keys:notFound; keys/show answers key: null).
+  - An owner's namespace moves with its ACL entry on acl/swap-key and on a
+    hand-off rollover.
+  - At boot, records written before owner namespaces are attributed to the
+    creator the audit log names, else to the VTA (idempotent, marked done).
+  - SDK: KeyRef (keyId + optional keyOwner), KeyRecord.owner, the 0.2 / 0.3
+    URIs, retry-safety rows, keys:alreadyExists read as Conflict. CLIs: --owner.
+
+  Pins are from the merged specification (trustoverip/dtgwg-trust-tasks-tf#1516).
+
+- Pin the attested KMS key in pnm bootstrap connect (VTI-B034); guard VTN deliveries (VTN-M1) ([#3171](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3171))
+
+* security(pnm): pin the attested KMS key with `bootstrap connect --expect-key-arn` (VTI-B034)
+
+  Nothing called `verify_config_attestation(expected_key_arn)`, and
+  `pnm bootstrap connect` pinned PCR0 and PCR8 only. On a fleet image
+  (`BAKE_CONFIG=false`) one PCR0 serves every tenant and the parent host
+  supplies `tee.kms.key_arn` at boot. The enclave seals its first-boot seed
+  under that key, so a hostile parent could name a key it controls, and the
+  connect would still succeed.
+
+  - `--expect-key-arn <ARN>` (env `PNM_EXPECT_KEY_ARN`): before the claim is
+    sent, `connect` asks for a fresh `vta/attestation/config-report/0.1`
+    with a 32-byte nonce of its own and verifies it with
+    `ConfigAttestationReport::verify`, which is `verify_config_attestation`
+    plus the outer-metadata cross-check: Nitro root, nonce, pinned
+    PCR0/PCR8, and `tee.kms.key_arn == ARN`. Any failure, including a VTA
+    that serves no config report, refuses the connect before
+    `/bootstrap/request`, so the one-shot carve-out stays unspent and the
+    claim DID is not enrolled.
+  - The ARN is syntax-checked with the PCR pins before any network I/O, in
+    the shape the tenant overlay accepts. It needs `--expect-pcr0`, because
+    the key is read from the configuration the pinned image reports.
+  - Without the flag, `connect` warns and does not refuse. On a baked image
+    the key ARN is inside the PCR0 measurement and the check is redundant.
+    `connect` cannot tell a baked image from a fleet image before the check,
+    and refusing would break baked-image operators for no gain. The warning
+    says that fleet tenants must pass the flag.
+  - pnm has no config-file pin for `connect` (the PCR pins are flags too),
+    so the config-file equivalent is the environment variable.
+  - Documented in pnm-cli/README.md, deploy/nitro/README.md and
+    docs/02-vta/tee-architecture.md.
+
+
+
+## [0.79.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.78.0...pnm-cli-v0.79.0) — 2026-12-08
+
+
+### Added
+
+- **acl**: Per-room end times and a leaf lifetime cap on an entry's room scope ([#3135](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3135))
+
+* feat(acl)!: per-room end times and a leaf lifetime cap on an entry's room scope
+
+  Layer 2 of the data-rooms agent read limits design note ([#3130](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3130)).
+
+  An item of an entry's room list (`ext["org.openvtc.rooms"]` on
+  `acl/grant/0.3` and `acl/update/0.3`) may now be an object
+  `{ "roomId", "until" }`. From `until` on the room is out of scope, as if
+  unlisted (`AclEntry::may_present_in`), which ends `rooms/keys/present`,
+  `rooms/keys/act`, `seal` with `signAsPrincipal` and every member task for
+  that room with `permissionDenied`. Before it, the leaf `present` mints
+  expires no later than `until`.
+
+  An entry may also carry `ext["org.openvtc.presentation-lifetime-secs"]`, a
+  cap of 60 s to 4 h on each presentation leaf, so a withdrawal binds an
+  issued leaf sooner. The leaf's `validUntil` is the earliest of
+  `PRESENTATION_LIFETIME`, the cap and the room's end time, read from the
+  stored entry; the `rooms.keys.present` audit detail records them.
+
+  VTI-ACL-053 extends to both: a granter whose own entry ends a room at T
+  cannot write a later or absent end for it, and a capped granter cannot
+  write a longer or absent cap.
+
+  `acl/show` and `acl/list` render a room as a plain string unless it has
+  an end time, and the cap only when set, so entries without them read as
+  before. `rooms_from_ext` reads both forms and refuses unknown object
+  members; `pnm acl rooms` gains `--until`, `--leaf-lifetime` and
+  `--leaf-lifetime-none`, and `pnm acl get` shows rooms and the cap.
+
+
+
+## [0.78.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.77.0...pnm-cli-v0.78.0) — 2026-12-06
+
+
+### Added
+
+- **cli**: Bootstrap requests ask for sealed transfer v2 ([#3092](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3092))
+
+`pnm`/`cnm`/`vta bootstrap request` now write version 2 requests: the
+  consumer's X-Wing key, derived from its stored seed and bound to its
+  did:key, so producers seal under the post-quantum suite (design note §5.3).
+
+  - The seed of a v2 request is stored as `<bundle_id>.v2.key`; that name is
+    the record that this host asked for v2, and `bootstrap open` refuses a v1
+    bundle for it (a relay could have stripped the key), naming the fix: send
+    the producer the request file, not its did:key and nonce.
+  - Producers (`SealedRecipient`, `vta bootstrap seal`) seal to what
+    `BootstrapRequest::recipient()` names, after it checks the key binding.
+    `--recipient-did` / `--recipient-nonce` stays v1.
+  - `OpenedArmored::verify_producer` verifies a producer assertion under the
+    bundle's version (v2 binds the KEM key).
+  - `pnm bootstrap request --classical` makes a v1 request for the TEE
+    mnemonic export, whose task carries only clientDid and nonce.
+
+
+
+## [0.77.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.76.0...pnm-cli-v0.77.0) — 2026-12-06
+
+
+### Added
+
+- **pnm**: Hcp subcommands for the person's governance of their context ([#3042](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3042))
+
+* feat(pnm): hcp subcommands for the person's governance of their context
+
+  pnm hcp gains grants list/revoke, audit, disclosures, directives
+  list/remove, rules set/list/remove, entries hard-delete/confirm/
+  set-categories/restrict-purposes, export and import (to and from a file,
+  in chunks when large), and context-sources get/set, each sent as the
+  Management Client through the typed vta-sdk methods, with the global
+  --json printing the VTA's response.
+
+  The commands live in vta_cli_common::commands::hcp_governance. An export
+  is written owner-only and falls back to the chunked transfer when the VTA
+  answers hcp/export:tooLarge; an import above 512 KiB goes in chunks.
+
+- **hcp**: Keyring follow-ups: unverified requesting party in consent, configurable C9 windows, idempotent key sweep, revoke on unknownRequest, per-grant relinquish budget ([#3045](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3045))
+
+- Consent: with no Client Operator configured, the hcpClient summary names
+    the request's requestingParty, marked as stated by the agent and not
+    verified; detail carries requestingParty and requestingPartyVerified=false.
+  - [hcp] election_window_secs (60..=3600) and renewal_horizon_days (1..=365),
+    refused at boot outside range; defaults unchanged.
+  - pnm hcp: one shared print_json_or_human helper for --json output.
+  - Management Client: writers serialised in-process; apply_due never
+    re-audits a removal it already audited with the same outcome. Key history
+    pruning documented as not safely possible here.
+  - hcp/grants/issued:unknownRequest: the provider revokes the unused grant
+    through the one revocation path ([#3030](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3030)).
+  - hcp/grants/relinquish with a verifying token is budgeted per grant, never
+    to the shared unauthenticated budget (question 62, trust-tasks-tf #1481).
+
+
+
+### Security
+
+- Sanitize untrusted text before printing or logging (SEC-4254) ([#3064](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3064))
+
+Add one shared helper, vta_sdk::untrusted_text::sanitize_display (and
+  sanitize_display_bounded / is_unsafe_display_char): escapes control
+  characters (C0, DEL, C1, so ANSI CSI/OSC and CR/LF) and Unicode format
+  characters (bidi overrides and isolates, zero-width) visibly, and bounds
+  the length with a marker naming what was dropped. It lives in vta-sdk so
+  the SDK, vti-common, the CLIs, vta-service and vta-mobile-core all reach it.
+
+  Applied at every print and tracing field the report flagged:
+  - VTI-B012 cnm backup import/export: envelope fields, VTC message and
+    keyspace counts (counts list capped at 64 lines).
+  - VTI-B030 pnm memory recall/plant output.
+  - VTI-B032 consent approval prompt (approver set, fallback digest).
+  - VTI-B054 trust-task error message bounded and escaped on parse.
+  - VTI-B043 consent display_hint escaped and bounded in the mobile core.
+  - VTI-B074 device rename log; a heartbeat display name carrying control or
+    format characters is now ignored like any other malformed name.
+  - VTI-B100 consent.revoke / consent.approver-set audit detail recorded as a
+    JSON object instead of key=value text a value could extend.
+  - VTI-B144 unauthenticated DID in the auth-challenge warning (128 chars).
+  - VTI-B178 approver VIDs with whitespace or control characters are refused
+    at approver-set; consent and step-up push logs escape approver/mediator.
+  - VTI-B017 enclave-proxy escapes and bounds enclave log lines before
+    printing them on the parent (local mirror: the crate is standalone).
+  cnm's terminal_safe now uses the shared character predicate.
+
+  Plaintext hops to DID- or operator-named hosts:
+  - VTI-B018 pnm refuses a ws:// resolver URL to a non-loopback host, at
+    `pnm config resolver-url` and when loading a hand-edited config.
+  - VTI-B163 enclave-proxy refuses a ws:// or http:// mediator endpoint from
+    a DID document unless the host is loopback.
+
+
+
+## [0.76.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.75.0...pnm-cli-v0.76.0) — 2026-12-05
+
+
+### Added
+
+- **hcp**: Management Client keys for several devices, with delayed removal ([#3034](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3034))
+
+* feat(hcp)!: Management Client keys for several devices (trust-tasks-tf #1505)
+
+  The Management Client becomes an ordered list of up to 8 keys with one
+  primary. hcp/management-client/set gains action (set|add|remove|primary)
+  and compromised/compromisedSince on remove, with tooManyKeys, notListed
+  and lastKey; get reports keys, maxKeys and formerKeys.
+
+  Any listed key governs, mints and presents a Management Client token,
+  asks hcp/grants/fetch-request and answers the HCP task-consent decision;
+  a held request is put to the primary. The stored record keeps a key
+  history, never deleted, that decides provenance: a write by a key marked
+  compromised from before it is withheld from Context Clients until the
+  person confirms it from a sound key. The person's subject.id derives
+  from the first key stored, so it is one id whichever key acts. A record
+  holding one stored DID is read as a one-key list.
+
+  pnm hcp management-client gains add, remove [--compromised [--since]]
+  and primary; the SDK gains the matching calls. Both specs re-pinned.
+
+- **hcp**: Management Client tasks, request 0.3 and per-grant notice delivery ([#3029](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3029))
+
+VTI support for dtgwg-trust-tasks-tf #1501 (the suite's questions 74, 76).
+
+  - Pins hcp/management-client/{get,set}/0.1, hcp/grants/request/0.3 and
+    hcp/disclosures/summary/0.2.
+  - The Management Client in effect is [hcp] management_client, else the
+    DID set through hcp/management-client/set while still an unrestricted
+    admin (kept in the new backed-up hcp_settings keyspace), else the sole
+    unrestricted admin, else none. get answers any admin with the source,
+    per-transport sightings (vti_common::tsp_reach::sightings) and
+    readiness; set follows the spec's rules (fixedByProvider, notEligible,
+    unchanged, alreadySet unless the current one replaces itself) and is
+    audited before a compare-and-set write.
+  - grants/request 0.3 refuses a first submission with no Management
+    Client as managementClientNotConfigured {reason, setWith}; 0.1 and 0.2
+    keep unavailable. A hold awaiting election names electBy in the 0.3
+    hint.
+  - disclosures/summary 0.2 gives each revoked grant its notice delivery
+    (status, attempts, lastAttemptAt, lastOutcome; notOwed with none). The
+    push engine reports each settled attempt through
+    PushReissuer::attempt_settled.
+  - SDK methods, pnm hcp management-client get|set, census lists and docs.
+
+
+
+## [0.75.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.74.1...pnm-cli-v0.75.0) — 2026-12-04
+
+
+### Build & CI
+
+- **deps**: Re-enable the mediator-backed harnesses on mediator 0.60 ([#3014](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3014))
+
+* build(deps): re-enable the mediator-backed harnesses on mediator 0.60
+
+  affinidi-messaging-mediator 0.60.0 is the first release on the TDK 0.53
+  generation (on vta-sdk 0.102), which closes the mediator <-> VTI cycle
+  #3005 had to break. Everything it switched off under TEMP(tdk-0.53 cycle)
+  comes back:
+
+  - affinidi-messaging-test-mediator 0.60 as a workspace dependency, and the
+    `transport-harness` features of vta-service, vta-test-support and
+    vtc-service, and vta-mcp's `hcp-e2e`;
+  - the full tests/e2e suite, room-host's carrier test, and the vtc-service
+    join_didcomm, election and vetting tests gated on the harness;
+  - `pnm messaging`, on mediator-admin and mediator-tui 0.60;
+  - the mediator-backed CI steps and the join_didcomm soak workflow;
+  - the `unexpected_cfgs` declarations that only existed for the gates.
+
+  No TEMP(tdk-0.53 cycle) marker is left.
+
+
+
+## [0.74.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.74.0...pnm-cli-v0.74.1) — 2026-12-03
+
+
+## [0.74.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.73.0...pnm-cli-v0.74.0) — 2026-12-03
+
+
+### Build & CI
+
+- **deps**: Move to the affinidi TDK 0.53 generation ([#3005](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3005))
+
+* build(deps)!: move to the affinidi TDK 0.53 generation
+
+  The workspace moves to the coordinated breaking TDK release that removed
+  deprecated and dead API (affinidi-tdk-rs #1204): affinidi-tdk 0.53,
+  affinidi-tdk-common 0.9, affinidi-messaging-sdk 0.54,
+  affinidi-messaging-didcomm 0.17, affinidi-crypto 0.5, affinidi-did-common 0.6,
+  affinidi-secrets-resolver 0.7, affinidi-data-integrity 0.10,
+  affinidi-did-resolver-cache-sdk 0.10, affinidi-did-resolver-traits 0.3,
+  affinidi-did-webs 0.15, agent-names 0.3, affinidi-oid4vc-core 0.2,
+  affinidi-openid4vci 0.3, affinidi-openid4vp 0.2, affinidi-status-list 0.3,
+  affinidi-messaging-delivery 0.3.5, affinidi-vc 0.3.4, affinidi-sd-jwt 0.2.3,
+  affinidi-mdoc 0.6.4, with trust-tasks-didcomm 0.46, trust-tasks-https 0.45,
+  trust-tasks-tsp 0.45, didwebvh-rs 0.8.5 and dtg-credentials 0.17.
+
+
+
+## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.72.0...pnm-cli-v0.73.0) — 2026-12-02
+
+
+### Security
+
+- **vta**: An ACL entry can limit which rooms it presents in ([#2993](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2993))
+
+* security(vta)!: an ACL entry can limit which rooms it presents in
+
+  An entry may name the rooms its subject presents or acts in as the person,
+  AclEntry::presentation_rooms, carried on the wire as
+  ext["org.openvtc.rooms"] on acl/grant/0.3 and acl/update/0.3. Absent is
+  every room, an array is only those rooms, and an empty array is no room,
+  never a wildcard; null on an update clears it.
+
+  The gate, room_member::require_room_in_scope, reads the stored entry on
+  every request and sits at each chokepoint that acts as a persona:
+  room_oracle::principals (rooms/keys/present, act) and room_member's
+  acting, acting_as and member_as (seal with signAsPrincipal and the member
+  tasks). rooms/keys/list leaves out-of-scope rooms out. A granter limited
+  to rooms can grant only a subset (VTI-ACL-053). pnm acl rooms sets it.
+
+
+
+## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.71.0...pnm-cli-v0.72.0) — 2026-12-02
+
+
+### Added
+
+- **vta**: One calendar connector for several contexts, a calendar per context, and why a way in is not offered (VTI-CAL-127 – 132) ([#2981](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2981))
+
+* feat(vta)!: one calendar connector for several contexts, a calendar per context, and why a way in is not offered (VTI-CAL-127 – 132)
+
+  Pins and serves vta/calendar/connectors/{create,list,show,update,remove}/0.3 and
+  connectors/providers/list/0.2 (trustoverip/dtgwg-trust-tasks-tf#1471), keeping 0.2 and 0.1
+  served for older clients.
+
+  VTI-CAL-127 – 130: every context a connector writes gets a calendar of its own at the
+  provider (Google, Microsoft Graph, CalDAV), named by coverage[].calendarName or
+  "VTI — <context>", found again by a per-context marker (Google description, a Graph
+  extended property, a CalDAV address fixed by connector and context). Each context's entries
+  are written only into its own calendar. The sweeper alone makes, renames and deletes them;
+  update reconciles under the lock, so its answer shows a context added `creating` and one
+  dropped `removing`. Dropping a context, or the configuring party losing standing there,
+  stops writing it at once, deletes its calendar with what was written, and stops its busy
+  time counting there (busy_counted now checks standing). remove deletes every context's
+  calendar unless keepCalendar. calendars[] (name, state; never the provider's id) is in every
+  0.3 answer. list 0.3 answers each connector once across contexts. A context without standing
+  is permissionDenied at 0.3, coverageInvalid before it. A connector made before has its single
+  calendar adopted by its home context (renamed, its rows moved) and the others made on the
+  next pass.
+
+
+
+## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.70.0...pnm-cli-v0.71.0) — 2026-12-01
+
+
+### Added
+
+- **vta**: Connector ways in — Microsoft device code, provider discovery and busy from a private iCal address (VTI-CAL-119 – 126) ([#2972](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2972))
+
+Pins and serves vta/calendar/connectors/{create,list,show,update}/0.2 and
+  providers/list/0.1 beside the 0.1 tasks the browser extension still sends,
+  and adds `pnm calendar connect`, a guided wizard over them.
+
+  - providers/list (VTI-CAL-119, 125): each provider, whether it is available
+    and why not, its ways in in the order recommended (a Microsoft device code
+    first where a client allows it), the redirect kinds an authorization code
+    accepts, whether a built-in client stands behind a way, and CalDAV's hosts.
+    Never a client id or secret. Never a device code for Google.
+  - Microsoft device code (VTI-CAL-120 – 122): `flow: deviceCode` opens a
+    device authorization for the connector scopes alone, only for a client with
+    `device_code = true` (Entra "Allow public client flows"; vta-config
+    `OAuthClientConfig::device_code`, `BuiltinClient::with_device_code`). The
+    user code is answered once and never recorded — create/update 0.2 are in
+    BEARER_RESPONSES — and the device code is wrapped at
+    `cconn-device:<id>` in external_secrets (excluded from backups). The
+    connector shows `awaitingUser` while the VTA polls the token endpoint
+    itself, never sooner than its interval and five seconds slower after each
+    `slow_down`, from a per-connector watcher and the sweeper's minute. A
+    refused or lapsed first grant goes `reauthorizationRequired` with
+    `authorizationDenied` / `authorizationExpired`; a refused renewal restores
+    the earlier state and keeps the earlier grant.
+  - icsBusy (VTI-CAL-123, 124): busy time from a private iCalendar address,
+    writing nothing. The address arrives only sealed — new additive variant
+    `SealedPayloadV1::CalendarIcsAddress`, `seal_calendar_ics_address` — is
+    kept as the connector's credential, and is never answered, logged, audited,
+    exported or backed up. HTTPS only (webcal:// read as https://, up to three
+    redirects each checked); anything not an iCalendar object is
+    `addressRejected`. A new reader (`calendar_connectors/ics.rs`) keeps only
+    each event's times and free/cancelled marks and expands a bounded RRULE
+    subset in the event's own zone (DAILY/WEEKLY/MONTHLY/YEARLY, INTERVAL,
+    COUNT, UNTIL, BYDAY incl. monthly ordinals, BYMONTHDAY, EXDATE,
+    RECURRENCE-ID overrides); any other rule counts its first instance only.
+    `[calendar.connectors] ics_busy` (default on).
+  - Audit (VTI-CAL-126): calendar.connector.device.open,
+    calendar.connector.device.outcome and calendar.connector.address.replace,
+    by connector id and provider only.
+  - 0.1 compatibility: a 0.1 caller never sees an icsBusy connector, reads
+    `awaitingUser` as `authorizing`, and reads the new fault classes as the
+    nearest 0.1 has.
+  - Divergence: there is no remove/0.2, and remove/0.1's connector cannot name
+    `icsBusy`; such a connector is removed and answered in the 0.2 connector
+    shape (checked against show/0.2's schema) until remove/0.2 is published.
+    Recorded in the specification's divergence register.
+
+
+
+### Build & CI
+
+- Trust-tasks 0.44, trust-tasks-build 0.3.1, affinidi-messaging-sdk 0.53, mediator 0.59 ([#2975](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2975))
+
+Moves the workspace to trust-tasks-rs / -https / -didcomm / -tsp /
+  -capability-client 0.44, trust-tasks-build 0.3.1, affinidi-tdk 0.52,
+  affinidi-messaging-sdk 0.53 (affinidi-tdk-rs #1197) and the mediator 0.59
+  crates (affinidi-messaging-mediator #339: test-mediator, and the admin and
+  TUI crates pnm-cli takes). One trust-tasks-rs across the graph again.
+
+  trust-tasks-build 0.3.1 reads each branch of an anyOf of objects from its own
+  copy of the value and refuses a value no branch reads (trust-tasks-tf #1421).
+  The managed hcp/entries/get and revise answers were read from a placeholder
+  `"entry": {}` and filled in afterwards; that placeholder is now refused, so
+  each answer is read once with its Entry in place. The SDK now reads a whole
+  Entry from hcp/entries/{create,get,revise,query}.
+
+  The library's replay exclusion (#1423, Delivery::withhold_response) acts only
+  inside its own consume pipelines. The VTA's spine keeps its own
+  duplicate-execution record, and A8's wiring (response_carries_token,
+  reissued_on_redelivery) already gives it the same semantics, so that stays the
+  mechanism; hcp.rs and hcp-plan.md say so.
+
+  0.44 drops the prebuilt vtc/vta spec modules; the workspace enables only
+  trust-tasks-rs's validate feature and generates its own.
+
+
+
+## [0.70.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.69.0...pnm-cli-v0.70.0) — 2026-12-01
+
+
+### Added
+
+- **vta**: Calendar connectors — Google and CalDAV (VTI-CAL-100 – 118) ([#2949](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2949))
+
+A principal's calendar at Google or a CalDAV server (iCloud, Fastmail,
+  Nextcloud) that the VTA writes events into and reads busy time back from,
+  over vta/calendar/connectors/{create,authorize/complete,list,show,update,remove}/0.1.
+  The connection lives in the VTA; a client only starts the grant and relays the code.
+
+  - Grant: PKCE S256, a 256-bit single-use state kept as its digest, 10 minutes;
+    the client's loopback or registered redirect (VTI-CAL-101, 102).
+  - Credentials wrapped under the imported-secret KEK in external_secrets,
+    excluded from backups; a restored connector reports reauthorizationRequired.
+    CalDAV passwords arrive only as the additive SealedPayloadV1::CalendarCredential
+    (VTI-CAL-106). Nothing answers, logs or audits a credential or the account.
+  - Writes only into a calendar the VTA created; off / busy / titles per context
+    and community; per-connector UIDs; a diff outbox driven by the calendar
+    sweeper with backoff (VTI-CAL-103, 104, 108, 109).
+  - Busy pull through Google freeBusy or CalDAV free-busy-query, falling back to
+    a calendar-query reading only times (VTI-CAL-110 - 113).
+  - Remove deletes the calendar, revokes the grant, forgets (VTI-CAL-116); limit 8
+    (VTI-CAL-115). Provider fetches use the foreign-fetch client only.
+  - pnm calendar connectors {create,complete,list,show,update,remove} with a
+    loopback redirect listener; MCP guard rows; docs with operator OAuth
+    registration and the egress allowlist.
+
+  Microsoft Graph is not yet implemented: create answers providerUnavailable
+  (VTI-CAL-105 stays open).
+
+- **vta**: Find a time with contacts across communities (VTI-PEV-050 – 063) ([#2934](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2934))
+
+A scheduling poll a person holds, served at the host's VTA and the
+  invitee's (dtgwg-vti-spec #172, trust-tasks #1448).
+
+  Host (`vta/findtime/{create,show,list,close,delete}/0.1`): a request
+  is held in the host persona's context with 2 - 30 times, at most 64
+  invitees (contacts of the host only, each once, never the host) and a
+  voters setting fixed when made. Each invitee's `findTime` notification
+  (VTI-NTF-078) is recorded before it is sent; `findtime::settle` is the
+  only sender, signed and sent as the host, run on every change and by
+  the calendar sweeper each minute. Closing takes no further answer and
+  withdraws every notification; a chosen time makes a draft event that
+  invites nobody (VTI-PEV-056). A request past `closesAt` is closed, and
+  answers are deleted 30 days after closing, keeping the counts
+  (VTI-PEV-057). The host sees answers under `visible` and `hostsOnly`,
+  counts only under `hidden`, never who gave one (VTI-PEV-055).
+
+  Invitees' `invitee/{show,answer}` reach the host's VTA only through
+  its collection for the host persona: VTI-NTF-087's exception, extended
+  to this family (VTI-PEV-052), answered only for an invitee the request
+  names and charged to the budget for senders without standing. An
+  invitee sees others' answers only under `visible`, by display name;
+  who answered is told to that invitee alone, and an agent's answer after
+  the invitee's own is `inviteeAnswered` (VTI-PEV-053, 054).
+
+  Invitee (`invited/{list,show,answer}`, `settings/{set,show}`): the VTA
+  learns of a request only from a held `findTime` notification, reads and
+  answers it as the invited identifier, and - where the principal chose
+  so for that host - answers each time from the calendar as a community's
+  poll is answered (VTI-CAL-064), one word per time, stopping for good
+  once the principal answers or the request closes (VTI-PEV-060 - 063).
+
+- **vta**: Move a VTA — in-process export from an embedded VTA, and a move import ([#2901](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2901))
+
+* feat(vta): move a VTA — in-process export from an embedded VTA, and a move import
+
+  - EmbeddedVta::export_backup: the host application exports the running
+    embedded VTA in-process (no transport, so the hop-by-hop refusal does not
+    apply; the host is its operator, as the vta binary's offline commands).
+  - A move import: finalize-import ext["org.openvtc"].move (implies
+    replaceIdentity). The source is retired and this VTA holds the same keys,
+    so hosted-DID registrations stay attached instead of being detached as a
+    disaster-recovery copy's are. StageMeta and RestoreProvenance record
+    moved. vta-sdk IdentityChange {Keep, Replace, Move} with
+    backup_import_with_identity / backup_finalize_import_with_identity (the
+    bool methods delegate). pnm backup import --move.
+
+- **vta**: Anonymous board attestations and answering a person's invitation (VTI-EVT-253, VTI-PEV-032 – 036) ([#2909](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2909))
+
+Closes two end-to-end gaps: a member could not post anonymously to an
+  anonymous event's board, and nobody could answer an invitation to an
+  event a person hosts.
+
+  Anonymous board posts (VTI-EVT-253). vta/pcs/member/attest/0.2 is
+  pinned and served beside 0.1: boardPropose, boardNote and boardWithdraw
+  build vtc/boards/anonymous/{propose,note,withdraw}, the payload naming
+  the board and never the event, the attestation bound to the board
+  operation, the document id and a key made for that one document, under
+  the tag the member's registration holds. A board whose event's roster
+  is not anonymous is refused notAnonymous. 0.2's feedbackAnswer is
+  refused operationInvalid until it is built; 0.1 declares no board
+  operation and is still served.
+
+  Answering an invitation (VTI-PEV-032 – 036). vta/events/invited/
+  {list,show,respond}/0.1: list reads the held event notifications that
+  open with vta/events/invitee/show and sends nothing; show and respond
+  send vta/events/invitee/{show,register,withdraw} to the host as the
+  invited identifier (send_as, VTI-TRN-023), with the caller's standing
+  in the context. respond keeps the signed document under the request's
+  idempotencyKey (else its id) before sending and the host's reply beside
+  it, so a retry resends the same document or answers from the reply.
+  The reply is kept as a receipt (calendar::deposit_host_receipt, which
+  vta/calendar deposit does not reach); a host refusal is hostRefused
+  with the host's code in details. pnm calendar invited {list,show,respond}.
+
+  MCP. vta-mcp gates a call by its payload too (guard::classify_call):
+  invited/respond with answer withdraw is destructive, invited/show is
+  mutating since the host learns it was opened, invited/list is
+  read-only. vtc-mcp's refusal for vtc/boards/anonymous/* now names the
+  path: vta_call vta/pcs/member/attest/0.2, then vtc_send_signed.
+
+  The 0.2 pin waited on dtgwg-trust-tasks-tf #1443, which removed an
+  if/then/else the Rust generator cannot express. enrol-request and
+  enrol-accept 0.1 keep their previous lock entries; their 0.2 belongs to
+  the feedback-forms work.
+
+- Find-a-time — the member's VTA answers scheduling polls (VTI-EVT-274 – 276, VTI-CAL-062 – 066) ([#2907](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2907))
+
+Phase 9's first item (design note decision 19), against dtgwg-vti-spec
+  #156 and trust-tasks-tf #1437.
+
+  Community (vtc-service):
+  - polls/answer and polls/show move to 0.2 (0.1 no longer served; the
+    console and portal were the only senders and now send 0.2).
+  - An answer carries `answeredBy` (`member` when absent), held on
+    PollAnswers::answered_by and told only to that member: `answeredBy` in
+    the answer's response, `myAnswersBy` in polls/show. Counts and the
+    `voters` setting treat both alike (VTI-EVT-275).
+  - An agent's answer replaces only the agent's earlier answers, and once
+    the member has answered themselves it is refused with `memberAnswered`
+    for good (VTI-EVT-276, polls::may_replace).
+  - community_events::poll_notices is the one sender of the new
+    `schedulingPoll` notification (VTI-EVT-274, VTI-NTF-075): a row per
+    member the audience admits while the poll takes answers, recorded
+    before it is pushed on the durable member push, withdrawn when the poll
+    closes or the member leaves its audience; a never-queued withdrawal is
+    dropped. It carries only the community, the poll's identifier and
+    polls/show/0.2 — no period, never relayed. Run by the events sweeper
+    and kicked on poll create and close.
+
+  VTA (vta-service):
+  - vta/calendar/polls/settings/set and show 0.1: the principal's choice,
+    per community, to let the VTA answer that community's polls — off until
+    made, `syncOff` without sync, `contextUnknown` for an `alsoCount`
+    context the VTA does not hold or the caller has no standing in, audited
+    (VTI-CAL-062, VTI-CAL-071).
+  - operations::poll_answering::settle, after each sync pass (the one retry
+    owner) and when the choice is turned on: learns of a poll only from a
+    held `schedulingPoll` notification addressed to the membership
+    identifier (VTI-CAL-063), reads it with polls/show/0.2 and answers with
+    polls/answer/0.2, `answeredBy: agent`, both signed as that identifier.
+    answers_for is VTI-CAL-064 (going / hosted -> no; maybe / pending /
+    waitlisted -> ifNeedBe; else yes; notified-only, cancelled and action
+    items never count); only one answer per time leaves the VTA
+    (VTI-CAL-066). A poll is given up for good on `myAnswersBy: member`,
+    `memberAnswered`, a closed poll or notFound.
+  - The context purge takes the choices and per-poll records with it.
+
+  SDK and CLI:
+  - vta_sdk::notifications::KIND_SCHEDULING_POLL (recognised, never
+    relayed), the two settings task constants, retry_safety rows,
+    VtaClient::calendar_polls_settings_{set,show}, OpenAPI wrappers moved
+    to polls 0.2.
+  - pnm calendar polls show|set.
+
+
+
 ## [0.69.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.68.0...pnm-cli-v0.69.0) — 2026-11-28
 
 

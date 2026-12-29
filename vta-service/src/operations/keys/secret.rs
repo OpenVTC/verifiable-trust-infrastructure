@@ -4,6 +4,7 @@
 //! [`InternalAuthority`]: crate::operations::internal_authority::InternalAuthority
 
 use super::*;
+use crate::operations::key_custody::InForce;
 
 /// How the channel a released private key travels over protects it — stated
 /// by the caller of [`get_key_secret`], because only the transport knows.
@@ -65,22 +66,55 @@ pub async fn get_key_secret(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
     channel: ExportChannel<'_>,
 ) -> Result<GetKeySecretResultBody, AppError> {
-    export_key_secret(
+    get_key_secret_in(
         keys_ks,
         imported_ks,
         contexts_ks,
         acl_ks,
-        seed_store,
+        engine,
         audit,
         auth,
         key_id,
         channel,
+        None,
+    )
+    .await
+}
+
+/// [`get_key_secret`] with the custody context set already read — for a release
+/// of many keys in one request (`vta/contexts/secrets`), which reads it once
+/// ([`crate::operations::key_custody::list_custody_contexts`]) rather than per
+/// key. `None` reads it here, when a derived key needs it.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_key_secret_in(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    channel: ExportChannel<'_>,
+    contexts: Option<&crate::operations::key_custody::CustodyContexts>,
+) -> Result<GetKeySecretResultBody, AppError> {
+    export_key_secret_in(
+        keys_ks,
+        imported_ks,
+        contexts_ks,
+        acl_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        channel,
+        contexts,
     )
     .await
     .map_err(AppError::from)
@@ -107,6 +141,57 @@ impl KeyExportRefusal {
         match self {
             Self::NeverExportable => "neverExportable",
             Self::NotExportable => "notExportable",
+        }
+    }
+}
+
+/// Why a change to a key is refused **about the key**: it is bound to a role
+/// of a key-role identity (CONVENTIONS §5.5 items 2 and 3), so no authority
+/// changes the answer. Each is the local part of its task's code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyBoundRefusal {
+    /// `keys/set-exportability:notPermittedForThisKey`: an `attestation` or
+    /// `update` key is never made exportable.
+    NotPermittedForThisKey,
+    /// `keys/revoke:boundToIdentifier`: a key published in a role of an
+    /// identity is withdrawn by `vta/dids/keys/revoke`, which changes the
+    /// document and custody together.
+    BoundToIdentifier,
+}
+
+impl KeyBoundRefusal {
+    /// The local part of the task's extended error code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NotPermittedForThisKey => "notPermittedForThisKey",
+            Self::BoundToIdentifier => "boundToIdentifier",
+        }
+    }
+}
+
+/// The error of an operation that can refuse a key bound to an identity's
+/// role ([`set_key_exportability`], `revoke_key`), typed so a transport that
+/// can name the refusal does.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum KeyOpError {
+    Refused(KeyBoundRefusal, String),
+    Other(AppError),
+}
+
+impl From<AppError> for KeyOpError {
+    fn from(e: AppError) -> Self {
+        Self::Other(e)
+    }
+}
+
+impl From<KeyOpError> for AppError {
+    /// For transports with no code to carry: a 403 with the same message.
+    fn from(e: KeyOpError) -> Self {
+        match e {
+            KeyOpError::Refused(_, message) => AppError::Forbidden(message),
+            KeyOpError::Other(e) => e,
         }
     }
 }
@@ -149,11 +234,41 @@ pub async fn export_key_secret(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
     channel: ExportChannel<'_>,
+) -> Result<GetKeySecretResultBody, KeyExportError> {
+    export_key_secret_in(
+        keys_ks,
+        imported_ks,
+        contexts_ks,
+        acl_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        channel,
+        None,
+    )
+    .await
+}
+
+/// [`export_key_secret`] with the custody context set optionally read already
+/// (see [`get_key_secret_in`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn export_key_secret_in(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    channel: ExportChannel<'_>,
+    contexts: Option<&crate::operations::key_custody::CustodyContexts>,
 ) -> Result<GetKeySecretResultBody, KeyExportError> {
     ensure_may_export(acl_ks, auth, "keys/export-secret").await?;
     if let ExportChannel::HopByHop(_) = channel {
@@ -171,11 +286,109 @@ pub async fn export_key_secret(
         keys_ks,
         imported_ks,
         contexts_ks,
-        seed_store,
+        engine,
         audit,
         auth,
         key_id,
         channel.audit_channel(),
+        None,
+        contexts,
+        InForce::Strict,
+    )
+    .await
+}
+
+/// Release one key of a context's DID under `context-secrets-release`
+/// (VTI-CTX-030 – VTI-CTX-036): the per-key step of
+/// [`crate::operations::context_secrets_release`], which has already checked
+/// the capability, its one context, the channel and every condition of
+/// VTI-CTX-033 over the whole set before calling this for any key.
+///
+/// Everything [`release_key_secret`] holds still applies — scope, the
+/// revoked, out-of-force, role-bound, internal and non-exportable refusals,
+/// custody's base check and the durable audit row — and `detail` puts the
+/// authority (this capability, as distinct from `key-export`) and the entry in
+/// that row (VTI-CTX-036). Crate-private: no transport reaches it but
+/// `vta/contexts/secrets`, through that module.
+#[cfg(feature = "webvh")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn release_under_context_secrets_release(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    channel: &str,
+    detail: &str,
+    contexts: &crate::operations::key_custody::CustodyContexts,
+    state: crate::operations::context_secrets_release::ReleaseState,
+) -> Result<GetKeySecretResultBody, KeyExportError> {
+    use crate::operations::context_secrets_release::ReleaseState;
+    release_key_secret(
+        keys_ks,
+        imported_ks,
+        contexts_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        channel,
+        Some(detail),
+        Some(contexts),
+        match state {
+            ReleaseState::Active => InForce::Strict,
+            // A planned rotation's `staged` successor goes to the holder of
+            // record alone, which the release decision established
+            // (CONVENTIONS §10.2, §22.3); every other door refuses it.
+            ReleaseState::Staged => InForce::StagedSuccessorToHolder,
+            // A `messaging` key in its decryption hold goes to a holder of
+            // record the hold names alone, for decryption only, which the
+            // release decision established (VTI-KEY-236); every other door
+            // refuses it.
+            ReleaseState::Retiring { .. } => InForce::DecryptionHoldToHolder,
+        },
+    )
+    .await
+}
+
+/// Release one key of a context's DID to a `vta/contexts/secrets/2.0` request
+/// answered under `key-export` (VTI-CTX-030 item 3, VTI-VTA-003): the export
+/// door as [`export_key_secret_in`] passes it — `key-export` checked again on
+/// the caller's entry, then everything [`release_key_secret`] holds — with
+/// `detail` naming the authority in the key's audit row. The bundle is sealed
+/// before it leaves, so the audit `channel` is recorded as given and a binding
+/// confidential hop by hop is not refused here (2.0 *Security*). Crate-private:
+/// reached only through `context_secrets_release`.
+#[cfg(feature = "webvh")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn release_under_key_export(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    channel: &str,
+    detail: &str,
+    contexts: &crate::operations::key_custody::CustodyContexts,
+) -> Result<GetKeySecretResultBody, KeyExportError> {
+    ensure_may_export(acl_ks, auth, "vta/contexts/secrets").await?;
+    release_key_secret(
+        keys_ks,
+        imported_ks,
+        contexts_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        channel,
+        Some(detail),
+        Some(contexts),
+        InForce::Strict,
     )
     .await
 }
@@ -199,26 +412,74 @@ pub async fn export_key_secret(
 /// row is written first and a failed write **refuses the export**. The row
 /// carries who (`actor`), which key (`resource`), its context, and the
 /// transport (`channel`) — never the material.
+///
+/// `contexts`: the custody context set, if the caller already read it for this
+/// request (a release of many keys); `None` reads it here for a derived key.
+///
+/// `pub(crate)` for the context-secrets release path (#3476), which runs its
+/// own gates and passes its own strict listing
+/// ([`crate::operations::key_custody::list_custody_contexts`]); every other
+/// caller goes through [`get_key_secret`] / [`export_key_secret`].
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn release_key_secret(
+pub(crate) async fn release_key_secret(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
     channel: &str,
+    detail: Option<&str>,
+    contexts: Option<&crate::operations::key_custody::CustodyContexts>,
+    in_force: InForce,
 ) -> Result<GetKeySecretResultBody, KeyExportError> {
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
 
     // A revoked key is refused like a missing one would be to its owner: its
     // record is kept for history (and a rotation's retired and staging records
     // are revoked by construction), not so its private half can still leave.
-    if record.status != KeyStatus::Active {
+    // The one exception (VTI-KEY-236): a `messaging` key in its decryption
+    // hold, under `InForce::DecryptionHoldToHolder`, which only the
+    // `vta/contexts/secrets/2.0` release to a holder of record passes.
+    if record.status != KeyStatus::Active
+        && !(in_force == InForce::DecryptionHoldToHolder
+            && crate::operations::key_custody::in_decryption_hold(
+                keys_ks,
+                &record,
+                crate::clock::now_secs(),
+            )
+            .await)
+    {
         return Err(KeyExportError::Other(AppError::Forbidden(format!(
             "key `{key_id}` is not active and its private half is not released"
         ))));
+    }
+    // Nor one a planned rotation holds out of use (VTI-KEY-122, VTI-KEY-125).
+    crate::operations::key_custody::require_key_in_force_as(
+        keys_ks, audit, &auth.did, key_id, channel, in_force,
+    )
+    .await?;
+
+    // A key bound to an `attestation` or `update` role is never exported,
+    // whatever the caller's authority and whatever `exportable` says
+    // (CONVENTIONS §5.5 item 2; VTI-KEY-110, VTI-KEY-112, VTI-KEY-113). Its
+    // level-2 copy in the VTA's own backup is the one place it may leave.
+    if crate::operations::dids::role_keys::binding(keys_ks, key_id)
+        .await?
+        .is_some_and(|b| b.export.never_exportable)
+    {
+        return Err(KeyExportError::Refused(
+            KeyExportRefusal::NeverExportable,
+            format!(
+                "key `{key_id}` is an attestation or update key of an identity and is never \
+                 exported"
+            ),
+        ));
     }
 
     // Internal keys are refused here too. `InternalAuthority` bypasses the ACL,
@@ -270,17 +531,9 @@ pub(super) async fn release_key_secret(
         }
         KeyOrigin::Imported => {
             // Decrypt from imported_secrets keyspace
-            let seed = load_seed_bytes(keys_ks, &**seed_store, None)
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?;
-            let mut secret_bytes = imported::load_secret(
-                imported_ks,
-                keys_ks,
-                &seed,
-                key_id,
-                &record.key_type.to_string(),
-            )
-            .await?;
+            let mut secret_bytes = engine
+                .imported_secret(imported_ks, keys_ks, key_id, &record.key_type.to_string())
+                .await?;
             let priv_mb = encode_private_multibase(&record.key_type, &secret_bytes);
             secret_bytes.zeroize();
             (record.public_key.clone(), priv_mb)
@@ -289,16 +542,69 @@ pub(super) async fn release_key_secret(
         // so a record carrying a foreign path is refused here rather than
         // exported (VTI-KEY-032, `vta_keys::custody` rule 6).
         KeyOrigin::Derived => {
-            let key = crate::operations::key_custody::derive_record_key(
-                contexts_ks,
-                keys_ks,
-                &**seed_store,
-                audit,
-                &auth.did,
-                &record,
-                channel,
-            )
-            .await?;
+            // And the path must be its context's *own*, not a descendant's:
+            // a child context's path lies inside its parent's base, so rule 6
+            // alone would release a child's key through a record planted in the
+            // parent. A release leaves the VTA for good, so it pays for the
+            // owner test that derivation for use skips (custody rule 9).
+            if let Some(ctx) = record.context_id.as_deref() {
+                let read;
+                let contexts = match contexts {
+                    Some(c) => c,
+                    None => {
+                        read = crate::operations::key_custody::list_custody_contexts(
+                            contexts_ks,
+                            audit,
+                            &auth.did,
+                            channel,
+                        )
+                        .await?;
+                        &read
+                    }
+                };
+                crate::operations::key_custody::require_key_of_context(
+                    contexts, &record, ctx, audit, &auth.did, channel,
+                )
+                .await?;
+            }
+            let key = match in_force {
+                InForce::DecryptionHoldToHolder => {
+                    crate::operations::key_custody::derive_held_record_key_for_holder(
+                        contexts_ks,
+                        keys_ks,
+                        engine,
+                        audit,
+                        &auth.did,
+                        &record,
+                        channel,
+                    )
+                    .await?
+                }
+                InForce::StagedSuccessorToHolder => {
+                    crate::operations::key_custody::derive_staged_record_key_for_holder(
+                        contexts_ks,
+                        keys_ks,
+                        engine,
+                        audit,
+                        &auth.did,
+                        &record,
+                        channel,
+                    )
+                    .await?
+                }
+                InForce::Strict => {
+                    crate::operations::key_custody::derive_record_key(
+                        contexts_ks,
+                        keys_ks,
+                        engine,
+                        audit,
+                        &auth.did,
+                        &record,
+                        channel,
+                    )
+                    .await?
+                }
+            };
             let (public, private) = key.multibase_pair()?;
             (public, (*private).clone())
         }
@@ -306,7 +612,7 @@ pub(super) async fn release_key_secret(
 
     // Durable before the material is returned, and refusing on failure — see
     // "The audit row is a precondition of the release" above.
-    if let Err(e) = audit::record(
+    if let Err(e) = vta_audit::record_with_detail(
         audit,
         "key.secret_export",
         &auth.did,
@@ -314,6 +620,7 @@ pub(super) async fn release_key_secret(
         "success",
         Some(channel),
         record.context_id.as_deref(),
+        detail,
     )
     .await
     {
@@ -384,31 +691,46 @@ pub async fn set_key_exportability(
     key_id: &str,
     exportable: bool,
     channel: &str,
-) -> Result<KeyRecord, AppError> {
-    let mut record: KeyRecord = keys_ks
-        .get(keys::store_key(key_id))
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
-
-    // Standing over the key's scope, exactly as the export path requires it.
-    if let Some(ref ctx) = record.context_id {
-        auth.require_context(ctx)?;
-    } else if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only super admin can act on keys without a context".into(),
-        ));
-    }
+) -> Result<KeyRecord, KeyOpError> {
+    // Standing over the key's scope, exactly as the export path requires it;
+    // absent and out-of-scope answer alike (no existence oracle).
+    let mut record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
     auth.require_admin()?;
+    // The write below is conditional on these bytes: a revocation, retirement
+    // or rename landing during the checks that follow is never overwritten
+    // with this stale `active` copy (VTI-KEY-125; #3268 review).
+    let as_read = crate::operations::key_custody::record_as_read(keys_ks, &record).await?;
 
     // An internal key has no export surface at all, so `exportable: true` is
     // asking for something no authority can grant. Refused as a precondition
     // rather than a permission failure — retrying as super-admin changes
     // nothing, and saying "forbidden" would send the operator to look for more
     // authority that does not exist.
+    // An `attestation` or `update` key of an identity is never made
+    // exportable, by any authority (CONVENTIONS §5.5 item 2).
+    if exportable
+        && crate::operations::dids::role_keys::binding(keys_ks, key_id)
+            .await?
+            .is_some_and(|b| b.export.never_exportable)
+    {
+        return Err(KeyOpError::Refused(
+            KeyBoundRefusal::NotPermittedForThisKey,
+            format!(
+                "key `{key_id}` is an attestation or update key of an identity and is never \
+                 exportable"
+            ),
+        ));
+    }
+
     if record.origin == KeyOrigin::Internal && exportable {
         return Err(AppError::Validation(format!(
             "key `{key_id}` is an internal key: its private half is never released              regardless of this setting, so it cannot be made exportable"
-        )));
+        ))
+        .into());
     }
 
     let currently = record.exportable != Some(false);
@@ -426,8 +748,10 @@ pub async fn set_key_exportability(
     }
 
     record.exportable = Some(exportable);
-    record.updated_at = chrono::Utc::now();
-    keys_ks.insert(keys::store_key(key_id), &record).await?;
+    record.updated_at = crate::clock::now();
+    #[cfg(test)]
+    crate::operations::key_custody::test_hooks::pause("set-exportability", key_id).await;
+    crate::operations::key_custody::rewrite_record_as_read(keys_ks, as_read, &record).await?;
 
     audit!(
         "key.set_exportability",
@@ -456,7 +780,7 @@ pub(crate) async fn key_secret_for_test_support(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     key_id: &str,
 ) -> Result<GetKeySecretResultBody, AppError> {
@@ -464,7 +788,7 @@ pub(crate) async fn key_secret_for_test_support(
         keys_ks,
         imported_ks,
         contexts_ks,
-        seed_store,
+        engine,
         audit,
         crate::operations::internal_authority::InternalAuthority::new("test-support"),
         key_id,
@@ -493,7 +817,7 @@ pub async fn get_key_secret_internal(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     authority: crate::operations::internal_authority::InternalAuthority,
     key_id: &str,
@@ -515,6 +839,29 @@ pub async fn get_key_secret_internal(
             "key `{key_id}` is not active and is not loaded for use"
         )));
     }
+    // Nor one a planned rotation holds out of use — staged, retiring or
+    // retired (VTI-KEY-122, VTI-KEY-125): the VTA's own signers and the
+    // collected identities' sessions load through here.
+    crate::operations::key_custody::require_key_in_force(
+        keys_ks,
+        audit,
+        &authority.audit_actor(),
+        key_id,
+        channel,
+    )
+    .await?;
+    // Nor an `update` key, which signs only entries in its identity's history
+    // through the history signer (VTI-KEY-113), nor an `attestation` key,
+    // which signs only attestation artefacts through `vta/dids/attest`
+    // (VTI-VTA-009): a process that loaded either here could sign as it.
+    crate::operations::key_custody::require_internally_loadable(
+        keys_ks,
+        audit,
+        &authority.audit_actor(),
+        key_id,
+        channel,
+    )
+    .await?;
 
     let (public_key_multibase, private_key_multibase) = match record.origin {
         // Unreachable: the early return above refuses internal keys. Kept as a
@@ -526,17 +873,9 @@ pub async fn get_key_secret_internal(
             )));
         }
         KeyOrigin::Imported => {
-            let seed = load_seed_bytes(keys_ks, seed_store, None)
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?;
-            let mut secret_bytes = imported::load_secret(
-                imported_ks,
-                keys_ks,
-                &seed,
-                key_id,
-                &record.key_type.to_string(),
-            )
-            .await?;
+            let mut secret_bytes = engine
+                .imported_secret(imported_ks, keys_ks, key_id, &record.key_type.to_string())
+                .await?;
             let priv_mb = encode_private_multibase(&record.key_type, &secret_bytes);
             secret_bytes.zeroize();
             (record.public_key.clone(), priv_mb)
@@ -548,7 +887,7 @@ pub async fn get_key_secret_internal(
             let key = crate::operations::key_custody::derive_record_key(
                 contexts_ks,
                 keys_ks,
-                seed_store,
+                engine,
                 audit,
                 &authority.audit_actor(),
                 &record,
@@ -565,6 +904,31 @@ pub async fn get_key_secret_internal(
     // under the export action, every VC the VTA issued and every webvh publish
     // it authenticated read as a key export, which buried the real exports an
     // incident review is looking for under the VTA's own routine use.
+    record_internal_use(
+        audit,
+        &authority,
+        key_id,
+        channel,
+        record.context_id.as_deref(),
+    )
+    .await;
+
+    Ok(GetKeySecretResultBody {
+        key_id: record.key_id,
+        key_type: record.key_type,
+        public_key_multibase,
+        private_key_multibase,
+    })
+}
+
+/// The `key.internal_use` row and log line for one load under `authority`.
+async fn record_internal_use(
+    audit: &vta_audit::SharedAuditSink,
+    authority: &crate::operations::internal_authority::InternalAuthority,
+    key_id: &str,
+    channel: &str,
+    context_id: Option<&str>,
+) {
     let actor = authority.audit_actor();
     info!(channel, key_id = %key_id, actor = %actor, "key loaded for internal use");
     audit!(
@@ -580,15 +944,175 @@ pub async fn get_key_secret_internal(
         Some(key_id),
         "success",
         Some(channel),
+        context_id,
+    )
+    .await;
+}
+
+/// Where an [`InternalKeySigner`] makes its signatures: the custody door's
+/// [`RecordKey`](vta_keys::custody::RecordKey) for a derived key, the key
+/// engine for an imported one. Neither holds a private key outside custody.
+enum InternalHeld<'a> {
+    Record(Box<vta_keys::custody::RecordKey>),
+    Imported {
+        engine: &'a crate::keys::engine::KeyEngine,
+        imported_ks: &'a KeyspaceHandle,
+        keys_ks: &'a KeyspaceHandle,
+        key_id: String,
+    },
+}
+
+/// One of this VTA's own keys, loaded under an [`InternalAuthority`] to sign
+/// as the VTA — a Data Integrity [`Signer`](affinidi_data_integrity::signer::Signer)
+/// that never hands out the private key. [`get_key_secret_internal`] returns the
+/// secret itself; this is the same door, gates and `key.internal_use` row, for
+/// a caller that only signs.
+///
+/// [`InternalAuthority`]: crate::operations::internal_authority::InternalAuthority
+pub struct InternalKeySigner<'a> {
+    held: InternalHeld<'a>,
+    key_type: KeyType,
+    /// The verification method every proof names.
+    kid: String,
+}
+
+impl std::fmt::Debug for InternalKeySigner<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InternalKeySigner")
+            .field("key_type", &self.key_type)
+            .field("kid", &self.kid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InternalKeySigner<'_> {
+    /// Name `kid` as the verification method every proof carries.
+    #[must_use]
+    pub fn with_verification_method(mut self, kid: impl Into<String>) -> Self {
+        self.kid = kid.into();
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl affinidi_data_integrity::signer::Signer for InternalKeySigner<'_> {
+    fn key_type(&self) -> affinidi_secrets_resolver::secrets::KeyType {
+        match self.key_type {
+            KeyType::P256 => affinidi_secrets_resolver::secrets::KeyType::P256,
+            _ => affinidi_secrets_resolver::secrets::KeyType::Ed25519,
+        }
+    }
+    fn verification_method(&self) -> &str {
+        &self.kid
+    }
+    async fn sign(
+        &self,
+        data: &[u8],
+    ) -> Result<Vec<u8>, affinidi_data_integrity::DataIntegrityError> {
+        match &self.held {
+            InternalHeld::Record(key) => key.sign_message(data),
+            InternalHeld::Imported {
+                engine,
+                imported_ks,
+                keys_ks,
+                key_id,
+            } => {
+                engine
+                    .sign_with_imported(imported_ks, keys_ks, key_id, &self.key_type, data)
+                    .await
+            }
+        }
+        .map_err(affinidi_data_integrity::DataIntegrityError::signing)
+    }
+}
+
+/// [`get_key_secret_internal`] for a caller that only signs: the same record
+/// checks (active, never an internal key), the same custody door for a derived
+/// key and the same `key.internal_use` row, but the private key stays in
+/// custody — the result signs and cannot be read. Ed25519 and P-256 only.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_key_signer_internal<'a>(
+    keys_ks: &'a KeyspaceHandle,
+    imported_ks: &'a KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    engine: &'a crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    authority: crate::operations::internal_authority::InternalAuthority,
+    key_id: &str,
+    channel: &str,
+) -> Result<InternalKeySigner<'a>, AppError> {
+    let record: KeyRecord = keys_ks
+        .get(keys::store_key(key_id))
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
+    if record.status != KeyStatus::Active {
+        return Err(AppError::Forbidden(format!(
+            "key `{key_id}` is not active and is not loaded for use"
+        )));
+    }
+    // As for `get_key_secret_internal`: a key out of force signs nothing,
+    // the VTA's own identity included (VTI-KEY-122, VTI-KEY-125).
+    crate::operations::key_custody::require_key_in_force(
+        keys_ks,
+        audit,
+        &authority.audit_actor(),
+        key_id,
+        channel,
+    )
+    .await?;
+    // Nor an `update` key (VTI-KEY-113) or an `attestation` key
+    // (VTI-VTA-009): each signs only through its own door.
+    crate::operations::key_custody::require_internally_loadable(
+        keys_ks,
+        audit,
+        &authority.audit_actor(),
+        key_id,
+        channel,
+    )
+    .await?;
+    if !matches!(record.key_type, KeyType::Ed25519 | KeyType::P256) {
+        return Err(AppError::Validation(format!(
+            "key `{key_id}` is {:?}; only an Ed25519 or P-256 key signs here",
+            record.key_type
+        )));
+    }
+    let held = match record.origin {
+        KeyOrigin::Internal => {
+            return Err(AppError::Forbidden(format!(
+                "key `{key_id}` is an internal key and is never exported"
+            )));
+        }
+        KeyOrigin::Imported => InternalHeld::Imported {
+            engine,
+            imported_ks,
+            keys_ks,
+            key_id: key_id.to_string(),
+        },
+        KeyOrigin::Derived => InternalHeld::Record(Box::new(
+            crate::operations::key_custody::derive_record_key(
+                contexts_ks,
+                keys_ks,
+                engine,
+                audit,
+                &authority.audit_actor(),
+                &record,
+                channel,
+            )
+            .await?,
+        )),
+    };
+    record_internal_use(
+        audit,
+        &authority,
+        key_id,
+        channel,
         record.context_id.as_deref(),
     )
     .await;
-
-    Ok(GetKeySecretResultBody {
-        key_id: record.key_id,
+    Ok(InternalKeySigner {
+        held,
         key_type: record.key_type,
-        public_key_multibase,
-        private_key_multibase,
+        kid: key_id.to_string(),
     })
 }
 
@@ -610,7 +1134,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.super_admin_auth(),
             "k-internal",
@@ -647,7 +1171,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.super_admin_auth(),
             "k-open",
@@ -680,7 +1204,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.super_admin_auth(),
             "k-shut",
@@ -726,6 +1250,7 @@ mod tests {
             "test",
         )
         .await
+        .map_err(AppError::from)
         .unwrap_err();
 
         assert!(
@@ -772,7 +1297,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.super_admin_auth(),
             "k-reopen",
@@ -849,6 +1374,7 @@ mod tests {
             "test",
         )
         .await
+        .map_err(AppError::from)
         .unwrap_err();
         assert!(matches!(err, AppError::Forbidden(_)), "got: {err:?}");
     }
@@ -872,6 +1398,7 @@ mod tests {
             "test",
         )
         .await
+        .map_err(AppError::from)
         .unwrap_err();
         assert!(
             matches!(&err, AppError::Validation(m) if m.contains("internal key")),
@@ -891,7 +1418,7 @@ mod tests {
             &h.keys_ks,
             &h.imported_ks,
             &h.contexts_ks,
-            &*h.seed_store,
+            &h.engine,
             &h.audit,
             crate::operations::internal_authority::InternalAuthority::new("test"),
             "k-internal",
@@ -930,7 +1457,7 @@ mod tests {
             &h.keys_ks,
             &h.imported_ks,
             &h.contexts_ks,
-            &*h.seed_store,
+            &h.engine,
             &h.audit,
             crate::operations::internal_authority::InternalAuthority::new("test"),
             "k-retired",
@@ -1134,6 +1661,110 @@ mod tests {
         );
     }
 
+    /// The custody signer signs as the key does: Ed25519 is deterministic, so
+    /// its signature equals the one the key's own secret makes, and the load is
+    /// a `key.internal_use` row like the secret's.
+    #[tokio::test]
+    async fn the_internal_signer_signs_as_the_key_and_records_internal_use() {
+        use affinidi_data_integrity::signer::Signer as _;
+        let h = TestHarness::new().await;
+        mint_derived(&h, "k-issuer").await;
+        let sink = recording_sink(false);
+        let audit: vta_audit::SharedAuditSink = sink.clone();
+        let signer = get_key_signer_internal(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.contexts_ks,
+            &h.engine,
+            &audit,
+            crate::operations::internal_authority::InternalAuthority::new("test"),
+            "k-issuer",
+            "test",
+        )
+        .await
+        .expect("internal signer")
+        .with_verification_method("did:example:vta#key-0");
+        assert_eq!(signer.verification_method(), "did:example:vta#key-0");
+        assert!(
+            sink.rows
+                .lock()
+                .await
+                .iter()
+                .any(|r| r.action == "key.internal_use"),
+            "the load is recorded"
+        );
+
+        let message = b"a credential's signing input";
+        let by_signer = signer.sign(message).await.expect("sign");
+        let secret = get_key_secret_internal(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.contexts_ks,
+            &h.engine,
+            &h.audit,
+            crate::operations::internal_authority::InternalAuthority::new("test"),
+            "k-issuer",
+            "test",
+        )
+        .await
+        .expect("internal load");
+        let seed: [u8; 32] =
+            vta_sdk::did_key::decode_private_key_multibase(&secret.private_key_multibase)
+                .expect("an Ed25519 seed");
+        let by_secret = vta_signing::SigningSecret::ed25519_from_slice(&seed)
+            .expect("Ed25519")
+            .sign_message(message);
+        assert_eq!(by_signer, by_secret);
+    }
+
+    /// A revoked key gives no signer, as it gives no secret.
+    #[tokio::test]
+    async fn a_revoked_key_gives_no_internal_signer() {
+        let h = TestHarness::new().await;
+        let mut record = mint_derived(&h, "k-gone").await;
+        record.status = KeyStatus::Revoked;
+        h.keys_ks
+            .insert(keys::store_key("k-gone"), &record)
+            .await
+            .unwrap();
+        let err = get_key_signer_internal(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.contexts_ks,
+            &h.engine,
+            &h.audit,
+            crate::operations::internal_authority::InternalAuthority::new("test"),
+            "k-gone",
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Forbidden(m) if m.contains("not active")),
+            "{err:?}"
+        );
+    }
+
+    /// An internal key is never loaded for use, signer or secret.
+    #[tokio::test]
+    async fn an_internal_key_gives_no_internal_signer() {
+        let h = TestHarness::new().await;
+        mint_internal(&h, "k-internal-sig").await;
+        let err = get_key_signer_internal(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.contexts_ks,
+            &h.engine,
+            &h.audit,
+            crate::operations::internal_authority::InternalAuthority::new("test"),
+            "k-internal-sig",
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(&err, AppError::Forbidden(_)), "{err:?}");
+    }
+
     /// The VTA's own use of a key is recorded as `key.internal_use`, never as
     /// an export — so `key.secret_export` rows are exactly the keys that left.
     #[tokio::test]
@@ -1146,7 +1777,7 @@ mod tests {
             &h.keys_ks,
             &h.imported_ks,
             &h.contexts_ks,
-            &*h.seed_store,
+            &h.engine,
             &audit,
             crate::operations::internal_authority::InternalAuthority::new("test"),
             "k-used",
@@ -1175,11 +1806,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &h.super_admin_auth(),
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::P256,
                 derivation_path: None,
@@ -1201,7 +1833,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.super_admin_auth(),
             "k-p256",
@@ -1225,11 +1857,12 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &h.super_admin_auth(),
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1301,7 +1934,7 @@ mod tests {
             &h.keys_ks,
             &h.imported_ks,
             &h.contexts_ks,
-            &*h.seed_store,
+            &h.engine,
             &h.audit,
             crate::operations::internal_authority::InternalAuthority::new("test"),
             "k-gone",

@@ -1,8 +1,9 @@
 //! Opening an idea's election (VTI-BRD-031) and reading its result for a selection
 //! (VTI-BRD-040), through the election module's own paths — never a second registrar.
 
-use chrono::{DateTime, Utc};
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_audit::{AuditEvent, ElectionChangedData};
 use vti_common::error::AppError;
 
@@ -10,8 +11,8 @@ use super::{Board, BoardAudience, Idea, election_id_for};
 use crate::elections::ops::{self as eops, CreateError};
 use crate::server::AppState;
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// Why an idea's election could not be opened.
@@ -43,7 +44,7 @@ pub async fn manifest_for(
     state: &AppState,
     board: &Board,
     idea: &Idea,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, OpenError> {
     let mut m = board.template.clone();
     let Some(obj) = m.as_object_mut() else {
@@ -62,6 +63,11 @@ pub async fn manifest_for(
                     message: "the board's audience names a group that no longer exists".into(),
                 })?;
             json!({ "rule": "credential", "memberOf": group.group_did })
+        }
+        // The registrants going when the idea is accepted, by name (VTI-EVT-250).
+        BoardAudience::Event { event_id } => {
+            let listed = crate::community_events::attachments::going_dids(state, event_id).await?;
+            json!({ "rule": "listed", "listed": listed })
         }
     };
     let opens = board.voting.opens_at.max(now);
@@ -103,7 +109,7 @@ pub async fn manifest_for(
 pub async fn check_template(
     state: &AppState,
     board: &Board,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), (&'static str, String)> {
     // Closing the board ends its elections early (VTI-BRD-006), so a template must allow it.
     if board.template["allowEarlyClose"] == json!(false) {
@@ -142,7 +148,7 @@ pub async fn check_template(
     // template is still checked as for a window open now.
     let mut manifest = manifest;
     if board.voting.closes_at <= now {
-        manifest["votingClosesAt"] = json!(stamp(now + chrono::Duration::hours(1)));
+        manifest["votingClosesAt"] = json!(stamp(now + clock::hours(1)));
     }
     match eops::check_create(state, &manifest, now).await {
         Ok(_) | Err(CreateError::ElectionExists) => Ok(()),
@@ -181,8 +187,25 @@ pub async fn open_election(
     board: &Board,
     idea: &Idea,
     requester: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<crate::elections::store::ElectionRecord, OpenError> {
+    // A board whose audience is an event enfranchises by roll rule `listed`, which shows every
+    // party it lists (VTI-VOT-015): on a `hidden` or `anonymous` roster no idea is accepted
+    // (VTI-EVT-250, VTI-BRD-030). The board itself may stand — ideas and notes are shown as
+    // VTI-EVT-251 allows — but nothing on it is put to a vote.
+    if let Some(event_id) = board.audience.event_id() {
+        let roster = crate::community_events::get_event(&state.events_ks, event_id)
+            .await?
+            .map(|ev| ev.roster);
+        if roster != Some(crate::community_events::Roster::Visible) {
+            return Err(OpenError::Refused {
+                code: crate::community_events::attachments::ROSTER_NOT_LISTABLE.into(),
+                message: "the board's event does not show its roster, so its registrants \
+                          cannot be listed on a roll (VTI-EVT-250)"
+                    .into(),
+            });
+        }
+    }
     let manifest = manifest_for(state, board, idea, now).await?;
     let refused = |code: &str, message: String| OpenError::Refused {
         code: code.to_string(),
@@ -268,7 +291,7 @@ pub async fn open_election(
 pub async fn result_for(
     state: &AppState,
     election_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<(Value, bool)>, String> {
     let rec = crate::elections::store::get(state.elections.ks(), election_id)
         .await
@@ -321,7 +344,7 @@ impl Closing {
 pub async fn end_voting(
     state: &AppState,
     board: &Board,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Closing, AppError> {
     use crate::elections::store::{self as estore, EndKind};
     let mut out = Closing::default();
@@ -361,7 +384,9 @@ pub async fn end_voting(
         let state = state.clone();
         tokio::spawn(async move {
             for (id, kind) in asked {
-                if let Err(e) = eops::request_end(&state, &id, kind, &reason, Utc::now()).await {
+                if let Err(e) =
+                    eops::request_end(&state, &id, kind, &reason, SystemTime::now()).await
+                {
                     tracing::warn!(election = %id, error = %e, "could not ask the ballot box to end a closed board's election; the sweeper will");
                 }
             }

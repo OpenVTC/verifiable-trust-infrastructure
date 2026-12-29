@@ -55,9 +55,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vti_common::error::AppError;
@@ -133,7 +132,8 @@ struct Watch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lease_asked: Option<u64>,
     /// When the host forgets the watch, if it has not fired.
-    expires_at: DateTime<Utc>,
+    #[serde(with = "crate::clock::serde_rfc3339")]
+    expires_at: SystemTime,
     /// The member the presentation descends from, where the tier discloses one: what the
     /// per-presenter bound counts. Never shown to anyone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,8 +159,8 @@ fn room_prefix(room_id: &str) -> Vec<u8> {
     k
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    crate::clock::rfc3339_secs(t)
 }
 
 /// Check a `rooms/watch/0.1` payload against its schema (`malformedRequest` otherwise),
@@ -328,7 +328,7 @@ impl RoomWatches {
         room: &Room,
         authorized: AuthorizedAction,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> TaskResult {
         self.inner
             .arm(room, authorized, payload, now, Version::V0_1)
@@ -343,7 +343,7 @@ impl RoomWatches {
         room: &Room,
         authorized: AuthorizedAction,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> TaskResult {
         self.inner
             .arm(room, authorized, payload, now, Version::V0_2)
@@ -375,7 +375,7 @@ impl RoomWatches {
 
     /// Forget every watch that lapsed. A host runs this now and then; a room's own watches
     /// are also swept whenever the room moves.
-    pub async fn sweep(&self, now: DateTime<Utc>) -> Result<usize, AppError> {
+    pub async fn sweep(&self, now: SystemTime) -> Result<usize, AppError> {
         let inner = &self.inner;
         let _held = inner.lock.lock().await;
         let mut removed = 0;
@@ -453,7 +453,7 @@ impl Inner {
         room: &Room,
         authorized: AuthorizedAction,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
         version: Version,
     ) -> TaskResult {
         use watch_v2::error_codes as codes;
@@ -530,7 +530,7 @@ impl Inner {
             // Host item 7: at most 120 seconds from this request, whatever was asked.
             lease = lease.min(MAX_LIVE_LEASE);
         }
-        let mut expires_at = now + chrono::Duration::from_std(lease).unwrap_or_default();
+        let mut expires_at = crate::clock::add(now, lease);
         if let Some(until) = authorized.valid_until() {
             expires_at = expires_at.min(until);
         }
@@ -659,7 +659,7 @@ impl Inner {
     }
 
     async fn fire(self: &Arc<Self>, room_id: &str) -> Result<(), AppError> {
-        let now = Utc::now();
+        let now = crate::clock::now();
         // Each due watch, with the version a live one signals (the watermark it moved to);
         // a one-shot one reads the latest version when it sends.
         let (due, delay): (Vec<(Watch, Option<u64>)>, SignalDelay) = {
@@ -789,6 +789,20 @@ fn signal_delay(from: u64, to: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A watch as the chrono-era host stored it, read back and written again byte for
+    /// byte: `expiresAt` stays RFC 3339 text, never `SystemTime`'s own struct form.
+    #[test]
+    fn a_stored_watch_written_by_chrono_round_trips_byte_for_byte() {
+        for at in ["2026-12-16T09:30:00Z", "2026-12-16T09:30:00.123Z"] {
+            let stored = format!(
+                r#"{{"roomId":"did:key:zRoom","address":"did:peer:2.a","sinceVersion":3,"leaseAsked":600,"expiresAt":"{at}","member":"did:key:zM","presented":{{"authority":[]}},"live":true}}"#
+            );
+            let w: Watch = serde_json::from_str(&stored).unwrap();
+            assert_eq!(w.expires_at, crate::clock::parse_rfc3339(at).unwrap());
+            assert_eq!(serde_json::to_string(&w).unwrap(), stored);
+        }
+    }
     use crate::authz::{ChainVerifier, VerifiedChain, authorize};
     use std::sync::Mutex;
 
@@ -797,7 +811,7 @@ mod tests {
     const ADDRESS: &str = "did:peer:2.address";
 
     /// Vouches for `read`, with credentials lapsing at `until`.
-    struct Reads(Option<DateTime<Utc>>);
+    struct Reads(Option<SystemTime>);
 
     #[async_trait::async_trait]
     impl ChainVerifier for Reads {
@@ -903,7 +917,7 @@ mod tests {
         p
     }
 
-    async fn arm(f: &Fixture, payload: Value, until: Option<DateTime<Utc>>) -> TaskResult {
+    async fn arm(f: &Fixture, payload: Value, until: Option<SystemTime>) -> TaskResult {
         check_payload(&payload)?;
         let room = storage::get_room(&f.rooms, ROOM).await.unwrap();
         let presentation = presentation(&payload, &room)?;
@@ -919,22 +933,41 @@ mod tests {
         .await
         .map_err(Refusal::App)?;
         f.watches
-            .watch(&room, authorized, &payload, Utc::now())
+            .watch(&room, authorized, &payload, crate::clock::now())
             .await
     }
 
     /// Moves the room on by one version, as a put would.
+    ///
+    /// The record is overwritten in place. Removing it and creating it again left a window
+    /// in which the room did not exist, and a one-shot signal spawned by the previous put
+    /// that read the room inside that window found nothing and sent nothing, so
+    /// `vti_watch_v2_a_request_without_live_makes_the_watch_one_shot` failed under load.
     async fn put(f: &Fixture) {
         let mut room = storage::get_room(&f.rooms, ROOM).await.unwrap();
         room.next_version += 1;
-        f.rooms.remove(storage::room_key(ROOM)).await.unwrap();
-        storage::create_room(&f.rooms, &room).await.unwrap();
+        f.rooms
+            .insert(storage::room_key(ROOM), &room)
+            .await
+            .unwrap();
         f.watches.room_moved(ROOM).await;
     }
 
     async fn signals_after_delay(f: &Fixture) -> Vec<(String, Value)> {
         tokio::time::sleep(Duration::from_millis(400)).await;
         f.signals.0.lock().unwrap().clone()
+    }
+
+    /// The signals sent once `expected` have arrived (waiting up to 10 s, since a signal is
+    /// sent from a spawned task that a loaded test runner may not schedule within a fixed
+    /// sleep), then [`signals_after_delay`]'s settling time, so a signal too many still shows.
+    async fn signals_once(f: &Fixture, expected: usize) -> Vec<(String, Value)> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while f.signals.0.lock().unwrap().len() < expected && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        signals_after_delay(f).await
     }
 
     fn code_of(r: &Refusal) -> &str {
@@ -961,17 +994,13 @@ mod tests {
 
         put(&f).await;
         put(&f).await;
-        let sent = signals_after_delay(&f).await;
+        let sent = signals_once(&f, 1).await;
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].0, ADDRESS);
         assert_eq!(sent[0].1, json!({ "roomId": ROOM, "latestVersion": 6 }));
 
         put(&f).await;
-        assert_eq!(
-            signals_after_delay(&f).await.len(),
-            1,
-            "disarmed after firing"
-        );
+        assert_eq!(signals_once(&f, 1).await.len(), 1, "disarmed after firing");
     }
 
     /// A room already past the watermark fires at once on arming.
@@ -981,7 +1010,7 @@ mod tests {
         arm(&f, request(json!({ "sinceVersion": 3 })), None)
             .await
             .unwrap();
-        let sent = signals_after_delay(&f).await;
+        let sent = signals_once(&f, 1).await;
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].1["latestVersion"], 9);
     }
@@ -993,7 +1022,7 @@ mod tests {
         arm(&f, request(json!({})), None).await.unwrap();
         assert!(signals_after_delay(&f).await.is_empty());
         put(&f).await;
-        assert_eq!(signals_after_delay(&f).await.len(), 1);
+        assert_eq!(signals_once(&f, 1).await.len(), 1);
     }
 
     /// A cancel ends the watch, and cancelling one the host does not hold succeeds.
@@ -1023,7 +1052,7 @@ mod tests {
     #[tokio::test]
     async fn the_lease_never_outlives_the_presentation() {
         let f = fixture(2).await;
-        let until = Utc::now() + chrono::Duration::hours(1);
+        let until = crate::clock::add(crate::clock::now(), Duration::from_secs(3600));
         let armed = arm(
             &f,
             request(json!({ "sinceVersion": 1, "leaseSeconds": 2592000 })),
@@ -1031,8 +1060,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let expires: DateTime<Utc> = armed["expiresAt"].as_str().unwrap().parse().unwrap();
-        assert!(expires <= until, "{expires} > {until}");
+        let expires = crate::clock::parse_rfc3339(armed["expiresAt"].as_str().unwrap()).unwrap();
+        assert!(expires <= until, "{expires:?} > {until:?}");
 
         let f = fixture(2).await;
         let first = arm(
@@ -1086,7 +1115,7 @@ mod tests {
         .await
         .unwrap();
         let err = bare
-            .watch(&room, authorized, &payload, Utc::now())
+            .watch(&room, authorized, &payload, crate::clock::now())
             .await
             .unwrap_err();
         assert!(code_of(&err).ends_with("addressUnreachable"), "{err:?}");
@@ -1133,7 +1162,7 @@ mod tests {
             .await
             .unwrap();
         put(&f).await;
-        let sent = signals_after_delay(&f).await;
+        let sent = signals_once(&f, 1).await;
         assert_eq!(sent.len(), 1, "sent without the minute's wait: {sent:?}");
         assert_eq!(sent[0].1["latestVersion"], 2);
     }
@@ -1195,7 +1224,7 @@ mod tests {
         .await
         .map_err(Refusal::App)?;
         f.watches
-            .watch_v2(&room, authorized, &payload, Utc::now())
+            .watch_v2(&room, authorized, &payload, crate::clock::now())
             .await
     }
 
@@ -1227,7 +1256,7 @@ mod tests {
         f.watches.set_signal_delay_ms(10, 20);
         put(&f).await;
         put(&f).await;
-        let sent = signals_after_delay(&f).await;
+        let sent = signals_once(&f, 1).await;
         assert_eq!(
             sent.len(),
             1,
@@ -1286,7 +1315,7 @@ mod tests {
     #[tokio::test]
     async fn vti_watch_v2_live_lease_is_capped_at_120_seconds() {
         let f = live_fixture(2, 1000).await;
-        let before = Utc::now();
+        let before = crate::clock::now();
         let armed = arm_v2(
             &f,
             request(json!({ "sinceVersion": 1, "leaseSeconds": 2592000, "live": true })),
@@ -1294,10 +1323,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(armed["live"], true);
-        let expires: DateTime<Utc> = armed["expiresAt"].as_str().unwrap().parse().unwrap();
+        let expires = crate::clock::parse_rfc3339(armed["expiresAt"].as_str().unwrap()).unwrap();
         assert!(
-            expires <= before + chrono::Duration::seconds(121),
-            "{expires}"
+            expires <= crate::clock::add(before, Duration::from_secs(121)),
+            "{expires:?}"
         );
 
         // A one-shot 0.2 watch keeps the long lease, and answers without `live`.
@@ -1308,8 +1337,8 @@ mod tests {
         .await
         .unwrap();
         assert!(one_shot.get("live").is_none());
-        let expires: DateTime<Utc> = one_shot["expiresAt"].as_str().unwrap().parse().unwrap();
-        assert!(expires > before + chrono::Duration::days(29));
+        let expires = crate::clock::parse_rfc3339(one_shot["expiresAt"].as_str().unwrap()).unwrap();
+        assert!(expires > crate::clock::add(before, Duration::from_secs(29 * 86_400)));
     }
 
     /// Host item 3: a renewal without `sinceVersion` keeps the watermark (the version last
@@ -1365,7 +1394,7 @@ mod tests {
         assert_eq!(f.watches.end_live_watches(ROOM).await, 1);
         f.watches.set_signal_delay_ms(10, 20);
         put(&f).await;
-        let all = signals_after_delay(&f).await;
+        let all = signals_once(&f, 1).await;
         assert_eq!(all.len(), 1, "{all:?}");
         assert_eq!(
             all[0].0, "did:peer:2.oneshot",
@@ -1401,7 +1430,7 @@ mod tests {
         assert!(one_shot.get("live").is_none());
         put(&f).await;
         put(&f).await;
-        let all = signals_after_delay(&f).await;
+        let all = signals_once(&f, 1).await;
         assert_eq!(all.len(), 1, "one signal, then disarmed: {all:?}");
     }
 

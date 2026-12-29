@@ -226,7 +226,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         (store.keyspace(vta_keyspaces::POLICY).unwrap(), dir)
     }
 

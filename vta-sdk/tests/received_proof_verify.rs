@@ -1,7 +1,7 @@
 //! VTI-45: a proof is verified over the document **as received**.
 //!
 //! `trust-tasks-rs` parses `issuedAt`, `expiresAt` and the proof's `created`
-//! as `DateTime<Utc>` and writes them back without a zero fraction, drops a
+//! as `std::time::SystemTime` and writes them back without a zero fraction, drops a
 //! `null` optional member and every proof member its `Proof` type does not
 //! model. A verifier that re-serialises the typed document therefore refuses a
 //! correctly signed one — JavaScript's `toISOString()` writes `.000Z` on every

@@ -7,18 +7,25 @@ use crate::error::AppError;
 use fjall::{KeyspaceCreateOptions, PersistMode, Readable};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tracing::info;
+use tracing::{info, warn};
 
 pub mod counter;
 pub mod expiry_index;
 pub mod flusher;
+pub mod key_layout;
+pub mod open_files;
 
 #[cfg(feature = "encryption")]
 pub(crate) mod encryption;
 
+mod codec;
 pub(crate) mod generation;
 #[cfg(any(feature = "vsock-store", test))]
 mod key_locks;
+#[cfg(feature = "encryption")]
+mod sealing;
+#[cfg(feature = "encryption")]
+pub use sealing::KeyPurpose;
 #[cfg(feature = "vsock-store")]
 pub mod vsock;
 #[cfg(any(feature = "vsock-store", test))]
@@ -414,11 +421,138 @@ impl Store {
         }
     }
 
-    pub fn keyspace(&self, name: &str) -> Result<KeyspaceHandle, AppError> {
+    /// Register the services' declared key layouts, one per keyspace name.
+    /// Every later [`Self::keyspace`] call whose name has one attaches it
+    /// ([`KeyspaceHandle::with_layout`]): the census in debug builds, and what
+    /// key hiding tokenises by. Callers of `keyspace(name)` do not change.
+    ///
+    /// Handles opened before this call keep no layout. A vsock (TEE) store
+    /// ignores it, as [`KeyspaceHandle::with_layout`] does.
+    pub fn with_layouts(self, layouts: &'static [key_layout::KeyspaceLayout]) -> Self {
         match self {
-            Store::Local(s) => Ok(KeyspaceHandle::Local(s.keyspace(name)?)),
+            Store::Local(s) => Store::Local(s.with_layouts(layouts)),
             #[cfg(feature = "vsock-store")]
-            Store::Vsock(s) => Ok(KeyspaceHandle::Vsock(s.keyspace(name)?)),
+            other => other,
+        }
+    }
+
+    /// Hide the keys of every keyspace opened from this store (or any clone
+    /// of it) from now on **and given an encryption key**
+    /// ([`KeyspaceHandle::with_encryption`]): keys are tokenised by the
+    /// keyspace's declared layout under the key-index key derived from that
+    /// handle's own encryption key ([`key_layout::KeyIndexKey::derive`]), and
+    /// values written as `VAE2`. Deriving it per handle keeps tokens and
+    /// values under one storage key even across a restore that changes it.
+    /// A handle opened bare (the `bootstrap` keyspace) stays as it is.
+    ///
+    /// For a store whose encrypted keyspaces have all been migrated
+    /// ([`KeyspaceHandle::migrate_to_hidden`]): hiding reads only the hidden
+    /// form, never a mix. Needs [`Self::with_layouts`] first; idempotent.
+    /// Refused on a vsock (TEE) store, whose key hiding is deferred
+    /// (post-quantum-vta design note, D10).
+    #[cfg(feature = "encryption")]
+    pub fn enable_key_hiding(&self) -> Result<(), AppError> {
+        match self {
+            Store::Local(s) => s.enable_key_hiding(),
+            #[cfg(feature = "vsock-store")]
+            Store::Vsock(_) => Err(AppError::Internal(
+                "key hiding is not supported on a vsock (TEE) store".into(),
+            )),
+        }
+    }
+
+    /// Whether [`Self::enable_key_hiding`] has been called on this store.
+    pub fn hides_keys(&self) -> bool {
+        match self {
+            Store::Local(s) => s.hides_keys(),
+            #[cfg(feature = "vsock-store")]
+            Store::Vsock(_) => false,
+        }
+    }
+
+    /// Open the keyspace `name`. On a store [sealed](Self::seal) the handle
+    /// comes out encrypted under the storage key, unless `name` was declared
+    /// bare; the caller never holds the key.
+    pub fn keyspace(&self, name: &str) -> Result<KeyspaceHandle, AppError> {
+        let handle = self.unsealed_keyspace(name)?;
+        #[cfg(feature = "encryption")]
+        if let Some(key) = self.sealing().key_for(name) {
+            return Ok(handle.with_encryption(key));
+        }
+        Ok(handle)
+    }
+
+    /// Give the store its storage key, once, at boot: every keyspace opened
+    /// from this store (or any clone of it) from now on is encrypted under it,
+    /// except those named in `bare`, which stay unencrypted by design. Handles
+    /// opened before this call are unchanged.
+    ///
+    /// Sealing again with the same key and `bare` is a no-op; with a different
+    /// key it is refused. This is how a VTA's keyspaces get their key without
+    /// it passing through the code that uses them (post-quantum-vta §5.8.2).
+    #[cfg(feature = "encryption")]
+    pub fn seal(&self, key: [u8; 32], bare: &'static [&'static str]) -> Result<(), AppError> {
+        self.sealing().seal(key, bare)
+    }
+
+    /// A key derived from the storage key for one named purpose, or `None` on
+    /// a store that is not sealed. The storage key itself never leaves the
+    /// store; each purpose has its own domain-separated derivation.
+    #[cfg(feature = "encryption")]
+    pub fn derived_key(&self, purpose: KeyPurpose) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        self.sealing().derive(purpose)
+    }
+
+    /// The keyspace `name` with no encryption and no key hiding, whether or not
+    /// the store is sealed: its rows exactly as they are on disk.
+    ///
+    /// For store maintenance that must reach rows whatever key they were
+    /// written under — moving rows into the encrypted or hidden form, and a
+    /// restore's wipe of rows a previous key sealed — and nothing else. Every
+    /// caller is listed in the workspace's store-key census.
+    pub fn unsealed_keyspace(&self, name: &str) -> Result<KeyspaceHandle, AppError> {
+        Ok(match self {
+            Store::Local(s) => KeyspaceHandle::Local(s.keyspace(name)?),
+            #[cfg(feature = "vsock-store")]
+            Store::Vsock(s) => KeyspaceHandle::Vsock(s.keyspace(name)?),
+        })
+    }
+
+    /// Test fixtures only: this store as a process restarted on the same data
+    /// directory sees it — the same database, not yet sealed. A restart is how
+    /// a store comes to be sealed under a different key (a restore that brought
+    /// another seed), and an in-process test cannot reopen the database.
+    #[cfg(all(any(test, feature = "test-support"), feature = "encryption"))]
+    pub fn restarted(&self) -> Store {
+        match self {
+            Store::Local(s) => {
+                let mut s = s.clone();
+                s.sealing = Default::default();
+                Store::Local(s)
+            }
+            #[cfg(feature = "vsock-store")]
+            other => other.clone(),
+        }
+    }
+
+    /// Whether [`Self::seal`] has been called on this store.
+    pub fn is_sealed(&self) -> bool {
+        #[cfg(feature = "encryption")]
+        {
+            self.sealing().is_sealed()
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    fn sealing(&self) -> &sealing::Sealing {
+        match self {
+            Store::Local(s) => &s.sealing,
+            #[cfg(feature = "vsock-store")]
+            Store::Vsock(s) => s.sealing(),
         }
     }
 
@@ -434,6 +568,45 @@ impl Store {
 // ===========================================================================
 // KeyspaceHandle — dispatches to local (fjall) or vsock backend
 // ===========================================================================
+
+/// The longest key the store accepts, in bytes: the largest key
+/// `lsm-tree` (under fjall) can hold. A key of 64 KiB or more is refused.
+pub const MAX_KEY_LEN: usize = u16::MAX as usize;
+
+/// Refuse a key the store cannot hold: empty, or longer than [`MAX_KEY_LEN`].
+///
+/// `lsm-tree` **asserts** both bounds, so a key outside them panics inside the
+/// store rather than returning an error, and a panic there poisons the
+/// database: every later operation fails, and the failed write is replayed at
+/// startup, so the node does not come back either (SEC-4254, where one Trust
+/// Task with `"id": ""` took a service down). Keys are often derived from
+/// caller-chosen values (document ids, DIDs, credential ids), so every
+/// key-taking [`KeyspaceHandle`] and [`LocalKeyspaceHandle`] method calls this
+/// before the key goes anywhere near fjall or the vsock proxy, and an unusable
+/// key is an ordinary [`AppError::Validation`].
+///
+/// Prefixes and range bounds are not keys: an empty prefix (every row) stays
+/// valid.
+pub fn check_key(key: &[u8]) -> Result<(), AppError> {
+    if key.is_empty() {
+        Err(AppError::Validation(
+            "an empty store key is not accepted".into(),
+        ))
+    } else if key.len() > MAX_KEY_LEN {
+        Err(AppError::Validation(format!(
+            "a store key longer than {MAX_KEY_LEN} bytes is not accepted"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// [`check_key`] over a key in any of the forms the handle methods take.
+fn checked_key(key: impl Into<Vec<u8>>) -> Result<Vec<u8>, AppError> {
+    let key = key.into();
+    check_key(&key)?;
+    Ok(key)
+}
 
 /// Handle to a keyspace with optional transparent encryption.
 ///
@@ -453,6 +626,43 @@ impl KeyspaceHandle {
             KeyspaceHandle::Local(h) => KeyspaceHandle::Local(h.with_encryption(key)),
             #[cfg(feature = "vsock-store")]
             KeyspaceHandle::Vsock(h) => KeyspaceHandle::Vsock(h.with_encryption(key)),
+        }
+    }
+
+    /// Attach this keyspace's declared key layout (the census, and what key
+    /// hiding tokenises by). See [`LocalKeyspaceHandle::with_layout`]. A
+    /// vsock handle ignores it: hiding a TEE store's keys is deferred
+    /// (post-quantum-vta design note, D10).
+    pub fn with_layout(self, layout: &'static key_layout::KeyspaceLayout) -> Self {
+        match self {
+            KeyspaceHandle::Local(h) => KeyspaceHandle::Local(h.with_layout(layout)),
+            #[cfg(feature = "vsock-store")]
+            KeyspaceHandle::Vsock(h) => KeyspaceHandle::Vsock(h),
+        }
+    }
+
+    /// Tokenise this keyspace's keys. See
+    /// [`LocalKeyspaceHandle::with_key_hiding`]; refused on a vsock handle.
+    #[cfg(feature = "encryption")]
+    pub fn with_key_hiding(
+        self,
+        k_idx: std::sync::Arc<key_layout::KeyIndexKey>,
+    ) -> Result<Self, AppError> {
+        match self {
+            KeyspaceHandle::Local(h) => Ok(KeyspaceHandle::Local(h.with_key_hiding(k_idx)?)),
+            #[cfg(feature = "vsock-store")]
+            KeyspaceHandle::Vsock(_) => Err(AppError::Internal(
+                "key hiding is not supported on a vsock (TEE) store".into(),
+            )),
+        }
+    }
+
+    /// Whether this handle tokenises its keys.
+    pub fn hides_keys(&self) -> bool {
+        match self {
+            KeyspaceHandle::Local(h) => h.hides_keys(),
+            #[cfg(feature = "vsock-store")]
+            KeyspaceHandle::Vsock(_) => false,
         }
     }
 
@@ -483,6 +693,15 @@ impl KeyspaceHandle {
     /// or abandoned in this keyspace since it was taken.
     pub fn ticket_is_current(&self, ticket: u64) -> bool {
         self.writes().ticket() == Some(ticket)
+    }
+
+    /// Which keyspace this handle's tickets count the writes of: the same
+    /// for every handle of one keyspace of one store, and unique in the
+    /// process otherwise. A ticket alone is a per-keyspace count, so a cache
+    /// held outside the handle (a process-wide one) keys by this as well, or
+    /// two stores' keyspaces at the same count would read each other's.
+    pub fn cache_scope(&self) -> u64 {
+        self.writes().scope()
     }
 
     fn writes(&self) -> &generation::KeyspaceWrites {
@@ -565,6 +784,21 @@ impl KeyspaceHandle {
         Ok(migrated)
     }
 
+    /// Move every row of this keyspace into the hidden form: keys tokenised
+    /// under `k_idx` by the keyspace's declared layout, values sealed as
+    /// `VAE2`, both under `enc_key`. See [`LocalKeyspaceHandle::migrate_to_hidden`].
+    /// Refused on a vsock (TEE) handle (D10).
+    #[cfg(feature = "encryption")]
+    pub async fn migrate_to_hidden(&self, enc_key: [u8; 32]) -> Result<usize, AppError> {
+        match self {
+            KeyspaceHandle::Local(h) => h.migrate_to_hidden(enc_key).await,
+            #[cfg(feature = "vsock-store")]
+            KeyspaceHandle::Vsock(_) => Err(AppError::Internal(
+                "key hiding is not supported on a vsock (TEE) store".into(),
+            )),
+        }
+    }
+
     /// Durably flush the store to disk (a write barrier).
     ///
     /// Persistence is store-wide, not per-keyspace: the local backend
@@ -585,11 +819,12 @@ impl KeyspaceHandle {
     /// check for a readiness probe (`vti_common::health`), never an fsync
     /// and never a write of its own.
     ///
-    /// - **Local**: the database root still holds fjall's version marker
-    ///   (a deleted or unmounted data directory goes unnoticed by an open
-    ///   database until its next flush), and the journal accepts a flush to
-    ///   OS buffers, which fails once fjall has poisoned the database after
-    ///   an I/O error.
+    /// - **Local**: the journal accepts a flush to OS buffers, which fails
+    ///   with `fjall::Error::Poisoned` once fjall has poisoned the database
+    ///   after an I/O error (checked first, so that answer is never masked),
+    ///   and the database root still holds fjall's version marker (a deleted
+    ///   or unmounted data directory goes unnoticed by an open database until
+    ///   its next flush).
     /// - **Vsock**: one read round trip through the parent's storage proxy.
     pub async fn probe(&self) -> Result<(), AppError> {
         match self {
@@ -604,6 +839,7 @@ impl KeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<(), AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.insert(key, value).await,
             #[cfg(feature = "vsock-store")]
@@ -624,6 +860,7 @@ impl KeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<bool, AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.insert_if_absent(key, value).await,
             #[cfg(feature = "vsock-store")]
@@ -639,6 +876,7 @@ impl KeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) -> Result<bool, AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.insert_raw_if_absent(key, value).await,
             #[cfg(feature = "vsock-store")]
@@ -650,6 +888,7 @@ impl KeyspaceHandle {
         &self,
         key: impl Into<Vec<u8>>,
     ) -> Result<Option<V>, AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.get(key).await,
             #[cfg(feature = "vsock-store")]
@@ -658,6 +897,7 @@ impl KeyspaceHandle {
     }
 
     pub async fn remove(&self, key: impl Into<Vec<u8>>) -> Result<(), AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.remove(key).await,
             #[cfg(feature = "vsock-store")]
@@ -671,6 +911,7 @@ impl KeyspaceHandle {
     /// (RFC 9700 §4.14.2). The vsock store holds the key's lock across the
     /// read and the delete (see `key_locks`).
     pub async fn take_raw(&self, key: impl Into<Vec<u8>>) -> Result<Option<Vec<u8>>, AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.take_raw(key).await,
             #[cfg(feature = "vsock-store")]
@@ -683,6 +924,7 @@ impl KeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) -> Result<(), AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.insert_raw(key, value).await,
             #[cfg(feature = "vsock-store")]
@@ -691,6 +933,7 @@ impl KeyspaceHandle {
     }
 
     pub async fn get_raw(&self, key: impl Into<Vec<u8>>) -> Result<Option<Vec<u8>>, AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.get_raw(key).await,
             #[cfg(feature = "vsock-store")]
@@ -790,6 +1033,8 @@ impl KeyspaceHandle {
         new_key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<bool, AppError> {
+        let old_key = checked_key(old_key)?;
+        let new_key = checked_key(new_key)?;
         match self {
             KeyspaceHandle::Local(h) => h.swap(old_key, new_key, value).await,
             #[cfg(feature = "vsock-store")]
@@ -809,6 +1054,8 @@ impl KeyspaceHandle {
         new_key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<MoveOutcome, AppError> {
+        let old_key = checked_key(old_key)?;
+        let new_key = checked_key(new_key)?;
         match self {
             KeyspaceHandle::Local(h) => {
                 h.move_if_unchanged(old_key, expected, new_key, value).await
@@ -971,7 +1218,18 @@ impl Batch {
     /// Refuse a batch that writes one key twice. Within one fjall write
     /// batch every item shares a sequence number, so which of two writes to a
     /// key survives would be decided by the memtable, not by the caller.
+    ///
+    /// And refuse one that checks or writes a key the store cannot hold
+    /// ([`check_key`]), before anything is applied.
     pub(crate) fn validate(&self) -> Result<(), AppError> {
+        for check in &self.checks {
+            match check {
+                Check::Absent(k) | Check::Present(k) | Check::Unchanged(k, _) => check_key(k)?,
+            }
+        }
+        for w in &self.writes {
+            check_key(w.key())?;
+        }
         let mut seen = std::collections::HashSet::new();
         for w in &self.writes {
             if !seen.insert(w.key()) {
@@ -1055,6 +1313,15 @@ pub struct LocalStore {
     /// Keeps fjall's memtables flushed (see [`flusher`]). Shared with every
     /// keyspace handle, so it runs as long as anything can still write.
     _flusher: std::sync::Arc<flusher::Flusher>,
+    /// Declared key layouts by keyspace name ([`Self::with_layouts`]).
+    layouts: Option<&'static [key_layout::KeyspaceLayout]>,
+    /// Set by [`Store::enable_key_hiding`]; shared by every clone, so a
+    /// handle opened from any of them afterwards hides its keys.
+    #[cfg(feature = "encryption")]
+    hiding: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The storage key, once given ([`Store::seal`]); shared by every clone.
+    #[cfg(feature = "encryption")]
+    sealing: sealing::Sealing,
     /// Test fixtures only: something that must outlive the database, such as
     /// the guard that deletes a test's data directory ([`Store::holding`]).
     /// Declared after `_flusher`, so when the last holder drops, the
@@ -1066,18 +1333,10 @@ pub struct LocalStore {
 #[derive(Clone)]
 pub struct LocalKeyspaceHandle {
     keyspace: fjall::Keyspace,
-    /// Keyspace name, bound into the AES-GCM associated data so a value
-    /// cannot be relocated to another keyspace (which shares the storage
-    /// key) and still authenticate. See [`encryption`].
-    ///
-    /// Gated with the feature it serves, like `encryption_key` below: every
-    /// read of it is an AAD construction, so a build without `encryption` has
-    /// nothing to read it and the compiler says so (`field is never read`,
-    /// which is what `pnm-cli` and every other default-feature consumer sees).
-    /// Carrying it regardless would leave a security-relevant field looking
-    /// like it might be doing something in builds where it cannot.
-    #[cfg(feature = "encryption")]
-    name: String,
+    /// How keys and values map to disk: the keyspace name bound into every
+    /// value's AES-GCM associated data, the storage key, the declared key
+    /// layout and, when keys are hidden, the key-index key. See [`codec`].
+    codec: codec::Codec,
     /// The owning database, kept so the handle can fsync the shared
     /// journal ([`LocalKeyspaceHandle::persist`]) — fjall only exposes
     /// persistence at the database level.
@@ -1091,8 +1350,6 @@ pub struct LocalKeyspaceHandle {
     /// begins one before its blocking closure and ends it inside, after the
     /// write — see [`generation`].
     writes: std::sync::Arc<generation::KeyspaceWrites>,
-    #[cfg(feature = "encryption")]
-    encryption_key: Option<std::sync::Arc<zeroize::Zeroizing<[u8; 32]>>>,
     /// See [`LocalStore`]'s field of the same name.
     _flusher: std::sync::Arc<flusher::Flusher>,
     /// See `LocalStore`'s `keep_alive`. Only held, never read.
@@ -1165,7 +1422,31 @@ impl LocalStore {
 
         std::fs::create_dir_all(&config.data_dir).map_err(AppError::Io)?;
 
+        // Every cached table holds an open file; a shell's default limit
+        // leaves too little room (see [`open_files`]).
+        let soft_limit = match open_files::raise_soft_limit() {
+            Some(limit) => {
+                if limit.now < 4096 {
+                    warn!(
+                        soft = limit.now,
+                        hard = limit.hard,
+                        "open-file limit is low for the store; raise the hard limit (ulimit -Hn, LimitNOFILE=)"
+                    );
+                } else if limit.now > limit.before {
+                    info!(
+                        from = limit.before,
+                        to = limit.now,
+                        "raised the open-file limit"
+                    );
+                }
+                Some(limit.now)
+            }
+            None => None,
+        };
         let mut builder = fjall::Database::builder(&config.data_dir);
+        if let Some(soft) = soft_limit {
+            builder = builder.max_cached_files(Some(open_files::descriptor_cache_for(soft)));
+        }
         if let Some(bytes) = tuning.block_cache {
             builder = builder.cache_size(bytes);
         }
@@ -1208,9 +1489,53 @@ impl LocalStore {
             write_locks: WriteLocks::default(),
             writes: generation::Generations::default(),
             _flusher: std::sync::Arc::new(flusher),
+            layouts: None,
+            #[cfg(feature = "encryption")]
+            hiding: std::sync::Arc::default(),
+            #[cfg(feature = "encryption")]
+            sealing: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             keep_alive: None,
         })
+    }
+
+    /// See [`Store::with_layouts`].
+    pub fn with_layouts(mut self, layouts: &'static [key_layout::KeyspaceLayout]) -> Self {
+        debug_assert!(
+            {
+                let mut names: Vec<&str> = layouts.iter().map(|l| l.keyspace).collect();
+                names.sort_unstable();
+                names.windows(2).all(|w| w[0] != w[1])
+            },
+            "two key layouts name the same keyspace"
+        );
+        self.layouts = Some(layouts);
+        self
+    }
+
+    /// See [`Store::enable_key_hiding`].
+    #[cfg(feature = "encryption")]
+    pub fn enable_key_hiding(&self) -> Result<(), AppError> {
+        if self.layouts.is_none() {
+            return Err(AppError::Internal(
+                "key hiding needs the store's key layouts (Store::with_layouts) first".into(),
+            ));
+        }
+        self.hiding
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// See [`Store::hides_keys`].
+    pub fn hides_keys(&self) -> bool {
+        #[cfg(feature = "encryption")]
+        {
+            self.hiding.load(std::sync::atomic::Ordering::Acquire)
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            false
+        }
     }
 
     pub fn keyspace(&self, name: &str) -> Result<LocalKeyspaceHandle, AppError> {
@@ -1222,16 +1547,32 @@ impl LocalStore {
             .entry(name.to_string())
             .or_default()
             .clone();
+        let mut codec = codec::Codec::new(name);
+        let layout = self
+            .layouts
+            .and_then(|all| all.iter().find(|l| l.keyspace == name));
+        if let Some(layout) = layout {
+            codec.set_layout(layout);
+        }
+        #[cfg(feature = "encryption")]
+        if self.hiding.load(std::sync::atomic::Ordering::Acquire) {
+            // A hiding store tokenises every key it encrypts. A keyspace with
+            // no declared layout could only write its keys in clear, so it
+            // is refused rather than silently left visible.
+            if layout.is_none() {
+                return Err(AppError::Internal(format!(
+                    "keyspace `{name}`: this store hides its keys and no key layout is declared for it"
+                )));
+            }
+            codec.set_pending_hiding();
+        }
         Ok(LocalKeyspaceHandle {
             keyspace,
-            #[cfg(feature = "encryption")]
-            name: name.to_string(),
+            codec,
             db: self.db.clone(),
             data_dir: self.data_dir.clone(),
             write_lock,
             writes: self.writes.for_keyspace(name),
-            #[cfg(feature = "encryption")]
-            encryption_key: None,
             _flusher: self._flusher.clone(),
             #[cfg(any(test, feature = "test-support"))]
             _keep_alive: self.keep_alive.clone(),
@@ -1253,13 +1594,18 @@ impl LocalKeyspaceHandle {
         let db = self.db.clone();
         let data_dir = self.data_dir.clone();
         tokio::task::spawn_blocking(move || {
+            // The journal first: a poisoned database answers `Poisoned`
+            // here whatever became of its directory, and that is the one
+            // failure a restart cures (`vti_common::health` turns it into
+            // a failed liveness probe). Checked second, a deleted directory
+            // would mask it.
+            db.persist(PersistMode::Buffer)?;
             if !local_store_exists(&data_dir) {
                 return Err(AppError::Internal(format!(
                     "store directory {} no longer holds the database",
                     data_dir.display()
                 )));
             }
-            db.persist(PersistMode::Buffer)?;
             Ok(())
         })
         .await
@@ -1268,19 +1614,133 @@ impl LocalKeyspaceHandle {
 
     #[cfg(feature = "encryption")]
     pub fn with_encryption(mut self, key: [u8; 32]) -> Self {
-        self.encryption_key = Some(std::sync::Arc::new(zeroize::Zeroizing::new(key)));
+        self.codec.set_encryption(key);
         self
     }
 
     pub fn is_encrypted(&self) -> bool {
-        #[cfg(feature = "encryption")]
-        {
-            self.encryption_key.is_some()
+        self.codec.is_encrypted()
+    }
+
+    /// Attach this keyspace's declared key layout. In builds with debug
+    /// assertions every key written and every scan prefix is then checked
+    /// against it (the census, [`codec`]); hiding keys needs it.
+    pub fn with_layout(mut self, layout: &'static key_layout::KeyspaceLayout) -> Self {
+        self.codec.set_layout(layout);
+        self
+    }
+
+    /// Tokenise this keyspace's keys under `k_idx` and write `VAE2` values
+    /// ([`key_layout`]). Needs [`Self::with_encryption`] and
+    /// [`Self::with_layout`] first. Only for a keyspace whose rows are all
+    /// already in that form — a store is migrated to it, never mixed.
+    #[cfg(feature = "encryption")]
+    pub fn with_key_hiding(
+        mut self,
+        k_idx: std::sync::Arc<key_layout::KeyIndexKey>,
+    ) -> Result<Self, AppError> {
+        self.codec.set_key_hiding(k_idx)?;
+        Ok(self)
+    }
+
+    /// Whether this handle tokenises its keys.
+    pub fn hides_keys(&self) -> bool {
+        self.codec.hides_keys()
+    }
+
+    /// Rows moved per write batch by [`Self::migrate_to_hidden`]: one journal
+    /// record each, small enough to keep a batch's memory bounded.
+    #[cfg(feature = "encryption")]
+    const HIDE_PAGE: usize = 256;
+
+    /// Move every row of this keyspace into the hidden form.
+    ///
+    /// Called on a **bare** handle (no encryption) that carries the
+    /// keyspace's declared layout. A row may be in any of the three forms a
+    /// store has held: plaintext, `VAE1` (decrypted under `enc_key` with its
+    /// clear key as AAD) or already `VAE2` (left alone). Each moved row is
+    /// rewritten at its tokenised key and its clear-key row deleted **in one
+    /// fjall batch**, so a crash leaves every row in exactly one form and a
+    /// re-run finishes the job: the pass is idempotent and resumable at any
+    /// line (R2.1), with no marker of its own. Returns the rows moved.
+    ///
+    /// A key that no family declares is still moved (hidden whole, behind
+    /// [`key_layout::UNDECLARED_MARK`]): a migration moves what the store
+    /// holds, it does not run the census.
+    #[cfg(feature = "encryption")]
+    pub async fn migrate_to_hidden(&self, enc_key: [u8; 32]) -> Result<usize, AppError> {
+        if self.is_encrypted() {
+            return Err(AppError::Internal(
+                "migrate_to_hidden must be called on a bare (unencrypted) keyspace handle".into(),
+            ));
         }
-        #[cfg(not(feature = "encryption"))]
-        {
-            false
+        let mut old = self.codec.without_hiding();
+        old.set_encryption(enc_key);
+        let mut new = old.clone();
+        new.set_key_hiding(std::sync::Arc::new(key_layout::KeyIndexKey::derive(
+            &enc_key,
+        )))?;
+
+        let mut moved = 0usize;
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let ks = self.keyspace.clone();
+            let db = self.db.clone();
+            let lock = self.write_lock.clone();
+            let write = self.writes.begin().known_on_drop();
+            let (old_c, new_c) = (old.clone(), new.clone());
+            let from = after.take();
+            let (n, last) = blocking_with_timeout(move || {
+                let _guard = lock_writes(&lock);
+                let _write = write;
+                let lower = match &from {
+                    Some(k) => std::ops::Bound::Excluded(k.clone()),
+                    None => std::ops::Bound::Unbounded,
+                };
+                let mut page = Vec::with_capacity(Self::HIDE_PAGE);
+                for guard in ks.range::<Vec<u8>, _>((lower, std::ops::Bound::Unbounded)) {
+                    let (k, v) = guard.into_inner()?;
+                    page.push((k.to_vec(), v.to_vec()));
+                    if page.len() == Self::HIDE_PAGE {
+                        break;
+                    }
+                }
+                let last = page.last().map(|(k, _)| k.clone());
+                let mut batch = db.batch();
+                let mut n = 0usize;
+                for (key, value) in page {
+                    if encryption::is_v2_encrypted(&value) {
+                        continue;
+                    }
+                    // The clear key is the logical key; VAE1 bound it as AAD.
+                    // A row in neither envelope is a plaintext row from
+                    // before the store was encrypted.
+                    let plain = if encryption::is_v1_encrypted(&value) {
+                        old_c.open_value(&key, &value)?
+                    } else {
+                        value
+                    };
+                    let disk = new_c.disk_key_unchecked(&key)?;
+                    let sealed = new_c.seal(&disk, &key, plain)?;
+                    batch.insert(&ks, disk.as_slice(), sealed);
+                    if disk != key {
+                        batch.remove(&ks, key.as_slice());
+                    }
+                    n += 1;
+                }
+                if n > 0 {
+                    batch.commit()?;
+                }
+                Ok((n, last))
+            })
+            .await?;
+            moved += n;
+            match last {
+                Some(k) => after = Some(k),
+                None => break,
+            }
         }
+        Ok(moved)
     }
 
     /// Fsync the owning database's journal — see
@@ -1295,9 +1755,10 @@ impl LocalKeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<(), AppError> {
-        let key = key.into();
+        let logical = checked_key(key)?;
+        let key = self.codec.disk_key(&logical)?;
         let bytes = serde_json::to_vec(value)?;
-        let bytes = self.maybe_encrypt(&key, bytes)?;
+        let bytes = self.codec.seal(&key, &logical, bytes)?;
         self.locked_write(move |ks| Ok(ks.insert(key, bytes)?))
             .await
     }
@@ -1306,23 +1767,14 @@ impl LocalKeyspaceHandle {
         &self,
         key: impl Into<Vec<u8>>,
     ) -> Result<Option<V>, AppError> {
-        let key = key.into();
+        let key = self.codec.disk_key(&checked_key(key)?)?;
         let ks = self.keyspace.clone();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         let db = self.db.clone();
         // A snapshot read, never a half-applied batch — see `read_snapshot`.
         blocking_with_timeout(move || match read_snapshot(&db).get(&ks, &key)? {
             Some(bytes) => {
-                #[cfg(feature = "encryption")]
-                let bytes = {
-                    let k = enc_key.as_ref().map(|arc| &***arc);
-                    encryption::maybe_decrypt_bytes(k, &name, &key, &bytes)?
-                };
-                #[cfg(not(feature = "encryption"))]
-                let bytes = bytes.to_vec();
+                let bytes = codec.open_value(&key, &bytes)?;
                 Ok(Some(serde_json::from_slice(&bytes)?))
             }
             None => Ok(None),
@@ -1331,7 +1783,7 @@ impl LocalKeyspaceHandle {
     }
 
     pub async fn remove(&self, key: impl Into<Vec<u8>>) -> Result<(), AppError> {
-        let key = key.into();
+        let key = self.codec.disk_key(&checked_key(key)?)?;
         self.locked_write(move |ks| Ok(ks.remove(key)?)).await
     }
 
@@ -1372,14 +1824,11 @@ impl LocalKeyspaceHandle {
     /// close the rotation TOCTOU: a leaked refresh token can be
     /// presented exactly once even under concurrent retries.
     pub async fn take_raw(&self, key: impl Into<Vec<u8>>) -> Result<Option<Vec<u8>>, AppError> {
-        let key = key.into();
+        let key = self.codec.disk_key(&checked_key(key)?)?;
         let ks = self.keyspace.clone();
         let lock = self.write_lock.clone();
         let write = self.writes.begin().known_on_drop();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let _guard = lock_writes(&lock);
             // Ends the write on every exit path, after anything written here.
@@ -1387,13 +1836,7 @@ impl LocalKeyspaceHandle {
             match ks.get(&key)? {
                 Some(bytes) => {
                     ks.remove(&key)?;
-                    #[cfg(feature = "encryption")]
-                    let bytes = {
-                        let k = enc_key.as_ref().map(|arc| &***arc);
-                        encryption::maybe_decrypt_bytes(k, &name, &key, &bytes)?
-                    };
-                    #[cfg(not(feature = "encryption"))]
-                    let bytes = bytes.to_vec();
+                    let bytes = codec.open_value(&key, &bytes)?;
                     Ok(Some(bytes))
                 }
                 None => Ok(None),
@@ -1407,30 +1850,22 @@ impl LocalKeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) -> Result<(), AppError> {
-        let key = key.into();
-        let value = self.maybe_encrypt(&key, value.into())?;
+        let logical = checked_key(key)?;
+        let key = self.codec.disk_key(&logical)?;
+        let value = self.codec.seal(&key, &logical, value.into())?;
         self.locked_write(move |ks| Ok(ks.insert(key, value)?))
             .await
     }
 
     pub async fn get_raw(&self, key: impl Into<Vec<u8>>) -> Result<Option<Vec<u8>>, AppError> {
-        let key = key.into();
+        let key = self.codec.disk_key(&checked_key(key)?)?;
         let ks = self.keyspace.clone();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         let db = self.db.clone();
         // A snapshot read, never a half-applied batch — see `read_snapshot`.
         blocking_with_timeout(move || match read_snapshot(&db).get(&ks, &key)? {
             Some(bytes) => {
-                #[cfg(feature = "encryption")]
-                let bytes = {
-                    let k = enc_key.as_ref().map(|arc| &***arc);
-                    encryption::maybe_decrypt_bytes(k, &name, &key, &bytes)?
-                };
-                #[cfg(not(feature = "encryption"))]
-                let bytes = bytes.to_vec();
+                let bytes = codec.open_value(&key, &bytes)?;
                 Ok(Some(bytes))
             }
             None => Ok(None),
@@ -1442,25 +1877,15 @@ impl LocalKeyspaceHandle {
         &self,
         prefix: impl Into<Vec<u8>>,
     ) -> Result<Vec<RawKvPair>, AppError> {
-        let prefix = prefix.into();
+        let prefix = self.codec.disk_prefix(&prefix.into())?;
         let ks = self.keyspace.clone();
         let db = self.db.clone();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let mut results = Vec::new();
             for guard in read_snapshot(&db).prefix(&ks, &prefix) {
                 let (key, value) = guard.into_inner()?;
-                #[cfg(feature = "encryption")]
-                let value = {
-                    let k = enc_key.as_ref().map(|arc| &***arc);
-                    encryption::maybe_decrypt_bytes(k, &name, &key, &value)?
-                };
-                #[cfg(not(feature = "encryption"))]
-                let value = value.to_vec();
-                results.push((key.to_vec(), value));
+                results.push(codec.open(&key, &value)?);
             }
             Ok(results)
         })
@@ -1473,40 +1898,38 @@ impl LocalKeyspaceHandle {
         &self,
         from: impl Into<Vec<u8>>,
     ) -> Result<Vec<RawKvPair>, AppError> {
-        let from = from.into();
+        let from = self.codec.disk_after(&from.into())?;
         let ks = self.keyspace.clone();
         let db = self.db.clone();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let mut results = Vec::new();
             for guard in read_snapshot(&db).range(&ks, from..) {
                 let (key, value) = guard.into_inner()?;
-                #[cfg(feature = "encryption")]
-                let value = {
-                    let k = enc_key.as_ref().map(|arc| &***arc);
-                    encryption::maybe_decrypt_bytes(k, &name, &key, &value)?
-                };
-                #[cfg(not(feature = "encryption"))]
-                let value = value.to_vec();
-                results.push((key.to_vec(), value));
+                results.push(codec.open(&key, &value)?);
             }
             Ok(results)
         })
         .await
     }
 
+    /// Keys alone under `prefix`. When keys are hidden the logical key lives
+    /// in the value, so each value is opened to read it — dearer than a plain
+    /// key scan (post-quantum-vta design note, §5.1.1).
     pub async fn prefix_keys(&self, prefix: impl Into<Vec<u8>>) -> Result<Vec<Vec<u8>>, AppError> {
-        let prefix = prefix.into();
+        let prefix = self.codec.disk_prefix(&prefix.into())?;
         let ks = self.keyspace.clone();
         let db = self.db.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let mut results = Vec::new();
             for guard in read_snapshot(&db).prefix(&ks, &prefix) {
-                let (key, _value) = guard.into_inner()?;
-                results.push(key.to_vec());
+                let (key, value) = guard.into_inner()?;
+                if codec.hides_keys() {
+                    results.push(codec.open(&key, &value)?.0);
+                } else {
+                    results.push(key.to_vec());
+                }
             }
             Ok(results)
         })
@@ -1521,13 +1944,15 @@ impl LocalKeyspaceHandle {
     /// a plain `range` can observe a write batch half-applied, and a page of
     /// audit rows torn across a batch is exactly the inconsistency a chain
     /// verifier would report as tampering.
-    pub async fn scan_raw(&self, opts: ScanOpts) -> Result<Vec<RawKvPair>, AppError> {
+    pub async fn scan_raw(&self, mut opts: ScanOpts) -> Result<Vec<RawKvPair>, AppError> {
+        opts.prefix = self.codec.disk_prefix(&opts.prefix)?;
+        opts.after = opts
+            .after
+            .map(|after| self.codec.disk_after(&after))
+            .transpose()?;
         let ks = self.keyspace.clone();
         let db = self.db.clone();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let mut results = Vec::with_capacity(opts.limit.min(1024));
             if opts.limit == 0 {
@@ -1542,14 +1967,7 @@ impl LocalKeyspaceHandle {
             };
             for guard in guards.take(opts.limit) {
                 let (key, value) = guard.into_inner()?;
-                #[cfg(feature = "encryption")]
-                let value = {
-                    let k = enc_key.as_ref().map(|arc| &***arc);
-                    encryption::maybe_decrypt_bytes(k, &name, &key, &value)?
-                };
-                #[cfg(not(feature = "encryption"))]
-                let value = value.to_vec();
-                results.push((key.to_vec(), value));
+                results.push(codec.open(&key, &value)?);
             }
             Ok(results)
         })
@@ -1567,11 +1985,12 @@ impl LocalKeyspaceHandle {
         new_key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<bool, AppError> {
-        let old_key = old_key.into();
-        let new_key = new_key.into();
+        let old_key = self.codec.disk_key(&checked_key(old_key)?)?;
+        let new_logical = checked_key(new_key)?;
+        let new_key = self.codec.disk_key(&new_logical)?;
         let bytes = serde_json::to_vec(value)?;
         // The value lands at `new_key`, so bind the AAD to `new_key`.
-        let bytes = self.maybe_encrypt(&new_key, bytes)?;
+        let bytes = self.codec.seal(&new_key, &new_logical, bytes)?;
         let db = self.db.clone();
         let ks = self.keyspace.clone();
         let lock = self.write_lock.clone();
@@ -1602,18 +2021,16 @@ impl LocalKeyspaceHandle {
         new_key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<MoveOutcome, AppError> {
-        let old_key = old_key.into();
-        let new_key = new_key.into();
+        let old_key = self.codec.disk_key(&checked_key(old_key)?)?;
+        let new_logical = checked_key(new_key)?;
+        let new_key = self.codec.disk_key(&new_logical)?;
         let bytes = serde_json::to_vec(value)?;
-        let bytes = self.maybe_encrypt(&new_key, bytes)?;
+        let bytes = self.codec.seal(&new_key, &new_logical, bytes)?;
         let db = self.db.clone();
         let ks = self.keyspace.clone();
         let lock = self.write_lock.clone();
         let write = self.writes.begin().known_on_drop();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let _guard = lock_writes(&lock);
             // Ends the write on every exit path, after anything written here.
@@ -1621,13 +2038,7 @@ impl LocalKeyspaceHandle {
             let Some(current) = ks.get(&old_key)? else {
                 return Ok(MoveOutcome::SourceMissing);
             };
-            #[cfg(feature = "encryption")]
-            let current = {
-                let k = enc_key.as_ref().map(|arc| &***arc);
-                encryption::maybe_decrypt_bytes(k, &name, &old_key, &current)?
-            };
-            #[cfg(not(feature = "encryption"))]
-            let current = current.to_vec();
+            let current = codec.open_value(&old_key, &current)?;
             if current != expected {
                 return Ok(MoveOutcome::SourceChanged);
             }
@@ -1648,7 +2059,7 @@ impl LocalKeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<bool, AppError> {
-        let key = key.into();
+        let key = checked_key(key)?;
         let bytes = serde_json::to_vec(value)?;
         self.insert_bytes_if_absent(key, bytes).await
     }
@@ -1660,14 +2071,20 @@ impl LocalKeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) -> Result<bool, AppError> {
-        self.insert_bytes_if_absent(key.into(), value.into()).await
+        self.insert_bytes_if_absent(checked_key(key)?, value.into())
+            .await
     }
 
     /// Shared body: check and insert run under the per-keyspace write
     /// lock (see [`WriteLocks`]), so exactly one of two racing callers
     /// observes `true`.
-    async fn insert_bytes_if_absent(&self, key: Vec<u8>, bytes: Vec<u8>) -> Result<bool, AppError> {
-        let bytes = self.maybe_encrypt(&key, bytes)?;
+    async fn insert_bytes_if_absent(
+        &self,
+        logical: Vec<u8>,
+        bytes: Vec<u8>,
+    ) -> Result<bool, AppError> {
+        let key = self.codec.disk_key(&logical)?;
+        let bytes = self.codec.seal(&key, &logical, bytes)?;
         let ks = self.keyspace.clone();
         let lock = self.write_lock.clone();
         let write = self.writes.begin().known_on_drop();
@@ -1688,25 +2105,34 @@ impl LocalKeyspaceHandle {
     /// under the per-keyspace write lock (see [`WriteLocks`]), and the writes
     /// are one fjall write batch — one journal record.
     pub async fn apply_batch(&self, batch: Batch) -> Result<BatchOutcome, AppError> {
+        batch.validate()?;
         let Batch { checks, writes } = batch;
+        let checks: Vec<Check> = checks
+            .into_iter()
+            .map(|c| {
+                Ok(match c {
+                    Check::Absent(k) => Check::Absent(self.codec.disk_key(&k)?),
+                    Check::Present(k) => Check::Present(self.codec.disk_key(&k)?),
+                    Check::Unchanged(k, v) => Check::Unchanged(self.codec.disk_key(&k)?, v),
+                })
+            })
+            .collect::<Result<_, AppError>>()?;
         let writes = writes
             .into_iter()
             .map(|w| match w {
-                Write::Put(k, v) => {
-                    let v = self.maybe_encrypt(&k, v)?;
+                Write::Put(logical, v) => {
+                    let k = self.codec.disk_key(&logical)?;
+                    let v = self.codec.seal(&k, &logical, v)?;
                     Ok(Write::Put(k, v))
                 }
-                d => Ok(d),
+                Write::Delete(k) => Ok(Write::Delete(self.codec.disk_key(&k)?)),
             })
             .collect::<Result<Vec<_>, AppError>>()?;
         let db = self.db.clone();
         let ks = self.keyspace.clone();
         let lock = self.write_lock.clone();
         let write = self.writes.begin().known_on_drop();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let _guard = lock_writes(&lock);
             // Ends the write on every exit path, after anything written here.
@@ -1718,13 +2144,7 @@ impl LocalKeyspaceHandle {
                     Check::Unchanged(k, expected) => match ks.get(k)? {
                         None => false,
                         Some(stored) => {
-                            #[cfg(feature = "encryption")]
-                            let current = {
-                                let key = enc_key.as_ref().map(|arc| &***arc);
-                                encryption::maybe_decrypt_bytes(key, &name, k, &stored)?
-                            };
-                            #[cfg(not(feature = "encryption"))]
-                            let current = stored.to_vec();
+                            let current = codec.open_value(k, &stored)?;
                             current == *expected
                         }
                     },
@@ -1747,21 +2167,6 @@ impl LocalKeyspaceHandle {
             Ok(BatchOutcome::Applied)
         })
         .await
-    }
-
-    fn maybe_encrypt(&self, store_key: &[u8], plaintext: Vec<u8>) -> Result<Vec<u8>, AppError> {
-        #[cfg(feature = "encryption")]
-        {
-            match self.encryption_key.as_ref().map(|arc| &***arc) {
-                Some(key) => encryption::encrypt_value(key, &self.name, store_key, &plaintext),
-                None => Ok(plaintext),
-            }
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            let _ = store_key;
-            Ok(plaintext)
-        }
     }
 }
 
@@ -2004,6 +2409,27 @@ mod tests {
         );
     }
 
+    /// A ticket counts one keyspace's writes, so two stores' keyspaces can
+    /// hand out the same one: the scope tells them apart, and is the same
+    /// for every handle of one keyspace.
+    #[tokio::test]
+    async fn the_cache_scope_names_one_keyspace_of_one_store() {
+        let (a, _da) = temp_store();
+        let (b, _db) = temp_store();
+        let a_keys = a.keyspace("keys").unwrap();
+        let b_keys = b.keyspace("keys").unwrap();
+        assert_eq!(a_keys.cache_ticket(), b_keys.cache_ticket());
+        assert_ne!(a_keys.cache_scope(), b_keys.cache_scope());
+        assert_ne!(
+            a_keys.cache_scope(),
+            a.keyspace("other").unwrap().cache_scope()
+        );
+        assert_eq!(
+            a_keys.cache_scope(),
+            a.keyspace("keys").unwrap().cache_scope()
+        );
+    }
+
     #[test]
     fn local_store_exists_sees_an_opened_store() {
         let (_store, dir) = temp_store();
@@ -2150,7 +2576,7 @@ mod tests {
         assert_eq!(claimed, 1, "exactly one concurrent take_raw may claim");
     }
 
-    /// The hand-off's commit (VTI-ACL-056): N concurrent moves of one row to N
+    /// A rotation's commit (VTI-CLT-025): N concurrent moves of one row to N
     /// different keys — exactly one lands, and the row is gone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn move_if_unchanged_under_concurrency_admits_exactly_one() {
@@ -2599,6 +3025,468 @@ mod tests {
         assert_eq!(got, "encrypted value");
     }
 
+    // ── Key hiding (post-quantum-vta design note, §5.1.1) ───────────
+
+    /// §5.8.2: the store holds the storage key and hands out encrypted
+    /// handles; the caller never passes the key.
+    #[cfg(feature = "encryption")]
+    mod sealed {
+        use super::*;
+
+        const KEY: [u8; 32] = [7; 32];
+        static BARE: &[&str] = &["bootstrap"];
+
+        #[tokio::test]
+        async fn a_sealed_store_opens_encrypted_handles_except_the_bare_ones() {
+            let (store, _dir) = temp_store();
+            assert!(!store.is_sealed());
+            store.seal(KEY, BARE).unwrap();
+            assert!(store.is_sealed());
+
+            let acl = store.keyspace("acl").unwrap();
+            assert!(acl.is_encrypted());
+            acl.insert("a", &1u8).await.unwrap();
+            // The same row read through a handle given the key by hand: the
+            // store sealed it under exactly that key.
+            let by_hand = store.keyspace("acl").unwrap().with_encryption(KEY);
+            assert_eq!(by_hand.get::<u8>("a").await.unwrap(), Some(1));
+
+            assert!(!store.keyspace("bootstrap").unwrap().is_encrypted());
+            // A clone shares the key.
+            assert!(store.clone().keyspace("keys").unwrap().is_encrypted());
+        }
+
+        /// A handle from a sealed, hiding store given the key again still
+        /// hides its keys: the row it writes is the row the store wrote.
+        #[tokio::test]
+        async fn giving_a_hiding_handle_the_key_again_keeps_it_hiding() {
+            use crate::store::key_layout::{Family, KeyspaceLayout, Segment};
+            static LAYOUT: KeyspaceLayout = KeyspaceLayout {
+                keyspace: "acl",
+                families: &[Family {
+                    name: "acl",
+                    head: b"acl:",
+                    segments: &[Segment::hidden_rest()],
+                }],
+            };
+            static ONE: &[KeyspaceLayout] = std::slice::from_ref(&LAYOUT);
+            let (store, _dir) = temp_store();
+            let store = store.with_layouts(ONE);
+            store.enable_key_hiding().unwrap();
+            store.seal(KEY, BARE).unwrap();
+
+            let sealed = store.keyspace("acl").unwrap();
+            assert!(sealed.hides_keys());
+            sealed.insert("acl:x", &1u8).await.unwrap();
+            let again = store.keyspace("acl").unwrap().with_encryption(KEY);
+            assert!(again.hides_keys());
+            assert_eq!(again.get::<u8>("acl:x").await.unwrap(), Some(1));
+        }
+
+        #[test]
+        fn a_store_is_sealed_once() {
+            let (store, _dir) = temp_store();
+            store.seal(KEY, BARE).unwrap();
+            store
+                .seal(KEY, BARE)
+                .expect("the same key again is a no-op");
+            assert!(store.seal([8; 32], BARE).is_err());
+            assert!(store.seal(KEY, &[]).is_err());
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    mod hiding {
+        use super::*;
+        use crate::store::key_layout::{Family, KeyIndexKey, KeyspaceLayout, Segment};
+
+        static LAYOUT: KeyspaceLayout = KeyspaceLayout {
+            keyspace: "acl",
+            families: &[
+                Family {
+                    name: "acl",
+                    head: b"acl:",
+                    segments: &[Segment::hidden_rest()],
+                },
+                Family {
+                    name: "log",
+                    head: b"log:",
+                    segments: &[Segment::hidden(b':'), Segment::order_rest()],
+                },
+                Family {
+                    name: "grow",
+                    head: b"grow:",
+                    segments: &[
+                        Segment::hidden(b':'),
+                        Segment::hidden(b':'),
+                        Segment::hidden(b':'),
+                        Segment::order_rest(),
+                    ],
+                },
+            ],
+        };
+
+        /// Hiding lengthens a key whose hidden segments are shorter than a
+        /// token, so a logical key at the limit can map to a disk key past
+        /// it. The engine asserts on such a key; the handle refuses it.
+        #[tokio::test]
+        async fn a_key_hiding_lengthens_past_the_limit_is_refused() {
+            let (store, _dir) = temp_store();
+            let ks = hiding(&store);
+            let head = b"grow:a:b:c:";
+            let mut key = head.to_vec();
+            key.resize(MAX_KEY_LEN, b'0');
+            let err = ks.insert(key.clone(), &1u8).await.unwrap_err();
+            assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+            let err = ks.get::<u8>(key.clone()).await.unwrap_err();
+            assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+            let mut batch = Batch::default();
+            batch.insert_raw(key, vec![1]);
+            let err = ks.apply_batch(batch).await.unwrap_err();
+            assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+        }
+
+        const DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+        static ONE_LAYOUT: &[KeyspaceLayout] = std::slice::from_ref(&LAYOUT);
+        const ENC: [u8; 32] = [0x55; 32];
+
+        /// Every row on disk, raw.
+        async fn disk_rows(store: &Store) -> Vec<RawKvPair> {
+            let bare = store.keyspace("acl").unwrap();
+            let ks = match bare {
+                KeyspaceHandle::Local(h) => h.keyspace.clone(),
+                #[cfg(feature = "vsock-store")]
+                KeyspaceHandle::Vsock(_) => unreachable!("a local store"),
+            };
+            tokio::task::spawn_blocking(move || {
+                ks.iter()
+                    .map(|g| {
+                        let (k, v) = g.into_inner().unwrap();
+                        (k.to_vec(), v.to_vec())
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap()
+        }
+
+        /// A store holding all three forms a row has had migrates to the
+        /// hidden form: plaintext and VAE1 rows move, and a second pass moves
+        /// nothing.
+        #[tokio::test]
+        async fn plaintext_and_vae1_rows_migrate_once() {
+            let (store, _dir) = temp_store();
+            let store = store.with_layouts(ONE_LAYOUT);
+            store
+                .keyspace("acl")
+                .unwrap()
+                .insert(format!("acl:{DID}"), &"plain")
+                .await
+                .unwrap();
+            store
+                .keyspace("acl")
+                .unwrap()
+                .with_encryption(ENC)
+                .insert("acl:did:key:zSecond", &"vae1")
+                .await
+                .unwrap();
+
+            let bare = store.keyspace("acl").unwrap();
+            assert_eq!(bare.migrate_to_hidden(ENC).await.unwrap(), 2);
+            assert_eq!(bare.migrate_to_hidden(ENC).await.unwrap(), 0);
+
+            let rows = disk_rows(&store).await;
+            assert_eq!(rows.len(), 2, "each row moved, none left behind");
+            for (k, v) in &rows {
+                assert!(!k.windows(8).any(|w| w == b"did:key:"), "{k:?}");
+                assert!(v.starts_with(b"VAE2"));
+            }
+
+            store.enable_key_hiding().unwrap();
+            let ks = store.keyspace("acl").unwrap().with_encryption(ENC);
+            assert!(ks.hides_keys());
+            assert_eq!(
+                ks.get::<String>(format!("acl:{DID}"))
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("plain")
+            );
+            assert_eq!(
+                ks.get::<String>("acl:did:key:zSecond")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("vae1")
+            );
+        }
+
+        /// A pass interrupted part-way leaves rows in both forms; the next
+        /// pass moves only what is left (R2.1).
+        #[tokio::test]
+        async fn an_interrupted_migration_resumes() {
+            let (store, _dir) = temp_store();
+            let store = store.with_layouts(ONE_LAYOUT);
+            let bare = store.keyspace("acl").unwrap();
+            bare.insert("acl:did:key:zOne", &1u8).await.unwrap();
+            assert_eq!(bare.migrate_to_hidden(ENC).await.unwrap(), 1);
+            // A row written in the old form after the first pass stopped.
+            bare.insert("acl:did:key:zTwo", &2u8).await.unwrap();
+            assert_eq!(bare.migrate_to_hidden(ENC).await.unwrap(), 1);
+
+            store.enable_key_hiding().unwrap();
+            let ks = store.keyspace("acl").unwrap().with_encryption(ENC);
+            assert_eq!(ks.get::<u8>("acl:did:key:zOne").await.unwrap(), Some(1));
+            assert_eq!(ks.get::<u8>("acl:did:key:zTwo").await.unwrap(), Some(2));
+            assert_eq!(disk_rows(&store).await.len(), 2);
+        }
+
+        /// More rows than one page all move.
+        #[tokio::test]
+        async fn a_migration_crosses_pages() {
+            let (store, _dir) = temp_store();
+            let store = store.with_layouts(ONE_LAYOUT);
+            let bare = store.keyspace("acl").unwrap();
+            let n = LocalKeyspaceHandle::HIDE_PAGE * 2 + 7;
+            for i in 0..n {
+                bare.insert(format!("acl:did:key:z{i:05}"), &i)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(bare.migrate_to_hidden(ENC).await.unwrap(), n);
+            store.enable_key_hiding().unwrap();
+            let ks = store.keyspace("acl").unwrap().with_encryption(ENC);
+            assert_eq!(ks.prefix_keys("acl:").await.unwrap().len(), n);
+        }
+
+        /// Enabling hiding needs layouts and is idempotent; a hiding store
+        /// refuses a keyspace with no layout, and a
+        /// bare handle (the bootstrap keyspace's) stays bare.
+        #[tokio::test]
+        async fn enabling_hiding_on_a_store() {
+            let (store, _dir) = temp_store();
+            assert!(store.enable_key_hiding().is_err(), "needs layouts");
+            let store = store.with_layouts(ONE_LAYOUT);
+            store.enable_key_hiding().unwrap();
+            store.enable_key_hiding().unwrap();
+            assert!(store.hides_keys());
+            assert!(store.keyspace("undeclared").is_err());
+            let bare = store.keyspace("acl").unwrap();
+            assert!(!bare.hides_keys() && !bare.is_encrypted());
+            assert!(bare.with_encryption(ENC).hides_keys());
+        }
+
+        fn hiding(store: &Store) -> KeyspaceHandle {
+            store
+                .keyspace("acl")
+                .unwrap()
+                .with_encryption([0x55; 32])
+                .with_layout(&LAYOUT)
+                .with_key_hiding(std::sync::Arc::new(KeyIndexKey::derive(&[0x55; 32])))
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn keys_round_trip_and_never_reach_the_disk() {
+            let (store, _dir) = temp_store();
+            let ks = hiding(&store);
+            assert!(ks.hides_keys());
+            ks.insert(format!("acl:{DID}"), &"admin").await.unwrap();
+            assert_eq!(
+                ks.get::<String>(format!("acl:{DID}"))
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("admin")
+            );
+
+            let rows = ks.prefix_iter_raw("acl:").await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, format!("acl:{DID}").into_bytes());
+            assert_eq!(
+                ks.prefix_keys("acl:").await.unwrap(),
+                vec![format!("acl:{DID}").into_bytes()]
+            );
+
+            // On disk: neither the DID nor the value in clear.
+            let bare = store.keyspace("acl").unwrap();
+            for (k, v) in bare.prefix_iter_raw(Vec::<u8>::new()).await.unwrap() {
+                assert!(!k.windows(8).any(|w| w == b"did:key:"), "{k:?}");
+                assert!(!v.windows(8).any(|w| w == b"did:key:"));
+                assert!(v.starts_with(b"VAE2"));
+            }
+
+            ks.remove(format!("acl:{DID}")).await.unwrap();
+            assert!(ks.prefix_iter_raw("acl:").await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn order_segments_keep_scans_ordered_and_resumable() {
+            let (store, _dir) = temp_store();
+            let ks = hiding(&store);
+            for i in [3u32, 1, 4, 2, 5] {
+                ks.insert(format!("log:ctx:{i:08}"), &i).await.unwrap();
+            }
+            ks.insert("log:other:00000001", &99u32).await.unwrap();
+
+            let mut pages = ks.scan_pager(ScanOpts::new("log:ctx:", 2));
+            let mut seen = Vec::new();
+            loop {
+                let page = pages.next_page().await.unwrap();
+                if page.is_empty() {
+                    break;
+                }
+                seen.extend(page.into_iter().map(|(k, _)| String::from_utf8(k).unwrap()));
+            }
+            let want: Vec<String> = (1..=5).map(|i| format!("log:ctx:{i:08}")).collect();
+            assert_eq!(seen, want);
+
+            let newest = ks
+                .scan_raw(ScanOpts::newest_first("log:ctx:", 1))
+                .await
+                .unwrap();
+            assert_eq!(newest[0].0, b"log:ctx:00000005");
+        }
+
+        #[tokio::test]
+        async fn a_mid_segment_prefix_is_refused() {
+            let (store, _dir) = temp_store();
+            let ks = hiding(&store);
+            assert!(ks.prefix_iter_raw("acl:did:key:").await.is_err());
+            assert!(ks.prefix_iter_raw("log:ct").await.is_err());
+        }
+
+        #[tokio::test]
+        async fn a_value_moved_to_another_token_fails_to_open() {
+            let (store, _dir) = temp_store();
+            let ks = hiding(&store);
+            ks.insert("acl:did:key:zVictim", &"admin").await.unwrap();
+            ks.insert("acl:did:key:zAttacker", &"reader").await.unwrap();
+            let bare = store.keyspace("acl").unwrap();
+            let rows = bare.prefix_iter_raw(Vec::<u8>::new()).await.unwrap();
+            assert_eq!(rows.len(), 2);
+            // Paste each row's ciphertext over the other's token.
+            bare.insert_raw(rows[0].0.clone(), rows[1].1.clone())
+                .await
+                .unwrap();
+            bare.insert_raw(rows[1].0.clone(), rows[0].1.clone())
+                .await
+                .unwrap();
+            assert!(ks.get::<String>("acl:did:key:zVictim").await.is_err());
+            assert!(ks.get::<String>("acl:did:key:zAttacker").await.is_err());
+        }
+
+        #[tokio::test]
+        async fn compound_writes_address_logical_keys() {
+            let (store, _dir) = temp_store();
+            let ks = hiding(&store);
+            assert!(ks.insert_if_absent("acl:did:a", &1u8).await.unwrap());
+            assert!(!ks.insert_if_absent("acl:did:a", &2u8).await.unwrap());
+            assert!(ks.swap("acl:did:a", "acl:did:b", &3u8).await.unwrap());
+            assert_eq!(ks.get::<u8>("acl:did:a").await.unwrap(), None);
+            assert_eq!(ks.get::<u8>("acl:did:b").await.unwrap(), Some(3));
+
+            let expected = serde_json::to_vec(&3u8).unwrap();
+            let moved = ks
+                .move_if_unchanged("acl:did:b", expected.clone(), "acl:did:c", &4u8)
+                .await
+                .unwrap();
+            assert!(matches!(moved, MoveOutcome::Moved));
+
+            let mut batch = Batch::new();
+            batch
+                .require_present("acl:did:c")
+                .require_absent("acl:did:d")
+                .insert("acl:did:d", &5u8)
+                .unwrap()
+                .remove("acl:did:c");
+            assert!(ks.apply_batch(batch).await.unwrap().is_applied());
+            assert_eq!(ks.get::<u8>("acl:did:d").await.unwrap(), Some(5));
+            assert_eq!(
+                ks.take_raw("acl:did:d").await.unwrap(),
+                Some(serde_json::to_vec(&5u8).unwrap())
+            );
+            assert!(ks.prefix_keys("acl:").await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn hiding_needs_encryption_and_a_layout() {
+            let (store, _dir) = temp_store();
+            let k = || std::sync::Arc::new(KeyIndexKey::derive(&[1; 32]));
+            assert!(store.keyspace("acl").unwrap().with_key_hiding(k()).is_err());
+            assert!(
+                store
+                    .keyspace("acl")
+                    .unwrap()
+                    .with_encryption([1; 32])
+                    .with_key_hiding(k())
+                    .is_err()
+            );
+        }
+
+        static LAYOUTS: [KeyspaceLayout; 1] = [KeyspaceLayout {
+            keyspace: "acl",
+            families: &[Family {
+                name: "acl",
+                head: b"acl:",
+                segments: &[Segment::hidden_rest()],
+            }],
+        }];
+
+        #[tokio::test]
+        async fn a_store_attaches_a_registered_layout_by_keyspace_name() {
+            let (store, _dir) = temp_store();
+            let store = store.with_layouts(&LAYOUTS);
+            // A keyspace with a registered layout can hide keys straight away:
+            // `with_key_hiding` needs a layout, and `keyspace` attached it.
+            let ks = store
+                .keyspace("acl")
+                .unwrap()
+                .with_encryption([3; 32])
+                .with_key_hiding(std::sync::Arc::new(KeyIndexKey::derive(&[3; 32])))
+                .unwrap();
+            ks.insert(format!("acl:{DID}"), &1u8).await.unwrap();
+            assert_eq!(ks.get::<u8>(format!("acl:{DID}")).await.unwrap(), Some(1));
+            // One without a registered layout gets none: no census, no hiding.
+            let other = store.keyspace("other").unwrap();
+            other.insert("anything at all", &2u8).await.unwrap();
+            assert!(
+                other
+                    .with_encryption([3; 32])
+                    .with_key_hiding(std::sync::Arc::new(KeyIndexKey::derive(&[3; 32])))
+                    .is_err()
+            );
+        }
+
+        #[tokio::test]
+        #[should_panic(expected = "store key census")]
+        #[cfg(debug_assertions)]
+        async fn a_registered_layout_runs_the_census() {
+            let (store, _dir) = temp_store();
+            let ks = store.with_layouts(&LAYOUTS).keyspace("acl").unwrap();
+            ks.insert("session:abc", &1u8).await.unwrap();
+        }
+
+        #[tokio::test]
+        #[should_panic(expected = "store key census")]
+        #[cfg(debug_assertions)]
+        async fn the_census_refuses_an_undeclared_key_family() {
+            let (store, _dir) = temp_store();
+            let ks = store.keyspace("acl").unwrap().with_layout(&LAYOUT);
+            ks.insert("session:abc", &1u8).await.unwrap();
+        }
+
+        #[tokio::test]
+        #[should_panic(expected = "store key census")]
+        #[cfg(debug_assertions)]
+        async fn the_census_refuses_a_mid_segment_prefix() {
+            let (store, _dir) = temp_store();
+            let ks = store.keyspace("acl").unwrap().with_layout(&LAYOUT);
+            let _ = ks.prefix_iter_raw("acl:did:key:").await;
+        }
+    }
+
     /// End-to-end AAD enforcement through the real handle (P0.1): a
     /// ciphertext written at one key must not decrypt when an attacker
     /// who controls the store relocates it to another key — even within
@@ -2857,5 +3745,83 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("fjall.block_cache"), "got: {msg}");
         assert!(msg.contains("zero"), "got: {msg}");
+    }
+
+    /// SEC-4254: `lsm-tree` asserts a key is non-empty and under 64 KiB, and an
+    /// assertion there poisons the store. Every key-taking method refuses such
+    /// a key with an error before it reaches fjall, and the store keeps serving.
+    #[tokio::test]
+    async fn keys_the_store_cannot_hold_are_refused_before_fjall() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("keys").unwrap();
+        let too_long = vec![b'k'; MAX_KEY_LEN + 1];
+        for bad in [Vec::new(), too_long] {
+            let refused = |r: Result<(), AppError>| {
+                assert!(matches!(r, Err(AppError::Validation(_))), "got {r:?}");
+            };
+            refused(ks.insert(bad.clone(), &1u8).await);
+            refused(ks.insert_raw(bad.clone(), b"v".to_vec()).await);
+            refused(ks.insert_if_absent(bad.clone(), &1u8).await.map(|_| ()));
+            refused(
+                ks.insert_raw_if_absent(bad.clone(), b"v".to_vec())
+                    .await
+                    .map(|_| ()),
+            );
+            refused(ks.get::<u8>(bad.clone()).await.map(|_| ()));
+            refused(ks.get_raw(bad.clone()).await.map(|_| ()));
+            refused(ks.take_raw(bad.clone()).await.map(|_| ()));
+            refused(ks.remove(bad.clone()).await);
+            refused(ks.swap(bad.clone(), b"ok".to_vec(), &1u8).await.map(|_| ()));
+            refused(ks.swap(b"ok".to_vec(), bad.clone(), &1u8).await.map(|_| ()));
+            refused(
+                ks.move_if_unchanged(bad.clone(), b"1".to_vec(), b"ok".to_vec(), &1u8)
+                    .await
+                    .map(|_| ()),
+            );
+            refused(
+                ks.move_if_unchanged(b"ok".to_vec(), b"1".to_vec(), bad.clone(), &1u8)
+                    .await
+                    .map(|_| ()),
+            );
+            let mut write = Batch::new();
+            write.insert_raw(bad.clone(), b"v".to_vec());
+            refused(ks.apply_batch(write).await.map(|_| ()));
+            let mut check = Batch::new();
+            check.require_absent(bad.clone());
+            check.insert_raw(b"ok".to_vec(), b"v".to_vec());
+            refused(ks.apply_batch(check).await.map(|_| ()));
+
+            // The local handle, reached directly, refuses as well.
+            let local = match &ks {
+                KeyspaceHandle::Local(local) => local,
+                #[allow(unreachable_patterns)]
+                _ => unreachable!("a local store"),
+            };
+            refused(local.insert_raw(bad.clone(), b"v".to_vec()).await);
+            refused(local.get_raw(bad.clone()).await.map(|_| ()));
+            let mut write = Batch::new();
+            write.remove(bad.clone());
+            refused(local.apply_batch(write).await.map(|_| ()));
+        }
+
+        // Nothing was written, and the store still serves.
+        assert!(ks.get_raw(b"ok".to_vec()).await.unwrap().is_none());
+        ks.insert_raw(vec![b'k'; MAX_KEY_LEN], b"v".to_vec())
+            .await
+            .expect("a key of exactly the limit is accepted");
+        ks.insert(b"after".to_vec(), &7u8).await.unwrap();
+        assert_eq!(ks.get::<u8>(b"after".to_vec()).await.unwrap(), Some(7));
+        ks.probe().await.expect("the store is healthy");
+        // An empty prefix is not a key: it still lists every row.
+        assert_eq!(ks.prefix_keys(Vec::<u8>::new()).await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn check_key_bounds() {
+        assert!(check_key(b"a").is_ok());
+        assert!(check_key(&vec![0u8; MAX_KEY_LEN]).is_ok());
+        assert!(check_key(b"").is_err());
+        assert!(check_key(&vec![0u8; MAX_KEY_LEN + 1]).is_err());
+        assert_eq!(MAX_KEY_LEN, 65_535);
     }
 }

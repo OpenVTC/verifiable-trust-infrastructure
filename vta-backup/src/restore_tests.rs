@@ -37,10 +37,21 @@ fn storage_key_for(env: BackupEnvironment, seed: &[u8]) -> Option<[u8; 32]> {
     }
 }
 
+/// The store as a deployment booted on `seed` sees it: the test store's
+/// database, sealed under the storage key that seed yields (a plain store is
+/// not sealed). Each call is a fresh "boot", so a restore that brings another
+/// seed is sealed under that seed's key.
 fn target_for<'a>(ts: &'a TestStore, env: BackupEnvironment, seed: &[u8]) -> BackupTarget<'a> {
+    let store = ts.store.restarted();
+    if let Some(key) = storage_key_for(env, seed) {
+        store
+            .seal(key, &[vta_keyspaces::BOOTSTRAP])
+            .expect("seal the test store");
+    }
     BackupTarget {
-        store: &ts.store,
-        storage_key: storage_key_for(env, seed),
+        // Leaked so the target can borrow it for the test's lifetime, as a
+        // booted VTA's target borrows the store it runs on.
+        store: Box::leak(Box::new(store)),
         environment: env,
     }
 }
@@ -134,6 +145,30 @@ async fn restore_into<'a>(
     vta_config::AppConfig,
     restore::AppliedRestore,
 ) {
+    restore_into_as(
+        target,
+        target_env,
+        payload,
+        running_did,
+        replace_identity,
+        false,
+    )
+    .await
+}
+
+/// [`restore_into`], optionally as a move (`move_identity`).
+async fn restore_into_as<'a>(
+    target: &'a TestStore,
+    target_env: BackupEnvironment,
+    payload: BackupPayload,
+    running_did: Option<&str>,
+    replace_identity: bool,
+    move_identity: bool,
+) -> (
+    BackupTarget<'a>,
+    vta_config::AppConfig,
+    restore::AppliedRestore,
+) {
     let seed_store = MemSeedStore::new(&TARGET_SEED);
     let mut config = test_app_config(target.data_dir.clone());
     config.vta_did = running_did.map(str::to_owned);
@@ -163,6 +198,7 @@ async fn restore_into<'a>(
             committer,
             auth: &super_admin_claims(),
             replace_identity,
+            move_identity,
         },
     )
     .await
@@ -180,6 +216,35 @@ async fn restore_into<'a>(
     (after, config, applied)
 }
 
+/// A key of one of `name`'s declared families (the store's key census refuses
+/// any other): the head of its last family with segments, each segment `census`.
+/// The last, because the first is usually the keyspace's main record (`key:`),
+/// which a restore may read as one.
+fn census_key(name: &str) -> String {
+    use vti_common::store::key_layout::{End, Kind};
+    let layout = vta_keyspaces::layouts::LAYOUTS
+        .iter()
+        .find(|l| l.keyspace == name)
+        .expect("every keyspace has a layout");
+    let family = layout
+        .families
+        .iter()
+        .rev()
+        .find(|f| !f.segments.is_empty())
+        .unwrap_or(&layout.families[0]);
+    let mut key = family.head.to_vec();
+    for seg in family.segments {
+        match seg.kind {
+            Kind::Literal(tag) => key.extend_from_slice(tag),
+            _ => key.extend_from_slice(b"census"),
+        }
+        if let End::Byte(sep) = seg.end {
+            key.push(sep);
+        }
+    }
+    String::from_utf8(key).expect("utf-8 census key")
+}
+
 /// A value unique to one keyspace, so a row landing in the wrong one shows.
 fn census_value(name: &str) -> Vec<u8> {
     format!("census-of-{name}").into_bytes()
@@ -194,7 +259,7 @@ async fn plant_census(ts: &TestStore, target: &BackupTarget<'_>) {
         }
         put(
             &target.keyspace(name).unwrap(),
-            "census:row",
+            &census_key(name),
             &census_value(name),
         )
         .await;
@@ -242,13 +307,13 @@ async fn every_backed_up_keyspace_survives_a_round_trip() {
         let before = target_for(&target, target_env, &TARGET_SEED);
         put(
             &before.keyspace(vta_keyspaces::SESSIONS).unwrap(),
-            "stale",
+            "session:stale",
             b"x",
         )
         .await;
         put(
             &before.keyspace(vta_keyspaces::MEMORY).unwrap(),
-            "stale",
+            "mem:ctx:stale",
             b"x",
         )
         .await;
@@ -258,7 +323,7 @@ async fn every_backed_up_keyspace_survives_a_round_trip() {
         for name in vta_keyspaces::BACKED_UP {
             let ks = after.keyspace(name).unwrap();
             assert_eq!(
-                get(&ks, "census:row").await,
+                get(&ks, &census_key(name)).await,
                 Some(census_value(name)),
                 "{source_env} → {target_env}: `{name}` did not survive the round trip"
             );
@@ -269,7 +334,7 @@ async fn every_backed_up_keyspace_survives_a_round_trip() {
             }
             let ks = target.store.keyspace(name).unwrap();
             assert!(
-                ks.get_raw("census:row").await.unwrap().is_none(),
+                ks.get_raw(census_key(name)).await.unwrap().is_none(),
                 "{source_env} → {target_env}: excluded `{name}` travelled"
             );
         }
@@ -285,7 +350,11 @@ async fn every_backed_up_keyspace_survives_a_round_trip() {
             "{source_env} → {target_env}: the target's pre-restore sessions survived"
         );
         assert_eq!(
-            get(&after.keyspace(vta_keyspaces::MEMORY).unwrap(), "stale").await,
+            get(
+                &after.keyspace(vta_keyspaces::MEMORY).unwrap(),
+                "mem:ctx:stale"
+            )
+            .await,
             None,
             "{source_env} → {target_env}: a pre-restore row survived in a restored keyspace"
         );
@@ -313,7 +382,7 @@ async fn hcp_10_a_round_trip_keeps_tombstones_and_drops_token_hashes() {
     let hcp = HcpStores::open_with(|n| source_target.keyspace(n)).unwrap();
     let grant = GrantId::mint();
     let token = AccessToken::mint();
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     hcp.insert_token(
         &token.hash(),
         &TokenRecord {
@@ -349,6 +418,88 @@ async fn hcp_10_a_round_trip_keeps_tombstones_and_drops_token_hashes() {
     );
 }
 
+/// VTI-CTX-035: a holder of record under `context-secrets-release` survives a
+/// round trip, beside the entry that took delivery, so the restored node's
+/// held-key guard still waits on it.
+#[tokio::test]
+async fn vti_ctx_035_holder_rows_survive_a_round_trip() {
+    use vti_common::acl::{AclEntry, Capability, Role, SecretsHolder};
+
+    let source = open_test_store().await;
+    let source_target = target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED);
+    let acl = source_target.keyspace(vta_keyspaces::ACL).unwrap();
+    let mut entry = AclEntry::new("did:key:z6MkHolder", Role::Initiator, "did:key:z6MkRoot")
+        .with_contexts(vec!["ctx".into()])
+        .with_capabilities(vec![Capability::ContextSecretsRelease]);
+    entry.entry_id = Some("entry-1".into());
+    vti_common::acl::store_acl_entry(&acl, &entry)
+        .await
+        .unwrap();
+    let (_, bytes) = vti_common::acl::get_acl_entry_with_bytes(&acl, &entry.did)
+        .await
+        .unwrap()
+        .unwrap();
+    let holder = SecretsHolder::new("entry-1", &entry.did, "did:webvh:scid:example.org");
+    assert!(
+        vti_common::acl::mark_secrets_holder(&acl, &holder, bytes)
+            .await
+            .unwrap()
+    );
+    // As it is stored: the release itself stamps when it first happened.
+    let recorded = vti_common::acl::list_secrets_holders(&acl).await.unwrap();
+    let [row] = recorded.as_slice() else {
+        panic!("one holder of record: {recorded:?}");
+    };
+    assert_eq!(
+        (&row.entry, &row.subject, &row.did),
+        (&holder.entry, &holder.subject, &holder.did)
+    );
+    assert!(row.first_released_at.is_some());
+    let config = test_app_config(source.data_dir.clone());
+    let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
+
+    let target = open_test_store().await;
+    let (after, _, _) = restore_into(&target, BackupEnvironment::Plain, payload, None, false).await;
+    let restored = after.keyspace(vta_keyspaces::ACL).unwrap();
+    assert_eq!(
+        vti_common::acl::list_secrets_holders(&restored)
+            .await
+            .unwrap(),
+        recorded
+    );
+}
+
+/// VTI-CTX-031 item 1 on restore: an entry holding `context-secrets-release`
+/// for no single context is refused before anything is staged, as every entry
+/// write refuses it.
+#[test]
+fn vti_ctx_031_a_restored_entry_out_of_scope_is_refused() {
+    use vti_common::acl::{AclEntry, Capability, Role};
+    let entry = AclEntry::new("did:key:z6MkHolder", Role::Initiator, "did:key:z6MkRoot")
+        .with_contexts(vec!["a".into(), "b".into()])
+        .with_capabilities(vec![Capability::ContextSecretsRelease]);
+    let value = serde_json::to_vec(&entry).unwrap();
+    assert!(
+        crate::ops::check_restored_acl_row(vta_keyspaces::ACL, b"acl:did:key:z6MkHolder", &value)
+            .is_err()
+    );
+    assert!(
+        crate::ops::check_restored_acl_row(
+            vta_keyspaces::ACL,
+            b"acl:did:key:z6MkHolder",
+            br#"{"capabilities":["context-secrets-release"]}"#
+        )
+        .is_err()
+    );
+    let mut ok = entry.clone();
+    ok.allowed_contexts = vec!["a".into()];
+    let value = serde_json::to_vec(&ok).unwrap();
+    assert!(
+        crate::ops::check_restored_acl_row(vta_keyspaces::ACL, b"acl:did:key:z6MkHolder", &value)
+            .is_ok()
+    );
+}
+
 /// Plain → hardened: the restore lands under the storage key the *restored*
 /// seed yields, and the JWT key goes where a hardened VTA looks for it.
 #[tokio::test]
@@ -371,11 +522,13 @@ async fn a_restore_into_a_hardened_vta_is_sealed_under_the_restored_seed() {
     let (after, config, applied) =
         restore_into(&target, BackupEnvironment::Hardened, payload, None, false).await;
 
-    assert_eq!(
-        after.storage_key,
-        storage_key_for(BackupEnvironment::Hardened, &SOURCE_SEED),
-        "the next boot derives its storage key from the restored seed"
-    );
+    after
+        .store
+        .seal(
+            storage_key_for(BackupEnvironment::Hardened, &SOURCE_SEED).unwrap(),
+            &[vta_keyspaces::BOOTSTRAP],
+        )
+        .expect("the next boot derives its storage key from the restored seed");
     let keys = after.keyspace(vta_keyspaces::KEYS).unwrap();
     assert_eq!(
         get(&keys, restore::HARDENED_JWT_KEY).await,
@@ -415,6 +568,44 @@ async fn a_restore_into_a_hardened_vta_is_sealed_under_the_restored_seed() {
     );
 }
 
+/// Hidden → hidden across a storage-key change: a backup of a store with
+/// hidden keys carries logical keys, and the restore writes them hidden under
+/// the key the restored seed yields — tokens and values under one key, so the
+/// next boot reads them (post-quantum-vta design note, §5.1.1).
+#[tokio::test]
+async fn a_hidden_store_round_trips_into_a_hidden_store_under_a_new_key() {
+    let source = open_test_store().await;
+    let source_key = storage_key_for(BackupEnvironment::Hardened, &SOURCE_SEED).unwrap();
+    vta_support::store_format::migrate(&source.store, source_key)
+        .await
+        .unwrap();
+    let mut config = test_app_config(source.data_dir.clone());
+    config.vta_did = Some("did:example:restored".into());
+    config.auth.jwt_signing_key = Some(BASE64.encode([0x33u8; 32]));
+    let src = target_for(&source, BackupEnvironment::Hardened, &SOURCE_SEED);
+    let src_acl = src.keyspace(vta_keyspaces::ACL).unwrap();
+    assert!(src_acl.hides_keys());
+    put(&src_acl, "acl:did:example:admin", b"{}").await;
+    let payload = export_from(&source, BackupEnvironment::Hardened, &config).await;
+
+    let target = open_test_store().await;
+    let target_key = storage_key_for(BackupEnvironment::Hardened, &TARGET_SEED).unwrap();
+    vta_support::store_format::migrate(&target.store, target_key)
+        .await
+        .unwrap();
+    let (after, _config, _) =
+        restore_into(&target, BackupEnvironment::Hardened, payload, None, false).await;
+
+    let acl = after.keyspace(vta_keyspaces::ACL).unwrap();
+    assert!(acl.hides_keys());
+    assert!(get(&acl, "acl:did:example:admin").await.is_some());
+    assert_eq!(
+        acl.prefix_keys("acl:").await.unwrap(),
+        vec![b"acl:did:example:admin".to_vec()],
+        "a scan returns logical keys"
+    );
+}
+
 /// Anything → enclave: the identity is written where an enclave's boot reads
 /// it (the store, not the parent-delivered config), the Mode-B carve-out is
 /// closed, and the manifest re-baseline carries the anchor reservation.
@@ -423,12 +614,21 @@ async fn a_restore_into_an_enclave_writes_what_its_boot_reads() {
     let source = open_test_store().await;
     let mut config = test_app_config(source.data_dir.clone());
     config.vta_did = Some("did:webvh:scid:example.com".into());
+    let source_webvh = target_for(&source, BackupEnvironment::Hardened, &SOURCE_SEED)
+        .keyspace(vta_keyspaces::WEBVH)
+        .unwrap();
     put(
-        &target_for(&source, BackupEnvironment::Hardened, &SOURCE_SEED)
-            .keyspace(vta_keyspaces::WEBVH)
-            .unwrap(),
+        &source_webvh,
         "log:did:webvh:scid:example.com",
         b"{\"versionId\":\"1-abc\"}",
+    )
+    .await;
+    // A key-role identity (minted at level 2, or raised): the marker that
+    // makes boot read the document strictly (`webvh_store::mark_own_raised`).
+    put(
+        &source_webvh,
+        "own_raised:did:webvh:scid:example.com",
+        b"plan-1",
     )
     .await;
     let payload = export_from(&source, BackupEnvironment::Hardened, &config).await;
@@ -452,6 +652,18 @@ async fn a_restore_into_an_enclave_writes_what_its_boot_reads() {
             .as_deref(),
         Some(&b"{\"versionId\":\"1-abc\"}"[..]),
         "the parent-side proxy serves the log from the bootstrap copy"
+    );
+    assert_eq!(
+        get(
+            &after.keyspace(vta_keyspaces::WEBVH).unwrap(),
+            "own_raised:did:webvh:scid:example.com"
+        )
+        .await
+        .as_deref(),
+        Some(&b"plan-1"[..]),
+        "a key-role identity's raise marker comes with its two rows: without it the \
+         restored enclave would read its own document leniently and could sign with \
+         level-1 keys a raise retired"
     );
     assert!(
         get(&keys, restore::TEE_CARVEOUT_CLOSED_KEY).await.is_some(),
@@ -533,6 +745,7 @@ async fn an_uncommitted_restore_is_discarded_and_changes_nothing() {
             committer: &FailingCommitter,
             auth: &super_admin_claims(),
             replace_identity: false,
+            move_identity: false,
         },
     )
     .await
@@ -563,7 +776,7 @@ async fn applying_a_restore_twice_is_the_same_as_once() {
         &target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED)
             .keyspace(vta_keyspaces::VAULT)
             .unwrap(),
-        "entry:1",
+        "vault:1",
         b"secret",
     )
     .await;
@@ -583,6 +796,7 @@ async fn applying_a_restore_twice_is_the_same_as_once() {
             },
             auth: &super_admin_claims(),
             replace_identity: false,
+            move_identity: false,
         },
     )
     .await
@@ -603,7 +817,7 @@ async fn applying_a_restore_twice_is_the_same_as_once() {
     second.finish(&after).await.unwrap();
 
     assert_eq!(
-        get(&after.keyspace(vta_keyspaces::VAULT).unwrap(), "entry:1").await,
+        get(&after.keyspace(vta_keyspaces::VAULT).unwrap(), "vault:1").await,
         Some(b"secret".to_vec())
     );
     assert!(matches!(
@@ -634,6 +848,7 @@ async fn a_restore_is_applied_only_by_the_deployment_it_was_staged_for() {
             },
             auth: &super_admin_claims(),
             replace_identity: false,
+            move_identity: false,
         },
     )
     .await
@@ -720,6 +935,7 @@ async fn internal_keys_survive_only_a_restore_onto_their_own_vta() {
             },
             auth: &super_admin_claims(),
             replace_identity: false,
+            move_identity: false,
         },
     )
     .await
@@ -814,7 +1030,7 @@ async fn a_v1_backup_restores_with_its_fidelity() {
 #[tokio::test]
 async fn replacing_an_identity_detaches_hosted_dids() {
     let source = open_test_store().await;
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let record = vta_sdk::webvh::WebvhDidRecord {
         did: "did:webvh:scid:host.example".into(),
         server_id: "prod".into(),
@@ -854,6 +1070,7 @@ async fn replacing_an_identity_detaches_hosted_dids() {
             },
             auth: &super_admin_claims(),
             replace_identity: false,
+            move_identity: false,
         },
     )
     .await
@@ -883,6 +1100,60 @@ async fn replacing_an_identity_detaches_hosted_dids() {
         .unwrap();
     assert_eq!(restored.server_id, "serverless");
     assert!(restored.mnemonic.is_empty());
+}
+
+/// A **move** keeps hosted-DID registrations: the source is retired and this
+/// VTA holds the same keys, so it is the same owner of the same slots. The
+/// provenance says it was a move.
+#[tokio::test]
+async fn a_move_keeps_hosted_dids_attached() {
+    let source = open_test_store().await;
+    let now = affinidi_time::now();
+    let record = vta_sdk::webvh::WebvhDidRecord {
+        did: "did:webvh:scid:host.example".into(),
+        server_id: "prod".into(),
+        mnemonic: "agents/my-vta".into(),
+        scid: "scid".into(),
+        context_id: "ctx".into(),
+        portable: true,
+        log_entry_count: 1,
+        pre_rotation_count: 0,
+        next_fragment_id: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED)
+        .keyspace(vta_keyspaces::WEBVH)
+        .unwrap()
+        .insert(format!("did:{}", record.did), &record)
+        .await
+        .unwrap();
+    let mut config = test_app_config(source.data_dir.clone());
+    config.vta_did = Some("did:example:embedded".into());
+    let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
+
+    let target = open_test_store().await;
+    let (after, config, applied) = restore_into_as(
+        &target,
+        BackupEnvironment::Plain,
+        payload,
+        Some("did:example:fresh"),
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(config.vta_did.as_deref(), Some("did:example:embedded"));
+    assert!(applied.provenance.moved);
+    assert!(applied.provenance.hosted_dids_detached.is_empty());
+    let restored: vta_sdk::webvh::WebvhDidRecord = after
+        .keyspace(vta_keyspaces::WEBVH)
+        .unwrap()
+        .get("did:did:webvh:scid:host.example")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.server_id, "prod");
+    assert_eq!(restored.mnemonic, "agents/my-vta");
 }
 
 /// A did:webs slot is detached too when a restore replaces a different

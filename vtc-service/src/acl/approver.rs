@@ -39,16 +39,22 @@
 //! The enrolment ceremonies that write bindings live beside these and are
 //! [`crate::step_up_approver`]'s.
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use tokio::sync::{Mutex, MutexGuard};
 use tracing::warn;
 use trust_tasks_rs::TrustTask;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
-use vti_specs::auth::step_up::approver::attest::v0_1 as attest;
+use vti_specs::auth::step_up::approver::attest::v0_2 as attest;
+// attest/0.1 is superseded by 0.2 (a 4,096-character `audience` and
+// `subject`, trust-tasks-tf #1552) and still accepted: a statement is read at
+// the version it names, under that version's own bounds.
+#[allow(deprecated)]
+use vti_specs::auth::step_up::approver::attest::v0_1 as attest_v1;
 
 use crate::server::AppState;
 
@@ -56,8 +62,31 @@ use crate::server::AppState;
 /// console keys).
 pub const MAX_PER_SUBJECT: usize = 5;
 
-/// `auth/step-up/approver/attest/0.1`.
+/// `auth/step-up/approver/attest/0.2`.
 pub const ATTEST_TYPE: &str = <attest::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `auth/step-up/approver/attest/0.1`, still accepted beside 0.2.
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still accepted.
+pub const ATTEST_V0_1_TYPE: &str = <attest_v1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// A statement's payload read at the version its document names, each against
+/// its own schema, as the 0.2 type: 0.2 extends 0.1 and only widens it, so a
+/// 0.1 payload is a 0.2 one.
+fn attest_payload(type_uri: &str, payload: &Value) -> Result<attest::Payload, &'static str> {
+    use trust_tasks_rs::validate::ValidatedPayload as _;
+    if type_uri == ATTEST_TYPE {
+        attest::Payload::validate_value(payload).map_err(|_| "payload schema")?;
+        return serde_json::from_value(payload.clone()).map_err(|_| "payload shape");
+    }
+    #[allow(deprecated)] // 0.1 is read under its own bounds, then as 0.2.
+    {
+        attest_v1::Payload::validate_value(payload).map_err(|_| "payload schema")?;
+        let v1: attest_v1::Payload =
+            serde_json::from_value(payload.clone()).map_err(|_| "payload shape")?;
+        let as_v2 = serde_json::to_value(&v1).map_err(|_| "payload shape")?;
+        serde_json::from_value(as_v2).map_err(|_| "payload shape")
+    }
+}
 
 /// Every write of the approver records — a binding, a revocation, an invite's
 /// claim-code count, the spending of a statement id — is serialised here, so
@@ -108,17 +137,20 @@ pub struct ApproverRecord {
     pub subject: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    pub enrolled_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub enrolled_at: SystemTime,
     pub enrolled_via: EnrolledVia,
     /// What the anchor was — the inviting administrator, the install token's
     /// `jti`, `host`, or the step-up evidence a self-service enrolment rested
     /// on. Kept with the binding for incident review; never on the wire.
     pub anchor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_used_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub last_used_at: Option<SystemTime>,
     /// Set on revocation; the row stays as a tombstone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub revoked_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_by: Option<String>,
 }
@@ -133,14 +165,14 @@ impl ApproverRecord {
         let mut v = json!({
             "approverDid": self.approver_did,
             "subject": self.subject,
-            "enrolledAt": self.enrolled_at,
+            "enrolledAt": crate::clock::rfc3339(self.enrolled_at),
             "enrolledVia": self.enrolled_via.as_str(),
         });
         if let Some(label) = &self.label {
             v["label"] = json!(label);
         }
         if let Some(at) = self.last_used_at {
-            v["lastUsedAt"] = json!(at);
+            v["lastUsedAt"] = json!(crate::clock::rfc3339(at));
         }
         v
     }
@@ -399,7 +431,7 @@ pub(crate) async fn tombstone(
         return Ok(None);
     }
     let before = r.clone();
-    r.revoked_at = Some(Utc::now());
+    r.revoked_at = Some(SystemTime::now());
     r.revoked_by = Some(by.to_string());
     ks.insert(approver_key(approver_did), &r).await?;
     let mut dids: Vec<String> = ks.get(subject_key(subject)).await?.unwrap_or_default();
@@ -414,7 +446,7 @@ pub async fn record_use(ks: &KeyspaceHandle, approver_did: &str) -> Result<(), A
     if let Some(mut r) = get(ks, approver_did).await?
         && r.is_live()
     {
-        r.last_used_at = Some(Utc::now());
+        r.last_used_at = Some(SystemTime::now());
         ks.insert(approver_key(approver_did), &r).await?;
     }
     Ok(())
@@ -444,8 +476,8 @@ pub struct ExpectedStatement<'a> {
     pub challenge: &'a str,
     pub bound_to: &'a str,
     /// The pending record's lifetime; `issuedAt` must fall inside it.
-    pub not_before: DateTime<Utc>,
-    pub not_after: DateTime<Utc>,
+    pub not_before: SystemTime,
+    pub not_after: SystemTime,
     pub approver: ExpectedApprover<'a>,
 }
 
@@ -478,7 +510,7 @@ pub struct VerifiedApproverStatement {
     subject: String,
     purpose: attest::PayloadPurpose,
     statement_id: String,
-    issued_at: DateTime<Utc>,
+    issued_at: SystemTime,
 }
 
 impl VerifiedApproverStatement {
@@ -496,7 +528,7 @@ impl VerifiedApproverStatement {
     pub fn statement_id(&self) -> &str {
         &self.statement_id
     }
-    pub fn issued_at(&self) -> DateTime<Utc> {
+    pub fn issued_at(&self) -> SystemTime {
         self.issued_at
     }
 }
@@ -530,7 +562,6 @@ pub async fn verify_statement(
     statement: &Value,
     expected: &ExpectedStatement<'_>,
 ) -> Result<VerifiedApproverStatement, StatementError> {
-    use trust_tasks_rs::validate::ValidatedPayload as _;
     let invalid = |why: &'static str| {
         warn!(subject = %expected.subject, why, "step-up approver statement refused");
         StatementError::Invalid(why)
@@ -541,8 +572,9 @@ pub async fn verify_statement(
     }
     let doc: TrustTask<Value> =
         serde_json::from_value(statement.clone()).map_err(|_| invalid("not a Trust Task"))?;
-    if doc.type_uri.to_string() != ATTEST_TYPE {
-        return Err(invalid("not an attest/0.1 document"));
+    let type_uri = doc.type_uri.to_string();
+    if type_uri != ATTEST_TYPE && type_uri != ATTEST_V0_1_TYPE {
+        return Err(invalid("not an attest/0.1 or 0.2 document"));
     }
     let Some(issuer) = doc.issuer.clone() else {
         return Err(invalid("no issuer"));
@@ -576,7 +608,7 @@ pub async fn verify_statement(
         state.config.read().await.vtc_did.clone().ok_or_else(|| {
             AppError::Config("this VTC has no DID; it cannot be an audience".into())
         })?;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let freshness = vti_common::trust_task::acceptance::VTI_ACCEPTANCE_WINDOW
         .freshness_policy()
         .requiring_issued_at();
@@ -586,9 +618,7 @@ pub async fn verify_statement(
     if doc.validate_basic(now, &vtc_did).is_err() || doc.recipient.as_deref() != Some(&vtc_did) {
         return Err(invalid("recipient is not this VTC"));
     }
-    attest::Payload::validate_value(&doc.payload).map_err(|_| invalid("payload schema"))?;
-    let payload: attest::Payload =
-        serde_json::from_value(doc.payload.clone()).map_err(|_| invalid("payload shape"))?;
+    let payload = attest_payload(&type_uri, &doc.payload).map_err(invalid)?;
     if payload.audience.as_str() != vtc_did {
         return Err(invalid("audience is not this VTC"));
     }
@@ -604,8 +634,12 @@ pub async fn verify_statement(
     if payload.bound_to.as_str() != expected.bound_to {
         return Err(invalid("boundTo differs from the pending record"));
     }
-    let issued_at = doc.issued_at.ok_or_else(|| invalid("no issuedAt"))?;
-    let skew = Duration::seconds(60);
+    let issued_at = doc
+        .issued_at
+        .as_ref()
+        .map(|t| t.system_time())
+        .ok_or_else(|| invalid("no issuedAt"))?;
+    let skew = clock::seconds(60);
     if issued_at < expected.not_before - skew || issued_at > expected.not_after + skew {
         return Err(invalid("issued outside the pending record's lifetime"));
     }
@@ -645,7 +679,7 @@ pub async fn verify_statement(
         // while it already holds the binding lock.
         let _guard = SPENT_LOCK.lock().await;
         if let Some(until) = ks.get::<i64>(key.clone()).await?
-            && until > now.timestamp()
+            && until > clock::unix_secs(now)
         {
             return Err(invalid("statement id already spent"));
         }
@@ -653,10 +687,10 @@ pub async fn verify_statement(
         // stated `expiresAt` is honoured up to thirty days (VTI-OPS-028), and
         // a statement still acceptable after its id is forgotten is spent
         // twice. `requiring_issued_at` means there is always an end.
-        let until = vti_trust_task_server::retain_until(&freshness, &doc, now)
-            .ok_or_else(|| invalid("no acceptance end"))?
+        let until = (vti_trust_task_server::retain_until(&freshness, &doc, now)
+            .ok_or_else(|| invalid("no acceptance end"))?)
             + skew;
-        ks.insert(key, &until.timestamp()).await?;
+        ks.insert(key, &clock::unix_secs(until)).await?;
     }
 
     Ok(VerifiedApproverStatement {
@@ -684,7 +718,7 @@ pub async fn bind_for_test(
             approver_did: approver_did.to_string(),
             subject: subject.to_string(),
             label: Some("test".into()),
-            enrolled_at: Utc::now(),
+            enrolled_at: SystemTime::now(),
             enrolled_via: EnrolledVia::Invite,
             anchor: "test".into(),
             last_used_at: None,
@@ -700,13 +734,11 @@ pub async fn bind_for_test(
 
 /// Remove spent statement ids whose window has ended. A storage bound: a
 /// statement older than its window is refused by its acceptance window anyway.
-pub(crate) async fn sweep_spent(
-    ks: &KeyspaceHandle,
-    now: DateTime<Utc>,
-) -> Result<usize, AppError> {
+pub(crate) async fn sweep_spent(ks: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
     let mut removed = 0;
     for (key, value) in ks.prefix_iter_raw(b"spent:".to_vec()).await? {
-        let lapsed = serde_json::from_slice::<i64>(&value).map_or(true, |t| t <= now.timestamp());
+        let lapsed =
+            serde_json::from_slice::<i64>(&value).map_or(true, |t| t <= clock::unix_secs(now));
         if lapsed {
             ks.remove(key).await?;
             removed += 1;
@@ -803,7 +835,7 @@ mod tests {
             approver_did: "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH".into(),
             subject: "did:key:z6MkSubject".into(),
             label: Some("laptop".into()),
-            enrolled_at: Utc::now(),
+            enrolled_at: SystemTime::now(),
             enrolled_via: EnrolledVia::SelfService,
             anchor: "webauthn:c0ffee".into(),
             last_used_at: None,

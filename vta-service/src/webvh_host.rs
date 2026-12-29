@@ -41,6 +41,12 @@ const DID_LIST_PAGE: u64 = 1000;
 /// answers a full page forever, is refused rather than followed.
 const DID_LIST_MAX_PAGES: u64 = 100;
 
+/// The most of a served log [`WebvhHostClient::served_log`] reads.
+pub const SERVED_LOG_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long [`WebvhHostClient::served_log`] waits for the log.
+const SERVED_LOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// A reserved or registered slot: where the log goes, and its identifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestUriResponse {
@@ -138,7 +144,7 @@ fn same_account<T: Serialize>(account: &T) -> Result<HostingAccount, AppError> {
 /// 502: the host refused for a reason this VTA cannot interpret, which is not
 /// a reason the caller can fix by changing its request.
 pub(crate) fn host_refusal(code: &str, message: &str) -> AppError {
-    let detail = format!("the DID hosting service refused the request: {message} [{code}]");
+    let detail = format!("{HOST_REFUSED} {message} [{code}]");
     match code.rsplit(':').next().unwrap_or_default() {
         "notFound" => AppError::NotFound(detail),
         "notOwner" | "forbidden" | "permissionDenied" | "stepUpRequired" | "unauthorized" => {
@@ -172,6 +178,52 @@ pub(crate) fn host_refusal(code: &str, message: &str) -> AppError {
         | "validationError" => AppError::Validation(detail),
         _ => bad_gateway_error(detail),
     }
+}
+
+/// Whether `e` is the host refusing the request's proof — answered, and
+/// refused the key that signed it — as opposed to failing to answer (a
+/// transport failure, a timeout) or refusing for anything else. Read off the
+/// code [`host_refusal`] tags its detail with. The hosting service verifies a
+/// request's proof against the issuer's document as it serves it
+/// (`did-hosting-common`'s `TransportBoundVerifier`, whose key and proof
+/// failures are `proofInvalid`), so for this VTA's own DID such a refusal
+/// means the served document no longer lists the key (#3284 fourth review,
+/// S5). `permissionDenied` is standing, not the key, and is not one; nor is
+/// a bare `unauthorized`, which the host answers only to bearer or session
+/// auth, never to a Trust Task proof (fifth review).
+pub(crate) fn refused_the_proof(e: &AppError) -> bool {
+    let text = e.to_string();
+    if !text.contains(HOST_REFUSED) {
+        return false;
+    }
+    let Some(code) = text
+        .trim_end()
+        .strip_suffix(']')
+        .and_then(|t| t.rsplit_once('['))
+        .map(|(_, code)| code)
+    else {
+        return false;
+    };
+    matches!(
+        code.rsplit(':').next().unwrap_or_default(),
+        "proofInvalid" | "proofRequired"
+    )
+}
+
+/// The prefix of every [`host_refusal`] detail.
+const HOST_REFUSED: &str = "the DID hosting service refused the request:";
+
+/// Whether `reply` is the host's `unsupportedType` refusal: it does not serve
+/// the version asked, and ran nothing.
+fn refused_as_unsupported(reply: &Value) -> bool {
+    reply
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.starts_with(TRUST_TASK_ERROR_PREFIX))
+        && reply
+            .pointer("/payload/code")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c == "unsupportedType")
 }
 
 /// Build a generated request payload from JSON, refusing what its schema
@@ -228,7 +280,7 @@ fn build_request_document(type_uri: &str, issuer: &str, recipient: &str, payload
         "type": type_uri,
         "issuer": issuer,
         "recipient": recipient,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     })
 }
@@ -392,6 +444,21 @@ impl<'a> WebvhHostClient<'a> {
     where
         P: RequestPayload + Serialize,
     {
+        let (reply, request_id) = self.send_via(request, reach).await?;
+        read_reply(
+            &reply,
+            &request_id,
+            (reach != Reach::Anonymous).then_some(self.issuer.as_str()),
+            <P::Response as trust_tasks_rs::Payload>::TYPE_URI,
+        )
+    }
+
+    /// Send one task and return the host's reply document unread, with the
+    /// request's `id` it must answer on.
+    async fn send_via<P>(&self, request: &P, reach: Reach) -> Result<(Value, String), AppError>
+    where
+        P: RequestPayload + Serialize,
+    {
         let payload = serde_json::to_value(request)
             .map_err(|e| AppError::Internal(format!("serialise {}: {e}", P::TYPE_URI)))?;
         let mut doc = build_request_document(P::TYPE_URI, &self.issuer, &self.server_did, payload);
@@ -400,7 +467,11 @@ impl<'a> WebvhHostClient<'a> {
             if let Some(map) = doc.as_object_mut() {
                 map.remove("issuer");
             }
-        } else if !self.bridge.sign_outbound_request(&mut doc).await {
+        } else if !self
+            .bridge
+            .sign_request_to_recipient(self.resolver, &mut doc)
+            .await
+        {
             return Err(AppError::Internal(
                 "could not sign the DID-management task with this VTA's operational key".into(),
             ));
@@ -423,13 +494,7 @@ impl<'a> WebvhHostClient<'a> {
                 crate::operations::outbound::ReplyTrust::SignedByRecipient,
             )
             .await?;
-
-        read_reply(
-            &reply,
-            &request_id,
-            (reach != Reach::Anonymous).then_some(self.issuer.as_str()),
-            <P::Response as trust_tasks_rs::Payload>::TYPE_URI,
-        )
+        Ok((reply, request_id))
     }
 
     /// Reserve a path (`did/check-name/0.1` with `reserve: true`).
@@ -514,6 +579,104 @@ impl<'a> WebvhHostClient<'a> {
         self.register_did_atomic(mnemonic, log_content, false, domain)
             .await
             .map(|_| ())
+    }
+
+    /// The version the host currently serves for a slot: `did/info/0.1`'s
+    /// `logSummary.latestVersionId`, which the host reads from the log it
+    /// stores, so no resolver cache stands between it and the answer. `None`
+    /// when the host holds no log for the slot.
+    pub async fn latest_version_id(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        let mut body = serde_json::json!({ "mnemonic": mnemonic });
+        if let Some(d) = domain {
+            body["domain"] = d.into();
+        }
+        let request: dm::did::info::v0_1::Payload = payload("did/info", body)?;
+        let response = self.call(&request).await?;
+        Ok(response
+            .log_summary
+            .and_then(|summary| summary.latest_version_id))
+    }
+
+    /// The log the host serves publicly for a slot: fetched from the `didUrl`
+    /// its `did/info/0.1` record names, where resolvers fetch it, rather than
+    /// taken from the host's bare word for its head
+    /// ([`Self::latest_version_id`]). `None` when the record names no URL or
+    /// nothing is served there.
+    ///
+    /// The URL comes from the host, so it is fetched as an
+    /// attacker-influenceable one: checked with
+    /// [`vta_sdk::http::guard_peer_endpoint`] (https, or plain http to an exact
+    /// loopback host only with the private-endpoint opt-in, as for the host's
+    /// own Trust Task endpoint) and fetched through the hardened
+    /// foreign-fetch client under the process's endpoint policy (no
+    /// redirects, no proxy, finite timeouts), and read only up to
+    /// [`SERVED_LOG_MAX_BYTES`].
+    pub async fn served_log(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        let mut body = serde_json::json!({ "mnemonic": mnemonic });
+        if let Some(d) = domain {
+            body["domain"] = d.into();
+        }
+        let request: dm::did::info::v0_1::Payload = payload("did/info", body)?;
+        let response = self.call(&request).await?;
+        let Some(url) = response.record.did_url else {
+            return Ok(None);
+        };
+        fetch_public_log(&url).await
+    }
+
+    /// Both reads of a slot from one `did/info/0.1` answer: the head the host
+    /// names, if it names one, and what its public log URL serves
+    /// ([`SlotReading`]). `logSummary` and its `latestVersionId` are optional,
+    /// and a host may leave them out while it serves the log (the Affinidi
+    /// host does when its stored log's last line does not parse), so a missing
+    /// head is never read as nothing published: only the public URL answering
+    /// not-found is (#3387 review, M1).
+    ///
+    /// `did` is the slot's did:webvh log DID: its own resolution URL, derived
+    /// by the method's rule ([`did_log_url`]), is read too, so absence is never
+    /// the host's word alone (#3388 review, L1). It is fetched once when the
+    /// host's record names the same URL.
+    pub async fn slot_reading(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+        did: &str,
+    ) -> Result<SlotReading, AppError> {
+        let mut body = serde_json::json!({ "mnemonic": mnemonic });
+        if let Some(d) = domain {
+            body["domain"] = d.into();
+        }
+        let request: dm::did::info::v0_1::Payload = payload("did/info", body)?;
+        let response = self.call(&request).await?;
+        let head = response
+            .log_summary
+            .and_then(|summary| summary.latest_version_id);
+        let host_url = response.record.did_url;
+        let served = match &host_url {
+            None => ServedLog::NoUrl,
+            Some(url) => served_at(url).await?,
+        };
+        let resolved = match did_log_url(did) {
+            Err(e) => {
+                tracing::warn!(did, error = %e, "a slot's DID names no resolution URL");
+                ServedLog::NoUrl
+            }
+            Ok(url) if host_url.as_deref() == Some(url.as_str()) => served.clone(),
+            Ok(url) => served_at(&url).await?,
+        };
+        Ok(SlotReading {
+            head,
+            served,
+            resolved,
+        })
     }
 
     /// Delete a slot (`did/delete/0.1`).
@@ -621,7 +784,14 @@ impl<'a> WebvhHostClient<'a> {
     }
 
     /// Register this VTA with a host it is a stranger to, publishing its first
-    /// log in the same commit (`account/register/0.1`).
+    /// log in the same commit (`account/register/0.2`, or `0.1` at a host that
+    /// does not serve 0.2).
+    ///
+    /// 0.2 admits a request document of 96 KiB rather than 64 KiB and DIDs of
+    /// 4,096 characters (trust-tasks-tf #1552), so a log whose keys are ML-DSA
+    /// fits. A host that answers 0.2 `unsupportedType` ran nothing, so the
+    /// same payload is asked once at 0.1; one that 0.1 cannot carry is then
+    /// refused locally, as any payload its schema refuses.
     ///
     /// The host verifies the whole log offline, then the request's proof
     /// against the document that log implies, so the issuer must be the slot's
@@ -660,8 +830,26 @@ impl<'a> WebvhHostClient<'a> {
             }
             body["referral"] = referral.into();
         }
-        let request: dm::account::register::v0_1::Payload = payload("account/register", body)?;
-        let response = self.call_via(&request, Reach::HttpsOnly).await?;
+        let current: dm::account::register::v0_2::Payload =
+            payload("account/register", body.clone())?;
+        let (reply, request_id) = self.send_via(&current, Reach::HttpsOnly).await?;
+        let response: dm::account::register::v0_2::Response = if refused_as_unsupported(&reply) {
+            #[allow(deprecated)] // 0.1 is superseded by 0.2; still asked of a host without 0.2
+            let earlier: dm::account::register::v0_1::Payload = payload("account/register", body)?;
+            let (reply, request_id) = self.send_via(&earlier, Reach::HttpsOnly).await?;
+            // 0.1's answer is 0.2's with narrower bounds, so it reads as 0.2's.
+            #[allow(deprecated)]
+            let expected =
+                <dm::account::register::v0_1::Response as trust_tasks_rs::Payload>::TYPE_URI;
+            read_reply(&reply, &request_id, Some(self.issuer.as_str()), expected)?
+        } else {
+            read_reply(
+                &reply,
+                &request_id,
+                Some(self.issuer.as_str()),
+                <dm::account::register::v0_2::Response as trust_tasks_rs::Payload>::TYPE_URI,
+            )?
+        };
         let account = same_account(&response.account)?;
         let did_url = response.record.did_url.ok_or_else(|| {
             bad_gateway_error("the host registered the account but named no didUrl for its DID")
@@ -805,9 +993,147 @@ fn project_check_name(
     })
 }
 
+/// What [`WebvhHostClient::slot_reading`] read of a slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SlotReading {
+    /// The `versionId` the host's `did/info` names as its head; `None` when
+    /// it names none, which says nothing about what it serves.
+    pub head: Option<String>,
+    /// What the public log URL the host's record names serves.
+    pub served: ServedLog,
+    /// What the DID's own resolution URL serves — where resolvers fetch it,
+    /// derived from the DID by the method's rule, not taken from the host
+    /// (#3388 review, L1).
+    pub resolved: ServedLog,
+}
+
+impl SlotReading {
+    /// A reading of `head`, `served` and `resolved`.
+    pub fn new(head: Option<String>, served: ServedLog, resolved: ServedLog) -> Self {
+        Self {
+            head,
+            served,
+            resolved,
+        }
+    }
+}
+
+/// What a slot's public log URL served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServedLog {
+    /// The host's record names no URL to read.
+    NoUrl,
+    /// The URL answered not-found (404).
+    NotFound,
+    /// The URL served this log.
+    Log(String),
+}
+
+/// Where the log of `did` (a did:webvh log DID) is served: the URL a resolver
+/// fetches, by the method's rule (`didwebvh_rs`).
+pub fn did_log_url(did: &str) -> Result<String, String> {
+    didwebvh_rs::url::WebVHURL::parse_did_url(did)
+        .and_then(|u| u.get_http_url(None))
+        .map(|u| u.to_string())
+        .map_err(|e| format!("{did} names no log URL: {e}"))
+}
+
+/// What `url` serves, as a [`ServedLog`].
+async fn served_at(url: &str) -> Result<ServedLog, AppError> {
+    Ok(match fetch_public_log(url).await? {
+        None => ServedLog::NotFound,
+        Some(log) => ServedLog::Log(log),
+    })
+}
+
+/// Fetch the log served at `url` (a did:webvh log's `did.jsonl`), as a
+/// resolver does: unsigned, through the hardened foreign-fetch client under
+/// the process's endpoint policy (no redirects, no proxy, finite timeouts),
+/// after [`vta_sdk::http::guard_peer_endpoint`], and read only up to
+/// [`SERVED_LOG_MAX_BYTES`]. `None` when nothing is served there (404).
+pub async fn fetch_public_log(url: &str) -> Result<Option<String>, AppError> {
+    let policy = vta_sdk::http::EndpointPolicy::process_default();
+    vta_sdk::http::guard_peer_endpoint(url, policy).map_err(|e| {
+        bad_gateway_error(format!(
+            "the hosting service names a log URL this VTA will not fetch: {e}"
+        ))
+    })?;
+    // A cache between this VTA and the host must not answer for it: the read
+    // decides what the host serves now (#3342 re-review, L-K).
+    let mut answer = vta_sdk::http::foreign_fetch_client_for(policy)
+        .get(url)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
+        .header(reqwest::header::PRAGMA, "no-cache")
+        .timeout(SERVED_LOG_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| {
+            bad_gateway_error(format!(
+                "the hosting service's log at {url} did not answer: {}",
+                vta_sdk::http::describe_send_failure(&e)
+            ))
+        })?;
+    if answer.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !answer.status().is_success() {
+        return Err(bad_gateway_error(format!(
+            "the hosting service's log at {url} answered {}",
+            answer.status()
+        )));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = answer.chunk().await.map_err(|e| {
+        bad_gateway_error(format!("reading the hosting service's log at {url}: {e}"))
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > SERVED_LOG_MAX_BYTES {
+            return Err(bad_gateway_error(format!(
+                "the hosting service's log at {url} is larger than {SERVED_LOG_MAX_BYTES} \
+                 bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| bad_gateway_error(format!("the hosting service's log at {url} is not UTF-8")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3284 fourth review, S5: only the host refusing the request's proof
+    /// reads as the key refused; a host that did not answer, or refused for
+    /// standing, does not (the VTA keeps its session then).
+    #[test]
+    fn only_a_refused_proof_reads_as_the_key_refused() {
+        assert!(refused_the_proof(&host_refusal(
+            "proofInvalid",
+            "not listed"
+        )));
+        assert!(refused_the_proof(&host_refusal(
+            "did-management/did/info:proofInvalid",
+            "not listed"
+        )));
+        assert!(refused_the_proof(&host_refusal("proofRequired", "none")));
+        assert!(!refused_the_proof(&host_refusal(
+            "permissionDenied",
+            "no standing"
+        )));
+        assert!(!refused_the_proof(&host_refusal(
+            "unauthorized",
+            "no bearer token"
+        )));
+        assert!(!refused_the_proof(&AppError::Internal(
+            "connection refused [proofInvalid]".into()
+        )));
+        assert!(!refused_the_proof(&bad_gateway_error(
+            "timed out waiting for the host"
+        )));
+    }
     use serde_json::json;
     use trust_tasks_rs::Payload as _;
 

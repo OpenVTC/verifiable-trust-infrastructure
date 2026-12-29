@@ -2,7 +2,7 @@
 name = "vta-webvh"
 description = "WebVH hosting infrastructure for the VTA — the local did:webvh DID-record and hosting-server store"
 readme = "README.md"
-version = "0.47.0"
+version = "0.71.0"
 edition.workspace = true
 # Published, because `vta-service` is — and a crate cannot go to crates.io
 # without its whole dependency closure there too. Not published for its own
@@ -20,14 +20,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-vti-common = { path = "../vti-common", version = "0.73" }
-vta-sdk = { path = "../vta-sdk", version = "0.97" }
+vti-common = { path = "../vti-common", version = "0.97" }
+vta-sdk = { path = "../vta-sdk", version = "0.121" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
 vta-keyspaces = { path = "../vta-keyspaces" }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 

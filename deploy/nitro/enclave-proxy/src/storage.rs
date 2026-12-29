@@ -242,13 +242,50 @@ async fn handle_connection(
 }
 
 // ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+/// The longest key the store accepts, mirroring
+/// `vti_common::store::MAX_KEY_LEN`: `lsm-tree` asserts keys are at most
+/// `u16::MAX` bytes.
+const MAX_KEY_LEN: usize = u16::MAX as usize;
+
+/// Refuse a key the store cannot hold: empty, or longer than [`MAX_KEY_LEN`].
+///
+/// `lsm-tree` **asserts** both bounds, so such a key panics inside fjall
+/// rather than returning an error, and a panic there poisons the database:
+/// every later operation fails and the failed write is replayed at startup
+/// (SEC-4254). The enclave already refuses these
+/// (`vti_common::store::check_key`); this side checks again because the
+/// parent must not trust the enclave's framing to keep its own store alive.
+/// Prefixes and scan bounds are not keys and are not checked.
+fn check_key(key: &[u8]) -> Result<(), String> {
+    if key.is_empty() {
+        Err("an empty store key is not accepted".into())
+    } else if key.len() > MAX_KEY_LEN {
+        Err(format!(
+            "a store key longer than {MAX_KEY_LEN} bytes is not accepted"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// [`decode_bytes`] for a field that is a key: refused by [`check_key`].
+fn decode_key(data: &[u8], offset: usize) -> Result<(&[u8], usize), String> {
+    let (key, next) = decode_bytes(data, offset)?;
+    check_key(key)?;
+    Ok((key, next))
+}
+
+// ---------------------------------------------------------------------------
 // Operation handlers
 // ---------------------------------------------------------------------------
 
 async fn handle_get(state: &StorageState, data: &[u8]) -> Vec<u8> {
     let result: Result<_, String> = (|| {
         let (ks_name, offset) = decode_keyspace(data, 0)?;
-        let (key, _) = decode_bytes(data, offset)?;
+        let (key, _) = decode_key(data, offset)?;
         Ok((ks_name.to_string(), key.to_vec()))
     })();
 
@@ -298,7 +335,7 @@ fn after_insert(state: &StorageState, ks_name: &str, key: &[u8], value: &[u8]) {
 async fn handle_insert(state: &StorageState, data: &[u8]) -> Vec<u8> {
     let result: Result<_, String> = (|| {
         let (ks_name, offset) = decode_keyspace(data, 0)?;
-        let (key, offset) = decode_bytes(data, offset)?;
+        let (key, offset) = decode_key(data, offset)?;
         let (value, _) = decode_bytes(data, offset)?;
         Ok((ks_name.to_string(), key.to_vec(), value.to_vec()))
     })();
@@ -325,7 +362,7 @@ async fn handle_insert(state: &StorageState, data: &[u8]) -> Vec<u8> {
 async fn handle_delete(state: &StorageState, data: &[u8]) -> Vec<u8> {
     let result: Result<_, String> = (|| {
         let (ks_name, offset) = decode_keyspace(data, 0)?;
-        let (key, _) = decode_bytes(data, offset)?;
+        let (key, _) = decode_key(data, offset)?;
         Ok((ks_name.to_string(), key.to_vec()))
     })();
 
@@ -585,7 +622,7 @@ where
 async fn handle_take(state: &Arc<StorageState>, data: &[u8]) -> Vec<u8> {
     let parsed: Result<_, String> = (|| {
         let (ks_name, offset) = decode_keyspace(data, 0)?;
-        let (key, _) = decode_bytes(data, offset)?;
+        let (key, _) = decode_key(data, offset)?;
         Ok((ks_name.to_string(), key.to_vec()))
     })();
     let (ks_name, key) = match parsed {
@@ -610,7 +647,7 @@ async fn handle_take(state: &Arc<StorageState>, data: &[u8]) -> Vec<u8> {
 async fn handle_insert_if_absent(state: &Arc<StorageState>, data: &[u8]) -> Vec<u8> {
     let parsed: Result<_, String> = (|| {
         let (ks_name, offset) = decode_keyspace(data, 0)?;
-        let (key, offset) = decode_bytes(data, offset)?;
+        let (key, offset) = decode_key(data, offset)?;
         let (value, _) = decode_bytes(data, offset)?;
         Ok((ks_name.to_string(), key.to_vec(), value.to_vec()))
     })();
@@ -639,8 +676,8 @@ async fn handle_insert_if_absent(state: &Arc<StorageState>, data: &[u8]) -> Vec<
 async fn handle_swap_if_absent(state: &Arc<StorageState>, data: &[u8]) -> Vec<u8> {
     let parsed: Result<_, String> = (|| {
         let (ks_name, offset) = decode_keyspace(data, 0)?;
-        let (old, offset) = decode_bytes(data, offset)?;
-        let (new, offset) = decode_bytes(data, offset)?;
+        let (old, offset) = decode_key(data, offset)?;
+        let (new, offset) = decode_key(data, offset)?;
         let (value, _) = decode_bytes(data, offset)?;
         Ok((
             ks_name.to_string(),
@@ -669,9 +706,9 @@ async fn handle_swap_if_absent(state: &Arc<StorageState>, data: &[u8]) -> Vec<u8
 async fn handle_move_if_equal(state: &Arc<StorageState>, data: &[u8]) -> Vec<u8> {
     let parsed: Result<_, String> = (|| {
         let (ks_name, offset) = decode_keyspace(data, 0)?;
-        let (old, offset) = decode_bytes(data, offset)?;
+        let (old, offset) = decode_key(data, offset)?;
         let (expected, offset) = decode_bytes(data, offset)?;
-        let (new, offset) = decode_bytes(data, offset)?;
+        let (new, offset) = decode_key(data, offset)?;
         let (value, _) = decode_bytes(data, offset)?;
         Ok((
             ks_name.to_string(),
@@ -725,7 +762,7 @@ fn parse_batch(data: &[u8]) -> Result<(String, Vec<BatchCheck>, Vec<BatchWrite>)
     let mut seen = std::collections::HashSet::new();
     while offset < data.len() {
         let (tag, next) = decode_bytes(data, offset)?;
-        let (key, next) = decode_bytes(data, next)?;
+        let (key, next) = decode_key(data, next)?;
         offset = next;
         let [tag] = tag else {
             return Err(format!("batch tag of {} bytes", tag.len()));
@@ -937,6 +974,46 @@ mod tests {
             }
         }
         wins
+    }
+
+    /// SEC-4254: an empty or oversize key is refused as an error on every
+    /// key-taking operation, never handed to fjall (whose assertion would
+    /// poison the database), and the store keeps working afterwards.
+    #[tokio::test]
+    async fn an_empty_or_oversize_key_is_refused_and_the_store_survives() {
+        let state = state();
+        let too_long = vec![b'k'; MAX_KEY_LEN + 1];
+        let longest = vec![b'k'; MAX_KEY_LEN];
+        for bad in [&b""[..], too_long.as_slice()] {
+            for request in [
+                req(OP_GET, &[bad]),
+                req(OP_INSERT, &[bad, b"v"]),
+                req(OP_TAKE, &[bad]),
+                req(OP_INSERT_IF_ABSENT, &[bad, b"v"]),
+                req(OP_SWAP_IF_ABSENT, &[b"a", bad, b"v"]),
+                req(OP_SWAP_IF_ABSENT, &[bad, b"b", b"v"]),
+                req(OP_MOVE_IF_EQUAL, &[bad, b"v", b"b", b"v"]),
+                req(OP_MOVE_IF_EQUAL, &[b"a", b"v", bad, b"v"]),
+                batch(&[(BATCH_PUT, &[bad, b"v"])]),
+                batch(&[(BATCH_ABSENT, &[bad]), (BATCH_PUT, &[b"a", b"v"])]),
+                batch(&[(BATCH_DELETE, &[bad])]),
+            ] {
+                let resp = dispatch(&state, &request).await;
+                assert_eq!(
+                    resp[0], STATUS_ERROR,
+                    "op {:#04x} accepted a bad key",
+                    request[0]
+                );
+            }
+            let mut del = vec![OP_DELETE];
+            encode_keyspace(&mut del, "ks");
+            encode_bytes(&mut del, bad);
+            assert_eq!(handle_delete(&state, &del[1..]).await[0], STATUS_ERROR);
+        }
+        // The bound itself is a usable key, and the store still works.
+        put(&state, &longest, b"v").await;
+        assert_eq!(get(&state, &longest).await.as_deref(), Some(&b"v"[..]));
+        assert_eq!(get(&state, b"a").await, None);
     }
 
     #[test]

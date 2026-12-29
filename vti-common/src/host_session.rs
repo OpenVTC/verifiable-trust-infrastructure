@@ -71,6 +71,7 @@ use affinidi_messaging_core::{
     ConnState, Inbound, InboundKind, MessageTransport, Protocol, RelationshipRequest,
 };
 use affinidi_messaging_sdk::DidCommTransport;
+use affinidi_messaging_sdk::protocols::tsp::RelationshipState;
 use affinidi_secrets_resolver::SecretsResolver as _;
 use affinidi_secrets_resolver::secrets::Secret;
 use affinidi_tdk::common::TDKSharedState;
@@ -203,6 +204,9 @@ struct Live {
     atm: Arc<ATM>,
     profile: Arc<ATMProfile>,
     transport: Arc<DidCommTransport>,
+    /// This session's inbox watch, which the dispatcher hands the mediator's
+    /// resync signal.
+    inbox: InboxWatch,
 }
 
 /// Why a session ended.
@@ -364,8 +368,11 @@ async fn connect(session: &IdentitySession, shared: &Shared) -> Result<Live, Str
 
     // Frames this identity cannot unpack are deleted by the messaging SDK, the
     // one owner of that decision; left alone, one would be redelivered on
-    // every reconnect forever.
-    let mut atm_config = ATMConfig::builder().with_delete_unprocessable(true);
+    // every reconnect forever. The unpack policy accepts `anoncrypt(sign)`
+    // beside the default, as every VTI receiver does (VTI-KEY-152).
+    let mut atm_config = ATMConfig::builder()
+        .with_delete_unprocessable(true)
+        .with_unpack_policy(vta_sdk::didcomm_policy::unpack_policy());
     if let Some(store) = &session.relationships {
         atm_config = atm_config.with_relationship_store(store.clone());
     }
@@ -383,6 +390,7 @@ async fn connect(session: &IdentitySession, shared: &Shared) -> Result<Live, Str
             atm,
             profile,
             transport: Arc::new(transport),
+            inbox: InboxWatch::new(),
         }),
         Err(e) => {
             atm.graceful_shutdown().await;
@@ -448,7 +456,7 @@ async fn serve(
         live.atm.clone(),
         live.profile.clone(),
         Some(live.transport.connection_state()),
-        InboxWatch::new(),
+        live.inbox.clone(),
         governor.clone(),
     ));
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_INBOUND));
@@ -468,12 +476,13 @@ async fn serve(
                 let identity = session.identity.clone();
                 let mediator_did = session.mediator_did.clone();
                 let requester = session.requester.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
+                // The permit is held for the handler, unless it gives it back
+                // before a deliberate wait (`inbound_slot::release`).
+                tokio::spawn(crate::inbound_slot::hold(permit, async move {
                     ticket.ready().await;
                     let _ticket = ticket;
                     handle_frame(frame, &live, &*identity, &mediator_did, requester.as_ref()).await;
-                });
+                }));
             }
             // A dropped sender disables this arm for the iteration; the
             // session's end is the inbound stream's or the watch's to call.
@@ -595,9 +604,23 @@ async fn answer_relationship(
 ) {
     match request {
         RelationshipRequest::Invite => {
-            match live
-                .atm
-                .tsp()
+            let tsp = live.atm.tsp();
+            // Only an invite the transport left awaiting our answer is answered. A fresh
+            // re-invite over a live relationship (the peer lost its half) is moved back to
+            // `InviteReceived` by the transport, so it is answered too; a copy of an invite
+            // already accepted leaves the relationship `Bidirectional`, and accepting it again
+            // is refused by the state machine. Copies arrive in bulk when this identity was
+            // offline while a peer kept re-sending.
+            if let Ok(state) = tsp.relationship_state(&live.profile, sender).await
+                && state != RelationshipState::InviteReceived
+            {
+                debug!(
+                    identity = %identity.name(), %sender, ?state,
+                    "TSP relationship invite already answered — nothing to accept"
+                );
+                return;
+            }
+            match tsp
                 .accept_relationship(&live.profile, sender, thread_digest)
                 .await
             {
@@ -605,6 +628,18 @@ async fn answer_relationship(
                     identity = %identity.name(), %sender,
                     "accepted a TSP relationship request"
                 ),
+                // Two copies of one invite handled at once: the other accepted it first.
+                Err(_)
+                    if matches!(
+                        tsp.relationship_state(&live.profile, sender).await,
+                        Ok(RelationshipState::Bidirectional)
+                    ) =>
+                {
+                    debug!(
+                        identity = %identity.name(), %sender,
+                        "TSP relationship invite accepted concurrently — nothing more to send"
+                    );
+                }
                 Err(e) => warn!(
                     identity = %identity.name(), %sender, error = %e,
                     "could not send a TSP relationship accept; the relationship stays recorded"
@@ -671,9 +706,25 @@ async fn handle_tsp(
 }
 
 /// A DIDComm frame: only a Trust-Task binding envelope is a request. A
-/// problem report, a ping or a pickup status is not answered.
+/// problem report, a ping or a pickup status is not answered — though the
+/// mediator's resync signal, a pickup status, is handed to the inbox watch.
 async fn handle_didcomm(frame: &Inbound, live: &Live, identity: &dyn Responder, sender: &str) {
     let Some((thread, document)) = didcomm_request(&frame.message.payload) else {
+        if let Ok(msg) = serde_json::from_slice::<Message>(&frame.message.payload)
+            && live.inbox.note_mediator_status(
+                &msg.typ,
+                msg.thid.as_deref(),
+                &msg.body,
+                Some(sender),
+                &live.profile,
+            )
+        {
+            debug!(
+                identity = %identity.name(),
+                "the mediator reports messages it could not push; asking for redelivery"
+            );
+            return;
+        }
         debug!(identity = %identity.name(), %sender, "DIDComm message is not a Trust-Task envelope — not answered");
         return;
     };
@@ -690,12 +741,15 @@ async fn handle_didcomm(frame: &Inbound, live: &Live, identity: &dyn Responder, 
     .to(sender.to_string())
     .thid(thread)
     .finalize();
-    let packed = match live
-        .atm
-        .pack_encrypted(&message, sender, Some(identity.did()), Some(identity.did()))
-        .await
+    let packed = match crate::didcomm_pack::pack_authcrypt(
+        &live.atm,
+        &message,
+        sender,
+        identity.did(),
+    )
+    .await
     {
-        Ok((packed, _)) => packed,
+        Ok(packed) => packed,
         Err(e) => {
             warn!(identity = %identity.name(), %sender, error = %e, "could not pack a DIDComm reply");
             return;
@@ -804,9 +858,7 @@ impl Requester {
             .from(from.clone())
             .to(peer.to_string())
             .finalize();
-        let (packed, _) = live
-            .atm
-            .pack_encrypted(&message, peer, Some(&from), Some(&from))
+        let packed = crate::didcomm_pack::pack_authcrypt(&live.atm, &message, peer, &from)
             .await
             .map_err(|e| RequestError::Send(format!("pack: {e}")))?;
         live.transport
@@ -934,8 +986,9 @@ fn needs_network_probe(did: &str) -> bool {
 }
 
 async fn resolves_now(did: &str, resolver_url: Option<&str>) -> bool {
-    let mut builder =
-        DIDCacheConfigBuilder::default().with_host_policy(vta_sdk::resolver::webvh_host_policy());
+    let mut builder = DIDCacheConfigBuilder::default()
+        .with_host_policy(vta_sdk::resolver::webvh_host_policy())
+        .with_max_did_size_in_bytes(vta_sdk::resolver::MAX_RESOLVABLE_DID_BYTES);
     if let Some(url) = resolver_url {
         builder = builder.with_network_mode(url);
     }

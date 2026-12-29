@@ -1,11 +1,12 @@
+use crate::clock;
 use axum::Json;
 use axum::extract::State;
 use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::{SystemTime, UNIX_EPOCH};
 use trust_tasks_rs::TrustTask;
 use uuid::Uuid;
 use vti_common::auth::extractor::ADMIN_REFRESH_COOKIE;
@@ -325,9 +326,10 @@ async fn authenticate_and_mint(
     .await
 }
 
-/// The canonical `auth/authenticate/0.3` Type URI, shared by all three request
-/// shapes — the DIDComm envelope's `msg.typ`, the SIOP envelope's `type`, and
-/// the REST Trust Task's `type`. 0.1 and 0.2 are no longer served.
+/// The `auth/authenticate/0.3` Type URI, shared by all three request shapes —
+/// the DIDComm envelope's `msg.typ`, the SIOP envelope's `type`, and the REST
+/// Trust Task's `type`, which may also be 0.4. 0.1 and 0.2 are no longer
+/// served.
 const AUTHENTICATE_TASK_URI: &str = crate::trust_tasks::auth_tasks::AUTHENTICATE_V0_3_TYPE;
 
 /// Try to authenticate from a DI-signed `auth/authenticate/0.3` Trust Task —
@@ -360,13 +362,14 @@ async fn authenticate_trust_task(
     state: &AppState,
     body: &str,
 ) -> Result<Option<AuthenticateResponse>, AppError> {
-    use vti_specs::auth::authenticate::v0_3 as authenticate;
-
     let doc: TrustTask<serde_json::Value> = match serde_json::from_str(body) {
         Ok(doc) => doc,
         Err(_) => return Ok(None), // not a Trust Task document
     };
-    if doc.type_uri.to_string() != AUTHENTICATE_TASK_URI || doc.proof.is_none() {
+    let type_uri = doc.type_uri.to_string();
+    let is_authenticate = type_uri == AUTHENTICATE_TASK_URI
+        || type_uri == crate::trust_tasks::auth_tasks::AUTHENTICATE_V0_4_TYPE;
+    if !is_authenticate || doc.proof.is_none() {
         return Ok(None);
     }
 
@@ -381,12 +384,14 @@ async fn authenticate_trust_task(
         vti_common::auth::verify_trust_task_proof_value(&received, &state.trust_task_vm_resolver())
             .await
             .map_err(|e| AppError::Authentication(e.to_string()))?;
-    let payload: authenticate::Payload = serde_json::from_value(doc.payload.clone())
-        .map_err(|e| AppError::Authentication(format!("invalid authenticate payload: {e}")))?;
+    // Each version under its own bounds (0.4 admits a 4,096-character
+    // `principal`, 0.3 one of 2,048).
+    let payload = crate::trust_tasks::auth_tasks::AuthenticateRequest::read(&doc)
+        .map_err(|_| AppError::Authentication("invalid authenticate payload".into()))?;
     // A proxied login (`principal` unequal to the signer) is refused: this
     // service verifies no delegation evidence (see `trust_tasks::auth_tasks`).
     if let Some(principal) = payload.principal.as_ref()
-        && principal.as_str() != signer_did
+        && *principal != signer_did
     {
         return Err(AppError::Authentication(format!(
             "{}: this service does not verify delegation evidence; authenticate with the \
@@ -407,8 +412,8 @@ async fn authenticate_trust_task(
     let resp = vti_common::auth::handlers::handle_authenticate(
         &backend,
         vti_common::auth::AuthenticateInput {
-            session_id: payload.session_id.to_string(),
-            challenge: payload.challenge.to_string(),
+            session_id: payload.session_id,
+            challenge: payload.challenge,
             // Proven by the DI proof, not claimed by a header.
             signer_did,
             // No DIDComm `created_time`; the single-use, TTL'd challenge bound
@@ -491,7 +496,9 @@ pub struct AdminSessionResponse {
     pub session_id: String,
     /// The token's own expiry — the same instant the cookies' `Max-Age` is
     /// derived from, so the two cannot disagree. RFC 3339 on the wire.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub expires_at: SystemTime,
 }
 
 /// `vtc/auth/admin_session:invalidToken` — the mirrored access token did not
@@ -597,10 +604,10 @@ pub struct PasskeyLoginStartResponse {
     pub auth_id: String,
     #[schema(value_type = Object)]
     /// The value for `navigator.credentials.get({ publicKey: … })` — the
-    /// inner options, not webauthn-rs's `{publicKey: …}` wrapper. See
+    /// inner options, not the relying party's `{publicKey: …}` wrapper. See
     /// `admin::passkeys::RegisterStartResponse::options` for why the wrapper
     /// went.
-    pub options: webauthn_rs_proto::PublicKeyCredentialRequestOptions,
+    pub options: vti_passkey::webauthn::PublicKeyCredentialRequestOptions,
 }
 
 /// Request body for `passkey-login/start`, per
@@ -654,7 +661,7 @@ pub async fn passkey_login_start(
     State(state): State<AppState>,
     body: Option<Json<PasskeyLoginStartRequest>>,
 ) -> Result<Json<PasskeyLoginStartResponse>, AppError> {
-    use vti_common::auth::passkey::store::{
+    use vti_passkey::store::{
         StepUpBinding, get_all_passkeys, store_auth_state, store_auth_step_up,
     };
 
@@ -759,7 +766,7 @@ pub async fn passkey_login_start(
 pub struct PasskeyLoginFinishRequest {
     pub auth_id: String,
     #[schema(value_type = Object)]
-    pub credential: webauthn_rs::prelude::PublicKeyCredential,
+    pub credential: vti_passkey::webauthn::PublicKeyCredential,
     /// Extension members. `ext["org.openvtc"].sessionKey` is the browser key
     /// (an Ed25519 `did:key`) a console login binds to the session it mints,
     /// so the console can later sign `auth/whoami/0.1` for that session
@@ -790,8 +797,9 @@ pub async fn passkey_login_finish(
 ) -> Result<axum::response::Response, AppError> {
     use axum::http::HeaderValue;
     use axum::http::header::SET_COOKIE;
-    use vti_common::auth::passkey::store::{
-        get_passkey_user_by_cred, store_passkey_user, take_auth_state, take_auth_step_up,
+    use vti_passkey::store::{
+        CeremonyFailure, finish_authentication, get_passkey_user_by_cred, store_passkey_user,
+        take_auth_step_up,
     };
 
     let webauthn = state
@@ -810,20 +818,26 @@ pub async fn passkey_login_finish(
     // credential not registered), so a finish tells a caller no more than the
     // start did about which subjects hold passkeys. The detail is logged.
     let failed = || AppError::Authentication("passkey authentication failed".into());
-    let Some(auth_state) = take_auth_state(&state.passkey_ks, &req.auth_id).await? else {
-        warn!(auth_id = %req.auth_id, "passkey authentication: no live ceremony");
-        return Err(failed());
-    };
-    // Consumed together with the ceremony state: a replayed `auth_id` finds
-    // neither, so a step-up assertion cannot be spent twice.
+    // The ceremony state is taken atomically by the finish, so a ceremony
+    // finishes at most once, on any instance.
+    let finished =
+        finish_authentication(webauthn, &state.passkey_ks, &req.auth_id, &req.credential).await;
+    // Consumed together with the ceremony state, whatever the outcome: a
+    // replayed `auth_id` finds neither, so a step-up assertion cannot be
+    // spent twice.
     let step_up = take_auth_step_up(&state.passkey_ks, &req.auth_id).await?;
-
-    let auth_result = webauthn
-        .finish_passkey_authentication(&req.credential, &auth_state)
-        .map_err(|e| {
-            warn!(auth_id = %req.auth_id, error = %e, "passkey authentication failed");
-            failed()
-        })?;
+    let auth_result = match finished {
+        Ok(r) => r,
+        Err(CeremonyFailure::Store(e)) => return Err(e),
+        Err(CeremonyFailure::Rejected { error, .. }) => {
+            warn!(auth_id = %req.auth_id, error = %error, "passkey authentication failed");
+            return Err(failed());
+        }
+        Err(_) => {
+            warn!(auth_id = %req.auth_id, "passkey authentication: no live ceremony");
+            return Err(failed());
+        }
+    };
 
     let cred_id_hex = hex::encode(auth_result.cred_id());
     let mut user = get_passkey_user_by_cred(&state.passkey_ks, &cred_id_hex)
@@ -838,6 +852,31 @@ pub async fn passkey_login_finish(
         cred.update_credential(&auth_result);
     }
     store_passkey_user(&state.passkey_ks, &user).await?;
+
+    // `[webauthn.attestation.require] admin`: the console passkey that
+    // answered must meet it now — for a login and a console step-up alike —
+    // re-checked against the FIDO metadata held, so a model revoked since it
+    // registered stops signing in. Checked after the counter is persisted
+    // (the assertion did verify) and before anything is minted or elevated.
+    let used = user
+        .credentials
+        .iter()
+        .find(|c| hex::encode(c.cred_id().as_slice()) == cred_id_hex)
+        .ok_or_else(failed)?;
+    let door = if step_up.is_some() {
+        "stepUp"
+    } else {
+        "signIn"
+    };
+    crate::webauthn::passkey_meets_requirement(
+        &state,
+        crate::config::PasskeyRole::Admin,
+        used,
+        &user.did,
+        door,
+    )
+    .await
+    .map_err(AppError::Forbidden)?;
 
     // Step-up: elevate the session the ceremony was started for. No new
     // session, no new tokens — the caller's existing ones stay valid and gain
@@ -1010,9 +1049,9 @@ pub(crate) async fn mint_admin_cookie_session(
 async fn credentials_for(
     state: &AppState,
     did: &str,
-) -> Result<Vec<webauthn_rs::prelude::Passkey>, AppError> {
+) -> Result<Vec<vti_passkey::webauthn::Passkey>, AppError> {
     vti_common::identifier::validate_did("subject", did)?;
-    vti_common::auth::passkey::store::get_passkey_user_by_did(&state.passkey_ks, did)
+    vti_passkey::store::get_passkey_user_by_did(&state.passkey_ks, did)
         .await?
         .map(|user| user.credentials)
         .ok_or_else(|| AppError::Forbidden("no passkeys registered for that subject".into()))
@@ -1032,9 +1071,9 @@ async fn credentials_for(
 async fn login_credentials_for(
     state: &AppState,
     did: &str,
-) -> Result<Vec<webauthn_rs::prelude::Passkey>, AppError> {
+) -> Result<Vec<vti_passkey::webauthn::Passkey>, AppError> {
     vti_common::identifier::validate_did("subject", did)?;
-    let own = vti_common::auth::passkey::store::get_passkey_user_by_did(&state.passkey_ks, did)
+    let own = vti_passkey::store::get_passkey_user_by_did(&state.passkey_ks, did)
         .await?
         .map(|user| user.credentials)
         .unwrap_or_default();
@@ -1083,7 +1122,7 @@ async fn decoy_key(ks: &KeyspaceHandle) -> Result<[u8; 32], AppError> {
 fn decoy_passkeys(
     key: &[u8; 32],
     did: &str,
-) -> Result<Vec<webauthn_rs::prelude::Passkey>, AppError> {
+) -> Result<Vec<vti_passkey::webauthn::Passkey>, AppError> {
     use base64::Engine as _;
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
@@ -1194,10 +1233,10 @@ pub struct PasskeyStepUpResponse {
 /// at finish need not be the one presented at start.
 async fn step_up_finish(
     state: &AppState,
-    binding: &vti_common::auth::passkey::store::StepUpBinding,
+    binding: &vti_passkey::store::StepUpBinding,
     auth: Option<&AuthClaims>,
     asserted_did: &str,
-    auth_result: &webauthn_rs::prelude::AuthenticationResult,
+    auth_result: &vti_passkey::webauthn::AuthenticationResult,
 ) -> Result<axum::response::Response, AppError> {
     // 1. The caller must still hold the session this ceremony was minted for.
     //    Checking the DID as well as the id means a recycled session id cannot
@@ -1275,8 +1314,8 @@ async fn step_up_finish(
                     session_id: binding.session_id.clone(),
                     credential_id: hex::encode(<_ as AsRef<[u8]>>::as_ref(auth_result.cred_id())),
                     acr: session.acr.clone(),
-                    expires_at: chrono::DateTime::from_timestamp(expires_at as i64, 0)
-                        .unwrap_or_default(),
+                    expires_at: clock::from_unix_secs(expires_at as i64)
+                        .unwrap_or(std::time::UNIX_EPOCH),
                 }),
             )
             .await?;
@@ -1744,8 +1783,12 @@ pub struct SessionView {
     pub subject: String,
     /// When the session was issued — the JWT's `iat`, required by the
     /// component and simply never surfaced before.
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub issued_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub expires_at: SystemTime,
     /// Authentication methods per RFC 8176, when the token records any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub amr: Vec<String>,
@@ -1852,8 +1895,8 @@ pub(crate) fn session_key_from_ext(ext: Option<&JsonValue>) -> Result<Option<Str
 /// Unix seconds to a `DateTime`, for the `format: date-time` members the
 /// canonical components use. Out-of-range input clamps to the epoch rather
 /// than panicking — a malformed timestamp should not take the endpoint down.
-fn epoch_to_datetime(secs: u64) -> DateTime<Utc> {
-    DateTime::from_timestamp(secs as i64, 0).unwrap_or(DateTime::UNIX_EPOCH)
+fn epoch_to_datetime(secs: u64) -> SystemTime {
+    clock::from_unix_secs(secs as i64).unwrap_or(UNIX_EPOCH)
 }
 
 // ---------- POST /auth/sign-out ----------
@@ -2242,7 +2285,7 @@ pub(crate) async fn revoke_sessions_for_did(
 mod stand_in_credential_tests {
     use super::*;
 
-    fn ids(passkeys: &[webauthn_rs::prelude::Passkey]) -> Vec<Vec<u8>> {
+    fn ids(passkeys: &[vti_passkey::webauthn::Passkey]) -> Vec<Vec<u8>> {
         passkeys
             .iter()
             .map(|p| <_ as AsRef<[u8]>>::as_ref(p.cred_id()).to_vec())
@@ -2271,12 +2314,11 @@ mod stand_in_credential_tests {
 
     #[test]
     fn a_stand_in_set_starts_a_ceremony_like_a_real_one() {
-        let webauthn =
-            vti_common::auth::passkey::build_webauthn("https://vtc.example.com").unwrap();
+        let webauthn = vti_passkey::build_webauthn("https://vtc.example.com").unwrap();
         let passkeys = decoy_passkeys(&[7u8; 32], "did:key:z6MkA").unwrap();
         let (rcr, _state) = webauthn
             .start_passkey_authentication(&passkeys)
-            .expect("webauthn-rs accepts the stand-in credentials");
+            .expect("the relying party accepts the stand-in credentials");
         let options = serde_json::to_value(&rcr.public_key).unwrap();
         let allowed = options["allowCredentials"].as_array().unwrap();
         assert_eq!(allowed.len(), passkeys.len());

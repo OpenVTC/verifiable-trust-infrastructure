@@ -51,18 +51,17 @@ fn code(out: &TrustTaskOutcome) -> String {
 }
 
 fn period() -> String {
-    chrono::Utc::now().format("%Y-%m").to_string()
+    crate::clock::utc_layout(crate::clock::now(), "%Y-%m")
 }
 
 /// What `vtc/events/classes/show` answers, from the community's own key.
 fn params(issuer: &ClassIssuer) -> Value {
     json!({
         "suite": "ps-ddh-bls12381",
-        "verificationKey": issuer.verification_key().unwrap(),
+        "verificationKey": issuer.verification_key(&[format!("member/{}", period())]).unwrap(),
         "deployment": format!("{COMMUNITY}#events-pcs"),
         "period": period(),
-        "periodEndsAt": (chrono::Utc::now() + chrono::Duration::days(20))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "periodEndsAt": crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(20)),
         "classes": [format!("member/{}", period())],
         "floor": 10,
     })
@@ -104,7 +103,7 @@ async fn persona(state: &AppState, label: &str) -> String {
         &state.internal_ks,
         &state.contexts_ks,
         &state.acl_ks,
-        &state.seed_store,
+        &state.key_engine,
         &state.audit_sink,
         "member",
         label,
@@ -334,6 +333,21 @@ async fn vti_evt_212_a_member_enrols_and_attests_through_the_vta() {
     .await);
     assert_eq!(as_alias["document"]["issuer"], alias.as_str());
     assert_eq!(community_accepts(&issuer, &as_alias["document"]), tag);
+    // VTI-CAL-011, 015: the calendar now reads that persona's registrations as the persona.
+    let noted = crate::operations::calendar::persona_reads(&state.calendar_ks, "member")
+        .await
+        .unwrap();
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert_eq!(noted[0].persona, alias);
+    assert_eq!(noted[0].community, COMMUNITY);
+    // An anonymous document is no persona's: nothing more is noted.
+    assert!(
+        crate::operations::calendar::persona_reads(&state.calendar_ks, "member")
+            .await
+            .unwrap()
+            .iter()
+            .all(|p| p.persona == alias)
+    );
 
     // Attest's refusals.
     let out = handle_member_attest(
@@ -557,4 +571,550 @@ async fn the_member_tasks_need_the_voter_capability() {
     )
     .await;
     assert_eq!(code(&out), "permissionDenied");
+}
+
+/// Enrol `member` for this period's membership class through the handlers, as the first test
+/// does, so an attestation can be made.
+async fn enrolled(state: &AppState, auth: &AuthClaims, member: &str, issuer: &ClassIssuer) {
+    let label = format!("member/{}", period());
+    let request = ok(&handle_member_enrol_request(
+        state,
+        auth,
+        doc(
+            uris::TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1,
+            json!({ "contextId": "member", "community": COMMUNITY, "memberDid": member,
+                    "parameters": params(issuer), "classes": [label] }),
+        ),
+    )
+    .await)["document"]
+        .clone();
+    let identity = request["payload"]["pcsIdentity"].as_str().unwrap();
+    let req = request["payload"]["requests"][0]["request"]
+        .as_str()
+        .unwrap();
+    let mut rng = vti_vetting_pcs::rand::thread_rng();
+    let pre = issuer.issue(&label, identity, req, &mut rng).unwrap();
+    ok(&handle_member_enrol_accept(
+        state,
+        auth,
+        doc(
+            uris::TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1,
+            json!({ "contextId": "member", "community": COMMUNITY,
+                    "response": { "period": period(),
+                                  "preCredentials": [{ "classLabel": label, "preCredential": pre }] } }),
+        ),
+    )
+    .await);
+}
+
+fn attest_v0_2(operation: &str, payload: Value, event: Value) -> TrustTask<Value> {
+    doc(
+        uris::TASK_VTA_PCS_MEMBER_ATTEST_0_2,
+        json!({ "contextId": "member", "community": COMMUNITY, "event": event,
+                "operation": operation, "payload": payload }),
+    )
+}
+
+/// VTI-EVT-253: the member's agent makes the attestation for a post to an anonymous event's
+/// board — bound to the board operation, the document's `id` and a key made for that document
+/// alone, under the same tag the member's registration holds — and the community's own
+/// verifier accepts it. The payload names the board and never the event.
+#[tokio::test]
+async fn vti_evt_253_an_anonymous_board_post_is_attested_and_verifies() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = claims("did:key:z6MkMember", Role::Admin, "member");
+    let member = persona(&state, "membership-key").await;
+    let issuer = ClassIssuer::derive(COMMUNITY, &[7; 32]).unwrap();
+    enrolled(&state, &auth, &member, &issuer).await;
+
+    let registered = ok(&handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2(
+            "anonymousRegister",
+            json!({ "status": "going" }),
+            event(&issuer),
+        ),
+    )
+    .await);
+    let reg_tag = community_accepts(&issuer, &registered["document"]);
+
+    for (operation, ty, payload) in [
+        (
+            "boardPropose",
+            "https://trusttasks.org/spec/vtc/boards/anonymous/propose/0.1",
+            json!({ "boardId": "brd_QuietBoard01", "title": "Start at seven" }),
+        ),
+        (
+            "boardNote",
+            "https://trusttasks.org/spec/vtc/boards/anonymous/note/0.1",
+            json!({ "boardId": "brd_QuietBoard01", "ideaId": "idea_StartAtSeven01", "text": "+1" }),
+        ),
+        (
+            "boardWithdraw",
+            "https://trusttasks.org/spec/vtc/boards/anonymous/withdraw/0.1",
+            json!({ "boardId": "brd_QuietBoard01", "ideaId": "idea_StartAtSeven01" }),
+        ),
+    ] {
+        let made = ok(&handle_member_attest_v0_2(
+            &state,
+            &auth,
+            attest_v0_2(operation, payload.clone(), event(&issuer)),
+        )
+        .await);
+        let d = &made["document"];
+        assert_eq!(d["type"], ty, "{operation}");
+        assert!(
+            d["payload"].get("eventId").is_none(),
+            "{operation}: no eventId"
+        );
+        assert_eq!(d["payload"]["boardId"], payload["boardId"]);
+        let signer = d["issuer"].as_str().unwrap();
+        assert!(
+            signer.starts_with("did:key:") && signer != member,
+            "{operation}"
+        );
+        let proven = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+            d,
+            &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
+        )
+        .await
+        .expect("the one-time key's proof verifies");
+        assert_eq!(proven, signer);
+        // The same tag as the registration: the community finds the registration `going`.
+        assert_eq!(community_accepts(&issuer, d), reg_tag, "{operation}");
+        assert_eq!(made["tag"], reg_tag.as_str());
+    }
+}
+
+/// VTI-EVT-253 and every code `vta/pcs/member/attest/0.2` adds or keeps for a board post.
+#[tokio::test]
+async fn vti_evt_253_a_board_post_is_refused_where_it_does_not_fit() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = claims("did:key:z6MkMember", Role::Admin, "member");
+    let member = persona(&state, "membership-key").await;
+    let alias = persona(&state, "persona-key").await;
+    let issuer = ClassIssuer::derive(COMMUNITY, &[7; 32]).unwrap();
+    enrolled(&state, &auth, &member, &issuer).await;
+    let post = json!({ "boardId": "brd_QuietBoard01", "title": "Start at seven" });
+
+    // A board whose event is not anonymous.
+    let mut visible = event(&issuer);
+    visible["roster"] = json!("visible");
+    let out = handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2("boardPropose", post.clone(), visible),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:notAnonymous");
+
+    // A post naming the event, or no board.
+    let mut with_event = post.clone();
+    with_event["eventId"] = json!(EVENT);
+    let out = handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2("boardPropose", with_event, event(&issuer)),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:operationInvalid");
+    let out = handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2("boardPropose", json!({ "title": "x" }), event(&issuer)),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:operationInvalid");
+
+    // A board post signed as a persona: never — a key made for it alone.
+    let mut as_persona = attest_v0_2("boardNote", post.clone(), event(&issuer));
+    as_persona.payload["personaDid"] = json!(alias);
+    let out = handle_member_attest_v0_2(&state, &auth, as_persona).await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:operationInvalid");
+
+    // 0.1 declares no board operation.
+    let out = handle_member_attest(
+        &state,
+        &auth,
+        doc(
+            uris::TASK_VTA_PCS_MEMBER_ATTEST_0_1,
+            json!({ "contextId": "member", "community": COMMUNITY, "event": event(&issuer),
+                    "operation": "boardPropose", "payload": post }),
+        ),
+    )
+    .await;
+    assert!(!out.status.is_success(), "0.1 refuses a board operation");
+}
+
+const FORM: &str = "fbk_QuietMeetingForm01";
+
+/// A feedback form as `vtc/events/feedback/show` answers it, in `mode`.
+fn form(issuer: &ClassIssuer, mode: &str) -> Value {
+    let mut f = json!({
+        "formId": FORM,
+        "eventId": EVENT,
+        "questions": [{ "questionId": "overall", "label": "How was it?", "kind": "rating",
+                        "scale": 5 }],
+        "mode": mode,
+        "state": "open",
+        "closesAt": crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(10)),
+    });
+    if mode == "anonymous" {
+        f["anonymity"] = json!({
+            "suite": "ps-ddh-bls12381",
+            "pcsIdentity": issuer.form_identity(FORM).unwrap(),
+            "classLabel": vti_vetting_pcs::events::feedback_class(FORM),
+            "floor": 10,
+        });
+    }
+    f
+}
+
+fn feedback_answer(issuer: &ClassIssuer, mode: &str) -> TrustTask<Value> {
+    doc(
+        uris::TASK_VTA_PCS_MEMBER_ATTEST_0_2,
+        json!({ "contextId": "member", "community": COMMUNITY,
+                "operation": "feedbackAnswer", "form": form(issuer, mode),
+                "payload": { "answers": { "overall": 4 } } }),
+    )
+}
+
+fn form_enrol(issuer: &ClassIssuer, member: &str, extra: Value) -> TrustTask<Value> {
+    // `parameters` as `feedback/show/0.2` shows the form's anonymity: with the form's own class
+    // key, which the membership's key never covers.
+    let mut parameters = form(issuer, "anonymous")["anonymity"].clone();
+    parameters["verificationKey"] = json!(
+        issuer
+            .verification_key(&[vti_vetting_pcs::events::feedback_class(FORM)])
+            .unwrap()
+    );
+    let mut p = json!({ "contextId": "member", "community": COMMUNITY, "memberDid": member,
+                        "parameters": parameters, "form": form(issuer, "anonymous") });
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        p[k] = v.clone();
+    }
+    doc(uris::TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_2, p)
+}
+
+/// VTI-EVT-295: the member's agent enrols for an anonymous feedback form's class blind — signed
+/// as the member, or on an anonymous event by a key made for it alone under the registration's
+/// tag — accepts the community's answer, and makes the anonymous answer: attested to the form's
+/// identity under the form's class, bound to the answer task, its `id` and a one-time key, which
+/// the community's own verifier accepts. Every code the two 0.2 versions add.
+#[tokio::test]
+async fn vti_evt_295_an_anonymous_feedback_answer_is_made_through_the_vta() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = claims("did:key:z6MkMember", Role::Admin, "member");
+    let member = persona(&state, "membership-key").await;
+    let issuer = ClassIssuer::derive(COMMUNITY, &[7; 32]).unwrap();
+    enrolled(&state, &auth, &member, &issuer).await;
+    let label = vti_vetting_pcs::events::feedback_class(FORM);
+
+    // A form that is not anonymous is answered by its own task.
+    let out = handle_member_attest_v0_2(&state, &auth, feedback_answer(&issuer, "hostsOnly")).await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:notAnonymousForm");
+    let mut not_anon = form_enrol(&issuer, &member, json!({}));
+    not_anon.payload["form"] = form(&issuer, "hostsOnly");
+    let out = handle_member_enrol_request_v0_2(&state, &auth, not_anon).await;
+    assert_eq!(code(&out), "vta/pcs/member/enrol-request:notAnonymousForm");
+    // No credential for the form yet.
+    let out = handle_member_attest_v0_2(&state, &auth, feedback_answer(&issuer, "anonymous")).await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:noCredential");
+    // A persona the VTA holds no keys of.
+    let out = handle_member_enrol_request_v0_2(
+        &state,
+        &auth,
+        form_enrol(
+            &issuer,
+            &member,
+            json!({ "signAs": "did:key:z6MkNotHeldHere" }),
+        ),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/enrol-request:personaUnknown");
+    // Nothing pending for a form never enrolled for.
+    let out = handle_member_enrol_accept_v0_2(
+        &state,
+        &auth,
+        doc(
+            uris::TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_2,
+            json!({ "contextId": "member", "community": COMMUNITY,
+                    "response": { "formId": "fbk_NeverEnrolledForm001",
+                                  "classLabel": "feedback/fbk_NeverEnrolledForm001",
+                                  "preCredential": "z1" } }),
+        ),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/enrol-accept:noEnrolmentPending");
+
+    // Enrolled, signed as the member, as the identified event's check-in names them.
+    let request = ok(&handle_member_enrol_request_v0_2(
+        &state,
+        &auth,
+        form_enrol(&issuer, &member, json!({})),
+    )
+    .await)["document"]
+        .clone();
+    assert_eq!(
+        request["type"],
+        "https://trusttasks.org/spec/vtc/events/feedback/enrol/0.1"
+    );
+    assert_eq!(request["issuer"], member.as_str());
+    assert_eq!(request["payload"]["formId"], FORM);
+    let mut rng = vti_vetting_pcs::rand::thread_rng();
+    let pre = issuer
+        .issue(
+            &label,
+            request["payload"]["pcsIdentity"].as_str().unwrap(),
+            request["payload"]["request"].as_str().unwrap(),
+            &mut rng,
+        )
+        .unwrap();
+    let held = ok(&handle_member_enrol_accept_v0_2(
+        &state,
+        &auth,
+        doc(
+            uris::TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_2,
+            json!({ "contextId": "member", "community": COMMUNITY,
+                    "response": { "formId": FORM, "classLabel": label, "preCredential": pre } }),
+        ),
+    )
+    .await);
+    assert_eq!(held["classes"], json!([label]));
+    // 0.1 takes no feedback form's answer.
+    let out = handle_member_enrol_accept(
+        &state,
+        &auth,
+        doc(
+            uris::TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1,
+            json!({ "contextId": "member", "community": COMMUNITY,
+                    "response": { "formId": FORM, "classLabel": label, "preCredential": pre } }),
+        ),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/enrol-accept:parametersInvalid");
+
+    // The anonymous answer: the community accepts it under the form's class alone.
+    let made =
+        ok(&handle_member_attest_v0_2(&state, &auth, feedback_answer(&issuer, "anonymous")).await);
+    let d = &made["document"];
+    assert_eq!(
+        d["type"],
+        "https://trusttasks.org/spec/vtc/events/feedback/anonymous/answer/0.1"
+    );
+    assert_eq!(d["payload"]["formId"], FORM);
+    let signer = d["issuer"].as_str().unwrap();
+    assert!(signer.starts_with("did:key:") && signer != member);
+    vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+        d,
+        &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
+    )
+    .await
+    .expect("the one-time key's proof verifies");
+    let att: EventAttestation =
+        serde_json::from_value(d["payload"]["attestation"].clone()).unwrap();
+    let binding = Binding {
+        community: COMMUNITY.into(),
+        event_identity: issuer.form_identity(FORM).unwrap(),
+        event_id: FORM.into(),
+        operation: d["type"].as_str().unwrap().into(),
+        document_id: d["id"].as_str().unwrap().into(),
+        signer: signer.into(),
+        challenge: None,
+    };
+    let verified = issuer
+        .verify(&binding, &att, std::slice::from_ref(&label))
+        .expect("the community accepts the answer");
+    assert_eq!(made["tag"], verified.tag());
+
+    // On an anonymous event: signed by a key made for it alone, attested to the event under the
+    // registration's tag.
+    let registered = ok(&handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2(
+            "anonymousRegister",
+            json!({ "status": "going" }),
+            event(&issuer),
+        ),
+    )
+    .await);
+    let reg_tag = community_accepts(&issuer, &registered["document"]);
+    let anon_request = ok(&handle_member_enrol_request_v0_2(
+        &state,
+        &auth,
+        form_enrol(&issuer, &member, json!({ "event": event(&issuer) })),
+    )
+    .await)["document"]
+        .clone();
+    let anon_signer = anon_request["issuer"].as_str().unwrap();
+    assert!(anon_signer.starts_with("did:key:") && anon_signer != member);
+    assert_eq!(community_accepts(&issuer, &anon_request), reg_tag);
+    // signAs is never used with event.
+    let out = handle_member_enrol_request_v0_2(
+        &state,
+        &auth,
+        form_enrol(
+            &issuer,
+            &member,
+            json!({ "event": event(&issuer), "signAs": member }),
+        ),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/enrol-request:parametersInvalid");
+}
+
+/// VTI-EVT-313: the form's `anonymity` as `feedback/show/0.2` shows it — the community's
+/// verification key and deployment beside its identity and class — passed as the parameters is
+/// enough to enrol for the form's class, with no credential of the period, as a guest's or a
+/// persona's agent would have none. A form read at 0.1 shows no key, and then nothing names one.
+#[tokio::test]
+async fn vti_evt_313_the_forms_own_key_is_enough_to_enrol() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = claims("did:key:z6MkMember", Role::Admin, "member");
+    let member = persona(&state, "membership-key").await;
+    let issuer = ClassIssuer::derive(COMMUNITY, &[7; 32]).unwrap();
+    let label = vti_vetting_pcs::events::feedback_class(FORM);
+
+    // At 0.1 the form names no key, and nothing else does here.
+    let mut at_0_1 = form_enrol(&issuer, &member, json!({}));
+    at_0_1.payload["parameters"] = json!({});
+    let out = handle_member_enrol_request_v0_2(&state, &auth, at_0_1).await;
+    assert_eq!(code(&out), "vta/pcs/member/enrol-request:parametersInvalid");
+
+    // At 0.2 the form's own anonymity is enough.
+    let mut shown = form(&issuer, "anonymous")["anonymity"].clone();
+    shown["verificationKey"] = json!(
+        issuer
+            .verification_key(std::slice::from_ref(&label))
+            .unwrap()
+    );
+    shown["deployment"] = json!(format!("vtc-events:{COMMUNITY}"));
+    let mut at_0_2 = form_enrol(&issuer, &member, json!({}));
+    at_0_2.payload["parameters"] = shown;
+    let request =
+        ok(&handle_member_enrol_request_v0_2(&state, &auth, at_0_2).await)["document"].clone();
+    let mut rng = vti_vetting_pcs::rand::thread_rng();
+    issuer
+        .issue(
+            &label,
+            request["payload"]["pcsIdentity"].as_str().unwrap(),
+            request["payload"]["request"].as_str().unwrap(),
+            &mut rng,
+        )
+        .expect("the community issues against the form's key");
+}
+
+/// VTI-EVT-295: on an anonymous event, enrolling for its form needs a credential for a live
+/// class of the event's audience.
+#[tokio::test]
+async fn vti_evt_295_an_anonymous_events_form_needs_a_class_credential() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = claims("did:key:z6MkMember", Role::Admin, "member");
+    let member = persona(&state, "membership-key").await;
+    let issuer = ClassIssuer::derive(COMMUNITY, &[7; 32]).unwrap();
+    let mut p = form_enrol(&issuer, &member, json!({ "event": event(&issuer) }));
+    p.payload["parameters"]["verificationKey"] = json!(
+        issuer
+            .verification_key(&[vti_vetting_pcs::events::feedback_class(FORM)])
+            .unwrap()
+    );
+    let out = handle_member_enrol_request_v0_2(&state, &auth, p).await;
+    assert_eq!(code(&out), "vta/pcs/member/enrol-request:noCredential");
+}
+
+/// VTI-EVT-309: the member's agent makes the attestation for a seat in a session of an
+/// anonymous event — bound to the seat operation, the document's `id` and a key made for that
+/// document alone, under the tag the member's registration holds — and the community's own
+/// verifier accepts it. The payload names the session and never the event.
+#[tokio::test]
+async fn vti_evt_309_an_anonymous_seat_is_attested_and_verifies() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = claims("did:key:z6MkMember", Role::Admin, "member");
+    let member = persona(&state, "membership-key").await;
+    let issuer = ClassIssuer::derive(COMMUNITY, &[7; 32]).unwrap();
+    enrolled(&state, &auth, &member, &issuer).await;
+    let registered = ok(&handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2(
+            "anonymousRegister",
+            json!({ "status": "going" }),
+            event(&issuer),
+        ),
+    )
+    .await);
+    let reg_tag = community_accepts(&issuer, &registered["document"]);
+    let seat = json!({ "sessionId": "ses_RustWorkshopRoomB001" });
+    for (operation, ty) in [
+        (
+            "seatReserve",
+            "https://trusttasks.org/spec/vtc/events/sessions/seats/anonymous/reserve/0.1",
+        ),
+        (
+            "seatRelease",
+            "https://trusttasks.org/spec/vtc/events/sessions/seats/anonymous/release/0.1",
+        ),
+    ] {
+        let made = ok(&handle_member_attest_v0_2(
+            &state,
+            &auth,
+            attest_v0_2(operation, seat.clone(), event(&issuer)),
+        )
+        .await);
+        let d = &made["document"];
+        assert_eq!(d["type"], ty, "{operation}");
+        assert!(d["payload"].get("eventId").is_none(), "{operation}");
+        assert_eq!(d["payload"]["sessionId"], seat["sessionId"]);
+        let signer = d["issuer"].as_str().unwrap();
+        assert!(
+            signer.starts_with("did:key:") && signer != member,
+            "{operation}"
+        );
+        vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+            d,
+            &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
+        )
+        .await
+        .expect("the one-time key's proof verifies");
+        assert_eq!(community_accepts(&issuer, d), reg_tag, "{operation}");
+    }
+
+    // A seat on an event that is not anonymous is reserved with the identified task.
+    let mut visible = event(&issuer);
+    visible["roster"] = json!("visible");
+    let out = handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2("seatReserve", seat.clone(), visible),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:notAnonymous");
+    // A seat names its session, never the event.
+    let out = handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2("seatReserve", json!({ "eventId": EVENT }), event(&issuer)),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:operationInvalid");
 }

@@ -5,9 +5,9 @@
 //! to refuse. Nothing it returns makes anyone a member, a manager or a holder
 //! of authority.
 
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use crate::policy::engine::{CompiledPolicy, evaluate};
@@ -31,7 +31,7 @@ pub struct GroupFacts<'a> {
 pub struct Facts<'a> {
     /// `create` | `join` | `request`.
     pub operation: &'static str,
-    pub now: DateTime<Utc>,
+    pub now: SystemTime,
     pub actor_did: &'a str,
     pub actor_role: Option<&'a str>,
     pub actor_member: bool,
@@ -58,7 +58,7 @@ struct DecisionWith {
 pub fn judge(policy: &CompiledPolicy, facts: &Facts<'_>) -> Result<Option<String>, AppError> {
     let input = json!({
         "operation": facts.operation,
-        "now": facts.now,
+        "now": crate::clock::rfc3339(facts.now),
         "actor": {
             "did": facts.actor_did,
             "role": facts.actor_role,
@@ -131,7 +131,7 @@ mod tests {
     fn facts(operation: &'static str, member_count: usize) -> Facts<'static> {
         Facts {
             operation,
-            now: Utc::now(),
+            now: SystemTime::now(),
             actor_did: "did:example:carol",
             actor_role: Some("member"),
             actor_member: true,

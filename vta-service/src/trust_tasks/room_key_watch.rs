@@ -63,7 +63,6 @@
 //! are gone. The host forgets it at its own lease, and a signal it sends meanwhile reaches
 //! an address nobody receives at.
 
-use chrono::Utc;
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vti_common::acl::Capability;
@@ -83,7 +82,10 @@ use super::room_group::declared;
 
 #[allow(deprecated)] // 0.1 is still served beside 0.2 (trust-tasks-tf #1087)
 use vti_specs::rooms::keys::watch::v0_1 as spec;
-use vti_specs::rooms::keys::watch::v0_2 as spec_v2;
+// 0.2 and 0.3 are read and answered as 0.3: 0.3 is 0.2 with `member` and `host` admitting a
+// 4,096-character DID (trust-tasks-tf #1552), the spine holds a 0.2 request to 0.2's bounds,
+// and the answer echoes the request's member and host.
+use vti_specs::rooms::keys::watch::v0_3 as spec_v2;
 #[allow(deprecated)] // a one-shot watch is still armed at a host with 0.1
 use vti_specs::rooms::watch::v0_1 as host_watch;
 use vti_specs::rooms::watch::v0_2 as host_watch_v2;
@@ -98,7 +100,7 @@ struct WatchRequest {
     live: bool,
 }
 
-#[allow(deprecated)] // 0.1 is still served beside 0.2
+#[allow(deprecated)] // 0.1 is still served beside 0.2 and 0.3
 fn read_request(doc: &TrustTask<Value>, v2: bool) -> Result<WatchRequest, TrustTaskOutcome> {
     if v2 {
         let req: spec_v2::Payload = parse_payload(doc)?;
@@ -171,9 +173,7 @@ fn host_refused(room_id: &str, code: &str) -> Value {
 }
 
 fn rfc3339(unix: i64) -> String {
-    chrono::DateTime::<Utc>::from_timestamp(unix, 0)
-        .unwrap_or_else(Utc::now)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::clock::rfc3339_secs(crate::clock::from_unix_secs(unix).unwrap_or_else(crate::clock::now))
 }
 
 /// `rooms/keys/watch/0.1` and `0.2`. See the module docs.
@@ -194,12 +194,15 @@ pub(super) async fn handle_watch(
     {
         return r;
     }
-    // Item 1: a delegate watches for itself.
-    if let Err(r) = super::room_act::require_not_delegate(state, auth, &doc).await {
-        return r;
-    }
-    let v2 = doc.type_uri.to_string().split('#').next()
-        == Some(vta_sdk::trust_tasks::TASK_ROOMS_KEYS_WATCH_0_2);
+    let type_uri = doc.type_uri.to_string();
+    #[allow(deprecated)] // 0.2 is still served beside 0.3
+    let v2 = matches!(
+        type_uri.split('#').next(),
+        Some(
+            vta_sdk::trust_tasks::TASK_ROOMS_KEYS_WATCH_0_2
+                | vta_sdk::trust_tasks::TASK_ROOMS_KEYS_WATCH_0_3
+        )
+    );
     let req = match read_request(&doc, v2) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -207,6 +210,14 @@ pub(super) async fn handle_watch(
     let member = req.member.clone();
     let host = req.host.clone();
     let cancel = req.cancel;
+
+    // Item 1: a delegate watches for itself — so it is refused unless the `member` it names
+    // is its own authenticated DID, in which case watching as the member is watching as
+    // itself. Before item 2 looks the member up, so a delegate naming anybody else learns
+    // nothing about who this VTA holds.
+    if let Err(r) = super::room_act::require_not_delegate_as(state, auth, &doc, &member).await {
+        return r;
+    }
 
     // Item 2: each room at most once.
     let mut seen = std::collections::HashSet::new();
@@ -460,7 +471,7 @@ async fn arm_one(
         Err(outcome) => return Ok(outcome),
     };
     let watches = &state.room_key_watches;
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let lease = lease_seconds.unwrap_or(MAX_LEASE_SECS).min(MAX_LEASE_SECS);
 
     // The record first, so a signal sent at once finds its watch.
@@ -582,8 +593,8 @@ async fn arm_one(
     let host_until = reply
         .get("expiresAt")
         .and_then(Value::as_str)
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.timestamp());
+        .and_then(crate::clock::parse)
+        .map(affinidi_time::unix_seconds);
     let until = host_until
         .unwrap_or(now + lease)
         .min(now + lease)
@@ -735,9 +746,30 @@ pub(crate) async fn receive_document(state: &AppState, address: &str, sender: &s
             && doc["issuer"]
                 .as_str()
                 .is_none_or(|i| party(i) == party(&watch.host));
-        if !from_host || room_id != watch.room_id || watch.lapsed(Utc::now().timestamp()) {
+        if !from_host || room_id != watch.room_id || watch.lapsed(crate::clock::now_secs()) {
             tracing::debug!("a signal not from the watch's host, room, or lease — dropped");
             return;
+        }
+        // The caller's room scope as it stands now, read from its stored entry: a watch
+        // armed while the room was in scope passes nothing on once the entry no longer
+        // reaches it (the room left its list, or its end time, `until`, has passed). The
+        // watch is left for the sweep to forget (`still_stands`); unable to tell, nothing
+        // is passed on either.
+        match crate::acl::get_acl_entry(&state.acl_ks, &watch.caller).await {
+            Ok(entry)
+                if entry
+                    .as_ref()
+                    .is_none_or(|e| e.may_present_in(&watch.room_id)) => {}
+            Ok(_) => {
+                tracing::debug!(
+                    "a signal for a room the watch's caller is no longer scoped to — dropped"
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the watch's caller's entry; a signal is dropped");
+                return;
+            }
         }
         // Forgotten before it is passed on: one signal per one-shot arming. A live watch is
         // kept, and passes on every signal as it arrives (item 8) — never compared with an
@@ -753,8 +785,23 @@ pub(crate) async fn receive_document(state: &AppState, address: &str, sender: &s
     pass_on(state, &watch, latest_version).await;
 }
 
-/// The `rooms/keys/changed/0.1` document for `watch`'s caller: the signal's room and
+/// The `changed` version that carries `watch`'s member and host (trust-tasks-tf #1552).
+fn changed_type(watch: &WatchRecord) -> &'static str {
+    use super::room_did_bound::{ROOM_DID_MAX_CHARS_BEFORE_1552 as MAX, fits};
+    if fits(&watch.member, MAX) && fits(&watch.host, MAX) {
+        #[allow(deprecated)] // 0.1 is still what a client from before #1552 reads
+        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_CHANGED_0_1
+    } else {
+        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_CHANGED_0_2
+    }
+}
+
+/// The `rooms/keys/changed` document for `watch`'s caller: the signal's room and
 /// latest version, and the watch's member and host — nothing else.
+///
+/// 0.1 where the member and host fit its 2,048-character bounds, so a client from before
+/// trust-tasks-tf #1552 still reads it; 0.2 otherwise — a watch with a longer member or host
+/// was armed at `rooms/keys/watch/0.3`, by a client that reads 0.2.
 pub(crate) fn changed_document(
     vta_did: Option<&str>,
     watch: &WatchRecord,
@@ -762,9 +809,9 @@ pub(crate) fn changed_document(
 ) -> Value {
     let mut doc = json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        "type": vta_sdk::trust_tasks::TASK_ROOMS_KEYS_CHANGED_0_1,
+        "type": changed_type(watch),
         "recipient": watch.caller,
-        "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {
             "roomId": watch.room_id,
             "member": watch.member,
@@ -806,7 +853,7 @@ async fn pass_on(state: &AppState, watch: &WatchRecord, latest_version: u64) {
 #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) async fn sweep(state: &AppState) -> Result<usize, AppError> {
     let watches = &state.room_key_watches;
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let mut gone = Vec::new();
     for w in watches.all().await? {
         if w.lapsed(now) || !still_stands(state, &w).await? {
@@ -839,17 +886,22 @@ pub(crate) async fn sweep(state: &AppState) -> Result<usize, AppError> {
 }
 
 /// The standing `caller` holds now, read from its ACL entry as a session would carry it —
-/// `None` when it has no entry or is a delegate, which acts as no member.
+/// `None` when it has no entry, its entry has lapsed, its device is disabled or wiped
+/// ([`current_authority`](crate::auth::backend::current_authority), the rule every request
+/// uses), or it is a delegate acting as a `member` other than itself — the rule
+/// [`handle_watch`] armed the watch under (`room_act::require_not_delegate_as`).
 #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(super) async fn standing_of(
     state: &AppState,
     caller: &str,
+    member: &str,
 ) -> Result<Option<AuthClaims>, AppError> {
-    let (role, allowed_contexts) = match crate::acl::check_acl_full(&state.acl_ks, caller).await {
-        Ok(found) => found,
-        Err(AppError::Forbidden(_)) | Err(AppError::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    };
+    let (role, allowed_contexts) =
+        match crate::auth::backend::current_authority(&state.acl_ks, caller).await {
+            Ok(found) => found,
+            Err(AppError::Forbidden(_)) | Err(AppError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
     let auth = AuthClaims {
         did: caller.to_string(),
         role,
@@ -860,7 +912,9 @@ pub(super) async fn standing_of(
         amr: Vec::new(),
         acr: String::new(),
     };
-    if super::room_act::is_delegate(state, &auth).await? {
+    if !super::room_act::acts_as_itself(&auth, member)
+        && super::room_act::is_delegate(state, &auth).await?
+    {
         return Ok(None);
     }
     Ok(Some(auth))
@@ -871,9 +925,13 @@ pub(super) async fn standing_of(
 /// a withdrawal.
 #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 async fn still_stands(state: &AppState, w: &WatchRecord) -> Result<bool, AppError> {
-    let Some(auth) = standing_of(state, &w.caller).await? else {
+    let Some(auth) = standing_of(state, &w.caller, &w.member).await? else {
         return Ok(false);
     };
+    // A caller whose entry no longer reaches this room has lost standing here.
+    if !crate::operations::room_member::in_room_scope(state, &auth, &w.room_id).await? {
+        return Ok(false);
+    }
     let key = crate::operations::persona::persona_key_for(
         crate::operations::persona::PersonaStores::from_state(state),
         &auth,

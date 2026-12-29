@@ -22,6 +22,9 @@ check.
 | `fuzz_sd_jwt_presentation` | `vtc_service::credentials::exchange::parse_sd_jwt_presentation` | `seeds/sd-jwt-presentation/` |
 | `fuzz_vp_token` | `flatten_vp_token`, then `parse_sd_jwt_presentation` per entry | `seeds/vp-token/` |
 | `fuzz_oid4vci_proof` | `vtc_service::credentials::exchange::verify_oid4vci_proof` (fixed audience + clock) | `seeds/oid4vci-proof/` |
+| `fuzz_hcp_admission` | What an HCP agent client sends with no ACL entry: the `hcp/grants/request` and `hcp/entries/query` payloads through their pinned schemas and generated types, then `vta_hcp::request::effects` (the consent checklist built from a request) and `vta_hcp::AccessToken::presented(..).hash()` | `seeds/hcp-admission/` |
+| `fuzz_webauthn_rp` | `vti_webauthn::rp::RelyingParty::finish_passkey_registration` / `finish_passkey_authentication` against fixed states: a whole response (JSON), or the raw `attestationObject` / `authenticatorData` inside an otherwise valid one (first byte picks) | `seeds/webauthn-rp/` |
+| `fuzz_hcp_vc_evidence` | `vta_hcp::vc_evidence::verify_credential` and `verify_proof`: a VC Evidence credential's form, pinned contexts, validity and `eddsa-rdfc-2022` proof (safe-mode JSON-LD expansion, RDFC-1.0), a `did:key` issuer resolved locally, no fetch | `seeds/hcp-vc-evidence/` |
 
 Each asserts totality: every input is accepted or refused with a typed error,
 never a panic.
@@ -45,10 +48,12 @@ needing nightly.
 
 ## In CI
 
-`.github/workflows/fuzz.yml` builds every target on a pull request that touches
-`fuzz/`, `vta-sdk/` or `vtc-service/src/credentials/exchange/`, and every night
-runs each one for five minutes over its seeds, uploading `artifacts/` when one
-crashes. The nightly toolchain there is pinned to a date.
+`.github/workflows/fuzz.yml` type-checks every target (`cargo check --bins`) on a
+pull request that touches `fuzz/`, `vta-sdk/`, `vta-hcp/`, `vti-webauthn/` or
+`vtc-service/src/credentials/exchange/`. Every night it does the full
+instrumented `cargo fuzz build` and runs each target for five minutes over its
+seeds, uploading `artifacts/` when one crashes. The nightly toolchain there is
+pinned to a date.
 
 ## Licence
 

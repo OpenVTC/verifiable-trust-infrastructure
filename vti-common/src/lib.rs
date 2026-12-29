@@ -11,6 +11,8 @@ pub use trust_tasks_capability_client as capability_client;
 pub mod config;
 pub mod consent;
 pub mod context_path;
+/// Packing an outbound DIDComm message: authcrypt, never sign-then-encrypt.
+pub mod didcomm_pack;
 pub mod error;
 pub mod guards;
 pub mod health;
@@ -18,17 +20,23 @@ pub mod health;
 pub mod host_session;
 pub mod idempotency;
 pub mod identifier;
+pub mod inbound_slot;
 /// Keeping a node's mediator inbox collected: the catch-up watch (with
 /// receive-leg health and bounded socket reconnects), the unprocessable-frame
 /// count, and the per-recipient "not collecting" report. Shared by the VTA and
 /// the VTC.
 pub mod inbox;
 pub mod integrity;
+/// A service opening its own mediator account (`[messaging] setup_acl`), for
+/// the VTA and the VTC.
+#[cfg(feature = "mediator-account")]
+pub mod mediator_account;
 pub mod outbox_store;
 pub mod pagination;
 /// The bounded regorus engine the VTA and the VTC evaluate policy with (#2577).
 #[cfg(feature = "policy")]
 pub mod policy_engine;
+pub mod process_hardening;
 #[cfg(feature = "rate-limit")]
 pub mod rate_limit;
 #[cfg(feature = "tsp")]
@@ -45,11 +53,13 @@ pub mod sender_order;
 #[cfg(feature = "setup")]
 pub mod setup;
 pub mod slip10;
+pub mod standing_cache;
 pub mod store;
 pub mod task_consent;
 pub mod telemetry;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+pub(crate) mod time;
 pub mod trust_task;
 /// Push a signed Trust Task over TSP > DIDComm > REST, durably, with
 /// escalation — shared by the VTA and the VTC.

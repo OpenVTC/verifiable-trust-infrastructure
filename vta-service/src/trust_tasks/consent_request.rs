@@ -17,7 +17,6 @@
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
 use std::time::Duration;
 
-use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use serde_json::{Value, json};
 use vti_common::error::AppError;
 
@@ -55,6 +54,18 @@ pub(super) const TASK_CONSENT_GRANTED_0_1: &str =
 /// Approvers barred by `excludeRequester` are dropped here rather than left for
 /// the device to refuse: there is no reason to ask someone a question whose
 /// answer we would not accept.
+///
+/// `parent_thread_id` names the exchange this consent is nested in (SPEC
+/// §4.9.2, §4.13.3 rule 3): a held `hcp/grants/request` sets it to the held
+/// request's `threadId`, which the approver checks against the thread it was
+/// shown (hcp.md §5.2, decision 19). It is an envelope member, under the
+/// signature.
+///
+/// `ext` is the payload's `ext` (SPEC §4.5.1), under the signature: a held
+/// `hcp/grants/request` that asked for persistence carries
+/// `vnd.trusttasks.hcp-carriage.electBy` there (the suite's `hcp/grants/elect`,
+/// "The election", rule 2).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn mint_signed_requests(
     state: &AppState,
     pending: &PendingTaskConsent,
@@ -63,6 +74,8 @@ pub(super) async fn mint_signed_requests(
     effects: &[Effect],
     subject: Option<&str>,
     origin: Option<&str>,
+    parent_thread_id: Option<&str>,
+    ext: Option<&Value>,
 ) -> Result<Vec<Value>, AppError> {
     let vta_did =
         state.config.read().await.vta_did.clone().ok_or_else(|| {
@@ -73,16 +86,22 @@ pub(super) async fn mint_signed_requests(
 
     let class_value = serde_json::to_value(class)
         .map_err(|e| AppError::Internal(format!("serialize task class: {e}")))?;
-    let expires_at = chrono::DateTime::from_timestamp(pending.expires_at as i64, 0)
-        .ok_or_else(|| AppError::Internal("consent expiry out of range".into()))?
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let expires_at = i64::try_from(pending.expires_at)
+        .ok()
+        .and_then(crate::clock::from_unix_secs)
+        .map(crate::clock::rfc3339_secs)
+        .ok_or_else(|| AppError::Internal("consent expiry out of range".into()))?;
+
+    let approvers: Vec<&str> = members
+        .iter()
+        .filter(|a| !(pending.exclude_requester && *a == &pending.requester_did))
+        .map(String::as_str)
+        .collect();
+    let recipients: Vec<Option<&str>> = approvers.iter().copied().map(Some).collect();
+    let keys = super::own_prompt_keys_each(state, secret, &recipients).await?;
 
     let mut signed = Vec::new();
-    for approver in members {
-        if pending.exclude_requester && approver == &pending.requester_did {
-            continue;
-        }
-
+    for (approver, keys) in approvers.into_iter().zip(keys) {
         let mut payload = json!({
             "challenge": pending.challenge,
             "taskType": pending.type_uri,
@@ -107,29 +126,25 @@ pub(super) async fn mint_signed_requests(
             payload["statePin"] = serde_json::to_value(pin)
                 .map_err(|e| AppError::Internal(format!("serialize state pin: {e}")))?;
         }
+        if let Some(ext) = ext {
+            payload["ext"] = ext.clone();
+        }
 
-        let unsigned = json!({
+        let mut doc = json!({
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": TASK_CONSENT_REQUEST_0_1,
             "issuer": vta_did,
             "recipient": approver,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         });
+        if let Some(parent) = parent_thread_id {
+            doc["parentThreadId"] = json!(parent);
+        }
 
-        let proof = DataIntegrityProof::sign(
-            &unsigned,
-            &secret,
-            SignOptions::new()
-                .with_proof_purpose("authentication")
-                .with_cryptosuite(CryptoSuite::EddsaJcs2022),
-        )
-        .await
-        .map_err(|e| AppError::Internal(format!("sign task-consent request: {e}")))?;
-
-        let mut doc = unsigned;
-        doc["proof"] = serde_json::to_value(&proof)
-            .map_err(|e| AppError::Internal(format!("serialize proof: {e}")))?;
+        if !super::sign_prompt_with(&keys, &mut doc).await {
+            return Err(AppError::Internal("sign task-consent request".into()));
+        }
         signed.push(doc);
     }
 
@@ -178,7 +193,9 @@ async fn push_one(
         // this DID, via this mediator" must be on the record either way, so a
         // missing prompt can be attributed to a side rather than argued about.
         super::step_up::DevicePush::Queued { push, mediator } => tracing::info!(
-            approver = %approver, mediator = %mediator, push = %push,
+            approver = %vta_sdk::untrusted_text::sanitize_display(approver),
+            mediator = %vta_sdk::untrusted_text::sanitize_display(&mediator),
+            push = %push,
             "consent request queued for approver"
         ),
         // `warn`, not `debug`. This is the VTA deciding not to notify anybody
@@ -187,10 +204,22 @@ async fn push_one(
         // At debug it is invisible on a normal deployment, so the symptom
         // ("nothing pops up") is indistinguishable from a sleeping device, and
         // the operator has no way to tell which. That is not routine.
+        //
+        // Once per approver per window, not once per request (SEC-4254 VTI-B101):
+        // a requester can raise a consent request as often as its budget allows,
+        // and the operator needs the fact, not a copy of it per request. The rest
+        // drop to `debug`.
+        super::step_up::DevicePush::NoRoute {
+            configured_mediator,
+        } if !first_no_route_in_window(approver, now_secs()) => tracing::debug!(
+            approver = %vta_sdk::untrusted_text::sanitize_display(approver),
+            configured_mediator = ?configured_mediator,
+            "no mediator route for consent approver — NOT notifying (already warned this window)"
+        ),
         super::step_up::DevicePush::NoRoute {
             configured_mediator,
         } => tracing::warn!(
-            approver = %approver,
+            approver = %vta_sdk::untrusted_text::sanitize_display(approver),
             configured_mediator = ?configured_mediator,
             "no mediator route for consent approver — NOT notifying; the approver \
              learns of this request only if the requester relays it (a CLI cannot). \
@@ -201,6 +230,91 @@ async fn push_one(
              it too. The preceding log line says which."
         ),
         super::step_up::DevicePush::Refused => {}
+    }
+}
+
+/// How long one approver's "no mediator route" warning covers (VTI-B101).
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+const NO_ROUTE_WARN_WINDOW_SECS: u64 = 600;
+
+/// Approvers tracked at most; past it the map is cleared, which can only make a
+/// warning repeat early, never go missing.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+const NO_ROUTE_WARN_MAX_APPROVERS: usize = 1024;
+
+/// When each approver last got a full "no mediator route" warning.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+static NO_ROUTE_WARNED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Whether this is the first "no mediator route" for `approver` in the current
+/// window, recording it if so.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+fn first_no_route_in_window(approver: &str, now: u64) -> bool {
+    let mut warned = NO_ROUTE_WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    admit_no_route(&mut warned, approver, now)
+}
+
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+fn admit_no_route(
+    warned: &mut std::collections::HashMap<String, u64>,
+    approver: &str,
+    now: u64,
+) -> bool {
+    if let Some(&last) = warned.get(approver)
+        && now >= last
+        && now - last < NO_ROUTE_WARN_WINDOW_SECS
+    {
+        return false;
+    }
+    if warned.len() >= NO_ROUTE_WARN_MAX_APPROVERS && !warned.contains_key(approver) {
+        warned.clear();
+    }
+    warned.insert(approver.to_string(), now);
+    true
+}
+
+#[cfg(all(test, any(feature = "didcomm", feature = "tsp")))]
+mod no_route_warn_tests {
+    use super::*;
+
+    /// SEC-4254 VTI-B101: one full warning per approver per window, however
+    /// many requests hit the missing route.
+    #[test]
+    fn no_route_warns_once_per_approver_per_window() {
+        let mut m = std::collections::HashMap::new();
+        assert!(admit_no_route(&mut m, "did:key:zA", 1_000));
+        for t in 1_001..1_100 {
+            assert!(!admit_no_route(&mut m, "did:key:zA", t));
+        }
+        assert!(admit_no_route(&mut m, "did:key:zB", 1_050), "per approver");
+        assert!(admit_no_route(
+            &mut m,
+            "did:key:zA",
+            1_000 + NO_ROUTE_WARN_WINDOW_SECS
+        ));
+        // A clock that steps backwards warns again rather than going quiet.
+        assert!(admit_no_route(&mut m, "did:key:zB", 10));
+    }
+
+    #[test]
+    fn the_map_is_bounded() {
+        let mut m = std::collections::HashMap::new();
+        for i in 0..(NO_ROUTE_WARN_MAX_APPROVERS + 10) {
+            assert!(admit_no_route(&mut m, &format!("did:key:z{i}"), 5));
+        }
+        assert!(m.len() <= NO_ROUTE_WARN_MAX_APPROVERS);
     }
 }
 
@@ -235,7 +349,7 @@ pub(super) async fn push_granted(
             "type": TASK_CONSENT_GRANTED_0_1,
             "threadId": correlator,
             "recipient": requester,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {
                 "status": "granted",
                 "payloadDigest": wire_digest,

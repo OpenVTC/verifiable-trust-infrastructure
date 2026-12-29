@@ -464,7 +464,9 @@ pub struct MessagingConfig {
     /// Automatically provision a per-DID allow-all ACL on the mediator after
     /// establishing the DIDComm connection. Required when the mediator uses
     /// `ExplicitAllow` mode; harmless (and default-off) with `ExplicitDeny`.
-    /// Set `setup_acl = true` during setup to enable. Defaults to `false`.
+    /// `vtc setup` asks for it; either service's `setup --from` TOML and
+    /// `config.toml` take it as `[messaging] setup_acl`.
+    /// Defaults to `false`.
     #[serde(default)]
     pub setup_acl: bool,
     /// Drain this DID's mediator inbox over REST at startup, *before* the live
@@ -550,6 +552,249 @@ fn default_did_cache_capacity() -> u32 {
     DID_CACHE_CAPACITY_DEFAULT
 }
 
+/// `[crypto]`: the algorithm policy an operator sets without a software
+/// change (VTI-KEY-013).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct CryptoPolicyConfig {
+    /// Data Integrity cryptosuites this node no longer accepts, by name
+    /// (`ecdsa-jcs-2019`). A proof in a retired suite is refused by every
+    /// verifier on this node from the next start (or configuration reload).
+    /// Only suites this build accepts may be named, and not all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_cryptosuites: Vec<String>,
+    /// The lowest sealed-transfer wire version this node seals to: `1`
+    /// (X25519), `2` (X-Wing) or `3` (ML-KEM-1024). A recipient that offers
+    /// only an older suite is refused rather than sealed to. Absent: no floor.
+    /// `3` is accepted with a warning at boot: only requests that ask for v3
+    /// (`provision/integration/0.5`, `vta/attestation/mnemonic-export/1.3`,
+    /// `keys/import-wrapping-key/0.3`'s producers) are served, and every
+    /// external credential is refused, since no DID publishes an ML-KEM-1024
+    /// key to seal to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_sealed_transfer_version: Option<u8>,
+    /// VTA only: advertise `didcomm/v2;env=pq-hybrid` on the VTA's own DID
+    /// when its document lists an ML-KEM-1024 key-agreement key this VTA
+    /// holds, so senders that opt in use the hybrid post-quantum envelope
+    /// (`docs/05-design-notes/post-quantum-vta.md` §6.4). On by default. It
+    /// needs the VTA's mediator to be 0.64 or later: an older mediator refuses
+    /// to forward an authcrypt envelope whose `alg` is
+    /// `ECDH-1PU+MLKEM1024+A256KW` to a local recipient, so set it to `false`
+    /// behind one. Takes effect on the VTA's next own-DID update, never by an
+    /// automatic republication. A VTA whose own DID has no ML-KEM-1024 key is
+    /// unaffected.
+    ///
+    /// **Superseded by [`posture`](Self::posture)**, which sets it: `false`
+    /// is read as `posture = "classical"` for the own DID, with a warning at
+    /// boot. It never affected identities other than the VTA's own.
+    #[serde(default = "pq_hybrid_didcomm_default", skip_serializing_if = "is_true")]
+    pub pq_hybrid_didcomm: bool,
+    /// VTA only: the cryptographic posture (`vta/dids/_shared/0.5`
+    /// CONVENTIONS §21) of the VTA's own DID, and the posture a new service
+    /// identity is created in when `vta/dids/create` names none. Absent: the
+    /// own DID advertises the hybrid DIDComm profile as
+    /// `pq_hybrid_didcomm` says (on by default), and new identities are
+    /// `classical` — what this VTA did before postures. `pq` raises the
+    /// sealed-transfer floor to 3 ([`Self::sealed_transfer_floor`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture: Option<CryptoPostureSetting>,
+    /// VTA only: sign the VTA's DIDComm replies with its post-quantum
+    /// (ML-DSA-65) `authentication` key and send them anonymously encrypted,
+    /// `anoncrypt(sign(plaintext))`, instead of authcrypt (VTI-KEY-152). For
+    /// a deployment where the VTA's authentication to its clients has to
+    /// resist a quantum adversary: authcrypt authenticates its sender by its
+    /// classical key agreement alone, even in the hybrid envelope.
+    ///
+    /// **Off by default.** The signature is transferable proof that the VTA
+    /// sent the reply, which authcrypt avoids, and only a client that accepts
+    /// `anoncrypt(sign)` can read the reply (vta-sdk sessions do; the browser
+    /// wallet's DIDComm library does not yet). Needs the VTA's own DID to list
+    /// an ML-DSA-65 `authentication` key it holds (`hybrid` or `pq` posture);
+    /// boot warns when it does not, and a reply that cannot be signed with one
+    /// is not sent, never authcrypted instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pq_signed_didcomm: bool,
+}
+
+/// `[crypto] posture` (`vta/dids/_shared/0.5` CONVENTIONS §21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum CryptoPostureSetting {
+    /// Classical algorithms only.
+    Classical,
+    /// Post-quantum keys beside the classical ones.
+    Hybrid,
+    /// Post-quantum only toward peers: the hybrid DIDComm envelope alone.
+    Pq,
+}
+
+impl CryptoPostureSetting {
+    /// The wire name (`classical`, `hybrid`, `pq`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Classical => "classical",
+            Self::Hybrid => "hybrid",
+            Self::Pq => "pq",
+        }
+    }
+}
+
+fn pq_hybrid_didcomm_default() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+impl Default for CryptoPolicyConfig {
+    fn default() -> Self {
+        Self {
+            retired_cryptosuites: Vec::new(),
+            min_sealed_transfer_version: None,
+            pq_hybrid_didcomm: pq_hybrid_didcomm_default(),
+            posture: None,
+            pq_signed_didcomm: false,
+        }
+    }
+}
+
+/// Whether `[crypto] posture = "pq"` may be configured: the one switch that
+/// turns it on. A `pq` VTA accepts a posture or identity-creating request only
+/// when it carries a verifying ML-DSA proof (CONVENTIONS §21.5), which vta-sdk
+/// verifies now that Trust Task proof sets are supported (trust-tasks framework
+/// 0.7.0, SPEC §4.7.4). Off, `pq` is refused at load.
+pub const PQ_POSTURE_AVAILABLE: bool = true;
+
+/// Why `posture = "pq"` is refused while [`PQ_POSTURE_AVAILABLE`] is off.
+const PQ_POSTURE_UNAVAILABLE: &str = "[crypto] posture = \"pq\" is not available yet: a pq VTA \
+     accepts only requests proven with ML-DSA, which needs Trust Task proof sets (trust-tasks \
+     framework #57, then the libraries and vta-sdk). Use posture = \"hybrid\" meanwhile: it \
+     publishes the same post-quantum keys and keeps classical clients working";
+
+impl CryptoPolicyConfig {
+    /// Refuse a posture this build cannot serve (`pq` while
+    /// [`PQ_POSTURE_AVAILABLE`] is off). Checked when the config is loaded
+    /// and again by [`Self::apply`], before anything is served.
+    pub fn check_posture(&self) -> Result<(), crate::error::AppError> {
+        if self.posture == Some(CryptoPostureSetting::Pq) && !PQ_POSTURE_AVAILABLE {
+            return Err(crate::error::AppError::Config(
+                PQ_POSTURE_UNAVAILABLE.into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Apply the policy to this process
+    /// ([`vta_sdk::data_integrity_suites::retire`]). Called once at boot,
+    /// before anything verifies; an invalid list is `AppError::Config`, so a
+    /// node never starts accepting a suite its operator tried to retire.
+    pub fn apply(&self) -> Result<(), crate::error::AppError> {
+        self.check_posture()?;
+        let floor = self.sealed_transfer_floor()?;
+        for warning in self.posture_warnings() {
+            tracing::warn!("{warning}");
+        }
+        vta_sdk::data_integrity_suites::retire(&self.retired_cryptosuites).map_err(|e| {
+            crate::error::AppError::Config(format!("[crypto] retired_cryptosuites: {e}"))
+        })?;
+        if !self.retired_cryptosuites.is_empty() {
+            tracing::warn!(
+                retired = ?self.retired_cryptosuites,
+                "cryptosuites retired by configuration: proofs in them are refused (VTI-KEY-013)"
+            );
+        }
+        if let Some(min) = floor {
+            vta_sdk::sealed_transfer::set_minimum_version(min).map_err(|e| {
+                crate::error::AppError::Config(format!("[crypto] min_sealed_transfer_version: {e}"))
+            })?;
+            tracing::info!(
+                minimum = min,
+                "sealed transfers below this version are refused by configuration"
+            );
+            if min == 3 {
+                tracing::warn!("{FLOOR_3_REFUSES}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the VTA's own DID advertises the hybrid DIDComm profile
+    /// (`did_webvh::pq_accept`): as `posture` says when it is set, else as
+    /// `pq_hybrid_didcomm` does.
+    pub fn own_pq_hybrid_didcomm(&self) -> bool {
+        match self.posture {
+            Some(CryptoPostureSetting::Classical) => false,
+            Some(_) => true,
+            None => self.pq_hybrid_didcomm,
+        }
+    }
+
+    /// The posture a new service identity is created in when the request
+    /// names none: `posture`, else `classical`.
+    pub fn new_identity_posture(&self) -> CryptoPostureSetting {
+        self.posture.unwrap_or(CryptoPostureSetting::Classical)
+    }
+
+    /// The floor `posture` implies: 3 under `pq`, which holds no X25519 or
+    /// X-Wing transfer (CONVENTIONS §21.5), else none.
+    fn derived_sealed_transfer_floor(&self) -> Option<u8> {
+        (self.posture == Some(CryptoPostureSetting::Pq)).then_some(3)
+    }
+
+    /// The sealed-transfer floor in force: `min_sealed_transfer_version`,
+    /// checked (1 to 3), raised to what `posture` derives. An explicit value
+    /// may only raise the derived one.
+    pub fn sealed_transfer_floor(&self) -> Result<Option<u8>, crate::error::AppError> {
+        let explicit = match self.min_sealed_transfer_version {
+            None => None,
+            Some(v @ 1..=3) => Some(v),
+            Some(v) => {
+                return Err(crate::error::AppError::Config(format!(
+                    "[crypto] min_sealed_transfer_version must be 1, 2 or 3, not {v}"
+                )));
+            }
+        };
+        match (explicit, self.derived_sealed_transfer_floor()) {
+            (Some(v), Some(d)) if v < d => Err(crate::error::AppError::Config(format!(
+                "[crypto] min_sealed_transfer_version = {v} is below the floor {d} that \
+                 posture = \"pq\" requires; remove min_sealed_transfer_version (it is derived) \
+                 or set it to {d}"
+            ))),
+            (e, d) => Ok(e.max(d)),
+        }
+    }
+
+    /// What the operator should hear about the posture settings at boot.
+    pub fn posture_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.pq_hybrid_didcomm {
+            out.push(match self.posture {
+                None => "[crypto] pq_hybrid_didcomm is superseded by [crypto] posture: \
+                         pq_hybrid_didcomm = false is read as posture = \"classical\" for this \
+                         VTA's own DID. Replace it with posture = \"classical\""
+                    .to_string(),
+                Some(p) => format!(
+                    "[crypto] pq_hybrid_didcomm = false is ignored: [crypto] posture = \"{}\" \
+                     is set and decides. Remove pq_hybrid_didcomm",
+                    p.as_str()
+                ),
+            });
+        }
+        out
+    }
+}
+
+/// What a sealed-transfer floor of 3 refuses, said once at boot: every seal to
+/// a recipient that offers no ML-KEM-1024 key, which today is most of them.
+const FLOOR_3_REFUSES: &str = "[crypto] min_sealed_transfer_version = 3: only recipients that \
+     give an ML-KEM-1024 key are sealed to. Refused: provision/integration 0.3 and 0.4 requests \
+     (ask with --suite v3, 0.5), vta/attestation/mnemonic-export 1.1 and 1.2 and a 1.3 request \
+     without mlKem1024Key, every bootstrap request or `vta bootstrap seal` recipient that is not \
+     version 3, and every external/credentials/issue (no DID publishes an ML-KEM-1024 key to seal \
+     to). Imports sealed to this node are still opened; set 2 to serve X-Wing recipients";
+
 impl Default for DidCacheConfig {
     fn default() -> Self {
         Self {
@@ -618,16 +863,30 @@ pub struct AuditConfig {
     /// Number of days to retain audit logs (default 28).
     #[serde(default = "default_audit_retention_days")]
     pub retention_days: u32,
+    /// Seconds between signed audit checkpoints (`vta_audit::checkpoint`):
+    /// commitments to the log's head and entry count, signed with the node's
+    /// own key, that make a shortened or rewritten log detectable. Default 900
+    /// (15 minutes); the interval is the window in which new entries are
+    /// covered by the unkeyed hash chain alone. `0` disables checkpoints, which
+    /// leaves the log only hash-chained. Anything below 60 is raised to 60: each
+    /// checkpoint walks the whole log.
+    #[serde(default = "default_checkpoint_interval_secs")]
+    pub checkpoint_interval_secs: u64,
 }
 
 fn default_audit_retention_days() -> u32 {
     28
 }
 
+fn default_checkpoint_interval_secs() -> u64 {
+    900
+}
+
 impl Default for AuditConfig {
     fn default() -> Self {
         Self {
             retention_days: default_audit_retention_days(),
+            checkpoint_interval_secs: default_checkpoint_interval_secs(),
         }
     }
 }
@@ -801,6 +1060,133 @@ impl Default for LogConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `pq_hybrid_didcomm` is on when `[crypto]` is absent or does not name
+    /// it, and an explicit `false` turns it off (a mediator before 0.64).
+    #[test]
+    fn pq_hybrid_didcomm_defaults_on() {
+        assert!(CryptoPolicyConfig::default().pq_hybrid_didcomm);
+        let parse = |t: &str| toml::from_str::<CryptoPolicyConfig>(t).unwrap();
+        assert!(parse("").pq_hybrid_didcomm);
+        assert!(parse("retired_cryptosuites = []").pq_hybrid_didcomm);
+        assert!(!parse("pq_hybrid_didcomm = false").pq_hybrid_didcomm);
+        let off = CryptoPolicyConfig {
+            pq_hybrid_didcomm: false,
+            ..Default::default()
+        };
+        assert!(!parse(&toml::to_string(&off).unwrap()).pq_hybrid_didcomm);
+        assert!(parse(&toml::to_string(&CryptoPolicyConfig::default()).unwrap()).pq_hybrid_didcomm);
+    }
+
+    #[test]
+    fn vti_key_152_pq_signed_didcomm_defaults_off() {
+        let parse = |t: &str| toml::from_str::<CryptoPolicyConfig>(t).unwrap();
+        assert!(!CryptoPolicyConfig::default().pq_signed_didcomm);
+        assert!(!parse("").pq_signed_didcomm);
+        assert!(parse("pq_signed_didcomm = true").pq_signed_didcomm);
+        let on = CryptoPolicyConfig {
+            pq_signed_didcomm: true,
+            ..Default::default()
+        };
+        assert!(parse(&toml::to_string(&on).unwrap()).pq_signed_didcomm);
+        assert!(
+            !toml::to_string(&CryptoPolicyConfig::default())
+                .unwrap()
+                .contains("pq_signed_didcomm")
+        );
+    }
+
+    #[test]
+    fn a_sealed_transfer_floor_is_one_to_three() {
+        let floor = |v| {
+            CryptoPolicyConfig {
+                min_sealed_transfer_version: v,
+                ..Default::default()
+            }
+            .sealed_transfer_floor()
+        };
+        assert_eq!(floor(None).unwrap(), None);
+        assert_eq!(floor(Some(2)).unwrap(), Some(2));
+        assert_eq!(floor(Some(3)).unwrap(), Some(3));
+        assert!(floor(Some(0)).is_err());
+        let err = floor(Some(4)).unwrap_err().to_string();
+        assert!(err.contains("1, 2 or 3"), "{err}");
+    }
+
+    /// `[crypto] posture`: absent keeps what this VTA did before postures —
+    /// the own DID as `pq_hybrid_didcomm` says, new identities classical.
+    #[test]
+    fn an_absent_posture_keeps_todays_behaviour() {
+        let c: CryptoPolicyConfig = toml::from_str("").unwrap();
+        assert_eq!(c.posture, None);
+        assert!(c.own_pq_hybrid_didcomm());
+        assert_eq!(c.new_identity_posture(), CryptoPostureSetting::Classical);
+        assert_eq!(c.sealed_transfer_floor().unwrap(), None);
+        assert!(c.posture_warnings().is_empty());
+    }
+
+    #[test]
+    fn the_old_setting_is_read_as_classical_with_a_warning() {
+        let c: CryptoPolicyConfig = toml::from_str("pq_hybrid_didcomm = false").unwrap();
+        assert!(!c.own_pq_hybrid_didcomm());
+        let w = c.posture_warnings();
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("posture = \"classical\""), "{w:?}");
+        // posture decides when both are set.
+        let c: CryptoPolicyConfig =
+            toml::from_str("pq_hybrid_didcomm = false\nposture = \"hybrid\"").unwrap();
+        assert!(c.own_pq_hybrid_didcomm());
+        assert!(c.posture_warnings()[0].contains("ignored"));
+    }
+
+    #[test]
+    fn pq_derives_floor_three_and_an_explicit_floor_only_raises_it() {
+        let c = |toml_src: &str| toml::from_str::<CryptoPolicyConfig>(toml_src).unwrap();
+        assert_eq!(
+            c("posture = \"pq\"").sealed_transfer_floor().unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            c("posture = \"hybrid\"").sealed_transfer_floor().unwrap(),
+            None
+        );
+        assert_eq!(
+            c("posture = \"hybrid\"\nmin_sealed_transfer_version = 2")
+                .sealed_transfer_floor()
+                .unwrap(),
+            Some(2)
+        );
+        let err = c("posture = \"pq\"\nmin_sealed_transfer_version = 2")
+            .sealed_transfer_floor()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only") || err.contains("below"), "{err}");
+        assert_eq!(
+            c("posture = \"pq\"").new_identity_posture(),
+            CryptoPostureSetting::Pq
+        );
+    }
+
+    /// `pq` needs Trust Task proof sets; until [`PQ_POSTURE_AVAILABLE`] it is
+    /// refused at load, naming `hybrid`, rather than served and then refusing
+    /// every request.
+    #[test]
+    fn pq_is_refused_at_load_until_proof_sets_land() {
+        let c: CryptoPolicyConfig = toml::from_str("posture = \"pq\"").unwrap();
+        if PQ_POSTURE_AVAILABLE {
+            assert!(c.check_posture().is_ok());
+        } else {
+            let err = c.check_posture().unwrap_err().to_string();
+            assert!(err.contains("proof sets"), "{err}");
+            assert!(err.contains("posture = \"hybrid\""), "{err}");
+            // Boot refuses it too, before anything is applied.
+            assert_eq!(c.apply().unwrap_err().to_string(), err);
+        }
+        for ok in ["", "posture = \"classical\"", "posture = \"hybrid\""] {
+            let c: CryptoPolicyConfig = toml::from_str(ok).unwrap();
+            assert!(c.check_posture().is_ok(), "{ok}");
+        }
+    }
 
     /// `AuthConfig`'s Debug impl MUST NOT print the JWT signing key —
     /// it's the Ed25519 private key used to sign every access token. A

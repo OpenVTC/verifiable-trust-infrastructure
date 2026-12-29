@@ -61,7 +61,7 @@ fn signed(id: &str, payload: Value) -> Value {
     let doc = json!({
         "id": id,
         "type": KEYS_CREATE,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": caller(),
         "recipient": RECIPIENT,
         "payload": payload,
@@ -102,7 +102,7 @@ async fn key_count(router: &axum::Router, token: &str, id: &str) -> usize {
     let doc = json!({
         "id": id,
         "type": KEYS_LIST,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": caller(),
         "recipient": RECIPIENT,
         "payload": { "contextId": CONTEXT },

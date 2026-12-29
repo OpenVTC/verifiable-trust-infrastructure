@@ -31,6 +31,7 @@ fn signal(error: Option<&VtcError>) -> Signal {
     };
     match error {
         VtcError::Http { .. }
+        | VtcError::HttpStatus { .. }
         | VtcError::NotFound { .. }
         | VtcError::SignIn { .. }
         | VtcError::Refused { .. }

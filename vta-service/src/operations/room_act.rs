@@ -243,19 +243,35 @@ pub async fn authentication_key(
     auth: &AuthClaims,
     did: &str,
 ) -> Result<PersonaKey, AppError> {
+    held_authentication_key(state, auth, did)
+        .await?
+        .ok_or_else(|| AppError::Forbidden(no_authentication_key(did)))
+}
+
+/// [`authentication_key`] with its absence kept apart from a failed read: `None` when
+/// `did`'s document lists no key this agent holds, and the caller may use, under
+/// `authentication`. Only a change to that document ends the absence, so a caller that
+/// would retry on a timer needs to tell the two apart.
+pub async fn held_authentication_key(
+    state: &AppState,
+    auth: &AuthClaims,
+    did: &str,
+) -> Result<Option<PersonaKey>, AppError> {
     persona_key_for(
         PersonaStores::from_state(state),
         auth,
         did,
         Relationship::Authentication,
     )
-    .await?
-    .ok_or_else(|| {
-        AppError::Forbidden(format!(
-            "this agent holds no key that `{did}` lists for `authentication` and that you may \
-             use, so it cannot send a room request as that member"
-        ))
-    })
+    .await
+}
+
+/// Why [`authentication_key`] refuses `did`.
+pub fn no_authentication_key(did: &str) -> String {
+    format!(
+        "this agent holds no key that `{did}` lists for `authentication` and that you may \
+         use, so it cannot send a room request as that member"
+    )
 }
 
 /// Sign `document` as `did` for `authentication`, through the gated oracle, and set its
@@ -266,6 +282,14 @@ pub async fn sign_as(
     did: &str,
     mut document: Value,
 ) -> Result<Value, AppError> {
+    // The document is the caller's: never one the signing classification keeps
+    // to the vault or does not classify (VTI-KEY-089), whatever table of room
+    // types the caller passed first.
+    if let Some(refusal) =
+        crate::operations::signing_classification::general_signer_refusal(&document)
+    {
+        return Err(AppError::Forbidden(refusal.message("rooms/keys/act")));
+    }
     let key = authentication_key(state, auth, did).await?;
     let obj = document
         .as_object_mut()
@@ -274,16 +298,7 @@ pub async fn sign_as(
     obj.insert("issuer".into(), Value::String(did.to_string()));
 
     let signer = VtaKeySigner::new(
-        crate::operations::room_issuance::SigningContext {
-            keys_ks: &state.keys_ks,
-            imported_ks: &state.imported_ks,
-            internal_ks: &state.internal_ks,
-            contexts_ks: &state.contexts_ks,
-            acl_ks: &state.acl_ks,
-            seed_store: &state.seed_store,
-            audit: &state.audit_sink,
-            auth,
-        },
+        crate::operations::room_issuance::SigningContext::of(state, auth),
         key.key_id,
         key.verification_method,
     );

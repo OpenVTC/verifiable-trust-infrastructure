@@ -30,8 +30,8 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use vti_passkey::webauthn::{CreationChallengeResponse, RequestChallengeResponse};
 use vti_rooms_dtg::test_support::Party;
-use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
 
 use vtc_service::acl::bound_step_up::{self, Gate};
 use vtc_service::acl::{VtcAclEntry, VtcRole, store_acl_entry};
@@ -42,7 +42,7 @@ use crate::common::webauthn_harness::SoftEd25519Authenticator;
 const REDEEM_START: &str = "https://trusttasks.org/spec/auth/passkey/enroll/redeem/start/0.1";
 const REDEEM_FINISH: &str = "https://trusttasks.org/spec/auth/passkey/enroll/redeem/finish/0.1";
 const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
-const BREAK_GLASS: &str = "https://trusttasks.org/spec/git-ns/right/break-glass/0.2";
+const BREAK_GLASS: &str = "https://trusttasks.org/spec/git-ns/right/break-glass/0.3";
 /// `MockVtcTransport`'s WebAuthn relying party.
 const RP_ORIGIN: &str = "https://vtc.test";
 const WAIT: Duration = Duration::from_secs(20);
@@ -73,6 +73,7 @@ async fn seed(mock: &MockVtcTransport, did: &str, role: VtcRole) {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -163,7 +164,7 @@ fn payload_ok(doc: &Value, what: &str) -> Value {
     doc["payload"].clone()
 }
 
-/// A webauthn-rs result as the browser's published JSON.
+/// A relying-party result as the browser's published JSON.
 fn published(v: impl serde::Serialize) -> Value {
     fn strip_nulls(v: &mut Value) {
         if let Value::Object(map) = v {

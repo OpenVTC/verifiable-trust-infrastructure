@@ -52,6 +52,20 @@ authorization had passed. #2–#4 were not blocked by anything.
    subtree.** Loading "internally" is safe only when the VTA fixed the key id
    (`{vta_did}#key-0`). An id that came from stored caller data is held to the
    resource's context.
+8. **The instance-secret subtree `m/26'/10'` is reserved** for the VTA's own
+   instance secrets: no key record there, and no delegated signature.
+9. **An existing key is recorded again only in the context that owns it.** A
+   key named for a new record (a new `did:webvh`'s `signingKeyId` /
+   `kaKeyId`) must have its record in the target context and a path that
+   context owns by rule 3. A caller reaching two contexts could otherwise copy
+   one's key into the other, under the other's holders. Rule 6 does not catch
+   a child's path recorded in its parent (it is inside the parent's base), so a
+   release applies this owner test to every derived record it exports.
+   Ownership is evaluated against the contexts that exist at the time of the
+   check, read whole (`key_custody::list_custody_contexts`, over
+   `contexts::list_contexts_strict`): an unreadable context row refuses the
+   check, audited, rather than being skipped, because a skipped child would
+   hand its paths to its parent. A release of many keys reads them once.
 
 Every refusal is audited (`key.custody_violation`,
 `authority.instance_required`, outcome `denied`, reason in `detail`;
@@ -63,10 +77,11 @@ signatures are audited with the path and a SHA-256 of what was signed
 
 | Door | Code | Rules |
 |---|---|---|
-| Pure checks + `RecordKey` (holds the root privately; derives only at the record's own path) | `vta-keys/src/custody.rs` | 3–7 |
-| Instance authority, per-record derivation, explicit paths, delegated identities, referenced keys, boot scan, all audited | `vta-service/src/operations/key_custody.rs` | 1, 3–7 |
+| Pure checks + `RecordKey` (holds the root privately; derives only at the record's own path) | `vta-keys/src/custody.rs` | 3–9 |
+| Instance authority, per-record derivation, explicit paths, delegated identities, referenced keys, a key's own context, boot scan, all audited | `vta-service/src/operations/key_custody.rs` | 1, 3–7, 9 |
 | Seed list/rotate gate (in the operation, shared by all three transports) | `operations/seeds.rs` | 1 |
 | Every network-reachable derivation of a stored record (`get_key_secret`, `get_key_secret_internal`, `sign_payload`, holder keys, `did:webvh` key load) | `key_custody::derive_record_key` | 6 |
+| A caller-named key for a new `did:webvh`, and every release (`keys/export-secret`, `vta/contexts/secrets`) | `key_custody::require_key_of_context` | 9 |
 | Vault signing loaders + `vault/upsert` | `operations/vault/mod.rs`, `trust_tasks/vault.rs` | 7 |
 | Boot-time scan (reports, never revokes) | `server.rs` → `key_custody::scan_key_custody` | 3 |
 | Raw-access census | `vta-service/tests/it/key_custody_census.rs` | all |
@@ -92,6 +107,96 @@ operation decides and audits once.
   `custody::is_strictly_within`.
 - A role check (`require_admin`, `AdminAuth`, `Gate::Admin`) never answers a
   scope question. See also `acl-scope-semantics.md`.
+
+## Key purposes (VTI-KEY-021)
+
+Custody answers *who may reach* a key; it does not say *what the key is for*.
+VTI-KEY-021 — "A key authorized for one purpose MUST NOT be used for another"
+— needs the second answer, and the record had no place for it: "an Ed25519 key
+in this context" was read as "may be an administrator's credential", so a DID's
+own verification-method key could become an admin `did:key` (#3198).
+
+Every key record now carries a **purpose the VTA sets on the path that creates
+it** (`vta_sdk::keys::KeyPurpose`, rules in `vta_keys::purpose`):
+
+| Purpose | Written by |
+|---|---|
+| `didVerificationMethod` | every DID mint and update: `did:webvh` (setup, TEE autogen, `vta/webvh/dids/create`, templates, added slots, rotation), `did:webs` (create, role keys, the committed next key), level-2 role keys other than `update`, the sealed-transfer key |
+| `didUpdate` | `did:webvh` pre-rotation keys, the `did:webs` next key, a level-2 `update` key and its committed successor |
+| `adminCredential` | provision-integration's admin mint, `vta create-did-key --admin` |
+| `didKeyIdentity` | provision-integration's integration `did:key`, `vta create-did-key` without `--admin` |
+| `freeStanding` | `keys/create`, `keys/import` |
+
+A caller never chooses it. It is **storage only**: the shared `keys/_shared`
+`KeyRecord` has no such member (`additionalProperties: false`), so
+`wire_record` strips it as it strips `owner_handle`, and it survives a
+`keys/rename` (the record moves whole).
+
+Records written before purposes existed are backfilled at boot
+(`backfill_purposes`) from the id the VTA stored them under: a DID URL other
+than a `did:key`'s own is a key of that DID — sound because `keys/create`,
+`keys/import` and `keys/rename` refuse such an id — and any other id is a
+caller's free-standing key. A `did:key:<mb>#<mb>` record is left unmarked (it
+was minted both as admin credentials and as integration identities, and
+neither makes it another DID's key). Until the backfill runs,
+`KeyRecord::effective_purpose` reads the same inference.
+
+**A DID's keys are never renamed.** `keys/rename` refuses a key whose purpose
+— recorded, or for an unmarked record read off its id — is `didVerificationMethod`
+or `didUpdate`: such a key is named by its DID URL (`keys/_shared/0.2`
+CONVENTIONS §6.1), and the VTA finds a DID's keys by those ids. The refusal is
+in the operation (`operations::keys::rename_key`), so every transport shares it,
+with one `key.rename` / `denied` audit row and a `security_alert` log line.
+Renaming a key *to* a DID URL is refused too, so a rename never moves a key
+into or out of a DID document. A `did:key`'s own key (an admin credential, an
+integration identity) is not a DID document's key in this sense — no one
+maintains that document — and is still renamed.
+
+On the wire, `keys/rename/0.2` answers all three of its consumer item 3a
+refusals with the declared `keys:invalidArgument` (trust-tasks-tf #1528): a
+DID document's key, a DID-URL `newKeyId`, and a DID-URL `keyId` sent with
+`keyOwner`. The order keeps the code from saying anything about keys out of
+reach: `permissionDenied` (not an administrator) first; then the two request
+shapes, decided before any lookup; then a key the caller cannot reach,
+answered `keys:notFound` exactly as an absent one; and only then the
+DID-document check. The refusal's message carries the fix, and `pnm keys
+rename` prints it beside the code: address the key by its DID URL (`pnm keys
+list`), run `pnm did-mgmt dids realign-keys <did>` if its record lost that id,
+or rotate the DID's keys to replace it. `keys/rename/0.1` declares no such code,
+so there the same refusals stay `malformedRequest`.
+
+So the one case the backfill cannot recover — a DID's key renamed to a bare
+name **before the upgrade**, which it marks `freeStanding` — can no longer
+arise; it exists only in stores that did it before. `pnm did-mgmt dids
+realign-keys <did>` repairs it for a `did:webvh`: it matches records to the
+document's methods by public key, names each after its method again and
+records `didVerificationMethod`, after which a rename is refused.
+
+### A DID's key is never an ACL subject
+
+The purpose is read where it matters most: no ACL entry is written for a
+`did:key` whose key is a `didVerificationMethod` or `didUpdate` key the VTA
+holds, in any status and whatever role is asked for
+(`operations::acl_subject::refuse_a_did_documents_key`). Every writer asks it
+first — `acl/grant` (and the v1 create it calls), the
+`acl/swap-key` new subject (including provision-integration's claim
+rotation), provision-integration's admin grant, and offline
+`vta acl create`, `vta import-did`, `vta bootstrap-admin`,
+`vta contexts create --admin-did`, `vta contexts reprovision --admin-key` and
+`vta setup --from`. A refusal is logged with `security_alert = true`, audited
+as `acl.subject_refused` (`denied`, the key id and purpose in `detail`), and
+answered with the fix: a key of the subject's own, minted locally or by a
+reprovision without `--admin-key`. The answer does not name the DID whose key
+it is. A `did:key` the VTA minted as an admin credential or an integration
+identity, a free-standing key, and every key the VTA does not hold are allowed.
+
+Exporting a DID's verification-method secret to a context admin stays
+allowed: `contexts create/bootstrap --did`, `fetch_context_secrets` and
+`pnm messaging` hand a DID's keys to the service that operates as that DID,
+under the `key-export` capability and audited (VTI-VTA-002/003); the
+non-export requirements (VTI-KEY-110/112/113) bind attestation and update keys
+only at assurance levels 2 and 3. What an export must not enable — the key
+becoming an administrator's credential — is refused here instead.
 
 ## Known edges, deliberately left
 

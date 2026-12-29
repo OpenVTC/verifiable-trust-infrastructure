@@ -30,7 +30,6 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -66,8 +65,11 @@ const INTERNAL_KEY_PREFIX: &str = "internal:";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreProvenance {
     pub restore_id: String,
-    pub applied_at: DateTime<Utc>,
-    pub staged_at: DateTime<Utc>,
+    /// Stored as chrono's serde form (RFC 3339, `Z`), as before.
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub applied_at: std::time::SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub staged_at: std::time::SystemTime,
     pub staged_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_did: Option<String>,
@@ -81,6 +83,10 @@ pub struct RestoreProvenance {
     /// different identity; each needs `did-mgmt dids register` again.
     #[serde(default)]
     pub hosted_dids_detached: Vec<String>,
+    /// The restore was a move: the source was retired, and its hosted-DID
+    /// registrations stayed attached.
+    #[serde(default)]
+    pub moved: bool,
     /// Whether the restore has been written to the audit trail yet. The
     /// trail is part of the state the restore replaced, so the row is written
     /// by the first boot that has an audit sink, not by the restore itself.
@@ -228,7 +234,10 @@ impl ReadyRestore {
         wipe(target).await?;
         write_state(target, payload, &seed).await?;
         let internal_keys_lost = reconcile_internal_keys(target).await?;
-        let hosted_dids_detached = if meta.cross_identity {
+        // A copy of another identity must not republish over the source's
+        // slots, so its registrations are detached. A move retired the source,
+        // and this VTA is the same owner (it holds the same keys): they stay.
+        let hosted_dids_detached = if meta.cross_identity && !meta.moved {
             detach_hosted_dids(target).await?
         } else {
             Vec::new()
@@ -237,7 +246,7 @@ impl ReadyRestore {
 
         let provenance = RestoreProvenance {
             restore_id: meta.restore_id.clone(),
-            applied_at: Utc::now(),
+            applied_at: affinidi_time::now(),
             staged_at: meta.staged_at,
             staged_by: meta.staged_by.clone(),
             source_did: payload.config.vta_did.clone(),
@@ -245,6 +254,7 @@ impl ReadyRestore {
             target_environment: target.environment,
             internal_keys_lost,
             hosted_dids_detached,
+            moved: meta.moved,
             audited: false,
         };
         target
@@ -295,7 +305,7 @@ async fn wipe(target: &BackupTarget<'_>) -> Result<(), AppError> {
         if *name == vta_keyspaces::BOOTSTRAP || *name == vta_keyspaces::INTERNAL_KEYS {
             continue;
         }
-        let ks = target.store.keyspace(name)?;
+        let ks = target.store.unsealed_keyspace(name)?;
         for key in ks.prefix_keys(Vec::<u8>::new()).await? {
             ks.remove(key).await?;
         }
@@ -372,6 +382,8 @@ async fn write_state(
                     .decode(v)
                     .map_err(|e| AppError::Validation(format!("restored row value: {e}")))?,
             );
+            // Checked before staging too; this is the write.
+            crate::ops::check_restored_acl_row(&dump.name, &key, &value)?;
             ks.insert_raw(key, value.to_vec()).await?;
         }
     }
@@ -396,7 +408,9 @@ async fn reconcile_internal_keys(target: &BackupTarget<'_>) -> Result<Vec<String
         }
     }
 
-    let bare = target.store.keyspace(vta_keyspaces::INTERNAL_KEYS)?;
+    let bare = target
+        .store
+        .unsealed_keyspace(vta_keyspaces::INTERNAL_KEYS)?;
     let sealed = target.keyspace(vta_keyspaces::INTERNAL_KEYS)?;
     let mut kept = std::collections::BTreeSet::new();
     for key in bare.prefix_keys(Vec::<u8>::new()).await? {
@@ -499,7 +513,12 @@ async fn write_deployment_rows(
             if let Some(did) = &restored.vta_did {
                 // The enclave's identity lives in the store (config is
                 // parent-delivered each boot, and a stored identity wins over
-                // it — `did_autogen`), so this is what makes it stick.
+                // it — `did_autogen`), so this is what makes it stick. A
+                // key-role identity's raise marker (`webvh ▸ own_raised:`,
+                // which makes boot read its document strictly) is not written
+                // here: it is a backed-up row like the log, carried by the
+                // restore itself, never environment-bound. The enclave test
+                // in `restore_tests` holds the three together.
                 keys.insert_raw(TEE_VTA_DID_KEY, did.as_bytes().to_vec())
                     .await?;
                 if let Some(log) = target

@@ -58,8 +58,10 @@ pub struct MirroredRoom {
     pub room_id: String,
     /// Base URL of the write-primary.
     pub primary_url: String,
-    /// The primary's DID, when known. Used to bind this mirror's presentation
-    /// to it, so a captured one is worthless elsewhere.
+    /// The primary's DID. Binds this mirror's presentation to it, so a captured
+    /// one is worthless elsewhere, and is the DID every answer from the primary
+    /// must be signed by: a pull without it is refused. (Absent in a stored
+    /// config reads as absent, so the refusal names the room.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_did: Option<String>,
     /// The membership credential the room issued this mirror.
@@ -103,19 +105,15 @@ impl MirrorConfig {
     /// It holds a private key and a room's credentials, so it gets the same
     /// treatment as every other secret this workspace writes to disk. The
     /// hardening is applied rather than merely asserted: a config an operator
-    /// created with a permissive umask is the common case, and refusing to
-    /// start over it would teach them to `chmod` and move on rather than fixing
-    /// anything. A failure to tighten is *not* fatal — it is logged, because a
-    /// filesystem that cannot express the mode (a mounted volume, a container
-    /// overlay) is not a reason to refuse to mirror.
+    /// created with a permissive umask is the common case, so it is tightened to
+    /// `0600` rather than refused. What is refused is a file that is *still*
+    /// readable by other accounts afterwards — a filesystem that ignores the
+    /// mode used to earn a warning and the key was read anyway (SEC-4254,
+    /// VTI-B023). Keep the config on a filesystem that honours file modes.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        if let Err(e) = vti_common::secure_file::restrict_file_to_owner(path) {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "could not restrict the mirror config to its owner; it holds a private key"
-            );
-        }
+        vti_common::secure_file::ensure_file_owner_only(path).map_err(|e| {
+            anyhow::anyhow!("refusing to read the mirror config, which holds a private key: {e}")
+        })?;
         let raw = std::fs::read_to_string(path)?;
         Ok(serde_json::from_str(&raw)?)
     }
@@ -153,10 +151,15 @@ pub async fn pull_once(state: &HostState, mirror: &MirroredRoom) -> anyhow::Resu
         );
     }
 
-    let client = VtcClient::anonymous(
-        &mirror.primary_url,
-        mirror.primary_did.as_deref().unwrap_or("did:key:zPrimary"),
-    );
+    // Every answer is believed only if the primary signed it, so the primary's DID must be
+    // known: without it there is no one to hold the proof to.
+    let Some(primary_did) = mirror.primary_did.as_deref() else {
+        anyhow::bail!(
+            "room `{}` names no primary DID (`primary_did`); a mirror checks the proof on each answer against it",
+            mirror.room_id
+        );
+    };
+    let client = VtcClient::anonymous(&mirror.primary_url, primary_did);
     let session = RoomSession::new(
         &mirror.room_id,
         mirror.membership.clone(),
@@ -244,8 +247,9 @@ pub async fn pull_once(state: &HostState, mirror: &MirroredRoom) -> anyhow::Resu
         let at = |name: &str| {
             full.get(name)
                 .and_then(serde_json::Value::as_str)
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .and_then(|t| u64::try_from(t.timestamp()).ok())
+                .and_then(vti_rooms::clock::parse_rfc3339)
+                .filter(|t| *t >= std::time::UNIX_EPOCH)
+                .map(vti_rooms::clock::unix_secs)
         };
         record.created_at = at("createdAt");
         record.body_stored_at = at("bodyStoredAt");

@@ -18,7 +18,7 @@ use std::io::Write as _;
 use std::num::NonZeroU64;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 use vta_sdk::client::{RoomAction, RoomRegistration, VtaClient};
 
 use super::rooms::RoomTarget;
@@ -74,30 +74,27 @@ fn write_new(path: &Path, contents: &[u8]) -> CmdResult {
 pub fn validity(
     valid_until: Option<&str>,
     valid_for: Option<&str>,
-) -> Result<Option<DateTime<Utc>>, Box<dyn std::error::Error>> {
+) -> Result<Option<SystemTime>, Box<dyn std::error::Error>> {
     match (valid_until, valid_for) {
         (Some(_), Some(_)) => Err("give --valid-until or --expires, not both".into()),
         (Some(t), None) => {
-            let at = DateTime::parse_from_rfc3339(t)
-                .map_err(|e| {
-                    format!(
-                        "--valid-until `{t}` is not an RFC 3339 time (2027-01-01T00:00:00Z): {e}"
-                    )
-                })?
-                .with_timezone(&Utc);
-            if at <= Utc::now() {
+            let at = affinidi_time::parse_rfc3339(t).map_err(|e| {
+                format!("--valid-until `{t}` is not an RFC 3339 time (2027-01-01T00:00:00Z): {e}")
+            })?;
+            if at <= affinidi_time::now() {
                 return Err(format!("--valid-until `{t}` is already in the past").into());
             }
             Ok(Some(at))
         }
         (None, Some(d)) => {
             let secs = crate::duration::parse_duration_secs(d)?;
-            let secs = i64::try_from(secs).map_err(|_| format!("--expires `{d}` is too long"))?;
-            Ok(Some(
-                Utc::now()
-                    + chrono::Duration::try_seconds(secs)
-                        .ok_or_else(|| format!("--expires `{d}` is too long"))?,
-            ))
+            // Too long is what the request could not carry: past what RFC 3339
+            // writes, or what this clock holds.
+            affinidi_time::now()
+                .checked_add(std::time::Duration::from_secs(secs))
+                .filter(|at| vta_sdk::tt_time::rfc3339_secs(*at).is_ok())
+                .map(Some)
+                .ok_or_else(|| format!("--expires `{d}` is too long").into())
         }
         (None, None) => Ok(None),
     }
@@ -342,7 +339,7 @@ pub async fn cmd_rooms_owner_invite(
     room_id: &str,
     signing_key_id: &str,
     subject: &str,
-    valid_until: Option<DateTime<Utc>>,
+    valid_until: Option<SystemTime>,
     out: &Path,
 ) -> CmdResult {
     if out.exists() {
@@ -449,7 +446,7 @@ pub async fn cmd_rooms_owner_issue_membership(
     room_id: &str,
     signing_key_id: &str,
     subject: &str,
-    valid_until: Option<DateTime<Utc>>,
+    valid_until: Option<SystemTime>,
     output: IssuedOutput<'_>,
 ) -> CmdResult {
     require_destination(&output)?;
@@ -480,7 +477,7 @@ pub async fn cmd_rooms_owner_issue_authority(
     signing_key_id: &str,
     subject: &str,
     actions: &[String],
-    valid_until: Option<DateTime<Utc>>,
+    valid_until: Option<SystemTime>,
     output: IssuedOutput<'_>,
 ) -> CmdResult {
     let actions = parse_actions(actions)?;
@@ -553,7 +550,7 @@ pub async fn cmd_rooms_keys_key_package(
     println!(
         "{verb} for {room_id}: wrote {}, unused until {}.",
         out.display(),
-        crate::duration::format_local_datetime(resp.expires_at)
+        crate::duration::format_local_datetime(resp.expires_at.system_time())
     );
     println!(
         "  Next: send it to the room's owner for `pnm rooms owner group-add --key-package {}`, \
@@ -740,6 +737,7 @@ async fn held_epoch(client: &VtaClient, room_id: &str) -> Result<u64, Box<dyn st
 
 /// `rooms keys backfill` — have this VTA fetch the room's epoch key chain from the host,
 /// walking down until it reads the whole retained history or the host has no more.
+#[allow(deprecated)] // The 0.2 response is 0.3's; the SDK sends 0.2, still served.
 pub async fn cmd_rooms_keys_backfill(
     client: &VtaClient,
     room_id: &str,
@@ -798,7 +796,7 @@ pub async fn cmd_rooms_keys_list(client: &VtaClient) -> CmdResult {
 /// `rooms keys list --host-did` — [`cmd_rooms_keys_list`], with each room's own name read
 /// from that host (`rooms/keys/profile/read`), as the member each entry is held as.
 pub async fn cmd_rooms_keys_list_named(client: &VtaClient, host_did: Option<&str>) -> CmdResult {
-    let list = client.room_list_v0_3(true).await?;
+    let list = client.room_list_v0_4(true).await?;
     if crate::render::is_json_output() {
         crate::render::print_json(&list.rooms)?;
         return Ok(());
@@ -1346,7 +1344,7 @@ mod tests {
             current
         );
         // The result is a profile the SDK sends.
-        serde_json::from_value::<vti_specs::rooms::keys::profile::write::v0_1::RoomProfile>(set)
+        serde_json::from_value::<vti_specs::rooms::keys::profile::write::v0_2::RoomProfile>(set)
             .expect("a RoomProfile");
     }
 
@@ -1363,7 +1361,7 @@ mod tests {
     fn validity_takes_either_form_and_refuses_the_past() {
         assert!(validity(None, None).unwrap().is_none());
         let soon = validity(None, Some("1h")).unwrap().unwrap();
-        assert!(soon > Utc::now());
+        assert!(soon > affinidi_time::now());
         assert!(
             validity(Some("2999-01-01T00:00:00Z"), None)
                 .unwrap()

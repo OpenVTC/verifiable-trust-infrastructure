@@ -24,8 +24,6 @@
 //! the old one, read at its earlier deadline, finds the record still live and
 //! is dropped without touching it.
 
-use chrono::{DateTime, Utc};
-
 use super::{Batch, KeyspaceHandle, ScanOpts};
 use crate::error::AppError;
 
@@ -38,7 +36,7 @@ pub enum RecordState {
     /// Past its deadline: remove it.
     Expired,
     /// Retained until this instant.
-    Live(DateTime<Utc>),
+    Live(std::time::SystemTime),
     /// This build cannot read it.
     Unreadable,
 }
@@ -75,11 +73,15 @@ pub struct ExpiryIndex {
 
 impl ExpiryIndex {
     /// The index row for `record_key` expiring at `deadline`.
-    pub fn index_key(&self, deadline: DateTime<Utc>, record_key: &[u8]) -> Vec<u8> {
+    pub fn index_key(&self, deadline: std::time::SystemTime, record_key: &[u8]) -> Vec<u8> {
         // Rounded up, so a row that is due names a record that is past its
         // deadline unless the deadline moved.
-        let secs = deadline.timestamp() + i64::from(deadline.timestamp_subsec_nanos() > 0);
-        let secs = u64::try_from(secs).unwrap_or(0);
+        // A deadline before the epoch is row 0, as it was.
+        let secs = deadline
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| {
+                d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0))
+            });
         let mut k = self.index_prefix.to_vec();
         k.extend_from_slice(format!("{secs:020}:").as_bytes());
         k.extend_from_slice(record_key);
@@ -87,7 +89,7 @@ impl ExpiryIndex {
     }
 
     /// Add the index row for `record_key` to `batch`.
-    pub fn stage(&self, batch: &mut Batch, deadline: DateTime<Utc>, record_key: &[u8]) {
+    pub fn stage(&self, batch: &mut Batch, deadline: std::time::SystemTime, record_key: &[u8]) {
         batch.insert_raw(self.index_key(deadline, record_key), Vec::new());
     }
 
@@ -95,7 +97,7 @@ impl ExpiryIndex {
     pub async fn insert(
         &self,
         ks: &KeyspaceHandle,
-        deadline: DateTime<Utc>,
+        deadline: std::time::SystemTime,
         record_key: &[u8],
     ) -> Result<(), AppError> {
         ks.insert_raw(self.index_key(deadline, record_key), Vec::new())
@@ -119,7 +121,7 @@ impl ExpiryIndex {
     pub async fn sweep(
         &self,
         ks: &KeyspaceHandle,
-        now: DateTime<Utc>,
+        now: std::time::SystemTime,
         unreadable: Unreadable,
         classify: impl Fn(&[u8]) -> RecordState,
     ) -> Result<SweepCount, AppError> {
@@ -129,7 +131,7 @@ impl ExpiryIndex {
             ks.insert_raw(self.marker.to_vec(), Vec::new()).await?;
         }
 
-        let now_secs = u64::try_from(now.timestamp()).unwrap_or(0);
+        let now_secs = u64::try_from(affinidi_time::unix_seconds(now)).unwrap_or(0);
         let mut pages = ks.scan_pager(ScanOpts::new(self.index_prefix, PAGE));
         'walk: loop {
             let page = pages.next_page().await?;
@@ -207,7 +209,6 @@ mod tests {
     use super::*;
     use crate::config::StoreConfig;
     use crate::store::Store;
-    use chrono::Duration;
 
     const IDX: ExpiryIndex = ExpiryIndex {
         record_prefix: b"rec:",
@@ -225,13 +226,13 @@ mod tests {
     }
 
     /// A record is its deadline as decimal seconds.
-    fn classify(now: DateTime<Utc>) -> impl Fn(&[u8]) -> RecordState {
+    fn classify(now: std::time::SystemTime) -> impl Fn(&[u8]) -> RecordState {
         move |v| match std::str::from_utf8(v)
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
         {
             Some(secs) => {
-                let at = DateTime::from_timestamp(secs, 0).unwrap();
+                let at = affinidi_time::from_unix_seconds(secs).unwrap();
                 if at <= now {
                     RecordState::Expired
                 } else {
@@ -242,22 +243,25 @@ mod tests {
         }
     }
 
-    async fn put(ks: &KeyspaceHandle, id: &str, at: DateTime<Utc>) {
+    async fn put(ks: &KeyspaceHandle, id: &str, at: std::time::SystemTime) {
         // Whole seconds, as the record stores it.
-        let at = DateTime::from_timestamp(at.timestamp(), 0).unwrap();
+        let at = vta_sdk::tt_time::truncate_to_seconds(at);
         let key = format!("rec:{id}").into_bytes();
         IDX.insert(ks, at, &key).await.unwrap();
-        ks.insert_raw(key, at.timestamp().to_string().into_bytes())
-            .await
-            .unwrap();
+        ks.insert_raw(
+            key,
+            affinidi_time::unix_seconds(at).to_string().into_bytes(),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn the_sweep_removes_what_expired_and_keeps_what_did_not() {
         let (ks, _d) = ks();
-        let now = Utc::now();
-        put(&ks, "old", now - Duration::hours(1)).await;
-        put(&ks, "new", now + Duration::hours(1)).await;
+        let now = affinidi_time::now();
+        put(&ks, "old", now - std::time::Duration::from_secs(3_600)).await;
+        put(&ks, "new", now + std::time::Duration::from_secs(3_600)).await;
         let n = IDX
             .sweep(&ks, now, Unreadable::Keep, classify(now))
             .await
@@ -272,10 +276,12 @@ mod tests {
     #[tokio::test]
     async fn records_from_before_the_index_are_backfilled_once() {
         let (ks, _d) = ks();
-        let now = Utc::now();
+        let now = affinidi_time::now();
         // Written as an older build did: no index row.
-        let later = (now + Duration::hours(1)).timestamp().to_string();
-        let past = (now - Duration::hours(1)).timestamp().to_string();
+        let later =
+            affinidi_time::unix_seconds(now + std::time::Duration::from_secs(3_600)).to_string();
+        let past =
+            affinidi_time::unix_seconds(now - std::time::Duration::from_secs(3_600)).to_string();
         ks.insert_raw(b"rec:legacy-live".to_vec(), later.into_bytes())
             .await
             .unwrap();
@@ -304,7 +310,7 @@ mod tests {
         );
 
         // The legacy live record now has a row, and is swept once it is due.
-        let due = now + Duration::hours(2);
+        let due = now + std::time::Duration::from_secs(3_600 * 2);
         let n = IDX
             .sweep(&ks, due, Unreadable::Keep, classify(due))
             .await
@@ -321,9 +327,9 @@ mod tests {
     #[tokio::test]
     async fn a_moved_deadline_is_honoured_and_its_stale_row_dropped() {
         let (ks, _d) = ks();
-        let now = Utc::now();
-        put(&ks, "moved", now - Duration::minutes(5)).await;
-        put(&ks, "moved", now + Duration::hours(1)).await;
+        let now = affinidi_time::now();
+        put(&ks, "moved", now - std::time::Duration::from_secs(60 * 5)).await;
+        put(&ks, "moved", now + std::time::Duration::from_secs(3_600)).await;
         let n = IDX
             .sweep(&ks, now, Unreadable::Keep, classify(now))
             .await
@@ -336,9 +342,14 @@ mod tests {
     #[tokio::test]
     async fn a_sweep_walks_more_than_one_page() {
         let (ks, _d) = ks();
-        let now = Utc::now();
+        let now = affinidi_time::now();
         for i in 0..(PAGE + 10) {
-            put(&ks, &format!("{i:05}"), now - Duration::seconds(1)).await;
+            put(
+                &ks,
+                &format!("{i:05}"),
+                now - std::time::Duration::from_secs(1),
+            )
+            .await;
         }
         let n = IDX
             .sweep(&ks, now, Unreadable::Keep, classify(now))

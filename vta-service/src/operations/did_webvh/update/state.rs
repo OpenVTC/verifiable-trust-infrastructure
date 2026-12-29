@@ -117,7 +117,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::WEBVH).unwrap();
         (dir, ks)
     }
@@ -133,8 +134,8 @@ mod tests {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 0,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
         }
     }
 

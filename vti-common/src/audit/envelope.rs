@@ -22,7 +22,6 @@
 //! [`super::key_store::AuditKeyStore`]) makes pre-rotation hashes
 //! opaque to anyone who doesn't hold the prior key. See spec §11.1.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -82,7 +81,8 @@ pub struct AuditEnvelope<E> {
 
     /// Wall-clock at write time. Drives the primary `<timestamp>:<event_id>`
     /// audit-keyspace ordering.
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub timestamp: std::time::SystemTime,
 
     /// Identifier of the audit_key used to compute the hashes below.
     /// Verifiers walk the key history newest-first; this lets them
@@ -152,7 +152,7 @@ impl<E: Serialize> AuditEnvelope<E> {
         h.update(self.event_id.as_bytes());
         h.update(self.event_version.to_be_bytes());
         h.update(self.schema_version.to_be_bytes());
-        h.update(self.timestamp.to_rfc3339().as_bytes());
+        h.update(crate::time::offset_text(self.timestamp).as_bytes());
         h.update(self.audit_key_id.0.as_bytes());
         h.update(self.actor_did_hash);
         match self.target_did_hash {
@@ -376,9 +376,7 @@ mod tests {
             event_id: Uuid::nil(),
             event_version: EVENT_VERSION,
             schema_version: SCHEMA_VERSION,
-            timestamp: DateTime::parse_from_rfc3339("2026-05-11T00:00:00Z")
-                .unwrap()
-                .with_timezone(&Utc),
+            timestamp: affinidi_time::parse_rfc3339("2026-05-11T00:00:00Z").unwrap(),
             audit_key_id: KeyId::nil(),
             actor_did_hash: [0xAB; 32],
             actor_did_plain: Some("did:key:z6Mk".into()),

@@ -24,15 +24,15 @@
 //! the issuance record (or nothing at all) is what survives (VTI-CRD-042).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use affinidi_data_integrity::{DataIntegrityError, ResolvedKey};
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use vti_common::auth::{ProofPurpose, PurposeVmResolver};
 
 use crate::ceremony::CredentialStatus;
 use crate::credentials::proof_set;
-use crate::credentials::vm_resolver::{DidVmResolver, check_issuer_binding};
+use crate::credentials::vm_resolver::DidVmResolver;
 use crate::server::AppState;
 
 /// A check a presentation can fail, in the order they are made (tickets/issue item 2), named as
@@ -155,6 +155,29 @@ impl PurposeVmResolver for Noting<'_> {
         }
         out
     }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<
+        Vec<affinidi_secrets_resolver::secrets::KeyType>,
+        affinidi_data_integrity::DataIntegrityError,
+    > {
+        let out = self.inner.published_key_types(did, purpose).await;
+        if out.is_err() && !obtainable(self.state, did).await {
+            self.unobtainable.store(true, Ordering::SeqCst);
+        }
+        out
+    }
+
+    async fn refresh_document(&self, did: &str) -> bool {
+        self.inner.refresh_document(did).await
+    }
+
+    fn can_refresh(&self) -> bool {
+        self.inner.can_refresh()
+    }
 }
 
 /// `did` without its fragment.
@@ -170,7 +193,7 @@ pub async fn check(
     document_id: &str,
     community: &str,
     signer: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Outcome {
     match presentation {
         Value::Object(_) => {
@@ -217,7 +240,7 @@ async fn check_di(
     document_id: &str,
     community: &str,
     signer: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Outcome {
     let mut steps: Vec<(Check, Step)> = Vec::with_capacity(5);
     let resolver = Noting::new(state);
@@ -325,34 +348,17 @@ async fn check_di(
     conclude(&steps, issuer, subject)
 }
 
-/// The issuer's proof set on `vc`: every proof bound to `issuer`, each valid under
-/// `assertionMethod` over the proof-stripped credential.
+/// The issuer's proof set on `vc`, through the VTC's one `assertionMethod`
+/// chokepoint: every proof bound to `issuer`, each valid under `assertionMethod`
+/// over the proof-stripped credential, and none stripped from a hybrid issuer's
+/// set (VTI-KEY-222). A refusal because the issuer's DID document could not be
+/// obtained is unknown, not a failure.
 async fn issuer_proof(vc: &Value, issuer: &str, resolver: &Noting<'_>) -> Step {
-    let Some(proof_value) = vc.get("proof") else {
-        return Step::Fail;
-    };
-    let Ok(proofs) = proof_set::proof_set(proof_value) else {
-        return Step::Fail;
-    };
-    if proofs
-        .iter()
-        .any(|p| check_issuer_binding(&p.verification_method, issuer).is_err())
-    {
-        return Step::Fail;
-    }
-    let mut unsigned = vc.clone();
-    if let Some(o) = unsigned.as_object_mut() {
-        o.remove("proof");
-    }
-    let mut outcomes = Vec::with_capacity(proofs.len());
-    for p in &proofs {
-        let did = proof_set::proof_signer_did(p).to_string();
-        let r = proof_set::verify_one(p, &unsigned, resolver, ProofPurpose::AssertionMethod).await;
-        outcomes.push((did, r));
-    }
-    match proof_set::accept_all(&outcomes) {
-        Ok(_) => Step::Pass,
-        Err(_) if resolver.unobtainable() => Step::Unknown("didDocument"),
+    match proof_set::verify_issued_set(vc, issuer, resolver).await {
+        Ok(()) => Step::Pass,
+        Err(proof_set::IssuedRefusal::NotVerified(_)) if resolver.unobtainable() => {
+            Step::Unknown("didDocument")
+        }
         Err(_) => Step::Fail,
     }
 }
@@ -414,7 +420,7 @@ async fn check_sd_jwt(
     document_id: &str,
     community: &str,
     signer: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Outcome {
     let mut steps: Vec<(Check, Step)> = Vec::with_capacity(5);
     let kb = compact.rsplit('~').next().filter(|s| !s.is_empty());

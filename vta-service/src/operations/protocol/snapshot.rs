@@ -199,7 +199,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().into(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(KEYSPACE_NAME).expect("keyspace");
         (dir, ks)
     }

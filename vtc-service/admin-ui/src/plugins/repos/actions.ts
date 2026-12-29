@@ -60,19 +60,19 @@ import type { GitNsDriftItem, GitNsRight, GitNsRoleMap } from "@/lib/wire-types"
 export const TASK_URI: Record<GitNsAction, string> = {
   "namespace.bind": "https://trusttasks.org/spec/git-ns/namespace/bind/0.2",
   "namespace.unbind": "https://trusttasks.org/spec/git-ns/namespace/unbind/0.1",
-  "namespace.reseat": "https://trusttasks.org/spec/git-ns/namespace/reseat/0.4",
+  "namespace.reseat": "https://trusttasks.org/spec/git-ns/namespace/reseat/0.5",
   // 0.3: separation of duties (fixed rule 7) and break-glass records.
-  "right.grant": "https://trusttasks.org/spec/git-ns/right/grant/0.4",
-  "right.revoke": "https://trusttasks.org/spec/git-ns/right/revoke/0.4",
-  "right.breakGlass": "https://trusttasks.org/spec/git-ns/right/break-glass/0.2",
-  "right.ratify": "https://trusttasks.org/spec/git-ns/right/ratify/0.2",
-  "repo.adopt": "https://trusttasks.org/spec/git-ns/repo/adopt/0.3",
-  "repo.transfer": "https://trusttasks.org/spec/git-ns/repo/transfer/0.3",
-  "repo.archive": "https://trusttasks.org/spec/git-ns/repo/archive/0.3",
-  "repo.create": "https://trusttasks.org/spec/git-ns/repo/create/0.4",
+  "right.grant": "https://trusttasks.org/spec/git-ns/right/grant/0.5",
+  "right.revoke": "https://trusttasks.org/spec/git-ns/right/revoke/0.5",
+  "right.breakGlass": "https://trusttasks.org/spec/git-ns/right/break-glass/0.3",
+  "right.ratify": "https://trusttasks.org/spec/git-ns/right/ratify/0.3",
+  "repo.adopt": "https://trusttasks.org/spec/git-ns/repo/adopt/0.4",
+  "repo.transfer": "https://trusttasks.org/spec/git-ns/repo/transfer/0.4",
+  "repo.archive": "https://trusttasks.org/spec/git-ns/repo/archive/0.4",
+  "repo.create": "https://trusttasks.org/spec/git-ns/repo/create/0.5",
   // 0.3: an adopt names the member who receives the right (`subject`), and
   // the VTC refuses a 0.1 adopt, which names nobody.
-  "drift.resolve": "https://trusttasks.org/spec/git-ns/drift/resolve/0.4",
+  "drift.resolve": "https://trusttasks.org/spec/git-ns/drift/resolve/0.5",
   "roles.reproject": "https://trusttasks.org/spec/git-ns/roles/reproject/0.2",
 };
 
@@ -177,13 +177,33 @@ export function forgeHostError(value: string): string | null {
   return null;
 }
 
+/** The longest segment (`git-ns/_shared/0.6`'s `Segment`; 100 before it). */
+export const MAX_SEGMENT = 255;
+
 /** An owner or repository segment: lowercase, one segment, no leading dot. */
 export function segmentError(value: string, what = "owner"): string | null {
   if (!value) return `Name the ${what}.`;
+  if (value.length > MAX_SEGMENT) return `At most ${MAX_SEGMENT} characters in a name.`;
   if (/[A-Z]/.test(value)) return "Forges compare names case-insensitively, so they are sent lowercase.";
   if (value.includes("/")) return `One ${what} name, without slashes.`;
   if (value.startsWith(".")) return "A name cannot start with a dot.";
   if (!/^[a-z0-9._-]+$/.test(value)) return "Letters, digits, dots, dashes and underscores only.";
+  return null;
+}
+
+/** The most segments a repository path has: 20 levels of subgroup and the project. */
+export const MAX_REPO_PATH_SEGMENTS = 21;
+
+/** A repository path under its owner: one segment, or `/`-joined subgroups and the project. */
+export function repoPathError(value: string): string | null {
+  if (!value) return "Name the repository.";
+  const segments = value.split("/");
+  if (segments.some((s) => !s)) return "No leading, trailing or doubled slashes.";
+  if (segments.length > MAX_REPO_PATH_SEGMENTS) return `At most ${MAX_REPO_PATH_SEGMENTS} names in the path.`;
+  for (const s of segments) {
+    const e = segmentError(s, "repository");
+    if (e) return e;
+  }
   return null;
 }
 
@@ -192,11 +212,13 @@ export function segmentError(value: string, what = "owner"): string | null {
 // *( *idchar ":" ) 1*idchar, idchar = ALPHA / DIGIT / "." / "-" / "_" /
 // pct-encoded. A DID, not a DID URL: no path, query or `#fragment` — every
 // field this checks names a party (a subject, an owner, a recipient), and the
-// VTC checks it the same way (`vta_sdk::identifier::validate_did_core`),
-// including its 1024-byte bound.
+// VTC checks it the same way (`vta_sdk::identifier::validate_did_core`). The
+// bound is the Trust Task convention's 4,096 (`git-ns/_shared/0.7`'s `Did`
+// `maxLength`), so a post-quantum `did:key` fits; the VTC's schema check still
+// holds a request at an older version to that version's bound.
 const IDCHAR = "(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})";
 const DID_RE = new RegExp(`^did:[a-z0-9]+:(?:${IDCHAR}*:)*${IDCHAR}+$`);
-const MAX_DID = 1024;
+const MAX_DID = 4096;
 
 export function didError(value: string): string | null {
   const v = value.trim();
@@ -216,7 +238,7 @@ export function reasonError(value: string): string | null {
     : null;
 }
 
-/** The longest break-glass justification (`git-ns/right/break-glass/0.2`). */
+/** The longest break-glass justification (`git-ns/right/break-glass/0.3`). */
 export const MAX_JUSTIFICATION = 2048;
 
 /** A break-glass justification: REQUIRED, never blank, at most 2048. */
@@ -229,7 +251,7 @@ export function justificationError(value: string): string | null {
 }
 
 /** A reseat's statement: REQUIRED, 1–1024 characters
- *  (`git-ns/namespace/reseat/0.4`). */
+ *  (`git-ns/namespace/reseat/0.5`). */
 export function statementError(value: string): string | null {
   const v = value.trim();
   if (!v) return "Say why the namespace is headless and why this member.";

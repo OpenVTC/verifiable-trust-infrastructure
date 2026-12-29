@@ -241,9 +241,11 @@ one transport, exactly as it does now.
 ## 9. Open questions (verify before building §8.4–§8.6)
 
 1. **Does the Affinidi mediator require per-protocol registration or ACL?**
-   `setup_acl` is DIDComm-shaped (a per-DID allow-all ACL provisioned after the
-   DIDComm connect). If TSP delivery keys off the same account this is free; if
-   not, TSP-only registration needs its own path.
+   **Answered: no.** The mediator keys the account ACL on `sha256(did)`, not on
+   a transport, and TSP delivery gates on the same account, so one update
+   authorises both. Only the request needs a path per transport: a TSP-only
+   mediator is reached by `vta_sdk::acl_setup::set_client_acl_over_tsp`, not by
+   the DIDComm-issued update (see that module's docs).
 2. **Does a TSP-only session still need the DIDComm authenticate handshake?**
    The mediator template advertises `#auth` → `{URL}/authenticate`, and the SDK
    has `TspAuthHandler` against `POST /tsp/authenticate`. Whether a socket

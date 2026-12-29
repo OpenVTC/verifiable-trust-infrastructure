@@ -15,6 +15,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_rooms_dtg::test_support::Party;
 
 use crate::common::signed::{
@@ -67,13 +68,13 @@ fn failed_job() -> SyncJob {
     let mut job = SyncJob::fresh(SyncJobKind::PublishMember, "did:key:z6MkStranded");
     job.state = SyncJobState::Failed;
     job.attempts = 3;
-    job.last_attempted_at = Some(chrono::Utc::now());
+    job.last_attempted_at = Some(SystemTime::now());
     job
 }
 
 /// Every moved verb, with a payload it succeeds on against [`vtc`] (after
 /// [`prepare`]), and whether it takes an unrestricted admin: the bearer
-/// route's `SuperAdminAuth`, and the community-wide configuration writes and
+/// route's super-admin check, and the community-wide configuration writes and
 /// admin-invite management, which the bearer routes left to any admin.
 fn verbs(job_id: &str, jti: &str) -> Vec<(&'static str, Value, bool)> {
     vec![
@@ -564,5 +565,46 @@ mod sessions {
             let (_, doc) = call(&f.vtc, &Party::new(), uri, body).await;
             assert_eq!(error_code(&doc), Some("permissionDenied"), "{uri}: {doc}");
         }
+    }
+
+    /// A `subject` as long as an ML-DSA-87 `did:key` (3,552 characters) is
+    /// read at revoke-session/0.3, whose bound is 4,096 (trust-tasks-tf
+    /// #1552), and refused by 0.2's schema, whose bound is 2,048. Both
+    /// versions are served.
+    #[tokio::test]
+    async fn a_post_quantum_subject_is_read_at_0_3_and_refused_at_0_2() {
+        const REVOKE_SESSION_0_3: &str = "https://trusttasks.org/spec/auth/revoke-session/0.3";
+        let f = fixture().await;
+        let subject = format!("did:key:z{}", "4".repeat(3552 - "did:key:z".len()));
+
+        let (_, doc) = call(
+            &f.vtc,
+            &f.root,
+            REVOKE_SESSION_0_3,
+            json!({ "subject": subject }),
+        )
+        .await;
+        assert_ne!(error_code(&doc), Some("malformedRequest"), "{doc}");
+
+        let (_, doc) = call(
+            &f.vtc,
+            &f.root,
+            REVOKE_SESSION,
+            json!({ "subject": subject }),
+        )
+        .await;
+        assert_eq!(error_code(&doc), Some("malformedRequest"), "{doc}");
+
+        // Within the 0.2 bound, both versions answer alike.
+        let a = seed_session(&f.vtc, &f.in_a.did).await;
+        let (_, doc) = call(
+            &f.vtc,
+            &f.root,
+            REVOKE_SESSION_0_3,
+            json!({ "subject": f.in_a.did }),
+        )
+        .await;
+        assert_eq!(payload(&doc)["revokedCount"], 1, "{doc}");
+        assert!(!alive(&f.vtc, &a).await);
     }
 }

@@ -152,6 +152,7 @@ pub(super) fn app_state_reject(
         // an extended synonym would downgrade the status a client switches on.
         AppStateError::CursorInvalid => (ext(&slug, "cursorInvalid"), None),
         AppStateError::Validation(_) => (StandardCode::MalformedRequest.into(), None),
+        AppStateError::PermissionDenied(_) => (StandardCode::PermissionDenied.into(), None),
         AppStateError::Internal(_) => (StandardCode::InternalError.into(), None),
     };
 

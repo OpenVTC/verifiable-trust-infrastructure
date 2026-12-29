@@ -26,20 +26,31 @@
 //! then commit `trust-tasks.toml`, `trust-tasks.lock` and the bundle under
 //! `trust-tasks/` (the workspace CLAUDE.md has the details).
 //!
+//! Each generated crate is behind a feature of the same family name (`core`,
+//! `vta`, `vtc`, `vtn`, `hcp`, `rooms`), all on by default. A family that is
+//! off is absent from the re-exports and from [`schema_index`], so its Type
+//! URIs are not pinned by that build.
+//!
 //! The framework's own specifications (`trust-task-error`,
 //! `trust-task-discovery`, …) cannot be locked: they stay in `trust_tasks_rs`.
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "core")]
 pub use vti_specs_core::{
     acl, audit, auth, backup, config, consent, credential_exchange, device, did_management,
     external, git_ns, git_trust, governance, keys, messaging, notifications, persona, policy,
     provision, push, registry, task_consent, vault, vetting, voting, witness,
 };
+#[cfg(feature = "hcp")]
 pub use vti_specs_hcp::hcp;
+#[cfg(feature = "rooms")]
 pub use vti_specs_rooms::rooms;
+#[cfg(feature = "vta")]
 pub use vti_specs_vta::vta;
+#[cfg(feature = "vtc")]
 pub use vti_specs_vtc::vtc;
+#[cfg(feature = "vtn")]
 pub use vti_specs_vtn::vtn;
 
 // The framework's own specifications cannot be pinned: the runtime always
@@ -57,11 +68,17 @@ pub use trust_tasks_rs::specs::{
 /// calls this; it is here so that turning forward-minor routing on is one call
 /// at start-up rather than six.
 pub fn declare_extends() {
+    #[cfg(feature = "core")]
     vti_specs_core::declare_extends();
+    #[cfg(feature = "rooms")]
     vti_specs_rooms::declare_extends();
+    #[cfg(feature = "vta")]
     vti_specs_vta::declare_extends();
+    #[cfg(feature = "vtc")]
     vti_specs_vtc::declare_extends();
+    #[cfg(feature = "vtn")]
     vti_specs_vtn::declare_extends();
+    #[cfg(feature = "hcp")]
     vti_specs_hcp::declare_extends();
 }
 
@@ -84,11 +101,17 @@ pub mod schema_index {
     /// The six generated crates' tables. Disjoint: each version is generated
     /// in exactly one crate.
     pub static INDEXES: &[&[IndexEntry]] = &[
+        #[cfg(feature = "core")]
         vti_specs_core::schema_index::INDEX,
+        #[cfg(feature = "rooms")]
         vti_specs_rooms::schema_index::INDEX,
+        #[cfg(feature = "vta")]
         vti_specs_vta::schema_index::INDEX,
+        #[cfg(feature = "vtc")]
         vti_specs_vtc::schema_index::INDEX,
+        #[cfg(feature = "vtn")]
         vti_specs_vtn::schema_index::INDEX,
+        #[cfg(feature = "hcp")]
         vti_specs_hcp::schema_index::INDEX,
     ];
 
@@ -170,6 +193,7 @@ pub mod schema_index {
             }
         }
 
+        #[cfg(feature = "vta")]
         #[test]
         fn a_pinned_version_answers_and_an_unpinned_one_does_not() {
             let uri =
@@ -183,6 +207,7 @@ pub mod schema_index {
             assert!(schema_for("https://trusttasks.org/spec/vta/contexts/delete/9.9").is_none());
         }
 
+        #[cfg(feature = "vtn")]
         #[test]
         fn the_vtn_family_is_pinned() {
             let uri =

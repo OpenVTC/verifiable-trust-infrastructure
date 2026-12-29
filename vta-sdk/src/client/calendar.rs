@@ -42,7 +42,40 @@ impl VtaClient {
         })
     }
 
+    /// `vta/calendar/list/0.4` — 0.3's listing, with the sessions on the principal's personal
+    /// agenda (`session` entries, VTI-CAL-082). A page with `nextCursor` is not the whole
+    /// listing.
+    pub async fn calendar_list_v0_4(
+        &self,
+        req: &calendar::list::v0_4::Payload,
+    ) -> Result<calendar::list::v0_4::Response, VtaError> {
+        self.calendar_call(
+            trust_tasks::TASK_VTA_CALENDAR_LIST_0_4,
+            req,
+            CALENDAR_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/calendar/list/0.3` — the principal's calendar across the trust contexts the caller
+    /// has standing in, with the events the principal hosts (`hosting`), events a person invited
+    /// them to (named by `host`) and their action items. A page with `nextCursor` is not the
+    /// whole listing.
+    #[allow(deprecated)] // 0.3 is still served; prefer `calendar_list_v0_4`
+    pub async fn calendar_list_v0_3(
+        &self,
+        req: &calendar::list::v0_3::Payload,
+    ) -> Result<calendar::list::v0_3::Response, VtaError> {
+        self.calendar_call(
+            trust_tasks::TASK_VTA_CALENDAR_LIST_0_3,
+            req,
+            CALENDAR_TT_TIMEOUT,
+        )
+        .await
+    }
+
     /// `vta/calendar/list/0.1` — the principal's calendar across the trust contexts the caller has standing in — `mine` entries (registered) and `notified` entries (a notification held). A page with `nextCursor` is not the whole listing.
+    #[allow(deprecated)] // 0.1 is still served; prefer `calendar_list_v0_3`
     pub async fn calendar_list(
         &self,
         req: &calendar::list::v0_1::Payload,
@@ -192,6 +225,34 @@ impl VtaClient {
     ) -> Result<calendar::busy::share::v0_1::Response, VtaError> {
         self.calendar_call(
             trust_tasks::TASK_VTA_CALENDAR_BUSY_SHARE_0_1,
+            req,
+            CALENDAR_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/calendar/polls/settings/set/0.1` — let the VTA answer one community's scheduling
+    /// polls from the principal's calendar, or stop it (VTI-CAL-062).
+    pub async fn calendar_polls_settings_set(
+        &self,
+        req: &calendar::polls::settings::set::v0_1::Payload,
+    ) -> Result<calendar::polls::settings::set::v0_1::Response, VtaError> {
+        self.calendar_call(
+            trust_tasks::TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1,
+            req,
+            CALENDAR_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/calendar/polls/settings/show/0.1` — the communities whose scheduling polls the VTA
+    /// answers for the principal, in one context.
+    pub async fn calendar_polls_settings_show(
+        &self,
+        req: &calendar::polls::settings::show::v0_1::Payload,
+    ) -> Result<calendar::polls::settings::show::v0_1::Response, VtaError> {
+        self.calendar_call(
+            trust_tasks::TASK_VTA_CALENDAR_POLLS_SETTINGS_SHOW_0_1,
             req,
             CALENDAR_TT_TIMEOUT,
         )

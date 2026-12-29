@@ -11,9 +11,9 @@
 //! that would put a non-conforming document on the wire fails here, loudly,
 //! rather than at a peer.
 
-use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use super::model::{Namespace, Repo, Resource, RightRow};
@@ -54,7 +54,7 @@ pub fn repo_summary(repo: &Repo, owners: &[String]) -> Value {
         "drift": repo.sync.drift,
     });
     if let Some(at) = repo.sync.checked_at {
-        sync["checkedAt"] = json!(at);
+        sync["checkedAt"] = json!(vti_rooms::clock::rfc3339(at));
     }
     let mut v = json!({
         "resource": repo.resource,
@@ -96,8 +96,8 @@ pub fn right_record(row: &RightRow, resource: &Resource, with_reason: bool) -> V
 
 /// RFC 3339 with whole seconds — what the specification's examples carry and
 /// what every other member of a record is compared against.
-pub fn timestamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+pub fn timestamp(t: SystemTime) -> String {
+    vti_rooms::clock::rfc3339_secs(t)
 }
 
 /// `RightRecord` of `git-ns/_shared/0.6`: [`right_record`], plus the record's

@@ -13,11 +13,11 @@
 
 use std::time::Duration;
 
-use affinidi_messaging_test_mediator::TestMediator;
+use affinidi_messaging_test_mediator::{TestMediator, TestMediatorHandle};
 use ed25519_dalek::SigningKey;
 use serde_json::json;
 use vta_sdk::did_key::ed25519_multibase_pubkey;
-use vta_sdk::didcomm_session::DIDCommSession;
+use vta_sdk::didcomm_session::{ConnectOptions, DIDCommSession};
 use vta_sdk::error::VtaError;
 
 mod common;
@@ -325,4 +325,116 @@ async fn connect_fails_with_invalid_private_key() {
         result.is_err(),
         "invalid private key must surface as an error"
     );
+}
+
+/// Send one message from a session for `sender` to `recipient`, while the
+/// recipient is not connected, so the mediator queues it in its inbox.
+async fn queue_for(
+    mediator: &TestMediatorHandle,
+    sender: &(String, String),
+    recipient: &str,
+    msg_type: &str,
+) {
+    let session = DIDCommSession::connect(&sender.0, &sender.1, recipient, mediator.did())
+        .await
+        .expect("the sender connects");
+    session
+        .send_one_way(recipient, msg_type, json!({ "queued": true }))
+        .await
+        .expect("the mediator accepts the message");
+    session.shutdown().await;
+    // Let the mediator store it before the recipient connects.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// `ConnectOptions::keep_inbox`: a long-running session receives what was
+/// queued for it before it connected, through the live stream (turning live
+/// delivery on delivers the queue), instead of the connect deleting it unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_inbox_delivers_what_was_queued_before_connect() {
+    common::init_tracing();
+    let sender = did_key_from_seed(0x51);
+    let (recipient_did, recipient_priv) = did_key_from_seed(0x52);
+    let mediator = TestMediator::builder()
+        .local_did(sender.0.clone())
+        .local_did(recipient_did.clone())
+        .spawn()
+        .await
+        .expect("spawn test mediator");
+    const QUEUED: &str = "https://example.org/test/queued-while-away";
+    const PICKUP_STATUS: &str = "https://didcomm.org/messagepickup/3.0/status";
+    queue_for(&mediator, &sender, &recipient_did, QUEUED).await;
+
+    let session = DIDCommSession::connect_with_options(
+        &recipient_did,
+        &recipient_priv,
+        &sender.0,
+        mediator.did(),
+        ConnectOptions::keep_inbox(),
+    )
+    .await
+    .expect("the recipient connects");
+    // Turning live delivery on may first yield other frames, racing the
+    // queued message: a `messagepickup/3.0/status`, or a Trust Tasks
+    // envelope the mediator sends a newly connected session. None is the
+    // message under test, so skip any other type (a bounded number of
+    // frames) rather than judge on the first frame.
+    let mut msg = serde_json::Value::Null;
+    let mut skipped = Vec::new();
+    for _ in 0..8 {
+        let got = session
+            .receive_next(10)
+            .await
+            .expect("receive")
+            .expect("the queued message is delivered");
+        msg = serde_json::from_str(&got).unwrap();
+        if msg["type"] == QUEUED {
+            break;
+        }
+        skipped.push(msg["type"].clone());
+    }
+    assert_eq!(
+        msg["type"], QUEUED,
+        "the queued message never arrived; skipped {skipped:?} (first was usually {PICKUP_STATUS})"
+    );
+    assert_eq!(msg["body"]["queued"], true);
+    session.shutdown().await;
+
+    mediator.shutdown();
+    mediator.join().await.expect("mediator joins cleanly");
+}
+
+/// The default connect still flushes the inbox, as a per-command CLI wants:
+/// what was queued before it connected is deleted, never delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_connect_still_flushes_the_inbox() {
+    common::init_tracing();
+    let sender = did_key_from_seed(0x53);
+    let (recipient_did, recipient_priv) = did_key_from_seed(0x54);
+    let mediator = TestMediator::builder()
+        .local_did(sender.0.clone())
+        .local_did(recipient_did.clone())
+        .spawn()
+        .await
+        .expect("spawn test mediator");
+    const STALE: &str = "https://example.org/test/stale";
+    queue_for(&mediator, &sender, &recipient_did, STALE).await;
+
+    let session =
+        DIDCommSession::connect(&recipient_did, &recipient_priv, &sender.0, mediator.did())
+            .await
+            .expect("the recipient connects");
+    // Only the stale message counts. Mediator 0.60 answers the live-delivery
+    // switch with a `messagepickup/3.0/status` frame (`message_count: 0` — the
+    // flush emptied the inbox), and that is not the message being flushed.
+    while let Some(frame) = session.receive_next(3).await.expect("receive") {
+        assert!(
+            !frame.contains(STALE),
+            "the stale message was flushed, not delivered: {frame}"
+        );
+    }
+    session.shutdown().await;
+
+    mediator.shutdown();
+    mediator.join().await.expect("mediator joins cleanly");
 }

@@ -172,10 +172,118 @@ impl TrustTaskVmResolver {
         was_cached && evict_for_fresh_resolve(resolver, did).await
     }
 
+    /// Evict `did` for a fresh resolution whenever the cache holds it, whether
+    /// or not this resolver was handed that copy: for a verifier that must
+    /// judge against the current document before it verifies, rather than
+    /// only retry after a failure ([`Self::refresh_if_cached`]). Returns
+    /// whether it evicted.
+    ///
+    /// Rate-limited per DID as every forced refresh is
+    /// ([`crate::did_refresh::FRESH_RESOLVE_MIN_INTERVAL`], 5 s), and the limit
+    /// is one per process, shared with the failure-triggered retries
+    /// (VTI-KEY-134). A refresh asked for within that window of the last one
+    /// is refused, returns `false`, and the caller proceeds on the cached
+    /// copy, which that last refresh fetched anew: so it is at most about 5 s
+    /// old (plus its fetch time).
+    ///
+    /// The eviction is of this process's cache. With a remote resolver
+    /// (`resolver_url`, the cache's network mode) the remote resolver keeps
+    /// answering from its own cache until that entry expires, so the next
+    /// resolution is fresh only as far as the remote copy is. This resolver
+    /// still reports [`PurposeVmResolver::can_refresh`] as `true` in that
+    /// mode: the refresh is real for the local cache and does nothing for the
+    /// remote one.
+    pub async fn refresh_now(&self, did: &str) -> bool {
+        let Some(resolver) = self.resolver.as_ref() else {
+            return false;
+        };
+        self.served_from_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(did);
+        evict_for_fresh_resolve(resolver, did).await
+    }
+
     /// Whether this resolver can resolve a method other than `did:key`.
     #[must_use]
     pub fn resolves_over_the_network(&self) -> bool {
         self.resolver.is_some()
+    }
+
+    /// The signer's current DID document, as this verifier resolves it: `None`
+    /// for a `did:key`, which is one key and has no document to read.
+    pub(crate) async fn signer_document(
+        &self,
+        did: &str,
+    ) -> Result<Option<affinidi_did_common::Document>, DataIntegrityError> {
+        if did.starts_with("did:key:") {
+            return Ok(None);
+        }
+        if did.starts_with("did:peer:") {
+            use affinidi_did_common::DID;
+            use affinidi_did_resolver_traits::{PeerResolver, Resolver};
+            let parsed = DID::try_from(did).map_err(|e| {
+                DataIntegrityError::Resolver(format!("the signer's DID is not well-formed: {e}"))
+            })?;
+            return PeerResolver
+                .resolve(&parsed)
+                .ok_or_else(|| {
+                    DataIntegrityError::Resolver(
+                        "the signer's did:peer is not one this build resolves".to_string(),
+                    )
+                })?
+                .map(Some)
+                .map_err(|e| {
+                    DataIntegrityError::Resolver(format!("the signer's DID did not resolve: {e}"))
+                });
+        }
+        let resolver = self.resolver.as_ref().ok_or_else(|| {
+            unretrievable(
+                "reading the signer's published keys needs a DID resolver, but this \
+                 verifier is configured for did:key only",
+            )
+        })?;
+        Ok(Some(
+            resolver
+                .resolve(did)
+                .await
+                .map_err(|e| unretrievable(format_args!("the signer's DID did not resolve: {e}")))?
+                .doc,
+        ))
+    }
+
+    /// The signer's current DID document as JSON, members outside the core
+    /// model (`keyRoles`, `keyAssurance`) included: `None` for a `did:key`.
+    /// Read by the approval verifier to judge the approver's method by role
+    /// (VTI-KEY-101, VTI-KEY-234). Fails closed, as [`Self::declares_pq`].
+    pub(crate) async fn signer_document_value(
+        &self,
+        did: &str,
+    ) -> Result<Option<serde_json::Value>, DataIntegrityError> {
+        self.signer_document(did)
+            .await?
+            .map(|doc| {
+                serde_json::to_value(doc).map_err(|e| {
+                    DataIntegrityError::Resolver(format!(
+                        "the signer's DID document could not be read: {e}"
+                    ))
+                })
+            })
+            .transpose()
+    }
+
+    /// Whether `did`'s current document declares the `pq` cryptographic
+    /// posture, capped at what it publishes (`vta/dids/_shared/0.5` §21.1). Such
+    /// a signer must carry a proof under every algorithm it publishes for the
+    /// proof's relationship. A `did:key` never does.
+    ///
+    /// Fails closed: a document that cannot be read is an error, never "not
+    /// `pq`", so a resolver outage cannot waive the rule.
+    pub async fn declares_pq(&self, did: &str) -> Result<bool, DataIntegrityError> {
+        Ok(self.signer_document(did).await?.is_some_and(|doc| {
+            affinidi_did_common::posture::crypto_posture(&doc).effective
+                == affinidi_did_common::posture::CryptoPosture::Pq
+        }))
     }
 
     async fn resolve(
@@ -262,6 +370,15 @@ impl TrustTaskVmResolver {
 ///
 /// The document is derived from the identifier and its keys expanded, then the method is
 /// checked exactly as the network path checks one.
+/// The longest `did:peer` this verifier will parse (VTI-B065).
+///
+/// A `did:peer` is parsed inline, on routes reachable before the caller is
+/// anybody, by an upstream resolver whose cost in the identifier's length is
+/// not this crate's to promise. Bounded before parsing so that cost is bounded
+/// too. A `did:peer:2` carrying a few keys and a mediator service is well under
+/// 2 KiB; 8 KiB leaves room for any real one.
+const MAX_DID_PEER_LEN: usize = 8 * 1024;
+
 fn resolve_did_peer(
     vm: &str,
     base_did: &str,
@@ -269,6 +386,14 @@ fn resolve_did_peer(
 ) -> Result<ResolvedKey, DataIntegrityError> {
     use affinidi_did_common::DID;
     use affinidi_did_resolver_traits::{PeerResolver, Resolver};
+
+    if base_did.len() > MAX_DID_PEER_LEN {
+        return Err(DataIntegrityError::Resolver(format!(
+            "the verificationMethod's did:peer is {} bytes, over the {MAX_DID_PEER_LEN}-byte \
+             limit",
+            base_did.len()
+        )));
+    }
 
     let did = DID::try_from(base_did).map_err(|e| {
         DataIntegrityError::Resolver(format!(
@@ -336,7 +461,7 @@ pub(crate) fn key_of(
 /// `get_public_key_bytes` cannot answer this — it decodes the multikey and
 /// returns the payload, dropping the prefix that names the algorithm — so the
 /// multibase string is read directly.
-fn declared_key_type(
+pub(crate) fn declared_key_type(
     entry: &affinidi_did_common::verification_method::VerificationMethod,
     _vm: &str,
 ) -> Result<KeyType, DataIntegrityError> {
@@ -365,19 +490,36 @@ fn declared_key_type(
         crate::keys::KeyType::P256,
         crate::keys::KeyType::MlDsa44,
         crate::keys::KeyType::MlDsa65,
+        crate::keys::KeyType::MlDsa87,
+        crate::keys::KeyType::MlKem1024,
+        crate::keys::KeyType::MlKem768X25519,
     ] {
-        if bytes.starts_with(candidate.multicodec_public()) {
+        let prefix = candidate.multicodec_public();
+        if !prefix.is_empty() && bytes.starts_with(prefix) {
             return Ok(match candidate {
                 crate::keys::KeyType::Ed25519 => KeyType::Ed25519,
                 crate::keys::KeyType::X25519 => KeyType::X25519,
                 crate::keys::KeyType::P256 => KeyType::P256,
                 crate::keys::KeyType::MlDsa44 => KeyType::MlDsa44,
                 crate::keys::KeyType::MlDsa65 => KeyType::MlDsa65,
+                crate::keys::KeyType::MlDsa87 => KeyType::MlDsa87,
+                // Classified so the verifier refuses it as a key that cannot sign.
+                crate::keys::KeyType::MlKem1024 => KeyType::MlKem1024,
+                // Likewise: a TSP KEM key encapsulates and never signs.
+                crate::keys::KeyType::MlKem768X25519 => KeyType::MlKem768X25519,
                 // No wildcard: `#[non_exhaustive]` binds other crates, not the
                 // one that defines the type, and this module is inside it. So
                 // adding a `KeyType` variant breaks this match on purpose —
                 // whoever adds a key type is made to say how a verifier should
                 // read it, rather than having it silently fall to a default.
+                //
+                // No multicodec, so never read by prefix and unreachable here;
+                // refuse rather than invent a verifier type.
+                crate::keys::KeyType::MlKem1024P384 => {
+                    return Err(DataIntegrityError::Resolver(
+                        "mlkem1024p384 is a key-agreement key and cannot sign".to_string(),
+                    ));
+                }
             });
         }
     }
@@ -404,9 +546,10 @@ fn declared_key_type(
 /// The key type of a method published as a `publicKeyJwk` — the form swiyu
 /// and EUDI issuers' DID documents use for P-256 keys (#1988).
 ///
-/// A JWK names the classical curves only, so this recognises Ed25519, X25519,
-/// P-256 and secp256k1 and refuses the rest by name. ML-DSA has no JWK form
-/// here: a PQC key must be published as a Multikey.
+/// Recognises the classical curves — Ed25519, X25519, P-256 and secp256k1 —
+/// and an RFC 9964 `AKP` key, whose `alg` (`ML-DSA-44`, `-65`, `-87`) names
+/// its parameter set, so an ML-DSA key may be published as a JWK as well as a
+/// Multikey. Anything else is refused by name.
 fn jwk_key_type(
     entry: &affinidi_did_common::verification_method::VerificationMethod,
 ) -> Result<KeyType, DataIntegrityError> {
@@ -427,10 +570,16 @@ fn jwk_key_type(
         affinidi_crypto::KeyType::X25519 => Ok(KeyType::X25519),
         affinidi_crypto::KeyType::P256 => Ok(KeyType::P256),
         affinidi_crypto::KeyType::Secp256k1 => Ok(KeyType::Secp256k1),
+        // An RFC 9964 AKP key: `alg` names the parameter set, so it fixes the
+        // cryptosuite as a Multikey's prefix does. That `pub` has that set's
+        // length, and that the JWK carries no `priv`, is checked when the key
+        // is decoded.
+        affinidi_crypto::KeyType::MlDsa44 => Ok(KeyType::MlDsa44),
+        affinidi_crypto::KeyType::MlDsa65 => Ok(KeyType::MlDsa65),
+        affinidi_crypto::KeyType::MlDsa87 => Ok(KeyType::MlDsa87),
         _ => Err(DataIntegrityError::Resolver(
-            "the verificationMethod's publicKeyJwk is on a curve this build does not verify \
-             (Ed25519, X25519, P-256 and secp256k1 are); a PQC key must be published as a \
-             Multikey"
+            "the verificationMethod's publicKeyJwk is a key type this build does not verify \
+             (Ed25519, X25519, P-256, secp256k1 and AKP ML-DSA-44/65/87 are)"
                 .to_string(),
         )),
     }
@@ -446,6 +595,37 @@ impl PurposeVmResolver for TrustTaskVmResolver {
         purpose: ProofPurpose,
     ) -> Result<ResolvedKey, DataIntegrityError> {
         self.resolve(vm, purpose).await
+    }
+
+    /// [`TrustTaskVmResolver::refresh_now`]: evicts this process's DID cache
+    /// entry. In network mode (`resolver_url`) that does **not** reach the
+    /// remote resolver's copy, which keeps answering until its own entry
+    /// expires.
+    async fn refresh_document(&self, did: &str) -> bool {
+        self.refresh_now(did).await
+    }
+
+    /// `true` whenever a DID resolver is configured, **including network mode
+    /// (`resolver_url`)**, where a refresh evicts only the local cache and the
+    /// remote resolver may still serve a stale copy. So `true` means "this
+    /// process will not answer from its own stale copy", not "the next
+    /// resolution is current". A caller that needs the latter must resolve
+    /// locally, not through a remote resolver.
+    fn can_refresh(&self) -> bool {
+        self.resolves_over_the_network()
+    }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<KeyType>, DataIntegrityError> {
+        // A did:key is one key, so it publishes one algorithm and no proof
+        // set requirement follows from it.
+        let Some(doc) = self.signer_document(did).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(super::purpose::published_key_types(&doc, did, purpose))
     }
 }
 
@@ -495,6 +675,12 @@ mod tests {
         assert_eq!(
             declared_key_type(&vm65, "did:example:alice#key-0").expect("ML-DSA-65 is recognised"),
             KeyType::MlDsa65,
+        );
+
+        let vm87 = vm_with(LocalKeyType::MlDsa87, 2592);
+        assert_eq!(
+            declared_key_type(&vm87, "did:example:alice#key-0").expect("ML-DSA-87 is recognised"),
+            KeyType::MlDsa87,
         );
     }
 
@@ -607,6 +793,61 @@ mod tests {
         );
     }
 
+    /// RFC 9964: an ML-DSA key published as an AKP `publicKeyJwk` resolves
+    /// to its parameter set's key type, which fixes the suite it verifies;
+    /// a `pub` of the wrong length for its `alg`, or a JWK carrying `priv`,
+    /// does not resolve.
+    #[test]
+    fn an_akp_publickeyjwk_resolves_to_its_ml_dsa_parameter_set() {
+        use affinidi_crypto::ml_dsa::{ParameterSet, private_jwk, public_jwk};
+        let did = "did:web:issuer.example";
+        let vm = format!("{did}#pq");
+        let doc_with = |jwk: serde_json::Value| -> affinidi_did_common::Document {
+            serde_json::from_value(serde_json::json!({
+                "id": did,
+                "verificationMethod": [{
+                    "id": vm,
+                    "type": "JsonWebKey",
+                    "controller": did,
+                    "publicKeyJwk": jwk,
+                }],
+                "assertionMethod": [vm],
+            }))
+            .expect("a DID document")
+        };
+        for (set, key_type) in [
+            (ParameterSet::MlDsa44, KeyType::MlDsa44),
+            (ParameterSet::MlDsa65, KeyType::MlDsa65),
+            (ParameterSet::MlDsa87, KeyType::MlDsa87),
+        ] {
+            let kp = set.generate(Some(&[0x5a; 32]));
+            let jwk = serde_json::to_value(public_jwk(set, &kp.public_bytes).unwrap()).unwrap();
+            let resolved = key_of(
+                &doc_with(jwk.clone()),
+                did,
+                &vm,
+                ProofPurpose::AssertionMethod,
+            )
+            .unwrap_or_else(|e| panic!("{set}: {e}"));
+            assert_eq!(resolved.key_type, key_type, "{set}");
+            assert_eq!(resolved.public_key_bytes, kp.public_bytes, "{set}");
+
+            let mut short = jwk;
+            let encoded = short["pub"].as_str().unwrap().to_string();
+            short["pub"] = serde_json::json!(&encoded[..encoded.len() - 8]);
+            assert!(
+                key_of(&doc_with(short), did, &vm, ProofPurpose::AssertionMethod).is_err(),
+                "{set}: a key of the wrong length"
+            );
+
+            let private = serde_json::to_value(private_jwk(set, &[0x5a; 32])).unwrap();
+            assert!(
+                key_of(&doc_with(private), did, &vm, ProofPurpose::AssertionMethod).is_err(),
+                "{set}: a private JWK"
+            );
+        }
+    }
+
     #[test]
     fn a_method_with_no_key_material_names_both_forms() {
         let vm: VerificationMethod = serde_json::from_value(serde_json::json!({
@@ -664,6 +905,7 @@ mod tests {
         assert_eq!(key.public_key_bytes, sk.verifying_key().to_bytes().to_vec());
     }
 
+    #[cfg(feature = "client")] // `affinidi_tdk` (did:peer resolution) comes with `client`
     /// A `did:peer` resolves with **no resolver configured**, which is the point.
     ///
     /// Its keys are in its identifier, so this needs no network — and a verifier configured
@@ -706,6 +948,17 @@ mod tests {
             expected.get_public_bytes(),
             "the resolved key must be the one the DID names"
         );
+    }
+
+    /// VTI-B065: an oversized `did:peer` is refused before it is parsed.
+    #[tokio::test]
+    async fn an_oversized_did_peer_is_refused_before_parsing() {
+        let did = format!("did:peer:2.Vz{}", "6".repeat(super::MAX_DID_PEER_LEN));
+        let err = TrustTaskVmResolver::did_key_only()
+            .resolve_vm_for_purpose(&format!("{did}#key-1"), ProofPurpose::AssertionMethod)
+            .await
+            .expect_err("an oversized did:peer must be refused");
+        assert!(err.to_string().contains("limit"), "{err}");
     }
 
     /// The refusal has to say *why* it refused, because "did not resolve" and
@@ -789,9 +1042,13 @@ mod tests {
             .resolve_vm_for_purpose(&format!("{did}#key-0"), ProofPurpose::Authentication)
             .await
             .expect_err("a did:key has no #key-0");
-        assert!(err.to_string().contains("fragment must repeat"), "{err}");
+        assert!(
+            err.to_string().contains("not the did:key's own key"),
+            "{err}"
+        );
     }
 
+    #[cfg(feature = "client")] // `affinidi_tdk` (did:peer resolution) comes with `client`
     /// VTI-KEY-022, did:peer: a V key is listed under authentication and
     /// assertionMethod only, and an E key under keyAgreement only — so the
     /// E key signs for nothing and the V key cannot invoke a capability.
@@ -838,6 +1095,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "client")] // `affinidi_tdk` (did:peer resolution) comes with `client`
     /// End to end: a Trust Task proof declaring a purpose its key is not
     /// listed under is refused, although the signature itself is genuine.
     #[tokio::test]
@@ -892,5 +1150,41 @@ mod tests {
     fn the_debug_rendering_says_whether_it_can_reach_the_network() {
         let s = format!("{:?}", TrustTaskVmResolver::did_key_only());
         assert!(s.contains("network_resolution: false"), "got {s}");
+    }
+
+    /// `refresh_document` evicts a cached document whether or not this
+    /// resolver was the one handed it, so a verifier asking before it verifies
+    /// resolves the current document (#3358 review L1); a DID not cached is
+    /// left alone, and a resolver with no network evicts nothing.
+    #[tokio::test]
+    async fn refresh_document_evicts_a_cached_document() {
+        use super::super::purpose::PurposeVmResolver;
+        use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+
+        let mut cache = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        let key = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        let doc = cache.resolve(key).await.unwrap().doc;
+        let did = format!("did:web:refresh-now-{}.example", std::process::id());
+        cache.add_did_document(&did, doc).await;
+
+        let resolver = super::TrustTaskVmResolver::new(cache.clone());
+        assert!(resolver.can_refresh(), "a network resolver can refresh");
+        assert!(!super::TrustTaskVmResolver::did_key_only().can_refresh());
+        assert!(
+            resolver.refresh_document(&did).await,
+            "a cached document is evicted"
+        );
+        assert!(
+            !resolver.refresh_document(&did).await,
+            "nothing left to evict"
+        );
+        assert!(
+            !super::TrustTaskVmResolver::did_key_only()
+                .refresh_document(&did)
+                .await
+        );
     }
 }

@@ -188,6 +188,43 @@ export function Dashboard() {
     diagnostics.data?.ext?.["org.openvtc"]?.transportFindings ?? [];
   const hasBrokenAdvertisement = findings.some((f) => f.severity === "error");
 
+  // The link to the community's VTA (slice 5): a reading that decays to
+  // `unknown`, never latched (R6.2), and the status lists it signs.
+  const vtaLink = diagnostics.data?.ext?.["org.openvtc"]?.vtaLink;
+  const statusLists = diagnostics.data?.ext?.["org.openvtc"]?.statusLists ?? [];
+  const listsBehind = statusLists.filter((l) => !l.current).length;
+  const linkValue: Record<string, string> = {
+    unknown: "Not checked yet",
+    reachable: "Reachable",
+    unreachable: "Unreachable",
+    refusing: "Refusing",
+  };
+  // A stopped prober is said, never shown as "not checked yet": nothing
+  // keeps the reading fresh any more.
+  const proberStopped =
+    vtaLink?.state === "unknown" && vtaLink?.prober === "stopped";
+  const linkTone: Tone =
+    vtaLink?.state === "reachable"
+      ? "ok"
+      : vtaLink?.state === "unreachable" ||
+          vtaLink?.state === "refusing" ||
+          proberStopped
+        ? "warn"
+        : "neutral";
+  const linkDetail = vtaLink
+    ? vtaLink.state === "unreachable"
+      ? `${vtaLink.consecutiveFailures} unanswered${vtaLink.since ? ` since ${new Date(vtaLink.since).toLocaleString()}` : ""}${vtaLink.fix ? ` — ${vtaLink.fix}` : ""}`
+      : vtaLink.state === "refusing"
+        ? `${vtaLink.refusalCode ?? "refused"}${vtaLink.fix ? ` — ${vtaLink.fix}` : ""}`
+        : vtaLink.state === "reachable" && vtaLink.attestServed === false
+          ? (vtaLink.fix ?? "The VTA does not serve vta/dids/attest")
+          : vtaLink.state === "reachable"
+            ? "Answering"
+            : proberStopped
+              ? (vtaLink.fix ?? "The link's prober has stopped")
+              : undefined
+    : undefined;
+
   const mediatorFoot = !mediatorDid
     ? "REST-only deployment"
     : live.length
@@ -216,7 +253,7 @@ export function Dashboard() {
   return (
     <section className="page dashboard">
       <PageHeader
-        title={greeting(new Date(), firstName(me ? book.nameOf(me) : undefined))}
+        title={greeting(new Date())}
         crumbs={[{ label: "Overview" }]}
         actions={
           canInvite ? (
@@ -380,6 +417,30 @@ export function Dashboard() {
               }
               tone={vtaDid ? "ok" : diagnostics.data ? "warn" : "neutral"}
             />
+            {vtaLink?.vtaDid && (
+              <HealthRow
+                label="VTA link"
+                value={
+                  proberStopped
+                    ? "Not checked: prober stopped"
+                    : (linkValue[vtaLink.state] ?? vtaLink.state)
+                }
+                detail={linkDetail}
+                tone={linkTone}
+              />
+            )}
+            {statusLists.length > 0 && (
+              <HealthRow
+                label="Status lists"
+                value={listsBehind ? `${listsBehind} behind` : "Current"}
+                detail={
+                  listsBehind
+                    ? "Served as last signed; a revocation shows once the VTA signs again"
+                    : "Signed as they stand"
+                }
+                tone={listsBehind ? "warn" : "ok"}
+              />
+            )}
             <HealthRow
               label="Mediator"
               value={
@@ -781,19 +842,20 @@ const TRANSPORT_COLUMNS = [
   { key: "endpoint", label: "Advertised endpoint" },
 ] as const;
 
-/** "Good morning", "Good afternoon" or "Good evening", and the name if any. */
+/**
+ * "Good morning", "Good afternoon" or "Good evening", and the name if any.
+ *
+ * The dashboard passes no name. The console has no source of the viewer's
+ * person name: every name in the `NameBook` is a label on an ACL entry — an
+ * annotation written by whoever made the entry, not a name the person gave —
+ * and the install bootstrap's is "first admin (install bootstrap)", whose
+ * first word greeted a fresh install's administrator as "first". Pass a name
+ * only from a source that names a person.
+ */
 export function greeting(now: Date, name?: string | null): string {
   const h = now.getHours();
   const part = h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
   return name ? `${part}, ${name}` : part;
-}
-
-/** The first word of a display name, without an `[unverified]` marker. */
-function firstName(name: string | undefined): string | null {
-  if (!name) return null;
-  const clean = name.replace(/\[unverified\]/i, "").trim();
-  if (!clean || clean.startsWith("did:")) return null;
-  return clean.split(/\s+/)[0] ?? null;
 }
 
 /**

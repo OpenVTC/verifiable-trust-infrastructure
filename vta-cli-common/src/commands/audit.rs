@@ -180,8 +180,8 @@ pub async fn cmd_list_audit_logs(
 /// timezone, falling back to the raw string if it does not parse —
 /// an audit row must still be readable when its timestamp is odd.
 fn format_recorded_at(recorded_at: &str) -> String {
-    match chrono::DateTime::parse_from_rfc3339(recorded_at) {
-        Ok(dt) => crate::duration::format_local_datetime(dt.with_timezone(&chrono::Utc)),
+    match affinidi_time::parse_rfc3339(recorded_at) {
+        Ok(at) => crate::duration::format_local_datetime(at),
         Err(_) => recorded_at.to_string(),
     }
 }
@@ -278,6 +278,10 @@ pub async fn cmd_verify_chain(client: &VtaClient) -> Result<(), Box<dyn std::err
         println!("    here untouched.");
     }
 
+    if let Some(cp) = &ext.checkpoints {
+        print_checkpoints(cp);
+    }
+
     if let Some(b) = &r.chain_break {
         println!(
             "\n  \x1b[31mBroke at entry {}{}: {}\x1b[0m",
@@ -320,4 +324,45 @@ pub async fn cmd_update_retention(
     );
     println!();
     Ok(())
+}
+
+/// The signed-checkpoint half of a verify: what a store-level adversary
+/// cannot satisfy, so it is printed beside the chain whatever it says.
+fn print_checkpoints(cp: &vta_sdk::protocols::audit_management::verify::CheckpointReport) {
+    let (colour, mark) = match cp.status.as_str() {
+        "consistent" => ("32", "\u{2713}"),
+        "noCheckpoints" | "disabled" => ("33", "-"),
+        _ => ("31", "\u{2717}"),
+    };
+    println!(
+        "  Signed checkpoints: \x1b[{colour}m{mark} {}\x1b[0m ({} verified)",
+        cp.status, cp.verified_checkpoints
+    );
+    if let Some(n) = cp.attested_entries {
+        println!("    Entries attested by the newest: {n}");
+    }
+    if let Some(n) = cp.unattested_entries {
+        println!("    Entries since it (chain only):  {n}");
+    }
+    if let Some(at) = &cp.newest_checkpoint_at {
+        println!("    Newest signed:                  {at}");
+    }
+    if let Some(detail) = &cp.detail {
+        println!("    \x1b[{colour}m{detail}\x1b[0m");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_recorded_at;
+
+    /// chrono's `%Y-%m-%d %H:%M:%S %:z`, local (UTC in unit tests); a stamp that does not parse is shown as it came.
+    #[test]
+    fn recorded_at_keeps_chronos_layout() {
+        assert_eq!(
+            format_recorded_at("2026-07-01T09:15:00.123Z"),
+            "2026-07-01 09:15:00 +00:00"
+        );
+        assert_eq!(format_recorded_at("not a time"), "not a time");
+    }
 }

@@ -63,6 +63,14 @@ pub struct TspTransport {
     /// is infallible at every call site, which is the reason the check lives in
     /// the constructor.
     mediator_did: String,
+    /// The end signal of the session this transport was taken from
+    /// (`DIDCommBridge::begin_session`). Once it is cancelled — the session
+    /// was ended because the key that authenticated it was retired
+    /// (VTI-KEY-125, key-roles step 10d) — every send refuses, whoever holds
+    /// the clone: an in-flight request's seam, an inbound handler, a push
+    /// (#3284 review, S2). `None` for a session with no lifecycle (a test
+    /// harness that never began one).
+    end: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl TspTransport {
@@ -79,7 +87,37 @@ impl TspTransport {
             atm,
             profile,
             mediator_did,
+            end: None,
         })
+    }
+
+    /// This transport, gated by `end`: once it is cancelled, every send
+    /// refuses ([`Self::is_live`]).
+    pub(crate) fn ending_with(mut self, end: Option<tokio_util::sync::CancellationToken>) -> Self {
+        self.end = end;
+        self
+    }
+
+    /// Whether the session this transport was taken from is still live: not
+    /// ended by a rotation of this VTA's own keys. An ended transport refuses
+    /// every send, and an outbound seam drops it from selection, so a peer is
+    /// reached over its next-preferred transport rather than on a session the
+    /// retired key authenticated (#3284 review, S1, S2).
+    pub fn is_live(&self) -> bool {
+        self.end.as_ref().is_none_or(|e| !e.is_cancelled())
+    }
+
+    /// Refuse a send on an ended session.
+    fn ensure_live(&self) -> Result<(), affinidi_messaging_sdk::errors::ATMError> {
+        if self.is_live() {
+            Ok(())
+        } else {
+            Err(affinidi_messaging_sdk::errors::ATMError::TransportError(
+                "this mediator session was ended: the key that authenticated it was retired \
+                 (VTI-KEY-125); nothing is sent on it"
+                    .into(),
+            ))
+        }
     }
 
     /// The live transport for this VTA, or `None` when it has no mediator
@@ -97,7 +135,8 @@ impl TspTransport {
     /// TSP from selection and reach the peer over its next-preferred protocol,
     /// rather than choosing TSP and then failing to send on it.
     pub fn from_app_state(state: &crate::server::AppState) -> Option<Self> {
-        Self::new(state.didcomm_bridge.atm()?, state.didcomm_bridge.profile()?)
+        let (atm, profile, end) = state.didcomm_bridge.tsp_wiring()?;
+        Some(Self::new(atm, profile)?.ending_with(end))
     }
 
     /// This VTA's own mediator — the first hop of every route below, and the
@@ -132,6 +171,7 @@ impl TspTransport {
         recipient: &str,
         body: &[u8],
     ) -> Result<(), affinidi_messaging_sdk::errors::ATMError> {
+        self.ensure_live()?;
         self.atm
             .tsp()
             .send_routed(
@@ -151,6 +191,7 @@ impl TspTransport {
         recipient: &str,
         body: &[u8],
     ) -> Result<(), affinidi_messaging_sdk::errors::ATMError> {
+        self.ensure_live()?;
         vti_common::tsp_route::send_reply(
             &self.atm,
             &self.profile,
@@ -190,6 +231,7 @@ impl TspTransport {
         peer_mediator: Option<&str>,
         body: &[u8],
     ) -> Result<(), affinidi_messaging_sdk::errors::ATMError> {
+        self.ensure_live()?;
         match peer_mediator {
             Some(peer_mediator) if peer_mediator != self.mediator_did => {
                 self.atm
@@ -260,6 +302,7 @@ impl TspTransport {
         peer_mediator: Option<&str>,
         body: &[u8],
     ) -> Result<(), affinidi_messaging_sdk::errors::ATMError> {
+        self.ensure_live()?;
         vti_common::tsp_route::send_reestablishing(
             &self.atm,
             &self.profile,
@@ -283,10 +326,83 @@ impl TspTransport {
         &self,
         recipient: &str,
     ) -> Result<(), affinidi_messaging_sdk::errors::ATMError> {
+        self.ensure_live()?;
         self.atm
             .tsp()
             .form_relationship_routed(&self.profile, recipient)
             .await
             .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A transport over an ATM built offline: this VTA and its mediator as
+    /// `did:key`s, which resolve without a network. The mediator names no
+    /// endpoint, so a live send fails reaching it — never at the end gate.
+    pub(crate) async fn offline_transport() -> (TspTransport, String) {
+        use affinidi_tdk::common::TDKSharedState;
+        use affinidi_tdk::common::config::TDKConfig;
+        use affinidi_tdk::messaging::config::ATMConfig;
+        let (vta, _) = crate::test_support::did_for_seed(41);
+        let (mediator, _) = crate::test_support::did_for_seed(42);
+        let tdk = TDKSharedState::new(
+            TDKConfig::builder()
+                .with_load_environment(false)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let atm = ATM::new(ATMConfig::builder().build().unwrap(), Arc::new(tdk))
+            .await
+            .unwrap();
+        let profile = Arc::new(
+            ATMProfile::new(&atm, None, vta.clone(), Some(mediator))
+                .await
+                .unwrap(),
+        );
+        (TspTransport::new(atm, profile).expect("routes"), vta)
+    }
+
+    /// #3284 review, S2 (VTI-KEY-125): a transport taken from a session
+    /// before it was ended — as an in-flight request's seam or an inbound
+    /// handler holds one — sends nothing once the session is ended, on every
+    /// send path; a transport with no session lifecycle is not gated.
+    #[tokio::test]
+    async fn a_transport_taken_before_its_session_ended_sends_nothing() {
+        let (transport, _) = offline_transport().await;
+        assert!(transport.is_live(), "no lifecycle: never ended");
+        let end = tokio_util::sync::CancellationToken::new();
+        let held = transport.clone().ending_with(Some(end.clone()));
+        assert!(held.is_live());
+        // Live: the send gets past the gate and fails reaching the mediator.
+        let live = held.send_to("did:key:z6MkPeer", b"x").await.unwrap_err();
+        assert!(!live.to_string().contains("was ended"), "{live}");
+
+        end.cancel();
+        assert!(!held.is_live());
+        let ended = |r: Result<(), affinidi_messaging_sdk::errors::ATMError>, what: &str| {
+            let e = r.expect_err(what).to_string();
+            assert!(e.contains("was ended"), "{what}: {e}");
+        };
+        ended(held.send_to("did:key:z6MkPeer", b"x").await, "send_to");
+        ended(
+            held.send_reply("did:key:z6MkPeer", b"x").await,
+            "send_reply",
+        );
+        ended(
+            held.send_metadata_private("did:key:z6MkPeer", Some("did:key:z6MkOther"), b"x")
+                .await,
+            "send_metadata_private",
+        );
+        ended(
+            held.send_reestablishing("did:key:z6MkPeer", None, b"x")
+                .await,
+            "send_reestablishing",
+        );
+        ended(held.relate("did:key:z6MkPeer").await, "relate");
     }
 }

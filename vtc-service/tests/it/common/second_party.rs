@@ -14,10 +14,10 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use vti_common::auth::passkey::build_webauthn;
-use vti_common::auth::passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
+use vti_passkey::build_webauthn;
+use vti_passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
+use vti_passkey::webauthn::{PublicKeyCredential, RequestChallengeResponse};
 use vti_rooms_dtg::test_support::Party;
-use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
 use vtc_service::test_support::TestVtc;
 
@@ -65,14 +65,18 @@ impl Gesturer {
         let (ccr, reg_state) = vtc_service::webauthn::start_passkey_registration(
             &webauthn,
             user_uuid,
-            &vti_common::auth::passkey::AuthenticatorName::for_did(did),
+            &vti_passkey::AuthenticatorName::for_did(did),
             None,
+            vti_passkey::AttestationConveyance::None,
         )
         .unwrap();
         let (cred, _) = self.authenticator.register(&ccr, &origin);
-        let passkey =
-            vtc_service::webauthn::finish_passkey_registration(&webauthn, &cred, &reg_state)
-                .unwrap();
+        let passkey = vtc_service::webauthn::finish_passkey_registration(
+            &webauthn,
+            &cred,
+            vti_webauthn::rp::ceremony::MemoryStore::taken(&reg_state),
+        )
+        .unwrap();
         let cred_hex = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
         let ks = &vtc.state.passkey_ks;
         store_passkey_user(
@@ -98,7 +102,7 @@ impl Gesturer {
         use base64::Engine as _;
         let origin = origin(vtc).await;
         let webauthn = build_webauthn(&origin).unwrap();
-        let passkeys = vti_common::auth::passkey::store::get_all_passkeys(&vtc.state.passkey_ks)
+        let passkeys = vti_passkey::store::get_all_passkeys(&vtc.state.passkey_ks)
             .await
             .unwrap();
         let (rcr, _) = webauthn.start_passkey_authentication(&passkeys).unwrap();

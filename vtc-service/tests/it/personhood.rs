@@ -28,6 +28,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
 use vtc_audit::{AuditEnvelope, AuditEvent};
 
@@ -101,6 +102,7 @@ async fn build_fixture() -> Fixture {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -127,6 +129,7 @@ async fn build_fixture() -> Fixture {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -153,6 +156,7 @@ async fn build_fixture() -> Fixture {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -240,6 +244,29 @@ async fn challenge_happy_path_returns_uuid_and_expiry() {
     assert_eq!(status, StatusCode::OK, "{v}");
     assert!(v["challengeId"].is_string());
     assert!(v["expiresAt"].is_string());
+}
+
+/// VTI-B140: a member mints a challenge only for itself. Naming another
+/// member, or a non-member (which would answer `notFound` and so reveal who
+/// is a member), is refused before the subject is looked up; an administrator
+/// may still mint for another member, the in-person ceremony.
+#[tokio::test]
+async fn a_member_cannot_mint_a_personhood_challenge_for_someone_else() {
+    let fix = build_fixture().await;
+    for subject in [OTHER_MEMBER_DID, "did:key:zStranger"] {
+        let (status, body) =
+            signed(&fix, &fix.person, CHALLENGE_TASK, json!({ "did": subject })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{subject}: {body}");
+        assert_ne!(rest_error_code(&body), CHALLENGE_ERR_NOT_FOUND, "{body}");
+    }
+    let (status, v) = signed(
+        &fix,
+        &fix.admin,
+        CHALLENGE_TASK,
+        json!({ "did": OTHER_MEMBER_DID }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin ceremony: {v}");
 }
 
 // ─── Assert (failure-mode coverage) ────────────────────────
@@ -355,7 +382,7 @@ async fn revoke_admin_flips_member_row_and_emits_audit() {
         .unwrap()
         .unwrap();
     m.personhood = true;
-    m.personhood_asserted_at = Some(chrono::Utc::now());
+    m.personhood_asserted_at = Some(SystemTime::now());
     m.status_list_index = Some(7); // pre-allocated for re-mint
     store_member(&fix.members_ks, &m).await.unwrap();
 
@@ -395,7 +422,7 @@ async fn revoke_self_emits_audit_reason_self() {
         .unwrap()
         .unwrap();
     m.personhood = true;
-    m.personhood_asserted_at = Some(chrono::Utc::now());
+    m.personhood_asserted_at = Some(SystemTime::now());
     m.status_list_index = Some(8);
     store_member(&fix.members_ks, &m).await.unwrap();
 
@@ -426,7 +453,7 @@ async fn revoke_unauthorized_when_member_revokes_someone_else() {
         .unwrap()
         .unwrap();
     m.personhood = true;
-    m.personhood_asserted_at = Some(chrono::Utc::now());
+    m.personhood_asserted_at = Some(SystemTime::now());
     m.status_list_index = Some(9);
     store_member(&fix.members_ks, &m).await.unwrap();
 
@@ -490,9 +517,10 @@ fn rest_error_code(body: &Value) -> &str {
 #[tokio::test]
 async fn personhood_challenge_and_revoke_for_a_non_member_are_the_declared_not_found() {
     let fix = build_fixture().await;
+    // An administrator: only one may mint for a subject other than itself.
     let (status, body) = signed(
         &fix,
-        &fix.person,
+        &fix.admin,
         CHALLENGE_TASK,
         json!({ "did": "did:key:zStranger" }),
     )

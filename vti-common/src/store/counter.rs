@@ -9,28 +9,62 @@
 //! re-implemented unguarded in the context allocator.
 //!
 //! Every counter in the workspace allocates through [`allocate_u32`],
-//! which serialises behind one process-wide lock. The lock is
+//! which serialises behind a lock **per counter key**. The lock is
 //! app-level (not the `LocalStore` per-keyspace write lock) so it
 //! also covers the vsock backend, whose get/insert pair crosses two
-//! RPCs. Allocation is infrequent and the critical section is two
-//! store ops, so a single global lock is acceptable; per-key sharding
-//! would be a refinement only if this becomes a hot path.
+//! RPCs. One key's allocations are strictly serialised, which is what
+//! uniqueness needs; allocations for *different* keys run in parallel,
+//! so a tenant driving one counter (and its fsync) no longer queues
+//! every other counter behind it (VTI-B191).
+//!
+//! The lock map holds only weak references: a key's lock lives while an
+//! allocation holds it and its dead entries are swept whenever a new
+//! one is made, so the map stays the size of the allocations in flight
+//! however many distinct counter keys a process ever touches. Every
+//! access still goes through [`KeyspaceHandle`], so a keyspace with
+//! hidden keys or encryption is handled by its codec unchanged.
 //!
 //! Counters only ever move forward. A caller that allocates a value
 //! and then fails simply leaves a gap — gaps are safe, reuse is not.
 
-use std::sync::LazyLock;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, PoisonError, Weak};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::KeyspaceHandle;
 use crate::error::AppError;
 
-static COUNTER_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+/// One lock per counter key while it is in use; see the module docs.
+///
+/// Keyed on the counter key alone, not the keyspace: two keyspaces holding a
+/// counter under the same key share a lock, which serialises more than needed
+/// and never less.
+static COUNTER_LOCKS: LazyLock<std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+/// Take the lock for `counter_key`. Two callers naming the same key always get
+/// the same mutex: the entry is replaced only once no allocation holds it, and
+/// lookup and insertion are one step under the map's lock.
+async fn lock_counter(counter_key: &str) -> OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = COUNTER_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+        match locks.get(counter_key).and_then(Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                locks.retain(|_, lock| lock.strong_count() > 0);
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(counter_key.to_owned(), Arc::downgrade(&lock));
+                lock
+            }
+        }
+    };
+    lock.lock_owned().await
+}
 
 /// Allocate the next value of the `u32` counter stored at
 /// `counter_key`, returning the pre-increment value (a missing key
-/// reads as 0). Serialised process-wide: concurrent callers never
+/// reads as 0). Serialised per counter key: concurrent callers never
 /// observe the same value.
 ///
 /// The increment is fsynced before the value is returned: a counter
@@ -72,7 +106,7 @@ pub async fn allocate_u32_block(
     count: u32,
     expected: Option<u32>,
 ) -> Result<u32, AppError> {
-    let _guard = COUNTER_LOCK.lock().await;
+    let _guard = lock_counter(counter_key).await;
     let current = read_u32(ks, counter_key).await?;
 
     if let Some(expected) = expected
@@ -109,11 +143,11 @@ pub async fn allocate_u32_block(
 /// allocation landing in between, so a caller that must guarantee the prediction
 /// held has to pin the counter and re-check it at the point of use.
 pub async fn peek_u32(ks: &KeyspaceHandle, counter_key: &str) -> Result<u32, AppError> {
-    let _guard = COUNTER_LOCK.lock().await;
+    let _guard = lock_counter(counter_key).await;
     read_u32(ks, counter_key).await
 }
 
-/// Decode the stored counter. Callers hold `COUNTER_LOCK`.
+/// Decode the stored counter. Callers hold the key's lock ([`lock_counter`]).
 async fn read_u32(ks: &KeyspaceHandle, counter_key: &str) -> Result<u32, AppError> {
     match ks.get_raw(counter_key).await? {
         Some(bytes) => {
@@ -155,6 +189,96 @@ mod tests {
             assert!(seen.insert(v), "duplicate counter value {v}");
         }
         assert_eq!(seen.len(), n);
+    }
+
+    /// VTI-B191: many keys allocated concurrently, many times each, through
+    /// the per-key locks: every key still hands out each value exactly once
+    /// and ends exactly where its allocations put it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn per_key_locks_keep_every_counter_collision_free() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .expect("open store");
+        let ks = store.keyspace("test").expect("keyspace");
+
+        let (keys, per_key) = (8usize, 24usize);
+        let mut handles = Vec::with_capacity(keys * per_key);
+        for k in 0..keys {
+            for i in 0..per_key {
+                let ks = ks.clone();
+                handles.push(tokio::spawn(async move {
+                    let key = format!("counter:b191-many:{k}");
+                    // Mix single and block allocations and peeks on one key.
+                    let (first, count) = if i % 3 == 0 {
+                        (
+                            allocate_u32_block(&ks, &key, 2, None).await.expect("block"),
+                            2,
+                        )
+                    } else {
+                        let _ = peek_u32(&ks, &key).await.expect("peek");
+                        (allocate_u32(&ks, &key).await.expect("alloc"), 1)
+                    };
+                    (k, first, count)
+                }));
+            }
+        }
+        let mut seen = vec![std::collections::HashSet::new(); keys];
+        let mut total = vec![0u32; keys];
+        for h in handles {
+            let (k, first, count) = h.await.expect("join");
+            for v in first..first + count {
+                assert!(seen[k].insert(v), "key {k} handed out {v} twice");
+            }
+            total[k] += count;
+        }
+        for k in 0..keys {
+            let key = format!("counter:b191-many:{k}");
+            assert_eq!(peek_u32(&ks, &key).await.unwrap(), total[k]);
+            assert_eq!(seen[k].len() as u32, total[k], "key {k} left a gap");
+        }
+        // The lock map holds nothing once no allocation is in flight but the
+        // dead weak entries the next insertion sweeps.
+        let live = COUNTER_LOCKS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, w)| key.starts_with("counter:b191-many:") && w.strong_count() > 0)
+            .count();
+        assert_eq!(live, 0, "no lock outlives its allocation");
+    }
+
+    /// VTI-B191: a key whose allocation is held up does not hold up another
+    /// key — the old process-wide lock did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_counter_does_not_block_another() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .expect("open store");
+        let ks = store.keyspace("test").expect("keyspace");
+
+        let held = lock_counter("counter:b191:busy").await;
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            allocate_u32(&ks, "counter:b191:free"),
+        )
+        .await
+        .expect("another key allocates while the first is held")
+        .unwrap();
+        assert_eq!(other, 0);
+
+        // The held key itself still waits for its holder.
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            allocate_u32(&ks, "counter:b191:busy"),
+        )
+        .await;
+        assert!(blocked.is_err(), "the same key stays serialised");
+        drop(held);
+        assert_eq!(allocate_u32(&ks, "counter:b191:busy").await.unwrap(), 0);
     }
 
     #[tokio::test]

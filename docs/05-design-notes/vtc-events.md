@@ -6,9 +6,18 @@ and persona registration and the member's agent side (`vta/pcs/member/*`) are se
 the experimental `[events] anonymous` setting and the `vetting-pcs` build feature, on
 `vti_vetting_pcs::events` — new protocol code over the audited PCS primitives, itself
 unaudited.
-Phase 3 and phases 6 on are design. Phase 4 departs from this note in
-one place: the community does not check tickets by OpenID4VP at its own door — its door
-check-in stands in for that. Guests are charged to the VTC's operation budget for signers
+Phase 6 is in progress: attachments (an event's room bound to its roster, opt-in rooms entered
+and left by a registrant's own request — persona identifiers included, boards, elections,
+materials) and boards whose audience is an event (`vtc/boards` 0.2, with posting by tag on an
+anonymous event's board, VTI-EVT-240 – 252) are implemented (`community_events::attachments`,
+`trust_tasks::board_tasks::anonymous`), and so are meetings —
+agenda, chair and secretary, quorum from the roll call, motions, minutes and action items
+(VTI-EVT-255 – 268, `community_events::meetings`), scheduling polls (VTI-EVT-270 – 273,
+`community_events::polls`) and public pages — an iCalendar feed and schema.org data, read
+without a Trust Task (VTI-EVT-280 – 282, `community_events::publication`). Phases 7 on are
+design. The community checks tickets at its own door with its
+OpenID4VP verifier (`community_events::ticket_door`, VTI-EVT-173). Guests are charged to the
+VTC's operation budget for signers
 without standing (VTI-TRN-029), on the shared Trust Task spine. Per the
 spec-first rule, nothing here was implemented before (1) a VTI specification chapter
 (proposed `spec/12e-vtc-events.md`, requirements `VTI-EVT-*`) and the notification kind
@@ -26,7 +35,19 @@ recommendations awaiting confirmation.
 tasks, sync, reminders, feeds, receipts and `export`, with `pnm calendar`
 ([`docs/02-vta/calendar.md`](../02-vta/calendar.md)). Still to come in the phase: the browser
 plugin's and OpenVTC's views and the vta-mcp / vtc-mcp tools. One requirement is not met and
-is recorded as a divergence: sending busy times (no `busy/put` task until phase 7).
+was recorded as a divergence until phase 7 supplied it: sending busy times.
+
+**Phase 7 (booking pages) is implemented at the community**: all eleven `vtc/booking/*/0.1`
+tasks — pages with meeting types, availability and tiers proven never asserted; free slots;
+book, reschedule and cancel, each a booking event only its two parties see; and the
+community's side of busy time, `busy/put`
+([`docs/03-vtc/booking.md`](../03-vtc/booking.md)); the VTA supplies busy time while its
+principal's choice stands ([`docs/02-vta/calendar.md`](../02-vta/calendar.md)). The console
+keeps the operator's own pages and the portal books them. **Team pages** followed
+(VTI-BKG-060 – 067, `pages/*` at 0.2 and `pages/hosts/accept|leave`): an owner names up to seven
+other members, each a host only by their own acceptance; `roundRobin` books the free host with
+the fewest upcoming bookings on the page, `collective` books every host; a host who leaves hands
+their round-robin bookings to another free host or cancels them.
 
 Mockups and the infographic (what it brings, how it works, user flows, seven screens):
 <https://claude.ai/artifact/Fs3SHDdLRSXjdt5xXEzVYX>.
@@ -431,7 +452,7 @@ none is proposed).
     always subject to the community's operation budgets (VTI-TRN-029) for senders without
     standing.
 
-26. **What counts as attendance** *(recommended)*. `eventsAttended` is a count of **check-ins**,
+26. **What counts as attendance** *(confirmed 2026-11-29)*. `eventsAttended` is a count of **check-ins**,
     never of registrations, and the party that decides what counts is the one writing the rule,
     not the host of each event:
     - The fact takes a scope and a window:
@@ -450,7 +471,7 @@ none is proposed).
       its own small record: per member and calendar, a count per month. That is the least
       that answers a windowed rule, and the member can read their own.
 
-27. **Rooms and boards follow the roster, and "maybe" stays outside** *(recommended)*.
+27. **Rooms and boards follow the roster, and "maybe" stays outside** *(confirmed 2026-11-29)*.
     - **A shared room shows its members to each other.** A data room is an MLS group, so
       admitting attendees to one room tells each who the others are. On a `visible` event that
       is the setting working. On a `hidden` or `anonymous` event it would break the promise, so
@@ -471,7 +492,7 @@ none is proposed).
       until it is archived on the retention schedule; no-shows are not removed, since removing
       them would announce who did not come.
 
-28. **Booking pages: "book a meeting with me"** *(proposed, 2026-11-27)*. A Calendly-like
+28. **Booking pages: "book a meeting with me"** *(confirmed 2026-11-29)*. A Calendly-like
     service inside the community, built from what events already are.
     - **The page.** A member (the *host*) creates a booking page in a community they belong
       to: a name, a description, and one or more **meeting types**, each with a length, a
@@ -479,7 +500,8 @@ none is proposed).
       own questions, and **availability**: weekly windows in the host's IANA zone with date
       exceptions (RFC 7953 VAVAILABILITY's shape), buffers before and after, minimum notice,
       how far ahead, a daily cap, and a per-booker limit. A page may be personal or a
-      **team** page over several hosts (round-robin or everyone), later.
+      **team** page over several hosts (round-robin or everyone) — built after the first
+      phase-7 change (VTI-BKG-060 – 067).
     - **Tiers.** Each meeting type says, per tier, whether the tier may book at all, which
       windows it sees, its notice and horizon, whether a booking needs the host's approval,
       and its limit:
@@ -535,6 +557,9 @@ A new keyspace `events` (`vtc-service/src/store/keyspaces.rs`, beside `BADGES`),
 | `evo:<scope>:<member>` | opt-outs (series, calendar) |
 | `evp:<poll>` / `evpv:<poll>:<member>` | scheduling polls and answers |
 | `eva:<id>:<n>` | agenda items, action items (meetings) |
+| `eatt:<event>:<attachment>` / `eatti:<attachment>` | an attachment (as built: phase 6), and its index |
+| `mtg:<event>` | a meeting's agenda, quorum rule, motions and minutes (as built: phase 6) |
+| `mact:<event>:<action>` / `macti:<action>` | an action item, and its index (as built: phase 6) |
 
 ## The task families (draft)
 
@@ -610,8 +635,24 @@ conformance witness, as every family does.
 | **5 Anonymous registration, recurrence** | registration by PCS proof and tag, and persona registration (decision 17); recurring series (overrides, this-and-following). |
 | **6 Attachments and meetings** | event room via binding; board audience; agenda, chair, roll call, quorum, motions as elections, minutes, action items in the assignee's calendar; scheduling polls; public pages and public ICS on the community website. |
 | **7 Booking pages** | "book a meeting with me" (decision 28): pages, meeting types, availability with exceptions, tiers for members, known parties and guests, free slots, book / reschedule / cancel, approval per tier, busy blocks from the host's VTA. Team pages (round-robin, everyone) after. |
-| **8 Events hosted by a person** | `vta/events/*`: a member's VTA holds an event for their contacts (decision 24). |
+| **8 Events hosted by a person** | `vta/events/*`: a member's VTA holds an event for their contacts (decision 24): the event lifecycle; sending as the host persona (VTI-TRN-023, 024); invitations and the invitees' operations (VTI-PEV-010 – 031, with VTI-NTF-087's exception for them); hosted events, a host's events and action items in the principal's calendar (`vta/calendar/list` 0.3, VTI-CAL-024, 025) (`docs/02-vta/hosted-events.md`). |
 | **9 Later** | multi-session events (sessions, tracks, speakers, personal agenda); find-a-time across several members' VTAs; bookable resources; feedback forms. |
+
+**Status (2026-11-29).** Phases 0 – 8 are built, including team booking pages and the
+`bookingHost` notification that tells an invitee to host one (VTI-BKG-060 – 069, VTI-NTF-069),
+and every divergence they recorded in the specification's Appendix F is closed. The console
+and portal have team-page screens, and the portal shows an invitation to host by the page's
+identifier alone until it is opened, answered in the console (`docs/03-vtc/booking.md`).
+Of phase 9, multi-session events are built — sessions, speakers and seats at the community
+(VTI-EVT-300 – 312) and the personal agenda in the member's VTA (VTI-CAL-080 – 084) — except an
+`anonymous` event's seats, which follow `vta/pcs/member/attest` 0.2. Not built, and not required by the specification: the portal reading
+a `bookingHost` notification the member's agent holds — the agent passes the portal only
+election notifications, so the portal reads the invitation from the community's record
+(VTI-BKG-069 is met by the member's agent).
+The console and portal have the feedback-form and programme screens: forms, results, sessions,
+speakers and seats in the console, a speaker's requests under *Speaking*, and the programme,
+seats and identified or hosts-only answers in the portal; anonymous answers and anonymous seats
+are the member's agent's.
 
 ## Settled (2026-11-27)
 
@@ -632,19 +673,103 @@ conformance witness, as every family does.
    conduct and accessibility, events hosted by a person (now phase 7), abuse limits.
 9. **Paid tickets are out of scope.**
 
-## Open
+## Confirmed (2026-11-29)
 
-- Decisions 26 (what counts as attendance) and 27 (rooms follow the roster, `maybe` stays
-  outside) are recommendations awaiting confirmation.
-- The PCS spike's five questions (decision 17): classes, revocation, transport, the
-  small-audience floor, review.
-- Whether persona registration is allowed by default, with `identified: true` the exception
-  (as written), or the other way round.
+The owner confirmed each of these as the specification states it and as built; none is open.
 
-- What a cancelled occurrence of a series does to registrations for the series.
-- The count threshold's default (5 is the usual k).
-- Whether an action item is its own record or a room record the calendar reads.
-- Booking pages (decision 28): which parties count as `known` beyond partner members and
-  relationships; whether a guest's booking may ever skip approval; whether team pages come in
-  phase 7 or after; whether a host's page may live in a community they do not belong to (as
-  written, it may not).
+10. **Attendance** (decision 26): only check-ins count, never registrations; a host may mark
+    an event as not counting and a calendar sets the default; one event counts once; self
+    check-in counts only where the calendar allows it; guests, personas and anonymous
+    registrations never count (VTI-EVT-180 – 183).
+11. **Rooms follow the roster** (decision 27): `going` is admitted and removed on withdrawal;
+    `maybe` only where the host chose it, on a `visible` roster; no shared room on a `hidden`
+    or `anonymous` event, only an opt-in room and boards without names; no-shows are not
+    removed (VTI-EVT-240 – 252).
+12. **Persona registration is allowed by default**; an event may require identified
+    registration, fixed at publish (VTI-EVT-230, 231).
+13. **The count threshold defaults to 5**, unless the event states another.
+14. **A cancelled occurrence keeps its registrations**, shown as cancelled, with its places
+    released (VTI-EVT-196).
+15. **Booking pages** (decision 28): `known` is a partner's member proven by credential or a
+    party with a relationship in force; a guest tier needs approval unless the host turns it
+    off (VTI-BKG-032); a page belongs to an active member of its own community (VTI-BKG-001).
+16. **The PCS spike's questions are settled by the specification**: classes per membership
+    and group, one label per class and period, re-obtained each period (VTI-EVT-212); the
+    period bounds revocation and is shown with the event (VTI-EVT-218); a per-document key
+    and a connection that does not identify the member, after a pause (VTI-EVT-214); a floor
+    of at least 10 (VTI-EVT-217). The engine's new use is unaudited protocol code over the
+    audited primitives, and anonymous events stay off by default (`[events] anonymous`).
+17. **An action item is its own record** of the meeting (`vtc/events/meeting/actions/*`),
+    read into the calendar as an `actionItem` entry (`vta/calendar/list` 0.3, VTI-CAL-024).
+18. **An invitee to host a team page is told** by a `bookingHost` notification
+    (VTI-NTF-069, VTI-BKG-068).
+
+## Phase 9 decisions (confirmed 2026-11-29)
+
+The owner chose these before any specification was written. Build order: find-a-time
+(community polls), then bookable resources, feedback forms, multi-session events, and last a
+find-a-time hosted by a person across communities.
+
+19. **Find-a-time answers a scheduling poll from the member's calendar.** Where the member
+    opted in for that community, their VTA answers each candidate of a scheduling poll
+    (VTI-EVT-270 – 273) `yes` where free and `no` where busy, and the member may always
+    override. Only the per-candidate answer leaves the VTA — never busy intervals — and the
+    poll's `voters` setting still governs who sees per-person answers. Community polls come
+    first; a person-hosted find-a-time across communities (`vta/findtime/*`, sent as the host
+    persona) comes after. **Built (community polls)**: VTI-EVT-274 – 276, VTI-CAL-062 – 066,
+    the `schedulingPoll` notification (VTI-NTF-075); `polls/{answer,show}/0.2`,
+    `vta/calendar/polls/settings/*`, `pnm calendar polls` **Built (across communities)**:
+    VTI-PEV-050 – 063, the `findTime` notification (VTI-NTF-078); `vta/findtime/*`,
+    `pnm findtime`.
+20. **A bookable resource is a community-owned booking page.** A room, projector or van is a
+    variant of a booking page (decision 28) whose host is the community, reusing the slot
+    engine: a conflicting booking is refused (`slotTaken`), with buffers. Members book by
+    default, tiers and approval are set per resource, a booking may attach to an event, and a
+    room's capacity caps the events placed in it at publish. Who booked and for what is shown
+    only to the resource's managers and the booker; a hidden event shows a resource only as
+    booked. Managed under a `vtc.resources.manage` capability. **Built** (VTI-RES-001 – 063,
+    `vtc/resources/*`, [Bookable resources](../03-vtc/resources.md)): the server, with the
+    events tasks carrying a booking with its event; console and portal screens, and a link a
+    manager can share with guests, are not yet built.
+21. **Feedback forms are anonymous by default.** A form is sent after an event to those who
+    checked in (decision 26), opened by a notification that carries no content
+    (VTI-NTF-003). Its mode is fixed when created: `anonymous` through the PCS tag where the
+    community runs PCS (refused below the small-audience floor, as VTI-EVT-217), otherwise
+    `hostsOnly`. Hosts see aggregates and free text, never who wrote it under `anonymous`;
+    answers are deleted on the retention schedule, keeping aggregates; personas and guests
+    may answer and are shown as such. **Built at the community** (VTI-EVT-290 – 299,
+    VTI-NTF-076; `docs/03-vtc/events.md` § Feedback forms): every mode, the anonymous form's own
+    identity, class and blind enrolment; and the member's VTA half of an anonymous answer
+    (`vta/pcs/member/attest` 0.2 `feedbackAnswer`, `enrol-request`/`enrol-accept` 0.2). The
+    console and portal screens are not yet.
+22. **Multi-session events are one event with sessions.** Sessions (tracks, rooms, times
+    within the event's span, their own access details and optional capacity) are child
+    records of one event, as occurrences are of a series: registration, tickets, check-in and
+    attendance stay the event's, and attendance counts once (decision 26). A check-in for a
+    session with limited seats is optional and never counts.
+23. **A personal agenda stays in the member's VTA.** The community learns nothing of which
+    sessions a member picked, except a seat in a session with limited capacity, held under
+    the event's roster setting (counts only on `hidden`, the PCS tag on `anonymous`).
+24. **A speaker is named only after accepting**, by their own signed act (as team-page hosts,
+    VTI-BKG-061), and may speak as a persona.
+
+## Calendar connectors: who registers the OAuth clients (changed 2026-12-01)
+
+Calendar connectors (VTI-CAL-100 – 118, `docs/02-vta/calendar.md`) were first built on the
+decision that **each operator registers its own** Google and Microsoft OAuth clients — no shared
+client identity across VTAs. The owner reversed that on 2026-12-01: the VTA now ships **built-in
+clients OpenVTC publishes**, the way a desktop calendar application ships its publisher's client,
+so a principal connects by signing in and no operator must register anything first. An operator's
+own clients still come first and override the built-ins, and `builtin_clients = false` turns them
+off.
+
+Why: per-operator registration made the feature unusable for most people — every operator had to
+create a Google Cloud project, pass Google's verification for a sensitive scope, and keep it up,
+before anyone could connect a calendar. Logging into the provider as the user from the VTA (a
+stored password, or driving the website) was rejected: providers block it, it breaks their terms,
+and it would hand the VTA the whole account. The built-in clients keep OAuth's narrow, revocable,
+per-user grant and move the one-off registration to OpenVTC
+(`docs/04-reference/openvtc-oauth-clients.md`). One limit: Google's Web client for the browser
+extension has a confidential secret, so a built-in one ships only if the maintainers accept
+publishing it; otherwise the extension uses an operator's Web client, and `pnm` the built-in
+Desktop client.

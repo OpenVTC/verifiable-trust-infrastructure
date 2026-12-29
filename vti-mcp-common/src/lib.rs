@@ -18,6 +18,8 @@
 //!   over loopback HTTP behind a bearer token, since the mediator holds one
 //!   socket per DID; and the protocol versions a bridge that asks the human
 //!   may serve.
+//! - [`argv_secrets`] — refusing a signing key or an inline secrets bundle on
+//!   the command line, where every account on the machine can read it.
 //! - [`tool_error`] — a failed operation as a tool result the model reads
 //!   (`isError: true` with a `{error, message, next}` body), never a JSON-RPC
 //!   protocol error.
@@ -27,6 +29,7 @@
 //!
 //! Nothing here grants access. `publish = false`.
 
+pub mod argv_secrets;
 pub mod guard;
 pub mod listen;
 pub mod observability;

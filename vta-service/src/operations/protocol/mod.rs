@@ -110,7 +110,7 @@ pub fn validate_drain_ttl(
         DisableTransport::Didcomm => MIN_DRAIN_TTL_OVER_DIDCOMM.as_secs(),
         DisableTransport::Rest => 0,
     };
-    let max: u64 = MAX_DRAIN_TTL.num_seconds() as u64;
+    let max: u64 = MAX_DRAIN_TTL.as_secs();
     let requested = ttl.as_secs();
 
     if requested < min || requested > max {
@@ -181,6 +181,9 @@ pub struct ServiceOpDeps<'a> {
     pub imported_ks: &'a crate::store::KeyspaceHandle,
     pub contexts_ks: &'a crate::store::KeyspaceHandle,
     pub webvh_ks: &'a crate::store::KeyspaceHandle,
+    /// The key-role plans: the single-key update path these ops publish
+    /// through refuses while a key-role change is in flight.
+    pub plans_ks: &'a crate::store::KeyspaceHandle,
     /// `did:webs` records — read and written when the VTA's own DID is a
     /// `did:webs` ([`preconditions::VtaDocBacking::Webs`]).
     pub webs_ks: &'a crate::store::KeyspaceHandle,
@@ -196,7 +199,8 @@ pub struct ServiceOpDeps<'a> {
     /// changes go through a drain window; REST/WebAuthn have no drain
     /// semantics).
     pub drains_ks: &'a crate::store::KeyspaceHandle,
-    pub seed_store: &'a dyn vti_common::seed_store::SeedStore,
+    /// Derivation through the custody doors.
+    pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub did_resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
     pub didcomm_bridge: &'a std::sync::Arc<crate::didcomm_bridge::DIDCommBridge>,
     pub telemetry: &'a vti_common::telemetry::SharedTelemetrySink,
@@ -229,13 +233,14 @@ impl<'a> ServiceOpDeps<'a> {
             imported_ks: &s.imported_ks,
             contexts_ks: &s.contexts_ks,
             webvh_ks: &s.webvh_ks,
+            plans_ks: &s.dids_plans_ks,
             webs_ks: &s.webs_ks,
             webs_host: None,
             audit: &s.audit_sink,
             snapshot_ks: &s.snapshot_ks,
             service_state_ks: &s.service_state_ks,
             drains_ks: &s.drains_ks,
-            seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]
             didcomm_bridge: &s.didcomm_bridge,
@@ -262,13 +267,14 @@ impl<'a> ServiceOpDeps<'a> {
             imported_ks: &s.imported_ks,
             contexts_ks: &s.contexts_ks,
             webvh_ks: &s.webvh_ks,
+            plans_ks: &s.dids_plans_ks,
             webs_ks: &s.webs_ks,
             webs_host: None,
             audit: &s.audit_sink,
             snapshot_ks: &s.snapshot_ks,
             service_state_ks: &s.service_state_ks,
             drains_ks: &s.drains_ks,
-            seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]
             didcomm_bridge: &s.didcomm_bridge,
@@ -290,12 +296,13 @@ impl<'a> ServiceOpDeps<'a> {
             imported_ks: self.imported_ks,
             contexts_ks: self.contexts_ks,
             webvh_ks: self.webvh_ks,
+            plans_ks: self.plans_ks,
             // Publishes; never compares a host's listing.
             webs_ks: None,
             // This bundle serves the protocol ops, none of which delete a DID.
             delete_cascade: None,
             audit: self.audit,
-            seed_store: self.seed_store,
+            key_engine: self.key_engine,
             did_resolver: self.did_resolver,
             didcomm_bridge: self.didcomm_bridge,
             // `ProtocolDeps` is assembled from the same narrow borrows this

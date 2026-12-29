@@ -49,13 +49,59 @@ pub const ELECTION_OPEN_WITH: &str = "https://trusttasks.org/spec/vtc/elections/
 pub const KIND_EVENT: &str = "event";
 
 /// The task that opens a notified event (VTI-NTF-064).
-pub const EVENT_OPEN_WITH: &str = "https://trusttasks.org/spec/vtc/events/show/0.4";
+pub const EVENT_OPEN_WITH: &str = "https://trusttasks.org/spec/vtc/events/show/0.5";
+
+/// The registered notification kind for an invitation to host a community's team booking page
+/// (Appendix G, VTI-NTF-069). Never relayed.
+pub const KIND_BOOKING_HOST: &str = "bookingHost";
+
+/// The task that opens a notified booking page (VTI-NTF-069).
+pub const BOOKING_HOST_OPEN_WITH: &str = "https://trusttasks.org/spec/vtc/booking/pages/show/0.2";
+
+/// The registered notification kind for a community's scheduling poll (Appendix G,
+/// VTI-NTF-075): where a member's agent may find a poll it may answer. Never relayed.
+pub const KIND_SCHEDULING_POLL: &str = "schedulingPoll";
+
+/// The task that opens a notified scheduling poll (VTI-NTF-075).
+pub const SCHEDULING_POLL_OPEN_WITH: &str = "https://trusttasks.org/spec/vtc/events/polls/show/0.2";
+
+/// The registered notification kind for a request that a party speak at a session of a
+/// community event (Appendix G, VTI-NTF-077). Never relayed: its audience is one party.
+pub const KIND_EVENT_SPEAKER: &str = "eventSpeaker";
+
+/// The task that opens a notified request to speak: listing the requests made to an
+/// identifier (VTI-NTF-077).
+pub const EVENT_SPEAKER_OPEN_WITH: &str =
+    "https://trusttasks.org/spec/vtc/events/speakers/list/0.1";
+
+/// The registered notification kind for a feedback form waiting for a respondent after an
+/// event (Appendix G, VTI-NTF-076). Never relayed: its audience is one respondent.
+pub const KIND_EVENT_FEEDBACK: &str = "eventFeedback";
+
+/// The task that opens a notified feedback form (VTI-NTF-076).
+pub const EVENT_FEEDBACK_OPEN_WITH: &str =
+    "https://trusttasks.org/spec/vtc/events/feedback/show/0.2";
+
+/// The registered notification kind for a person's request to find a time (Appendix G,
+/// VTI-NTF-078): where an invitee's agent may read a request it is asked to answer. It states no
+/// period and is never relayed: its audience is one party.
+pub const KIND_FIND_TIME: &str = "findTime";
+
+/// The task that opens a notified request to find a time: read from its host as the invited
+/// identifier (VTI-NTF-078, VTI-PEV-061).
+pub const FIND_TIME_OPEN_WITH: &str = "https://trusttasks.org/spec/vta/findtime/invitee/show/0.1";
 
 /// Whether this build recognises `kind` (VTI-NTF-012): a recipient does nothing with an
 /// unrecognised kind beyond holding, listing and discarding it.
 #[must_use]
 pub fn is_recognised_kind(kind: &str) -> bool {
-    kind == KIND_ELECTION || kind == KIND_EVENT
+    kind == KIND_ELECTION
+        || kind == KIND_EVENT
+        || kind == KIND_BOOKING_HOST
+        || kind == KIND_SCHEDULING_POLL
+        || kind == KIND_EVENT_SPEAKER
+        || kind == KIND_EVENT_FEEDBACK
+        || kind == KIND_FIND_TIME
 }
 
 /// Whether a registered kind's definition lets it be relayed (Appendix G). An unregistered
@@ -63,10 +109,14 @@ pub fn is_recognised_kind(kind: &str) -> bool {
 /// `relayable` decides.
 #[must_use]
 pub fn kind_may_be_relayed(kind: &str) -> bool {
-    // Every kind registered in Appendix G today may be relayed (`election` among them); a
-    // kind registered as not relayable is refused here.
-    let _ = kind;
-    true
+    // `bookingHost`, `schedulingPoll`, `eventFeedback`, `eventSpeaker` and `findTime` are
+    // registered as never relayed (VTI-NTF-069, VTI-NTF-075 – 078); every other kind registered
+    // in Appendix G today may be.
+    kind != KIND_BOOKING_HOST
+        && kind != KIND_SCHEDULING_POLL
+        && kind != KIND_EVENT_FEEDBACK
+        && kind != KIND_EVENT_SPEAKER
+        && kind != KIND_FIND_TIME
 }
 
 /// What relaying a notification of `kind` discloses about the relayer, for whoever decides

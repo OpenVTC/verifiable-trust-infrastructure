@@ -11,10 +11,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
-use chrono::Utc;
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vti_rooms_dtg::test_support::Party;
@@ -162,7 +163,7 @@ fn reply(type_uri: &str, payload: Value) -> TrustTask<Value> {
         "threadId": "urn:uuid:00000000-0000-4000-8000-000000000001",
         "issuer": "did:example:community-vta",
         "recipient": TEST_VTC_DID,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": clock::rfc3339_offset(SystemTime::now()),
         "payload": payload,
     }))
     .unwrap()
@@ -204,7 +205,7 @@ impl VtaChannel for FakeVta {
                     "signingKeyId": format!("{did}#key-1"),
                     "kaKeyId": format!("{did}#key-2"),
                     "preRotationKeyCount": 0,
-                    "createdAt": Utc::now().to_rfc3339(),
+                    "createdAt": clock::rfc3339_offset(SystemTime::now()),
                     "serverId": payload["serverId"],
                 });
                 // A serverless mint answers with the log, for the community
@@ -223,7 +224,7 @@ impl VtaChannel for FakeVta {
                     "cryptosuite": "eddsa-jcs-2022",
                     "verificationMethod": payload["keyId"],
                     "proofPurpose": "assertionMethod",
-                    "created": Utc::now().to_rfc3339(),
+                    "created": clock::rfc3339_offset(SystemTime::now()),
                     "proofValue": "z3a4b5c6d7e8f9",
                 });
                 json!({
@@ -318,7 +319,7 @@ async fn activate_policy(fix: &Fixture, source: &str) {
     use sha2::{Digest, Sha256};
     use vtc_service::policy::{Policy, PolicyPurpose, set_active_policy_id, store_policy};
     let id = uuid::Uuid::new_v4();
-    let now = Utc::now();
+    let now = SystemTime::now();
     store_policy(
         &fix.vtc.state.policies_ks,
         &Policy {
@@ -369,7 +370,7 @@ async fn appoint(vtc: &TestVtc, who: &Party, group_id: &str, granter: &str) {
             "capability": "vtc.groups.manage",
             "resource": format!("group:{group_id}"),
             "delegatedBy": granter,
-            "grantedAt": Utc::now(),
+            "grantedAt": vtc_service::clock::rfc3339(SystemTime::now()),
         }))
         .unwrap(),
     );
@@ -1315,8 +1316,9 @@ async fn managers_remove_refuses_what_its_specification_declares() {
     assert_eq!(doc["payload"]["managers"], json!([carol_entry]));
 }
 
-/// A manager appointed by a manager who then loses the group is reviewed, and
-/// withdrawn at the review's deadline unless someone re-affirms it.
+/// A manager appointed by a manager who then loses the group is reviewed —
+/// conferring nothing meanwhile (VTI-VTC-055) — and withdrawn at the review's
+/// deadline unless someone re-affirms it.
 #[tokio::test]
 async fn an_appointment_whose_granter_no_longer_covers_it_is_reviewed_then_withdrawn() {
     let fix = fixture().await;
@@ -1359,19 +1361,19 @@ async fn an_appointment_whose_granter_no_longer_covers_it_is_reviewed_then_withd
         .clone()
         .expect("under review");
     assert_eq!(review.granter, carol.did);
-    // Still in force while under review.
-    let (status, _) = call(
+    // VTI-VTC-055: while under review it confers nothing.
+    let (_, b) = call(
         &fix.vtc,
         &dave,
-        &task("members/list"),
-        json!({ "groupId": group_id }),
+        &task("members/add"),
+        json!({ "groupId": group_id, "entryId": carol_entry }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tt_error_code(&b), "permissionDenied", "{b}");
 
     // The deadline passes with nobody re-affirming it.
     entry.resource_grants[0].review.as_mut().unwrap().deadline =
-        Utc::now() - chrono::Duration::minutes(1);
+        SystemTime::now() - clock::minutes(1);
     vtc_service::acl::store_acl_entry(&state.acl_ks, &entry)
         .await
         .unwrap();
@@ -1389,6 +1391,103 @@ async fn an_appointment_whose_granter_no_longer_covers_it_is_reviewed_then_withd
     assert_eq!(tt_error_code(&b), "permissionDenied", "{b}");
 }
 
+/// VTI-VTC-055, VTI-ACL-074: an appointer's departure — here its entry
+/// lapsing — leaves the appointments it made standing on nothing: they confer
+/// nothing at once, the sweep suspends them, and an administrator who manages
+/// the group re-establishes one.
+#[tokio::test]
+async fn vti_vtc_055_an_appointers_lapse_suspends_its_appointments_until_re_established() {
+    let fix = fixture().await;
+    let group_id = fix.group("closed", "members", "members").await;
+    let (carol, carol_entry) = fix.another_member().await;
+    let (dave, dave_entry) = fix.another_member().await;
+    fix.as_admin(
+        "managers/add",
+        json!({ "groupId": group_id, "entryId": carol_entry }),
+    )
+    .await;
+    let (status, doc) = call(
+        &fix.vtc,
+        &carol,
+        &task("managers/add"),
+        json!({ "groupId": group_id, "entryId": dave_entry }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let state = &fix.vtc.state;
+    let carol_id = vtc_service::acl::get_acl_entry(&state.acl_ks, &carol.did)
+        .await
+        .unwrap()
+        .unwrap()
+        .lineage
+        .entry_id;
+    let dave_row = vtc_service::acl::get_acl_entry(&state.acl_ks, &dave.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dave_row.resource_grants[0].delegator_entry, carol_id);
+
+    // Carol's entry lapses.
+    let mut c = vtc_service::acl::get_acl_entry(&state.acl_ks, &carol.did)
+        .await
+        .unwrap()
+        .unwrap();
+    c.expires_at = Some(1);
+    vtc_service::acl::store_acl_entry(&state.acl_ks, &c)
+        .await
+        .unwrap();
+    let refused = |b: &Value| assert_eq!(tt_error_code(b), "permissionDenied", "{b}");
+    let add_carol = json!({ "groupId": group_id, "entryId": carol_entry });
+    let (_, b) = call(&fix.vtc, &dave, &task("members/add"), add_carol.clone()).await;
+    refused(&b);
+
+    // The sweep carries out the departure: suspended, not reviewed.
+    vtc_service::acl::suspended::sweep(state).await.unwrap();
+    assert_eq!(
+        vtc_service::groups::managers::sweep(state).await.unwrap(),
+        0
+    );
+    let row = vtc_service::acl::get_acl_entry(&state.acl_ks, &dave.did)
+        .await
+        .unwrap()
+        .unwrap();
+    let g = &row.resource_grants[0];
+    assert!(g.suspension.is_some() && g.review.is_none(), "{g:?}");
+    let (_, b) = call(&fix.vtc, &dave, &task("members/add"), add_carol.clone()).await;
+    refused(&b);
+
+    // An administrator who manages the group re-establishes it.
+    let (status, doc) = call(
+        &fix.vtc,
+        &fix.admin,
+        "https://trusttasks.org/spec/acl/suspended/re-establish/0.1",
+        json!({
+            "dependant": {
+                "kind": "appointment",
+                "subject": dave.did,
+                "resource": g.display(),
+            },
+            "departed": carol.did,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let row = vtc_service::acl::get_acl_entry(&state.acl_ks, &dave.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.resource_grants[0].suspension.is_none());
+    assert_eq!(row.resource_grants[0].delegated_by, fix.admin.did);
+    let (status, b) = call(
+        &fix.vtc,
+        &dave,
+        &task("members/list"),
+        json!({ "groupId": group_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+}
+
 #[tokio::test]
 async fn the_sweeper_renews_a_groups_authority_and_its_members_credentials_before_they_lapse() {
     use vtc_service::groups;
@@ -1399,7 +1498,7 @@ async fn the_sweeper_renews_a_groups_authority_and_its_members_credentials_befor
     let entry_id = entry_of(&fix.vtc, &fix.member).await;
     let state = &fix.vtc.state;
     let ks = state.directory.ks();
-    let now = Utc::now();
+    let now = SystemTime::now();
 
     // Nothing is due yet.
     let report = groups::renewal::sweep(state, now).await.unwrap();
@@ -1408,14 +1507,14 @@ async fn the_sweeper_renews_a_groups_authority_and_its_members_credentials_befor
     // Both near their expiry.
     let mut group = groups::get(ks, &group_id).await.unwrap().unwrap();
     let old = group.authority.clone().unwrap();
-    group.authority.as_mut().unwrap().valid_until = now + chrono::Duration::days(5);
+    group.authority.as_mut().unwrap().valid_until = now + clock::days(5);
     groups::put(ks, &group).await.unwrap();
     let mut m = groups::membership(ks, &group_id, &entry_id)
         .await
         .unwrap()
         .unwrap();
     let old_credential = m.credential_id.clone().unwrap();
-    m.credential_valid_until = Some(now + chrono::Duration::days(2));
+    m.credential_valid_until = Some(now + clock::days(2));
     groups::put_membership(ks, &m).await.unwrap();
 
     // The VTA does not answer the authority's renewal: it waits out a backoff,
@@ -1432,7 +1531,7 @@ async fn the_sweeper_renews_a_groups_authority_and_its_members_credentials_befor
         .unwrap()
         .unwrap();
     assert_ne!(m.credential_id.as_deref(), Some(old_credential.as_str()));
-    assert!(m.credential_valid_until.unwrap() > now + chrono::Duration::days(29));
+    assert!(m.credential_valid_until.unwrap() > now + clock::days(29));
     let signed = fix.vta.calls_of(SIGN_DOCUMENT);
     let vmc = &signed.last().unwrap()["document"];
     assert_eq!(vmc["credentialSubject"]["id"], fix.member.did.as_str());
@@ -1441,14 +1540,14 @@ async fn the_sweeper_renews_a_groups_authority_and_its_members_credentials_befor
     assert!(report.failed.is_empty() && report.authorities.is_empty());
 
     // After the backoff, the authority is renewed in the slot it always held.
-    let later = now + chrono::Duration::hours(7);
+    let later = now + clock::hours(7);
     let report = groups::renewal::sweep(state, later).await.unwrap();
     assert_eq!(report.authorities, vec![group_id.clone()]);
     let group = groups::get(ks, &group_id).await.unwrap().unwrap();
     let renewed = group.authority.clone().unwrap();
     assert_ne!(renewed.credential_id, old.credential_id);
     assert_eq!(renewed.status_list_index, old.status_list_index);
-    assert!(renewed.valid_until > later + chrono::Duration::days(364));
+    assert!(renewed.valid_until > later + clock::days(364));
     let vac = group.authority_credential.unwrap();
     assert_eq!(vac["credentialSubject"]["id"], group.group_did.as_str());
     assert_eq!(
@@ -1469,12 +1568,12 @@ async fn a_member_who_left_the_community_is_not_renewed() {
     let entry_id = entry_of(&fix.vtc, &fix.member).await;
     let state = &fix.vtc.state;
     let ks = state.directory.ks();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut m = groups::membership(ks, &group_id, &entry_id)
         .await
         .unwrap()
         .unwrap();
-    m.credential_valid_until = Some(now + chrono::Duration::days(1));
+    m.credential_valid_until = Some(now + clock::days(1));
     groups::put_membership(ks, &m).await.unwrap();
     vtc_service::acl::delete_acl_entry(&state.acl_ks, &fix.member.did)
         .await
@@ -1596,7 +1695,7 @@ async fn bind_grants(vtc: &TestVtc, group_id: &str, binder: &str, grants: Value)
         group_id: group_id.to_string(),
         binding: json!({ "kind": "grants", "grants": grants }),
         state: "active".into(),
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
         created_by: binder.to_string(),
         reason: "working group members may invite".into(),
         delegated_by: None,
@@ -1827,7 +1926,7 @@ async fn recompute(fix: &Fixture, group_id: &str) -> vtc_service::groups::dynami
         .await
         .unwrap()
         .unwrap();
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap()
 }

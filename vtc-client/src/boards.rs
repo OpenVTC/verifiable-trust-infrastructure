@@ -13,6 +13,12 @@
 //!
 //! Requests are validated against the published schema before they are sent, and replies are
 //! decoded into the generated `Response` types.
+//!
+//! `create`, `update`, `list` and `show` stay at 0.1, which 0.2 superseded only to add an event
+//! as a board's audience (VTI-EVT-250): the community still serves 0.1, and moving these
+//! re-exports to 0.2 would change this crate's public types. A board whose audience is an event
+//! is not seen through them.
+#![allow(deprecated)]
 
 use serde_json::{Value, json};
 use trust_tasks_rs::validate::ValidatedPayload;

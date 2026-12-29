@@ -141,7 +141,7 @@ impl TeeProvider for NitroProvider {
 ///
 /// Request: `{ "Attestation": { "user_data": <bytes>, "nonce": <bytes>, "public_key": null } }`
 /// Response: `{ "Attestation": { "document": <bytes> } }` (the COSE_Sign1 document)
-fn request_nsm_attestation(user_data: &[u8], nonce: &[u8]) -> Result<Vec<u8>, AppError> {
+pub(crate) fn request_nsm_attestation(user_data: &[u8], nonce: &[u8]) -> Result<Vec<u8>, AppError> {
     // Open the NSM device
     let fd = open_nsm_device()?;
 

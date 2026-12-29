@@ -14,6 +14,8 @@
 //! - list: pagination + §12.3 strip on Purge-removed party
 
 use affinidi_status_list::StatusPurpose;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -116,6 +118,7 @@ async fn build_fixture() -> Fixture {
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             },
         )
@@ -140,6 +143,18 @@ async fn build_fixture() -> Fixture {
         audit_ks,
         _vtc: vtc,
     }
+}
+
+/// A member record whose membership edge is complete: the community's grant
+/// and the member's acknowledgement, bound to it. Without bodies, both halves
+/// read as inside their windows. Publishing requires this (DTG Credentials
+/// §Edge Verifiability).
+fn completed_member(did: &str) -> Member {
+    let mut m = Member::fresh(did);
+    m.current_vmc_id = Some(format!("urn:uuid:{}", Uuid::new_v4()));
+    m.member_vmc_id = Some(format!("urn:uuid:{}", Uuid::new_v4()));
+    m.member_vmc_bound = true;
+    m
 }
 
 fn fake_vrc(issuer: &str, subject: &str) -> Value {
@@ -215,7 +230,7 @@ async fn seed_relationship(fix: &Fixture, issuer: &str, subject: &str) -> Uuid {
             mh.extend_from_slice(&Sha256::digest(&canonical));
             multibase::encode(multibase::Base::Base58Btc, mh)
         },
-        created_at: chrono::Utc::now(),
+        created_at: SystemTime::now(),
         persona: None,
         lifecycle: Default::default(),
     };
@@ -588,6 +603,7 @@ async fn list_returns_issued_and_received_edges() {
             resource_grants: Vec::new(),
             group_grants: Vec::new(),
             label_set_by_subject: false,
+            lineage: Default::default(),
             suspension: None,
         },
     )
@@ -856,12 +872,13 @@ mod pairwise {
                 resource_grants: Vec::new(),
                 group_grants: Vec::new(),
                 label_set_by_subject: false,
+                lineage: Default::default(),
                 suspension: None,
             },
         )
         .await
         .unwrap();
-        store_member(&vtc.state.members_ks, &Member::fresh(&member))
+        store_member(&vtc.state.members_ks, &completed_member(&member))
             .await
             .unwrap();
 
@@ -961,7 +978,7 @@ mod pairwise {
             "type": type_uri,
             "issuer": did_for(signer),
             "recipient": TEST_VTC_DID,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": clock::secs(SystemTime::now()),
             "payload": payload,
         });
         let parsed: trust_tasks_rs::TrustTask<Value> =
@@ -1066,7 +1083,7 @@ mod pairwise {
         use vtc_service::relationships::rate_limit::MAX_PER_WINDOW;
 
         let fix = fixture().await;
-        let now = chrono::Utc::now();
+        let now = SystemTime::now();
         for _ in 0..MAX_PER_WINDOW {
             fix.publish_rate_limiter
                 .check_and_record(&did_for(MEMBER), now)
@@ -1292,7 +1309,7 @@ mod pairwise {
             json!({ "vrc": v, "pop": pop }),
         )
         .await;
-        doc["expiresAt"] = json!((chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339());
+        doc["expiresAt"] = json!(clock::rfc3339_offset(SystemTime::now() - clock::hours(1)));
         let doc = sign(MEMBER, {
             let mut d = doc;
             d.as_object_mut().unwrap().remove("proof");
@@ -1342,6 +1359,42 @@ mod pairwise {
         )
         .await;
         assert_eq!(post_doc(&fix, doc).await.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A current member whose membership is not complete — the community holds
+    /// no bound acknowledgement of its grant — may not publish, on either
+    /// route. DTG Credentials §Edge Verifiability: an edge counts only when its
+    /// issuer's membership is complete, and everything this community stores is
+    /// counted as one. Nothing is stored.
+    #[tokio::test]
+    async fn rejects_a_member_whose_membership_is_incomplete() {
+        let fix = fixture().await;
+        let members_ks = &fix._vtc.state.members_ks;
+        let mut unbound = completed_member(&did_for(MEMBER));
+        unbound.member_vmc_bound = false;
+        store_member(members_ks, &unbound).await.unwrap();
+
+        let v = vrc(RDID, PEER_RDID).await;
+        let (status, body) = body_value(post(&fix, &v, true).await).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+        assert!(
+            body.to_string().contains("MembershipIncomplete"),
+            "the refusal names the cause and the fix: {body}"
+        );
+        assert!(
+            vtc_service::relationships::list_all(&fix.relationships_ks)
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing is stored for an incomplete membership"
+        );
+
+        // Completing the membership is the whole fix.
+        store_member(members_ks, &completed_member(&did_for(MEMBER)))
+            .await
+            .unwrap();
+        let (status, body) = body_value(post(&fix, &v, true).await).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
     }
 
     // ─── A relationship DID must be unique per counterparty ───
@@ -1439,7 +1492,7 @@ mod pairwise {
                 .await
                 .unwrap()
                 .expect("the displaced edge is still stored");
-        assert!(!displaced.in_force_at(chrono::Utc::now()).is_in_force());
+        assert!(!displaced.in_force_at(SystemTime::now()).is_in_force());
 
         // And it names *which* credential displaced it, by the digest the
         // publish response returned for the replacement — not by a row id,
@@ -1479,7 +1532,7 @@ mod pairwise {
             .unwrap()
             .unwrap();
         assert!(row.lifecycle.is_empty(), "a retry displaces nothing");
-        assert!(row.in_force_at(chrono::Utc::now()).is_in_force());
+        assert!(row.in_force_at(SystemTime::now()).is_in_force());
     }
 
     /// The public-community case. In an open-source community everyone is

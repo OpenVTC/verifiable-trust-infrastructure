@@ -239,9 +239,8 @@ A transparent encryption layer that wraps `KeyspaceHandle`:
 /// Wraps a KeyspaceHandle to encrypt all values with AES-256-GCM.
 ///
 /// In TEE mode, all data written to fjall passes through this layer.
-/// In non-TEE mode, this layer is bypassed (identity transform)
-/// unless hardened configuration is enabled (`[hardened] enabled = true`),
-/// in which case the storage key is HKDF-derived from the master seed and
+/// In non-TEE mode, hardened configuration (always on) supplies the key:
+/// the storage key is HKDF-derived from the master seed and
 /// the same VAE1 encryption activates. See `hardened_bootstrap.rs`.
 pub struct EncryptedKeyspaceHandle {
     inner: KeyspaceHandle,
@@ -332,8 +331,21 @@ it *client-side* at first-boot bootstrap:
 pnm bootstrap connect \
     --vta-did "$VTA_DID" \
     --claim-did "$CLAIM_DID" \
-    --expect-pcr0 "$EXPECTED_PCR0"
+    --expect-pcr0 "$EXPECTED_PCR0" \
+    --expect-key-arn "$TENANT_KMS_KEY_ARN"   # required for a fleet image
 ```
+
+**Pin the KMS key on a fleet image (VTI-B034).** In fleet mode
+(`BAKE_CONFIG=false`) one PCR0 serves every tenant, and the parent supplies
+`tee.kms.key_arn`, the key the first-boot seed is sealed under. PCR0 does not
+cover that key, so a hostile parent can supply one it controls.
+`--expect-key-arn` makes `connect` verify a fresh
+`vta/attestation/config-report` before it sends the claim
+(`vta_sdk::attestation::verify_config_attestation`: Nitro root, nonce, PCR0,
+and the attested key ARN). It refuses on any mismatch, with the first boot
+unspent. On a baked image the key ARN is inside the PCR0 measurement, so the
+check is redundant there. `connect` cannot tell the two kinds of image apart,
+so without the flag it warns rather than refuses.
 
 **Only the pre-registered claim DID can claim.** Before the VTA exists, run
 `pnm bootstrap claim-did create` on the machine that will claim it.
@@ -346,24 +358,24 @@ enclave verifies the claim's signature by that key, and that the claim names
 the carve-out; with no claim DID configured it accepts no claim at all.
 
 **The enclave mints no key for you (#2066).** On a verified claim it enrols the
-claim DID *itself* as the bootstrap administrator — unrestricted, but expiring
-after 24 hours and marked as a hand-off (VTI-CLT-014, VTI-ACL-054) — closes the
-carve-out, and answers with an attested acknowledgement that carries no key
-material (VTI-CLT-002). `connect` then mints the long-term admin `did:key` on
-this machine, stores it in the keyring, authenticates as the claim DID and
-exercises the hand-off onto the new key (an `acl/grant` carrying
-`ext["org.openvtc"].handoffRollover`), confirms by authenticating as the new
-key, and only then removes the claim key (VTI-CLT-034). The long-term entry is
-permanent: it is bounded by the first-boot authority recorded with the marker,
-not by the claim DID's expiry. It is a hand-off rather than an `acl/swap-key`
-rotation because a rotation preserves the expiry exactly (VTI-CLT-029), which
-would leave the VTA's only administrator expiring with the claim DID.
+claim DID *itself* as the bootstrap administrator — unrestricted, with no
+expiry but a claim deadline (`claimBy`) 24 hours out (VTI-CLT-014,
+VTI-ACL-059) — closes the carve-out, and answers with an attested
+acknowledgement that carries no key material (VTI-CLT-002). `connect` then
+mints the long-term admin `did:key` on this machine, stores it in the keyring,
+authenticates as the claim DID and rotates the entry onto the new key with
+`acl/swap-key` (VTI-CLT-025 – 030), confirms by authenticating as the new key,
+and only then removes the claim key (VTI-CLT-033 – 036). The rotation clears
+`claimBy` and keeps everything else, including the absent expiry, so the
+long-term entry is permanent; the short window was the claim deadline, never
+an expiry. Until it is claimed the entry may write no entry for another subject
+(VTI-ACL-053).
 
 If `connect` is interrupted after the acknowledgement, run the same command
-again before the bootstrap entry expires: the VTA answers `410` (the carve-out
+again before the bootstrap entry's `claimBy`: the VTA answers `410` (the carve-out
 is spent), and `pnm` — which registered the VTA only after a verified, pinned
-acknowledgement — resumes the hand-over with the claim key it still holds.
-After the expiry the VTA has no administrator and must be redeployed.
+acknowledgement — resumes the rotation with the claim key it still holds.
+Once `claimBy` passes the entry lapses, the VTA has no administrator and must be redeployed.
 (`claim-did discard --claim-did <did>` removes the claim key otherwise.)
 
 Claims are wire version 2: the signature covers
@@ -472,6 +484,10 @@ region = "us-east-1"
 key_arn = "arn:aws:kms:us-east-1:123456789012:key/abc-def-123"
 # Optional: auto-generate a did:webvh identity on first boot
 vta_did_template = "did:webvh:{SCID}:example.com:vta"
+# Its key assurance level: 1 (the default; single-key, every peer verifies
+# it) or 2 (opt-in; peers need vta-sdk 0.112.0 or later). Baked only; see
+# "Key assurance level" below.
+# key_assurance_level = 1
 ```
 
 ### Component 5: Startup Sequence (TEE Mode)
@@ -529,36 +545,81 @@ init_auth()
   ├─ Use bootstrapped JWT key (not config file)
   └─ Derive VTA identity keys → secrets_resolver
   ↓
-maybe_generate_vta_did()        [only if vta_did_template is set]
-  ├─ First boot: derive a did:webvh from the enclave seed and build did.jsonl
-  ├─ Persist the DID + log under the KEYS keyspace (key-material side)
-  └─ Backfill the DID *record* + *log* into the WEBVH keyspace
-        └─ idempotent; makes the self-DID resolvable by GET /services,
-           the resolver preload, and GET /.well-known/did.jsonl
+maybe_generate_vta_did()        [restores a stored identity; mints only at level 1]
+  ├─ A stored identity wins; a baked vta_did is persisted
+  ├─ First boot at key_assurance_level = 1: derive a single-key did:webvh
+  │   from the enclave seed and build did.jsonl
+  └─ Persist the DID + log under the KEYS keyspace (key-material side)
   ↓
 maybe_generate_webs_vta_did()   [only if vta_did_webs is set; `webs` feature]
   ├─ First boot: mint a key-role did:webs from the enclave seed (the create
   │   `vta setup` runs), recorded unpublished in the WEBS keyspace
   └─ Persist the DID under the KEYS keyspace (`tee:vta_did`)
   ↓
+maybe_generate_key_role_vta_did()  [vta_did_template at level 2, opt-in]
+  ├─ First boot: mint a key-role did:webvh (the create `vta setup` runs for a
+  │   level-2 VTA), its record, log and raise marker in the WEBVH keyspace
+  └─ Persist the DID + log under KEYS and BOOTSTRAP (`tee:vta_did`, `tee:did_log`)
+  ↓
+backfill_serverless_webvh_identity()
+  └─ Level 1: backfill the DID *record* + *log* into the WEBVH keyspace
+        └─ idempotent; makes the self-DID resolvable by GET /services,
+           the resolver preload, and GET /.well-known/did.jsonl. A key-role
+           identity is left alone (its log is never restored from the copy)
+  ↓
 Start REST/DIDComm/Storage threads (normal flow)
   └─ A did:webs not yet published is registered at its host, on its own
      authority, before messaging starts (`publish_own_webs_identity`)
 ```
 
-In non-TEE mode, the startup sequence is unchanged — `bootstrap_secrets_from_kms()`
-is skipped, and the existing SeedStore/config-based key loading is used.
-When **hardened configuration** is enabled (`[hardened] enabled = true`),
-`hardened_bootstrap::load_boot_secrets()` runs instead: it loads the master
+In non-TEE mode, `bootstrap_secrets_from_kms()` is skipped and **hardened
+configuration** (always on) runs `hardened_bootstrap::load_boot_secrets()`
+instead: it loads the master
 seed from the external secret store, HKDF-derives the storage-encryption key,
 and loads (or generates) the JWT signing key from the `bootstrap` keyspace.
 See [hardened configuration](non-interactive-setup.md#hardened-configuration) for details.
 
-> **Hardened configuration and TEE are mutually exclusive.** Setting
-> `[hardened] enabled = true` in an enclave `config.toml` has no effect —
-> `vta-enclave` derives all secrets from the TEE KMS bootstrap and never
-> enters the hardened code path. The enclave logs a warning and ignores the
-> field. Use `[hardened]` only with the local `vta` binary on non-TEE hosts.
+> **Hardened configuration and TEE are mutually exclusive.** `[hardened]`
+> has no effect in an enclave `config.toml` — `vta-enclave` derives all
+> secrets from the TEE KMS bootstrap and never enters the hardened code path,
+> so it ignores the table. It applies only to the local `vta` binary on
+> non-TEE hosts.
+
+### Enclave time
+
+A Nitro enclave's clock is set once, when the enclave starts, and then runs
+free: it starts up to half a second ahead of real time and drifts by parts per
+million. The VTA corrects it from the `timestamp` of fresh attestation
+documents, which the Nitro hypervisor writes and the parent instance cannot set
+(`vta-tee/src/clock_sync.rs`).
+
+- **At start**, before anything stamps, signs or checks a time, the clock is
+  stepped to the hypervisor's time, on any measurement bounded within 100 ms.
+  The measurement is retried every second, and one attestation request may
+  take at most 5 s; if the clock cannot be measured and corrected within 30 s,
+  the VTA refuses to start. That includes the kernel refusing the step
+  (`adjtimex` needs `CAP_SYS_TIME`; the image runs the VTA as root).
+- **Every 60 s** the offset is measured again and, when bounded within 10 ms,
+  handed to the kernel's clock discipline, which slews the clock and learns its
+  drift rate. The clock is stepped again only if an offset above 0.5 s persists
+  for five rounds; a refused step is retried the next round.
+- **Accuracy**: in steady state the offset is within a few milliseconds, and
+  `enclave_clock_error_bound_seconds` says how well it is known. Nothing
+  enforces a bound: an offset that grows is visible only in the reporting
+  below, so alarm on it.
+- **Reporting**: each round logs one line, `enclave clock sync`, with
+  `offset_us`, `uncertainty_us`, `frequency_ppb` and `action` (`step`, `slew`,
+  `hold` or `refused`), and sets the gauges `enclave_clock_offset_seconds`,
+  `enclave_clock_error_bound_seconds`, `enclave_clock_frequency_ppm` and
+  `enclave_clock_measurement_age_seconds`, plus the counter
+  `enclave_clock_steps_total` (which includes the boot step from the first
+  round after boot, so the gauges appear 60 s after start). A round that
+  cannot measure still sets `enclave_clock_measurement_age_seconds`. Alarm on
+  an offset beyond 50 ms, on a measurement age beyond a few minutes, and on the
+  line going missing.
+
+There is no setting: a switch would let the parent, which is outside the trust
+boundary, turn the correction off.
 
 ### Self-issued did:webvh identity and resolution
 
@@ -587,6 +648,65 @@ and both are load-bearing for a fresh enclave to accept traffic:
   self-DID into the resolver cache immediately before running, rather than assuming
   it is still cached from preload.
 
+### Key assurance level
+
+A new enclave VTA mints its `did:webvh` at **key assurance level 1** by
+default: the single-key identity `vta_tee::did_autogen` mints, which every
+peer verifies. Level 1 is the default again since 2026-12-17, reversing the
+level-2 default of 2026-12-16, until peers ship vta-sdk 0.112.0 or later and
+the VTC can run against a level-2 VTA.
+
+Baking `[tee.kms] key_assurance_level = 2` mints at **key assurance level 2**
+(VTI-KEY-196) instead. Its keys are separated by role: two attestation keys (Ed25519 and ML-DSA-44) that sign
+credentials, an operational key that authenticates, a messaging key (X25519,
+plus ML-KEM-1024 when DIDComm is on), and an update key with a committed
+successor (pre-rotation). The document states `keyAssurance: {level: 2}`, and
+a verifier establishes level 2 from the log. The mint is the one `vta setup`
+runs for a level-2 VTA (`did_webvh::key_roles::create_own_identity`), so both
+produce the same document and services (TSP > DIDComm > REST, with the hybrid
+post-quantum DIDComm profile when `[crypto] pq_hybrid_didcomm` is on). It runs
+on a first-boot authority that only `tee_webvh` constructs and only
+`vta-enclave`'s `main` calls, before any transport is up. No network path
+reaches it (VTI-VTA-008, `first_boot_minter_census`).
+
+The identity is marked raised from its first boot. Boot reads its document
+strictly and refuses to start on a log it cannot read. In particular, the
+`webvh` backfill never puts the `tee:did_log` copy, which holds only the first
+entry, in place of a lost log. A backup restore carries the marker with the
+identity.
+
+The marker is a store row like any other, and the anti-rollback manifest does
+not cover it (see *Coverage*), so the parent can delete it. Its absence is
+never read as "level 1":
+
+- If the log and the marker are both gone, the backfill refuses to restore a
+  `tee:did_log` whose document is a key-role identity, or one it cannot read.
+  The enclave stops the boot on every platform (`security_alert`).
+- If only the marker is gone, a key-role document is treated as tampering.
+  Boot refuses to start (`own_raise::refuse_boot_if_unreadable`), the strict
+  read refuses, and `self_keys` serves no key.
+
+The recovery in both cases is a backup restore. In any case, a key a
+rotation or retirement took out of force never loads again, whatever document
+names it, because every loader refuses a record that is not active.
+
+Peers verify a level-2 VTA's credentials and attestations, which carry an
+ML-DSA-44 + Ed25519 proof set, only with vta-sdk 0.112.0 or later, and its
+mediator needs such an SDK too. Provisioning an integration from it needs a
+super-admin, and the VTC does not support a level-2 VTA yet. First boot logs
+this as a warning. To opt in anyway, bake:
+
+```toml
+[tee.kms]
+key_assurance_level = 2
+```
+
+Only 1 and 2 are accepted; any other value refuses the boot. The setting is
+read only on the boot that mints the identity: a stored identity keeps its
+level, and a level-1 identity can be raised later with
+`vta/dids/upgrade/1.3`. The setting is **not** in the fleet tenant overlay. A
+parent outside the trust boundary must not be able to change the level a
+fleet enclave mints, so the default of 1 applies unless the image bakes 2.
 
 ### A did:webs identity (alpha)
 
@@ -714,6 +834,8 @@ surface: this is egress only.
 | Attacker replays a **stale-but-valid** ciphertext snapshot (rollback) | Confidentiality alone does **not** stop this — KMS faithfully decrypts any ciphertext that was ever validly produced under the key, including a stale one. Mitigated by the **anti-rollback anchor** (P0.2, see below): a MAC'd integrity manifest pins the protected singletons, and an external attestation-gated monotonic counter pins "the latest version." A replayed snapshot has `version < authoritative` ⇒ boot **fails closed**. |
 | Parent rolls back carve-out / ACL to a **consistent** past snapshot (e.g. reopen the single-use Mode-B carve-out, resurrect a revoked admin, force BIP-32 counter reuse) | Detected at boot via the version pin (anti-rollback anchor, P0.2); fail closed. AAD (P0.1) stops *relocation* but not *rollback*; the anchor is what enforces freshness. |
 | **Root-on-parent** rolls back the external counter too (it shares the enclave's instance-role credentials) | The counter table denies `UpdateItem` to the instance role; the only permitted writer (`vta-anchor-writer`) is reachable solely via a credential KMS-sealed under the PCR0/PCR8 attestation conditions, which a compromised parent cannot decrypt or forge (P0.2c). So a root-on-parent attacker can roll the *local* store back but **not** the counter ⇒ boot fails closed. Holds within the operator's AWS-account trust root (IAM/KMS/DynamoDB control-plane intact) — the same root the seed already relies on; cross-account isolation is the deferred Option C (P0.2e). Without the sealed writer credential configured the deployment is P0.2b (instance-role writes) and this row does **not** hold. |
+| Parent deletes `webvh ▸ log:<did>` and `own_raised:<did>` (the raise marker) of a level-2 enclave, so the first entry in `tee:did_log` stands in for the current log | Not detected by the manifest, which covers neither row. The backfill refuses to restore a key-role `tee:did_log` without its marker, and boot refuses a key-role document without its marker (`security_alert`); the recovery is a backup restore. A key a rotation or retirement took out of force never loads, because every loader refuses a record that is not active. **Gap:** a *raised level-1* enclave's `tee:did_log` holds the level-1 genesis, which carries no key roles, so deleting its log and marker restores that genesis. A retired key it names loads nothing, because the raise revoked that key's record, so the VTA does not come up with a working identity: a denial of service, not a key resurrection. Pinning the marker (or the own log head) in the manifest would detect it. That is a follow-up, because it changes the manifest format and needs a migration. |
+| Parent deletes `keys ▸ tee:vta_did` and the `vta` context row, forcing a fresh mint | Not detected: the next boot is a first boot and mints a new identity on the same seed, at fresh counter-pinned paths, still enclave-held (the manifest verifies, because the storage key is unchanged). That is an identity swap that confuses peers, with no key exposure. Level 1 behaves the same way, where deleting `tee:vta_did` alone is enough. The fleet tenant overlay cannot cause it, because it carries no `vta_did` and refuses `key_assurance_level`. Pinning `tee:vta_did` in the manifest is the same follow-up as the row above. |
 | Parent denies egress to the anchor | DoS only — the parent can already DoS by not starting the enclave. Enclave fails closed (refuses boot / security-relevant ops). Documented break-glass `tee.kms.allow_unanchored` for incident recovery, off by default. |
 | Mnemonic exfiltration | Never displayed on console. Export requires: super admin auth + time-limited window + env var at boot. One-time use, entropy zeroed after export. |
 | Signing key theft | Key stored in CI/CD or HSM, never on EC2. If stolen: revoke, generate new key, rebuild + re-sign, update PCR8 in KMS policy. |
@@ -972,6 +1094,13 @@ ways they can go away are each already caught:
 
 The JWT-fingerprint check is a separate control, against substituting the JWT
 signing key.
+
+The VTA's own identity rows are **not** covered either: `tee:vta_did`, the
+`vta` context, and the `webvh` log and raise marker. The threat model lists
+what deleting them does and what catches it. A content check on the document
+covers a level-2 identity. Pinning the rows themselves would also cover a
+raised level-1 identity and a forced re-mint, but it needs a new manifest
+format and a migration, so it is a follow-up.
 
 ## Implementation Phases
 

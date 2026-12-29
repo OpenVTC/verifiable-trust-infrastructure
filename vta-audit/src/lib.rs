@@ -23,6 +23,7 @@ use vta_sdk::protocols::audit_management::list::AuditLogEntry;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
+pub mod checkpoint;
 pub mod event;
 pub mod sink;
 pub use event::{VtaAuditEnvelope, VtaAuditEvent, VtaAuditWriter, VtaOperationData};
@@ -213,6 +214,72 @@ pub async fn record_with_detail_best_effort(
         );
         metrics::counter!(AUDIT_WRITE_FAILURES, "action" => action.to_string()).increment(1);
     }
+}
+
+/// [`record_with_detail`] for a row that is a **precondition** of the result:
+/// on a failed write, report it as [`record_with_detail_best_effort`] does and
+/// return an error, so the caller withholds what the row records.
+///
+/// # When to use it
+///
+/// Where the operation's effect *is* the value returned and nothing is
+/// committed before it: a signature (VTI-VTA-006: "A VTA MUST record what it
+/// signed, for which caller, under which authority"), or released key material
+/// (VTI-VTA-003). The caller writes the row after producing the value and
+/// before handing it over; if the row cannot be written, the value is
+/// dropped and the caller is told the operation did not happen. An unrecorded
+/// signature is the one thing an incident review cannot recover from: a
+/// signature cannot be recalled, and its absence from the trail reads as
+/// "this key never signed".
+///
+/// Not for an operation that has already committed (a revocation, a
+/// deletion): failing it after the commit tells the caller it did not happen
+/// when it did. Those stay [`record_with_detail_best_effort`], or record
+/// before the commit, as a rollover does (VTI-ACL-057).
+///
+/// The error is [`AppError::ServiceError`] at `503` ([`audit_unavailable`]): the VTA cannot complete
+/// the operation right now, the caller did nothing wrong, and a retry once
+/// the audit sink recovers will succeed. Its text names neither the sink nor
+/// its error; the operator's log does.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_with_detail_or_withhold(
+    sink: &SharedAuditSink,
+    action: &str,
+    actor: &str,
+    resource: Option<&str>,
+    outcome: &str,
+    channel: Option<&str>,
+    context_id: Option<&str>,
+    detail: Option<&str>,
+) -> Result<(), AppError> {
+    let Err(e) = record_with_detail(
+        sink, action, actor, resource, outcome, channel, context_id, detail,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    tracing::error!(
+        target: AUDIT_WRITE_FAILURE_TARGET,
+        action,
+        actor,
+        resource = ?resource,
+        outcome,
+        channel = ?channel,
+        context_id = ?context_id,
+        error = %e,
+        "audit sink rejected an entry; the operation it records was withheld"
+    );
+    metrics::counter!(AUDIT_WRITE_FAILURES, "action" => action.to_string()).increment(1);
+    Err(audit_unavailable(action))
+}
+
+/// The error [`record_with_detail_or_withhold`] returns.
+pub fn audit_unavailable(action: &str) -> AppError {
+    vti_common::error::service_unavailable_error(format!(
+        "`{action}` was not completed: it could not be recorded in the audit trail, and \
+         this agent does not perform it unrecorded; retry later"
+    ))
 }
 
 /// How much operator-supplied `detail` an audit row keeps.
@@ -473,6 +540,77 @@ pub async fn cleanup_logs_before(audit_ks: &KeyspaceHandle, cutoff: u64) -> Resu
     Ok(removed)
 }
 
+/// When the oldest entry still in the log was written, in Unix seconds, read
+/// from its storage key (`log:{seconds:020}:…`). `None` when the log is empty.
+///
+/// One row read, so cheap enough for every sweep's log line. It is what tells
+/// an operator why a sweep removed nothing: a log whose oldest entry is newer
+/// than the retention period has nothing to remove yet.
+pub async fn oldest_entry_secs(audit_ks: &KeyspaceHandle) -> Result<Option<u64>, AppError> {
+    let first = audit_ks
+        .scan_raw(vti_common::store::ScanOpts::new("log:", 1))
+        .await?;
+    Ok(first.first().and_then(|(key, _)| {
+        let key = std::str::from_utf8(key).ok()?;
+        key.strip_prefix("log:")?.split(':').next()?.parse().ok()
+    }))
+}
+
+/// Run [`cleanup_expired_logs`] and log what it did, so an operator can see
+/// from the logs that retention is running. Returns the number of entries
+/// removed, or `None` when the sweep failed.
+///
+/// A sweep that removed entries logs at `info`: how many, the total pruned so
+/// far (the watermark's count) and when the oldest surviving entry was
+/// written. A sweep that removed nothing logs at `info` only when
+/// `report_nothing` is set (the caller sets it for the first sweep after
+/// start, so every process says once where retention stands) and at `debug`
+/// otherwise. A failure logs at `warn`; the next pass retries it.
+pub async fn sweep_expired_logged(
+    audit_ks: &KeyspaceHandle,
+    retention_days: u32,
+    report_nothing: bool,
+) -> Option<u64> {
+    let removed = match cleanup_expired_logs(audit_ks, retention_days).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(
+                retention_days,
+                error = %e,
+                "audit retention: sweep failed; expired entries stay until the next pass"
+            );
+            return None;
+        }
+    };
+    if removed == 0 && !report_nothing {
+        tracing::debug!(
+            retention_days,
+            "audit retention: nothing older than the retention period"
+        );
+        return Some(0);
+    }
+    // Both reads are advisory: a failure leaves the field out of the line.
+    let pruned_total = prune_watermark(audit_ks)
+        .await
+        .ok()
+        .flatten()
+        .map(|w| w.pruned_entries);
+    let oldest_entry = oldest_entry_secs(audit_ks)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|secs| affinidi_time::from_unix_seconds(i64::try_from(secs).ok()?))
+        .and_then(|at| vta_sdk::tt_time::rfc3339_offset(at).ok());
+    tracing::info!(
+        removed,
+        retention_days,
+        pruned_total = pruned_total.unwrap_or(0),
+        oldest_entry = oldest_entry.as_deref().unwrap_or("none"),
+        "audit retention: swept entries older than the retention period"
+    );
+    Some(removed)
+}
+
 /// How many entries one retention batch removes. Bounds the batch (and the
 /// keyspace write lock it holds) while keeping a sweep of a large backlog to a
 /// handful of journal records.
@@ -520,7 +658,7 @@ async fn prune_chunk(audit_ks: &KeyspaceHandle, chunk: &[Vec<u8>]) -> Result<u64
             let watermark = PruneWatermark {
                 head,
                 pruned_entries: previous.map_or(0, |w| w.pruned_entries) + pruned_chained,
-                pruned_at: chrono::Utc::now().to_rfc3339(),
+                pruned_at: vta_sdk::tt_time::now_rfc3339_offset(),
             };
             batch.insert(PRUNE_WATERMARK_KEY, &watermark)?;
         }
@@ -648,6 +786,7 @@ mod best_effort {
         let subscriber = Registry::default().with(Capture(Arc::clone(&events)));
         tracing::subscriber::with_default(subscriber, || {
             tokio::runtime::Builder::new_current_thread()
+                .enable_all()
                 .build()
                 .expect("a current-thread runtime")
                 .block_on(f);
@@ -722,6 +861,69 @@ mod best_effort {
         assert!(!events.is_empty(), "the failure should have been reported");
     }
 
+    /// The fail-closed form: a refused write is reported as the best-effort
+    /// form reports it, and the caller gets a 503 to withhold its result on.
+    #[test]
+    fn a_refused_write_withholds_and_is_reported() {
+        let result: Arc<Mutex<Option<Result<(), AppError>>>> = Arc::default();
+        let slot = Arc::clone(&result);
+        let events = captured(async move {
+            let r = record_with_detail_or_withhold(
+                &(Arc::new(Failing) as SharedAuditSink),
+                "keys.sign",
+                "did:key:zActor",
+                Some("key-1"),
+                "success",
+                Some("didcomm"),
+                Some("acme/eng"),
+                None,
+            )
+            .await;
+            *slot.lock().unwrap() = Some(r);
+        });
+
+        let err = result
+            .lock()
+            .unwrap()
+            .take()
+            .expect("ran")
+            .expect_err("a refused row must fail the caller");
+        assert!(
+            matches!(&err, AppError::ServiceError { status, .. } if status.as_u16() == 503),
+            "{err:?}"
+        );
+        assert!(
+            !err.to_string().contains("sink is down"),
+            "the caller is not told the sink's error: {err}"
+        );
+        let (_, level, fields) = events
+            .iter()
+            .find(|(target, ..)| target == AUDIT_WRITE_FAILURE_TARGET)
+            .expect("a withheld operation is reported");
+        assert_eq!(*level, tracing::Level::ERROR);
+        assert!(fields.contains("withheld"), "{fields:?}");
+        assert!(fields.contains("sink is down"), "{fields:?}");
+    }
+
+    #[test]
+    fn a_healthy_write_does_not_withhold() {
+        let events = captured(async {
+            record_with_detail_or_withhold(
+                &(Arc::new(Healthy) as SharedAuditSink),
+                "keys.sign",
+                "did:key:zActor",
+                None,
+                "success",
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("a recorded row does not withhold");
+        });
+        assert!(events.is_empty(), "{events:?}");
+    }
+
     #[test]
     fn a_healthy_write_reports_nothing() {
         let events = captured(async {
@@ -742,6 +944,127 @@ mod best_effort {
                 .iter()
                 .any(|(target, ..)| target == AUDIT_WRITE_FAILURE_TARGET),
             "nothing failed, so nothing should be reported: {events:?}"
+        );
+    }
+
+    /// A plain-keyspace store with rows at the given Unix seconds; the plain
+    /// sink keys rows by the entry's own timestamp, so old rows can be made.
+    fn store_with_rows_at(dir: &std::path::Path, at: &[u64]) -> KeyspaceHandle {
+        let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.to_path_buf(),
+        })
+        .expect("store")
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
+        let audit = store.keyspace("audit").expect("audit");
+        let sink = KeyspaceAuditSink::new(audit.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        for (i, secs) in at.iter().enumerate() {
+            rt.block_on(sink.record(&AuditLogEntry {
+                id: format!("row-{i}"),
+                timestamp: *secs,
+                action: "op".to_string(),
+                actor: "did:key:z6MkA".to_string(),
+                resource: None,
+                outcome: "success".to_string(),
+                channel: None,
+                context_id: None,
+                detail: None,
+            }))
+            .expect("record");
+        }
+        audit
+    }
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn sweep_lines(events: &[(String, tracing::Level, String)]) -> Vec<(tracing::Level, String)> {
+        events
+            .iter()
+            .filter(|(.., fields)| fields.contains("audit retention"))
+            .map(|(_, level, fields)| (*level, fields.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn the_oldest_entry_is_read_from_its_key() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty = store_with_rows_at(empty_dir.path(), &[]);
+        assert_eq!(rt.block_on(oldest_entry_secs(&empty)).unwrap(), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let audit = store_with_rows_at(dir.path(), &[1_700_000_500, 1_700_000_100]);
+        assert_eq!(
+            rt.block_on(oldest_entry_secs(&audit)).unwrap(),
+            Some(1_700_000_100)
+        );
+    }
+
+    #[test]
+    fn a_sweep_that_removes_entries_says_how_many_at_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_secs();
+        let audit = store_with_rows_at(dir.path(), &[1_000, 2_000, 3_000, now]);
+        let removed = Arc::new(Mutex::new(None));
+        let events = captured({
+            let removed = Arc::clone(&removed);
+            let audit = audit.clone();
+            async move {
+                *removed.lock().unwrap() = sweep_expired_logged(&audit, 28, false).await;
+            }
+        });
+        assert_eq!(*removed.lock().unwrap(), Some(3));
+        let lines = sweep_lines(&events);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let (level, fields) = &lines[0];
+        assert_eq!(*level, tracing::Level::INFO);
+        assert!(fields.contains("removed=3"), "{fields}");
+        assert!(fields.contains("retention_days=28"), "{fields}");
+        let oldest =
+            vta_sdk::tt_time::rfc3339_offset(affinidi_time::from_unix_seconds(now as i64).unwrap())
+                .unwrap();
+        assert!(
+            fields.contains(&oldest),
+            "the line names the oldest surviving entry: {fields}"
+        );
+    }
+
+    #[test]
+    fn a_sweep_with_nothing_to_remove_reports_once_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = store_with_rows_at(dir.path(), &[now_secs()]);
+
+        let events = captured({
+            let audit = audit.clone();
+            async move {
+                assert_eq!(sweep_expired_logged(&audit, 28, true).await, Some(0));
+            }
+        });
+        let lines = sweep_lines(&events);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].0, tracing::Level::INFO);
+        assert!(lines[0].1.contains("removed=0"), "{}", lines[0].1);
+
+        let events = captured(async move {
+            assert_eq!(sweep_expired_logged(&audit, 28, false).await, Some(0));
+        });
+        let lines = sweep_lines(&events);
+        assert!(
+            lines
+                .iter()
+                .all(|(level, _)| *level == tracing::Level::DEBUG),
+            "an empty sweep after the first is not news: {lines:?}"
         );
     }
 }

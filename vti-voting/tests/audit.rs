@@ -1,13 +1,15 @@
 //! The auditor over a real board: an election run through the ballot box, then its board
 //! re-verified from the published key alone — and every kind of tampering caught.
 
-use chrono::{DateTime, Utc};
 use rand::{SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_voting::{
     audit::{AuditFailure, Evidence, HeadRef, audit},
+    board::Board,
     election::{Election, ElectionId},
     registrar::Registrar,
+    rule_set::RuleSet,
     rules::{digest_multibase, manifest_digest},
     service::{BallotBox, Caller},
     voter::Voter,
@@ -16,8 +18,8 @@ use vti_voting::{
 const COMMUNITY: &str = "did:webvh:QmCommunity:vtc.example.org";
 const BOX: &str = "did:webvh:QmVote:vote.example.net";
 
-fn t(s: &str) -> DateTime<Utc> {
-    s.parse().unwrap()
+fn t(s: &str) -> SystemTime {
+    affinidi_time::parse_rfc3339(s).unwrap()
 }
 
 fn manifest(revote: &str) -> Value {
@@ -54,8 +56,25 @@ struct Run {
 }
 
 fn run(revote: &str) -> Run {
+    let ballots = [
+        (10u64, vec!["yes", "no"]),
+        (20, vec!["yes"]),
+        (30, vec!["no"]),
+    ]
+    .map(|(seed, choices)| {
+        let answers = choices
+            .into_iter()
+            .filter(|c| !(revote == "refuse" && *c == "no" && seed == 10))
+            .map(|c| json!([{ "question": "budget", "choice": [c] }]))
+            .collect();
+        (seed, answers)
+    });
+    run_with(manifest(revote), &ballots)
+}
+
+/// [`run`], of any manifest: each voter's seed, and the answers of each ballot they cast.
+fn run_with(manifest: Value, ballots: &[(u64, Vec<Value>)]) -> Run {
     let reg = Registrar::generate(COMMUNITY, &mut StdRng::seed_from_u64(1)).unwrap();
-    let manifest = manifest(revote);
     let digest = manifest_digest(&manifest).unwrap();
     let mut bb = BallotBox::new(BOX);
     let sel = json!({ "community": COMMUNITY, "electionId": "agm-2027" });
@@ -65,38 +84,33 @@ fn run(revote: &str) -> Run {
             "community": COMMUNITY,
             "manifest": manifest,
             "manifestDigest": digest_multibase(&digest),
-            "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text().unwrap() },
+            "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text(&Election::new(COMMUNITY, ElectionId::new("agm-2027").unwrap(), digest).unwrap()).unwrap() },
         }),
         t("2026-10-30T00:00:00Z"),
     )
     .unwrap();
     let election = Election::new(COMMUNITY, ElectionId::new("agm-2027").unwrap(), digest).unwrap();
-    let params = reg.params();
-    let ballot = |choice: &str| {
+    let params = reg.params(&election);
+    let ballot = |answers: &Value| {
         json!({
             "electionId": "agm-2027",
             "manifestDigest": digest_multibase(&digest),
-            "answers": [{ "question": "budget", "choice": [choice] }],
+            "answers": answers,
         })
     };
     let now = t("2026-11-04T00:00:00Z");
     let mut checkpoint = None;
-    for (seed, choices) in [
-        (10u64, vec!["yes", "no"]),
-        (20, vec!["yes"]),
-        (30, vec!["no"]),
-    ] {
-        let mut r = StdRng::seed_from_u64(seed);
+    for (seed, cast_in_turn) in ballots {
+        let mut r = StdRng::seed_from_u64(*seed);
         let v = Voter::generate(&params, &mut r).unwrap();
         let (req, st) = v.ticket_request(&params, &election, &mut r).unwrap();
-        let pre = reg.issue_ticket(&election, v.id(), &req, &mut r).unwrap();
-        let ticket = v.accept_ticket(&params, &election, &pre, &st).unwrap();
-        for choice in choices {
-            if revote == "refuse" && choice == "no" && seed == 10 {
-                continue;
-            }
+        let pre = reg
+            .issue_ticket(&election, &v.id(&params).unwrap(), &req, &mut r)
+            .unwrap();
+        let ticket = v.accept_ticket(&params, &election, &pre, st).unwrap();
+        for answers in cast_in_turn {
             let cast = v
-                .cast_wire(&params, &ticket, &ballot(choice), &mut r)
+                .cast_wire(&params, &ticket, &ballot(answers), &mut r)
                 .unwrap();
             bb.cast(
                 &json!({ "community": COMMUNITY, "electionId": "agm-2027", "cast": cast }),
@@ -136,15 +150,16 @@ fn run(revote: &str) -> Run {
 }
 
 fn check(r: &Run, entries: &[Value], result: &Value, tickets: u64) -> Result<u64, AuditFailure> {
-    let params = r.reg.params();
+    let params = r.reg.params(&election_of(r));
     audit(Evidence {
+        rules: RuleSet::Earlier,
         manifest: &r.manifest,
         params: &params,
         entries,
         head: r.head,
         checkpoints: &[r.checkpoint],
-        result,
-        tickets_issued: tickets,
+        result: Some(result),
+        tickets_issued: Some(tickets),
         proven: &Default::default(),
     })
     .map(|v| v.ballots_counted)
@@ -174,20 +189,21 @@ fn every_kind_of_tampering_is_caught() {
     );
 
     // A checkpoint the board does not extend: the ballot box rewrote history after it.
-    let params = r.reg.params();
+    let params = r.reg.params(&election_of(&r));
     let forged = HeadRef {
         tree_size: r.checkpoint.tree_size,
         root: [7u8; 32],
     };
     assert_eq!(
         audit(Evidence {
+            rules: RuleSet::Earlier,
             manifest: &r.manifest,
             params: &params,
             entries: &r.entries,
             head: r.head,
             checkpoints: &[forged],
-            result: &r.result,
-            tickets_issued: 3,
+            result: Some(&r.result),
+            tickets_issued: Some(3),
             proven: &Default::default(),
         })
         .unwrap_err(),
@@ -215,16 +231,17 @@ fn every_kind_of_tampering_is_caught() {
 
     // Another community's key: no cast verifies.
     let other = Registrar::generate(COMMUNITY, &mut StdRng::seed_from_u64(99)).unwrap();
-    let other_params = other.params();
+    let other_params = other.params(&election_of(&r));
     assert!(matches!(
         audit(Evidence {
+            rules: RuleSet::Earlier,
             manifest: &r.manifest,
             params: &other_params,
             entries: &r.entries,
             head: r.head,
             checkpoints: &[],
-            result: &r.result,
-            tickets_issued: 3,
+            result: Some(&r.result),
+            tickets_issued: Some(3),
             proven: &Default::default(),
         }),
         Err(AuditFailure::CastInvalid { .. })
@@ -235,4 +252,61 @@ fn every_kind_of_tampering_is_caught() {
 fn a_refuse_board_verifies_too() {
     let r = run("refuse");
     assert_eq!(check(&r, &r.entries, &r.result, 3), Ok(3));
+}
+
+/// VTI-VOT-065: a result lists the written answers in the order their ballots are on the board,
+/// so that an auditor recomputes the very result the ballot box published.
+#[test]
+fn vot_065_written_answers_are_in_board_order_and_certify() {
+    let mut m = manifest("replace");
+    m["questions"] = json!([{ "key": "why", "type": "text", "maxLength": 40, "optional": false }]);
+    let says = |text: String| json!([{ "question": "why", "text": text }]);
+    let mut ballots: Vec<_> = (0..12u64)
+        .map(|i| (100 + i, vec![says(format!("answer {i}"))]))
+        .collect();
+    // The first voter changes their answer at once: it stands where the later cast does.
+    ballots[0].1.push(says("changed".into()));
+    let r = run_with(m, &ballots);
+    let said: Vec<String> = std::iter::once("changed".to_string())
+        .chain((1..12).map(|i| format!("answer {i}")))
+        .collect();
+    assert_eq!(r.result["questions"][0]["text"], json!(said));
+    assert_eq!(check(&r, &r.entries, &r.result, 12), Ok(12));
+}
+
+/// `voting/election/cancel` item 5: a cancelled election never has a result. A ballot box that
+/// records one, and signs the board with it, is not certified.
+#[test]
+fn vot_071_a_result_on_a_cancelled_board_does_not_certify() {
+    let mut r = run("replace");
+    let root = |entries: &[Value], size: usize| {
+        let mut b = Board::new();
+        for e in entries {
+            b.append(&serde_json_canonicalizer::to_vec(e).unwrap());
+        }
+        b.root(size).unwrap()
+    };
+    let closed = r.entries.iter().position(|e| e["kind"] == "closed");
+    r.entries[closed.unwrap()]["kind"] = json!("cancelled");
+    let last = r.entries.len() - 1;
+    r.entries[last]["result"]["head"]["rootHash"] =
+        json!(digest_multibase(&root(&r.entries, last)));
+    r.head.root = root(&r.entries, last + 1);
+    assert_eq!(
+        check(&r, &r.entries, &r.entries[last]["result"], 3),
+        Err(AuditFailure::OrderInvalid {
+            index: last as u64,
+            reason: "a result after the election was cancelled".into()
+        })
+    );
+}
+
+/// The election a run registered.
+fn election_of(r: &Run) -> Election {
+    Election::new(
+        COMMUNITY,
+        ElectionId::new("agm-2027").unwrap(),
+        manifest_digest(&r.manifest).unwrap(),
+    )
+    .unwrap()
 }

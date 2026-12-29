@@ -36,9 +36,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Per-context policy. See the module docs for the resolution model.
+///
+/// **Unknown members are refused (VTI-B055).** Every field is "absent =
+/// unrestricted", so a misspelled constraint (`trustedVerfiers`) dropped on
+/// the floor would leave the context open while its operator believed it
+/// closed. Refusing the document is the fail-closed reading; it also refuses
+/// a constraint written by a newer client that this VTA cannot enforce,
+/// rather than storing a policy that silently omits it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContextPolicy {
     /// Verifier DIDs an actor in this context may present to. `None` = any.
     #[serde(
@@ -77,7 +84,7 @@ fn default_true() -> bool {
 /// Per-operation-class daily ceilings (e.g. `"sign" -> 1000`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Quotas {
     /// operation-class -> maximum invocations per day.
@@ -359,5 +366,21 @@ mod tests {
         let back: ContextPolicy =
             serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
         assert_eq!(full, back);
+    }
+
+    /// VTI-B055: a misspelled constraint is refused, not dropped into an
+    /// unrestricted policy; the snake_case aliases are still accepted.
+    #[test]
+    fn a_misspelled_constraint_is_refused_not_ignored() {
+        let err = serde_json::from_str::<ContextPolicy>(r#"{"trustedVerfiers":["did:example:v"]}"#)
+            .expect_err("an unknown member must be refused");
+        assert!(err.to_string().contains("trustedVerfiers"), "{err}");
+        assert!(
+            serde_json::from_str::<ContextPolicy>(r#"{"quotas":{"perDay":{},"perWeek":{}}}"#)
+                .is_err()
+        );
+        let p: ContextPolicy =
+            serde_json::from_str(r#"{"trusted_verifiers":["did:example:v"]}"#).unwrap();
+        assert_eq!(p.trusted_verifiers, Some(set(&["did:example:v"])));
     }
 }

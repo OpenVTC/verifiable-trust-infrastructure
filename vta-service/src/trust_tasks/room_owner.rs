@@ -21,6 +21,22 @@
 //! strictly more than the task needs: an agent that may ask a room to admit a member is not
 //! thereby an agent that may sign anything at all with its principal's keys. Issuing a
 //! credential is what `CredentialWrite` is for, and these are credentials.
+//!
+//! # The room list on the caller's entry bounds them
+//!
+//! An entry that names rooms (`ext["org.openvtc.rooms"]`,
+//! [`vti_common::acl::AclEntry::presentation_rooms`]) may act for only those rooms, and for
+//! each only until its end time.
+//! That is as true of acting as a room's owner as of acting as one of its members: an entry
+//! scoped to room A that holds `CredentialWrite` and may name room B's key must not invite to,
+//! admit to, grant authority in, anchor or register room B. Every `rooms/owner/*` task names
+//! the room it acts on, so each checks it ([`require_owner_room_scope`]) after parsing the
+//! request and before a key is named or used, a host is contacted or anything is stored —
+//! the same gate, refusal (`permissionDenied`) and stored-entry read as the member tasks. An
+//! entry with no list reaches every room, as before. No owner task creates a room's identity:
+//! `register` tells a host about a room whose DID already exists, so it is gated by that
+//! room like the rest, and an entry whose list does not name the room cannot register it. The
+//! `group/*` tasks and `revoke` take the same gate.
 
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
@@ -29,6 +45,7 @@ use vti_common::acl::Capability;
 use crate::auth::AuthClaims;
 use crate::operations::room_host::RoomTaskError;
 use crate::operations::room_issuance::{SigningContext, sign_as_room};
+use crate::operations::room_member;
 use crate::server::AppState;
 
 use super::TrustTaskOutcome;
@@ -37,15 +54,69 @@ use super::room_group::record;
 
 /// The signing context, assembled from state so each handler does not repeat it.
 fn signing_context<'a>(state: &'a AppState, auth: &'a AuthClaims) -> SigningContext<'a> {
-    SigningContext {
-        keys_ks: &state.keys_ks,
-        imported_ks: &state.imported_ks,
-        internal_ks: &state.internal_ks,
-        contexts_ks: &state.contexts_ks,
-        acl_ks: &state.acl_ks,
-        seed_store: &state.seed_store,
-        audit: &state.audit_sink,
-        auth,
+    crate::operations::room_issuance::SigningContext::of(state, auth)
+}
+
+/// Refuse unless the caller's ACL entry reaches `room_id` now — named in its room list and
+/// before that room's end time, or no list at all ([`room_member::require_room_in_scope`],
+/// read from the stored entry). Called by every `rooms/owner/*` task before a key is named
+/// or used, a host is contacted or anything is stored. A refusal is `permissionDenied`; a
+/// store error refuses too, never admits.
+pub(super) async fn require_owner_room_scope(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    room_id: &str,
+) -> Result<(), TrustTaskOutcome> {
+    room_member::require_room_in_scope(state, auth, room_id)
+        .await
+        .map_err(|e| app_error_to_reject(doc, e))?;
+    refuse_retired_room(state, doc, room_id).await
+}
+
+/// Refuse every `rooms/owner/*` act for a room this agent is retiring or has retired
+/// (`rooms/owner/retire/0.1` item 3, VTI-VTA-021): from the moment the retirement is recorded
+/// the room issues, revokes, registers, advances and signs nothing more — a credential signed
+/// after the final list would be honoured by a host holding it. Refused as a request naming a
+/// key this agent does not hold is: the task's own `noSigningKey` where it declares one,
+/// `permissionDenied` otherwise — the same answer as for any other key it will not name. A
+/// store error refuses too. `rooms/owner/retire` itself takes the room scope alone and reads
+/// the record to answer a repeat.
+pub(super) async fn refuse_retired_room(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    room_id: &str,
+) -> Result<(), TrustTaskOutcome> {
+    let retiring = crate::operations::room_retirement::is_retiring(
+        &state.room_groups_ks,
+        &state.keys_ks,
+        room_id,
+    )
+    .await;
+    if matches!(retiring, Ok(false)) {
+        return Ok(());
+    }
+    if let Err(e) = retiring {
+        return Err(app_error_to_reject(doc, e));
+    }
+    let message = format!("this agent will not act for room `{room_id}`: it holds no key for it");
+    Err(refuse_signing_key(doc, message))
+}
+
+/// Refuse for want of a key this agent will sign as the room with: the task's own
+/// `noSigningKey` where it declares one, `permissionDenied` otherwise.
+fn refuse_signing_key(doc: &TrustTask<Value>, message: String) -> TrustTaskOutcome {
+    let uri = doc.type_uri.to_string();
+    let declared = vti_specs::schema_index::error_codes_for(&uri)
+        .into_iter()
+        .flatten()
+        .find(|c| c.local() == "noSigningKey")
+        .copied();
+    match declared {
+        Some(code) => {
+            super::helpers::reject_with_code(doc, super::room_group::declared(code), message, None)
+        }
+        None => app_error_to_reject(doc, vti_common::error::AppError::Forbidden(message)),
     }
 }
 
@@ -82,6 +153,9 @@ async fn issue(
                 serde_json::json!({ "credential": serialised, "credentialId": id }),
             )
         }
+        // One answer whatever the cause, which is in the log under the id the message
+        // carries: it may be a policy or another context's key.
+        Err(vti_common::error::AppError::Forbidden(message)) => refuse_signing_key(doc, message),
         Err(e) => app_error_to_reject(doc, e),
     }
 }
@@ -108,6 +182,9 @@ pub(super) async fn handle_invite(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    if let Err(r) = require_owner_room_scope(state, auth, &doc, &req.room_id).await {
+        return r;
+    }
 
     // `issuerScope: public`: the room issues as itself, under the one DID every
     // party that verifies a room credential already knows — the room's scope.
@@ -115,8 +192,8 @@ pub(super) async fn handle_invite(
         req.room_id.clone(),
         dtg_credentials::IssuerScope::Public,
         req.subject.clone(),
-        chrono::Utc::now(),
-        req.valid_until,
+        std::time::SystemTime::now(),
+        req.valid_until.as_ref().map(|t| t.system_time()),
     );
     issue(
         state,
@@ -152,6 +229,9 @@ pub(super) async fn handle_issue_membership(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    if let Err(r) = require_owner_room_scope(state, auth, &doc, &req.room_id).await {
+        return r;
+    }
 
     // The grant half of the pair. Room authorization verifies this one — it compares the
     // presented membership's subject against the authority chain's root — and never looks
@@ -161,8 +241,8 @@ pub(super) async fn handle_issue_membership(
         req.room_id.clone(),
         dtg_credentials::IssuerScope::Public,
         req.subject.clone(),
-        chrono::Utc::now(),
-        req.valid_until,
+        std::time::SystemTime::now(),
+        req.valid_until.as_ref().map(|t| t.system_time()),
         // `personhood: false` — a room admits parties, and makes no claim about whether
         // one is a person. That is a community's question, asked through its own
         // personhood machinery, and a room asserting it would be a room speaking about
@@ -213,7 +293,7 @@ pub(super) async fn handle_issue_authority(
             signing_key_id: req.signing_key_id.to_string(),
             subject: req.subject,
             actions,
-            valid_until: req.valid_until,
+            valid_until: req.valid_until.system_time(),
             purposes: None,
         },
     )
@@ -268,7 +348,7 @@ pub(super) async fn handle_issue_authority_v0_3(
             signing_key_id: req.signing_key_id.to_string(),
             subject: req.subject,
             actions,
-            valid_until: req.valid_until,
+            valid_until: req.valid_until.system_time(),
             purposes,
         },
     )
@@ -281,7 +361,7 @@ struct AuthorityGrant {
     signing_key_id: String,
     subject: String,
     actions: Vec<String>,
-    valid_until: chrono::DateTime<chrono::Utc>,
+    valid_until: std::time::SystemTime,
     /// The purposes the credential states, or `None` for a credential stating none.
     purposes: Option<dtg_credentials::purposes::PurposeScope>,
 }
@@ -301,6 +381,9 @@ async fn issue_authority(
         valid_until,
         purposes,
     } = grant;
+    if let Err(r) = require_owner_room_scope(state, auth, doc, &room_id).await {
+        return r;
+    }
     // A credential is a grant the caller writes: it may not grant purposes the caller's own
     // entry does not, and one stating none grants `any` (VTI-ACL-107, issue-authority/0.3
     // *Purpose of use* item 2 — refused, never issued narrower or wider than asked).
@@ -327,7 +410,7 @@ async fn issue_authority(
         subject.clone(),
         room_id.clone(),
         actions,
-        chrono::Utc::now(),
+        std::time::SystemTime::now(),
         valid_until,
     ) {
         Ok(v) => v,
@@ -435,6 +518,9 @@ async fn anchor_inner(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    if let Err(r) = require_owner_room_scope(state, auth, &doc, &req.room_id).await {
+        return r;
+    }
 
     let resolver = match super::room_group::outbound_resolver(state, &doc) {
         Ok(v) => v,
@@ -619,6 +705,11 @@ async fn register_at(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    // The room's DID exists before it is registered, so the room list bounds this as it
+    // bounds every owner task: an entry whose list does not reach the room cannot register it.
+    if let Err(r) = require_owner_room_scope(state, auth, &doc, &req.room_id).await {
+        return r;
+    }
 
     let vta_did = state.config.read().await.vta_did.clone();
     let Some(resolver) = state.did_resolver.clone() else {
@@ -664,6 +755,7 @@ async fn register_at(
     // Authorization item 2: `permissionDenied`, before the host is contacted.
     let owner_key = match crate::operations::room_host::owner_signing_key(
         crate::operations::room_host::OwnerKeyStores::from_state(state),
+        &state.audit_sink,
         auth,
         &owner_did,
         vta_did.as_deref(),
@@ -692,6 +784,7 @@ async fn register_at(
             &owner_key.key_id,
             owner_did,
             &owner_key.verification_method,
+            owner_key.relationship,
             task,
             &format!("{task}#response"),
             body,
@@ -848,6 +941,14 @@ async fn deliver_after_registration(
 
     let host_call = match host_call {
         Ok(h) => h,
+        Err(e @ super::room_owner_group::HostCallError::NoRequestKey(_)) => {
+            tracing::warn!(room = %room_id, %host, error = %e,
+                "the room is registered, but its revocation list cannot be delivered: the \
+                 owner persona lists no key this agent holds under `authentication`, so no \
+                 request can be signed as it. It is pending until the persona's DID document \
+                 lists one");
+            return Ok(Some(pending()));
+        }
         Err(e) => {
             tracing::warn!(room = %room_id, %host, error = %e,
                 "the room is registered, but this agent holds no `admin` grant to deliver its \

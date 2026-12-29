@@ -11,7 +11,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Local, Utc};
+use crate::time_fmt::{Layout, format_local};
 
 /// Parse a duration string into seconds.
 ///
@@ -82,6 +82,60 @@ pub fn duration_to_expires_at(s: &str) -> Result<u64, Box<dyn std::error::Error>
     Ok(now.saturating_add(secs))
 }
 
+/// Resolve an entry's `--expires` and `--claim-by` durations (with the flag
+/// names this command spells them as, `(expires, claim_by, legacy_handoff)`)
+/// to absolute unix-epoch `(expires_at, claim_by)`.
+///
+/// `legacy_handoff` is the deprecated `--handoff` / `--admin-handoff`: the
+/// one-time hand-off is withdrawn (VTI-ACL-054 – 058), and what it did — a
+/// short bootstrap window ending at `--expires`, then a long-term admin that
+/// outlives it — is now a claim deadline (`claimBy`, VTI-CLT-014) at that
+/// instant and no expiry, which the rotation keeps. It is read that way, with
+/// a warning on stderr.
+///
+/// A claim deadline must fall before the expiry (VTI-CLT-014); the VTA refuses
+/// it otherwise, and so does this, before anything is sent.
+pub fn claim_window(
+    expires: Option<&str>,
+    claim_by: Option<&str>,
+    legacy_handoff: bool,
+    flags: (&str, &str, &str),
+) -> Result<(Option<u64>, Option<u64>), String> {
+    let (expires_flag, claim_flag, handoff_flag) = flags;
+    let parse = |flag: &str, raw: Option<&str>| -> Result<Option<u64>, String> {
+        raw.map(|s| duration_to_expires_at(s).map_err(|e| format!("{flag}: {e}")))
+            .transpose()
+    };
+    let expires_at = parse(expires_flag, expires)?;
+    let claim_at = parse(claim_flag, claim_by)?;
+    if legacy_handoff {
+        if claim_at.is_some() {
+            return Err(format!(
+                "{handoff_flag} and {claim_flag} cannot be combined"
+            ));
+        }
+        let Some(deadline) = expires_at else {
+            return Err(format!("{handoff_flag} requires {expires_flag}"));
+        };
+        eprintln!(
+            "warning: {handoff_flag} is deprecated: the one-time hand-off is withdrawn \
+             (VTI-ACL-054 – 058). Read as {claim_flag} {} with no expiry — the subject \
+             rotates the entry with acl/swap-key before then. Use {claim_flag}.",
+            expires.unwrap_or_default()
+        );
+        return Ok((None, Some(deadline)));
+    }
+    if let (Some(c), Some(e)) = (claim_at, expires_at)
+        && c >= e
+    {
+        return Err(format!(
+            "{claim_flag} must fall before {expires_flag} (VTI-CLT-014): the claim deadline \
+             is the bootstrap window, the expiry the entry's whole life"
+        ));
+    }
+    Ok((expires_at, claim_at))
+}
+
 /// Current unix-epoch seconds (UTC, monotonic with the system wall clock).
 pub fn now_unix() -> u64 {
     SystemTime::now()
@@ -93,22 +147,26 @@ pub fn now_unix() -> u64 {
 /// Format a unix-epoch seconds value as a readable local-timezone string
 /// with an ISO-style offset, suitable for operator-facing output.
 ///
-/// Example: `2026-04-20 15:32:17 +08:00`.
+/// Example: `2026-04-20 15:32:17 +08:00`. A value past the year 9999 shows
+/// as the number it is.
 pub fn format_local_time(unix_secs: u64) -> String {
-    match DateTime::from_timestamp(unix_secs as i64, 0) {
-        Some(utc) => format_local_datetime(utc),
+    match i64::try_from(unix_secs)
+        .ok()
+        .and_then(affinidi_time::from_unix_seconds)
+        .filter(|t| affinidi_time::format_rfc3339_secs(*t).is_ok())
+    {
+        Some(instant) => format_local_datetime(instant),
         None => unix_secs.to_string(),
     }
 }
 
-/// Format a `DateTime<Utc>` (the protocol-level wire format) as a readable
-/// local-timezone string with an ISO-style offset.
+/// Format an instant as a readable local-timezone string with an ISO-style
+/// offset: the system time zone's offset for that instant
+/// (`time_fmt::format_local`).
 ///
 /// Example: `2026-04-20 15:32:17 +08:00`.
-pub fn format_local_datetime(dt: DateTime<Utc>) -> String {
-    dt.with_timezone(&Local)
-        .format("%Y-%m-%d %H:%M:%S %:z")
-        .to_string()
+pub fn format_local_datetime(instant: SystemTime) -> String {
+    format_local(instant, Layout::Full)
 }
 
 /// Format a relative-time string showing how long until `unix_secs` from
@@ -184,6 +242,37 @@ pub fn humanize_duration(secs: u64) -> String {
 mod tests {
     use super::*;
 
+    const FLAGS: (&str, &str, &str) = ("--expires", "--claim-by", "--handoff");
+
+    /// VTI-CLT-014: `--claim-by` beside an optional `--expires`, and the
+    /// deadline must fall before the expiry.
+    #[test]
+    fn vti_clt_014_claim_window_resolves_claim_by_beside_expires() {
+        let now = now_unix();
+        let (e, c) = claim_window(None, Some("1h"), false, FLAGS).unwrap();
+        assert_eq!(e, None);
+        assert!(c.unwrap() >= now + 3600 && c.unwrap() <= now + 3605);
+        let (e, c) = claim_window(Some("7d"), Some("1h"), false, FLAGS).unwrap();
+        assert!(c.unwrap() < e.unwrap());
+        let err = claim_window(Some("1h"), Some("2h"), false, FLAGS).unwrap_err();
+        assert!(err.contains("VTI-CLT-014"), "{err}");
+        assert_eq!(
+            claim_window(None, None, false, FLAGS).unwrap(),
+            (None, None)
+        );
+    }
+
+    /// The deprecated `--handoff` reads as `--claim-by <--expires>` with no
+    /// expiry, and still needs `--expires`.
+    #[test]
+    fn the_deprecated_handoff_reads_as_a_claim_deadline() {
+        let (e, c) = claim_window(Some("1h"), None, true, FLAGS).unwrap();
+        assert_eq!(e, None);
+        assert!(c.is_some());
+        assert!(claim_window(None, None, true, FLAGS).is_err());
+        assert!(claim_window(Some("1h"), Some("1h"), true, FLAGS).is_err());
+    }
+
     #[test]
     fn parses_each_unit() {
         assert_eq!(parse_duration_secs("30s").unwrap(), 30);
@@ -242,5 +331,23 @@ mod tests {
         assert!(s.len() > 10, "unexpectedly short: {s}");
         // Should contain a colon from HH:MM:SS
         assert!(s.contains(':'));
+    }
+
+    /// The layout is chrono's `%Y-%m-%d %H:%M:%S %:z`, to whole seconds (in
+    /// UTC: unit tests see UTC as the local zone).
+    #[test]
+    fn format_local_time_writes_chronos_layout() {
+        assert_eq!(
+            format_local_time(1_776_670_337),
+            "2026-04-20 07:32:17 +00:00"
+        );
+        assert_eq!(
+            format_local_datetime(
+                UNIX_EPOCH + std::time::Duration::new(1_776_670_337, 999_999_999)
+            ),
+            "2026-04-20 07:32:17 +00:00"
+        );
+        // Past what chrono held (and what RFC 3339 writes): the number itself.
+        assert_eq!(format_local_time(u64::MAX), u64::MAX.to_string());
     }
 }

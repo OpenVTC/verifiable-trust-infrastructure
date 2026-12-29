@@ -80,10 +80,10 @@ vta-service/src/
   did_webvh.rs     `vta create-did-webvh` -- offline did:webvh wizard
 
   auth/
-    jwt.rs         EdDSA JWT encode/decode, PKCS8 DER key construction
+    jwt.rs         HS384 JWT encode/decode (EdDSA upgrade window)
     session.rs     Session lifecycle (ChallengeSent -> Authenticated), cleanup
     credentials.rs did:key credential generation
-    extractor.rs   Axum extractors: AuthClaims, ManageAuth, AdminAuth
+    extractor.rs   Axum extractors: AuthClaims, AdminAuth, StepUpAuth
 
   acl/             Role-based ACL (Admin, Initiator, Application)
   contexts/        Application context CRUD, index allocation
@@ -130,7 +130,7 @@ vta-service/src/
 | Method | Path | Purpose |
 |---|---|---|
 | GET | /health | Status |
-| GET | /livez | Liveness: the process serves ([Health probes](../04-reference/health-probes.md)) |
+| GET | /livez | Liveness: `503` once the store is poisoned ([Health probes](../04-reference/health-probes.md)) |
 | GET | /readyz | Readiness: `503` while the store is unavailable |
 
 The richer report is two Trust Tasks (over `POST /trust-tasks`, DIDComm or
@@ -148,7 +148,7 @@ VTI-VTA-051 restore record, administrators only. `GET /health/details` is gone.
 | POST | /auth/credentials | Manage | Generate did:key credential |
 
 Sessions are Trust Tasks, not routes: `auth/sessions/list/0.1` lists the
-caller's own sessions, and `auth/revoke-session/0.2` ends one named session,
+caller's own sessions, and `auth/revoke-session/0.3` (or `0.2`) ends one named session,
 every session of the caller (`all: true`), or every session of a `subject` the
 caller may manage — the check that governs removing that subject's ACL entry
 (VTI-SES-043, VTI-ACL-050), so a scoped admin never reaches a super-admin's.
@@ -395,7 +395,7 @@ The entry point `server::run()` accepts five parameters:
 | `config` | `AppConfig` | Loaded from TOML + env var overrides |
 | `store` | `Store` | `Store::Local(...)` for fjall, `Store::Vsock(...)` for vsock proxy |
 | `seed_store` | `Arc<dyn SeedStore>` | Where the master seed lives — see [`secret-backends.md`](../02-vta/secret-backends.md) |
-| `storage_encryption_key` | `Option<[u8; 32]>` | AES-256-GCM key for at-rest encryption (None = unencrypted) |
+| `storage_encryption_key` | `Option<[u8; 32]>` | AES-256-GCM key for at-rest encryption (None = unencrypted). `run` seals the store with it ([`Store::seal`]) and nothing downstream receives it: keyspace handles come out of the store encrypted, and keys derived from it come from the store for one named purpose |
 | `tee_context` | `Option<TeeContext>` | TEE attestation provider + mnemonic guard (None = no TEE) |
 
 Your front-end's job is to **construct these values** using whatever

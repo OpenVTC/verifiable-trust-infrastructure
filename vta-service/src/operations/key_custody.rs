@@ -27,7 +27,7 @@ use crate::contexts::{get_context, list_contexts};
 use crate::error::AppError;
 use crate::keys::KeyRecord;
 use crate::keys::custody::{self, CustodyViolation, RecordKey};
-use crate::keys::seed_store::SeedStore;
+use crate::keys::engine::KeyEngine;
 use vta_sdk::context_policy::ContextPolicy;
 use vta_sdk::keys::KeyOrigin;
 
@@ -94,7 +94,7 @@ pub async fn require_instance_authority(
 pub async fn derive_record_key(
     contexts_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
     record: &KeyRecord,
@@ -105,9 +105,172 @@ pub async fn derive_record_key(
         None => None,
     };
     derive_with_base(
-        keys_ks, seed_store, audit_sink, actor, record, base, channel,
+        keys_ks,
+        engine,
+        audit_sink,
+        actor,
+        record,
+        base,
+        channel,
+        InForce::Strict,
     )
     .await
+}
+
+/// [`derive_record_key`] for the one door that may take a planned rotation's
+/// `staged` successor: delivering it to the identity's holder of record under
+/// `vta/contexts/secrets/2.0` (CONVENTIONS §10.2, §22.3: the holder holds the
+/// successor before the switch, so a holder restarting before it fetches it
+/// again, as `state: staged`). Every other condition of [`derive_record_key`]
+/// holds, and a key in any other scheduled state — `retiring`, `retired` — is
+/// refused as there. Crate-private: reached only through
+/// `keys::release_under_context_secrets_release`, after the release decision
+/// established that the requester is the holder of record.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn derive_staged_record_key_for_holder(
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    record: &KeyRecord,
+    channel: &str,
+) -> Result<RecordKey, AppError> {
+    let base = match record.context_id.as_deref() {
+        Some(ctx) => get_context(contexts_ks, ctx).await?.map(|c| c.base_path),
+        None => None,
+    };
+    derive_with_base(
+        keys_ks,
+        engine,
+        audit_sink,
+        actor,
+        record,
+        base,
+        channel,
+        InForce::StagedSuccessorToHolder,
+    )
+    .await
+}
+
+/// [`derive_record_key`] for the one door that may take a `messaging` key in
+/// its **decryption hold** (VTI-KEY-236; CONVENTIONS §8): delivering it to a
+/// holder of record of its identity under `vta/contexts/secrets/2.0`, as
+/// `state: retiring`, for decryption only. Admitted is a `messaging` key that
+/// is either a planned rotation's predecessor past its switch whose removal
+/// is not yet published, or a key a published entry removed whose recorded
+/// hold ([`crate::operations::dids::role_keys::DecryptionHold`]) still stands
+/// for the same material. Every other condition of [`derive_record_key`]
+/// holds; a revoked key, a key past its hold, a signing key, and a key a
+/// change being published removes are refused as there. Crate-private:
+/// reached only through `keys::release_under_context_secrets_release`, after
+/// the release decision established that the requester is a holder of record
+/// the hold names.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn derive_held_record_key_for_holder(
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    record: &KeyRecord,
+    channel: &str,
+) -> Result<RecordKey, AppError> {
+    let base = match record.context_id.as_deref() {
+        Some(ctx) => get_context(contexts_ks, ctx).await?.map(|c| c.base_path),
+        None => None,
+    };
+    derive_with_base(
+        keys_ks,
+        engine,
+        audit_sink,
+        actor,
+        record,
+        base,
+        channel,
+        InForce::DecryptionHoldToHolder,
+    )
+    .await
+}
+
+/// Which keys a derivation takes as in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InForce {
+    /// Every rule of [`require_key_in_force`].
+    Strict,
+    /// As `Strict`, except that a planned rotation's successor before its
+    /// switch (`staged`) is admitted: only for delivery to the identity's
+    /// holder of record (see [`derive_staged_record_key_for_holder`]).
+    StagedSuccessorToHolder,
+    /// As `Strict`, except that a `messaging` key in its decryption hold is
+    /// admitted (see [`in_decryption_hold`]): only for delivery to a holder of
+    /// record the hold names, as `retiring`, for decryption only
+    /// (VTI-KEY-236; see [`derive_held_record_key_for_holder`]). The one
+    /// exception to "a retired or revoked key is refused for every use".
+    DecryptionHoldToHolder,
+}
+
+/// Whether `record` is a `messaging` key standing in its **decryption hold**
+/// at `now` (VTI-KEY-236; CONVENTIONS §8 "The hold"):
+///
+/// - its record is out of force (a published entry removed it) and its
+///   recorded hold ([`crate::operations::dids::role_keys::DecryptionHold`])
+///   is for this identity and this material and has not reached `holdUntil`;
+///   or
+/// - its record is active and it is a planned rotation's predecessor past its
+///   switch (`retiring`, or past its planned hold while its removal is not
+///   published, which §8 "`holdUntil`" item 3 says is still in its hold),
+///   with no change removing it being published.
+///
+/// Never a key with no `messaging` custodian record (a signing key has nothing
+/// to decrypt), never one a revocation for compromise took out (no hold row is
+/// recorded for it), never one of a retiring room, and never one whose rows
+/// cannot be read. Read by [`key_out_of_force_as`] under
+/// [`InForce::DecryptionHoldToHolder`] alone.
+pub(crate) async fn in_decryption_hold(
+    keys_ks: &KeyspaceHandle,
+    record: &KeyRecord,
+    now: i64,
+) -> bool {
+    use crate::operations::dids::role_keys;
+    let key_id = record.key_id.as_str();
+    let Ok(Some(binding)) = role_keys::binding(keys_ks, key_id).await else {
+        return false;
+    };
+    if binding.role != "messaging" {
+        return false;
+    }
+    if crate::operations::room_retirement::key_refusal(keys_ks, key_id)
+        .await
+        .is_some()
+    {
+        return false;
+    }
+    if record.status != vta_sdk::keys::KeyStatus::Active {
+        return matches!(
+            role_keys::decryption_hold(keys_ks, key_id).await,
+            Ok(Some(hold)) if hold.stands_at(now)
+                && hold.key_id == key_id
+                && hold.did == binding.did
+                && hold.public_key == record.public_key
+        );
+    }
+    if !matches!(
+        role_keys::retirement_pending(keys_ks, key_id).await,
+        Ok(false)
+    ) {
+        return false;
+    }
+    matches!(
+        role_keys::schedule(keys_ks, key_id).await,
+        Ok(Some(s)) if s.did == binding.did
+            && s.side == vta_key_roles::rotate::ScheduleSide::Predecessor
+            && matches!(
+                s.state_at(now),
+                vta_key_roles::rotate::ScheduledState::Retiring
+                    | vta_key_roles::rotate::ScheduledState::Retired
+            )
+    )
 }
 
 /// One key's context as key custody reads it for a signature: the effective
@@ -165,7 +328,7 @@ pub async fn load_sign_context(
 pub async fn derive_record_key_in(
     contexts_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
     record: &KeyRecord,
@@ -178,7 +341,7 @@ pub async fn derive_record_key_in(
         return derive_record_key(
             contexts_ks,
             keys_ks,
-            seed_store,
+            engine,
             audit_sink,
             actor,
             record,
@@ -188,20 +351,70 @@ pub async fn derive_record_key_in(
     };
     let base = context.base_path.clone();
     derive_with_base(
-        keys_ks, seed_store, audit_sink, actor, record, base, channel,
+        keys_ks,
+        engine,
+        audit_sink,
+        actor,
+        record,
+        base,
+        channel,
+        InForce::Strict,
     )
     .await
 }
 
+/// [`derive_record_key`] for an offline command: the daemon stopped and the
+/// operator on the host, so there is no network caller to audit against. The
+/// same door (rules 1 and 6, the record's own seed generation), refusing what
+/// the service would refuse.
+pub async fn derive_record_key_offline(
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    record: &KeyRecord,
+) -> Result<RecordKey, AppError> {
+    let base = match record.context_id.as_deref() {
+        Some(ctx) => get_context(contexts_ks, ctx).await?.map(|c| c.base_path),
+        None => None,
+    };
+    let authorized = custody::authorize_record_derivation(record, base.as_deref())?;
+    // Offline too, a key out of force is derived for no one — `vta keys
+    // secrets <id>` named explicitly included (VTI-KEY-122, VTI-KEY-125). The
+    // operator holds the seed, but this door does not print what the rule
+    // says cannot be used. No audit sink offline: logged, and refused.
+    let out = if record.status != vta_sdk::keys::KeyStatus::Active {
+        Some(format!(
+            "key `{}` has been retired or revoked and is used for nothing",
+            record.key_id
+        ))
+    } else {
+        key_out_of_force(keys_ks, &record.key_id).await
+    };
+    if let Some(reason) = out {
+        error!(
+            security_alert = true,
+            key_id = %record.key_id,
+            reason = %reason,
+            "an offline derivation of a key out of force was refused"
+        );
+        return Err(AppError::Forbidden(format!(
+            "{KEY_ROLE_REFUSAL_PREFIX}{reason}"
+        )));
+    }
+    authorized.load(keys_ks, engine).await
+}
+
 /// Rule 6 against a base path key custody itself read.
+#[allow(clippy::too_many_arguments)]
 async fn derive_with_base(
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
     record: &KeyRecord,
     base: Option<String>,
     channel: &str,
+    in_force: InForce,
 ) -> Result<RecordKey, AppError> {
     let authorized = match custody::authorize_record_derivation(record, base.as_deref()) {
         Ok(a) => a,
@@ -218,7 +431,30 @@ async fn derive_with_base(
             return Err(v.into());
         }
     };
-    authorized.load(keys_ks, seed_store).await
+    // A retired or revoked key, or one a rotation holds out of use, is not
+    // derived for anyone (VTI-KEY-122, VTI-KEY-125): every derived key's
+    // material passes here, whatever door asked for it. The record in hand is
+    // read as well as the stored one, so neither a stale copy nor one not yet
+    // stored passes.
+    if record.status != vta_sdk::keys::KeyStatus::Active
+        && !(in_force == InForce::DecryptionHoldToHolder
+            && in_decryption_hold(keys_ks, record, crate::clock::now_secs()).await)
+    {
+        return Err(AppError::Forbidden(format!(
+            "{KEY_ROLE_REFUSAL_PREFIX}key `{}` has been retired or revoked and is used for nothing",
+            record.key_id
+        )));
+    }
+    require_key_in_force_as(
+        keys_ks,
+        audit_sink,
+        actor,
+        &record.key_id,
+        channel,
+        in_force,
+    )
+    .await?;
+    authorized.load(keys_ks, engine).await
 }
 
 /// The 32-byte seed of a hidden-vetting (PCS) member key at `path`, in
@@ -231,7 +467,7 @@ async fn derive_with_base(
 pub async fn derive_pcs_member_seed(
     contexts_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
     context_id: &str,
@@ -250,7 +486,7 @@ pub async fn derive_pcs_member_seed(
             return Err(v.into());
         }
     };
-    authorized.seed(keys_ks, seed_store).await
+    authorized.seed(keys_ks, engine).await
 }
 
 /// The seed of a member's **events** key (`vta/pcs/member/*`, VTI-EVT-212): the
@@ -261,7 +497,7 @@ pub async fn derive_pcs_member_seed(
 pub async fn derive_pcs_events_seed(
     contexts_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
     context_id: &str,
@@ -280,7 +516,7 @@ pub async fn derive_pcs_events_seed(
             return Err(v.into());
         }
     };
-    authorized.events_seed(keys_ks, seed_store).await
+    authorized.events_seed(keys_ks, engine).await
 }
 
 /// Audit action for a search over a context's PCS member keys.
@@ -300,7 +536,7 @@ pub const PCS_KEY_SEARCH_ACTION: &str = "key.pcs_search";
 pub async fn search_pcs_member_keys<F>(
     contexts_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
     context_id: &str,
@@ -327,7 +563,7 @@ where
             return Err(v.into());
         }
     };
-    let outcome = authorized.find(keys_ks, seed_store, skip, matches).await?;
+    let outcome = authorized.find(keys_ks, engine, skip, matches).await?;
     let (result, detail) = match &outcome {
         custody::PcsSearchOutcome::Found { .. } => ("success", "a key matched".to_string()),
         custody::PcsSearchOutcome::NotFound { derived } => {
@@ -381,6 +617,117 @@ pub async fn require_referenced_key_in_scope(
             &v,
             Some(key_id),
             Some(scope_context),
+            channel,
+        )
+        .await;
+        return Err(v.into());
+    }
+    Ok(())
+}
+
+/// Every context, read whole for a custody owner test (rules 3 and 9).
+///
+/// Only [`list_custody_contexts`] builds one, through the strict listing that
+/// refuses when any context row is unreadable: skipping an unreadable child
+/// would hand its paths to its parent, so the owner test would fail open. Read
+/// once per request and passed to every owner test in it — a release of many
+/// keys lists contexts once.
+#[derive(Debug)]
+pub struct CustodyContexts(Vec<crate::contexts::ContextRecord>);
+
+impl CustodyContexts {
+    /// Each context's id and base, for an owner test run outside this module
+    /// (`context_secrets_release`'s VTI-CTX-037 check over the same set).
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|c| (c.id.as_str(), c.base_path.as_str()))
+    }
+
+    /// The base of the context `id`, when it is in the set.
+    pub(crate) fn base_of(&self, id: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.base_path.as_str())
+    }
+
+    /// `true` when every context's base parses. `owning_context` skips a base
+    /// it cannot parse, so a caller that must *establish* attribution
+    /// (VTI-CTX-033 item 3) checks this first and refuses otherwise.
+    pub(crate) fn every_base_parses(&self) -> bool {
+        self.0
+            .iter()
+            .all(|c| vta_keys::custody::parse_path(&c.base_path).is_ok())
+    }
+}
+
+/// Read [`CustodyContexts`], refusing (audited, `security_alert`) when any
+/// context row cannot be read. The refusal says how many rows, never which.
+pub async fn list_custody_contexts(
+    contexts_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    channel: &str,
+) -> Result<CustodyContexts, AppError> {
+    match crate::contexts::list_contexts_strict(contexts_ks).await {
+        Ok(contexts) => Ok(CustodyContexts(contexts)),
+        Err(e) => {
+            let reason = e.to_string();
+            error!(
+                audit = true,
+                security_alert = true,
+                actor,
+                channel,
+                reason = %reason,
+                hint = "a context record under the `ctx:` prefix of the contexts keyspace \
+                        failed to deserialize; the warning `skipping undeserializable context \
+                        row` logged just before names its key. Restore that record from a \
+                        backup, or delete the context, then retry",
+                "key custody refused: the context set could not be read whole",
+            );
+            audit::record_with_detail_best_effort(
+                audit_sink,
+                CUSTODY_VIOLATION_ACTION,
+                actor,
+                None,
+                "denied",
+                Some(channel),
+                None,
+                Some(&reason),
+            )
+            .await;
+            Err(e)
+        }
+    }
+}
+
+/// Rule 9: require that `record` is `context_id`'s own key, by its record and
+/// by the owner of its derivation path among `contexts` — the contexts that
+/// exist now, read whole ([`list_custody_contexts`]). Audits a refusal.
+///
+/// Call this **after** the caller's scope check on the key, so a caller learns
+/// it only of a key it could already reach, and:
+///
+/// - before recording an existing key again in `context_id` (a new DID's
+///   verification method named by `signingKeyId` / `kaKeyId`), so no record in
+///   one context carries a key from another's hierarchy;
+/// - before releasing a stored record, with `context_id` = the record's own,
+///   so a record whose path another context owns is never exported even where
+///   rule 6 (inside the record's base) passes it.
+pub async fn require_key_of_context(
+    contexts: &CustodyContexts,
+    record: &KeyRecord,
+    context_id: &str,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    if let Err(v) = custody::check_key_of_context(record, context_id, contexts.pairs()) {
+        report(
+            audit_sink,
+            actor,
+            &v,
+            Some(&record.key_id),
+            Some(context_id),
             channel,
         )
         .await;
@@ -457,7 +804,7 @@ pub async fn authorize_delegated_identity_path(
 #[allow(clippy::too_many_arguments)]
 pub async fn derive_delegated_identity(
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     auth: &AuthClaims,
     path: &str,
     action: &str,
@@ -465,17 +812,7 @@ pub async fn derive_delegated_identity(
     channel: &str,
 ) -> Result<zeroize::Zeroizing<[u8; 32]>, AppError> {
     authorize_delegated_identity_path(auth, path, action, audit_sink, channel).await?;
-    let parsed = custody::parse_path(path)?;
-    let seed = crate::keys::seeds::load_seed_bytes(keys_ks, seed_store, None)
-        .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
-    let root = vti_common::slip10::ExtendedSigningKey::from_seed(&seed).map_err(|e| {
-        crate::error::key_derivation_error(format!("failed to create BIP-32 root key: {e}"))
-    })?;
-    let node = root
-        .derive(&parsed)
-        .map_err(|e| crate::error::key_derivation_error(format!("derivation failed: {e}")))?;
-    Ok(zeroize::Zeroizing::new(*node.signing_key.as_bytes()))
+    custody::derive_delegated_identity_key(keys_ks, engine, path).await
 }
 
 /// What [`scan_key_custody`] found.
@@ -548,6 +885,1605 @@ pub async fn scan_key_custody(
     Ok(report_out)
 }
 
+/// The public half of a key minted for a key role (key-roles plan, step 5).
+/// Nothing here can be used to sign or decrypt: the private half stays a
+/// function of the seed and [`Self::derivation_path`], which only this door
+/// chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MintedRoleKey {
+    /// The context whose base the key was derived under.
+    pub context_id: String,
+    /// The path the VTA allocated, strictly under that base.
+    pub derivation_path: String,
+    /// The seed generation it was derived from.
+    pub seed_id: u32,
+    /// Its `publicKeyMultibase`, multicodec-prefixed (VTI-KEY-012).
+    pub public_key_multibase: String,
+}
+
+/// Mint a level-2 role key (VTI-KEY-110, VTI-KEY-116; CONVENTIONS §5.1): a
+/// `key_type` key derived at a **fresh path the VTA allocates** under
+/// `context_id`'s base, returning only its public half.
+///
+/// The caller names a context and an algorithm, never a path or a key id
+/// (FTL-29904): the base is read here, the path comes from the context's
+/// counter (so no two keys, of any role or identity, share one — CONVENTIONS
+/// §2.1 item 3), and the allocated path is checked against every context's
+/// base before anything is derived, so a path that would belong to a child
+/// context, or fall in a reserved subtree, is refused and reported.
+///
+/// The gate is here, in the door, not only in the handler that will call it
+/// (FTL-29904; the operation holds the gate, not the transport): `auth` must
+/// be able to act in `context_id` (`has_context_access`, through its
+/// `ActScope`), or nothing is allocated or derived. A refusal is audited as
+/// `key.custody_violation` under the caller's DID and logged with
+/// `security_alert = true`.
+///
+/// An X25519 key is the image of an Ed25519 key derived at its own fresh path
+/// for that purpose alone and published nowhere, which VTI-KEY-184 permits and
+/// which every existing secret door re-derives the same way.
+pub async fn mint_role_key(
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    context_id: &str,
+    key_type: &crate::keys::KeyType,
+) -> Result<MintedRoleKey, AppError> {
+    if !auth.has_context_access(context_id) {
+        let reason = format!("the caller may not act in context `{context_id}`");
+        error!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            context_id,
+            channel = "role-key",
+            reason = %reason,
+            "role key mint refused: caller has no authority in the context",
+        );
+        audit::record_with_detail_best_effort(
+            audit_sink,
+            CUSTODY_VIOLATION_ACTION,
+            &auth.did,
+            None,
+            "denied",
+            Some("role-key"),
+            Some(context_id),
+            Some(&reason),
+        )
+        .await;
+        return Err(AppError::Forbidden(format!(
+            "a role key in context `{context_id}` needs authority to act in that context"
+        )));
+    }
+    let contexts = list_contexts(contexts_ks).await?;
+    let Some(base) = contexts
+        .iter()
+        .find(|c| c.id == context_id)
+        .map(|c| c.base_path.clone())
+    else {
+        return Err(AppError::NotFound(format!(
+            "context `{context_id}` does not exist"
+        )));
+    };
+    let path = crate::keys::paths::allocate_path(keys_ks, &base).await?;
+    let pairs = contexts
+        .iter()
+        .map(|c| (c.id.as_str(), c.base_path.as_str()));
+    if let Err(v) = custody::check_explicit_key_path(&path, Some(context_id), pairs) {
+        report(
+            audit_sink,
+            &auth.did,
+            &v,
+            None,
+            Some(context_id),
+            "role-key",
+        )
+        .await;
+        return Err(v.into());
+    }
+    let seed_id = engine.active_seed_id(keys_ks).await?;
+    let public_key_multibase = engine
+        .public_key_at(keys_ks, seed_id, &path, key_type)
+        .await?;
+    Ok(MintedRoleKey {
+        context_id: context_id.to_string(),
+        derivation_path: path,
+        seed_id,
+        public_key_multibase,
+    })
+}
+
+/// Audit action for a pending role key destroyed with its plan (CONVENTIONS
+/// §6.1, §12). Distinct from `did.keys.destroy`, which §12 keeps for a
+/// *retired* key's private half.
+pub const PENDING_KEY_DESTROYED_ACTION: &str = "did.keys.pendingDestroyed";
+
+/// Destroy the pending keys of a plan that lapsed, was superseded or aborted
+/// (CONVENTIONS §6.1), before its row is dropped.
+///
+/// A level-2 key is derived: the plan's row is its only handle, so destroying
+/// it is refusing that the key ever gained another. That is checked here —
+/// a pending key is refused destruction, and its plan kept, if a custodian
+/// record already binds the plan's keys (the plan was applied and must not be
+/// reaped) — and each destroyed key is audited with its public key, never its
+/// path. Its path is never allocated again, so nothing derives it afterwards.
+pub async fn destroy_pending_role_keys(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    plan: &vta_key_roles::plan::Plan,
+) -> Result<usize, AppError> {
+    if plan.pending_keys.is_empty() {
+        return Ok(0);
+    }
+    if crate::operations::dids::role_keys::plan_has_bound_keys(keys_ks, &plan.preview_id).await? {
+        error!(
+            security_alert = true,
+            preview_id = %plan.preview_id,
+            "a plan to be reaped has keys bound to an identity; its keys are not destroyed"
+        );
+        audit::record_with_detail_best_effort(
+            audit_sink,
+            PENDING_KEY_DESTROYED_ACTION,
+            "system:dids-plan-sweeper",
+            Some(&plan.preview_id),
+            "denied",
+            None,
+            None,
+            Some("the plan's keys are bound to an identity"),
+        )
+        .await;
+        return Err(AppError::Conflict(format!(
+            "plan `{}` has keys bound to an identity; it is not reaped",
+            plan.preview_id
+        )));
+    }
+    for key in &plan.pending_keys {
+        match &key.material {
+            vta_key_roles::role_keys::PendingMaterial::Derived { context_id, .. } => {
+                let detail = format!(
+                    "role={} slot={:?} publicKeyMultibase={}",
+                    key.role, key.slot, key.public_key_multibase
+                );
+                audit::record_with_detail_best_effort(
+                    audit_sink,
+                    PENDING_KEY_DESTROYED_ACTION,
+                    "system:dids-plan-sweeper",
+                    Some(&plan.preview_id),
+                    "success",
+                    None,
+                    Some(context_id),
+                    Some(&detail),
+                )
+                .await;
+            }
+            // `#[non_exhaustive]`: a pending key held some other way (level 3's
+            // generated keys) needs its own destruction. Refuse rather than drop
+            // its handle and leave its material behind.
+            other => {
+                return Err(AppError::Internal(format!(
+                    "plan `{}` holds a pending key this build cannot destroy: {other:?}",
+                    plan.preview_id
+                )));
+            }
+        }
+    }
+    Ok(plan.pending_keys.len())
+}
+
+/// Audit action for a key bound to a role, refused a use its role does not
+/// permit.
+pub const KEY_ROLE_USE_REFUSED_ACTION: &str = "key.role_use_refused";
+
+/// The start of every [`require_key_use`] refusal's message, which is how
+/// [`is_key_role_refusal`] recognises one.
+const KEY_ROLE_REFUSAL_PREFIX: &str = "key role: ";
+
+/// Require that `key_id`, if it is bound to a role of an identity, may be used
+/// for `requested` (VTI-KEY-110, VTI-KEY-113, VTI-VTA-009; CONVENTIONS §5.5
+/// item 1).
+///
+/// A key with no custodian record is not bound and passes unchanged. A bound
+/// key is held to its role ([`vta_key_roles::key_use::check_use`]): an
+/// `attestation` key signs only its own identity's attestation artefacts, an
+/// `update` key only its own identity's history, a `messaging` key nothing.
+/// A custodian record this VTA cannot read refuses every use, and so does a
+/// failure to read one: the store's error is returned, never "unbound".
+/// A key on either side of a planned rotation is also held to its schedule
+/// ([`vta_key_roles::rotate::check_schedule`]): a `staged` successor is used
+/// for nothing before its switch, and a `retiring` or `retired` predecessor is
+/// used for nothing from it, a `messaging` key included (VTI-KEY-122,
+/// VTI-KEY-125). Any key whose record is retired or revoked is refused too,
+/// bound or not ([`require_key_in_force`]).
+///
+/// Called in the **operation**, before any key material is loaded, by every
+/// door that signs with a stored key — the signing oracle's chokepoint
+/// (`keys/sign*`, a room's credentials), the holder-key presentation doors,
+/// the internal signer and the identifier-history signers. A refusal is
+/// audited as [`KEY_ROLE_USE_REFUSED_ACTION`] and logged with
+/// `security_alert = true`: no honest client asks an `attestation` key for an
+/// opaque signature.
+pub async fn require_key_use(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    requested: vta_key_roles::key_use::KeyUse<'_>,
+    channel: &str,
+) -> Result<(), AppError> {
+    if let vta_key_roles::key_use::KeyUse::RaiseEntry { .. } = requested {
+        // The raise's own door is the only one: no general gate admits it,
+        // to a bound key or an unbound one.
+        let reason = "a raise from key assurance level 1 is signed only through its own door";
+        error!(
+            audit = true,
+            security_alert = true,
+            actor,
+            key_id,
+            channel,
+            reason,
+            "a key was refused the raise of a level-1 identity through a general gate",
+        );
+        audit::record_with_detail_best_effort(
+            audit_sink,
+            KEY_ROLE_USE_REFUSED_ACTION,
+            actor,
+            Some(key_id),
+            "denied",
+            Some(channel),
+            None,
+            Some(reason),
+        )
+        .await;
+        return Err(AppError::Forbidden(format!(
+            "{KEY_ROLE_REFUSAL_PREFIX}{reason}"
+        )));
+    }
+    let Some(binding) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await? else {
+        // Outside the role model, but a retired or revoked key is still used
+        // for nothing (VTI-KEY-125).
+        return require_key_in_force(keys_ks, audit_sink, actor, key_id, channel).await;
+    };
+    let refusal = match vta_key_roles::key_use::check_use(&binding, requested) {
+        Err(refusal) => refusal.to_string(),
+        // The role permits the use; the key may still be out of force: its
+        // record retired or revoked, or a planned rotation holding it out of
+        // use — a `staged` successor before its switch, a `retiring`
+        // predecessor from it, a `retired` one from its `overlapUntil`
+        // (VTI-KEY-122, VTI-KEY-125; CONVENTIONS §10.2). A schedule or record
+        // that cannot be read refuses, never passes (VTI-KEY-074).
+        Ok(()) => match key_out_of_force(keys_ks, key_id).await {
+            None => return Ok(()),
+            Some(reason) => reason,
+        },
+    };
+    Err(refuse_key_use(audit_sink, actor, key_id, &binding, &refusal, channel).await)
+}
+
+/// [`require_key_use`] for a door that serves key-role identities only: an
+/// **unbound** key is refused too, audited and alerted, rather than passed as
+/// a key outside the role model.
+///
+/// [`require_key_use`] passes an unbound key because single-key (level-1)
+/// identities hold unbound keys and their doors are legitimate — a level-1
+/// `did:webs` key event (`HistoryEntry`), a collected identifier's messaging
+/// (`IdentityMessaging`). A door that exists only for key-role identities —
+/// the key-role log append and its `keys::sign_history_entry` — has no such
+/// case, so it denies by default.
+pub async fn require_bound_key_use(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    requested: vta_key_roles::key_use::KeyUse<'_>,
+    channel: &str,
+) -> Result<(), AppError> {
+    if crate::operations::dids::role_keys::binding(keys_ks, key_id)
+        .await?
+        .is_none()
+    {
+        let reason = "the key is bound to no role of any identity, and this use serves a \
+                      key-role identity's role only";
+        error!(
+            audit = true,
+            security_alert = true,
+            actor,
+            key_id,
+            channel,
+            reason,
+            "an unbound key was refused a use only a role's key may serve",
+        );
+        audit::record_with_detail_best_effort(
+            audit_sink,
+            KEY_ROLE_USE_REFUSED_ACTION,
+            actor,
+            Some(key_id),
+            "denied",
+            Some(channel),
+            None,
+            Some(reason),
+        )
+        .await;
+        return Err(AppError::Forbidden(format!(
+            "{KEY_ROLE_REFUSAL_PREFIX}{reason}"
+        )));
+    }
+    require_key_use(keys_ks, audit_sink, actor, key_id, requested, channel).await
+}
+
+/// Require that `key_id`, one of this VTA's own keys, may sign `did`'s own
+/// operational material: a sealed-transfer producer assertion (VTI-KEY-081,
+/// VTI-KEY-082).
+///
+/// Two checks, both before any key material is loaded:
+///
+/// - **By the identity's own document**: a key the document binds to
+///   `attestation` (`attestation`, from [`crate::self_keys::SelfKeys`]) is
+///   refused whether or not a custodian record binds it — a `did:webs` own
+///   identity's role keys have none — because an `attestation` key signs
+///   nothing but attestation artefacts (VTI-VTA-009).
+/// - **By the custodian record**: [`require_key_use`] with
+///   [`vta_key_roles::key_use::KeyUse::OperationalMaterial`], so a bound key
+///   serves only as `did`'s own `operational` key, never an `attestation` or
+///   `update` key (VTI-KEY-113), and a key out of force serves nothing.
+///
+/// A refusal is audited as [`KEY_ROLE_USE_REFUSED_ACTION`] and logged with
+/// `security_alert = true`.
+pub async fn require_own_operational_key(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    did: &str,
+    attestation: &[crate::self_keys::SelfKey],
+    channel: &str,
+) -> Result<(), AppError> {
+    if attestation.iter().any(|k| k.record_id == key_id) {
+        let reason = format!(
+            "the key is an `attestation` key of {did} and signs nothing but that identity's \
+             attestation artefacts; operational material is signed with its `operational` key"
+        );
+        error!(
+            audit = true,
+            security_alert = true,
+            actor,
+            key_id,
+            did,
+            channel,
+            reason = %reason,
+            "an attestation key was refused a use for operational material",
+        );
+        audit::record_with_detail_best_effort(
+            audit_sink,
+            KEY_ROLE_USE_REFUSED_ACTION,
+            actor,
+            Some(key_id),
+            "denied",
+            Some(channel),
+            None,
+            Some(&reason),
+        )
+        .await;
+        return Err(AppError::Forbidden(format!(
+            "{KEY_ROLE_REFUSAL_PREFIX}{reason}"
+        )));
+    }
+    require_key_use(
+        keys_ks,
+        audit_sink,
+        actor,
+        key_id,
+        vta_key_roles::key_use::KeyUse::OperationalMaterial { did },
+        channel,
+    )
+    .await
+}
+
+/// Require that `key_id` is bound to no role of any identity: for a door that
+/// would make the key serve an identity other than the one it is bound to —
+/// a new identifier built from keys a caller names. A key serves one role of
+/// one identity for its whole life (CONVENTIONS §2.1 item 3; VTI-KEY-113), so
+/// a bound key is refused whatever its role, audited and alerted as
+/// [`require_key_use`] does.
+pub async fn require_unbound(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    let Some(binding) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await? else {
+        return Ok(());
+    };
+    let reason = if binding.did.is_empty() {
+        vta_key_roles::key_use::KeyUseRefusal::Unrecognised.to_string()
+    } else {
+        format!(
+            "the key serves the `{}` role of {} and serves no other identity",
+            binding.role, binding.did
+        )
+    };
+    Err(refuse_key_use(audit_sink, actor, key_id, &binding, &reason, channel).await)
+}
+
+/// Require that `key_id` is neither an `update` nor an `attestation` key: for
+/// the internal-authority loaders (`keys::get_key_secret_internal`,
+/// `keys::get_key_signer_internal`), which hand the VTA a key to sign or
+/// decrypt with as it chooses.
+///
+/// An `update` key signs only entries in its own identity's verifiable
+/// history, through the history signers' own door
+/// (`keys::sign_history_entry`, [`require_bound_key_use`] with
+/// [`vta_key_roles::key_use::KeyUse::HistoryEntry`]). A process holding it
+/// through a general loader could write that history (VTI-KEY-113).
+///
+/// An `attestation` key signs only attestation artefacts, through their one
+/// door (`vta/dids/attest/0.1`, `operations::did_attest`), which parses the
+/// artefact, checks the caller's `sign-attestation`, signs with every active
+/// attestation key and records the signing (VTI-VTA-009). A loader handing
+/// one out would be the unconstrained signer that door exists to rule out;
+/// the VTA's own credential issuance and provisioning's authorization
+/// credential go through the door at level 2 or 3 instead.
+///
+/// A custodian record this VTA cannot read, or whose role it does not
+/// register, is refused too (VTI-KEY-074). An unbound key passes.
+///
+/// A refusal is audited as [`KEY_ROLE_USE_REFUSED_ACTION`] and logged with
+/// `security_alert = true`.
+pub async fn require_internally_loadable(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    let Some(binding) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await? else {
+        return Ok(());
+    };
+    use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
+    let role = vta_key_roles::registry::registration_by_name(&binding.role)
+        .map(|r| r.role())
+        // The record step 5 reads in place of one it cannot parse names no
+        // identity: nothing is permitted to it (VTI-KEY-074).
+        .filter(|_| !binding.did.is_empty());
+    let reason = match role {
+        None => vta_key_roles::key_use::KeyUseRefusal::Unrecognised.to_string(),
+        Some(IdentityKeyRole::Update) => format!(
+            "the key is the `update` key of {} and signs only entries in that identity's \
+             history, through the history signer; the VTA's internal loaders never load it \
+             (VTI-KEY-113)",
+            binding.did
+        ),
+        Some(IdentityKeyRole::Attestation) => format!(
+            "the key is an `attestation` key of {} and signs only that identity's attestation \
+             artefacts, through vta/dids/attest; the VTA's internal loaders never load it \
+             (VTI-VTA-009)",
+            binding.did
+        ),
+        Some(_) => return Ok(()),
+    };
+    Err(refuse_key_use(audit_sink, actor, key_id, &binding, &reason, channel).await)
+}
+
+/// Audit action for the one admission of a level-1 identity's update key to
+/// sign the entry raising it to level 2 ([`require_raise_key_use`]).
+pub const KEY_RAISE_USE_ACTION: &str = "key.raise_use";
+
+/// What a raise is signed against: the level-1 head, as the operation read it
+/// under the identity's update lock.
+#[derive(Debug, Clone, Copy)]
+pub struct RaiseHead<'a> {
+    /// The identity.
+    pub did: &'a str,
+    /// The head's version.
+    pub version_id: &'a str,
+    /// The head's document.
+    pub document: &'a serde_json::Value,
+    /// The head's `nextKeyHashes` in force; empty without pre-rotation.
+    pub next_key_hashes: &'a [String],
+    /// The head's update keys in force (`active_update_keys`).
+    pub active_update_keys: &'a [String],
+}
+
+/// The marker that the level-1 update key `public_key` of `did` has signed
+/// its raise: `raised:<did>\0<public key>` in `dids_plans`.
+pub(crate) fn raise_marker(did: &str, public_key: &str) -> Vec<u8> {
+    format!("{RAISE_MARKER_PREFIX}{did}\0{public_key}").into_bytes()
+}
+
+/// The `dids_plans` family of [`raise_marker`]s.
+pub const RAISE_MARKER_PREFIX: &str = "raised:";
+
+/// Whether a level-1 update key's one admission was spent on the plan
+/// `preview_id` (a [`RaiseMarker`] of one of `dids` names it): the raise
+/// signed its entry. A marker of these identities this build cannot read
+/// refuses (`true`), so an unreadable marker never lets a spent raise be
+/// handed back to a request that cannot finish.
+#[cfg(feature = "webvh")] // the reconciler's `settle`, its one caller
+pub(crate) async fn raise_admitted_for(
+    plans_ks: &KeyspaceHandle,
+    dids: &[String],
+    preview_id: &str,
+) -> Result<bool, AppError> {
+    // Only the identity's own markers (`raised:<did>\0…`): another
+    // identity's unreadable marker says nothing about this raise (#3283
+    // re-review, L3). The family is one hidden segment (`vta-keyspaces`'
+    // `raised` layout), so `raised:<did>\0` is not a scan prefix the store
+    // accepts, and re-segmenting it would move every stored marker: the
+    // family is scanned and its logical keys filtered here.
+    let own: Vec<Vec<u8>> = dids
+        .iter()
+        .map(|did| format!("{RAISE_MARKER_PREFIX}{did}\0").into_bytes())
+        .collect();
+    for (key, raw) in plans_ks.prefix_iter_raw(RAISE_MARKER_PREFIX).await? {
+        if !own.iter().any(|p| key.starts_with(p)) {
+            continue;
+        }
+        match serde_json::from_slice::<RaiseMarker>(&raw) {
+            Ok(m) if m.preview_id == preview_id => return Ok(true),
+            Ok(_) => {}
+            Err(_) => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+/// A recorded admission ([`require_raise_key_use`]).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RaiseMarker {
+    /// The level-1 head the raise was signed against.
+    pub base_version_id: String,
+    /// The preview the raise belongs to.
+    pub preview_id: String,
+    /// Unix seconds.
+    pub at: i64,
+}
+
+/// Admit `public_key` — a key held by a webvh handle, bound to no role — to
+/// sign the one entry raising `head.did` from key assurance level 1 to level 2
+/// (`vta/dids/upgrade`, CONVENTIONS §3.5; [`KeyUse::RaiseEntry`]).
+///
+/// A level-1 identity's update authority is its single key's: no role holds
+/// it, so [`require_bound_key_use`] — deny by default — refuses it everywhere,
+/// and the raise is the one entry it may still sign. This is the narrow door
+/// for that entry, never a bypass of the role gate:
+///
+/// 1. the key is bound to no role of any identity — a bound key is held to
+///    its role by [`require_key_use`], whose rule refuses
+///    [`KeyUse::RaiseEntry`] to every role;
+/// 2. the head declares level 1, so once the raise is committed no head this
+///    key can sign against passes again, and level 2 is the most it raises to
+///    (level 3 is refused by the operation before anything is minted);
+/// 3. the key is the head's own update authority: under pre-rotation its hash
+///    is in the head's `nextKeyHashes`, otherwise it is among the update keys
+///    in force;
+/// 4. it has not been admitted before — the [`raise_marker`], which this
+///    function writes, compare-and-set, before it returns. A key is admitted
+///    once whatever becomes of the signature.
+///
+/// Every refusal is audited as [`KEY_ROLE_USE_REFUSED_ACTION`] and logged with
+/// `security_alert = true`; the admission is audited as [`KEY_RAISE_USE_ACTION`]
+/// and logged with `security_alert = true` too, because it is the one use of an
+/// unbound key a key-role door makes. Called by the signing chokepoint
+/// (`operations::keys::sign_raise_entry`) and by nothing else.
+#[allow(clippy::too_many_arguments)]
+pub async fn require_raise_key_use(
+    keys_ks: &KeyspaceHandle,
+    plans_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    head: RaiseHead<'_>,
+    public_key: &str,
+    preview_id: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    use vta_key_roles::key_use::KeyUse;
+    let did = head.did;
+    let requested = KeyUse::RaiseEntry { did };
+    let refuse = |reason: String| async move {
+        error!(
+            audit = true,
+            security_alert = true,
+            actor,
+            did,
+            public_key,
+            channel,
+            reason = %reason,
+            "a key was refused the raise of a level-1 identity",
+        );
+        audit::record_with_detail_best_effort(
+            audit_sink,
+            KEY_ROLE_USE_REFUSED_ACTION,
+            actor,
+            Some(did),
+            "denied",
+            Some(channel),
+            None,
+            Some(&format!("raiseEntry publicKey={public_key}: {reason}")),
+        )
+        .await;
+        AppError::Forbidden(format!("{KEY_ROLE_REFUSAL_PREFIX}{reason}"))
+    };
+
+    // 1. Bound to no role: a bound key answers to its role, which never
+    //    serves a raise.
+    if let Some((binding, _)) =
+        crate::operations::dids::role_keys::binding_for_public_key(keys_ks, public_key).await?
+    {
+        let reason = match vta_key_roles::key_use::check_use(&binding, requested) {
+            Err(r) => r.to_string(),
+            Ok(()) => format!(
+                "the key serves the `{}` role of {}; a raise is signed by the level-1 key no \
+                 role holds",
+                binding.role, binding.did
+            ),
+        };
+        return Err(refuse(reason).await);
+    }
+    // 2. A level-1 head.
+    match vta_sdk::key_assurance::read_declaration(head.document) {
+        Ok(d) if d.level == vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey => {}
+        Ok(d) => {
+            return Err(refuse(format!(
+                "{did} declares key assurance level {} at {}; only a level-1 head is raised by \
+                 its single key",
+                d.level.number(),
+                head.version_id
+            ))
+            .await);
+        }
+        Err(e) => {
+            return Err(refuse(format!(
+                "{did}'s key assurance declaration at {} cannot be read: {e}",
+                head.version_id
+            ))
+            .await);
+        }
+    }
+    // 3. The head's own update authority.
+    let authority = if head.next_key_hashes.is_empty() {
+        head.active_update_keys.iter().any(|k| k == public_key)
+    } else {
+        let hash = affinidi_tdk::secrets_resolver::secrets::Secret::base58_hash_string(public_key)
+            .map_err(|e| AppError::Internal(format!("hash an update key: {e}")))?;
+        head.next_key_hashes.contains(&hash)
+    };
+    if !authority {
+        return Err(refuse(format!(
+            "the key is not the update authority {did}'s head {} names",
+            head.version_id
+        ))
+        .await);
+    }
+    // 4. Once.
+    let marker = RaiseMarker {
+        base_version_id: head.version_id.to_string(),
+        preview_id: preview_id.to_string(),
+        at: crate::clock::now_secs(),
+    };
+    if !plans_ks
+        .insert_if_absent(raise_marker(did, public_key), &marker)
+        .await?
+    {
+        return Err(refuse(format!(
+            "the key has already been admitted to raise {did}; it is admitted once. If that \
+             raise never signed (the process stopped before its entry was held), discard its \
+             plan (`vta key-roles plans discard <previewId>`), rotate {did}'s level-1 update \
+             key with vta/webvh/dids/rotate-keys, then preview the upgrade again"
+        ))
+        .await);
+    }
+    tracing::warn!(
+        audit = true,
+        security_alert = true,
+        actor,
+        did,
+        public_key,
+        base = head.version_id,
+        preview_id,
+        channel,
+        "a level-1 update key was admitted, once, to sign the entry raising its identity to \
+         level 2",
+    );
+    audit::record_with_detail_or_withhold(
+        audit_sink,
+        KEY_RAISE_USE_ACTION,
+        actor,
+        Some(did),
+        "success",
+        Some(channel),
+        None,
+        Some(&format!(
+            "raiseEntry publicKey={public_key} base={} previewId={preview_id}",
+            head.version_id
+        )),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Audit and alert a refused use of a bound key, and build the refusal.
+/// Whether `key_id` is still in force: a key that has been retired or revoked
+/// is used for nothing, at any door (VTI-KEY-122, VTI-KEY-125).
+///
+/// Refused, audited [`KEY_ROLE_USE_REFUSED_ACTION`] with `security_alert`:
+///
+/// - a key whose record is not `active` — retired by a rotation, by
+///   `keys/retire`, by an upgrade's `previousKeys: retire | revoke`, or
+///   revoked outright;
+/// - a key a planned rotation holds out of use at `now`: a `staged` successor
+///   before its switch, a `retiring` predecessor from it, and a `retired` one
+///   from its `overlapUntil` — whether or not the entry retiring it has been
+///   published yet;
+/// - a key whose schedule cannot be read (VTI-KEY-074).
+///
+/// A key with no record is not this check's to refuse: the door that would
+/// load it fails on the missing record. Called by [`require_key_use`], by the
+/// derivation every derived key goes through ([`derive_record_key`] and its
+/// siblings) and by the internal-authority loaders, so a door cannot reach key
+/// material of a key out of force by skipping the role gate.
+pub async fn require_key_in_force(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    require_key_in_force_as(keys_ks, audit_sink, actor, key_id, channel, InForce::Strict).await
+}
+
+/// [`require_key_in_force`] under `in_force` (see [`InForce`]).
+pub(crate) async fn require_key_in_force_as(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    channel: &str,
+    in_force: InForce,
+) -> Result<(), AppError> {
+    let reason = match key_out_of_force_as(keys_ks, key_id, in_force).await {
+        Some(reason) => reason,
+        None => match own_refused_material(keys_ks, key_id).await {
+            None => return Ok(()),
+            Some(reason) => reason,
+        },
+    };
+    error!(
+        audit = true,
+        security_alert = true,
+        actor,
+        key_id,
+        channel,
+        reason = %reason,
+        "a key out of force was refused a use",
+    );
+    audit::record_with_detail_best_effort(
+        audit_sink,
+        KEY_ROLE_USE_REFUSED_ACTION,
+        actor,
+        Some(key_id),
+        "denied",
+        Some(channel),
+        None,
+        Some(&reason),
+    )
+    .await;
+    Err(AppError::Forbidden(format!(
+        "{KEY_ROLE_REFUSAL_PREFIX}{reason}"
+    )))
+}
+
+/// Why `key_id`'s material is refused, when it is the material of this VTA's
+/// own keys that its host refused, or a boot presumes refused, while a
+/// rotation of its DID is pending (`own_identity::own_material_refused`;
+/// #3284 sixth review, S8). By material, not by id: the record at the method
+/// id is the held key until the completion promotes its successor there, and
+/// the successor must load for the completion to install it. Every load from
+/// the key store passes here — the issuer and VC-issuance signers, the
+/// sealed-transfer producer key — so a retired own key signs nothing from it,
+/// and neither does material a failed switch withdrew, until a switch
+/// installs it again (`own_identity::admitting_withdrawn` scopes that one
+/// load; #3342 re-review, L-J).
+///
+/// After a boot that could not read its staged rotations, which material is
+/// held is not known, so the records the boot names are refused until the
+/// first completion attempt reads them
+/// (`own_identity::presume_all_own_keys_refused`): by the key id alone,
+/// before any read; then any record of the same material under another id
+/// (imported, or minted at an explicit path); and any record that cannot be
+/// read, or whose material cannot be compared, while they stand.
+async fn own_refused_material(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
+    use crate::operations::own_identity as own;
+    if !own::any_own_store_refusal() {
+        return None;
+    }
+    let did = key_id.split('#').next().unwrap_or_default();
+    let refused = || Some(own::own_key_refused_message(did));
+    if own::own_record_named_refused(key_id) {
+        return refused();
+    }
+    let by_name = own::any_own_records_refused();
+    let record: KeyRecord = match keys_ks.get(crate::keys::store_key(key_id)).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return None,
+        Err(_) if by_name => return refused(),
+        Err(_) => return None,
+    };
+    if own::own_material_refused(&record.public_key) {
+        return refused();
+    }
+    if by_name {
+        match material_of_a_record_named_refused(keys_ks, &record.public_key).await {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return refused(),
+        }
+    }
+    None
+}
+
+/// Whether `public_key` is the material of a key record refused by name
+/// (`own_identity::own_record_named_refused`). Asked only while a refusal by
+/// name stands — the moments after a boot that could not read its staged
+/// rotations — and answered from one scan per refusal state
+/// (`own_identity::named_material_cached`; #3292 re-review, N-L1). The scan
+/// decodes only the records named refused, chosen by the row's key: a record
+/// of another DID that cannot be decoded refuses nothing, and one named
+/// refused that cannot be decoded fails the scan, which refuses.
+async fn material_of_a_record_named_refused(
+    keys_ks: &KeyspaceHandle,
+    public_key: &str,
+) -> Result<bool, AppError> {
+    use crate::operations::own_identity as own;
+    // Keyed by the names' generation, the keyspace and its write ticket: a
+    // write to any key record (a new copy of refused material) or a change
+    // of the names discards it; with a write in flight nothing is cached.
+    // The keyspace too, as the cache is process-wide and a ticket counts
+    // one keyspace's writes (#3292 review, L-b).
+    let scope = keys_ks.cache_scope();
+    let ticket = keys_ks.cache_ticket();
+    if let Some(ticket) = ticket
+        && let Some(material) = own::named_material_cached((scope, ticket))
+    {
+        return Ok(material.contains(public_key));
+    }
+    let generation = own::names_generation();
+    let mut material = std::collections::BTreeSet::new();
+    for (key, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Some(key_id) = std::str::from_utf8(&key)
+            .ok()
+            .and_then(|k| k.strip_prefix("key:"))
+        else {
+            return Err(AppError::Internal("a key record's key is not text".into()));
+        };
+        if !own::own_record_named_refused(key_id) {
+            continue;
+        }
+        let record: KeyRecord = serde_json::from_slice(&value)
+            .map_err(|e| AppError::Internal(format!("unreadable key record {key_id}: {e}")))?;
+        material.insert(record.public_key);
+    }
+    let found = material.contains(public_key);
+    if let Some(ticket) = ticket
+        && keys_ks.ticket_is_current(ticket)
+    {
+        own::cache_named_material(generation, (scope, ticket), material);
+    }
+    Ok(found)
+}
+
+/// Whether two derivation paths derive the same key: compared parsed, never
+/// as strings, since the parser reads `05'` and `+5'` as `5'` (#3252
+/// review). Two strings that do not both parse are the same only if equal.
+pub(crate) fn same_derivation_path(a: &str, b: &str) -> bool {
+    match (custody::parse_path(a), custody::parse_path(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// Test-only seams to hold a key-record write at the point between its read
+/// and its conditional write, or to fail a step, so a test can land a
+/// concurrent change exactly there (#3268 review). Keyed by point and key (or
+/// DID), so tests running in parallel never meet each other's.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, LazyLock, Mutex};
+    use tokio::sync::Notify;
+
+    /// A held write: `reached` fires when the code arrives, and it waits for
+    /// `go`.
+    #[derive(Default)]
+    pub(crate) struct Pause {
+        pub(crate) reached: Notify,
+        pub(crate) go: Notify,
+    }
+
+    static PAUSES: LazyLock<Mutex<HashMap<String, Arc<Pause>>>> = LazyLock::new(Default::default);
+    static FAILS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+    /// Hold the next arrival at `point` for `key`.
+    pub(crate) fn arm(point: &str, key: &str) -> Arc<Pause> {
+        let pause = Arc::new(Pause::default());
+        PAUSES
+            .lock()
+            .unwrap()
+            .insert(format!("{point}|{key}"), pause.clone());
+        pause
+    }
+
+    /// Fail the next arrival at `point` for `key`.
+    pub(crate) fn fail(point: &str, key: &str) {
+        FAILS.lock().unwrap().insert(format!("{point}|{key}"));
+    }
+
+    pub(crate) async fn pause(point: &str, key: &str) {
+        let armed = PAUSES.lock().unwrap().remove(&format!("{point}|{key}"));
+        if let Some(pause) = armed {
+            pause.reached.notify_one();
+            pause.go.notified().await;
+        }
+    }
+
+    pub(crate) fn should_fail(point: &str, key: &str) -> bool {
+        FAILS.lock().unwrap().remove(&format!("{point}|{key}"))
+    }
+}
+
+/// The stored bytes of `record`, a key record just read, for a write
+/// conditional on it staying exactly as read. A record that changed (or was
+/// moved or deleted) between the two reads is a `Conflict` to retry, never a
+/// write over the change.
+///
+/// Every write of a key record that was read first goes through this and
+/// [`rewrite_record_as_read`] (or a batch with the same `require_unchanged`):
+/// a blind write of a record read before a retirement landed would put it back
+/// `active`, and one written under the key's old id after a rename would leave
+/// a second record of it — and a retired key is used for nothing
+/// (VTI-KEY-125; #3268 review).
+pub(crate) async fn record_as_read(
+    keys_ks: &KeyspaceHandle,
+    record: &KeyRecord,
+) -> Result<Vec<u8>, AppError> {
+    let changed = || {
+        AppError::Conflict(format!(
+            "key {} changed while this request read it; try again",
+            record.key_id
+        ))
+    };
+    let raw = keys_ks
+        .get_raw(crate::keys::store_key(&record.key_id))
+        .await?
+        .ok_or_else(changed)?;
+    let stored: KeyRecord = serde_json::from_slice(&raw).map_err(|_| changed())?;
+    if serde_json::to_value(&stored).ok() != serde_json::to_value(record).ok() {
+        return Err(changed());
+    }
+    Ok(raw.to_vec())
+}
+
+/// Write `record` back under its own id, only while that row still holds
+/// `as_read` (from [`record_as_read`]); a `Conflict` to retry otherwise, with
+/// nothing written.
+pub(crate) async fn rewrite_record_as_read(
+    keys_ks: &KeyspaceHandle,
+    as_read: Vec<u8>,
+    record: &KeyRecord,
+) -> Result<(), AppError> {
+    let store_key = crate::keys::store_key(&record.key_id);
+    let mut batch = vti_common::store::Batch::new();
+    batch.require_unchanged(store_key.clone(), as_read);
+    batch.insert(store_key, record)?;
+    if keys_ks.apply_batch(batch).await?.is_applied() {
+        Ok(())
+    } else {
+        Err(AppError::Conflict(format!(
+            "key {} changed while it was being updated; try again",
+            record.key_id
+        )))
+    }
+}
+
+/// The `keys` keyspace prefix of a retired derivation path's tombstone:
+/// `retired_path:<canonical path>` → `{"keyId": …}`, the key whose record was
+/// deleted. Left where a record of a derived key is deleted with its
+/// identity or context, so [`refuse_retired_path`] still refuses the path
+/// once no record names it (#3252 review). In `keys`, so it is backed up.
+pub const RETIRED_PATH_PREFIX: &str = "retired_path:";
+
+fn retired_path_key(path: &str) -> String {
+    let canonical = custody::parse_path(path)
+        .map(|p| p.to_string())
+        .unwrap_or_else(|_| path.to_string());
+    format!("{RETIRED_PATH_PREFIX}{canonical}")
+}
+
+/// The `keys` keyspace prefix of a deleted non-derived key's tombstone:
+/// `retired_material:<hex of the key's multicodec material>` →
+/// `{"keyId", "publicKey", "keyType"}`. An imported or internal key is no
+/// function of a path, so it cannot be refused by [`RETIRED_PATH_PREFIX`];
+/// keyed by material instead, so a later deletion of another record under the
+/// same id never overwrites it, and read by [`refuse_retired_material`]: the
+/// material of an imported or internal key deleted with its identity or
+/// context is never imported again (VTI-KEY-125). In `keys`, so it is backed
+/// up.
+pub const RETIRED_MATERIAL_PREFIX: &str = "retired_material:";
+
+/// Delete the record of `key_id`, leaving a tombstone in the same write: of
+/// its derivation path (with its public key, for [`refuse_retired_material`])
+/// when it is a derived key, and of its material ([`RETIRED_MATERIAL_PREFIX`])
+/// when it is any other key. A key is a function of the seed and its path, so
+/// a deleted identity's or context's key must not be derivable again at an
+/// explicit path, and no deleted key's material may be imported again
+/// (VTI-KEY-125). Compare-and-set on the record as read, so the tombstone
+/// always names the key actually deleted, never a stale one a concurrent
+/// rewrite under the same id replaced (#3253 review). A `Conflict` means
+/// nothing was written: the record is as it was.
+pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result<(), AppError> {
+    let store_key = crate::keys::store_key(key_id);
+    for _ in 0..3 {
+        let raw = keys_ks.get_raw(store_key.clone()).await?;
+        let mut batch = vti_common::store::Batch::new();
+        match &raw {
+            Some(raw) => {
+                batch.require_unchanged(store_key.clone(), raw.to_vec());
+            }
+            None => {
+                batch.require_absent(store_key.clone());
+            }
+        }
+        let parsed = raw
+            .as_ref()
+            .map(|raw| serde_json::from_slice::<KeyRecord>(raw));
+        if let (Some(Err(e)), Some(raw)) = (&parsed, &raw) {
+            // Not a whole record, but its public key may still be read: if so,
+            // its material is tombstoned (#3268 review). Otherwise there is
+            // nothing to tombstone it by; the record is unusable as it stands
+            // (no door reads it), so it is still deleted, loudly.
+            let loose = serde_json::from_slice::<serde_json::Value>(raw).ok();
+            let public_key = loose
+                .as_ref()
+                .and_then(|v| v["public_key"].as_str().or(v["publicKey"].as_str()))
+                .map(str::to_string);
+            let key_type = loose.as_ref().and_then(|v| {
+                serde_json::from_value::<vta_sdk::keys::KeyType>(
+                    v.get("key_type").or(v.get("keyType")).cloned()?,
+                )
+                .ok()
+            });
+            let material = public_key
+                .as_deref()
+                .and_then(|pk| materials_of(pk, key_type.as_ref()).into_iter().next());
+            match (material, public_key) {
+                (Some(material), Some(public_key)) => {
+                    batch.insert(
+                        format!("{RETIRED_MATERIAL_PREFIX}{}", hex::encode(&material)),
+                        &serde_json::json!({
+                            "keyId": key_id,
+                            "publicKey": public_key,
+                            "keyType": key_type,
+                        }),
+                    )?;
+                }
+                _ => error!(
+                    security_alert = true,
+                    key_id,
+                    error = %e,
+                    "a key record that cannot be read is deleted without a tombstone; if it \
+                     named key material, that material is not refused to a later import"
+                ),
+            }
+        }
+        if let Some(Ok(record)) = &parsed {
+            let tombstone = serde_json::json!({
+                "keyId": key_id,
+                "publicKey": record.public_key,
+                "keyType": record.key_type,
+            });
+            if record.origin == vta_sdk::keys::KeyOrigin::Derived
+                && custody::parse_path(&record.derivation_path).is_ok()
+            {
+                batch.insert(retired_path_key(&record.derivation_path), &tombstone)?;
+            } else if let Some(material) =
+                materials_of(&record.public_key, Some(&record.key_type)).first()
+            {
+                batch.insert(
+                    format!("{RETIRED_MATERIAL_PREFIX}{}", hex::encode(material)),
+                    &tombstone,
+                )?;
+            } else {
+                error!(
+                    security_alert = true,
+                    key_id,
+                    "a key record whose public key does not decode is deleted without a \
+                     tombstone; its material is not refused to a later import"
+                );
+            }
+        }
+        batch.remove(store_key.clone());
+        if keys_ks.apply_batch(batch).await?.is_applied() {
+            return Ok(());
+        }
+    }
+    Err(AppError::Conflict(format!(
+        "the record of key `{key_id}` kept changing while it was being deleted; try again"
+    )))
+}
+
+/// Refuse `path` for good without a key record to delete: the tombstone
+/// [`delete_key_record`] leaves, written for a derived key that only an index
+/// names — a `did:webvh` log's update and pre-rotation keys, held as handles
+/// rather than records. Written when the identifier is retired
+/// (`rooms/owner/retire/0.1` item 8, VTI-VTA-021: a key a seed derives is
+/// destroyed by refusing ever to derive it again, VTI-KEY-125). An existing
+/// tombstone is kept: the first names the key actually retired there. `key_type`
+/// is the key's type as its public key names it (`None`, recorded `null`, when
+/// it names none this VTA mints).
+pub async fn retire_derivation_path(
+    keys_ks: &KeyspaceHandle,
+    path: &str,
+    key_id: &str,
+    public_key: &str,
+    key_type: Option<&vta_sdk::keys::KeyType>,
+) -> Result<(), AppError> {
+    custody::parse_path(path)
+        .map_err(|e| AppError::Internal(format!("retire derivation path `{path}`: {e}")))?;
+    let key = retired_path_key(path);
+    if keys_ks.get_raw(key.clone()).await?.is_some() {
+        return Ok(());
+    }
+    keys_ks
+        .insert(
+            key,
+            &serde_json::json!({
+                "keyId": key_id,
+                "publicKey": public_key,
+                "keyType": key_type,
+            }),
+        )
+        .await
+}
+
+/// The key material a public key names (multicodec bytes), and, for an
+/// Ed25519 key, the X25519 key converted from it: a secret imported as either
+/// is the same secret.
+///
+/// A record written before #1743 may hold a raw, unprefixed 32-byte key: given
+/// its `key_type`, it is read as that type's multicodec material, so it
+/// compares equal to the same key spelled with its prefix (#3253 review).
+/// Without a type, a raw key is compared only as itself.
+pub(crate) fn materials_of(
+    public_key: &str,
+    key_type: Option<&vta_sdk::keys::KeyType>,
+) -> Vec<Vec<u8>> {
+    use vta_sdk::keys::KeyType;
+    let Some(mut m) = crate::operations::dids::role_keys::material(public_key) else {
+        return Vec::new();
+    };
+    if m.len() == 32 {
+        match key_type {
+            Some(KeyType::Ed25519) => m = [&[0xed, 0x01][..], &m[..]].concat(),
+            Some(KeyType::X25519) => m = [&[0xec, 0x01][..], &m[..]].concat(),
+            _ => {}
+        }
+    }
+    let mut out = vec![m.clone()];
+    if m.len() == 34
+        && m[..2] == [0xed, 0x01]
+        && let Ok(ed) = <[u8; 32]>::try_from(&m[2..])
+        && let Ok(x) = affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&ed)
+    {
+        out.push([&[0xec, 0x01][..], &x[..]].concat());
+    }
+    out
+}
+
+/// Whether two keys share material, each expanded by [`materials_of`]: an
+/// Ed25519 key and the X25519 key converted from it are one secret, whichever
+/// side is which.
+pub(crate) fn share_material(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    a.iter().any(|m| b.contains(m))
+}
+
+/// The deleted key a tombstone (either prefix) names, and its material,
+/// expanded. A tombstone written before `keyType` was recorded reads as
+/// untyped.
+fn tombstone_materials(value: &[u8]) -> Option<(String, Vec<Vec<u8>>)> {
+    use vta_sdk::keys::KeyType;
+    let t = serde_json::from_slice::<serde_json::Value>(value).ok()?;
+    let key_type = serde_json::from_value::<KeyType>(t["keyType"].clone()).ok();
+    let public_key = t["publicKey"].as_str()?;
+    let materials = match key_type {
+        Some(ref key_type) => materials_of(public_key, Some(key_type)),
+        // Written before tombstones recorded the type (#3268 review): a raw
+        // 32-byte key there is read as either type, so whichever it was, its
+        // prefixed forms are refused.
+        None => {
+            let mut all = materials_of(public_key, None);
+            for t in [KeyType::Ed25519, KeyType::X25519] {
+                for m in materials_of(public_key, Some(&t)) {
+                    if !all.contains(&m) {
+                        all.push(m);
+                    }
+                }
+            }
+            all
+        }
+    };
+    let key_id = t["keyId"].as_str().unwrap_or("(a deleted key)").to_string();
+    Some((key_id, materials))
+}
+
+/// The key whose retirement makes `public_key`'s material unusable, if any: a
+/// record of the material out of force (retired, revoked, retiring, or
+/// unreadable as to its force), or a deleted record's tombstone (either
+/// prefix). Both sides are expanded ([`materials_of`]): an Ed25519 key and the
+/// X25519 key converted from it are one secret, and a raw pre-#1743 key reads
+/// by its type. The lookup behind [`refuse_retired_material`], also used by
+/// the offline `did:key` import, which has no caller to audit (#3268 review).
+pub async fn retired_material_holder(
+    keys_ks: &KeyspaceHandle,
+    public_key: &str,
+    key_type: &vta_sdk::keys::KeyType,
+) -> Result<Option<String>, AppError> {
+    let targets = materials_of(public_key, Some(key_type));
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
+            continue;
+        };
+        if !share_material(
+            &materials_of(&record.public_key, Some(&record.key_type)),
+            &targets,
+        ) {
+            continue;
+        }
+        if key_out_of_force(keys_ks, &record.key_id).await.is_some() {
+            return Ok(Some(record.key_id));
+        }
+    }
+    for prefix in [RETIRED_PATH_PREFIX, RETIRED_MATERIAL_PREFIX] {
+        for (_, value) in keys_ks.prefix_iter_raw(prefix).await? {
+            if let Some((key_id, materials)) = tombstone_materials(&value)
+                && share_material(&materials, &targets)
+            {
+                return Ok(Some(key_id));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Refuse an import (`keys/import`) of key material a retired, revoked or
+/// retiring record holds, or a deleted record's tombstone names — or the
+/// X25519 key converted from such an Ed25519 key, or the Ed25519 key such an
+/// X25519 key is converted from (#3253 review). Material is compared as
+/// multicodec bytes, a pre-#1743 raw key read by its record's type. An admin who
+/// exported a key before it was retired holds its bytes; importing them would
+/// put the retired secret back in use under a new id (VTI-KEY-125). Audited
+/// as a custody refusal and logged with `security_alert`.
+pub async fn refuse_retired_material(
+    keys_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    public_key: &str,
+    key_type: &vta_sdk::keys::KeyType,
+    context_id: Option<&str>,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+) -> Result<(), AppError> {
+    let holder = retired_material_holder(keys_ks, public_key, key_type).await?;
+    let Some(key_id) = holder else {
+        return Ok(());
+    };
+    let reason = format!(
+        "the imported key is key `{key_id}`'s, which has been retired, revoked or deleted (or is \
+         being retired); a retired key is used for nothing"
+    );
+    error!(
+        audit = true,
+        security_alert = true,
+        actor = %auth.did,
+        key_id = %key_id,
+        context_id = context_id.unwrap_or("-"),
+        channel,
+        reason = %reason,
+        "key custody violation refused",
+    );
+    audit::record_with_detail_best_effort(
+        audit_sink,
+        CUSTODY_VIOLATION_ACTION,
+        &auth.did,
+        Some(&key_id),
+        "denied",
+        Some(channel),
+        context_id,
+        Some(&reason),
+    )
+    .await;
+    Err(AppError::Conflict(reason))
+}
+
+/// Refuse importing key material an active record bound to a key-role
+/// identity's role holds (VTI-KEY-071: a key serves one role of one identity,
+/// its material reused by no other record; #3279 review, M1). Audited as a
+/// custody refusal and logged with `security_alert`; the answer names no
+/// record, which may be another tenant's. A custodian record this build
+/// cannot read refuses (fail closed).
+pub async fn refuse_bound_material(
+    keys_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    public_key: &str,
+    key_type: &vta_sdk::keys::KeyType,
+    context_id: Option<&str>,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+) -> Result<(), AppError> {
+    let Some(holder) =
+        crate::operations::dids::role_keys::bound_record_of_material(keys_ks, public_key, key_type)
+            .await?
+    else {
+        return Ok(());
+    };
+    let reason = "the imported key is an active role key of a key-role identity held here; a \
+                  key serves one role of one identity, and its material is reused by no other \
+                  record (VTI-KEY-071)";
+    error!(
+        audit = true,
+        security_alert = true,
+        actor = %auth.did,
+        key_id = %holder.key_id,
+        holder_context = holder.context_id.as_deref().unwrap_or("-"),
+        context_id = context_id.unwrap_or("-"),
+        channel,
+        reason,
+        "key custody violation refused",
+    );
+    audit::record_with_detail_best_effort(
+        audit_sink,
+        CUSTODY_VIOLATION_ACTION,
+        &auth.did,
+        Some(&holder.key_id),
+        "denied",
+        Some(channel),
+        context_id,
+        Some(reason),
+    )
+    .await;
+    Err(AppError::Conflict(reason.into()))
+}
+
+/// Refuse an explicit derivation `path` that is not written in its canonical
+/// form (`m/26'/2'/1'/5'`, not `…/05'` or `…/+5'`): a record names its key's
+/// path one way, so no comparison of it can be led astray by a second
+/// spelling (#3252 review). `malformedRequest`, naming the canonical form.
+pub fn require_canonical_path(path: &str) -> Result<(), AppError> {
+    let parsed = custody::parse_path(path).map_err(|e| AppError::Validation(e.to_string()))?;
+    let canonical = parsed.to_string();
+    if canonical != path {
+        return Err(AppError::Validation(format!(
+            "derivationPath `{path}` is not in canonical form: write it as `{canonical}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a new record at an explicit derivation `path` a retired, revoked or
+/// retiring record holds (#3244 fourth review), or that a deleted record's
+/// tombstone holds ([`RETIRED_PATH_PREFIX`], #3252 review): a key is a
+/// function of the seed and the path, and an X25519 key is converted from the
+/// Ed25519 key at its path (`vta-keys` `derive_x25519`), so a new record there
+/// — of either type — would bring the retired secret back into use
+/// (VTI-KEY-125). Paths are compared parsed, so no second spelling of one
+/// gets past ([`same_derivation_path`]). Audited as a custody refusal and
+/// logged with `security_alert`.
+pub async fn refuse_retired_path(
+    keys_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    path: &str,
+    context_id: Option<&str>,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+) -> Result<(), AppError> {
+    let mut holder: Option<String> = None;
+    if let Some(raw) = keys_ks.get_raw(retired_path_key(path)).await? {
+        holder = Some(
+            serde_json::from_slice::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| v["keyId"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "(a deleted key)".to_string()),
+        );
+    }
+    if holder.is_none() {
+        for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+            let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
+                continue;
+            };
+            if !same_derivation_path(&record.derivation_path, path) {
+                continue;
+            }
+            if key_out_of_force(keys_ks, &record.key_id).await.is_some() {
+                holder = Some(record.key_id);
+                break;
+            }
+        }
+    }
+    let Some(key_id) = holder else {
+        return Ok(());
+    };
+    let reason = format!(
+        "derivation path `{path}` belongs to key `{key_id}`, which has been retired, revoked or \
+         deleted (or is being retired); no new key is made from it"
+    );
+    error!(
+        audit = true,
+        security_alert = true,
+        actor = %auth.did,
+        key_id = %key_id,
+        context_id = context_id.unwrap_or("-"),
+        channel,
+        reason = %reason,
+        "key custody violation refused",
+    );
+    audit::record_with_detail_best_effort(
+        audit_sink,
+        CUSTODY_VIOLATION_ACTION,
+        &auth.did,
+        Some(&key_id),
+        "denied",
+        Some(channel),
+        context_id,
+        Some(&reason),
+    )
+    .await;
+    Err(AppError::Conflict(format!(
+        "{reason}. Omit `derivationPath` and the VTA allocates a fresh one"
+    )))
+}
+
+/// Why `key_id` is out of force, if it is (see [`require_key_in_force`]).
+pub async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
+    key_out_of_force_as(keys_ks, key_id, InForce::Strict).await
+}
+
+/// [`key_out_of_force`] under `in_force` (see [`InForce`]).
+async fn key_out_of_force_as(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+    in_force: InForce,
+) -> Option<String> {
+    let stored = keys_ks
+        .get::<KeyRecord>(crate::keys::store_key(key_id))
+        .await;
+    // The one exception to "a retired or revoked key is refused for every
+    // use" (VTI-KEY-236): a `messaging` key in its decryption hold, for
+    // delivery to a holder of record the hold names and for nothing else. The
+    // hold is checked whole here, so no other rule below is skipped for any
+    // key outside it.
+    if in_force == InForce::DecryptionHoldToHolder {
+        return match stored {
+            Ok(Some(record))
+                if in_decryption_hold(keys_ks, &record, crate::clock::now_secs()).await =>
+            {
+                None
+            }
+            Ok(_) => Some(format!(
+                "key `{key_id}` is not a messaging key in its decryption hold, and is released to \
+                 no one as one"
+            )),
+            Err(_) => Some(format!(
+                "the record of key `{key_id}` cannot be read; the key is not used while it stands"
+            )),
+        };
+    }
+    match stored {
+        Ok(Some(record)) if record.status != vta_sdk::keys::KeyStatus::Active => {
+            return Some(format!(
+                "key `{key_id}` has been retired or revoked and is used for nothing"
+            ));
+        }
+        Ok(_) => {}
+        Err(_) => {
+            return Some(format!(
+                "the record of key `{key_id}` cannot be read; the key is not used while it stands"
+            ));
+        }
+    }
+    // The key belongs to a room being retired: out of force from the
+    // retirement's first write, for every use but the retirement's own
+    // (`room_retirement`, VTI-VTA-021).
+    if let Some(reason) = crate::operations::room_retirement::key_refusal(keys_ks, key_id).await {
+        return Some(reason);
+    }
+    // A signed entry removing the key is being published: out of force from
+    // before its publication, so no crash leaves it usable (R2.1).
+    match crate::operations::dids::role_keys::retirement_pending(keys_ks, key_id).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return Some(format!(
+                "key `{key_id}` is being retired by a change being published, and is used for \
+                 nothing"
+            ));
+        }
+        Err(_) => {
+            return Some(format!(
+                "whether key `{key_id}` is being retired cannot be read; the key is not used \
+                 while it stands"
+            ));
+        }
+    }
+    match crate::operations::dids::role_keys::schedule(keys_ks, key_id).await {
+        Ok(None) => None,
+        Ok(Some(schedule))
+            if in_force == InForce::StagedSuccessorToHolder
+                && schedule.state_at(crate::clock::now_secs())
+                    == vta_key_roles::rotate::ScheduledState::Staged =>
+        {
+            None
+        }
+        Ok(Some(schedule)) => vta_key_roles::rotate::check_schedule(
+            &schedule,
+            vta_key_roles::key_use::KeyUse::GeneralSigning,
+            crate::clock::now_secs(),
+        )
+        .err()
+        .map(|refusal| refusal.to_string()),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+async fn refuse_key_use(
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    binding: &vta_key_roles::role_keys::RoleBinding,
+    reason: &str,
+    channel: &str,
+) -> AppError {
+    error!(
+        audit = true,
+        security_alert = true,
+        actor,
+        key_id,
+        bound_did = %binding.did,
+        role = %binding.role,
+        channel,
+        reason = %reason,
+        "a key bound to a role was refused a use its role does not permit",
+    );
+    audit::record_with_detail_best_effort(
+        audit_sink,
+        KEY_ROLE_USE_REFUSED_ACTION,
+        actor,
+        Some(key_id),
+        "denied",
+        Some(channel),
+        None,
+        Some(reason),
+    )
+    .await;
+    AppError::Forbidden(format!("{KEY_ROLE_REFUSAL_PREFIX}{reason}"))
+}
+
+/// Whether `err` is [`require_key_use`]'s refusal, so a task that declares a
+/// code for a key that cannot sign in its current state can answer it with
+/// that code (`…:failedPrecondition`).
+pub fn is_key_role_refusal(err: &AppError) -> bool {
+    key_role_refusal_reason(err).is_some()
+}
+
+/// The reason of a [`require_key_use`] refusal, as a task's error message
+/// carries it; `None` for any other error.
+pub fn key_role_refusal_reason(err: &AppError) -> Option<&str> {
+    match err {
+        AppError::Forbidden(m) => m.strip_prefix(KEY_ROLE_REFUSAL_PREFIX),
+        _ => None,
+    }
+}
+
 async fn report(
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
@@ -585,7 +2521,6 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use chrono::Utc;
     use vta_sdk::keys::{KeyStatus, KeyType};
     use vta_sdk::protocols::audit_management::list::AuditLogEntry;
     use vti_common::acl::Role;
@@ -603,11 +2538,13 @@ mod tests {
         contexts_ks: KeyspaceHandle,
         audit_ks: KeyspaceHandle,
         audit: vta_audit::SharedAuditSink,
-        seed_store: Arc<dyn SeedStore>,
+        engine: KeyEngine,
     }
 
     fn record(key_id: &str, ctx: Option<&str>, path: &str) -> KeyRecord {
         KeyRecord {
+            owner: None,
+            owner_handle: None,
             key_id: key_id.into(),
             derivation_path: path.into(),
             key_type: KeyType::Ed25519,
@@ -618,8 +2555,9 @@ mod tests {
             exportable: None,
             seed_id: None,
             origin: KeyOrigin::Derived,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            purpose: None,
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
         }
     }
 
@@ -628,7 +2566,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
         for (id, base, index) in [("vta", "m/26'/2'/0'", 0), ("tenant-a", "m/26'/2'/1'", 1)] {
             store_context(
@@ -641,8 +2580,8 @@ mod tests {
                     parent: None,
                     base_path: base.into(),
                     index,
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
+                    created_at: crate::clock::now(),
+                    updated_at: crate::clock::now(),
                     context_policy: None,
                 },
             )
@@ -663,7 +2602,7 @@ mod tests {
             contexts_ks,
             audit: vta_audit::shared_keyspace_sink(audit_ks.clone()),
             audit_ks,
-            seed_store: Arc::new(crate::test_support::TestSeedStore(vec![7u8; 64])),
+            engine: KeyEngine::new(Arc::new(crate::test_support::TestSeedStore(vec![7u8; 64]))),
             _dir: dir,
         }
     }
@@ -754,7 +2693,7 @@ mod tests {
         let derive = async |auth: &AuthClaims, path: &str| {
             derive_delegated_identity(
                 &h.keys_ks,
-                &*h.seed_store,
+                &h.engine,
                 auth,
                 path,
                 "keys.derive-and-sign",
@@ -787,7 +2726,7 @@ mod tests {
             derive_record_key(
                 &h.contexts_ks,
                 &h.keys_ks,
-                &*h.seed_store,
+                &h.engine,
                 &h.audit,
                 "did:key:z6MkTenant",
                 r,
@@ -804,6 +2743,188 @@ mod tests {
         assert!(derive(&honest).await.is_ok());
     }
 
+    /// Rule 9 at release: a record planted in a parent carrying its child's
+    /// path is inside the parent's base, so rule 6 derives it — but it is the
+    /// child's key, and it is never exported under the parent. Neither by
+    /// `keys/export-secret` nor by `vta/contexts/secrets`, which releases
+    /// through the same door.
+    #[tokio::test]
+    async fn a_record_carrying_a_descendants_path_is_never_released() {
+        let h = harness().await;
+        store_context(&h.contexts_ks, &child_of_tenant_a())
+            .await
+            .unwrap();
+        let planted = record("copied", Some("tenant-a"), "m/26'/2'/1'/0'/2'");
+        h.keys_ks
+            .insert(crate::keys::store_key("copied"), &planted)
+            .await
+            .unwrap();
+        let honest = record("own", Some("tenant-a"), "m/26'/2'/1'/3'");
+        h.keys_ks
+            .insert(crate::keys::store_key("own"), &honest)
+            .await
+            .unwrap();
+
+        // Rule 6 alone passes it: the path is inside tenant-a's base.
+        assert!(
+            derive_record_key(
+                &h.contexts_ks,
+                &h.keys_ks,
+                &h.engine,
+                &h.audit,
+                "did:key:z6MkTenant",
+                &planted,
+                "t",
+            )
+            .await
+            .is_ok()
+        );
+
+        let acl_dir = tempfile::tempdir().unwrap();
+        let acl_ks = Store::open(&StoreConfig {
+            data_dir: acl_dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS)
+        .keyspace(crate::keyspaces::ACL)
+        .unwrap();
+        let auth = claims(&["tenant-a"]);
+        let export = async |key_id: &str| {
+            crate::operations::keys::get_key_secret(
+                &h.keys_ks,
+                &h.imported_ks,
+                &h.contexts_ks,
+                &acl_ks,
+                &h.engine,
+                &h.audit,
+                &auth,
+                key_id,
+                crate::operations::keys::ExportChannel::Local("t"),
+            )
+            .await
+        };
+        let err = export("copied").await.unwrap_err();
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+        assert_eq!(denied_rows(&h, CUSTODY_VIOLATION_ACTION).await.len(), 1);
+
+        assert!(export("own").await.is_ok(), "the context's own key exports");
+    }
+
+    fn child_of_tenant_a() -> ContextRecord {
+        ContextRecord {
+            id: "tenant-a/child".into(),
+            name: "child".into(),
+            did: None,
+            description: None,
+            parent: Some("tenant-a".into()),
+            base_path: "m/26'/2'/1'/0'".into(),
+            index: 0,
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
+            context_policy: None,
+        }
+    }
+
+    /// Rule 9 at reuse: a key of another context, of a child, or the VTA's own
+    /// is refused for a new record in tenant-a, and each refusal is audited.
+    #[tokio::test]
+    async fn a_key_of_another_context_is_not_recorded_again_elsewhere() {
+        let h = harness().await;
+        store_context(&h.contexts_ks, &child_of_tenant_a())
+            .await
+            .unwrap();
+        let contexts = list_custody_contexts(&h.contexts_ks, &h.audit, "did:key:z6MkT", "t")
+            .await
+            .unwrap();
+        let check = async |r: &KeyRecord| {
+            require_key_of_context(&contexts, r, "tenant-a", &h.audit, "did:key:z6MkT", "t").await
+        };
+        assert!(
+            check(&record("own", Some("tenant-a"), "m/26'/2'/1'/3'"))
+                .await
+                .is_ok()
+        );
+        for r in [
+            record("vta-ctx", Some("vta"), "m/26'/2'/0'/3'"),
+            record("child", Some("tenant-a/child"), "m/26'/2'/1'/0'/2'"),
+            record(VTA_KEY, None, "m/26'/0'/0'/0'"),
+        ] {
+            let err = check(&r).await.unwrap_err();
+            assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+        }
+        assert_eq!(denied_rows(&h, CUSTODY_VIOLATION_ACTION).await.len(), 3);
+    }
+
+    /// An unreadable context row: the owner test cannot know whether it was the
+    /// owner of a path, so the custody listing refuses, audited — and so does a
+    /// release that needs it.
+    #[tokio::test]
+    async fn an_unreadable_context_row_fails_custody_closed() {
+        let h = harness().await;
+        let own = record("own", Some("tenant-a"), "m/26'/2'/1'/3'");
+        h.keys_ks
+            .insert(crate::keys::store_key("own"), &own)
+            .await
+            .unwrap();
+        h.contexts_ks
+            .insert_raw("ctx:broken", b"not json".to_vec())
+            .await
+            .unwrap();
+        let err = list_custody_contexts(&h.contexts_ks, &h.audit, "did:key:z6MkT", "t")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Internal(_)), "{err:?}");
+        assert_eq!(denied_rows(&h, CUSTODY_VIOLATION_ACTION).await.len(), 1);
+
+        let acl_dir = tempfile::tempdir().unwrap();
+        let acl_ks = Store::open(&StoreConfig {
+            data_dir: acl_dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS)
+        .keyspace(crate::keyspaces::ACL)
+        .unwrap();
+        let released = crate::operations::keys::get_key_secret(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.contexts_ks,
+            &acl_ks,
+            &h.engine,
+            &h.audit,
+            &claims(&["tenant-a"]),
+            "own",
+            crate::operations::keys::ExportChannel::Local("t"),
+        )
+        .await;
+        let Err(err) = released else {
+            panic!("no release without the whole context set");
+        };
+        assert!(matches!(err, AppError::Internal(_)), "{err:?}");
+        let rows = denied_rows(&h, CUSTODY_VIOLATION_ACTION).await;
+        assert_eq!(rows.len(), 2, "the release's refusal is audited too");
+        let release_row = rows
+            .iter()
+            .find(|r| r.actor == "did:key:z6MkTenant")
+            .expect("the release's own refusal row");
+        assert_eq!(release_row.channel.as_deref(), Some("t"));
+        assert!(
+            release_row
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("could not be read")),
+            "{release_row:?}"
+        );
+        assert!(
+            h.audit_ks
+                .prefix_iter_raw("log:")
+                .await
+                .unwrap()
+                .iter()
+                .all(|(_, v)| !String::from_utf8_lossy(v).contains("key.secret_export")),
+            "nothing was released"
+        );
+    }
+
     /// The signing path reads a key's context once, through
     /// [`load_sign_context`], and the base path rule 6 checks comes from that
     /// read and from nowhere else. A [`CustodyContext`] read for one context
@@ -816,7 +2937,7 @@ mod tests {
             derive_record_key_in(
                 &h.contexts_ks,
                 &h.keys_ks,
-                &*h.seed_store,
+                &h.engine,
                 &h.audit,
                 "did:key:z6MkTenant",
                 r,
@@ -849,14 +2970,15 @@ mod tests {
     #[tokio::test]
     async fn a_vault_entry_cannot_sign_with_the_vtas_key() {
         let h = harness().await;
-        let Err(err) = crate::operations::vault::load_signing_secret_by_id(
+        let Err(err) = crate::operations::vault::load_entry_signer(
             &h.keys_ks,
             &h.imported_ks,
             &h.contexts_ks,
-            &*h.seed_store,
+            &h.engine,
             &h.audit,
             VTA_KEY,
             "tenant-a",
+            crate::operations::vault::EntrySigningPurpose::SignTrustTask,
         )
         .await
         else {

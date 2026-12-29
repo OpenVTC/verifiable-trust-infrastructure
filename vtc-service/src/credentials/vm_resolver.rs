@@ -159,6 +159,27 @@ impl PurposeVmResolver for DidVmResolver {
         // ML-DSA proof must resolve as ML-DSA to verify as one.
         self.keys.resolve_vm_for_purpose(vm, purpose).await
     }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<
+        Vec<affinidi_secrets_resolver::secrets::KeyType>,
+        affinidi_data_integrity::DataIntegrityError,
+    > {
+        self.keys.published_key_types(did, purpose).await
+    }
+
+    // Forwarded, or `verify_attest_reply` would judge a VTC's attest replies
+    // against a stale cached document (#3368 review S1).
+    async fn refresh_document(&self, did: &str) -> bool {
+        self.keys.refresh_document(did).await
+    }
+
+    fn can_refresh(&self) -> bool {
+        self.keys.can_refresh()
+    }
 }
 
 /// A credential proof's `verificationMethod` must sit under the credential's

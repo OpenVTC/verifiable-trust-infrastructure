@@ -13,7 +13,6 @@ use crate::acl::Role;
 use crate::operations::persona::{PersonaStores, Relationship, persona_key_for};
 use crate::operations::room_issuance::{SigningContext, VtaKeySigner};
 use crate::test_support::build_signing_test_app_state;
-use chrono::{TimeDelta, Utc};
 use dtg_credentials::{DTGCredential, IssuerScope};
 use trust_tasks_rs::TypeUri;
 use vta_sdk::provision_client::EphemeralSetupKey;
@@ -132,7 +131,7 @@ impl Witness {
             sender,
             &serde_json::to_vec(document).unwrap(),
             &TrustTaskVmResolver::did_key_only(),
-            Utc::now(),
+            affinidi_time::now(),
         )
         .await
         {
@@ -175,7 +174,7 @@ impl World {
             &state.internal_ks,
             &state.contexts_ks,
             &state.acl_ks,
-            &state.seed_store,
+            &state.key_engine,
             &state.audit_sink,
             CTX,
             "relationship-key",
@@ -191,7 +190,7 @@ impl World {
             &state.internal_ks,
             &state.contexts_ks,
             &state.acl_ks,
-            &state.seed_store,
+            &state.key_engine,
             &state.audit_sink,
             CTX,
             "member-key",
@@ -224,16 +223,7 @@ impl World {
     }
 
     fn signing(&self) -> SigningContext<'_> {
-        SigningContext {
-            keys_ks: &self.state.keys_ks,
-            imported_ks: &self.state.imported_ks,
-            internal_ks: &self.state.internal_ks,
-            contexts_ks: &self.state.contexts_ks,
-            acl_ks: &self.state.acl_ks,
-            seed_store: &self.state.seed_store,
-            audit: &self.state.audit_sink,
-            auth: &self.auth,
-        }
+        crate::operations::room_issuance::SigningContext::of(&self.state, &self.auth)
     }
 
     /// The relationship DID's relationship credential naming `subject`, signed through the
@@ -252,7 +242,7 @@ impl World {
             self.relationship.clone(),
             IssuerScope::Pairwise,
             subject.to_string(),
-            Utc::now() - TimeDelta::minutes(5),
+            crate::clock::now() - std::time::Duration::from_mins(5),
             None,
         )
         .with_id(urn());
@@ -275,7 +265,7 @@ impl World {
             self.community.did.clone(),
             dtg_credentials::IssuerScope::Public,
             member.to_string(),
-            Utc::now() - TimeDelta::days(1),
+            crate::clock::now() - crate::clock::days(1),
             None,
             false,
         )
@@ -304,7 +294,7 @@ impl World {
                 status: CredentialStatus::Valid,
                 valid_from: None,
                 valid_until: None,
-                received_at: Utc::now().to_rfc3339(),
+                received_at: vta_sdk::tt_time::now_rfc3339_offset(),
                 source: None,
                 tags: Default::default(),
                 body: serde_json::to_vec(&vc).unwrap(),
@@ -602,7 +592,7 @@ async fn a_vwc_from_another_session_is_refused() {
             as trust_tasks_rs::Payload>::TYPE_URI,
         "issuer": w.witness.did(),
         "recipient": w.relationship,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_offset(),
         "threadId": session,
         "payload": other_outcome["payload"].clone(),
     }))

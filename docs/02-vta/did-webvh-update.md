@@ -7,8 +7,8 @@
 Generic update + key-rotation operations for an existing webvh DID
 managed by a VTA. Two operations sit on top of `didwebvh_rs::update_did`:
 
-- **Update DID** — apply new state (optional new document, witnesses,
-  watchers, TTL, pre-rotation toggle).
+- **Update DID** — apply new state (optional new document, watchers, TTL,
+  pre-rotation toggle). Witnesses [aren't supported yet](#witnesses).
 - **Rotate keys** — convenience that mints fresh BIP-32 keys for every
   verificationMethod, rebuilds the document, and drives the update path.
   Auth keys + pre-rotation rotate as a consequence.
@@ -23,7 +23,7 @@ Both are exposed via three surfaces: REST, DIDComm, and `vta-sdk`'s
   authorization keys (`update_keys`) and pre-rotation commitments
   (`next_key_hashes`). Doc keys and auth keys are not independent — a
   doc update without rotating auth would leave the chain inconsistent.
-- **Metadata-only updates skip key rotation.** Witness / watcher / TTL
+- **Metadata-only updates skip key rotation.** Watcher / TTL
   changes (and toggling pre-rotation on/off) all leave VM keys
   untouched.
 - **The entry that turns pre-rotation on does not rotate `update_keys`,
@@ -47,6 +47,13 @@ TSP, DIDComm or HTTPS (`POST /trust-tasks`):
 - `https://trusttasks.org/spec/vta/webvh/dids/update/1.1` — 1.0 plus
   `scidAlsoKnownAs` (see *The did:scid alias* below). It extends 1.0, so the
   same handler serves both and an approval rule naming either holds both.
+- `https://trusttasks.org/spec/vta/webvh/dids/update/1.4` — 1.1 plus
+  `xwingKeyAgreement` (only to remove X-Wing methods),
+  `mlKem1024KeyAgreement` and `pqHybridDidcomm` (see *No X-Wing key* and
+  *The ML-KEM-1024 key-agreement key* below). It
+  extends 1.1, the same handler serves it, and an approval rule naming any of
+  1.0 – 1.4 holds it. 1.2 and 1.3 are not served: this VTA publishes no X-Wing
+  key (below), and a caller asks 1.4.
 - `https://trusttasks.org/spec/vta/webvh/dids/rotate-keys/1.0`
 - `https://trusttasks.org/spec/vta/webvh/dids/realign-keys/1.0` — the repair
   that renames a DID's key records onto the verification-method ids its
@@ -63,7 +70,6 @@ The earlier `POST /contexts/{ctx_id}/dids/{scid}/{update,rotate-keys}` and
   "did":                "did:webvh:Q...:host:slug",
   "document":           { "id": "did:webvh:...", "@context": [...], ... },
   "preRotationCount":   2,
-  "witnesses":          { "threshold": 1, "witnesses": [{ "id": "z6Mk..." }] },
   "watchers":           ["https://watcher.example.com"],
   "ttl":                3600,
   "label":              "rotate after audit",
@@ -72,6 +78,19 @@ The earlier `POST /contexts/{ctx_id}/dids/{scid}/{update,rotate-keys}` and
 ```
 
 Every member but `did` is optional.
+
+### Witnesses
+
+The payload also has a `witnesses` member, and **naming witnesses in it is
+refused** (`malformedRequest`, before anything is written). Once a log names
+witnesses, every later entry must carry their proofs, the entry that removes them
+included, and this VTA does not yet collect those proofs: a DID given witnesses
+could never be updated, rotated or deactivated here again. Leave the member out.
+`{}`, which names none, is accepted.
+
+A DID whose log already names witnesses, set by an earlier release, is refused
+the same way for every update, key rotation and deactivation, with a message that
+says so. Retrying does not help, and removing the witnesses is refused too.
 
 ### The did:scid alias (`update/1.1`)
 
@@ -111,6 +130,181 @@ CLI: `pnm did-mgmt dids scid-alias --did <did> --list|--remove [--yes]` (`--no-c
 `VtaClient::update_did_webvh_by_did` sends 1.1 only when
 `UpdateDidWebvhBody::scid_also_known_as` is set, and 1.0 otherwise.
 
+### No X-Wing key, and no sealing key (`update/1.4`)
+
+Earlier versions listed an X-Wing (sealed transfer version 2) key derived from
+the DID's X25519 key-agreement secret. A key derived from a classical secret
+gives no post-quantum protection — breaking the X25519 key yields it — so this
+VTA no longer offers one, and `update/1.2` and `1.3` are not served:
+
+- `xwingKeyAgreement: true` is refused `vta/webvh/dids/update:xwingKeyNotOffered`.
+- `false` removes every X-Wing method, its references and its `@context` term;
+  so does every rotation (`rotate-keys`, or a `document` update).
+- A supplied `document` listing an X-Wing method without `xwingKeyAgreement` is
+  refused `derivedXWingKey` when it is the key the DID's X25519 secret derives,
+  else `sealingKeyNotHeld`. A DID still carrying a derived key must remove it
+  (`xwingKeyAgreement: false`) before any other update publishes.
+- The response reports `xwingKeyAgreement` as the published entry has it
+  (always `false` from this VTA).
+
+No DID this VTA manages publishes a sealing key either. A party that wants a
+sealed-transfer version 3 answer (ML-KEM-1024, HKDF-SHA384, AES-256-GCM) names a
+fresh ML-KEM-1024 key in the request that asks for it —
+`external/credentials/issue/0.5`'s `sealingKey` — and the producer seals to that
+key alone.
+
+CLI: `pnm did-mgmt dids xwing-key --did <did> --remove [--yes]` (also
+`pnm webvh xwing-key-did`). `VtaClient::update_did_webvh_by_did` sends 1.4
+when any post-quantum member is set.
+
+### The ML-KEM-1024 key-agreement key and the hybrid DIDComm profile (`update/1.4`)
+
+A sender packs the hybrid post-quantum DIDComm envelope
+(`ECDH-ES/1PU+MLKEM1024+A256KW`) to a DID only when its document lists an
+ML-KEM-1024 key under `keyAgreement` **and** its `DIDCommMessaging` service
+accepts `didcomm/v2;env=pq-hybrid`. `update/1.4` adds both to a log that
+already exists — the same DID, in a new entry; no new DID is minted:
+
+```json
+{ "did": "did:webvh:Q...:host:slug", "mlKem1024KeyAgreement": true,
+  "pqHybridDidcomm": true, "expectedVersionId": "3-Qm..." }
+```
+
+- **The key is minted by the VTA and kept by it.** `true` with no ML-KEM-1024
+  method listed mints one from the seed under the DID's context (the
+  derivation a template's `mlkem1024` slot uses), at the end of the block of
+  paths the entry's update and pre-rotation keys take — so a plan peeks the
+  path the execution allocates. It is listed as `#mlkem1024-0` (or the first
+  unused `#mlkem1024-N`), `Multikey`, controller the DID, under
+  `keyAgreement` only, after every X25519 method.
+  Its record is kept under the method id with its derivation path; a document
+  already listing one the VTA holds is left as it is. The caller never sends a
+  key, and a supplied `document` (any version) with an ML-KEM-1024 method the
+  VTA does not hold is refused `mlKemKeyNotHeld` — a method the latest entry
+  already publishes unchanged is left alone, so a rotation or an older
+  document still goes through.
+- **Not in force before it is published.** The record is staged inert before
+  the entry is committed and promoted only once the host has the entry (or at
+  once, for a serverless DID); until then nothing exports or loads it. A crash
+  in between is finished by the next update of the DID or at boot.
+- `false` removes every ML-KEM-1024 method and its references and, when none
+  is left, the `didcomm/v2;env=pq-hybrid` entries in the same entry; each
+  removed key's record is retired to `{method id}@{versionId}` (revoked).
+- `pqHybridDidcomm: true` adds `didcomm/v2;env=pq-hybrid` beside
+  `didcomm/v2` on every `DIDCommMessaging` service (a bare endpoint becomes
+  `[{ "uri", "accept" }]`); it needs an ML-KEM-1024 key the
+  VTA holds (or mints in the same request) and a `DIDCommMessaging` service, else
+  `pqHybridKeyUnavailable`. `false` removes it.
+- `noChange`, the update-key rotation and the response follow the alias:
+  the response adds `mlKem1024KeyAgreement`, `mlKem1024VerificationMethod` and
+  `pqHybridDidcomm` as published.
+- `vta/webvh/dids/rotate-keys` rotates the ML-KEM-1024 key with every other
+  held key (same id, new key, the old record retired).
+
+**Opting in the VTA's own DID.** The profile on the own DID follows
+`did_webvh::pq_accept`'s rule: present exactly while `[crypto]
+pq_hybrid_didcomm` is on, an ML-KEM-1024 key is listed and the VTA holds it.
+Turn the setting on first (once the VTA's mediator is 0.64 or later), then:
+
+```sh
+pnm did-mgmt dids ml-kem-key --did <vta-did> --list --pq-hybrid
+```
+
+`--pq-hybrid` while the setting is off is refused naming it. Without
+`--pq-hybrid`, the rule decides on any entry that changes the document. The
+minted key is loaded into the VTA's live secrets when the entry is published
+(the same completion a rotation of the own DID goes through), without ending
+the session.
+
+**Opting in a mediator DID the VTA manages.** The mediator receives with keys
+it fetches from the VTA (`vta/contexts/secrets`), which exports the key once
+it is in force:
+
+```sh
+pnm did-mgmt dids ml-kem-key --did <mediator-did> --list --pq-hybrid
+```
+
+On a DID that is not the VTA's own the profile is added **only** on this
+explicit request: you vouch that whoever receives its DIDComm holds the key
+and accepts the envelope (a mediator before 0.64 refuses
+`ECDH-1PU+MLKEM1024` forwards), and the VTA records that as
+`did.webvh.pq_hybrid_vouched`, naming the service endpoints. The mediator
+picks the key up at its next secrets refresh (at most an hour) or restart;
+send hybrid traffic after that. Resolvers that cached the previous document
+keep packing classical DIDComm until their cache expires.
+
+CLI: `pnm did-mgmt dids ml-kem-key --did <did> [--list|--remove]
+[--pq-hybrid|--no-pq-hybrid] [--yes]` (also `pnm webvh ml-kem-key-did`). `--pq-hybrid` without
+`--remove` also lists the key, as `--list` does, so the profile always has one the VTA
+holds; a refusal prints the command that fixes it.
+`VtaClient::update_did_webvh_by_did` sends 1.4 when
+`UpdateDidWebvhBody::ml_kem_1024_key_agreement` or `pq_hybrid_didcomm` is set.
+
+### Raising a level-1 identity to level 2 (`vta/dids/upgrade/1.3`)
+
+A single-key (level-1) DID has no key roles, so `dids posture` cannot give it
+`hybrid` or `pq`: the VTA refuses with `vta/dids:postureUnsupported` and names
+the raise to run first. `vta/dids/upgrade/1.3` (CONVENTIONS §3.5) raises it in
+place, keeping its identifier: the VTA mints an `attestation`, an
+`operational` and an `x25519` `messaging` key, settles the single key as
+`previousKeys` says, moves the update authority to a level-2 key and declares
+`keyAssurance: 2`, in one log entry, which also rotates the update key. A level
+is never lowered.
+
+```sh
+pnm did-mgmt dids upgrade --did <did>          # level 2, previous keys kept
+pnm did-mgmt dids posture --did <did> hybrid   # then the posture
+```
+
+An identity that signs through the vault (an active entry of kind
+`did-self-issued` or `didcomm-peer` names it) is not moved to `pq`:
+`vault/sign-trust-task` attaches one classical proof, which every recipient
+refuses from a `pq` signer. The VTA answers `vta/dids:postureUnsupported` and
+names the entries. `hybrid` is allowed. An entry added after the identity became
+`pq` signs nothing: the request is refused with `policyDeny`.
+
+**A DID a service holds the keys of** (a mediator, a community node, a
+registry, the did-hosting service) is not raised to `hybrid` or `pq` by
+default: the document would list keys the service does not have, so messages
+encrypted to them fail and recipients that require the ML-DSA proof refuse what
+it signs. The VTA answers `vta/dids:heldElsewhere` and names the keys. To go
+ahead, confirm that the service's software loads and uses each of them, stop
+the service, run the command again with `--acknowledge-holder-break` (audited),
+re-deliver the keys at once (`vta contexts reprovision`) and start the service.
+The way back is `dids posture … classical --acknowledge-holder-break`, which
+retires the new keys for good. For the mediator the VTA itself connects
+through, the VTA refuses with `vta/dids:wouldStrandTransport` and no
+acknowledgement is accepted.
+
+`--previous-keys` is `keep` (default: the single key stays, bound as the
+`operational` key only, so what it signed keeps verifying), `retire` (removed
+from the document; what it signed stays valid) or `revoke` (it may have been
+exposed: kept with `revoked` set to `--compromised-since`, which it then
+requires, and everything it signed must be re-issued). Only level 2 is offered:
+level 3 needs a recovery commitment the command does not take. `--reason` goes
+to the audit trail; `--yes` skips the "Publish?" prompt.
+
+Like `dids posture`, the command asks for the preview first (`dryRun`), prints
+every change of the plan (`addKey`, `retireKey`, `rotateUpdateKey`,
+`declareAssuranceLevel`, …) and its warnings, then applies that plan by its
+`previewId`, resubmitting while the VTA holds it for approval and step-up (up
+to ten minutes). A refusal is printed with its code. SDK:
+`VtaClient::upgrade_did(&UpgradeRequest)`.
+
+**The step-up, answered in pnm.** The apply is held for a step-up bound to
+the plan (`auth/step-up/approve-request/0.6` in the next step's hint). When it
+asks this client's own DID and accepts `didSigned`, `dids upgrade` and `dids
+posture` answer it inline: pnm checks that `boundTo` is the binding of the plan
+it showed (`vta_key_roles::plan::step_up_binding`), prints the step-up's
+reason, asks `Approve this change as <did>? [y/N]`, sends
+`auth/step-up/approve-response/0.7` (`decision: approved`, signed by the
+client's key for `assertionMethod`) and resubmits the apply. `--yes` skips only
+"Publish?"; `--approve` answers the step-up without asking. When the identity
+has a passkey (`accepts: ["webauthn"]`), pnm says so and waits for the passkey
+approval. SDK: `VtaClient::approve_step_up(&hint)`, the hint from
+`NextStep::approve_request`. The VTA verifies a DID-signed approval against a
+`did:key` signer.
+
 ### Rotate-keys payload
 
 ```json
@@ -137,7 +331,8 @@ Both answer the same body:
 ```
 
 Refusals: `malformedRequest` for an invalid document (id mismatch, missing
-required fields), witness DID or watcher URL; `taskFailed` with
+required fields) or watcher URL, and for
+[witnesses](#witnesses); `taskFailed` with
 `details.reason` `not_found` for an unknown DID or one outside the caller's
 context (collapsed for cross-context privacy), and with `conflict` when
 `expectedVersionId` no longer matches, so retry against the new head.
@@ -172,8 +367,7 @@ let result = client.rotate_did_webvh_keys_by_did(
 `UpdateDidWebvhBody.witnesses` is opaque JSON in the SDK wire types so
 the SDK stays free of a `didwebvh-rs` dependency. The vta-service
 intake handler deserializes into `didwebvh_rs::witness::Witnesses` and
-validates each witness DID resolves (5s timeout per witness) before
-committing the new log entry.
+refuses any that names a witness ([Witnesses](#witnesses)).
 
 ## Key-label convention
 
@@ -263,13 +457,9 @@ the new convention; subsequent updates use the fast path.
   later, structurally valid append would silently replace an intervening edit.
   A caller deriving `document` from an earlier read should send that entry's
   `expectedVersionId`, which pins the version explicitly and takes the richer
-  precondition path. Updates that carry no document (key rotation, witnesses,
+  precondition path. Updates that carry no document (key rotation,
   watchers, ttl) compose onto whichever head they find and are never refused
   on this ground.
-- **Witness DIDs are resolved (not signature-verified).** The VTA
-  checks each witness DID resolves through the cache resolver within
-  5 seconds. Witness signature verification happens at log-entry
-  resolve time, not at update intake.
 - **Watchers** must be `https://` URLs in production builds (`http://`
   allowed under `cfg(debug_assertions)` for local dev), no fragment,
   no query string.

@@ -40,8 +40,13 @@ mod did_key;
 mod did_peer;
 #[cfg(feature = "setup")]
 mod did_webvh;
+#[cfg(feature = "webvh")]
+mod holders_cli;
 mod import_did;
+#[cfg(feature = "webvh")]
+mod key_roles_cli;
 mod keys_cli;
+mod proof_sets_cli;
 mod services_cli;
 #[cfg(feature = "setup")]
 mod setup_wizard;
@@ -60,11 +65,9 @@ use clap::{ArgGroup, Parser, Subcommand};
 use config::AppConfig;
 use ed25519_dalek::SigningKey;
 use keys::seed_store::create_seed_store;
-use keys::seeds::load_seed_bytes;
 use multibase::Base;
 use std::path::PathBuf;
 use std::sync::Arc;
-use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
 
 // There must be a valid mix of transports for the VTA Service
 // The following checks if a valid set of features is enabled at compile time and produces a
@@ -170,6 +173,31 @@ enum Commands {
     Approvals {
         #[command(subcommand)]
         command: ApprovalsCommands,
+    },
+    /// Key-role identities (offline break-glass): changes stalled while they
+    /// were being applied.
+    ///
+    /// A change whose entry its host never took holds the identity against
+    /// every other change. The running VTA republishes it; once its attempts
+    /// are spent, only an operator sets it aside, and only on recorded
+    /// evidence that the host still serves the version it was built on. Its
+    /// keys are quarantined, not destroyed, until the identity moves on.
+    /// Daemon must be stopped; not available in TEE.
+    #[cfg(feature = "webvh")]
+    KeyRoles {
+        #[command(subcommand)]
+        command: KeyRolesCommands,
+    },
+    /// Who outside this VTA holds a DID's keys, and who owns its key changes
+    /// (offline; not for TEE deployments).
+    ///
+    /// A key change waits for, or is refused because of, the holders recorded
+    /// here. The list shows what each last proved it loaded; the other two
+    /// correct the record, audited.
+    #[cfg(feature = "webvh")]
+    Holders {
+        #[command(subcommand)]
+        command: HoldersCommands,
     },
     /// Inspect and remove stored policy modules (offline break-glass).
     ///
@@ -401,6 +429,31 @@ enum Commands {
         #[command(subcommand)]
         command: TspRelationshipCommands,
     },
+    /// Which identities this VTA knows accept a proof set (a classical and an
+    /// ML-DSA proof on one document), offline.
+    ///
+    /// A `hybrid` service is sent sets once it signed one itself. After it is
+    /// moved back to a release from before proof sets, it refuses what this VTA
+    /// sends: `forget` it, and it is sent one proof until it signs a set again.
+    /// Daemon must be stopped; `forget` is refused when sealed.
+    ProofSets {
+        #[command(subcommand)]
+        command: ProofSetsCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProofSetsCommands {
+    /// List the identities known to accept proof sets, with when it was learned.
+    List,
+    /// Forget that an identity accepts proof sets (audited).
+    Forget {
+        /// The identity's DID (`vta proof-sets list`).
+        did: String,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 #[cfg(feature = "tsp")]
@@ -522,6 +575,10 @@ enum BootstrapCommands {
         /// Optional human-readable label echoed back in the request.
         #[arg(long)]
         label: Option<String>,
+        /// The sealed-transfer suite to ask for: v2 (X-Wing, the default),
+        /// v3 (ML-KEM-1024, for a producer that seals it) or v1.
+        #[arg(long, value_enum, default_value_t)]
+        suite: vta_cli_common::sealed_consumer::SuiteArg,
         /// Override the default seed cache directory
         /// (`~/.config/vta/bootstrap-secrets/`). Useful in CI or sealed
         /// images where `$HOME` isn't writable.
@@ -639,6 +696,10 @@ enum BootstrapCommands {
         /// Free-form human label echoed back in audit logs.
         #[arg(long)]
         label: Option<String>,
+        /// The sealed-transfer suite to ask for: v2 (X-Wing, the default),
+        /// v3 (ML-KEM-1024, for a producer that seals it) or v1.
+        #[arg(long, value_enum, default_value_t)]
+        suite: vta_cli_common::sealed_consumer::SuiteArg,
         /// Override the default seed cache directory
         /// (`~/.config/vta/bootstrap-secrets/`). Must match the
         /// `--seed-dir` passed to `vta bootstrap open` on the same host.
@@ -798,10 +859,24 @@ enum ContextCommands {
         /// Requires `--admin-did`.
         #[arg(long, requires = "admin_did")]
         admin_expires: Option<String>,
-        /// Mark the admin entry as a one-time hand-off (VTI-ACL-054), so the
-        /// admin DID can roll over once to a VTA-minted long-term admin.
-        /// Requires `--admin-expires`.
-        #[arg(long, requires = "admin_expires")]
+        /// Bootstrap claim deadline for the admin entry (`claimBy`,
+        /// VTI-CLT-014) — accepts `N[s|m|h|d|w]` (e.g. `1h`). The admin DID
+        /// must rotate the entry onto a key its client minted (`acl/swap-key`,
+        /// or provision-integration's VTA-minted admin) before then, or the
+        /// entry lapses; until then it writes no entry for anyone else
+        /// (VTI-ACL-053). `--admin-expires`, if given, is the entry's whole
+        /// life, which the rotation keeps. Requires `--admin-did`.
+        #[arg(long, requires = "admin_did")]
+        admin_claim_by: Option<String>,
+        /// Deprecated: the one-time hand-off is withdrawn (VTI-ACL-054 – 058).
+        /// Read as `--admin-claim-by <the --admin-expires value>` with no
+        /// expiry of its own, which leaves what the hand-off did.
+        #[arg(
+            long,
+            hide = true,
+            requires = "admin_expires",
+            conflicts_with = "admin_claim_by"
+        )]
         admin_handoff: bool,
     },
     /// Update an existing context.
@@ -832,37 +907,62 @@ enum ContextCommands {
         #[arg(long = "yes", short = 'y', alias = "force", short_alias = 'f')]
         yes: bool,
     },
-    /// Export an existing context — its admin credential + all DID
-    /// keys (signing + KA + any pre-rotation) + DID document + log —
-    /// as a sealed ContextProvision bundle for a new/backup admin to
-    /// import.
+    /// Hand an existing context to a new or backup admin — the context's
+    /// DID keys (signing + KA + any pre-rotation), DID document and log,
+    /// and an admin identity — as a sealed bundle.
     ///
     /// Reads the local keystore directly — no running VTA or network
     /// required. Mirrors `pnm contexts reprovision` but works in
     /// cold-start / air-gapped environments where PNM cannot reach the
     /// VTA.
     ///
-    /// The bundle always contains every key tied to the context's DID
-    /// document (operational keys are auto-included). `--admin-key`
-    /// separately names the existing Ed25519 seed that becomes the
-    /// **admin credential** — the `did:key` the mediator operator uses
-    /// to authenticate back to the VTA for ACL-gated operations.
-    /// When omitted, a fresh admin key is minted in the context and
-    /// the derived `did:key` is granted admin access automatically.
+    /// When the recipient's request declares it can take up an admin grant
+    /// (`pnm bootstrap request` does), their own request key becomes the
+    /// admin: its `did:key` gets a provisional admin entry for this context
+    /// with a claim deadline (`claimBy`: 24h, or `--admin-expires`), and the
+    /// bundle carries no admin private key (VTI-CLT-001/002). The recipient
+    /// takes it up with `pnm bootstrap open --out` once the VTA is running,
+    /// which rotates the entry onto a long-term key minted on their side
+    /// (`acl/swap-key`, VTI-CLT-025). A request without the declaration (an older pnm,
+    /// mediator setup, a trust registry) gets an admin key minted here and
+    /// sealed into the bundle, and the command says so. `--grant` requires
+    /// the grant; `--mint-admin-key` always mints; `--admin-key <id>` exports
+    /// an existing keystore key.
+    /// Earlier reprovisions' admin entries for this context can be revoked
+    /// once the bundle is out (`--revoke-previous`; asked on a terminal).
     Reprovision {
         /// Context ID to export.
         #[arg(long)]
         id: String,
-        /// Existing Ed25519 key whose seed backs the exported admin
-        /// credential. When omitted, a fresh admin key is minted in
-        /// the context. Kept as `--key` for backward compatibility.
-        #[arg(long = "admin-key", alias = "key")]
+        /// Require the no-key grant: refuse a request that does not declare
+        /// it can take one up, rather than minting a key for it.
+        #[arg(long, conflicts_with_all = ["admin_key", "mint_admin_key"])]
+        grant: bool,
+        /// Existing Ed25519 key whose seed backs an exported admin
+        /// credential, instead of the recipient's own key. Kept as `--key`
+        /// for backward compatibility.
+        #[arg(long = "admin-key", alias = "key", conflicts_with = "mint_admin_key")]
         admin_key: Option<String>,
-        /// Label applied to the freshly-minted admin key when
-        /// `--admin-key` is omitted. Defaults to
-        /// `"admin-reprovision"`.
+        /// Mint a fresh admin key outside the keystore and seal its secret
+        /// into the bundle, even for a recipient that could take up a grant.
+        #[arg(long)]
+        mint_admin_key: bool,
+        /// Added to the `admin-reprovision` label of the admin ACL entry
+        /// this creates (`admin-reprovision: <label>`).
         #[arg(long)]
         admin_label: Option<String>,
+        /// How long the recipient's provisional entry lasts unless they take
+        /// it up (default 24h). Only for the grant.
+        #[arg(long, conflicts_with_all = ["admin_key", "mint_admin_key"])]
+        admin_expires: Option<String>,
+        /// Revoke earlier reprovisions' admin entries for this context once
+        /// the bundle is out, without asking.
+        #[arg(long, conflicts_with = "keep_previous")]
+        revoke_previous: bool,
+        /// Keep earlier reprovisions' admin entries, without asking (the
+        /// default with no terminal).
+        #[arg(long)]
+        keep_previous: bool,
         /// Path to the consumer's BootstrapRequest JSON (v1). Mutually
         /// exclusive with `--recipient-did` / `--recipient-nonce`.
         #[arg(long, conflicts_with_all = ["recipient_did", "recipient_nonce"])]
@@ -969,8 +1069,10 @@ enum WebvhCommands {
         did: String,
         /// Delete only the local record of a DID whose hosting server is no
         /// longer registered, leaving its published log on that host.
-        /// Without it such a delete is refused. Refused for a DID whose
-        /// server is registered, or that is serverless.
+        /// Without it such a delete is refused. Also for a DID whose key
+        /// changes another party owns (`vta holders`): its published log is
+        /// that party's and is never deleted from here. Refused for any other
+        /// DID whose server is registered, or that is serverless.
         #[arg(long)]
         local_only: bool,
         /// Skip the confirmation prompt. Skips the *prompt* only — a DID
@@ -1216,8 +1318,10 @@ enum DidMgmtDidCommands {
         did: String,
         /// Delete only the local record of a DID whose hosting server is no
         /// longer registered, leaving its published log on that host.
-        /// Without it such a delete is refused. Refused for a DID whose
-        /// server is registered, or that is serverless.
+        /// Without it such a delete is refused. Also for a DID whose key
+        /// changes another party owns (`vta holders`): its published log is
+        /// that party's and is never deleted from here. Refused for any other
+        /// DID whose server is registered, or that is serverless.
         #[arg(long)]
         local_only: bool,
         /// Skip the confirmation prompt. Skips the *prompt* only — a DID
@@ -1335,6 +1439,120 @@ enum ConfigCommands {
     /// mediator) plus the config/data paths. No network calls; the data
     /// store is not opened, so this works while the VTA is running.
     Show,
+    /// Comment retired settings out of a configuration file, and name the
+    /// ones that need a person.
+    ///
+    /// The edit the VTA makes to its own `config.toml` at start, for a file it
+    /// cannot write: run it on the source a ConfigMap or template is built
+    /// from (`--config <path>`). Prints a diff; keeps the original as
+    /// `<file>.bak-<date>`. Exits 1 while a setting still needs a manual edit.
+    /// Works offline on any file; the store is not opened.
+    Migrate {
+        /// Print the diff and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[cfg(feature = "webvh")]
+#[derive(Subcommand)]
+enum HoldersCommands {
+    /// Every DID held outside this VTA, owned by another party, or imported
+    /// and not yet given an owner; or one DID.
+    List {
+        /// Only this DID, held or not.
+        did: Option<String>,
+    },
+    /// Forget who took a DID's keys: for a holder that is gone, or never kept
+    /// them. The next key change no longer allows for it, so a holder still
+    /// running is cut off by that change. Holders by ACL entry are not cleared
+    /// here: remove the entry's capability.
+    Clear {
+        did: String,
+        /// Only this credential (`vta holders list`), not everything recorded.
+        #[arg(long)]
+        credential: Option<String>,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Record who owns a DID's key changes. While another party does, this VTA
+    /// refuses to change the DID. Records the hand-over only: moving the
+    /// update key is done separately.
+    #[command(group(clap::ArgGroup::new("owner").required(true)))]
+    SetOwner {
+        did: String,
+        /// Another VTA, by its DID.
+        #[arg(long, group = "owner", value_name = "DID")]
+        vta: Option<String>,
+        /// A service that rotates its own keys, by its DID.
+        #[arg(long, group = "owner", value_name = "DID")]
+        service: Option<String>,
+        /// Take it back.
+        #[arg(long, group = "owner")]
+        this_vta: bool,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[cfg(feature = "webvh")]
+#[derive(Subcommand)]
+enum KeyRolesCommands {
+    /// The preview plans of key-role identities.
+    Plans {
+        #[command(subcommand)]
+        command: KeyRolePlansCommands,
+    },
+    /// Pending retirements: keys a change being published removes, refused
+    /// until its plan retires them.
+    Marks {
+        #[command(subcommand)]
+        command: KeyRoleMarksCommands,
+    },
+}
+
+#[cfg(feature = "webvh")]
+#[derive(Subcommand)]
+enum KeyRoleMarksCommands {
+    /// Every pending retirement, with whether its plan still exists.
+    List,
+    /// Lift the pending retirement of a key whose plan no longer exists — the
+    /// key is usable again (audited). Refused while the plan exists. Read the
+    /// identity's document first: a key it no longer lists should stay
+    /// refused (the running VTA retires its record).
+    Lift {
+        /// The key id (`vta key-roles marks list`).
+        key_id: String,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[cfg(feature = "webvh")]
+#[derive(Subcommand)]
+enum KeyRolePlansCommands {
+    /// Every change to an existing identity that is being applied, with what
+    /// was recorded of its host.
+    List,
+    /// Set aside one stalled change — refused unless the evidence shows its
+    /// entry was not taken (audited). Its keys are quarantined, not destroyed:
+    /// if its entry is served after all, the running VTA adopts it; once the
+    /// identity has moved past that version, the keys are destroyed.
+    Discard {
+        /// The change's `previewId` (`vta key-roles plans list`).
+        preview_id: String,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+        /// The identity is no longer held here: discard anyway and destroy
+        /// the keys at once (there is no identity to fork). Refused if the
+        /// identity is held.
+        #[arg(long)]
+        identity_missing: bool,
+    },
 }
 
 /// `vta approvals …` — the offline break-glass over the declarative rules.
@@ -1464,7 +1682,8 @@ enum AclCommands {
         /// Delegated step-up approver VID (`stepUp.approver`).
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Per-entry step-up override (`self` | `delegated`).
+        /// Entry step-up requirement (`stepUp.require`): `self`, or `none`.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts.
@@ -1523,8 +1742,9 @@ enum AclCommands {
         /// write, no wire auth.
         #[arg(long)]
         step_up_approver: Option<String>,
-        /// Set the per-entry step-up override (`self` | `delegated`;
-        /// `stepUp.require`). Empty string clears it; omit to keep unchanged.
+        /// Set the entry's step-up requirement (`stepUp.require`): `self`.
+        /// Empty string (or `none`) clears it; omit to keep unchanged.
+        /// `delegated` / `delegated-any` are refused.
         #[arg(long)]
         step_up_require: Option<String>,
         /// Grant approve-authority over ALL contexts.
@@ -1544,10 +1764,39 @@ enum AclCommands {
         #[arg(long, value_delimiter = ',')]
         capabilities: Option<Vec<String>>,
     },
-    /// Delete an ACL entry
+    /// Revoke an ACL entry: delete it and write a revocation record, which
+    /// bars the DID from being enrolled again in the scope the entry reached
+    /// (VTI-ACL-083, VTI-ACL-086) until the record is lifted.
     Delete {
         /// The DID to delete
         did: String,
+        /// Skip confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+        /// Suspend every entry and grant this entry wrote (VTI-ACL-075). An
+        /// entry with dependants is not deleted without it (VTI-ACL-076);
+        /// adopt them instead with `pnm acl delete --adopt` against the
+        /// running VTA, or re-establish them afterwards.
+        #[arg(long)]
+        suspend_dependants: bool,
+    },
+    /// List revocation records: DIDs that were revoked, and the scope each
+    /// is barred from (VTI-ACL-083).
+    Revoked,
+    /// Lift a revocation record, so that the DID may be granted authority in
+    /// the revoked scope again (VTI-ACL-087). Grants nothing itself: enrol the
+    /// DID afterwards with `vta acl create`. Audited before it is committed
+    /// (VTI-ACL-088, VTI-ACL-089).
+    ///
+    /// **Break-glass**, like the rest of this surface: whoever holds the
+    /// store holds every key it holds. Online, the same lift is an
+    /// administrator's own operation.
+    LiftRevocation {
+        /// The revoked DID
+        did: String,
+        /// Why the DID may come back. Recorded with the lift.
+        #[arg(long)]
+        reason: String,
         /// Skip confirmation prompt
         #[arg(short, long)]
         yes: bool,
@@ -1706,7 +1955,9 @@ fn install_claim_type_extensions() {
                 "{CLAIM_TYPE_EXTENSIONS_ENV} names a file that cannot be read — this deployment's own \
                  claim types are NOT in force"
             );
-            vta_persona::claim_types::note_extension_file_error(format!("{path}: {e}"));
+            vta_persona::claim_types::note_extension_file_error(format!(
+                "the file {CLAIM_TYPE_EXTENSIONS_ENV} names: {e}"
+            ));
             return;
         }
     };
@@ -1719,7 +1970,9 @@ fn install_claim_type_extensions() {
                 "claim-type extension file could not be read as a table — this deployment's own \
                  claim types are NOT in force"
             );
-            vta_persona::claim_types::note_extension_file_error(format!("{path}: {e}"));
+            vta_persona::claim_types::note_extension_file_error(format!(
+                "the file {CLAIM_TYPE_EXTENSIONS_ENV} names: {e}"
+            ));
             return;
         }
     };
@@ -1757,6 +2010,15 @@ async fn main() {
     // see `vta_sdk::crypto_init`. Without this, rustls 0.23 panics on
     // backend auto-detection when both backends are compiled in.
     vta_sdk::crypto_init::install_default_crypto_provider();
+
+    // Before any secret is loaded: no core dumps, and on Linux no same-user
+    // ptrace or /proc/<pid>/mem (VTI-OPR-010). Logged properly once tracing is
+    // up; a weakened result is also said on stderr now, for the CLI commands
+    // that never start tracing.
+    let hardening = vti_common::process_hardening::harden_process();
+    if let Some(warning) = hardening.weakened_summary() {
+        eprintln!("warning: {warning}");
+    }
 
     let cli = Cli::parse();
 
@@ -1872,6 +2134,9 @@ async fn main() {
         Some(Commands::Config { command }) => {
             let result = match command {
                 ConfigCommands::Show => run_config_show(cli.config),
+                ConfigCommands::Migrate { dry_run } => {
+                    vta_service::config_migrate::run_migrate(cli.config, dry_run)
+                }
             };
             if let Err(e) = result {
                 eprintln!("Error: {e}");
@@ -1891,6 +2156,75 @@ async fn main() {
                          deletes every rule and approver set. The old name still works."
                     );
                     approvals_cli::run_delete_all(cli.config).await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "webvh")]
+        Some(Commands::Holders { command }) => {
+            if !matches!(command, HoldersCommands::List { .. }) {
+                check_seal(&cli.config).await;
+            }
+            let result = match command {
+                HoldersCommands::List { did } => holders_cli::run_list(cli.config, did).await,
+                HoldersCommands::Clear {
+                    did,
+                    credential,
+                    reason,
+                } => holders_cli::run_clear(cli.config, did, credential, reason).await,
+                HoldersCommands::SetOwner {
+                    did,
+                    vta,
+                    service,
+                    this_vta: _,
+                    reason,
+                } => {
+                    use operations::dids::holder_record::Owner;
+                    // The argument group requires exactly one of the three.
+                    let owner = match (vta, service) {
+                        (Some(v), _) => Owner::Vta(v),
+                        (_, Some(s)) => Owner::Service(s),
+                        _ => Owner::ThisVta,
+                    };
+                    holders_cli::run_set_owner(cli.config, did, owner, reason).await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "webvh")]
+        Some(Commands::KeyRoles {
+            command: KeyRolesCommands::Plans { command },
+        }) => {
+            let result = match command {
+                KeyRolePlansCommands::List => key_roles_cli::run_list(cli.config).await,
+                KeyRolePlansCommands::Discard {
+                    preview_id,
+                    reason,
+                    identity_missing,
+                } => {
+                    key_roles_cli::run_discard(cli.config, preview_id, reason, identity_missing)
+                        .await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "webvh")]
+        Some(Commands::KeyRoles {
+            command: KeyRolesCommands::Marks { command },
+        }) => {
+            let result = match command {
+                KeyRoleMarksCommands::List => key_roles_cli::run_marks_list(cli.config).await,
+                KeyRoleMarksCommands::Lift { key_id, reason } => {
+                    key_roles_cli::run_marks_lift(cli.config, key_id, reason).await
                 }
             };
             if let Err(e) = result {
@@ -2136,6 +2470,7 @@ async fn main() {
                     admin_did,
                     admin_label,
                     admin_expires,
+                    admin_claim_by,
                     admin_handoff,
                 } => {
                     bootstrap_cli::run_context_create(
@@ -2147,6 +2482,7 @@ async fn main() {
                         admin_did,
                         admin_label,
                         admin_expires,
+                        admin_claim_by,
                         admin_handoff,
                     )
                     .await
@@ -2173,24 +2509,45 @@ async fn main() {
                 }
                 ContextCommands::Reprovision {
                     id,
+                    grant,
                     admin_key,
+                    mint_admin_key,
                     admin_label,
+                    admin_expires,
+                    revoke_previous,
+                    keep_previous,
                     recipient,
                     recipient_did,
                     recipient_nonce,
                     out,
                 } => {
-                    bootstrap_cli::run_context_reprovision(
-                        cli.config,
-                        id,
-                        admin_key,
-                        admin_label,
-                        recipient,
-                        recipient_did,
-                        recipient_nonce,
-                        out,
-                    )
-                    .await
+                    let prepared =
+                        vta_cli_common::commands::contexts::ReprovisionOptions::from_flags(
+                            grant,
+                            admin_key,
+                            mint_admin_key,
+                            admin_label,
+                            admin_expires.as_deref(),
+                            revoke_previous,
+                            keep_previous,
+                        )
+                        .and_then(|opts| {
+                            vta_cli_common::sealed_producer::resolve_recipient(
+                                recipient.as_deref(),
+                                recipient_did.as_deref(),
+                                recipient_nonce.as_deref(),
+                            )
+                            .map(|r| (opts, r))
+                        });
+                    match prepared {
+                        Ok((opts, recipient)) => {
+                            bootstrap_cli::run_context_reprovision(
+                                cli.config, id, opts, recipient, out,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
             };
             if let Err(e) = result {
@@ -2201,10 +2558,11 @@ async fn main() {
         Some(Commands::Acl { command }) => {
             // SEALED CHECK: update and delete modify ACL
             match &command {
-                AclCommands::List { .. } | AclCommands::Get { .. } => {}
+                AclCommands::List { .. } | AclCommands::Get { .. } | AclCommands::Revoked => {}
                 AclCommands::Create { .. }
                 | AclCommands::Update { .. }
-                | AclCommands::Delete { .. } => {
+                | AclCommands::Delete { .. }
+                | AclCommands::LiftRevocation { .. } => {
                     // Create modifies the ACL, so it is sealed like the other
                     // two writes rather than treated as a read.
                     check_seal(&cli.config).await;
@@ -2271,8 +2629,14 @@ async fn main() {
                     )
                     .await
                 }
-                AclCommands::Delete { did, yes } => {
-                    acl_cli::run_acl_delete(cli.config, did, yes).await
+                AclCommands::Delete {
+                    did,
+                    yes,
+                    suspend_dependants,
+                } => acl_cli::run_acl_delete(cli.config, did, yes, suspend_dependants).await,
+                AclCommands::Revoked => acl_cli::run_acl_revoked(cli.config).await,
+                AclCommands::LiftRevocation { did, reason, yes } => {
+                    acl_cli::run_acl_lift_revocation(cli.config, did, reason, yes).await
                 }
             };
             if let Err(e) = result {
@@ -2300,8 +2664,9 @@ async fn main() {
                 BootstrapCommands::Request {
                     out,
                     label,
+                    suite,
                     seed_dir,
-                } => bootstrap_cli::run_request(out, label, seed_dir).await,
+                } => bootstrap_cli::run_request(out, label, suite, seed_dir).await,
                 BootstrapCommands::Open {
                     bundle,
                     expect_digest,
@@ -2325,6 +2690,7 @@ async fn main() {
                     admin_template,
                     validity_hours,
                     label,
+                    suite,
                     seed_dir,
                     out,
                 } => {
@@ -2335,6 +2701,7 @@ async fn main() {
                         admin_template,
                         validity_hours,
                         label,
+                        suite,
                         seed_dir,
                         out,
                     )
@@ -2359,6 +2726,20 @@ async fn main() {
                         out,
                     )
                     .await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::ProofSets { command }) => {
+            let result = match command {
+                ProofSetsCommands::List => proof_sets_cli::run_list(cli.config).await,
+                ProofSetsCommands::Forget { did, reason } => {
+                    // SEALED CHECK: it changes what the VTA signs.
+                    check_seal(&cli.config).await;
+                    proof_sets_cli::run_forget(cli.config, did, reason).await
                 }
             };
             if let Err(e) = result {
@@ -2530,11 +2911,39 @@ async fn main() {
             };
 
             init_tracing(&config);
+            hardening.log("vta");
+
+            // A seed kept in the clear (the plaintext file, or inlined in
+            // config.toml) moves to a protected backend before anything opens
+            // the seed store: the store is always encrypted under a key derived
+            // from it (D7, VTI-OPR-011). Where no unattended protected backend
+            // exists the VTA stops here and names the ones to configure.
+            match vta_service::seed_move::move_cleartext_seed(&mut config).await {
+                Ok(Some(moved)) => tracing::warn!(
+                    "SECURITY: moved the master seed from {} to {}; config.toml now names \
+                     the new backend",
+                    moved.from,
+                    moved.to
+                ),
+                Ok(None) => vta_service::seed_move::remove_stale_plaintext_seed(&config).await,
+                Err(e) => {
+                    tracing::error!("{e}");
+                    std::process::exit(1);
+                }
+            }
+
+            // Retired settings `load` ignored (`vta_config::retired`) come out
+            // of the file now, commented with the date and the reason, so the
+            // next start does not warn again. A file the VTA cannot write
+            // (a ConfigMap) is warned about line by line, never fatal.
+            vta_service::config_migrate::comment_out_at_boot(&config);
 
             let store = store::Store::open_with(&config.store, &config.fjall)
-                .expect("failed to open store");
+                .expect("failed to open store")
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
             let seed_store: Arc<dyn keys::seed_store::SeedStore> =
                 Arc::from(create_seed_store(&config).expect("failed to create seed store"));
+            vta_service::config_migrate::announce_store_conversion(&config, &store).await;
 
             // A committed backup restore is applied before anything reads the
             // store: under the storage key the (restored) seed now yields, and —
@@ -2573,6 +2982,13 @@ async fn main() {
             // signing key from the master seed so neither secret lives in
             // config.toml or on disk.  Mirrors what `vta-enclave` does inside a
             // Nitro enclave without requiring KMS.  See `hardened_bootstrap.rs`.
+            // A VTA's store is always encrypted (D8). `enabled = false` in the
+            // file is retired and `load` already set this to true; the gate is
+            // for a config that reached here some other way.
+            if let Err(e) = config.hardened.check() {
+                tracing::error!("{e}");
+                std::process::exit(1);
+            }
             let storage_encryption_key = if config.hardened.enabled {
                 // Gap 4: if VTA_AUTH_JWT_SIGNING_KEY is set in the environment, its
                 // value would sit in /proc/<pid>/environ visible to root even though
@@ -2594,52 +3010,15 @@ async fn main() {
                     };
                 }
 
-                // `[secrets] seed` is the hex seed inlined in config.toml itself
-                // (the config-seed backend). That is the single worst pairing
-                // with this feature: the whole point is keeping secrets out of
-                // config.toml, and here the storage key and the sealed JWT key
-                // are both re-derivable by anyone who can read that one file —
-                // exactly the adversary this module's header names.
-                //
-                // It belongs on the warn side. Treating it as evidence of a
-                // "real" backend, as the first cut did, meant the deployment
-                // that most needs this warning was the only one that never saw
-                // it.
-                if config.secrets.seed.is_some() {
-                    tracing::warn!(
-                        "SECURITY: hardened.enabled = true but the master seed is inlined in \
-                         config.toml via [secrets] seed. The storage-encryption key and the JWT \
-                         signing key are both derived from that seed, so anyone who can read \
-                         config.toml can re-derive both, decrypt the whole store and forge any \
-                         token — the exact capability hardened configuration exists to remove. \
-                         At-rest encryption is providing no protection in this configuration. \
-                         Move the seed to a real secret-store backend (OS keyring, aws-secrets, \
-                         gcp-secrets, azure-secrets, vault, k8s) before relying on it."
-                    );
-                }
-
-                // Separately, warn when the factory would fall back to the
-                // plaintext seed *file*: no backend field is set AND the
-                // keyring feature is not compiled in (keyring is on by
-                // default, so this fires only in stripped builds).
-                let looks_like_plaintext_backend = config.secrets.seed.is_none()
-                    && config.secrets.aws_secret_name.is_none()
-                    && config.secrets.gcp_project.is_none()
-                    && config.secrets.azure_vault_url.is_none()
-                    && config.secrets.vault_addr.is_none()
-                    && config.secrets.k8s_secret_name.is_none()
-                    && !cfg!(feature = "keyring");
-                if looks_like_plaintext_backend {
-                    tracing::warn!(
-                        "SECURITY: hardened.enabled = true but the [secrets] backend resolves to \
-                         the plaintext seed file, which sits in the same data directory as the \
-                         store it is meant to protect. Anyone who can read that file re-derives \
-                         the storage-encryption key and the JWT signing key, decrypts the whole \
-                         store and forges any token. At-rest encryption is providing no \
-                         protection in this configuration. Use a real secret-store backend (OS \
-                         keyring, aws-secrets, gcp-secrets, azure-secrets, vault, k8s) before \
-                         relying on it."
-                    );
+                // A cleartext seed backend — `[secrets] seed` inlined in
+                // config.toml, or the plaintext seed file beside the store —
+                // lets anyone who can read that one file re-derive the storage
+                // key and the JWT key: exactly the adversary hardened mode
+                // exists to remove. Refused unless the operator opts in for
+                // development (SEC-4254, VTI-B067; this was a warning).
+                if let Err(e) = hardened_bootstrap::check_seed_backend(&config) {
+                    tracing::error!("{e}");
+                    std::process::exit(1);
                 }
 
                 // Derives the storage key, migrates any pre-hardened plaintext
@@ -2661,11 +3040,10 @@ async fn main() {
                     .await
                     .expect("failed to persist hardened boot state");
 
-                // Encode jwt_key into in-memory config — never written to config.toml.
-                // The raw [u8;32] in boot_secrets is zeroized when it drops below.
-                config.auth.jwt_signing_key = Some(BASE64.encode(boot_secrets.jwt_key));
+                // The session-token key stays in the encrypted KEYS row;
+                // `server` reads it from there, so config never holds it.
                 let storage_key_copy = boot_secrets.storage_key;
-                // boot_secrets drops here → jwt_key and storage_key are zeroized.
+                // boot_secrets drops here → storage_key is zeroized.
 
                 Some(storage_key_copy)
             } else {
@@ -2832,7 +3210,7 @@ async fn run_hardened_rotate_jwt(
         );
     }
 
-    let store = store::Store::open(&config.store)?;
+    let store = store::Store::open(&config.store)?.with_layouts(crate::keyspaces::layouts::LAYOUTS);
 
     // The JWT signing key now lives in the *encrypted* KEYS keyspace, so
     // clearing it needs the storage key — the row is a VAE1 envelope like every
@@ -2842,50 +3220,17 @@ async fn run_hardened_rotate_jwt(
     let enc_key = cli_store::load_storage_key_for_cli(&config)
         .await?
         .ok_or("hardened: storage key unavailable")?;
-    let keys_ks = store
-        .keyspace(crate::keyspaces::KEYS)?
-        .with_encryption(enc_key);
-    // Legacy rows, if this VTA has not yet booted since the key moved.
-    let bootstrap_ks = store.keyspace(crate::keyspaces::BOOTSTRAP)?;
+    vta_support::store_format::seal(&store, enc_key).await?;
+    let cs = cli_store::CliStore::from_store(store, None)?;
 
-    let current = keys_ks
-        .get_raw(hardened_bootstrap::HARDENED_JWT_KEY)
-        .await?
-        .is_some();
-    let legacy_ct = bootstrap_ks
-        .get_raw(hardened_bootstrap::LEGACY_JWT_CT_KEY)
-        .await?
-        .is_some();
-    let legacy_fp = bootstrap_ks
-        .get_raw(hardened_bootstrap::LEGACY_JWT_FINGERPRINT_KEY)
-        .await?
-        .is_some();
-
-    if !current && !legacy_ct && !legacy_fp {
+    // Removes the rows and writes the break-glass audit row, or puts the rows
+    // back if the row cannot be written (VTI-B068).
+    let removed = hardened_bootstrap::clear_jwt_signing_key(&cs).await?;
+    if removed.is_empty() {
         eprintln!("Nothing to rotate — no JWT signing key is stored yet.");
         return Ok(());
     }
-
-    let mut removed: Vec<&str> = Vec::new();
-    if current {
-        keys_ks.remove(hardened_bootstrap::HARDENED_JWT_KEY).await?;
-        removed.push("keys/hardened:jwt_key");
-    }
-    // Clear the legacy pair too, so rotating never leaves a stale row that the
-    // next boot would "carry over" as if it were the current key.
-    if legacy_ct {
-        bootstrap_ks
-            .remove(hardened_bootstrap::LEGACY_JWT_CT_KEY)
-            .await?;
-        removed.push("bootstrap/hardened:jwt_ciphertext (legacy)");
-    }
-    if legacy_fp {
-        bootstrap_ks
-            .remove(hardened_bootstrap::LEGACY_JWT_FINGERPRINT_KEY)
-            .await?;
-        removed.push("bootstrap/hardened:jwt_fingerprint (legacy)");
-    }
-    store.persist().await?;
+    cs.persist().await?;
 
     eprintln!();
     eprintln!("\x1b[1;32mJWT signing key rotation prepared.\x1b[0m");
@@ -2913,7 +3258,7 @@ async fn check_seal(config_path: &Option<PathBuf>) {
         Err(_) => return, // Config not loadable — let the actual command handle it
     };
     let store = match store::Store::open(&config.store) {
-        Ok(s) => s,
+        Ok(s) => s.with_layouts(crate::keyspaces::layouts::LAYOUTS),
         Err(_) => return, // Store not openable — let the actual command handle it
     };
     // In hardened configuration the ACL keyspace is encrypted — derive the storage key
@@ -2921,7 +3266,16 @@ async fn check_seal(config_path: &Option<PathBuf>) {
     // emitted instead of an opaque JSON-parse failure.
     let acl_ks = match store.keyspace(crate::keyspaces::ACL) {
         Ok(ks) => match cli_store::load_storage_key_for_cli(&config).await {
-            Ok(Some(key)) => ks.with_encryption(key),
+            Ok(Some(key)) => {
+                if vta_support::store_format::seal(&store, key).await.is_err() {
+                    return; // let the actual command surface the error
+                }
+                // Reopened: a handle opened after the seal is encrypted.
+                match store.keyspace(crate::keyspaces::ACL) {
+                    Ok(ks) => ks,
+                    Err(_) => return,
+                }
+            }
             Ok(None) => ks,
             Err(_) => return, // seed unavailable — let the actual command surface the error
         },
@@ -2948,10 +3302,10 @@ async fn run_bootstrap_admin(
         eprintln!(
             "VTA is already sealed (by {} on {}).",
             existing.sealed_by,
-            existing
-                .sealed_at
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S %:z")
+            vta_cli_common::time_fmt::format_local(
+                existing.sealed_at,
+                vta_cli_common::time_fmt::Layout::Full
+            )
         );
         eprintln!("Cannot bootstrap again. Manage admins via the REST API or DIDComm.");
         std::process::exit(1);
@@ -2980,11 +3334,25 @@ async fn run_bootstrap_admin(
         std::io::stdin().read_line(&mut buf)?;
     }
 
+    // Never a DID document's key as the super admin's credential (VTI-KEY-021).
+    cs.refuse_a_did_documents_key(&did).await?;
+
     // Create the super admin ACL entry
     // Empty contexts = super admin
     let entry =
         acl::AclEntry::new(did.clone(), acl::Role::Admin, "cli:bootstrap-admin").with_label(label);
-    acl::store_acl_entry(&acl_ks, &entry).await?;
+    // Only while the DID has no entry: an existing entry is never silently
+    // replaced (losing its contexts or roles) by this one.
+    if acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
+        .await?
+        .is_err()
+    {
+        return Err(format!(
+            "an ACL entry already exists for {did}; nothing was written and the VTA was not \
+             sealed — use `vta acl update` to change it, or bootstrap a different DID"
+        )
+        .into());
+    }
 
     // Seal the VTA
     let seal_record = seal::seal(&acl_ks, &did).await?;
@@ -2997,10 +3365,10 @@ async fn run_bootstrap_admin(
     eprintln!("  Admin DID: {}", did);
     eprintln!(
         "  Sealed at: {}",
-        seal_record
-            .sealed_at
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M:%S %:z")
+        vta_cli_common::time_fmt::format_local(
+            seal_record.sealed_at,
+            vta_cli_common::time_fmt::Layout::Full
+        )
     );
     eprintln!();
     eprintln!("  The VTA is now sealed. Offline CLI commands that modify state are disabled.");
@@ -3121,12 +3489,14 @@ async fn auth_sign_challenge(
     let multibase = did.strip_prefix("did:key:").unwrap();
     let key_id = format!("{did}#{multibase}");
 
-    let store = store::Store::open(&config.store)?;
-    let keys_ks = match cli_store::load_storage_key_for_cli(config).await {
-        Ok(Some(key)) => store.keyspace(crate::keyspaces::KEYS)?.with_encryption(key),
-        Ok(None) => store.keyspace(crate::keyspaces::KEYS)?,
+    let store = store::Store::open(&config.store)?.with_layouts(crate::keyspaces::layouts::LAYOUTS);
+    match cli_store::load_storage_key_for_cli(config).await {
+        Ok(Some(key)) => vta_support::store_format::seal(&store, key).await?,
+        Ok(None) => {}
         Err(e) => return Err(format!("hardened: {e}").into()),
-    };
+    }
+    let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
+    let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS)?;
     let record: KeyRecord = keys_ks
         .get(keys::store_key(&key_id))
         .await?
@@ -3146,20 +3516,17 @@ async fn auth_sign_challenge(
         .into());
     }
 
-    let seed_store = create_seed_store(config).map_err(|e| e.to_string())?;
-    let seed = load_seed_bytes(&keys_ks, &*seed_store, record.seed_id).await?;
-
-    let bip32 = ExtendedSigningKey::from_seed(&seed)
-        .map_err(|e| format!("BIP-32 root key derivation failed: {e}"))?;
-    let derivation_path: DerivationPath = record
-        .derivation_path
-        .parse()
-        .map_err(|e| format!("invalid stored derivation path: {e}"))?;
-    let derived = bip32
-        .derive(&derivation_path)
-        .map_err(|e| format!("key derivation failed: {e}"))?;
-
-    let signing_key = SigningKey::from_bytes(derived.signing_key.as_bytes());
+    let engine = keys::engine::KeyEngine::new(Arc::from(
+        create_seed_store(config).map_err(|e| e.to_string())?,
+    ));
+    let key = crate::operations::key_custody::derive_record_key_offline(
+        &contexts_ks,
+        &keys_ks,
+        &engine,
+        &record,
+    )
+    .await?;
+    let signing_key = SigningKey::from_bytes(&*key.ed25519_signing_key_bytes()?);
     let signature = signing_key.sign(&challenge_bytes);
 
     eprintln!();
@@ -3177,7 +3544,8 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
     let cs = cli_store::CliStore::open(&config).await?;
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
     let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
-    let seed_store = create_seed_store(&config)?;
+    let contexts_ks = cs.keyspace(crate::keyspaces::CONTEXTS)?;
+    let engine = keys::engine::KeyEngine::new(Arc::from(create_seed_store(&config)?));
 
     let vta_did = config.vta_did.as_deref().unwrap_or("(not set)");
 
@@ -3207,7 +3575,8 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
 
         // For did:key admins, reconstruct the credential
         if admin.did.starts_with("did:key:") {
-            match reconstruct_credential(&*seed_store, &admin.did, vta_did, &keys_ks).await {
+            match reconstruct_credential(&engine, &admin.did, vta_did, &keys_ks, &contexts_ks).await
+            {
                 Ok(credential) => {
                     eprintln!();
                     eprintln!("  Credential:");
@@ -3226,10 +3595,11 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
 
 /// Re-derive the admin private key from BIP-32 seed and build the credential bundle.
 async fn reconstruct_credential(
-    seed_store: &dyn keys::seed_store::SeedStore,
+    engine: &keys::engine::KeyEngine,
     admin_did: &str,
     vta_did: &str,
     keys_ks: &store::KeyspaceHandle,
+    contexts_ks: &store::KeyspaceHandle,
 ) -> Result<String, Box<dyn std::error::Error>> {
     // The did:key fragment is {did}#{multibase_pubkey}
     let multibase_pubkey = admin_did.strip_prefix("did:key:").unwrap();
@@ -3241,21 +3611,16 @@ async fn reconstruct_credential(
         .await?
         .ok_or("admin key record not found in store")?;
 
-    // Load seed for this key's generation
-    let seed = load_seed_bytes(keys_ks, seed_store, record.seed_id).await?;
-
-    // Re-derive the private key
-    let root = ExtendedSigningKey::from_seed(&seed)
-        .map_err(|e| format!("failed to create BIP-32 root key: {e}"))?;
-    let derivation_path: DerivationPath = record
-        .derivation_path
-        .parse()
-        .map_err(|e| format!("invalid derivation path: {e}"))?;
-    let derived = root
-        .derive(&derivation_path)
-        .map_err(|e| format!("key derivation failed: {e}"))?;
-
-    let signing_key = SigningKey::from_bytes(derived.signing_key.as_bytes());
+    // Re-derive the private key, through key custody's record door under the
+    // record's own seed generation.
+    let key = crate::operations::key_custody::derive_record_key_offline(
+        contexts_ks,
+        keys_ks,
+        engine,
+        &record,
+    )
+    .await?;
+    let signing_key = SigningKey::from_bytes(&*key.ed25519_signing_key_bytes()?);
     let private_key_multibase = multibase::encode(Base::Base58Btc, signing_key.as_bytes());
 
     let bundle = serde_json::json!({
@@ -3309,6 +3674,61 @@ mod removal_verb_tests {
             };
             assert!(yes, "vault wipe {flag} did not set yes");
         }
+    }
+
+    /// The key-role escape parses, and a discard needs a reason for its audit
+    /// row.
+    #[cfg(feature = "webvh")]
+    #[test]
+    fn key_roles_plans_discard_parses_and_needs_a_reason() {
+        let cli = Cli::try_parse_from([
+            "vta",
+            "key-roles",
+            "plans",
+            "discard",
+            "pv_abc",
+            "--reason",
+            "host gone",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::KeyRoles {
+                command: KeyRolesCommands::Plans {
+                    command: KeyRolePlansCommands::Discard { .. }
+                }
+            })
+        ));
+        assert!(Cli::try_parse_from(["vta", "key-roles", "plans", "discard", "pv_abc"]).is_err());
+        assert!(Cli::try_parse_from(["vta", "key-roles", "plans", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["vta", "key-roles", "marks", "list"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "vta",
+                "key-roles",
+                "marks",
+                "lift",
+                "did:x#k",
+                "--reason",
+                "r"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["vta", "key-roles", "marks", "lift", "did:x#k"]).is_err());
+    }
+
+    #[test]
+    fn proof_sets_forget_needs_a_reason() {
+        let forget = ["vta", "proof-sets", "forget", "did:web:host.example"];
+        assert!(Cli::try_parse_from(forget).is_err());
+        let cli = Cli::try_parse_from(forget.into_iter().chain(["--reason", "rolled back"]));
+        assert!(matches!(
+            cli.unwrap().command,
+            Some(Commands::ProofSets {
+                command: ProofSetsCommands::Forget { did, reason }
+            }) if did == "did:web:host.example" && reason == "rolled back"
+        ));
+        assert!(Cli::try_parse_from(["vta", "proof-sets", "list"]).is_ok());
     }
 
     /// `delete-all` is the name; `disable` stays reachable (hidden) and

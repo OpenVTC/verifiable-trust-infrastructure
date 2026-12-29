@@ -14,7 +14,7 @@
 //! Holder-bound to the request's `applicantDid`: the spine has already bound
 //! the document's sender before either function runs.
 
-use chrono::{DateTime, Duration, Utc};
+use std::time::{Duration, SystemTime};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -31,9 +31,9 @@ use crate::server::AppState;
 
 /// Wait after the first honoured re-delivery before another is honoured. Each
 /// later one doubles it, up to [`RESEND_BACKOFF_CAP`] (R1.4).
-const RESEND_BACKOFF_BASE: Duration = Duration::minutes(10);
+const RESEND_BACKOFF_BASE: Duration = Duration::from_secs(10 * 60);
 /// Longest wait between honoured re-deliveries.
-const RESEND_BACKOFF_CAP: Duration = Duration::hours(6);
+const RESEND_BACKOFF_CAP: Duration = Duration::from_secs(6 * 3600);
 /// Re-deliveries honoured per request before the community stops and an
 /// operator has to look. A persona that can receive nothing would otherwise be
 /// sent the same credentials forever — and one whose acknowledgement cannot
@@ -89,9 +89,9 @@ pub async fn status_inner(
 /// carries `request_id`, so one id-less poll also repairs the applicant's record
 /// for every poll after it.
 ///
-/// `NotFound` when nothing is open: either the applicant never reached us — in
-/// which case re-submitting is the move, not polling — or the request already
-/// settled and was retained past its window.
+/// `NotFound` when nothing is open, approved or rejected: either the applicant
+/// never reached us — in which case re-submitting is the move, not polling —
+/// or the request settled and its retention window has passed.
 pub async fn status_by_applicant(
     state: &AppState,
     applicant_did: String,
@@ -119,12 +119,17 @@ pub async fn status_by_applicant(
 }
 
 /// The request an id-less poll answers about: the applicant's open request,
-/// or failing that their most recent **approved** one.
+/// or failing that their most recent **approved** or **rejected** one.
 ///
-/// The approved case is the applicant whose every reply was lost — the one who
-/// most needs the id-less form. Their request settled, so it is no longer
-/// "open", and answering `notFound` would leave them no way to learn they were
-/// admitted or to ask for the credentials that never came.
+/// A settled request is no longer "open", and answering `notFound` for it
+/// tells the applicant their request was lost and may be sent again: an
+/// approved applicant whose every reply was lost could never learn they were
+/// admitted, and a rejected one would never learn the decision. A rejected row
+/// is answered until the retention sweeper purges it.
+///
+/// The most recent settled request decides, withdrawn ones included: if it was
+/// withdrawn the poll is `notFound` as before, rather than an older decision
+/// the applicant has since moved past.
 async fn find_pollable_request(
     state: &AppState,
     applicant_did: &str,
@@ -134,12 +139,20 @@ async fn find_pollable_request(
     {
         return Ok(Some(id));
     }
-    let approved = crate::join::list_join_requests(&state.join_requests_ks)
+    let settled = crate::join::list_join_requests(&state.join_requests_ks)
         .await?
         .into_iter()
-        .filter(|r| r.applicant_did == applicant_did && r.status == JoinStatus::Approved)
+        .filter(|r| {
+            r.applicant_did == applicant_did
+                && matches!(
+                    r.status,
+                    JoinStatus::Approved | JoinStatus::Rejected | JoinStatus::Withdrawn
+                )
+        })
         .max_by_key(|r| r.submitted_at);
-    Ok(approved.map(|r| r.id))
+    Ok(settled
+        .filter(|r| r.status != JoinStatus::Withdrawn)
+        .map(|r| r.id))
 }
 
 /// [`answer_inner`], logged.
@@ -213,7 +226,7 @@ async fn answer_inner(
         return Ok(resp);
     };
 
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let prior = get_credential_resends(&state.join_requests_ks, id).await?;
     match decide_resend(delivered, prior, now) {
         ResendDecision::NotNeeded => {
@@ -252,7 +265,7 @@ enum ResendDecision {
     Queue,
     /// `retry_after` is `None` once [`RESEND_MAX`] is reached.
     RateLimited {
-        retry_after: Option<DateTime<Utc>>,
+        retry_after: Option<SystemTime>,
     },
 }
 
@@ -260,7 +273,7 @@ enum ResendDecision {
 fn decide_resend(
     delivered: bool,
     prior: Option<CredentialResends>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> ResendDecision {
     if delivered {
         return ResendDecision::NotNeeded;
@@ -271,7 +284,7 @@ fn decide_resend(
     if prior.count >= RESEND_MAX {
         return ResendDecision::RateLimited { retry_after: None };
     }
-    let next = prior.last_at + resend_backoff(prior.count);
+    let next = vti_rooms::clock::add(prior.last_at, resend_backoff(prior.count));
     if now >= next {
         ResendDecision::Queue
     } else {
@@ -285,7 +298,7 @@ fn decide_resend(
 /// [`RESEND_BACKOFF_BASE`], capped at [`RESEND_BACKOFF_CAP`].
 fn resend_backoff(count: u32) -> Duration {
     let doublings = count.saturating_sub(1).min(16);
-    (RESEND_BACKOFF_BASE * 2i32.pow(doublings)).min(RESEND_BACKOFF_CAP)
+    (RESEND_BACKOFF_BASE * 2u32.pow(doublings)).min(RESEND_BACKOFF_CAP)
 }
 
 /// Push the stored credentials to the applicant again, off the poll's path:
@@ -400,14 +413,12 @@ mod tests {
 
     const APPLICANT: &str = "did:key:zApplicantResend";
 
-    fn at(mins: i64) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-10-02T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
-            + Duration::minutes(mins)
+    fn at(mins: u64) -> SystemTime {
+        vti_rooms::clock::parse_rfc3339("2026-10-02T00:00:00Z").unwrap()
+            + Duration::from_secs(mins * 60)
     }
 
-    fn resends(count: u32, last_at: DateTime<Utc>) -> Option<CredentialResends> {
+    fn resends(count: u32, last_at: SystemTime) -> Option<CredentialResends> {
         Some(CredentialResends { count, last_at })
     }
 
@@ -440,8 +451,8 @@ mod tests {
             ResendDecision::RateLimited { retry_after: None }
         );
 
-        assert_eq!(resend_backoff(1), Duration::minutes(10));
-        assert_eq!(resend_backoff(3), Duration::minutes(40));
+        assert_eq!(resend_backoff(1), Duration::from_secs(600));
+        assert_eq!(resend_backoff(3), Duration::from_secs(2400));
         assert_eq!(resend_backoff(10), RESEND_BACKOFF_CAP);
         assert_eq!(resend_backoff(u32::MAX), RESEND_BACKOFF_CAP);
     }
@@ -454,7 +465,7 @@ mod tests {
             .unwrap();
         let member = Member {
             did: APPLICANT.into(),
-            joined_at: Utc::now(),
+            joined_at: std::time::SystemTime::now(),
             status_list_index: None,
             publish_consent: false,
             departure_preference: crate::members::Disposition::Historical,
@@ -472,7 +483,7 @@ mod tests {
             member_vmc: None,
             member_vmc_id: None,
             member_vmc_bound: false,
-            member_vmc_received_at: acknowledged.then(Utc::now),
+            member_vmc_received_at: acknowledged.then(std::time::SystemTime::now),
         };
         crate::members::storage::store_member(&state.members_ks, &member)
             .await
@@ -551,5 +562,79 @@ mod tests {
         assert_eq!(resp.status, "pending");
         assert_eq!(resp.credentials_delivered, None);
         assert_eq!(resp.credential_resend, None);
+    }
+
+    /// An administrator's rejection reaches the applicant through the id-less
+    /// poll, the form a client without the request id sends; an applicant
+    /// with no request still gets `notFound`.
+    #[tokio::test]
+    async fn the_id_less_poll_answers_a_rejected_request() {
+        use crate::join::ops::decide::{DecideBody, Decision, decide_inner};
+
+        let tv = crate::test_support::TestVtc::builder()
+            .with_audit(true)
+            .build()
+            .await;
+        let req = JoinRequest::new(APPLICANT, serde_json::json!({"vp": "placeholder"}));
+        store_join_request(&tv.state.join_requests_ks, &req)
+            .await
+            .unwrap();
+        let body = DecideBody {
+            decision: Decision::Rejected,
+            reason: Some("incomplete".into()),
+        };
+        decide_inner(&tv.state, "did:key:zAdmin", "rest", req.id, body)
+            .await
+            .unwrap();
+
+        let resp = status_by_applicant(&tv.state, APPLICANT.into(), false)
+            .await
+            .expect("the id-less poll finds the rejected request");
+        assert_eq!(resp.request_id, req.id);
+        assert_eq!(resp.status, "rejected");
+        assert_eq!(
+            resp.code.as_deref(),
+            Some(vta_sdk::protocols::join_requests::ADMIN_REJECT_CODE)
+        );
+        assert_eq!(resp.reason.as_deref(), Some("incomplete"));
+        assert!(resp.decided_at.is_some());
+
+        let err = status_by_applicant(&tv.state, "did:key:zNobody".into(), false)
+            .await
+            .expect_err("an applicant with no request is not found");
+        assert_eq!(err.code(), Some(STATUS_ERR_NOT_FOUND));
+    }
+
+    /// A request the applicant withdrew after an earlier rejection is the most
+    /// recent: the id-less poll is `notFound`, not the older rejection.
+    #[tokio::test]
+    async fn the_id_less_poll_does_not_answer_a_rejection_superseded_by_a_withdrawal() {
+        let tv = crate::test_support::TestVtc::builder().build().await;
+        let mut rejected = JoinRequest::new(APPLICANT, serde_json::json!({"vp": "placeholder"}));
+        rejected.status = JoinStatus::Rejected;
+        let mut withdrawn = JoinRequest::new(APPLICANT, serde_json::json!({"vp": "placeholder"}));
+        withdrawn.status = JoinStatus::Withdrawn;
+        withdrawn.submitted_at = rejected.submitted_at + Duration::from_secs(60);
+        for r in [&rejected, &withdrawn] {
+            store_join_request(&tv.state.join_requests_ks, r)
+                .await
+                .unwrap();
+        }
+
+        let err = status_by_applicant(&tv.state, APPLICANT.into(), false)
+            .await
+            .expect_err("the withdrawal is the latest request");
+        assert_eq!(err.code(), Some(STATUS_ERR_NOT_FOUND));
+
+        // Withdrawn earlier than the rejection: the rejection is answered.
+        withdrawn.submitted_at = rejected.submitted_at - Duration::from_secs(60);
+        store_join_request(&tv.state.join_requests_ks, &withdrawn)
+            .await
+            .unwrap();
+        let resp = status_by_applicant(&tv.state, APPLICANT.into(), false)
+            .await
+            .expect("the rejection is the latest request");
+        assert_eq!(resp.request_id, rejected.id);
+        assert_eq!(resp.status, "rejected");
     }
 }

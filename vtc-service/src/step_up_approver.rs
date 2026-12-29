@@ -35,25 +35,32 @@
 //!   `vtc/admin/bootstrap` to write the administrator it belongs to; discarded
 //!   if the setup-session token lapses unused (claim/finish 0.3 item 6).
 
+use crate::clock;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 use uuid::Uuid;
 use vtc_audit::{AuditEvent, StepUpApproverData};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
-use vti_specs::auth::step_up::approver::attest::v0_1 as attest;
-use vti_specs::auth::step_up::approver::enroll::v0_1 as enroll;
-use vti_specs::auth::step_up::approver::invite::v0_2 as invite;
-use vti_specs::auth::step_up::approver::list::v0_1 as list;
-use vti_specs::auth::step_up::approver::redeem::finish::v0_1 as redeem_finish;
-use vti_specs::auth::step_up::approver::redeem::start::v0_1 as redeem_start;
-use vti_specs::auth::step_up::approver::revoke::v0_1 as revoke;
+use vti_specs::auth::step_up::approver::attest::v0_2 as attest;
+// The operations take each task's current version (over approver/_shared/0.2,
+// whose `subject` admits a DID of up to 4,096 characters, trust-tasks-tf
+// #1552). Earlier versions are still served: `trust_tasks::step_up_approver_tasks`
+// reads them under their own bounds and answers them at their own version.
+#[allow(deprecated)] // enroll/0.1's type is named by the terms digest of a 0.1 enrolment.
+use vti_specs::auth::step_up::approver::enroll::v0_1 as enroll_v1;
+use vti_specs::auth::step_up::approver::enroll::v0_2 as enroll;
+use vti_specs::auth::step_up::approver::invite::v0_3 as invite;
+use vti_specs::auth::step_up::approver::list::v0_2 as list;
+use vti_specs::auth::step_up::approver::redeem::finish::v0_2 as redeem_finish;
+use vti_specs::auth::step_up::approver::redeem::start::v0_2 as redeem_start;
+use vti_specs::auth::step_up::approver::revoke::v0_2 as revoke;
 use vti_specs::vtc::install::claim::finish::v0_3 as claim_finish;
 use vti_specs::vtc::install::claim::start::v0_3 as claim_start;
 
@@ -79,8 +86,14 @@ pub const MAX_INVITE_TTL_SECS: u64 = 24 * 3600;
 /// Where the invite URL lands, under the console's mount.
 pub const ENROL_PATH: &str = "/admin/enrol-approver";
 
-/// `auth/step-up/approver/enroll/0.1` — the type the terms digest names.
-pub const ENROLL_TYPE: &str = <enroll::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// `auth/step-up/approver/enroll/0.1` — the type a 0.1 enrolment's terms
+/// digest names.
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
+pub const ENROLL_TYPE: &str = <enroll_v1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `auth/step-up/approver/enroll/0.2` — the type a 0.2 enrolment's terms
+/// digest names.
+pub const ENROLL_V0_2_TYPE: &str = <enroll::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// A refusal one of these tasks answers with.
 #[derive(Debug)]
@@ -229,8 +242,8 @@ fn pending_key(jti: &str) -> String {
     format!("pending:{jti}")
 }
 
-fn epoch_to_utc(t: u64) -> DateTime<Utc> {
-    DateTime::<Utc>::from_timestamp(t as i64, 0).unwrap_or_default()
+fn epoch_to_utc(t: u64) -> SystemTime {
+    clock::from_unix_secs(t as i64).unwrap_or(UNIX_EPOCH)
 }
 
 /// 256 bits from the CSPRNG, base64url (VTI-SES-001).
@@ -492,7 +505,7 @@ pub async fn issue_invite(
     state: &AppState,
     admin_did: &str,
     payload: &invite::Payload,
-) -> Result<invite::Response> {
+) -> Result<Value> {
     check_invite(state, admin_did, payload).await?;
     let public_url = state.public_url.as_deref().unwrap_or_default();
     let subject = payload.subject.to_string();
@@ -523,13 +536,14 @@ pub async fn issue_invite(
     )
     .await?;
     info!(admin = %admin_did, %subject, invite_id = %minted.invite_id, "step-up approver invite issued");
-    serde_json::from_value(json!({
+    // The body, not a typed response: invite/0.3's `url` must be `https://`,
+    // 0.2's need not be, so each version reads it as its own response.
+    Ok(json!({
         "inviteId": minted.invite_id,
         "url": minted.url,
         "claimCode": minted.claim_code,
-        "expiresAt": epoch_to_utc(minted.expires_at),
+        "expiresAt": crate::clock::rfc3339(epoch_to_utc(minted.expires_at)),
     }))
-    .map_err(|e| AppError::Internal(format!("invite response: {e}")).into())
 }
 
 /// The invite every newly created administrator gets (`vtc-approver-step-up.md`
@@ -578,7 +592,7 @@ pub(crate) async fn invite_new_administrator(
         "inviteId": minted.invite_id,
         "url": minted.url,
         "claimCode": minted.claim_code,
-        "expiresAt": epoch_to_utc(minted.expires_at),
+        "expiresAt": crate::clock::rfc3339(epoch_to_utc(minted.expires_at)),
     })))
 }
 
@@ -589,7 +603,7 @@ pub(crate) async fn invite_new_administrator(
 /// every offline writer it queues an `install:break_glass:*` marker, which the
 /// daemon audits at its next start (design note §6e).
 pub async fn mint_offline_invite(
-    store: &vti_common::store::Store,
+    store: &impl crate::store::at_rest::OpenKeyspace,
     public_url: &str,
     subject: &str,
     ttl: u64,
@@ -754,7 +768,7 @@ pub async fn redeem_start(
         "enrollmentId": enrollment_id,
         "challenge": challenge,
         "audience": audience,
-        "expiresAt": epoch_to_utc(expires_at),
+        "expiresAt": crate::clock::rfc3339(epoch_to_utc(expires_at)),
     }))
     .map_err(|e| AppError::Internal(format!("redeem/start response: {e}")).into())
 }
@@ -855,7 +869,7 @@ pub async fn redeem_finish(
             .as_ref()
             .map(|l| l.to_string())
             .or(invite.label.clone()),
-        enrolled_at: Utc::now(),
+        enrolled_at: SystemTime::now(),
         enrolled_via: invite.via,
         anchor: invite.invited_by.clone(),
         last_used_at: None,
@@ -912,9 +926,22 @@ pub fn enrolment_terms(raw_payload: &Value) -> Value {
 /// `boundTo` (enroll/0.1, *Enrolment terms and their digest*): the base58btc
 /// multibase of the sha2-256 multihash of the RFC 8785 canonical JSON of
 /// `{type, subject, challenge, terms}`.
+///
+/// The `type` is `enroll/0.1`'s; [`terms_digest_at`] names another version.
 pub fn terms_digest(subject: &str, challenge: &str, terms: &Value) -> Result<String, AppError> {
+    terms_digest_at(ENROLL_TYPE, subject, challenge, terms)
+}
+
+/// [`terms_digest`] for the enrolment document of `type_uri` — the version the
+/// subject sent, which is the `type` its terms are bound to.
+pub fn terms_digest_at(
+    type_uri: &str,
+    subject: &str,
+    challenge: &str,
+    terms: &Value,
+) -> Result<String, AppError> {
     let canonical = serde_json_canonicalizer::to_string(&json!({
-        "type": ENROLL_TYPE,
+        "type": type_uri,
         "subject": subject,
         "challenge": challenge,
         "terms": terms,
@@ -932,9 +959,13 @@ pub fn terms_digest(subject: &str, challenge: &str, terms: &Value) -> Result<Str
 /// approver's `purpose: enrol` statement over **that step-up's** challenge,
 /// bound to the terms digest. The subject's signature attributes the
 /// enrolment and is never its authority.
+///
+/// `type_uri` is the version received (0.1 or 0.2): the step-up and the terms
+/// digest are bound to it.
 pub async fn enroll(
     state: &AppState,
     signer: &str,
+    type_uri: &str,
     raw_payload: &Value,
     payload: &enroll::Payload,
 ) -> Result<enroll::Response> {
@@ -964,13 +995,13 @@ pub async fn enroll(
 
     // Item 3: authority evidence over these terms — the bound step-up. Read,
     // not spent, so a `statementInvalid` below leaves it in place (item 5).
-    let Some(mark) = bound_step_up::peek_mark(state, subject, ENROLL_TYPE, &terms).await? else {
+    let Some(mark) = bound_step_up::peek_mark(state, subject, type_uri, &terms).await? else {
         let reason = match &replaces {
             Some(old) => format!("Replace your step-up approver {old} with {approver_did}"),
             None => format!("Add {approver_did} as a step-up approver"),
         };
         let request =
-            bound_step_up::request_step_up(state, subject, ENROLL_TYPE, &terms, &reason).await?;
+            bound_step_up::request_step_up(state, subject, type_uri, &terms, &reason).await?;
         return Err(ApproverTaskError::StepUp(Box::new(request)));
     };
 
@@ -988,7 +1019,7 @@ pub async fn enroll(
     if mark.challenge.is_empty() {
         return Err(statement_invalid());
     }
-    let digest = terms_digest(subject, &mark.challenge, &terms)?;
+    let digest = terms_digest_at(type_uri, subject, &mark.challenge, &terms)?;
     let expected = ExpectedStatement {
         purpose: attest::PayloadPurpose::Enrol,
         subject,
@@ -1026,12 +1057,12 @@ pub async fn enroll(
                 Some(codes::REPLACE_NOT_FOUND),
             )
         })?;
-    if !bound_step_up::spend_mark(state, subject, ENROLL_TYPE, &terms).await? {
+    if !bound_step_up::spend_mark(state, subject, type_uri, &terms).await? {
         // Spent or lapsed since it was read: ask again.
         let request = bound_step_up::request_step_up(
             state,
             subject,
-            ENROLL_TYPE,
+            type_uri,
             &terms,
             &format!("Add {approver_did} as a step-up approver"),
         )
@@ -1043,7 +1074,7 @@ pub async fn enroll(
         approver_did: approver_did.clone(),
         subject: subject.to_string(),
         label: payload.label.as_ref().map(|l| l.to_string()),
-        enrolled_at: Utc::now(),
+        enrolled_at: SystemTime::now(),
         enrolled_via: EnrolledVia::SelfService,
         anchor: anchor.clone(),
         last_used_at: None,
@@ -1101,7 +1132,7 @@ pub async fn check_revoke(
     state: &AppState,
     subject: &str,
     approver_did: &str,
-) -> Result<Option<DateTime<Utc>>> {
+) -> Result<Option<SystemTime>> {
     match approver::get(&state.step_up_approvers_ks, approver_did).await? {
         Some(r) if r.subject == subject => Ok(r.revoked_at),
         _ => Err(refused(
@@ -1146,7 +1177,7 @@ pub async fn revoke(
         let at = approver::get(ks, &approver_did)
             .await?
             .and_then(|t| t.revoked_at)
-            .unwrap_or_else(Utc::now);
+            .unwrap_or_else(SystemTime::now);
         // Item 7: against the caller, naming the approver, the subject and
         // the reason.
         audit(
@@ -1166,7 +1197,7 @@ pub async fn revoke(
     drop(guard);
     serde_json::from_value(json!({
         "revoked": revoked.to_wire(),
-        "revokedAt": revoked_at,
+        "revokedAt": crate::clock::rfc3339(revoked_at),
         "remainingApprovers": remaining,
     }))
     .map_err(|e| AppError::Internal(format!("revoke response: {e}")).into())
@@ -1201,7 +1232,9 @@ pub async fn claim_start_v0_3(
     let jti = Uuid::parse_str(&claims.jti).map_err(|_| install_invalid_token_start())?;
     let store = &state.install_store;
     let exp = match store.get_token(&jti).await? {
-        Some(crate::install::InstallTokenState::Issued { exp, .. }) if Utc::now() < exp => exp,
+        Some(crate::install::InstallTokenState::Issued { exp, .. }) if SystemTime::now() < exp => {
+            exp
+        }
         _ => {
             let _ = tokio::task::spawn_blocking(|| claim_secret::hash("timing")).await;
             return Err(install_invalid_token_start());
@@ -1259,7 +1292,7 @@ pub async fn claim_start_v0_3(
     let now = now_epoch();
     let expires_at = now
         .saturating_add(CEREMONY_TTL_SECS)
-        .min(exp.timestamp().max(0) as u64);
+        .min(clock::unix_secs(exp).max(0) as u64);
     state
         .step_up_approvers_ks
         .insert(
@@ -1280,7 +1313,7 @@ pub async fn claim_start_v0_3(
         "adminDid": claims.admin_did,
         "challenge": challenge,
         "audience": audience,
-        "expiresAt": epoch_to_utc(expires_at),
+        "expiresAt": crate::clock::rfc3339(epoch_to_utc(expires_at)),
     }))
     .map_err(|e| AppError::Internal(format!("claim/start 0.3 response: {e}")).into())
 }
@@ -1334,7 +1367,7 @@ pub async fn claim_finish_v0_3(
         ));
     };
     match state.install_store.get_token(&claim.jti).await? {
-        Some(crate::install::InstallTokenState::Issued { exp, .. }) if Utc::now() < exp => {}
+        Some(crate::install::InstallTokenState::Issued { exp, .. }) if SystemTime::now() < exp => {}
         _ => {
             ks.remove(claim_key(claim_id)).await?;
             return Err(refused(
@@ -1525,7 +1558,7 @@ fn installed_record(install_jti: &str, pending: &PendingInstallBinding) -> Appro
         approver_did: pending.approver_did.clone(),
         subject: pending.admin_did.clone(),
         label: pending.label.clone(),
-        enrolled_at: Utc::now(),
+        enrolled_at: SystemTime::now(),
         enrolled_via: EnrolledVia::Install,
         anchor: install_jti.to_string(),
         last_used_at: None,
@@ -1560,12 +1593,12 @@ async fn audit_installed(
 /// ended, and spent statement ids past their window. A storage bound: every
 /// read above already treats an expired row as absent. The bindings
 /// themselves, and their tombstones, are kept.
-pub async fn sweep_expired(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn sweep_expired(ks: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
     #[derive(Deserialize)]
     struct Expiring {
         expires_at: u64,
     }
-    let t = now.timestamp().max(0) as u64;
+    let t = clock::unix_secs(now).max(0) as u64;
     let mut removed = 0;
     for prefix in [&b"invite:"[..], b"redeem:", b"claim:", b"pending:"] {
         for (key, value) in ks.prefix_iter_raw(prefix.to_vec()).await? {

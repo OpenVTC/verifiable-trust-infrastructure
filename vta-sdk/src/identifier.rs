@@ -69,8 +69,29 @@ pub fn validate_identifier(label: &str, value: &str) -> Result<(), ValidationErr
     Ok(())
 }
 
-/// The longest DID [`validate_did_core`] accepts.
-pub const MAX_DID_CORE_LEN: usize = 1024;
+/// The longest DID, in characters, the Trust Task suite's convention admits:
+/// 8,192 (trust-tasks-tf #1648, raised from #1541's 4,096). Every hand-written
+/// DID bound in the workspace is this one, unless a pinned task version's
+/// schema states its own.
+///
+/// A post-quantum `did:peer:2` is what sets it: it carries every key and
+/// service inline, and one with Ed25519, X25519, ML-DSA-65, ML-KEM-1024 and
+/// `MLKEM768-X25519` keys and a `didcomm/v2;env=pq-hybrid` DIDComm service is
+/// about 6,800 characters (the `pnm` client identity,
+/// [`crate::did_peer::mint_pq_client_peer`]); the largest the registry
+/// considered (ML-DSA-87, ML-KEM-1024 and X-Wing keys with DIDComm and TSP
+/// services) about 7,740. Every `did:key` fits too: an ML-DSA-87 one is 3,552
+/// characters. A DID is ASCII once validated, so characters and bytes agree;
+/// the checks count bytes, which bounds a non-ASCII value before its
+/// characters are read.
+pub const MAX_DID_LEN: usize = 8_192;
+
+/// The longest DID URL (a DID with a path, query or fragment), in characters,
+/// the same convention admits: 16,384 (trust-tasks-tf #1648).
+pub const MAX_DID_URL_LEN: usize = 16_384;
+
+/// The longest DID [`validate_did_core`] accepts: [`MAX_DID_LEN`].
+pub const MAX_DID_CORE_LEN: usize = MAX_DID_LEN;
 
 /// A DID as DID-core's ABNF has it, and nothing else:
 ///
@@ -245,5 +266,31 @@ mod tests {
         }
         let long = format!("did:key:{}", "a".repeat(MAX_DID_CORE_LEN));
         validate_did_core("did", &long).expect_err("overlong must be rejected");
+    }
+
+    /// The convention's bound (trust-tasks-tf #1648): a DID of 8,192
+    /// characters passes, one of 8,193 does not.
+    #[test]
+    fn validate_did_core_admits_exactly_the_conventions_bound() {
+        let at = format!("did:key:z{}", "a".repeat(MAX_DID_LEN - "did:key:z".len()));
+        assert_eq!(at.len(), 8_192);
+        validate_did_core("did", &at).expect("an 8,192-character DID passes");
+        let over = format!("{at}a");
+        assert_eq!(over.len(), 8_193);
+        validate_did_core("did", &over).expect_err("an 8,193-character DID is refused");
+    }
+
+    /// The longest DID the workspace mints — an ML-DSA-87 `did:key`, 3,552
+    /// characters — is a DID here.
+    #[test]
+    fn validate_did_core_admits_an_ml_dsa_87_did_key() {
+        use vta_signing::Signer as _;
+        let did =
+            vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[7; 32])
+                .expect("ML-DSA-87 key")
+                .public_key()
+                .to_did_key();
+        assert!(did.len() > 3_400, "an ML-DSA-87 did:key: {}", did.len());
+        validate_did_core("did", &did).expect("an ML-DSA-87 did:key passes");
     }
 }

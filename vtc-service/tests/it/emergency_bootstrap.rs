@@ -21,11 +21,12 @@
 //! - `vtc://install?token=...` fallback when `public_url` is unset.
 
 use std::sync::Arc;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -34,8 +35,8 @@ use vta_sdk::provision_client::EphemeralSetupKey;
 
 use vtc_audit::{AuditKeyStore, AuditWriter};
 use vtc_service::acl::{AdminAuthority, VtcAclEntry, VtcRole, list_acl_entries, store_acl_entry};
+use vtc_service::store::at_rest::AtRestStore;
 use vti_common::auth::jwt::JwtKeys;
-use vti_common::auth::passkey::build_webauthn;
 use vti_common::auth::session::{
     Session, SessionState, get_session_by_refresh, list_sessions, store_refresh_index,
     store_session,
@@ -44,7 +45,8 @@ use vti_common::config::StoreConfig;
 use vti_common::error::AppError;
 use vti_common::seed_store::SeedStore;
 use vti_common::store::Store;
-use webauthn_rs::prelude::CreationChallengeResponse;
+use vti_passkey::build_webauthn;
+use vti_passkey::webauthn::CreationChallengeResponse;
 
 use vtc_service::acl::admin::{AdminEntry, RegisteredPasskey, store_admin_entry};
 use vtc_service::config::AppConfig;
@@ -185,7 +187,7 @@ impl VtaRecoveryProver for MockProver {
 struct Fixture {
     router: axum::Router,
     config: AppConfig,
-    store: Store,
+    store: AtRestStore,
     secret_store: Arc<InMemorySecretStore>,
     bundle: VtcKeyBundle,
     admin_did: String,
@@ -195,10 +197,40 @@ struct Fixture {
 async fn build_fixture(public_url: Option<&str>) -> Fixture {
     init_jwt_provider();
     let dir = tempfile::tempdir().expect("tempdir");
-    let store = Store::open(&StoreConfig {
+    let raw_store = Store::open(&StoreConfig {
         data_dir: dir.path().to_path_buf(),
     })
     .expect("open store");
+    let bundle = test_bundle();
+    let bundle_bytes = bundle.to_secret_store_bytes().unwrap();
+    let secret_store = Arc::new(InMemorySecretStore::new(Some(bundle_bytes)));
+    let ed25519_priv = bundle.ed25519_private_bytes().unwrap();
+
+    let jwt_seed = [0x42u8; 32];
+    let jwt_keys = Arc::new(JwtKeys::from_ed25519_bytes(&jwt_seed, "VTC").unwrap());
+
+    let public_url_toml = match public_url {
+        Some(url) => format!("public_url = \"{url}\""),
+        None => String::new(),
+    };
+    let config: AppConfig = toml::from_str(&format!(
+        r#"
+        vtc_did = "did:webvh:vtc.example.com:abc"
+        vta_did = "did:webvh:vta.example.com:xyz"
+        {public_url_toml}
+        [store]
+        data_dir = "{}"
+        "#,
+        dir.path().display(),
+    ))
+    .expect("parse config");
+
+    // The daemon opens every keyspace but `config` encrypted under the storage
+    // key derived from the bundle (SEC-4254); so does the fixture, and so does
+    // the emergency bootstrap it drives.
+    let store = AtRestStore::offline(raw_store, &config, &*secret_store)
+        .await
+        .expect("open at rest");
 
     let sessions_ks = store.keyspace("sessions").unwrap();
     let acl_ks = store.keyspace("acl").unwrap();
@@ -239,30 +271,6 @@ async fn build_fixture(public_url: Option<&str>) -> Fixture {
     let backup_bundles_ks = store.keyspace("backup_bundles").unwrap();
     let install_store = InstallTokenStore::new(install_ks.clone());
 
-    let bundle = test_bundle();
-    let bundle_bytes = bundle.to_secret_store_bytes().unwrap();
-    let secret_store = Arc::new(InMemorySecretStore::new(Some(bundle_bytes)));
-    let ed25519_priv = bundle.ed25519_private_bytes().unwrap();
-
-    let jwt_seed = [0x42u8; 32];
-    let jwt_keys = Arc::new(JwtKeys::from_ed25519_bytes(&jwt_seed, "VTC").unwrap());
-
-    let public_url_toml = match public_url {
-        Some(url) => format!("public_url = \"{url}\""),
-        None => String::new(),
-    };
-    let config: AppConfig = toml::from_str(&format!(
-        r#"
-        vtc_did = "did:webvh:vtc.example.com:abc"
-        vta_did = "did:webvh:vta.example.com:xyz"
-        {public_url_toml}
-        [store]
-        data_dir = "{}"
-        "#,
-        dir.path().display(),
-    ))
-    .expect("parse config");
-
     let webauthn = Some(Arc::new(build_webauthn(RP_ORIGIN).expect("build webauthn")));
 
     let key_store = AuditKeyStore::new(audit_key_ks.clone());
@@ -271,13 +279,13 @@ async fn build_fixture(public_url: Option<&str>) -> Fixture {
 
     let admin_did = "did:key:zOldAdmin".to_string();
     let user_uuid = uuid::Uuid::new_v4();
-    let pk_user = vti_common::auth::passkey::store::PasskeyUser {
+    let pk_user = vti_passkey::store::PasskeyUser {
         user_uuid,
         did: admin_did.clone(),
         display_name: admin_did.clone(),
         credentials: Vec::new(),
     };
-    vti_common::auth::passkey::store::store_passkey_user(&passkey_ks, &pk_user)
+    vti_passkey::store::store_passkey_user(&passkey_ks, &pk_user)
         .await
         .unwrap();
 
@@ -302,7 +310,7 @@ async fn build_fixture(public_url: Option<&str>) -> Fixture {
         credential_id: "deadbeef".into(),
         label: "lost device".into(),
         transports: vec![],
-        registered_at: Utc::now(),
+        registered_at: SystemTime::now(),
         last_used_at: None,
     });
     store_admin_entry(&passkey_ks, &admin_entry).await.unwrap();
@@ -421,6 +429,11 @@ async fn build_fixture(public_url: Option<&str>) -> Fixture {
         registry_drift: vtc_service::registry::DriftState::new(),
         syncer_health: vtc_service::registry::SyncerHealth::new(),
         credential_signer: None,
+        issuance: vtc_service::credentials::IssuanceContext::fixed(
+            vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey,
+        ),
+        status_list_publication: Default::default(),
+        vta_link_health: Default::default(),
         audit_ks,
         audit_key_ks,
         audit_checkpoint_ks,
@@ -508,7 +521,7 @@ async fn emergency_bootstrap_clears_all_sessions_and_their_refresh_index() {
 
     run_emergency_bootstrap_with_store(
         &fix.config,
-        &fix.store,
+        fix.store.store(),
         fix.secret_store.as_ref(),
         &ephemeral_key(),
         &MockProver::accept(),
@@ -540,7 +553,7 @@ async fn happy_path_clears_admin_via_vta_and_audits_on_restart() {
 
     let outcome: EmergencyBootstrapOutcome = run_emergency_bootstrap_with_store(
         &fix.config,
-        &fix.store,
+        fix.store.store(),
         fix.secret_store.as_ref(),
         &setup_key,
         &prover,
@@ -595,7 +608,7 @@ async fn vta_rejects_unauthorized_recovery_did_and_state_unchanged() {
 
     let err = run_emergency_bootstrap_with_store(
         &fix.config,
-        &fix.store,
+        fix.store.store(),
         fix.secret_store.as_ref(),
         &setup_key,
         &prover,
@@ -636,7 +649,7 @@ async fn fresh_install_url_works_for_claim_start_after_emergency_bootstrap() {
 
     let outcome = run_emergency_bootstrap_with_store(
         &fix.config,
-        &fix.store,
+        fix.store.store(),
         fix.secret_store.as_ref(),
         &setup_key,
         &MockProver::accept(),
@@ -666,7 +679,7 @@ async fn fresh_install_url_works_for_claim_start_after_emergency_bootstrap() {
     let doc = json!({
         "id": "urn:uuid:emergency-claim-start-test",
         "type": CLAIM_START_TASK,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": clock::secs(SystemTime::now()),
         "recipient": "did:webvh:vtc.example.com:abc",
         "issuer": "did:key:z6MkAnonymousInstallCaller",
         "payload": {
@@ -713,7 +726,7 @@ async fn no_secret_in_store_yields_clean_config_error() {
     let setup_key = ephemeral_key();
     let err = run_emergency_bootstrap_with_store(
         &fix.config,
-        &fix.store,
+        fix.store.store(),
         fix.secret_store.as_ref(),
         &setup_key,
         &MockProver::accept(),
@@ -734,7 +747,7 @@ async fn outcome_install_url_falls_back_to_vtc_scheme_when_public_url_missing() 
     let fix = build_fixture(None).await;
     let outcome = run_emergency_bootstrap_with_store(
         &fix.config,
-        &fix.store,
+        fix.store.store(),
         fix.secret_store.as_ref(),
         &ephemeral_key(),
         &MockProver::accept(),

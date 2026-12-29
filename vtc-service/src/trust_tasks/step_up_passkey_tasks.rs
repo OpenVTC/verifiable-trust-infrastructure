@@ -356,13 +356,13 @@ mod tests {
     use serde_json::{Value, json};
     use uuid::Uuid;
     use vtc_audit::AuditEvent;
-    use vti_common::auth::passkey::store::{
+    use vti_passkey::store::{
         PasskeyUser, get_all_passkeys, store_credential_mapping, store_passkey_user,
     };
-    use vti_rooms_dtg::test_support::Party;
-    use webauthn_rs::prelude::{
+    use vti_passkey::webauthn::{
         CreationChallengeResponse, PublicKeyCredential, RequestChallengeResponse,
     };
+    use vti_rooms_dtg::test_support::Party;
 
     use super::super::soft_authenticator::SoftEd25519Authenticator;
     use super::super::{
@@ -382,7 +382,7 @@ mod tests {
     use trust_tasks_rs::validate::ValidatedPayload;
 
     const RP_ORIGIN: &str = "https://vtc.example.com";
-    const BREAK_GLASS: &str = "https://trusttasks.org/spec/git-ns/right/break-glass/0.2";
+    const BREAK_GLASS: &str = "https://trusttasks.org/spec/git-ns/right/break-glass/0.3";
 
     const TRANSPORTS: [JoinTransport; 3] = [
         JoinTransport::Rest,
@@ -433,12 +433,18 @@ mod tests {
         let (ccr, reg) = crate::webauthn::start_passkey_registration(
             &webauthn,
             user_uuid,
-            &vti_common::auth::passkey::AuthenticatorName::for_did(&did),
+            &vti_passkey::AuthenticatorName::for_did(&did),
             None,
+            vti_passkey::AttestationConveyance::None,
         )
         .unwrap();
         let (cred, _) = fix.admin_key.register(&ccr, RP_ORIGIN);
-        let passkey = crate::webauthn::finish_passkey_registration(&webauthn, &cred, &reg).unwrap();
+        let passkey = crate::webauthn::finish_passkey_registration(
+            &webauthn,
+            &cred,
+            vti_webauthn::rp::ceremony::MemoryStore::taken(&reg),
+        )
+        .unwrap();
         let hex_id = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
         let ks = &fix.vtc.state.passkey_ks;
         store_passkey_user(
@@ -508,7 +514,7 @@ mod tests {
         );
     }
 
-    /// A webauthn-rs result as the published `AttestationResponse` /
+    /// A relying-party result as the published `AttestationResponse` /
     /// `AssertionResponse` — what a browser's `navigator.credentials` result
     /// serialises to.
     fn published(v: impl serde::Serialize) -> Value {
@@ -673,7 +679,7 @@ mod tests {
             .prefix_iter_raw(Vec::new())
             .await
             .unwrap();
-        let mut out: Vec<(chrono::DateTime<chrono::Utc>, String)> = Vec::new();
+        let mut out: Vec<(std::time::SystemTime, String)> = Vec::new();
         for (_, value) in rows {
             if let Ok(env) = serde_json::from_slice::<vtc_audit::AuditEnvelope>(&value)
                 && let AuditEvent::StepUpPasskeyChanged(d) = env.event
@@ -992,6 +998,370 @@ mod tests {
                 .unwrap();
             assert_eq!(held.len(), 2, "{t:?}");
         }
+    }
+
+    /// Start a redemption of `issued` as the member; the finish payload for
+    /// a credential under `cred_id`.
+    async fn redemption(
+        fix: &mut Fixture,
+        transport: JoinTransport,
+        issued: &Value,
+        cred_id: &[u8],
+    ) -> Value {
+        let started = send(
+            fix,
+            transport,
+            &fix.member,
+            REDEEM_START_TYPE,
+            json!({ "token": issued["invite"]["token"], "claimCode": issued["claimCode"] }),
+        )
+        .await;
+        let started = ok(&started, "redeem/start");
+        let cred =
+            fix.member_key
+                .register_with_id(&creation(&started["options"]), RP_ORIGIN, cred_id);
+        json!({ "enrollmentId": started["enrollmentId"], "credential": published(&cred) })
+    }
+
+    /// A finished redemption cannot be finished again: its ceremony was
+    /// taken from the store. (Each finish is a fresh document, so the spine's
+    /// duplicate-id record is not what refuses it.)
+    #[tokio::test]
+    async fn a_finished_redemption_cannot_be_replayed() {
+        let mut fix = fixture().await;
+        let member = fix.member.did.clone();
+        let issued = invite_over(&mut fix, JoinTransport::Rest, &member).await;
+        let finish = redemption(&mut fix, JoinTransport::Rest, &issued, &[0x31; 16]).await;
+        let out = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.member,
+            REDEEM_FINISH_TYPE,
+            finish.clone(),
+        )
+        .await;
+        ok(&out, "first finish");
+        let out = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.member,
+            REDEEM_FINISH_TYPE,
+            finish,
+        )
+        .await;
+        assert_code(
+            &out,
+            "auth/passkey/enroll/redeem/finish:enrollmentNotFound",
+            "replay",
+        );
+    }
+
+    /// Two finishes of one redemption racing: exactly one binds a passkey.
+    #[tokio::test]
+    async fn of_concurrent_redemption_finishes_exactly_one_succeeds() {
+        let mut fix = fixture().await;
+        let member = fix.member.did.clone();
+        let issued = invite_over(&mut fix, JoinTransport::Rest, &member).await;
+        let finish = redemption(&mut fix, JoinTransport::Rest, &issued, &[0x32; 16]).await;
+        let (a, b) = tokio::join!(
+            send(
+                &fix,
+                JoinTransport::Rest,
+                &fix.member,
+                REDEEM_FINISH_TYPE,
+                finish.clone()
+            ),
+            send(
+                &fix,
+                JoinTransport::Rest,
+                &fix.member,
+                REDEEM_FINISH_TYPE,
+                finish
+            ),
+        );
+        assert_eq!(
+            [&a, &b].iter().filter(|o| o.status.is_success()).count(),
+            1,
+            "{} / {}",
+            String::from_utf8_lossy(&a.body),
+            String::from_utf8_lossy(&b.body)
+        );
+        let held = crate::step_up_passkey::credentials_of(&fix.vtc.state, &member)
+            .await
+            .unwrap();
+        assert_eq!(held.len(), 1);
+    }
+
+    /// WebAuthn L3 §7.1 step 26: a step-up passkey under a credential id
+    /// already registered with the community — here an administrator's
+    /// session passkey — is refused, and the member holds none after.
+    #[tokio::test]
+    async fn a_step_up_passkey_under_a_taken_credential_id_is_refused() {
+        let mut fix = fixture().await;
+        let member = fix.member.did.clone();
+        let id = [0x33; 16];
+        store_credential_mapping(&fix.vtc.state.passkey_ks, &hex::encode(id), Uuid::new_v4())
+            .await
+            .unwrap();
+        let issued = invite_over(&mut fix, JoinTransport::Rest, &member).await;
+        let finish = redemption(&mut fix, JoinTransport::Rest, &issued, &id).await;
+        let out = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.member,
+            REDEEM_FINISH_TYPE,
+            finish,
+        )
+        .await;
+        assert_code(
+            &out,
+            "auth/passkey/enroll/redeem/finish:attestationInvalid",
+            "a taken credential id",
+        );
+        assert!(
+            String::from_utf8_lossy(&out.body).contains("already registered"),
+            "{}",
+            String::from_utf8_lossy(&out.body)
+        );
+        let held = crate::step_up_passkey::credentials_of(&fix.vtc.state, &member)
+            .await
+            .unwrap();
+        assert!(held.is_empty());
+    }
+
+    /// Set `[webauthn.attestation.require]` for `role` on the running service.
+    async fn require(fix: &Fixture, role: crate::config::PasskeyRole, level: &str) {
+        let level: vti_passkey::AttestationRequirement =
+            serde_json::from_value(json!(level)).unwrap();
+        let mut cfg = fix.vtc.state.config.write().await;
+        let r = &mut cfg.webauthn.attestation.require;
+        match role {
+            crate::config::PasskeyRole::Admin => r.admin = level,
+            crate::config::PasskeyRole::StepUp => r.step_up = level,
+            crate::config::PasskeyRole::Member => r.member = level,
+        }
+    }
+
+    /// `[webauthn.attestation.require] step_up`: a passkey whose attestation
+    /// does not meet it (the soft authenticator sends none) is refused at
+    /// redemption with the one generic refusal, and nothing is bound.
+    #[tokio::test]
+    async fn a_step_up_passkey_not_meeting_the_attestation_requirement_is_refused_at_redeem() {
+        let mut fix = fixture().await;
+        let member = fix.member.did.clone();
+        require(&fix, crate::config::PasskeyRole::StepUp, "attested").await;
+        let issued = invite_over(&mut fix, JoinTransport::Rest, &member).await;
+        let finish = redemption(&mut fix, JoinTransport::Rest, &issued, &[0x44; 16]).await;
+        let out = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.member,
+            REDEEM_FINISH_TYPE,
+            finish,
+        )
+        .await;
+        assert_code(
+            &out,
+            "auth/passkey/enroll/redeem/finish:attestationInvalid",
+            "an unattested step-up passkey",
+        );
+        let body = String::from_utf8_lossy(&out.body);
+        assert!(
+            body.contains(
+                "does not meet the attestation requirement for step-up passkeys (attested)"
+            ),
+            "{body}"
+        );
+        assert!(
+            crate::step_up_passkey::credentials_of(&fix.vtc.state, &member)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Raised after registration, the requirement is enforced at use: the
+    /// member's step-up passkey no longer answers a bound step-up, and the
+    /// administrator's console passkey no longer gives the invite gesture.
+    #[tokio::test]
+    async fn a_step_up_answer_from_a_passkey_not_meeting_the_requirement_is_refused() {
+        let mut fix = fixture().await;
+        let member = fix.member.did.clone();
+        let issued = invite_over(&mut fix, JoinTransport::Rest, &member).await;
+        redeem_over(&mut fix, JoinTransport::Rest, &issued).await;
+
+        require(&fix, crate::config::PasskeyRole::StepUp, "certified").await;
+        let request = bound_request(&fix, &member).await;
+        let assertion = fix
+            .member_key
+            .authenticate(&request_options(&request["webauthn"]), RP_ORIGIN);
+        let out = approve(&fix, JoinTransport::Rest, &fix.member, &request, &assertion).await;
+        assert_code(
+            &out,
+            "auth/step-up/approve-response:assertionInvalid",
+            "a step-up passkey below the requirement",
+        );
+        let gate = bound_step_up::redeem_or_request(
+            &fix.vtc.state,
+            &member,
+            BREAK_GLASS,
+            &break_glass(),
+            "break the glass",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(gate, Gate::Required(_)), "nothing was recorded");
+
+        // The administrator's session passkey, under `require.admin`.
+        require(&fix, crate::config::PasskeyRole::Admin, "attested").await;
+        let other = fix.other.did.clone();
+        let doc = signed(
+            &fix.admin,
+            INVITE_TYPE,
+            json!({ "subject": other, "purpose": "stepUp" }),
+        )
+        .await;
+        let first = dispatch_doc(&fix, JoinTransport::Rest, &fix.admin, &doc).await;
+        let request = step_up_request(&first);
+        let assertion = fix
+            .admin_key
+            .authenticate(&request_options(&request["webauthn"]), RP_ORIGIN);
+        let out = approve(&fix, JoinTransport::Rest, &fix.admin, &request, &assertion).await;
+        assert_code(
+            &out,
+            "auth/step-up/approve-response:assertionInvalid",
+            "a console passkey below the admin requirement",
+        );
+    }
+
+    /// For a holder who is an administrator, a step-up passkey must meet the
+    /// stricter of `step_up` and `admin`: with `admin = "attested"` and
+    /// `step_up = "any"`, a member's unattested step-up passkey answers — until
+    /// the member is promoted to administrator.
+    #[tokio::test]
+    async fn an_administrators_step_up_passkey_must_also_meet_the_admin_requirement() {
+        let mut fix = fixture().await;
+        let member = fix.member.did.clone();
+        let issued = invite_over(&mut fix, JoinTransport::Rest, &member).await;
+        redeem_over(&mut fix, JoinTransport::Rest, &issued).await;
+        require(&fix, crate::config::PasskeyRole::Admin, "attested").await;
+
+        // Not an administrator: `step_up` (any) alone applies.
+        let request = bound_request(&fix, &member).await;
+        let assertion = fix
+            .member_key
+            .authenticate(&request_options(&request["webauthn"]), RP_ORIGIN);
+        let out = approve(&fix, JoinTransport::Rest, &fix.member, &request, &assertion).await;
+        ok(&out, "a member's step-up passkey at step_up = any");
+        let gate = bound_step_up::redeem_or_request(
+            &fix.vtc.state,
+            &member,
+            BREAK_GLASS,
+            &break_glass(),
+            "break the glass",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(gate, Gate::Satisfied), "the approval was recorded");
+
+        // Promoted: the same passkey now falls below `admin`.
+        let mut entry = crate::acl::get_acl_entry(&fix.vtc.state.acl_ks, &member)
+            .await
+            .unwrap()
+            .expect("the member's ACL entry");
+        entry.admin = crate::acl::AdminAuthority::community_admin();
+        crate::acl::store_acl_entry(&fix.vtc.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        let request = bound_request(&fix, &member).await;
+        let assertion = fix
+            .member_key
+            .authenticate(&request_options(&request["webauthn"]), RP_ORIGIN);
+        let out = approve(&fix, JoinTransport::Rest, &fix.member, &request, &assertion).await;
+        assert_code(
+            &out,
+            "auth/step-up/approve-response:assertionInvalid",
+            "an administrator's step-up passkey below the admin requirement",
+        );
+
+        // Redemption reads the same rule (`passkey_meets_requirement` at
+        // `register`): for the promoted holder, `admin` is required as well,
+        // and for anyone else it is not.
+        let cfg = fix
+            .vtc
+            .state
+            .config
+            .read()
+            .await
+            .webauthn
+            .attestation
+            .clone();
+        let holder = crate::webauthn::requirement_for_holder(
+            &fix.vtc.state,
+            &cfg,
+            crate::config::PasskeyRole::StepUp,
+            &member,
+        )
+        .await;
+        assert!(holder.also.is_some(), "an administrator: admin applies too");
+        let stranger = crate::webauthn::requirement_for_holder(
+            &fix.vtc.state,
+            &cfg,
+            crate::config::PasskeyRole::StepUp,
+            "did:key:z6MkNotAnAdministratorOfThisCommunity",
+        )
+        .await;
+        assert!(
+            stranger.also.is_none(),
+            "not an administrator: step_up only"
+        );
+    }
+
+    /// A finished revocation cannot be finished again.
+    #[tokio::test]
+    async fn a_finished_revocation_cannot_be_replayed() {
+        let mut fix = fixture().await;
+        let member = fix.member.did.clone();
+        let issued = invite_over(&mut fix, JoinTransport::Rest, &member).await;
+        let cred = redeem_over(&mut fix, JoinTransport::Rest, &issued).await;
+        let started = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.admin,
+            REVOKE_START_TYPE,
+            json!({ "credentialId": cred, "subject": member }),
+        )
+        .await;
+        let started = ok(&started, "revoke/start");
+        let uv = fix
+            .admin_key
+            .authenticate(&request_options(&started["uvOptions"]), RP_ORIGIN);
+        let finish = json!({
+            "revocationId": started["revocationId"],
+            "uvCredential": published(&uv),
+        });
+        let out = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.admin,
+            REVOKE_FINISH_TYPE,
+            finish.clone(),
+        )
+        .await;
+        ok(&out, "first finish");
+        let out = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.admin,
+            REVOKE_FINISH_TYPE,
+            finish,
+        )
+        .await;
+        assert_code(
+            &out,
+            "auth/passkey/revoke/finish:revocationNotFound",
+            "replay",
+        );
     }
 
     // ── use: auth/step-up/approve-response ───────────────────────────────
@@ -1566,7 +1936,7 @@ mod tests {
             );
 
             let mut departed = crate::members::Member::fresh(&fix.other.did);
-            departed.removed_at = Some(chrono::Utc::now());
+            departed.removed_at = Some(std::time::SystemTime::now());
             crate::members::store_member(&fix.vtc.state.members_ks, &departed)
                 .await
                 .unwrap();

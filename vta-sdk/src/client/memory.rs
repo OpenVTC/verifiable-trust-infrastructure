@@ -201,6 +201,45 @@ impl VtaClient {
         .await
     }
 
+    /// `vta/memory/get/0.3` — [`Self::memory_get_for`], each item naming its
+    /// `writer`: the DID the VTA authenticated as the caller of the write that
+    /// produced it, or null where it holds no record. Needs a VTA that serves
+    /// 0.3.
+    pub async fn memory_get_attributed(
+        &self,
+        context_id: &str,
+        keys: &[&str],
+        purpose: Option<&str>,
+    ) -> Result<Value, VtaError> {
+        let mut payload = json!({ "contextId": context_id, "keys": keys });
+        with_purpose(&mut payload, purpose);
+        self.dispatch_trust_task(
+            trust_tasks::TASK_VTA_MEMORY_GET_0_3,
+            payload,
+            MEMORY_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/memory/list/0.4` — [`Self::memory_list_page_for`], each item
+    /// naming its `writer`, as [`Self::memory_get_attributed`].
+    pub async fn memory_list_page_attributed(
+        &self,
+        context_id: &str,
+        query: serde_json::Map<String, Value>,
+        purpose: Option<&str>,
+    ) -> Result<Value, VtaError> {
+        let mut payload = Value::Object(query);
+        payload["contextId"] = json!(context_id);
+        with_purpose(&mut payload, purpose);
+        self.dispatch_trust_task(
+            trust_tasks::TASK_VTA_MEMORY_LIST_0_4,
+            payload,
+            MEMORY_TT_TIMEOUT,
+        )
+        .await
+    }
+
     /// `vta/memory/put/0.3` — [`Self::memory_put_versioned`], disclosing a
     /// conflict's current value only for `purpose`. A purpose the caller's
     /// entry does not grant is refused before anything is written.

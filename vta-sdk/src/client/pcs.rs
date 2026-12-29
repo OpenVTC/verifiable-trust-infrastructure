@@ -228,12 +228,13 @@ impl VtaClient {
     ///
     /// # Why the voter tasks have JSON forms
     ///
-    /// The typed voter methods round-trip through generated structs that hold timestamps as
-    /// chrono `DateTime`s, and that changes bytes. A manifest the community published with
-    /// `votingOpensAt: "2027-01-01T00:00:00.000Z"` reaches the VTA as `…T00:00:00Z` — another
-    /// manifest, whose digest is not the community's, so the ticket is refused. A signed read, a
-    /// cast or a ticket request coming back through a typed response is re-serialised the same
-    /// way, and is no longer the bytes its proof covers.
+    /// The typed voter methods round-trip through generated structs. Until `trust-tasks-rs`
+    /// 0.46 those held timestamps as chrono `DateTime`s, which changed bytes: a manifest the
+    /// community published with `votingOpensAt: "2027-01-01T00:00:00.000Z"` reached the VTA as
+    /// `…T00:00:00Z` — another manifest, whose digest is not the community's. Timestamps now
+    /// keep the text they were read from, but a typed round trip is still a re-serialisation,
+    /// and a manifest, a signed read, a cast or a ticket request has to be the bytes its digest
+    /// or proof covers.
     ///
     /// A caller carrying documents between the community, the VTA and the ballot box should use
     /// the `_json` forms: [`Self::pcs_voter_read_json`], [`Self::pcs_voter_register_json`],
@@ -345,8 +346,9 @@ impl VtaClient {
     /// credential (VTI-VOT-025). A community that answers it `indeterminate` is sent the same
     /// document again, after any `retryAfter` and with backoff.
     ///
-    /// Re-serialises timestamps; to carry signed documents byte for byte use
+    /// Re-serialises the document; to carry signed documents byte for byte use
     /// [`Self::pcs_voter_register_json`].
+    #[allow(deprecated)] // superseded by 0.6, which only a newer VTA serves
     pub async fn pcs_voter_register(
         &self,
         req: &pcs::voter::register::v0_5::Payload,
@@ -364,7 +366,7 @@ impl VtaClient {
     /// carries the member's presentation of it, issued by `memberOf` where that is named
     /// (VTI-VOT-015, VTI-VOT-016).
     ///
-    /// Re-serialises timestamps; to carry signed documents byte for byte use
+    /// Re-serialises the document; to carry signed documents byte for byte use
     /// [`Self::pcs_voter_read_json`].
     #[allow(deprecated)] // superseded by 0.7, which only a newer VTA serves
     pub async fn pcs_voter_read(
@@ -381,7 +383,7 @@ impl VtaClient {
 
     /// `vta/pcs/voter/accept/0.1` — unblind the community's answer into the ticket.
     ///
-    /// Re-serialises timestamps; to carry signed documents byte for byte use
+    /// Re-serialises the document; to carry signed documents byte for byte use
     /// [`Self::pcs_voter_accept_json`].
     pub async fn pcs_voter_accept(
         &self,
@@ -398,8 +400,9 @@ impl VtaClient {
     /// `vta/pcs/vote/0.4` — the signed cast document. Send it to the ballot box yourself, from
     /// your own connection, and resend that same document if the answer is lost.
     ///
-    /// Re-serialises timestamps; to carry signed documents byte for byte use
+    /// Re-serialises the document; to carry signed documents byte for byte use
     /// [`Self::pcs_vote_json`].
+    #[allow(deprecated)] // superseded by 0.6, which only a newer VTA serves
     pub async fn pcs_vote(
         &self,
         req: &pcs::vote::v0_4::Payload,
@@ -411,8 +414,9 @@ impl VtaClient {
     /// `vta/pcs/voter/receipt/0.1` — keep a receipt, and check its inclusion in a head the
     /// community kept.
     ///
-    /// Re-serialises timestamps; to carry signed documents byte for byte use
+    /// Re-serialises the document; to carry signed documents byte for byte use
     /// [`Self::pcs_voter_receipt_json`].
+    #[allow(deprecated)] // superseded by 0.2, which only a newer VTA serves
     pub async fn pcs_voter_receipt(
         &self,
         req: &pcs::voter::receipt::v0_1::Payload,
@@ -448,8 +452,9 @@ impl VtaClient {
     /// sealed or tallied-encrypted election, under the election key `voting/trustees/status`
     /// reports. Send it as [`Self::pcs_vote`]'s.
     ///
-    /// Re-serialises timestamps; to carry signed documents byte for byte use
+    /// Re-serialises the document; to carry signed documents byte for byte use
     /// [`Self::pcs_vote_encrypted_json`].
+    #[allow(deprecated)] // superseded by 0.6, which only a newer VTA serves
     pub async fn pcs_vote_encrypted(
         &self,
         req: &pcs::vote_encrypted::v0_5::Payload,
@@ -463,6 +468,7 @@ impl VtaClient {
     }
 
     /// `vta/pcs/trustee/enrol/0.4` — the trustee's transport key, and its signed enrolment.
+    #[allow(deprecated)] // superseded by 0.5, which only a newer VTA serves
     pub async fn pcs_trustee_enrol(
         &self,
         req: &pcs::trustee::enrol::v0_4::Payload,
@@ -476,6 +482,7 @@ impl VtaClient {
     }
 
     /// `vta/pcs/trustee/deal/0.5` — the trustee's dealing, signed.
+    #[allow(deprecated)] // superseded by 0.6, which only a newer VTA serves
     pub async fn pcs_trustee_deal(
         &self,
         req: &pcs::trustee::deal::v0_5::Payload,
@@ -490,6 +497,7 @@ impl VtaClient {
 
     /// `vta/pcs/trustee/keys/0.5` — check the shares dealt and confirm; with the formed election
     /// key, keep the trustee's share of it.
+    #[allow(deprecated)] // superseded by 0.6, which only a newer VTA serves
     pub async fn pcs_trustee_keys(
         &self,
         req: &pcs::trustee::keys::v0_5::Payload,
@@ -503,6 +511,7 @@ impl VtaClient {
     }
 
     /// `vta/pcs/trustee/justify/0.5` — answer a complaint with the share that was dealt.
+    #[allow(deprecated)] // superseded by 0.6, which only a newer VTA serves
     pub async fn pcs_trustee_justify(
         &self,
         req: &pcs::trustee::justify::v0_5::Payload,
@@ -516,6 +525,7 @@ impl VtaClient {
     }
 
     /// `vta/pcs/trustee/decrypt/0.1` — the trustee's partial decryptions, signed.
+    #[allow(deprecated)] // superseded by 0.3, which only a newer VTA serves
     pub async fn pcs_trustee_decrypt(
         &self,
         req: &pcs::trustee::decrypt::v0_2::Payload,
@@ -531,6 +541,7 @@ impl VtaClient {
     /// `vta/pcs/trustee/read/0.4` — `voting/trustees/status` or `voting/election/show`, signed as
     /// the trustee, to send to the ballot box yourself: a private board answers them only to a
     /// trustee.
+    #[allow(deprecated)] // superseded by 0.5, which only a newer VTA serves
     pub async fn pcs_trustee_read(
         &self,
         req: &pcs::trustee::read::v0_4::Payload,

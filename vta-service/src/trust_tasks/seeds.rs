@@ -59,7 +59,7 @@ pub(super) async fn handle_rotate(
     match operations::seeds::rotate_seed(
         &state.keys_ks,
         &state.imported_ks,
-        &state.seed_store,
+        state.key_engine.instance_seed_store(),
         &state.audit_sink,
         auth,
         req.mnemonic.as_deref(),

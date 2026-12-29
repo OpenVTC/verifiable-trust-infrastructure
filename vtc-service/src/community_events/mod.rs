@@ -28,18 +28,27 @@
 
 #[cfg(feature = "vetting-pcs")]
 pub mod anonymity;
+pub mod attachments;
 pub mod door;
+pub mod feedback;
 pub mod hosts;
 pub mod identity;
 pub mod invitations;
+pub mod meetings;
 pub mod policy;
+pub mod poll_notices;
+pub mod polls;
+pub mod publication;
 pub mod series;
+pub mod sessions;
+pub mod ticket_door;
 pub mod tickets;
 
+use crate::clock;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Duration, LocalResult, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vti_common::error::AppError;
@@ -90,6 +99,20 @@ pub struct EventsConfig {
     /// published (VTI-EVT-217). Never below 10, whatever is configured.
     #[serde(default = "ten")]
     pub anonymity_floor: u32,
+    /// Days after an event ends that a room bound to its roster stays bound (VTI-EVT-241):
+    /// what was said there is what the event produced. Then the binding is removed, and each
+    /// admission nothing else covers is withdrawn. Default 90.
+    #[serde(default = "ninety")]
+    pub room_retention_days: u32,
+    /// Booking pages (`vtc/booking/*`, VTI-BKG-001 – 053, [`crate::booking`]): whether members
+    /// may offer pages where others book time with them. Default on, wherever events are.
+    #[serde(default = "yes")]
+    pub booking_pages: bool,
+    /// Bookable resources (`vtc/resources/*`, VTI-RES-001 – 063, [`crate::resources`]): whether
+    /// the community lets its members book the rooms, equipment and vehicles it owns. Default
+    /// on, wherever events are (a community offering resources offers events, VTI-RES preamble).
+    #[serde(default = "yes")]
+    pub resources: bool,
 }
 
 fn twenty() -> u32 {
@@ -105,6 +128,9 @@ fn ten() -> u32 {
 fn thirty() -> u32 {
     30
 }
+fn ninety() -> u32 {
+    90
+}
 
 impl Default for EventsConfig {
     fn default() -> Self {
@@ -116,6 +142,9 @@ impl Default for EventsConfig {
             announcements_per_day: 10,
             anonymous: false,
             anonymity_floor: 10,
+            room_retention_days: 90,
+            booking_pages: true,
+            resources: true,
         }
     }
 }
@@ -210,7 +239,7 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
         }
         None => (rest, None),
     };
-    let mut total = Duration::zero();
+    let mut total = Duration::ZERO;
     let mut take = |part: &str, units: &[(char, i64)]| -> Option<()> {
         let mut num = String::new();
         let mut last = None;
@@ -224,7 +253,7 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
                 return None;
             }
             let n: i64 = num.parse().ok()?;
-            total = total.checked_add(&Duration::seconds(n.checked_mul(units[pos].1)?))?;
+            total = total.checked_add(clock::seconds(n.checked_mul(units[pos].1)?))?;
             num.clear();
             last = Some(pos);
         }
@@ -254,49 +283,33 @@ impl When {
     /// # Errors
     /// An unknown zone, a malformed start or duration, or an all-day event whose start is not
     /// midnight or whose duration is not whole days.
-    pub fn interval(&self) -> Result<(DateTime<Utc>, DateTime<Utc>), WhenError> {
-        let tz: chrono_tz::Tz = self
-            .time_zone
-            .parse()
-            .map_err(|_| WhenError::TimeZoneUnknown(self.time_zone.clone()))?;
-        let local = NaiveDateTime::parse_from_str(&self.start, "%Y-%m-%dT%H:%M:%S")
-            .map_err(|_| WhenError::Invalid("`start` is not a local date-time".into()))?;
+    pub fn interval(&self) -> Result<(SystemTime, SystemTime), WhenError> {
+        let tz = clock::zone(&self.time_zone)
+            .ok_or_else(|| WhenError::TimeZoneUnknown(self.time_zone.clone()))?;
+        let local = clock::parse_local(&self.start)
+            .ok_or_else(|| WhenError::Invalid("`start` is not a local date-time".into()))?;
         let duration = parse_duration(&self.duration)
             .ok_or_else(|| WhenError::Invalid("`duration` is not a JSCalendar duration".into()))?;
         if self.show_without_time == Some(true) {
-            if local.time() != chrono::NaiveTime::MIN {
+            if local.time() != jiff::civil::Time::midnight() {
                 return Err(WhenError::Invalid(
                     "an all-day event starts at T00:00:00".into(),
                 ));
             }
-            if duration.num_seconds() % 86_400 != 0 || duration.is_zero() {
+            if duration.as_secs() % 86_400 != 0 || duration.is_zero() {
                 return Err(WhenError::Invalid(
                     "an all-day event lasts whole days".into(),
                 ));
             }
         }
-        let start = resolve_local(&tz, local)
+        let start = clock::resolve_local(&tz, local)
             .ok_or_else(|| WhenError::Invalid("`start` does not exist in the zone".into()))?;
         let end = start
-            .checked_add_signed(duration)
+            .checked_add(duration)
+            .filter(|end| *end <= clock::latest())
             .ok_or_else(|| WhenError::Invalid("`duration` is too long".into()))?;
         Ok((start, end))
     }
-}
-
-/// A local time in `tz` as an instant: the first of two where the zone repeats it, and the
-/// first time that exists after a gap where the zone skips it (RFC 5545 §3.3.5).
-fn resolve_local(tz: &chrono_tz::Tz, local: NaiveDateTime) -> Option<DateTime<Utc>> {
-    for step in 0..=16 {
-        let candidate = local + Duration::minutes(15 * step);
-        match tz.from_local_datetime(&candidate) {
-            LocalResult::Single(t) | LocalResult::Ambiguous(t, _) => {
-                return Some(t.with_timezone(&Utc));
-            }
-            LocalResult::None => continue,
-        }
-    }
-    None
 }
 
 // ─── records ─────────────────────────────────────────────────────────────
@@ -365,7 +378,8 @@ pub struct Calendar {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counts_attendance: Option<bool>,
     pub state: CalendarState,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 /// `EventSelfCheckIn` (VTI-EVT-164).
@@ -444,7 +458,8 @@ pub struct EventIdentity {
     pub authority: crate::groups::Authority,
     /// When the authority was revoked, if it was (VTI-EVT-142).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub revoked_at: Option<SystemTime>,
 }
 
 /// `EventLifecycle` (VTI-EVT-004).
@@ -534,15 +549,29 @@ pub struct EventRecord {
     /// On a published `anonymous` event: `EventAnonymity` (VTI-EVT-213).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anonymity: Option<Value>,
+    /// On a booking: the booking it is (VTI-BKG-050, [`crate::booking`]). Its audience is its
+    /// hosts and the booker only: nobody is admitted by its `audience`, its calendar's runners
+    /// do not run it, and its hosts are `created_by` — the page's owner, who hosts every booking
+    /// on it — and [`EventRecord::booking_hosts`] (VTI-BKG-067).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub booking: Option<String>,
+    /// On a booking of a team page: the hosts it books besides the page's owner (VTI-BKG-063,
+    /// 064, 067).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub booking_hosts: Vec<String>,
     pub sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub published_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub published_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cancelled_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub cancelled_at: Option<SystemTime>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
     /// The creator's directory entry.
     pub created_by: String,
 }
@@ -588,16 +617,15 @@ pub struct Settings {
     pub capacity: Option<u32>,
     pub waitlist: bool,
     pub plus_ones: u32,
-    pub opens_at: Option<DateTime<Utc>>,
-    pub closes_at: Option<DateTime<Utc>>,
+    pub opens_at: Option<SystemTime>,
+    pub closes_at: Option<SystemTime>,
     pub questions: Vec<Value>,
     pub code_of_conduct: Option<String>,
 }
 
-fn instant(v: Option<&Value>) -> Option<DateTime<Utc>> {
+fn instant(v: Option<&Value>) -> Option<SystemTime> {
     v.and_then(Value::as_str)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+        .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
 }
 
 impl Settings {
@@ -643,13 +671,13 @@ impl EventRecord {
     /// # Errors
     /// As [`When::interval`]; a stored event was checked when written, so only a zone a later
     /// database no longer knows fails here.
-    pub fn interval(&self) -> Result<(DateTime<Utc>, DateTime<Utc>), WhenError> {
+    pub fn interval(&self) -> Result<(SystemTime, SystemTime), WhenError> {
         self.when.interval()
     }
 
     /// Whether it has ended at `now` — read from its time, never stored (VTI-EVT-004).
     #[must_use]
-    pub fn ended(&self, now: DateTime<Utc>) -> bool {
+    pub fn ended(&self, now: SystemTime) -> bool {
         if self.recurrence.is_some() {
             // A series has ended when its last occurrence has (VTI-EVT-194).
             return series::all(self).is_ok_and(|all| all.iter().all(|o| o.end <= now));
@@ -670,7 +698,7 @@ impl EventRecord {
 
     /// When registrations close: `closesAt`, or the event's start (VTI-EVT-038).
     #[must_use]
-    pub fn closes_at(&self) -> Option<DateTime<Utc>> {
+    pub fn closes_at(&self) -> Option<SystemTime> {
         self.closes_at_for(None)
     }
 
@@ -678,7 +706,7 @@ impl EventRecord {
     /// registration for a whole series stays open until its last occurrence starts, since it
     /// counts for every occurrence not yet ended (VTI-EVT-194).
     #[must_use]
-    pub fn closes_at_for(&self, occurrence: Option<&series::Occurrence>) -> Option<DateTime<Utc>> {
+    pub fn closes_at_for(&self, occurrence: Option<&series::Occurrence>) -> Option<SystemTime> {
         if let Some(t) = self.settings().closes_at {
             return Some(t);
         }
@@ -697,6 +725,20 @@ impl EventRecord {
     #[must_use]
     pub fn threshold(&self) -> u32 {
         self.count_threshold.unwrap_or(DEFAULT_COUNT_THRESHOLD)
+    }
+
+    /// Whether this event is a booking (VTI-BKG-050): seen only by its page's host and its
+    /// booker, never through its audience.
+    #[must_use]
+    pub fn is_booking(&self) -> bool {
+        self.booking.is_some()
+    }
+
+    /// Whether `entry` hosts this booking: its page's owner, or a host it books (VTI-BKG-067).
+    #[must_use]
+    pub fn booking_hosted_by(&self, entry: &str) -> bool {
+        self.is_booking()
+            && (self.created_by == entry || self.booking_hosts.iter().any(|h| h == entry))
     }
 }
 
@@ -764,6 +806,11 @@ pub struct Registration {
     /// A guest — a party who is no member (VTI-EVT-151); `registrant_did` names them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guest: bool,
+    /// A member registered under a persona (VTI-EVT-230); `registrant_did` is the persona
+    /// identifier, and nothing here leads to the member. Named on a `visible` roster by that
+    /// identifier, where a partner's member or a guest is only counted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persona: bool,
     /// Their check-in, where one is recorded (VTI-EVT-165). Who did not check in is never
     /// recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -771,6 +818,13 @@ pub struct Registration {
     /// Their ticket, kept exactly as issued (VTI-EVT-170, VTI-EVT-174).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<Ticket>,
+    /// The revocation slot an owed ticket names, recorded **before** the ticket is signed
+    /// and reused by every attempt until a ticket is stored (R2.1): an attempt the VTA
+    /// never answered spends no further slot, and a slot a lost ticket may name always has
+    /// an owner to revoke it ([`tickets::sweep`] sets its bit once the ticket is no longer
+    /// owed). `None` once the ticket is stored, which then holds the slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_slot: Option<u32>,
     /// On a series registered by occurrence: the occurrence, by its original start
     /// (VTI-EVT-194). Part of the registration's key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -787,13 +841,16 @@ pub struct Registration {
     pub code_of_conduct_acknowledged: Option<String>,
     /// When it joined the waitlist: the queue's order (VTI-EVT-033).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waitlisted_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub waitlisted_at: Option<SystemTime>,
     pub roster: Roster,
     pub event_sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 /// `EventCheckInMethod` (VTI-EVT-162 – 164).
@@ -804,6 +861,8 @@ pub enum CheckInMethod {
     Staff,
     #[serde(rename = "self")]
     SelfCheckIn,
+    /// A ticket presented at the door over OpenID4VP (VTI-EVT-173).
+    Ticket,
 }
 
 impl CheckInMethod {
@@ -813,6 +872,7 @@ impl CheckInMethod {
             Self::Challenge => "challenge",
             Self::Staff => "staff",
             Self::SelfCheckIn => "self",
+            Self::Ticket => "ticket",
         }
     }
 }
@@ -821,7 +881,8 @@ impl CheckInMethod {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckIn {
-    pub at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub at: SystemTime,
     pub method: CheckInMethod,
     /// Door staff who checked them in by name (VTI-EVT-163), by entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -836,7 +897,8 @@ pub struct CheckIn {
 pub struct Ticket {
     /// The signed credential, exactly as issued.
     pub credential: Value,
-    pub valid_until: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub valid_until: SystemTime,
     /// Its slot in the community's revocation list.
     pub status_list_index: u32,
     #[serde(default)]
@@ -853,7 +915,8 @@ pub struct Report {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     #[serde(default)]
     pub closed: bool,
 }
@@ -977,7 +1040,7 @@ pub async fn community_calendar(ks: &KeyspaceHandle) -> Result<Calendar, AppErro
         self_check_in: SelfCheckIn::None,
         counts_attendance: None,
         state: CalendarState::Active,
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
     };
     put_calendar(ks, &cal).await?;
     Ok(cal)
@@ -1017,6 +1080,10 @@ pub async fn delete_event(ks: &KeyspaceHandle, id: &str) -> Result<(), AppError>
         ks.remove(mreg_key(&reg.entry_id, &held)).await?;
         ks.remove(reg_key(id, &reg.slot())).await?;
     }
+    ticket_door::forget_used(ks, id).await?;
+    attachments::on_event_deleted(ks, id).await?;
+    // Its programme, its requests to speak and its seats (VTI-EVT-311).
+    sessions::on_event_deleted(ks, id).await?;
     ks.remove(evt_key(id)).await
 }
 
@@ -1060,7 +1127,14 @@ pub async fn put_registration(ks: &KeyspaceHandle, reg: &Registration) -> Result
     };
     ks.insert_raw(mreg_key(&reg.entry_id, &held), Vec::new())
         .await?;
-    ks.insert(reg_key(&reg.event_id, &slot), reg).await
+    ks.insert(reg_key(&reg.event_id, &slot), reg).await?;
+    // A seat is held only while its registration is `going` (VTI-EVT-308).
+    if reg.status != RegStatus::Going {
+        sessions::release_seats_of(ks, &reg.registration_id).await?;
+    }
+    // A room bound to the event follows its roster (VTI-EVT-241).
+    crate::groups::bindings::kick();
+    Ok(())
 }
 
 /// Remove one registration and its indexes, as moving it to a series' continuation does
@@ -1073,6 +1147,7 @@ pub async fn remove_registration(ks: &KeyspaceHandle, reg: &Registration) -> Res
         Some(o) => format!("{}@{o}", reg.event_id),
         None => reg.event_id.clone(),
     };
+    sessions::release_seats_of(ks, &reg.registration_id).await?;
     ks.remove(rid_key(&reg.registration_id)).await?;
     ks.remove(mreg_key(&reg.entry_id, &held)).await?;
     ks.remove(reg_key(&reg.event_id, &reg.slot())).await
@@ -1210,11 +1285,7 @@ pub fn regs_for(regs: &[Registration], occurrence: Option<&str>) -> Vec<Registra
 /// [`promote`], applied to each occurrence on its own where the series is registered by
 /// occurrence (VTI-EVT-195), else to the event.
 #[must_use]
-pub fn promote_all(
-    ev: &EventRecord,
-    regs: &[Registration],
-    now: DateTime<Utc>,
-) -> Vec<Registration> {
+pub fn promote_all(ev: &EventRecord, regs: &[Registration], now: SystemTime) -> Vec<Registration> {
     if ev.registration_scope != Some(RegScope::Occurrence) {
         return promote(ev, regs, now);
     }
@@ -1265,7 +1336,7 @@ pub fn waitlist_position(regs: &[Registration], registration_id: &str) -> Option
 /// not (VTI-EVT-033). Joining a waitlist is consent to be moved. Returns the registrations
 /// changed; the caller stores them.
 #[must_use]
-pub fn promote(ev: &EventRecord, regs: &[Registration], now: DateTime<Utc>) -> Vec<Registration> {
+pub fn promote(ev: &EventRecord, regs: &[Registration], now: SystemTime) -> Vec<Registration> {
     let settings = ev.settings();
     let mut taken = places_taken(regs);
     let mut changed = Vec::new();
@@ -1299,7 +1370,7 @@ pub async fn on_departure(
 ) -> Result<usize, AppError> {
     let _guard = WRITE_LOCK.lock().await;
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut removed = 0;
     for mut reg in registrations_by(ks, entry_id).await? {
         let live = reg.status.is_live();
@@ -1339,13 +1410,13 @@ pub async fn on_departure(
 /// A store failure.
 pub async fn sweep_answers(state: &AppState, retention_days: u32) -> Result<usize, AppError> {
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut cleared = 0;
     for ev in events(ks).await? {
         let Ok((_, end)) = ev.interval() else {
             continue;
         };
-        if end + Duration::days(i64::from(retention_days)) > now {
+        if end + clock::days(i64::from(retention_days)) > now {
             continue;
         }
         let _guard = WRITE_LOCK.lock().await;
@@ -1384,15 +1455,32 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
                 _ = KICK.notified() => {}
             }
             // Invitations and their notifications: the one sender (VTI-EVT-102).
-            if let Err(e) = invitations::settle(&state, Utc::now()).await {
+            if let Err(e) = invitations::settle(&state, SystemTime::now()).await {
                 tracing::warn!(error = %e, "event invitations could not be settled; the next pass tries again");
+            }
+            // Scheduling polls: the one sender of `schedulingPoll` (VTI-EVT-274).
+            if let Err(e) = poll_notices::settle(&state, SystemTime::now()).await {
+                tracing::warn!(error = %e, "scheduling poll notifications could not be settled; the next pass tries again");
+            }
+            // Feedback forms: opened as their events end, and the one sender of
+            // `eventFeedback` (VTI-EVT-293, VTI-NTF-076).
+            if let Err(e) = feedback::settle(&state).await {
+                tracing::warn!(error = %e, "feedback forms could not be settled; the next pass tries again");
+            }
+            // Team booking page invitations: the one sender of `bookingHost` (VTI-BKG-068).
+            if let Err(e) = crate::booking::notices::settle(&state).await {
+                tracing::warn!(error = %e, "booking host notifications could not be settled; the next pass tries again");
+            }
+            // Requests to speak at a session: the one sender of `eventSpeaker` (VTI-EVT-306).
+            if let Err(e) = sessions::notices::settle(&state).await {
+                tracing::warn!(error = %e, "speaker notifications could not be settled; the next pass tries again");
             }
             // Tickets owed, and tickets no longer valid: the one issuer and revoker
             // (VTI-EVT-170, VTI-EVT-172).
-            if let Err(e) = tickets::sweep(&state, Utc::now()).await {
+            if let Err(e) = tickets::sweep(&state, SystemTime::now()).await {
                 tracing::warn!(error = %e, "event tickets could not be settled; the next pass tries again");
             }
-            if let Err(e) = door::sweep_challenges(&state.events_ks, Utc::now()).await {
+            if let Err(e) = door::sweep_challenges(&state.events_ks, SystemTime::now()).await {
                 tracing::warn!(error = %e, "expired door challenges could not be removed");
             }
             if last_hourly.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3600)) {
@@ -1403,13 +1491,25 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
             if let Err(e) = sweep_answers(&state, days).await {
                 tracing::warn!(error = %e, "events retention sweep failed; it runs again within the hour");
             }
+            // A closed poll's answers, on the same schedule (VTI-EVT-273).
+            if let Err(e) = polls::sweep_answers(&state, days).await {
+                tracing::warn!(error = %e, "poll retention sweep failed; it runs again within the hour");
+            }
+            // Resource bookings that are over, on the same schedule (VTI-RES-061).
+            if let Err(e) = crate::resources::sweep(&state, days).await {
+                tracing::warn!(error = %e, "resource retention sweep failed; it runs again within the hour");
+            }
+            // A closed feedback form's answers, on the same schedule (VTI-EVT-298).
+            if let Err(e) = feedback::sweep(&state, days).await {
+                tracing::warn!(error = %e, "feedback retention sweep failed; it runs again within the hour");
+            }
             if let Err(e) = reconcile_reports(&state).await {
                 tracing::warn!(error = %e, "event reports could not be raised on the action list; the next pass tries again");
             }
             if let Err(e) = hosts::sweep(&state).await {
                 tracing::warn!(error = %e, "event host review sweep failed; it runs again within the hour");
             }
-            if let Err(e) = renew_identities(&state, Utc::now()).await {
+            if let Err(e) = renew_identities(&state, SystemTime::now()).await {
                 tracing::warn!(error = %e, "event identities could not be renewed; the next pass tries again");
             }
         }
@@ -1421,7 +1521,7 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
 ///
 /// # Errors
 /// A store failure.
-pub async fn renew_identities(state: &AppState, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn renew_identities(state: &AppState, now: SystemTime) -> Result<usize, AppError> {
     let ks = &state.events_ks;
     let mut renewed = 0;
     for ev in events(ks).await? {
@@ -1506,7 +1606,7 @@ pub async fn uphold_reports(
     reason: Option<&str>,
 ) -> Result<Value, AppError> {
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     {
         let _guard = WRITE_LOCK.lock().await;
         let mut ev = get_event(ks, event_id)
@@ -1667,14 +1767,37 @@ impl Viewer {
             || self.can(Capability::GroupsManage, Some(&at))
     }
 
-    /// Runs `ev`: its calendar's runners, or a host by appointment (VTI-EVT-070).
+    /// Runs `ev`: its calendar's runners, or a host by appointment (VTI-EVT-070). A booking is
+    /// run by its hosts alone — its page's owner and the hosts it books (VTI-BKG-050, 067): its
+    /// audience is its hosts and the booker, so neither a calendar runner nor an appointment
+    /// reaches it, and no other host of a team page does.
     #[must_use]
     pub fn hosts(&self, ev: &EventRecord, cal: Option<&Calendar>) -> bool {
+        if ev.is_booking() {
+            return self.active_member
+                && self
+                    .entry_id
+                    .as_deref()
+                    .is_some_and(|e| ev.booking_hosted_by(e));
+        }
         cal.is_some_and(|c| self.runs_calendar(c))
             || self.can(
                 Capability::EventsManage,
                 Some(&ResourceQualifier::Event(ev.event_id.clone())),
             )
+    }
+
+    /// Manages the resource `id` — `vtc.resources.manage` unqualified or qualified by it — or, for
+    /// `None`, may create resources: the capability unqualified (VTI-RES-002).
+    #[must_use]
+    pub fn manages_resource(&self, id: Option<&str>) -> bool {
+        self.can(Capability::ResourcesManage, None)
+            || id.is_some_and(|id| {
+                self.can(
+                    Capability::ResourcesManage,
+                    Some(&ResourceQualifier::Resource(id.to_string())),
+                )
+            })
     }
 
     /// Door staff for `ev`: its hosts, and holders of `vtc.events.checkin` at it
@@ -1686,6 +1809,22 @@ impl Viewer {
                 Capability::EventsCheckIn,
                 Some(&ResourceQualifier::Event(ev.event_id.clone())),
             )
+    }
+
+    /// Holds `role` at the meeting `ev` by appointment (VTI-EVT-257) — never by a role's
+    /// ceiling: an administrator chairs no meeting they were not appointed to.
+    #[must_use]
+    pub fn holds_meeting_role(&self, ev: &EventRecord, role: meetings::Role) -> bool {
+        self.entry
+            .as_ref()
+            .is_some_and(|e| crate::acl::appointment::appointed(e, role.kind(), &ev.event_id))
+    }
+
+    /// `ev`'s audience admits them (VTI-EVT-020). A booking's audience is its two parties, whom
+    /// a host's standing and a registration admit; nobody else (VTI-BKG-050).
+    #[must_use]
+    pub fn in_audience_of(&self, ev: &EventRecord, schema: &[FieldDef]) -> bool {
+        !ev.is_booking() && self.in_audience(&ev.audience, schema)
     }
 
     /// The audience admits them (VTI-EVT-020): an active member whom the scope and the rule
@@ -1732,8 +1871,8 @@ pub fn audience_admits(audience: &Value, subject: &Subject, schema: &[FieldDef])
 
 // ─── what is answered ────────────────────────────────────────────────────
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// `Calendar` as the wire states it.
@@ -1822,7 +1961,14 @@ pub fn event_wire(ev: &EventRecord, host: bool, regs: &[Registration], hosts: &[
             o.insert("access".into(), a.clone());
         }
     }
-    o.insert("audience".into(), ev.audience.clone());
+    // VTI-BKG-050: a booking's audience is its parties alone (`vtc/events/show` and `list`
+    // 0.5), whatever an older record stored; it is never answered as every member.
+    let audience = if ev.is_booking() {
+        json!({ "scope": "parties" })
+    } else {
+        ev.audience.clone()
+    };
+    o.insert("audience".into(), audience);
     o.insert("registration".into(), ev.registration.clone());
     o.insert("roster".into(), json!(ev.roster.as_str()));
     if ev.show_count {
@@ -1890,7 +2036,7 @@ pub fn event_wire(ev: &EventRecord, host: bool, regs: &[Registration], hosts: &[
     // (VTI-EVT-195): each occurrence has its places on its own.
     let counted = match (ev.registration_scope, &ev.recurrence) {
         (Some(RegScope::Occurrence), Some(_)) => {
-            let now = Utc::now();
+            let now = SystemTime::now();
             let next = series::all(ev).ok().and_then(|all| {
                 all.into_iter()
                     .find(|o| !o.cancelled && o.end > now)
@@ -1990,17 +2136,76 @@ pub fn registration_wire(reg: &Registration, regs: &[Registration]) -> Value {
 /// What another registrant sees of one on a `visible` roster (VTI-EVT-053).
 #[must_use]
 pub fn roster_item(reg: &Registration) -> Value {
-    json!({
-        "entryId": reg.entry_id,
+    // VTI-EVT-230: a persona is named by its persona identifier, never by the member.
+    let mut item = json!({
         "status": reg.status.as_str(),
         "guests": reg.guests,
-    })
+    });
+    match (&reg.registrant_did, reg.persona) {
+        (Some(did), true) => item["registrantDid"] = json!(did),
+        _ => item["entryId"] = json!(reg.entry_id),
+    }
+    item
+}
+
+/// Who a `visible` roster names (VTI-EVT-053, 134, 153, 213, 230): a member registered by
+/// the identifier they are a member by, or a member registered under a persona. A partner's
+/// member and a guest are counted in `othersGoing`; an anonymous registration is neither
+/// named nor counted there.
+#[must_use]
+pub fn roster_names(reg: &Registration) -> bool {
+    // Only the PCS door (feature `vetting-pcs`) makes an anonymous registration.
+    #[cfg(feature = "vetting-pcs")]
+    if anonymity::is_anonymous_key(&reg.entry_id) {
+        return false;
+    }
+    match &reg.registrant_did {
+        None => true,
+        Some(_) => reg.persona && !reg.guest,
+    }
+}
+
+/// Whether a `visible` roster counts `reg` in `othersGoing` rather than naming it: a
+/// partner's member or a guest (VTI-EVT-134, VTI-EVT-153).
+#[must_use]
+pub fn roster_counts_only(reg: &Registration) -> bool {
+    reg.registrant_did.is_some() && !roster_names(reg)
 }
 
 /// `EventRef`: what a receipt says of the event (VTI-EVT-092).
 #[must_use]
 pub fn event_ref(ev: &EventRecord) -> Value {
     event_ref_for(ev, None)
+}
+
+/// `EventCheckIn` as door staff and the registrant see it.
+/// A registrant's check-in to `occurrence` (VTI-EVT-195), or to the event.
+#[must_use]
+pub fn check_in_wire_for(reg: &Registration, occurrence: Option<&str>) -> Value {
+    let Some(c) = reg.check_in_for(occurrence) else {
+        return Value::Null;
+    };
+    let kind = if reg.guest {
+        "guest"
+    } else if reg.registrant_did.is_some() {
+        "partner"
+    } else {
+        "member"
+    };
+    let mut o = Map::new();
+    o.insert("registrationId".into(), json!(reg.registration_id));
+    o.insert("registrantKind".into(), json!(kind));
+    match &reg.registrant_did {
+        Some(did) => o.insert("registrantDid".into(), json!(did)),
+        None => o.insert("entryId".into(), json!(reg.entry_id)),
+    };
+    o.insert("method".into(), json!(c.method.as_str()));
+    o.insert("checkedInAt".into(), json!(stamp(c.at)));
+    if let Some(by) = &c.by {
+        o.insert("checkedInBy".into(), json!(by));
+    }
+    o.insert("counts".into(), json!(c.counts));
+    Value::Object(o)
 }
 
 /// `EventRef` for a receipt concerning one occurrence of a series registered by occurrence
@@ -2031,17 +2236,17 @@ pub fn event_ref_for(ev: &EventRecord, occurrence: Option<&str>) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
     fn durations_parse_as_jscalendar_states_them() {
-        assert_eq!(parse_duration("PT1H30M"), Some(Duration::minutes(90)));
-        assert_eq!(parse_duration("P1D"), Some(Duration::days(1)));
-        assert_eq!(parse_duration("P2W"), Some(Duration::weeks(2)));
+        assert_eq!(parse_duration("PT1H30M"), Some(clock::minutes(90)));
+        assert_eq!(parse_duration("P1D"), Some(clock::days(1)));
+        assert_eq!(parse_duration("P2W"), Some(7 * clock::days(2)));
         assert_eq!(
             parse_duration("P1DT2H"),
-            Some(Duration::days(1) + Duration::hours(2))
+            Some(clock::days(1) + clock::hours(2))
         );
         for bad in ["P", "PT", "1H", "PT1H1H", "PM1T", "P1M", "PT30M1H", "P1DT"] {
             assert_eq!(parse_duration(bad), None, "{bad}");
@@ -2075,11 +2280,13 @@ mod tests {
     /// A skipped local time moves forward; a repeated one takes the first (RFC 5545 §3.3.5).
     #[test]
     fn vti_evt_005_daylight_saving_gaps_and_folds() {
-        // Clocks go forward at 01:00 on 29 March 2026 in London: 01:30 does not exist.
+        // Clocks go forward at 01:00 on 29 March 2026 in London: 01:30 does not exist. It is
+        // read with the offset before the gap (GMT), so 01:30Z — 02:30 BST, moved forward by
+        // the gap's hour — never the gap's end (RFC 5545 §3.3.5).
         let (s, _) = when("2026-03-29T01:30:00", "Europe/London", "PT1H")
             .interval()
             .unwrap();
-        assert_eq!(stamp(s), "2026-03-29T01:00:00Z");
+        assert_eq!(stamp(s), "2026-03-29T01:30:00Z");
         // Clocks go back at 02:00 on 25 October 2026: 01:30 happens twice; the first is BST.
         let (s, _) = when("2026-10-25T01:30:00", "Europe/London", "PT1H")
             .interval()
@@ -2104,8 +2311,8 @@ mod tests {
         assert!(w.interval().is_ok());
     }
 
-    fn reg(id: &str, status: RegStatus, guests: u32, at: i64) -> Registration {
-        let t = DateTime::from_timestamp(1_800_000_000 + at, 0).unwrap();
+    pub(crate) fn reg(id: &str, status: RegStatus, guests: u32, at: i64) -> Registration {
+        let t = clock::from_unix_secs(1_800_000_000 + at).unwrap();
         Registration {
             registration_id: id.into(),
             event_id: "evt_x".into(),
@@ -2120,8 +2327,10 @@ mod tests {
             event_sequence: 0,
             note: None,
             guest: false,
+            persona: false,
             checked_in: None,
             ticket: None,
+            ticket_slot: None,
             occurrence: None,
             occurrence_check_ins: Default::default(),
             created_at: t,
@@ -2129,8 +2338,40 @@ mod tests {
         }
     }
 
-    fn event_with(registration: Value) -> EventRecord {
-        let t = Utc::now();
+    /// VTI-EVT-053, 134, 153, 213, 230: who a `visible` roster names, and who it only counts.
+    #[test]
+    fn vti_evt_230_roster_names_members_and_personas_and_counts_the_rest() {
+        let member = reg("m", RegStatus::Going, 0, 0);
+        assert!(roster_names(&member) && !roster_counts_only(&member));
+        assert_eq!(roster_item(&member)["entryId"], "dir_m");
+
+        let mut persona = reg("p", RegStatus::Going, 0, 0);
+        persona.entry_id = "did:key:zPersona".into();
+        persona.registrant_did = Some("did:key:zPersona".into());
+        persona.persona = true;
+        assert!(roster_names(&persona) && !roster_counts_only(&persona));
+        let item = roster_item(&persona);
+        assert_eq!(item["registrantDid"], "did:key:zPersona");
+        assert!(item.get("entryId").is_none());
+
+        let mut partner = reg("q", RegStatus::Going, 0, 0);
+        partner.registrant_did = Some("did:key:zPartner".into());
+        assert!(!roster_names(&partner) && roster_counts_only(&partner));
+
+        let mut guest = partner.clone();
+        guest.guest = true;
+        assert!(!roster_names(&guest) && roster_counts_only(&guest));
+
+        #[cfg(feature = "vetting-pcs")]
+        {
+            let mut anonymous = reg("a", RegStatus::Going, 0, 0);
+            anonymous.entry_id = anonymity::anonymous_key("tag0");
+            assert!(!roster_names(&anonymous) && !roster_counts_only(&anonymous));
+        }
+    }
+
+    pub(crate) fn event_with(registration: Value) -> EventRecord {
+        let t = SystemTime::now();
         EventRecord {
             event_id: "evt_x".into(),
             calendar_id: "cal_x".into(),
@@ -2167,6 +2408,8 @@ mod tests {
             identified: false,
             related_to: Vec::new(),
             anonymity: None,
+            booking: None,
+            booking_hosts: Vec::new(),
             created_by: "dir_creator".into(),
         }
     }
@@ -2185,7 +2428,7 @@ mod tests {
         ];
         assert_eq!(places_taken(&regs), 2);
         assert_eq!(waitlist_position(&regs, "d"), Some(2));
-        let moved = promote(&ev, &regs, Utc::now());
+        let moved = promote(&ev, &regs, SystemTime::now());
         // c (3 people) does not fit beside 2 going; d and e do, in order.
         let ids: Vec<&str> = moved.iter().map(|r| r.registration_id.as_str()).collect();
         assert_eq!(ids, ["d", "e"]);

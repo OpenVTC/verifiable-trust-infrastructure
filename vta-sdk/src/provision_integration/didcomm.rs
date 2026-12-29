@@ -124,6 +124,12 @@ pub async fn provision_integration_didcomm(
         // default someone flipped.
         admin_scope: AdminScope::default(),
     };
+    // `CURRENT` follows the request: 0.4 only when its VP carries `kemKey`.
+    let spec_version = if spec_version == ProvisionSpecVersion::CURRENT {
+        ProvisionSpecVersion::for_request(&body_struct)
+    } else {
+        spec_version
+    };
     let request_uri = spec_version.request_uri();
     let body = request_body_for_version(&body_struct, request_uri).map_err(VtaError::from)?;
 

@@ -99,6 +99,18 @@ true at the VTA:
    Mint it with `pnm did-mgmt dids create --template swiyu-verifier` and hand
    it to the VTC with `pnm keys bundle` → `vtc oid4vp install`, or keep its key
    in the VTA with `vtc oid4vp attach` (`docs/03-vtc/oid4vp-verifier.md`).
+5. **At key assurance level 2 or 3, the caller holds `sign-attestation`
+   for the VTA's own identity.** When the VTA's own DID has an `attestation`
+   role, the authorization credential is an attestation artefact of that
+   identity, signed through `vta/dids/attest/0.1` from the caller of the
+   provisioning (VTI-VTA-009, Appendix C.2). For the VTA's own identity only an
+   administrator with unrestricted act scope holds the capability by its role,
+   so in practice provisioning then runs from a super-admin's session. A
+   context administrator is refused (403) before anything is minted, the
+   refusal is audited as `did.attest`, and the error names the fix. A
+   super-admin whose own entry was narrowed past `sign-attestation` is refused
+   the same way; another super-admin restores it with
+   `pnm acl update <did> --capabilities-all`. At level 1 nothing changes.
 
 Integrations do not rotate keys on their own. The VTA mints the
 integration's signing and key-agreement keys once, at provisioning
@@ -301,8 +313,11 @@ vta bootstrap provision-request \
 
 `URL` is required for any webvh-method template at provision time so
 the VTA knows where the DID's `did.jsonl` log will be published —
-even on `did-host-didcomm`, where `URL` does not appear in the rendered
-document. The TSP shapes are `did-host-http-tsp` (HTTP + `TSPTransport`,
+even on `did-host-didcomm`, which advertises no hosting endpoint; there `URL`
+only gives the node its wallet sign-in entries (`TrustTaskHTTPS` and
+`SignInPortal` on its origin, see
+[DID templates](did-templates.md#wallet-sign-in-on-a-did-hosting-node-signinportal)).
+The TSP shapes are `did-host-http-tsp` (HTTP + `TSPTransport`,
 `URL` and `MEDIATOR_DID`) and `did-host-tsp` (`TSPTransport` only,
 `MEDIATOR_DID`). Pass `--var WEBVH_SERVER=<id>` instead to route through a
 hosting server already registered with `vta did-mgmt servers add`.
@@ -540,15 +555,17 @@ wizard surfaces this as an interactive picker after the ACL grant.
 ### Exporting existing context state (offline admin handoff)
 
 A second offline scenario: the operator has an
-**already-provisioned** context and wants to hand its admin identity
-plus DID material to a new or backup admin host. Same sealed-transfer
-envelope, different payload shape — `SealedPayloadV1::ContextProvision`
-or `SealedPayloadV1::DidSecrets` instead of `TemplateBootstrap`.
+**already-provisioned** context and wants to hand it — its DID material
+and an admin identity — to a new or backup admin host. Same
+sealed-transfer envelope, different payload shape —
+`SealedPayloadV1::ContextAdminGrant` (for a recipient that can take it up),
+`SealedPayloadV1::ContextProvision` or `SealedPayloadV1::DidSecrets`
+instead of `TemplateBootstrap`.
 
 ```bash
-# Export a context's admin credential + all DID keys + DID document +
-# log. Consumer imports the bundle and is set up as admin of that
-# context. The DID's operational keys (signing, KA, pre-rotation) are
+# Hand a context to a new admin: all DID keys + DID document + log,
+# and the recipient's own request key enrolled as the context's admin.
+# The DID's operational keys (signing, KA, pre-rotation) are
 # auto-included — the operator doesn't name them.
 vta context reprovision \
     --id        mediator-prod \
@@ -563,24 +580,204 @@ vta keys bundle \
     --out       mediator-prod-keys.armor
 ```
 
-The consumer generates their bootstrap request with `vta bootstrap
-request` (v1 shape — any recipient keypair, not the VP-framed one
-the `provision-*` flow uses), hands the JSON to the VTA-host
-operator, and decrypts the returned armored bundle with `vta
-bootstrap open`.
+The consumer generates their bootstrap request with `pnm bootstrap
+request` (or `vta bootstrap request`; v1 or v2 shape — any recipient
+keypair, not the VP-framed one the `provision-*` flow uses), hands the
+JSON to the VTA-host operator, and opens the returned armored bundle
+with `pnm bootstrap open`.
 
 Same flags work with `pnm contexts reprovision` / `pnm keys bundle`
-on an admin workstation that can reach the VTA over REST — the wire
-shapes and sealing logic are shared via `vta-cli-common`.
+on an admin workstation that can reach the VTA — the wire shapes and
+sealing logic are shared via `vta-cli-common`.
 
-`vta context reprovision`'s `--admin-key` is optional. When omitted
-(recommended default), the VTA mints a fresh Ed25519 key scoped to
-the context, derives its `did:key`, writes an admin ACL row for it,
-and packs the resulting `CredentialBundle` into the sealed output.
-Pass `--admin-key <existing-key-id>` only when reusing a specific
-already-stored identity — rotation, backup recovery, or a deliberate
-multi-admin setup. The DID's operational keys (signing, KA, any
-pre-rotation) are always included regardless.
+#### Where the admin identity comes from
+
+A client mints its own key and its private key never leaves it
+(VTI-CLT-001, VTI-CLT-002). A reprovision therefore offers three
+sources, most secure first:
+
+| Flag | Admin identity | Private key in the bundle | ACL entry |
+|---|---|---|---|
+| `--grant` | the recipient's own request key (`client_did`) | **none** | bootstrap: `claimBy` 24 h (`--admin-expires`), no expiry |
+| `--mint-admin-key` | a key minted by the reprovisioning command, outside the keystore | yes, sealed | permanent |
+| `--admin-key <id>` | an existing VTA-held key (`pnm`: no id = pick from the context's admin credential keys) | yes, exported (`keys/export-secret`) | permanent (written if absent) |
+
+**The default picks by what the recipient can take up.** A bootstrap
+request may declare, signed by its own key, the payload kinds its
+consumer can take up (`accepts`, with `accepts_proof` over the domain
+tag, the key, the nonce and the list). `pnm bootstrap request` declares
+`context_admin_grant`. With the declaration the default is the grant;
+without it — an older pnm, an inline `--recipient-did`, mediator setup,
+a trust registry, anything that installs a credential file — the
+default is `--mint-admin-key`, and the command says so. `--grant`
+refuses a request without the declaration, with the fix. The signature
+means a relay cannot add a declaration; a relay that strips one only
+moves the recipient back to the minted bundle it can install.
+`pnm bootstrap request --no-admin-grant` leaves the declaration out, for
+a producer too old to read it (such a producer refuses the request as
+`unknown field accepts`; a Fig producer also needs `--classical` — see
+[Upgrading](#upgrading-a-current-pnm-with-a-fig-vta--pnm)).
+
+**The grant: the recipient's own key.** The bootstrap request already
+names an Ed25519 `did:key` the recipient minted and holds — the key
+the bundle is sealed to (a v2 request's X-Wing key is signed by it). The
+reprovision enrols that `did:key` as an admin acting in the context
+alone, as a bootstrap entry: a claim deadline (`claimBy`) 24 h out, or
+`--admin-expires`, and no expiry (VTI-CLT-012, VTI-CLT-014), and seals a
+`ContextAdminGrant`: the context,
+the VTA's DID and URL, the enrolled DID, the entry's expiry and label,
+and the DID material — no admin private key. The recipient takes it up
+with:
+
+```bash
+pnm bootstrap open --bundle mediator-prod-handoff.armor \
+    --expect-digest <sha256-hex> --out admin-credential.json
+```
+
+which checks that the grant names this request's own key, mints a
+fresh long-term `did:key` and keeps it in `pnm`'s bootstrap secret
+store beside the request seed, bound to the bundle id
+(`bootstrap-secrets/<bundle_id>.successor.key`, 0600; VTI-CLT-033),
+signs in as the request key, and rotates the bootstrap entry onto the
+long-term key with `acl/swap-key` (VTI-CLT-025 – 030). The rotation
+clears `claimBy` and keeps everything else exactly — role, context,
+label, and the absent expiry — so the long-term admin is standing; until
+it is claimed the entry may write no entry for another subject
+(VTI-ACL-053) and lapses at `claimBy`. `pnm` then
+confirms, whatever the rotation answered: it signs in as the long-term
+key and, as that key, checks that it is an admin of the context and
+that the request key's entry is gone (VTI-CLT-031). Only then does it
+write `--out` and delete the staged key and the request seed
+(VTI-CLT-034), and report success.
+
+An interrupted take-up is resumed by running the same command again
+before the entry lapses at `claimBy` (VTI-CLT-035): the request seed and the staged
+key are kept on any failure, and the retry uses that same key — to the
+same `--out` path or another one. If the rotation went through but
+`--out` could not be written, `pnm` says so, names the new admin DID,
+and the retry writes it.
+
+`--out` must not exist. The take-up never uses a key it finds in an
+existing file — a credential left by an earlier provisioning, still an
+admin or since revoked, is not this grant's, and rotating the grant onto
+it would re-enrol it (#3248). An existing `--out` is refused before
+anything is sent, unless it holds exactly the staged key (this take-up
+wrote it and was stopped before cleaning up); `--force` replaces it,
+once the take-up has succeeded, with the staged or a freshly minted
+key. A provisional entry that is never taken up — an undelivered
+bundle, or a crash between the ACL write and the bundle write — lapses
+by itself at its `claimBy`.
+
+The take-up needs the VTA running and reachable at its public URL.
+Confirm the recipient's `did:key` with them over a channel other than
+the one that carried the request (VTI-CLT-015): enrolment is what it
+authorizes. A request key is single-use: reprovisioning to one that
+already has an entry is refused, with the `acl delete` that frees it.
+
+**`--mint-admin-key`** is what a consumer that can only install a
+credential file gets by default, and forces it for any recipient — for
+one that is set up before the VTA can be reached, say (the *seal last*
+order in [Sealing and unsealing](seal-and-unseal.md)), where a grant
+could not be taken up yet.
+The key is minted in the command, as `pnm contexts provision` does: the
+VTA keeps no key record for it and never exports it; only its public
+`did:key` is registered, and the private key leaves the command only
+inside the sealed `CredentialBundle`. Because such a key has no record
+at the VTA, a later reprovision cannot offer it for reuse.
+
+**`--admin-key <id>`** reuses an already-stored identity — rotation,
+backup recovery, or a deliberate multi-admin setup. That key's private
+half is held by the VTA and exported into the bundle, so it remains in
+the VTA's custody. A verification method of a DID is refused, since
+one key does not serve as both a DID's key and an administrator's
+identity (VTI-KEY-021).
+
+Every path seals before it writes: a failure before the ACL write
+leaves nothing behind, and if the bundle then cannot be emitted, the
+entry is removed again. The DID's operational keys are always included
+and are never the admin credential.
+
+#### Revoking earlier reprovisions
+
+Every entry a reprovision creates is labelled `admin-reprovision`
+(`--admin-label X` gives `admin-reprovision: X`), so a later reprovision
+of the same context can find them — admins acting in exactly that
+context and nowhere else, with that label. Once the new bundle is
+handed out, they can be revoked:
+
+- on a terminal, they are listed and the command asks (default: revoke);
+- `--revoke-previous` revokes them without asking;
+- `--keep-previous`, or no terminal and no flag, keeps them and prints
+  the `acl delete` for each.
+
+Keeping is the non-interactive default because revoking cannot be
+undone: a script reprovisioning a second recipient must not lock out
+the first, and a new default entry is only provisional until its
+recipient takes it up. The caller's own entry, an admin acting in any
+other or any wider scope, and an entry with another label are never
+candidates. Online, nothing is offered when the client's own DID is
+unknown.
+
+#### Upgrading: a current pnm with a Fig `vta` / `pnm`
+
+Two request fields arrived after VTI-Fig: the version 2 (X-Wing) key
+(#3090) and the admin-grant declaration (#3204). Ginkgo is the first named
+release to read them. Every Fig `vta` and `pnm` predates both.
+
+**Symptom.** A Fig producer — `vta contexts reprovision` (offline),
+`pnm contexts reprovision`, `vta` / `pnm keys bundle` — refuses a request
+file made by a current `pnm bootstrap request`:
+
+```text
+parse BootstrapRequest: unknown field `kem_key`, expected one of `version`, `client_did`, `nonce`, `label` …
+parse BootstrapRequest: unknown field `accepts`, expected one of `version`, `client_did`, `nonce`, `label` …
+```
+
+The first is a default request; the second, one made with `--classical`.
+
+**Cause.** Fig's `BootstrapRequest` is `deny_unknown_fields` and knows
+only version 1, so it refuses the whole request at the first field it
+does not know rather than ignoring it. By default a current
+`pnm bootstrap request` writes a version 2 request (`kem_key`,
+`kem_key_proof`) and declares, signed by the request key, that it can
+take up a `ContextAdminGrant` (`accepts`, `accepts_proof`, above). The
+refusal is printed by the producer's tool, on the producer's machine:
+the request file is never sent anywhere the current `pnm` would see the
+error.
+
+**Workaround.** Make a version 1 request without the declaration, and
+hand the new file over:
+
+```bash
+pnm bootstrap request --out new-admin-request.json --classical --no-admin-grant
+```
+
+The Fig producer then seals what it always has: a bundle carrying an
+admin key, opened with `pnm bootstrap open` as before. The bundle is not
+post-quantum (version 1). Upgrading the producer's `vta` / `pnm` removes
+the need for both flags. The other direction needs nothing: a request
+from a Fig `pnm` is version 1 with no declaration, and a current producer
+seals it a bundle carrying a minted admin key.
+
+**Reprovision defaults changed too.** With a current `vta` / `pnm` on the
+producer's side, `contexts reprovision`:
+
+- sends a **no-key grant** to a request that declares it can take one up,
+  and an admin key minted in the command (#3200) only to one that does
+  not. Fig sealed an admin key into every bundle, minted at the VTA. The
+  recipient takes the grant up with `pnm bootstrap open … --out
+  <credential>`, which needs the VTA reachable; until then the entry is
+  provisional and lapses after 24 h (`--admin-expires`). See
+  [Where the admin identity comes from](#where-the-admin-identity-comes-from);
+- takes `--grant` (refuse a request without the declaration),
+  `--mint-admin-key` (a key in the bundle, for any recipient) or
+  `--admin-key [<id>]` (export a key the VTA holds) to choose explicitly;
+- offers to revoke the admin entries earlier reprovisions left
+  (`--revoke-previous` / `--keep-previous`; keep when there is no
+  terminal). See [Revoking earlier reprovisions](#revoking-earlier-reprovisions).
+
+A script that reprovisions a recipient set up before its VTA is reachable
+should pass `--mint-admin-key`, since a grant cannot be taken up yet.
 
 ---
 
@@ -635,6 +832,19 @@ Enforcements at `.verify()` time:
 - `@context` is present but not processed (JCS canonicalizes the JSON
   structure directly, no JSON-LD expansion).
 - `proofPurpose == "authentication"`.
+- At most one of `kemKey` and `mlKem1024Key` (below), each decoding to a
+  key of its suite; a key that does not decode is refused, never sealed
+  with another suite.
+
+**The sealed-transfer suite.** The VP names the suite its bundle comes
+back under, covered by the proof. `kemKey` (an X-Wing key) asks for the
+post-quantum v2 and is what every request carries by default;
+`mlKem1024Key` (an ML-KEM-1024 key) asks for v3; neither asks for v1. The
+holder refuses a bundle of any other version, so a relay cannot downgrade
+it. Pick the suite with `--suite v1|v2|v3` on `vta` / `pnm bootstrap
+provision-request` (`ProvisionRequestBuilder::sealed_transfer_v3` in the
+SDK). v3 is opt-in: a VTA that serves no `provision/integration/0.5`
+refuses the request.
 
 ### Payload: `SealedPayloadV1::TemplateBootstrap`
 
@@ -701,6 +911,67 @@ pub struct VtaTrustBundle {
 }
 ```
 
+### Payload: `SealedPayloadV1::TemplateBootstrapKeyRoles` (level 2)
+
+A key-role template (`schemaVersion` 3, e.g. `vtc-key-roles`) provisions a
+level-2 `did:webvh`, created exactly as `vta/dids/create` creates one: its
+keys by role, its first log entry signed by its own `update` key. The bundle
+carries the integration's keys by role:
+
+```rust
+pub struct TemplateBootstrapKeyRolesPayload {
+    pub authorization: serde_json::Value,
+    /// The integration DID's `operational` and `messaging` keys.
+    pub integration: RoleKeyMaterial,
+    /// A rolled-over admin DID's pair, when one was minted.
+    pub secrets: BTreeMap<String, DidKeyMaterialV2>,
+    pub config: TemplateBootstrapConfig, // document + did.jsonl
+}
+
+pub struct RoleKeyMaterial {
+    pub did: String,
+    pub assurance_level: u8,
+    pub keys: Vec<RoleKeyPair>, // role, keyType, key_id, public, private
+}
+```
+
+It never carries the integration's `attestation` keys, its `update` key or
+the committed successor (VTI-VTA-033): those stay in the VTA, never
+exportable. The holder refuses a bundle carrying any of them
+(`RoleKeyMaterial::check_deliverable`). The operator's out-of-band grant of
+the context to the holder counts as the step-up a level-2 creation otherwise
+asks for (VTI-KEY-180) **only when the holder sends its own request**: the
+caller must be the holder the signed request names, and an admin of the
+target context. A relayer that is not the holder is refused before anything
+is minted; grant the holder the context (`pnm acl create --did <holder>
+--role admin --contexts <context> --expires 1h`) and let it send the request,
+or create the identity with `vta/dids/create`, which holds for the step-up.
+A resubmission of the same signed request resumes a creation an earlier
+submission left unfinished rather than minting a second DID. Once a bundle is
+sealed it is kept for an hour, and the same request sent again in that time
+(a response lost on the way back) gets that same bundle, never one sealed
+again; after the hour the request is refused and the holder signs a new one.
+A request reusing an earlier one's nonce for another context, template,
+variables or recipient key is refused `vta/dids:previewStale`, never answered
+with the earlier identity. With an admin rollover the holder's claim
+rotation onto the long-term admin (a `--claim-by` grant), or its retirement,
+happens only once the answer is recorded: the rotation is checked before the
+bundle is sealed and written after, so a holder whose response was lost still
+authenticates, sends the request again, gets the same bundle, and the
+rotation completes then, once. A response lost after the rotation cannot be
+fetched again: the rotation moves the holder's entry off its key. A rollover that fails
+is retried by the reconciler from its record; one nobody attempted is
+performed after five minutes. An expired answer's nonce is spent before the
+answer is dropped. A request that is never sent again leaves its creation to
+the reconciler: once its claim is `APPLY_LEASE_SECS` + 600 seconds old, a
+self-published creation is set aside and its keys destroyed; a hosted one only
+when its hosting service names no head and serves no log, on two reads at
+least 600 seconds apart. One its hosting service serves is kept and alerted
+for an operator, never dropped, and so is a creation whose publish failed on
+this side while the host may have stored it. `DID_METHOD=webs`,
+`DID_METHOD=scid` and `SCID_ALSO_KNOWN_AS=true` are refused for a key-role
+template. A level-1 template is provisioned exactly as before.
+
 ### VC: `VtaAuthorizationCredential`
 
 ```json
@@ -738,6 +1009,15 @@ pub struct VtaTrustBundle {
 
 `credentialStatus` is deliberately absent — this VC is not revocable
 via a status list. Lifecycle is entirely expiry-based.
+
+At key assurance level 2 or 3 the VTA signs this credential with every
+active key of its own identity's `attestation` role, so `proof` is an array
+(a proof set: `eddsa-jcs-2022` and `mldsa44-jcs-2024` with the built-in
+templates), or an object when the role holds one key. Each signing is
+recorded (`did.attest`, and a record naming the provisioning task, the
+caller and the credential's digest — never the credential). A verifier holds
+the set to the VTA's DID document (`verify_vta_authorization_credential_against`,
+VTI-KEY-100 – 102, VTI-KEY-222).
 
 `credentialSubject.id` is **the long-term admin DID** — equal to
 `client_did` when no rollover was requested, or to the VTA-minted
@@ -823,50 +1103,55 @@ How it works:
    VTA-minted admin DID, not `client_did`.
 5. The ACL row is written for the VTA-minted admin DID, and the
    ephemeral `client_did`'s own row (if the operator granted one) is
-   retired. No transient ACL row is created for `client_did` by the
+   retired — or, when the ephemeral is the caller and holds a bootstrap
+   entry, that entry is rotated onto the admin DID (see below). No transient ACL row is created for `client_did` by the
    VTA — if bundle open fails, there's nothing to clean up.
 
-### Who writes the long-term row: the one-time hand-off
+### Who writes the long-term row: the claim rotation
 
-The long-term admin row has no expiry. When an **operator** (or a
-relayer) runs provision-integration, that row is an ordinary grant,
-bounded by the operator's own entry (VTI-ACL-053).
+When an **operator** (or a relayer) runs provision-integration, the
+long-term admin row is an ordinary grant, bounded by the operator's own
+entry (VTI-ACL-053).
 
 When the **ephemeral itself** is the authenticated caller — the usual
-online flow, where the operator granted it a time-boxed row with
-`--admin-expires 1h` — the long-term row would outlive the entry that
-writes it, and VTI-ACL-053 refuses it. The operator therefore grants the
-ephemeral a **one-time hand-off** at creation:
+online flow — the VTA does not write a new row for the long-term admin;
+it *rotates* the ephemeral's own entry onto the VTA-minted admin DID (a
+**claim rotation**, audited as `acl.swap`). Rotation keeps an entry's
+expiry exactly (VTI-CLT-029), so the ephemeral must be granted as a
+**bootstrap entry**: a short claim deadline (`claimBy`, VTI-CLT-014)
+and no expiry, rather than a short expiry:
 
 ```sh
 pnm contexts create --id <ctx> --name "…" \
-    --admin-did <ephemeral> --admin-expires 1h --admin-handoff
+    --admin-did <ephemeral> --admin-claim-by 1h
 # or, for an existing context:
 pnm acl create --did <ephemeral> --role admin --contexts <ctx> \
-    --expires 1h --handoff
+    --claim-by 1h
 ```
 
-(`cnm contexts create --admin-handoff` and the offline
-`vta contexts create --admin-handoff` do the same.) The marker
-(`org.openvtc.handoff` on the wire, VTI-ACL-054 – 058):
+(`cnm contexts create --admin-claim-by` and the offline
+`vta contexts create --admin-claim-by` do the same.) `claimBy`
+(VTI-ACL-002, VTI-ACL-004; carried as `ext["org.openvtc.claim-by"]` on
+the acl 0.3 wire):
 
-- is set **only by the granter, only at creation**, only on an entry with
-  an expiry, and only by a granter whose own entry carries no marker. An
-  update naming it is refused, and `acl/swap-key` drops it;
-- records the granter's authority at that moment. The successor may not
-  exceed it, nor the ephemeral's own entry, on role, contexts,
-  capabilities, key filter or approve scope, and it takes the
-  **granter's** expiry (permanent only if the granter's entry is);
-- is exercised **once**, while the ephemeral's entry is live: the
-  successor is written and the ephemeral's row removed in one atomic
-  step, and of two concurrent rollovers exactly one succeeds;
-- is audited (`acl.handoff`, naming the granter) **before** the commit,
-  and the rollover is abandoned if that record cannot be written.
+- is set **only by the writer, at grant time**, and is earlier than any
+  `expiresAt`; no update sets, moves or clears it;
+- until the entry is claimed, bars it from creating or modifying an entry
+  for any other subject (`writerUnclaimed`, VTI-ACL-053), and the entry
+  lapses at `claimBy` — a removal, not a revocation (VTI-ACL-083);
+- is cleared by the rotation, which keeps everything else exactly: role,
+  contexts, capabilities, keys, approve scope, purposes, `expiresAt`,
+  entry id and creator (VTI-CLT-025 – 030). The claim rotation may
+  narrow the entry to the template's admin, never widen it.
 
-Without the marker, an ephemeral with an expiring entry cannot roll
-over: the refusal names VTI-ACL-058, the ephemeral keeps its row, and
-the operator re-grants it with `--admin-handoff` (or runs the
-provisioning itself).
+An expiring ephemeral entry with no `claimBy` is refused, with a hint
+to re-grant it with `--claim-by 1h` (or have the operator run the
+provisioning itself). The old `--handoff` / `--admin-handoff` flags
+remain only as hidden, deprecated aliases: the `--expires` /
+`--admin-expires` value becomes the claim deadline and the entry gets no
+expiry. The one-time hand-off marker and its rollover (VTI-ACL-054 –
+058, VTI-CLT-017) are withdrawn; a grant still asking for either is
+refused with a validation error pointing at `claimBy`.
 
 Absent `adminTemplate`, behaviour is unchanged: VC subject =
 `client_did`, ACL row for `client_did`.
@@ -983,7 +1268,7 @@ impl OperatorMessages for MyAppMessages {
     fn pnm_admin_command_hint(&self, ctx: &str, did: &str) -> String {
         format!(
             "pnm contexts create --id {ctx} --name \"MyApp\" \\\n  \
-             --admin-did {did} --admin-expires 1h --admin-handoff"
+             --admin-did {did} --admin-claim-by 1h"
         )
     }
 }
@@ -1084,7 +1369,9 @@ the VTA with the operator's session.
 ### Trust Task
 
 ```
-type:     https://trusttasks.org/spec/provision/integration/0.3
+type:     https://trusttasks.org/spec/provision/integration/0.3   (v1 request)
+          https://trusttasks.org/spec/provision/integration/0.4   (VP carries kemKey)
+          https://trusttasks.org/spec/provision/integration/0.5   (VP carries mlKem1024Key)
 payload:  { request: <VP JSON>, context: <id>, assertion: <variant>, ... }
 response: { bundle: <armor string>, digestMultibase: <digest>, summary: {...} }
 ```

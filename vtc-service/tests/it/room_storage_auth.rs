@@ -11,6 +11,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_sdk::sealed_transfer::{
     AssertionProof, InMemoryNonceStore, ProducerAssertion, SealedPayloadV1,
     StorageCredentialPayload, armor, bundle_digest_multibase, seal_payload,
@@ -34,6 +35,9 @@ const CREATE: &str = "https://trusttasks.org/spec/vtc/storage/configs/create/0.3
 const UPDATE: &str = "https://trusttasks.org/spec/vtc/storage/configs/update/0.3";
 const SET: &str = "https://trusttasks.org/spec/vtc/storage/credentials/set/0.3";
 const RECIPIENT: &str = "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.1";
+const RECIPIENT_0_2: &str = "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.2";
+const RECIPIENT_0_3: &str = "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.3";
+const RECIPIENT_0_4: &str = "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.4";
 
 const ROLE: &str = "arn:aws:iam::123456789012:role/northwind-rooms-writer";
 const SECRET: &str = "example-secret-not-a-real-one";
@@ -94,6 +98,7 @@ async fn admin(fix: &Fixture) -> Party {
         resource_grants: Vec::new(),
         group_grants: Vec::new(),
         label_set_by_subject: false,
+        lineage: Default::default(),
         suspension: None,
     };
     store_acl_entry(&fix.vtc.state.acl_ks, &row).await.unwrap();
@@ -144,7 +149,7 @@ async fn stored(fix: &Fixture, id: &str, settings: Value, auth: Value) {
         "auth": auth,
         "state": "active",
         "createdBy": "did:key:zAdmin",
-        "createdAt": chrono::Utc::now().to_rfc3339(),
+        "createdAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
     });
     let _guard = fix.vtc.state.room_storage.lock().await;
     fix.vtc.state.room_storage.put_config(record).await.unwrap();
@@ -694,6 +699,70 @@ async fn vtc_storage_credentials_recipient_names_the_key_a_did_webs_community_op
         vta_sdk::didcomm_light::ed25519_pub_to_x25519_pub(&public).unwrap(),
         test_community_x25519_public(),
         "the answer is the key the community opens with"
+    );
+}
+
+/// `vtc/storage/credentials/recipient/0.2`: the same answer plus `kemKey`, the
+/// X-Wing key a producer seals the post-quantum v2 to; 0.1's answer has none.
+#[tokio::test]
+async fn vtc_storage_credentials_recipient_0_2_publishes_the_kem_key() {
+    let fix = fixture(permits(false, true)).await;
+    let a = admin(&fix).await;
+    let reply = send(&fix, &a, RECIPIENT_0_2, json!({})).await;
+    let kem = reply["payload"]["kemKey"].as_str().expect("kemKey");
+    vta_sdk::sealed_transfer::XWingPublicKey::from_wire(kem).expect("a usable X-Wing key");
+    assert_eq!(reply["payload"]["communityDid"], TEST_VTC_DID, "{reply}");
+
+    let again = send(&fix, &a, RECIPIENT_0_2, json!({})).await;
+    assert_eq!(
+        again["payload"]["kemKey"], kem,
+        "stable: the signing key's own"
+    );
+
+    let v0_1 = send(&fix, &a, RECIPIENT, json!({})).await;
+    assert!(v0_1["payload"].get("kemKey").is_none(), "{v0_1}");
+}
+
+/// `vtc/storage/credentials/recipient/0.3` (trust-tasks-tf #1541): 0.2's
+/// answer, with `verificationMethod` bounded at 8,192 characters.
+#[tokio::test]
+async fn vtc_storage_credentials_recipient_0_3_answers_as_0_2_does() {
+    let fix = fixture(permits(false, true)).await;
+    let a = admin(&fix).await;
+    let at_0_2 = send(&fix, &a, RECIPIENT_0_2, json!({})).await;
+    let at_0_3 = send(&fix, &a, RECIPIENT_0_3, json!({})).await;
+    assert_eq!(at_0_3["payload"], at_0_2["payload"], "{at_0_3}");
+    assert_eq!(
+        at_0_3["type"],
+        format!("{RECIPIENT_0_3}#response"),
+        "answered at the version asked"
+    );
+}
+
+/// `vtc/storage/credentials/recipient/0.4`: 0.3's answer plus `mlKem1024Key`,
+/// the ML-KEM-1024 key a producer seals the post-quantum v3 to, stable across
+/// asks; 0.3's answer has none.
+#[tokio::test]
+async fn vtc_storage_credentials_recipient_0_4_publishes_the_ml_kem_key() {
+    let fix = fixture(permits(false, true)).await;
+    let a = admin(&fix).await;
+    let at_0_3 = send(&fix, &a, RECIPIENT_0_3, json!({})).await;
+    assert!(at_0_3["payload"].get("mlKem1024Key").is_none(), "{at_0_3}");
+    let at_0_4 = send(&fix, &a, RECIPIENT_0_4, json!({})).await;
+    let key = at_0_4["payload"]["mlKem1024Key"]
+        .as_str()
+        .expect("mlKem1024Key");
+    vta_sdk::sealed_transfer::MlKem1024PublicKey::from_wire(key).expect("a usable ML-KEM-1024 key");
+    assert_eq!(at_0_4["payload"]["kemKey"], at_0_3["payload"]["kemKey"]);
+    assert_eq!(
+        at_0_4["type"],
+        format!("{RECIPIENT_0_4}#response"),
+        "answered at the version asked"
+    );
+    let again = send(&fix, &a, RECIPIENT_0_4, json!({})).await;
+    assert_eq!(
+        again["payload"]["mlKem1024Key"], key,
+        "stable: the signing key's own"
     );
 }
 

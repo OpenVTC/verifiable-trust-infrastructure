@@ -37,4 +37,21 @@ impl super::SeedStore for ConfigSeedStore {
             ))
         })
     }
+
+    fn holds_secret_in_cleartext(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::SeedStore;
+    use super::*;
+
+    /// The secret sits in config.toml: a service deriving its storage key from
+    /// it must be able to tell, so it can warn.
+    #[test]
+    fn reports_that_it_holds_the_secret_in_cleartext() {
+        assert!(ConfigSeedStore::new("00".repeat(32)).holds_secret_in_cleartext());
+    }
 }

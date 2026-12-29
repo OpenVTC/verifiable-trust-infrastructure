@@ -43,6 +43,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::SystemTime;
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use vta_sdk::webvh::WebvhDidRecord;
@@ -120,7 +121,7 @@ pub static DID_UPDATE_LOCKS: std::sync::LazyLock<DidUpdateLocks> =
 pub struct RecordSnapshot {
     did: String,
     log_entry_count: u32,
-    updated_at: chrono::DateTime<chrono::Utc>,
+    updated_at: SystemTime,
     server_id: String,
 }
 
@@ -196,12 +197,14 @@ pub enum RaceDetected {
     },
     #[error(
         "DID `{did}` was modified concurrently \
-         (record updated_at moved from {expected} to {current})"
+         (record updated_at moved from {} to {})",
+    crate::clock::display(*.expected),
+    crate::clock::display(*.current)
     )]
     UpdatedAtChanged {
         did: String,
-        expected: chrono::DateTime<chrono::Utc>,
-        current: chrono::DateTime<chrono::Utc>,
+        expected: SystemTime,
+        current: SystemTime,
     },
     #[error(
         "DID `{did}` server_id changed concurrently \
@@ -230,8 +233,8 @@ mod tests {
             log_entry_count: count,
             pre_rotation_count: 0,
             next_fragment_id: 0,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0).unwrap(),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::from_unix_secs(ts).unwrap(),
         }
     }
 
@@ -365,6 +368,23 @@ mod tests {
         assert!(
             retained <= 1,
             "dead entries must be pruned, map still holds {retained}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    #[test]
+    fn a_moved_updated_at_reads_as_chrono_showed_it() {
+        let err = super::RaceDetected::UpdatedAtChanged {
+            did: "did:webvh:Q:h".into(),
+            expected: crate::clock::parse("2026-12-13T05:00:00Z").unwrap(),
+            current: crate::clock::parse("2026-12-13T05:00:01.123456Z").unwrap(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "DID `did:webvh:Q:h` was modified concurrently (record updated_at moved from \
+             2026-12-13 05:00:00 UTC to 2026-12-13 05:00:01.123456 UTC)"
         );
     }
 }

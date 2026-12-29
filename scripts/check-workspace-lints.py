@@ -42,7 +42,7 @@ UNSAFE_CRATES = {
     "vta-enclave": "jemalloc's _rjem_malloc_conf export",
     "vta-service": "AsyncFd::register for the vsock listener; env::remove_var at boot; jemalloc's _rjem_malloc_conf export",
     "vta-tee": "the /dev/nsm and /dev/sev-guest ioctls",
-    "vti-common": "libc::umask and env::set_var in tests",
+    "vti-common": "libc::setrlimit/prctl in process_hardening; libc::umask and env::set_var in tests",
     "vti-voting-service": "jemalloc's _rjem_malloc_conf export",
     "vti-witness": "jemalloc's _rjem_malloc_conf export",
     "vtc-service": "jemalloc's _rjem_malloc_conf export",

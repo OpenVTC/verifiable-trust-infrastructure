@@ -15,11 +15,17 @@ pub use vti_secrets::{SecretBackend, SecretsConfig};
 
 /// Typed, allowlisted tenant-config overlay for un-baked TEE (`BAKE_CONFIG=false`)
 /// deployments. See `docs/05-design-notes/tenant-config-allowlist.md`.
+pub mod builtin_oauth_clients;
+pub mod retired;
+pub use builtin_oauth_clients::{BuiltinClient, BuiltinClients};
 pub mod tenant_overlay;
+pub mod webauthn_attestation;
+pub mod webauthn_require;
 pub use tenant_overlay::{
     TenantCollectionOverlay, TenantConfigOverlay, TenantKmsOverlay, TenantMessagingOverlay,
     TenantOverlayError,
 };
+pub use webauthn_attestation::WebauthnAttestationConfig;
 
 /// The notifications this VTA holds for its principal (`notifications/*`,
 /// VTI-NTF-030 – 033, VTI-NTF-052): the acceptance policy this VTA states, and how
@@ -61,6 +67,508 @@ impl Default for NotificationsConfig {
             accept_any: false,
             retain_lapsed_days: default_notifications_retain_lapsed_days(),
         }
+    }
+}
+
+/// The Human Context Protocol provider (`[hcp]`, read only by a VTA built
+/// with `vta-service`'s `hcp` feature; docs/05-design-notes/hcp.md §4.1, §5.2,
+/// decisions 9 and 10).
+///
+/// The purposes are named by their Trust Over IP DTG registry IRIs. The two
+/// defaults are the registry's draft entries, so a rename in the registry's
+/// review is a change here and nowhere else.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct HcpConfig {
+    /// The purposes the VTA has descriptions for. A request naming one of
+    /// these codes is shown, and granted, with this description in place of
+    /// its own; a request detail naming no purpose is granted the first.
+    #[serde(default = "default_hcp_purposes")]
+    pub purposes: Vec<HcpPurposeConfig>,
+    /// The Client Operator recorded when a client is registered at the
+    /// person's first approval (HCP 3.2.8, 6.1.5). Unset, a client is
+    /// registered with its own VID as the operator's identifier and a name
+    /// saying the operator was not configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_operator: Option<HcpNamedConfig>,
+    /// The person's Management Client (Keyring): the admin DID a held
+    /// `hcp/grants/request` is put to for consent, and the only DID the HCP
+    /// governance tasks and a tokenless `hcp/entries/create` are accepted from
+    /// (hcp.md §4.4). Set here, it wins over `hcp/management-client/set`
+    /// (`pnm hcp management-client set`), which then answers
+    /// `fixedByProvider`. Unset, the DID named through that task while it is
+    /// still an unrestricted admin, else the VTA's one unrestricted admin ACL
+    /// entry; with none, a request cannot be held and nobody governs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_client: Option<String>,
+    /// How long, in seconds, a removal of another Management Client key (or a
+    /// compromise mark on a former key) waits before it takes effect, so the
+    /// person can cancel it from any listed device (trust-tasks-tf #1506).
+    /// 3600 to 604800; unset, 86400. A value outside that range refuses to
+    /// start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_client_removal_delay_secs: Option<u64>,
+    /// For a request asking for a persistent grant, how long, in seconds,
+    /// after the hold's expiry the person's election (`hcp/grants/elect`) is
+    /// still accepted: the request's `electBy` is the hold's expiry plus this.
+    /// 60 to 3600; unset, 300. A value outside that range refuses to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub election_window_secs: Option<u64>,
+    /// How long, in days, after its last token a persistent grant can still be
+    /// renewed (`hcp/grants/renew`; HCP 13.4's refresh-token lifetime). 1 to
+    /// 365; unset, 30. A value outside that range refuses to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_horizon_days: Option<u64>,
+    /// The most, in seconds, a VC Evidence content credential's cached
+    /// status may age before the entry resting on it is withheld from
+    /// Context Clients (`credential_status_interval`, HCP 14.7). 60 to 86400;
+    /// unset, 3600. A value outside that range refuses to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_status_interval_secs: Option<u64>,
+    /// The most live entries (neither withdrawn nor erased) one Context
+    /// Client may have created in one context through `hcp/entries/create`;
+    /// a create past it is refused `unavailable` with `retryAfter`. The
+    /// Management Client's creates and imports are not counted. 1 to
+    /// 1000000; unset, 10000. A value outside that range refuses to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_entries_per_client: Option<u64>,
+}
+
+/// A purpose the VTA describes, by its IRI (`[[hcp.purposes]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HcpPurposeConfig {
+    /// The purpose's absolute IRI.
+    pub code: String,
+    /// The description shown to the person and carried in the grant.
+    pub description: String,
+}
+
+/// An organisation by identifier and name (`[hcp.client_operator]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HcpNamedConfig {
+    /// Its identifier.
+    pub id: String,
+    /// A name the person can recognise.
+    pub name: String,
+}
+
+/// The DTG registry's draft `task-execution/1` purpose (decision 9).
+pub const HCP_PURPOSE_TASK_EXECUTION: &str =
+    "https://registry.trustoverip.org/dtg/purpose/task-execution/1";
+/// The DTG registry's draft `personalisation/1` purpose (decision 9).
+pub const HCP_PURPOSE_PERSONALISATION: &str =
+    "https://registry.trustoverip.org/dtg/purpose/personalisation/1";
+
+fn default_hcp_purposes() -> Vec<HcpPurposeConfig> {
+    vec![
+        HcpPurposeConfig {
+            code: HCP_PURPOSE_TASK_EXECUTION.into(),
+            description: "Carry out a task you asked the agent to do".into(),
+        },
+        HcpPurposeConfig {
+            code: HCP_PURPOSE_PERSONALISATION.into(),
+            description: "Tailor the agent's answers to your preferences".into(),
+        },
+    ]
+}
+
+impl Default for HcpConfig {
+    fn default() -> Self {
+        Self {
+            purposes: default_hcp_purposes(),
+            client_operator: None,
+            management_client: None,
+            management_client_removal_delay_secs: None,
+            election_window_secs: None,
+            renewal_horizon_days: None,
+            credential_status_interval_secs: None,
+            max_entries_per_client: None,
+        }
+    }
+}
+
+/// The member's calendar (`[calendar]`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct CalendarConfig {
+    /// Calendar connectors (`vta/calendar/connectors/*`, VTI-CAL-100 – 118).
+    #[serde(default)]
+    pub connectors: CalendarConnectorsConfig,
+}
+
+/// **Calendar connectors** (`[calendar.connectors]`, VTI-CAL-100 – 118): the
+/// providers this VTA may write a principal's calendar into and read free/busy
+/// back from.
+///
+/// Google and Microsoft are reached through an OAuth client: the **operator's
+/// own** (`[calendar.connectors.google]`, `…microsoft`) first, then the clients
+/// OpenVTC publishes and the VTA ships ([`builtin_oauth_clients`]) unless
+/// [`builtin_clients`](Self::builtin_clients) is off. A provider with neither is
+/// not offered (`providerUnavailable`); read the effective clients with
+/// [`google_clients`](Self::google_clients) / [`microsoft_clients`](Self::microsoft_clients),
+/// never the tables directly. CalDAV needs no registration: a principal names
+/// their server, which must be HTTPS and, when
+/// [`caldav_hosts`](Self::caldav_hosts) is set, one of its hosts (VTI-CAL-107).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct CalendarConnectorsConfig {
+    /// Google Calendar's OAuth clients.
+    #[serde(default)]
+    pub google: Option<OAuthProviderConfig>,
+    /// Microsoft Graph's OAuth clients (Microsoft 365, Outlook.com).
+    #[serde(default)]
+    pub microsoft: Option<OAuthProviderConfig>,
+    /// Offer CalDAV (Apple iCloud, Fastmail, Nextcloud). On by default.
+    #[serde(default = "default_true")]
+    pub caldav: bool,
+    /// The CalDAV hosts a principal may name, e.g. `caldav.icloud.com`. Empty:
+    /// any public HTTPS host.
+    #[serde(default)]
+    pub caldav_hosts: Vec<String>,
+    /// How many connectors this VTA holds in all (VTI-CAL-115). Default 8.
+    #[serde(default = "default_connector_limit")]
+    pub limit: usize,
+    /// Offer the clients OpenVTC publishes, after the operator's own. On by
+    /// default; `false` offers Google and Microsoft only through the operator's.
+    #[serde(default = "default_true")]
+    pub builtin_clients: bool,
+    /// The built-in table this VTA was built with — never read from or written
+    /// to the configuration file.
+    #[serde(skip)]
+    pub builtin: BuiltinClients,
+    /// The built-in client ids in use — filled only in the configuration
+    /// attestation view, so a verifier sees whether a VTA relies on OpenVTC's
+    /// clients; empty (and absent) everywhere else.
+    #[serde(skip_deserializing, default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_in_use: Vec<String>,
+    /// Offer busy read from a private iCalendar address (`icsBusy`, VTI-CAL-123, 124):
+    /// the address a principal's calendar publishes, read for free/busy only, never
+    /// written. On by default.
+    #[serde(default = "default_true")]
+    pub ics_busy: bool,
+}
+
+fn default_connector_limit() -> usize {
+    8
+}
+
+impl Default for CalendarConnectorsConfig {
+    fn default() -> Self {
+        Self {
+            google: None,
+            microsoft: None,
+            caldav: true,
+            caldav_hosts: Vec::new(),
+            limit: default_connector_limit(),
+            builtin_clients: true,
+            builtin: BuiltinClients::default(),
+            builtin_in_use: Vec::new(),
+            ics_busy: true,
+        }
+    }
+}
+
+impl CalendarConnectorsConfig {
+    /// Google's effective clients: the operator's, then the built-in ones
+    /// (VTI-CAL-102, 107). `None` when there are none.
+    #[must_use]
+    pub fn google_clients(&self) -> Option<OAuthProviderConfig> {
+        self.merged(self.google.as_ref(), self.builtin.google)
+    }
+
+    /// Microsoft's effective clients: the operator's, then the built-in ones.
+    #[must_use]
+    pub fn microsoft_clients(&self) -> Option<OAuthProviderConfig> {
+        self.merged(self.microsoft.as_ref(), self.builtin.microsoft)
+    }
+
+    /// Whether `client_id` is one of the built-in clients in use — a built-in id
+    /// the operator also registers counts as the operator's.
+    #[must_use]
+    pub fn is_builtin(&self, client_id: &str) -> bool {
+        let operator = [self.google.as_ref(), self.microsoft.as_ref()]
+            .into_iter()
+            .flatten()
+            .flat_map(OAuthProviderConfig::all_clients)
+            .any(|c| c.client_id == client_id);
+        !operator && self.builtin_ids().iter().any(|id| id == client_id)
+    }
+
+    /// The built-in client ids offered, in table order: none when turned off.
+    #[must_use]
+    pub fn builtin_ids(&self) -> Vec<String> {
+        if !self.builtin_clients {
+            return Vec::new();
+        }
+        self.builtin
+            .google
+            .iter()
+            .chain(self.builtin.microsoft)
+            .map(|b| b.client_id.to_string())
+            .collect()
+    }
+
+    fn merged(
+        &self,
+        operator: Option<&OAuthProviderConfig>,
+        builtin: &[BuiltinClient],
+    ) -> Option<OAuthProviderConfig> {
+        let mut clients = operator
+            .map(OAuthProviderConfig::all_clients)
+            .unwrap_or_default();
+        if self.builtin_clients {
+            for b in builtin {
+                if clients.iter().any(|c| c.client_id == b.client_id) {
+                    continue; // the operator's registration of the same id wins
+                }
+                clients.push(OAuthClientConfig {
+                    client_id: b.client_id.to_string(),
+                    client_secret: b.client_secret.map(str::to_string),
+                    redirect_uris: b.redirect_uris.iter().map(|r| (*r).to_string()).collect(),
+                    tenant: b.tenant.map(str::to_string),
+                    device_code: b.device_code,
+                });
+            }
+        }
+        (!clients.is_empty()).then(|| OAuthProviderConfig {
+            clients,
+            ..OAuthProviderConfig::default()
+        })
+    }
+}
+
+/// The OAuth clients the operator registered with one calendar provider.
+///
+/// A provider may need more than one: Google issues a *Desktop app* client for
+/// `pnm`'s loopback redirect and a separate *Web application* client for a
+/// browser extension's HTTPS redirect, each with its own client id. A grant
+/// uses the client whose [`redirect_uris`](OAuthClientConfig::redirect_uris)
+/// admit the redirect the request names ([`client_for_redirect`]), and the
+/// connector keeps that client's id so every later refresh and revocation uses
+/// the same client ([`client_by_id`]).
+///
+/// Two shapes are read, and may be combined:
+///
+/// ```toml
+/// # one client, written directly in the table (the original shape)
+/// [calendar.connectors.google]
+/// client_id = "…"
+/// redirect_uris = ["http://127.0.0.1/callback"]
+///
+/// # several clients
+/// [[calendar.connectors.google.clients]]
+/// client_id = "…desktop…"
+/// redirect_uris = ["http://127.0.0.1/callback"]
+/// [[calendar.connectors.google.clients]]
+/// client_id = "…web…"
+/// client_secret = "…"
+/// redirect_uris = ["https://<extension-id>.chromiumapp.org/connectors"]
+/// ```
+///
+/// [`client_for_redirect`]: Self::client_for_redirect
+/// [`client_by_id`]: Self::client_by_id
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct OAuthProviderConfig {
+    /// The original shape's client id: one client written in the table itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// The original shape's client secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// The original shape's redirect addresses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirect_uris: Vec<String>,
+    /// The original shape's Microsoft tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    /// The original shape's device-code switch (see [`OAuthClientConfig::device_code`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_code: bool,
+    /// Further clients, each with its own id, secret and redirect addresses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<OAuthClientConfig>,
+}
+
+impl OAuthProviderConfig {
+    /// Every client registered: the original shape's first, where it names one,
+    /// then [`clients`](Self::clients) in order.
+    #[must_use]
+    pub fn all_clients(&self) -> Vec<OAuthClientConfig> {
+        let mut out = Vec::with_capacity(self.clients.len() + 1);
+        if let Some(id) = &self.client_id {
+            out.push(OAuthClientConfig {
+                client_id: id.clone(),
+                client_secret: self.client_secret.clone(),
+                redirect_uris: self.redirect_uris.clone(),
+                tenant: self.tenant.clone(),
+                device_code: self.device_code,
+            });
+        }
+        out.extend(self.clients.iter().cloned());
+        out
+    }
+
+    /// Whether any client is registered (VTI-CAL-107: a provider with none is
+    /// not offered).
+    #[must_use]
+    pub fn is_offered(&self) -> bool {
+        self.client_id.is_some() || !self.clients.is_empty()
+    }
+
+    /// The client a grant asked for with `redirect_uri` uses: the first whose
+    /// redirect addresses name it exactly, else the first that admits it as a
+    /// loopback address with another port (RFC 8252 §7.3). `None` when no
+    /// client admits it (`redirectInvalid`, VTI-CAL-102).
+    #[must_use]
+    pub fn client_for_redirect(&self, redirect_uri: &str) -> Option<OAuthClientConfig> {
+        let all = self.all_clients();
+        all.iter()
+            .find(|c| c.redirect_uris.iter().any(|r| r == redirect_uri))
+            .or_else(|| all.iter().find(|c| c.admits_redirect(redirect_uri)))
+            .cloned()
+    }
+
+    /// The client with id `client_id`, the one a connector's grant was made
+    /// with. `None` once the operator has removed it.
+    #[must_use]
+    pub fn client_by_id(&self, client_id: &str) -> Option<OAuthClientConfig> {
+        self.all_clients()
+            .into_iter()
+            .find(|c| c.client_id == client_id)
+    }
+
+    /// Every client secret this table holds, cleared — for the attestation view.
+    pub fn strip_secrets(&mut self) {
+        self.client_secret = None;
+        for c in &mut self.clients {
+            c.client_secret = None;
+        }
+    }
+}
+
+impl From<OAuthClientConfig> for OAuthProviderConfig {
+    fn from(c: OAuthClientConfig) -> Self {
+        Self {
+            clients: vec![c],
+            ..Self::default()
+        }
+    }
+}
+
+/// Written by hand so no client secret reaches a log.
+impl std::fmt::Debug for OAuthProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthProviderConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("redirect_uris", &self.redirect_uris)
+            .field("tenant", &self.tenant)
+            .field("device_code", &self.device_code)
+            .field("clients", &self.clients)
+            .finish()
+    }
+}
+
+/// An OAuth 2.0 client the operator registered with a calendar provider.
+///
+/// `client_secret` is secret: it is never logged (`Debug` redacts it) and is
+/// stripped from the configuration attestation view.
+#[derive(Clone, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct OAuthClientConfig {
+    /// The client identifier the provider issued.
+    pub client_id: String,
+    /// The client secret, for a client type that has one (a Google "Web" or
+    /// "Desktop" client). Absent for a public client.
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    /// The redirect addresses registered with the provider for this client: a
+    /// loopback `http://127.0.0.1/…` address (RFC 8252 §7.3; any port matches)
+    /// for `pnm`, and the browser extension's own HTTPS redirect address
+    /// (VTI-CAL-102). A request naming any other is `redirectInvalid`.
+    #[serde(default)]
+    pub redirect_uris: Vec<String>,
+    /// Microsoft only: the tenant (`common`, `consumers`, `organizations` or a
+    /// tenant id). Default `common`.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// Microsoft only: the app registration allows public client flows, so this
+    /// client may sign a principal in with a device code (RFC 8628, VTI-CAL-119,
+    /// 120) — on a device that cannot open a browser, or with no loopback port.
+    /// Turn it on only after enabling **Allow public client flows** on the app
+    /// registration in Microsoft Entra; otherwise the provider refuses the
+    /// request. Never offered for Google (VTI-CAL-119). Default `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_code: bool,
+}
+
+impl OAuthClientConfig {
+    /// A client with `client_id` and these redirect addresses.
+    #[must_use]
+    pub fn new(client_id: impl Into<String>, redirect_uris: Vec<String>) -> Self {
+        Self {
+            client_id: client_id.into(),
+            client_secret: None,
+            redirect_uris,
+            tenant: None,
+            device_code: false,
+        }
+    }
+
+    /// The same client, allowed to sign in with a device code (Microsoft only).
+    #[must_use]
+    pub fn with_device_code(mut self) -> Self {
+        self.device_code = true;
+        self
+    }
+
+    /// Whether `uri` is one of [`redirect_uris`](Self::redirect_uris): exactly,
+    /// or — for a loopback address — the same but for its port (RFC 8252 §7.3).
+    #[must_use]
+    pub fn admits_redirect(&self, uri: &str) -> bool {
+        let without_port = |u: &str| -> Option<String> {
+            let rest = u
+                .strip_prefix("http://127.0.0.1")
+                .or_else(|| u.strip_prefix("http://[::1]"))?;
+            let host = &u[..u.len() - rest.len()];
+            let path = match rest.strip_prefix(':') {
+                Some(r) => {
+                    let digits = r.chars().take_while(char::is_ascii_digit).count();
+                    &r[digits..]
+                }
+                None => rest,
+            };
+            Some(format!("{host}{path}"))
+        };
+        self.redirect_uris.iter().any(|r| {
+            r == uri
+                || matches!(
+                    (without_port(r), without_port(uri)),
+                    (Some(a), Some(b)) if a == b
+                )
+        })
+    }
+}
+
+/// Written by hand so the client secret never reaches a log.
+impl std::fmt::Debug for OAuthClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthClientConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("redirect_uris", &self.redirect_uris)
+            .field("tenant", &self.tenant)
+            .field("device_code", &self.device_code)
+            .finish()
     }
 }
 
@@ -285,7 +793,7 @@ where
 }
 
 #[cfg(feature = "tee")]
-const RETIRED_EMBED_IN_DID: &str = "`tee.embed_in_did` has been retired. It added a `TeeAttestation` \
+pub(crate) const RETIRED_EMBED_IN_DID: &str = "`tee.embed_in_did` has been retired. It added a `TeeAttestation` \
      service to the VTA's DID document pointing at the REST route `/attestation/report`, which \
      no longer exists: attestation is the `vta/attestation/{status,report,config-report}` Trust \
      Tasks, reached over the transports the DID document already advertises, and a verifier \
@@ -300,16 +808,48 @@ fn refuse_retired_require_consent<'de, D>(_: D) -> Result<(), D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Err(serde::de::Error::custom(
-        "`[[policy.require_consent]]` has been retired. It was a third, separate \
-         way to say \"this task needs a human\", reconciled from the file on \
-         every boot — so it silently reverted anything changed at runtime. \
-         Declare the same requirements under `[policy.approvals]` (seeded once, \
-         then owned by `pnm approvals require <task-uri> --consent --set \
-         <approver-set>`), and delete this section. A VTA upgraded with the old \
-         section still present drops the rule it synthesized on first boot, so \
-         leaving it in place would enforce nothing regardless.",
-    ))
+    Err(serde::de::Error::custom(RETIRED_REQUIRE_CONSENT))
+}
+
+/// The refusal of `[[policy.require_consent]]` (registered in
+/// [`retired::RETIRED_SETTINGS`]).
+pub(crate) const RETIRED_REQUIRE_CONSENT: &str = "`[[policy.require_consent]]` has been retired. It was a third, separate \
+     way to say \"this task needs a human\", reconciled from the file on \
+     every boot — so it silently reverted anything changed at runtime. \
+     Declare the same requirements under `[policy.approvals]` (seeded once, \
+     then owned by `pnm approvals require <task-uri> --consent --set \
+     <approver-set>`), and delete this section. A VTA upgraded with the old \
+     section still present drops the rule it synthesized on first boot, so \
+     leaving it in place would enforce nothing regardless.";
+
+/// `[webauthn]`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct WebauthnConfig {
+    /// `[webauthn.attestation]`: the conveyance a passkey verification
+    /// method's enrolment asks for (`passkey_vm`, default `"direct"`),
+    /// `[webauthn.attestation.mds]` (the FIDO Metadata Service: on by
+    /// default, off by default in an enclave build, which has no general
+    /// egress — there set `blob_file`, a BLOB the operator supplies, which
+    /// turns it on) and `[[webauthn.attestation.trust_roots]]`. See
+    /// [`WebauthnAttestationConfig`].
+    ///
+    /// Attestation is recorded, never required: a passkey verification
+    /// method whose authenticator sent none, or whose chain reaches no
+    /// trusted root, still enrols, whatever was asked for. A statement that
+    /// is cryptographically invalid is refused whatever is configured here.
+    pub attestation: WebauthnAttestationConfig,
+    /// `[webauthn.require]`: the attestation a passkey verification method
+    /// must establish to sign in (passkey login, the step-up `webauthn`
+    /// gate), by the signer's ACL role. See [`webauthn_require`].
+    pub require: webauthn_require::PasskeyRequirements,
+}
+
+impl WebauthnConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -330,6 +870,10 @@ pub struct AppConfig {
     /// [`vti_common::config::DidCacheConfig`].
     #[serde(default)]
     pub did_cache: vti_common::config::DidCacheConfig,
+    /// `[crypto]`: algorithm policy — cryptosuites retired without a software
+    /// change (VTI-KEY-013).
+    #[serde(default)]
+    pub crypto: vti_common::config::CryptoPolicyConfig,
     #[serde(default = "default_server_config")]
     pub server: ServerConfig,
     #[serde(default)]
@@ -352,6 +896,12 @@ pub struct AppConfig {
     pub mediator_readiness: MediatorReadinessConfig,
     #[serde(default)]
     pub services: ServicesConfig,
+    /// Passkey attestation (`[webauthn.attestation]`): the roots a passkey
+    /// verification method's attestation is verified against. **Absent means
+    /// the defaults**: FIDO metadata on, no further roots. See
+    /// [`WebauthnConfig`].
+    #[serde(default, skip_serializing_if = "WebauthnConfig::is_default")]
+    pub webauthn: WebauthnConfig,
     /// How the DIDs this VTA creates are presented (`[dids]`): as `did:webvh`
     /// or as their `did:scid:vh:1` DID, and whether a new log lists its
     /// did:scid alias (VTI-VTA-034, VTI-VTA-035). A create request, or the VTC
@@ -384,6 +934,14 @@ pub struct AppConfig {
     /// operator's "collection by default" setting, off unless enabled.
     #[serde(default)]
     pub collection: CollectionConfig,
+    /// The member's calendar: its connectors to Google, Microsoft and CalDAV
+    /// (`[calendar.connectors]`, VTI-CAL-100 – 118).
+    #[serde(default)]
+    pub calendar: CalendarConfig,
+    /// The Human Context Protocol provider (`[hcp]`), read only with the
+    /// `hcp` feature: purposes, the Client Operator, the Management Client.
+    #[serde(default)]
+    pub hcp: HcpConfig,
     #[serde(default)]
     pub secrets: SecretsConfig,
     /// Verifier DIDs the holder **auto-consents** to when answering a
@@ -419,6 +977,14 @@ pub struct AppConfig {
     /// that boots fine today must keep booting (P0.9b).
     #[serde(skip)]
     pub unknown_keys: Vec<String>,
+    /// Retired settings present in the parsed `config.toml` that this VTA
+    /// ignores ([`retired::Disposition::Ignore`]). Collected by `load()` from
+    /// [`retired::RETIRED_SETTINGS`], already applied to this config (each
+    /// entry's normaliser has run), named in a warning by `validate()`, and
+    /// commented out of the file by the VTA at boot where it can write it.
+    /// A `Refuse` setting never gets here: `load()` fails instead.
+    #[serde(skip)]
+    pub retired: Vec<&'static retired::RetiredSetting>,
     /// SHA-384 of the **effective** config, captured once after any runtime
     /// tenant overlay is applied (un-baked/fleet mode). This is what the boot
     /// attestation anchor and `POST /attestation/config-report` commit to — so
@@ -631,6 +1197,14 @@ pub struct DidsConfig {
     /// service DID already created.
     #[serde(default)]
     pub webs_service_dids: bool,
+    /// Whether this VTA adds the wallet sign-in services (`TrustTaskHTTPS`,
+    /// `SignInPortal`) to the DID of a DID-hosting node it manages when the
+    /// published document lacks them, at start and about daily. Default
+    /// `true`. Only adds missing entries, never replaces one; off stops it
+    /// (`docs/02-vta/did-templates.md`, "Wallet sign-in on a DID-hosting
+    /// node").
+    #[serde(default = "default_true")]
+    pub did_host_sign_in_services: bool,
 }
 
 impl Default for DidsConfig {
@@ -640,6 +1214,7 @@ impl Default for DidsConfig {
             scid_also_known_as: true,
             webs_enabled: false,
             webs_service_dids: false,
+            did_host_sign_in_services: true,
         }
     }
 }
@@ -778,10 +1353,11 @@ pub struct ServerConfig {
     /// [`ServerConfig::operation_unauthenticated_per_sec`]). Must be at least 1.
     #[serde(default)]
     pub operation_rate_limit_unauthenticated_per_sec: Option<u32>,
-    /// Retired: `trust_xff`. Present only to **refuse** a config that still
-    /// declares it — replaced by `trust_xff_cidrs`, an explicit trusted-proxy
-    /// CIDR allowlist. Absent (the only accepted state) deserializes to `()`
-    /// via `default`.
+    /// Retired: `trust_xff`, replaced by `trust_xff_cidrs`, an explicit
+    /// trusted-proxy CIDR allowlist. Present only to **refuse** `true` — a
+    /// config that trusted every `X-Forwarded-For`. `false` was the default and
+    /// still is, so it is accepted and ignored ([`retired::RETIRED_SETTINGS`]).
+    /// Absent deserializes to `()` via `default`.
     #[serde(
         default,
         deserialize_with = "refuse_retired_trust_xff",
@@ -790,21 +1366,26 @@ pub struct ServerConfig {
     pub trust_xff: (),
 }
 
-/// Reject `trust_xff` with the migration the operator needs.
+/// Reject `trust_xff` with the migration the operator needs, except `false`,
+/// which meant what its absence means now.
 ///
 /// Only ever called when the key is present — `#[serde(default)]` covers its
-/// absence — so reaching this function *is* the error.
-fn refuse_retired_trust_xff<'de, D>(_: D) -> Result<(), D::Error>
+/// absence.
+fn refuse_retired_trust_xff<'de, D>(d: D) -> Result<(), D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Err(serde::de::Error::custom(
-        "`trust_xff` has been retired. Replace it with `trust_xff_cidrs = [\"<cidr>\", ...]` \
-         — the addresses of the reverse proxies actually in front of this VTA. A `true` \
-         config silently keying the rate limiter on the socket peer after this change \
-         collapses every client behind that proxy into one shared bucket.",
-    ))
+    match toml::Value::deserialize(d) {
+        Ok(toml::Value::Boolean(false)) => Ok(()),
+        _ => Err(serde::de::Error::custom(RETIRED_TRUST_XFF)),
+    }
 }
+
+/// The refusal of `trust_xff` (registered in [`retired::RETIRED_SETTINGS`]).
+pub(crate) const RETIRED_TRUST_XFF: &str = "`trust_xff` has been retired. Replace it with `trust_xff_cidrs = [\"<cidr>\", ...]` \
+     — the addresses of the reverse proxies actually in front of this VTA. A `true` \
+     config silently keying the rate limiter on the socket peer after this change \
+     collapses every client behind that proxy into one shared bucket.";
 
 fn default_host() -> String {
     "0.0.0.0".to_string()
@@ -945,6 +1526,22 @@ pub struct TeeConfig {
     pub bootstrap_claim_did: Option<String>,
 }
 
+#[cfg(feature = "tee")]
+impl TeeConfig {
+    /// The configured claim identifier (VTI-ACL-059): the one Ed25519 `did:key`
+    /// whose signed Mode B claim the node honours, once, to write its first
+    /// administrator as a bootstrap entry. `bootstrap_claim_did`, or else
+    /// `[tee.kms] admin_did`, which names the same thing — the operator's
+    /// first administrator, fixed in attested configuration — and is no longer
+    /// written as a standing entry at boot (VTI-ACL-001). `validate` refuses a
+    /// config that sets both to different DIDs.
+    pub fn configured_claim_did(&self) -> Option<&str> {
+        self.bootstrap_claim_did
+            .as_deref()
+            .or_else(|| self.kms.as_ref().and_then(|k| k.admin_did.as_deref()))
+    }
+}
+
 /// KMS configuration for TEE secret bootstrap.
 #[cfg(feature = "tee")]
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -965,6 +1562,26 @@ pub struct TeeKmsConfig {
     /// Ignored if `vta_did` is already set in config or the store.
     #[serde(default)]
     pub vta_did_template: Option<String>,
+    /// The key assurance level of the `did:webvh` minted from
+    /// [`vta_did_template`](Self::vta_did_template) on first boot
+    /// (VTI-KEY-196). **Default: 1**, by the decision of 2026-12-17 (which
+    /// reverses the level-2 default of 2026-12-16 until peers ship vta-sdk
+    /// 0.112.0 or later and the VTC runs against a level-2 VTA): the
+    /// single-key layout `vta_tee::did_autogen` mints, which every peer
+    /// verifies. `2` opts in to the `vta-key-roles` layout (attestation
+    /// Ed25519 + ML-DSA-44, operational Ed25519, messaging X25519 plus
+    /// ML-KEM-1024 when DIDComm is on, a level-2 update key with
+    /// pre-rotation), minted by
+    /// `vta_service::tee_webvh::maybe_generate_key_role_vta_did`, whose proof
+    /// sets peers and the mediator verify only with vta-sdk 0.112.0 or later;
+    /// no other value is accepted.
+    ///
+    /// Read only on the boot that mints the identity; a stored identity keeps
+    /// its level (raise a level-1 one with `vta/dids/upgrade/1.3`). Not
+    /// overlay-settable: an untrusted parent must not be able to lower the
+    /// level a fleet enclave mints (`tenant-config-allowlist.md` §3.3).
+    #[serde(default = "default_tee_key_assurance_level")]
+    pub key_assurance_level: u8,
     /// Mint a key-role `did:webs` as this VTA's identity on first boot instead
     /// of a `did:webvh` (alpha; VTI-KEY-001, design note did-webs-in-the-vta
     /// §4, S8). The enclave derives the identity from its bootstrapped seed —
@@ -978,21 +1595,21 @@ pub struct TeeKmsConfig {
     /// Not overlay-settable: a fleet tenant overlay cannot ask for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vta_did_webs: Option<TeeWebsIdentityConfig>,
-    /// Context ID used for the auto-bootstrapped admin (default: "default").
-    ///
-    /// On first boot, the VTA auto-creates this context and grants the
-    /// admin_did super-admin access.
+    /// Context ID the first boot creates for the administrator (default:
+    /// "default").
     #[serde(default = "default_admin_context_id")]
     pub admin_context_id: String,
-    /// DID to grant super-admin access on first boot.
+    /// The first administrator's **claim identifier** (VTI-ACL-059): an
+    /// Ed25519 `did:key` the operator holds, fixed here before the EIF is
+    /// built, so it is part of the attested configuration.
     ///
-    /// The operator generates a `did:key` locally (e.g., via `pnm setup`),
-    /// sets it here before building the EIF, and connects to the VTA using
-    /// the corresponding private key after boot. The private key never
-    /// touches the TEE or the parent instance.
-    ///
-    /// If not set, the VTA auto-generates a random `did:key` and stores
-    /// the credential in the bootstrap keyspace (retrievable via REST).
+    /// It is not written as an entry at boot — configuration confers no
+    /// standing (VTI-ACL-001). Its holder claims the node once with
+    /// `pnm bootstrap connect --claim-did <did>` (`POST /bootstrap/request`):
+    /// the node writes it as a bootstrap entry with a claim deadline, and the
+    /// client rotates that entry onto a long-term key it mints (VTI-CLT-014,
+    /// VTI-CLT-025). The same as `tee.bootstrap_claim_did`, which takes
+    /// precedence; setting both to different DIDs is refused.
     #[serde(default)]
     pub admin_did: Option<String>,
     /// Allow falling back to non-attested KMS calls when the attested path
@@ -1081,6 +1698,13 @@ pub struct TeeKmsConfig {
     /// is no channel for the parent to set it.
     #[serde(default)]
     pub allow_unanchored: bool,
+}
+
+/// [`TeeKmsConfig::key_assurance_level`]'s default: a new enclave VTA is
+/// key assurance level 1 (the decision of 2026-12-17); level 2 is opt-in.
+#[cfg(feature = "tee")]
+fn default_tee_key_assurance_level() -> u8 {
+    1
 }
 
 /// The `did:webs` a TEE VTA mints as its identity on first boot
@@ -1180,7 +1804,7 @@ fn default_hardened_storage_key_salt() -> String {
 /// **Enabling on an existing VTA is handled automatically.** The first boot
 /// after setting this flag converts the existing plaintext rows to the
 /// encrypted format before anything reads them
-/// (`hardened_bootstrap::migrate_store_to_encrypted`). The pass is idempotent
+/// (`hardened_bootstrap::migrate_store`). The pass is idempotent
 /// and crash-safe, so it costs one prefix scan per keyspace on later boots and
 /// an interrupted run is finished by the next one.
 ///
@@ -1200,9 +1824,15 @@ pub struct HardenedConfig {
     ///   It is injected into memory only — `[auth] jwt_signing_key` in
     ///   `config.toml` is absent and ignored.
     ///
-    /// Default `false` (standard non-TEE behaviour — plaintext fjall, JWT key
-    /// in `config.toml`).
-    #[serde(default)]
+    /// Default `true`, and always `true` once loaded (D8, post-quantum-vta
+    /// design note §5.1): a VTA's store is always encrypted. The field stays
+    /// so a config that says `true` keeps parsing. `false` is a retired
+    /// setting ([`retired::RETIRED_SETTINGS`]): [`AppConfig::load`] warns,
+    /// sets this to `true`, and the VTA comments the line out of its
+    /// `config.toml` when it can write it. A value that bypasses `load` (a
+    /// setup inputs file, a hand-built config) is still refused by
+    /// [`HardenedConfig::check`].
+    #[serde(default = "default_hardened_enabled")]
     pub enabled: bool,
 
     /// Salt for the HKDF storage-key derivation.
@@ -1214,10 +1844,30 @@ pub struct HardenedConfig {
     pub storage_key_salt: String,
 }
 
+fn default_hardened_enabled() -> bool {
+    true
+}
+
+impl HardenedConfig {
+    /// Refuse `enabled = false`: a VTA's store is always encrypted (D8).
+    pub fn check(&self) -> Result<(), String> {
+        if self.enabled {
+            return Ok(());
+        }
+        Err(
+            "`[hardened] enabled = false` is no longer supported: a VTA's store is always \
+             encrypted. Remove the line (or set it to true); the next start moves an \
+             existing plaintext store to the encrypted form automatically. Take a backup \
+             first (`pnm backup export`)."
+                .into(),
+        )
+    }
+}
+
 impl Default for HardenedConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             storage_key_salt: default_hardened_storage_key_salt(),
         }
     }
@@ -1322,6 +1972,17 @@ impl AppConfig {
         let mut view = self.clone();
         view.auth.jwt_signing_key = None;
         view.secrets = SecretsConfig::default();
+        for provider in [
+            view.calendar.connectors.google.as_mut(),
+            view.calendar.connectors.microsoft.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            provider.strip_secrets();
+        }
+        // Whether this VTA relies on the clients OpenVTC publishes (their ids are public).
+        view.calendar.connectors.builtin_in_use = view.calendar.connectors.builtin_ids();
         view.effective_config_digest = None;
         view.effective_config_view = None;
         // RFC 8785 canonical JSON, not `serde_json::to_vec`: the config holds
@@ -1397,10 +2058,16 @@ impl AppConfig {
         Ok(reloaded)
     }
 
-    pub fn load(config_path: Option<PathBuf>) -> Result<Self, AppError> {
-        let path = config_path
+    /// The configuration file [`Self::load`] reads: `config_path`, else
+    /// `VTA_CONFIG_PATH`, else `config.toml` in the working directory.
+    pub fn resolve_path(config_path: Option<PathBuf>) -> PathBuf {
+        config_path
             .or_else(|| std::env::var("VTA_CONFIG_PATH").ok().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("config.toml"));
+            .unwrap_or_else(|| PathBuf::from("config.toml"))
+    }
+
+    pub fn load(config_path: Option<PathBuf>) -> Result<Self, AppError> {
+        let path = Self::resolve_path(config_path);
 
         if !path.exists() {
             return Err(AppError::Config(format!(
@@ -1410,6 +2077,21 @@ impl AppConfig {
         }
 
         let contents = std::fs::read_to_string(&path).map_err(AppError::Io)?;
+
+        // Retired settings first, from the file as written: a `Refuse` one
+        // fails here with the registry's message, before any field's own
+        // deserializer sees it, and an `Ignore` one is recorded for
+        // `validate()` and for the boot that comments it out.
+        let table: toml::Table = contents
+            .parse()
+            .map_err(|e| AppError::Config(format!("failed to parse {}: {e}", path.display())))?;
+        let retired_found = retired::find(&table);
+        if let Some(refusal) = retired::refusals(&retired_found) {
+            return Err(AppError::Config(format!(
+                "{} holds a retired setting this VTA will not ignore:\n{refusal}",
+                path.display()
+            )));
+        }
 
         // Deserialize through `serde_ignored` so we can *record* every key the
         // schema doesn't recognise (typo'd / legacy / mis-sectioned) instead of
@@ -1423,7 +2105,14 @@ impl AppConfig {
         .map_err(|e| AppError::Config(format!("failed to parse {}: {e}", path.display())))?;
 
         config.config_path = path.clone();
-        config.unknown_keys = unknown_keys;
+        // A retired key the schema no longer has is reported as retired, not
+        // as unknown.
+        config.unknown_keys = unknown_keys
+            .into_iter()
+            .filter(|k| !retired_found.iter().any(|r| r.path == k.as_str()))
+            .collect();
+        retired::normalize(&mut config, &retired_found);
+        config.retired = retired_found;
 
         // =====================================================================
         // SECURITY: When KMS bootstrap is configured (TEE mode), the config
@@ -1507,6 +2196,9 @@ impl AppConfig {
             // Non-KMS mode: apply all env var overrides (existing behavior)
             Self::apply_env_overrides(&mut config)?;
         }
+        // Fail fast: a posture this build cannot serve is an operator error
+        // here, not a VTA that boots and refuses its own operator.
+        config.crypto.check_posture()?;
 
         Ok(config)
     }
@@ -1806,19 +2498,16 @@ impl AppConfig {
         // key means the operator's intended setting silently took its default —
         // worth flagging, but never a reason to refuse a config that otherwise
         // boots (P0.9b — softer than `deny_unknown_fields`).
+        for setting in &self.retired {
+            tracing::warn!(
+                "{} in {} is retired (since {}) and ignored: {}",
+                setting.display(),
+                self.config_path.display(),
+                setting.retired_in,
+                setting.guidance,
+            );
+        }
         for key in &self.unknown_keys {
-            if key == RETIRED_COLLECT_BY_DEFAULT_KEY {
-                tracing::warn!(
-                    "`[collection] collect_by_default` in {} is retired and ignored, whatever \
-                     its value (VTI-NTF-093 is withdrawn). Collection by default is now a \
-                     setting of each trust context, on unless a context administrator turns it \
-                     off (`pnm collection disable --context <id>`, VTI-NTF-094 – 095). To stop \
-                     collection on this whole VTA, set `[collection] suspend = true` \
-                     (VTI-NTF-098). Remove the key to silence this warning.",
-                    self.config_path.display()
-                );
-                continue;
-            }
             tracing::warn!(
                 "unknown configuration key `{key}` in {} — ignored. Check for a typo, \
                  a removed/renamed setting, or a key placed in the wrong [section].",
@@ -1898,6 +2587,27 @@ impl AppConfig {
                  printed by `pnm bootstrap claim-did create`"
             ));
         }
+        // `[tee.kms] admin_did` is a configured claim identifier too
+        // (VTI-ACL-059): the same check, and no second, different one.
+        #[cfg(feature = "tee")]
+        if let Some(did) = self.tee.kms.as_ref().and_then(|k| k.admin_did.as_deref()) {
+            if affinidi_crypto::did_key::did_key_to_ed25519_pub(did).is_err() {
+                errors.push(format!(
+                    "tee.kms.admin_did is not an Ed25519 did:key: {did} — it is the first \
+                     administrator's claim identifier (VTI-ACL-059); use the DID printed by \
+                     `pnm bootstrap claim-did create`"
+                ));
+            }
+            if let Some(claim) = self.tee.bootstrap_claim_did.as_deref()
+                && claim != did
+            {
+                errors.push(format!(
+                    "tee.kms.admin_did ({did}) and tee.bootstrap_claim_did ({claim}) name \
+                     different claim identifiers; a node honours one claim only \
+                     (VTI-ACL-059) — set one of them"
+                ));
+            }
+        }
 
         if !errors.is_empty() {
             return Err(AppError::Config(format!(
@@ -1962,9 +2672,43 @@ impl AppConfig {
     pub fn save(&self) -> Result<(), AppError> {
         let contents = toml::to_string_pretty(self)
             .map_err(|e| AppError::Config(format!("failed to serialize config: {e}")))?;
-        std::fs::write(&self.config_path, contents).map_err(AppError::Io)?;
-        Ok(())
+        write_config_file(&self.config_path, &contents).map_err(AppError::Io)
     }
+}
+
+/// Write `contents` to the config file, putting back what it held when that
+/// fails part way (a full disk), so the VTA can still start from it. A file
+/// that was not there before is removed again.
+///
+/// In place rather than by rename: the file may be a single bind mount, which
+/// cannot be renamed over. A process killed during the write can therefore
+/// still leave a short file.
+pub fn write_config_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    replace_file(path, |path| std::fs::write(path, contents))
+}
+
+fn replace_file(
+    path: &std::path::Path,
+    write: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let before = match std::fs::read(path) {
+        Ok(before) => Some(before),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    write(path).inspect_err(|_| {
+        let put_back = match before {
+            Some(before) => std::fs::write(path, before),
+            None => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        };
+        if let Err(e) = put_back {
+            tracing::error!(path = %path.display(), error = %e,
+                "the config file could not be put back after a failed write");
+        }
+    })
 }
 
 #[cfg(test)]
@@ -2020,6 +2764,47 @@ mod validate_tests {
         cfg("[tee]\nbootstrap_claim_did = \"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK\"\n")
             .validate()
             .expect("an Ed25519 did:key is accepted");
+    }
+
+    /// VTI-ACL-059: `[tee.kms] admin_did` is a configured claim identifier —
+    /// an Ed25519 `did:key`, read as the claim DID when `bootstrap_claim_did`
+    /// is unset, and never a second, different one.
+    #[cfg(feature = "tee")]
+    #[test]
+    fn vti_acl_059_kms_admin_did_is_the_configured_claim_identifier() {
+        const DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        const OTHER: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+        let kms = |admin: &str| {
+            format!(
+                "[tee.kms]\nregion = \"eu-west-1\"\nkey_arn = \"arn:aws:kms:eu-west-1:0:key/x\"\n\
+                 admin_did = \"{admin}\"\n"
+            )
+        };
+        let only_kms = cfg(&kms(DID));
+        only_kms.validate().expect("an Ed25519 did:key is accepted");
+        assert_eq!(only_kms.tee.configured_claim_did(), Some(DID));
+
+        let err = cfg(&kms("did:web:example.com"))
+            .validate()
+            .expect_err("a non-did:key admin_did is refused");
+        assert!(format!("{err:?}").contains("tee.kms.admin_did"), "{err:?}");
+
+        let both_same = cfg(&format!(
+            "[tee]\nbootstrap_claim_did = \"{DID}\"\n{}",
+            kms(DID)
+        ));
+        both_same
+            .validate()
+            .expect("the same DID twice is one identifier");
+        let both_differ = cfg(&format!(
+            "[tee]\nbootstrap_claim_did = \"{OTHER}\"\n{}",
+            kms(DID)
+        ));
+        let err = both_differ
+            .validate()
+            .expect_err("two identifiers are refused");
+        assert!(format!("{err:?}").contains("one claim only"), "{err:?}");
+        assert_eq!(both_differ.tee.configured_claim_did(), Some(OTHER));
     }
 
     #[test]
@@ -2131,10 +2916,205 @@ mod validate_tests {
             .expect("rest-without-public_url is advisory, not an error");
     }
 
+    /// VTI-CAL-102: a redirect is admitted exactly, or a loopback one with any port.
+    #[test]
+    fn calendar_connector_redirects_are_admitted_exactly_or_by_loopback_port() {
+        let c = OAuthClientConfig::new(
+            "id",
+            vec![
+                "http://127.0.0.1/callback".into(),
+                "https://abc.chromiumapp.org/cal".into(),
+            ],
+        );
+        assert!(c.admits_redirect("http://127.0.0.1:53124/callback"));
+        assert!(c.admits_redirect("http://127.0.0.1/callback"));
+        assert!(c.admits_redirect("https://abc.chromiumapp.org/cal"));
+        assert!(!c.admits_redirect("http://127.0.0.1:53124/other"));
+        assert!(!c.admits_redirect("https://abc.chromiumapp.org/cal2"));
+        assert!(!c.admits_redirect("http://localhost:53124/callback"));
+        let parsed = cfg("[calendar.connectors.google]\nclient_id = \"x\"\n");
+        assert_eq!(parsed.calendar.connectors.limit, 8);
+        assert!(parsed.calendar.connectors.caldav);
+        assert!(!format!("{:?}", parsed.calendar.connectors.google).contains("secret\": Some"));
+    }
+
+    /// VTI-CAL-102, 107: a provider table read in its original one-client shape, in the
+    /// `clients` array shape, and both together; a grant's client chosen by the redirect.
+    #[test]
+    fn calendar_connector_clients_are_read_in_both_shapes_and_chosen_by_redirect() {
+        let one = cfg("[calendar.connectors.google]\nclient_id = \"g-desk\"\n\
+             redirect_uris = [\"http://127.0.0.1/callback\"]\n");
+        let g = one.calendar.connectors.google.as_ref().unwrap();
+        assert!(g.is_offered());
+        assert_eq!(g.all_clients().len(), 1);
+        assert_eq!(
+            g.client_for_redirect("http://127.0.0.1:5000/callback")
+                .unwrap()
+                .client_id,
+            "g-desk"
+        );
+
+        let both = cfg("[calendar.connectors.google]\nclient_id = \"g-desk\"\n\
+             redirect_uris = [\"http://127.0.0.1/callback\"]\n\
+             [[calendar.connectors.google.clients]]\nclient_id = \"g-web\"\n\
+             client_secret = \"web-secret-sentinel\"\n\
+             redirect_uris = [\"https://abc.chromiumapp.org/connectors\"]\n\
+             [[calendar.connectors.microsoft.clients]]\nclient_id = \"m-1\"\n\
+             tenant = \"contoso\"\nredirect_uris = [\"http://127.0.0.1/callback\"]\n");
+        let g = both.calendar.connectors.google.as_ref().unwrap();
+        let ids: Vec<_> = g.all_clients().into_iter().map(|c| c.client_id).collect();
+        assert_eq!(ids, ["g-desk", "g-web"]);
+        let web = g
+            .client_for_redirect("https://abc.chromiumapp.org/connectors")
+            .unwrap();
+        assert_eq!(web.client_id, "g-web");
+        assert_eq!(web.client_secret.as_deref(), Some("web-secret-sentinel"));
+        assert_eq!(
+            g.client_for_redirect("http://127.0.0.1:61000/callback")
+                .unwrap()
+                .client_id,
+            "g-desk"
+        );
+        assert!(
+            g.client_for_redirect("https://evil.chromiumapp.org/connectors")
+                .is_none()
+        );
+        assert_eq!(g.client_by_id("g-web").unwrap().client_id, "g-web");
+        assert!(g.client_by_id("gone").is_none());
+        assert!(!format!("{g:?}").contains("web-secret-sentinel"));
+        let m = both.calendar.connectors.microsoft.as_ref().unwrap();
+        assert_eq!(m.all_clients()[0].tenant.as_deref(), Some("contoso"));
+
+        // A table with no client offers nothing.
+        let none = cfg("[calendar.connectors.google]\n");
+        assert!(!none.calendar.connectors.google.unwrap().is_offered());
+
+        let text = String::from_utf8(both.compute_config_attestation_view().unwrap()).unwrap();
+        assert!(!text.contains("web-secret-sentinel"));
+        assert!(text.contains("g-web"));
+    }
+
+    /// A table standing in for the clients OpenVTC publishes.
+    const TEST_BUILTINS: BuiltinClients = BuiltinClients::new(
+        &[
+            BuiltinClient::new("b-desk", &["http://127.0.0.1/callback"])
+                .with_secret("installed-app-sentinel"),
+            BuiltinClient::new("b-web", &["https://ext.chromiumapp.org/connectors"]),
+        ],
+        &[BuiltinClient::new("b-ms", &["http://127.0.0.1/callback"]).with_tenant("common")],
+    );
+
+    #[test]
+    fn built_in_clients_follow_the_operators_and_can_be_turned_off() {
+        // The table this VTA is built with is empty until OpenVTC registers its clients.
+        let shipped = cfg("");
+        assert!(builtin_oauth_clients::OPENVTC.google.is_empty());
+        assert!(shipped.calendar.connectors.builtin_clients);
+        assert!(shipped.calendar.connectors.google_clients().is_none());
+        assert!(shipped.calendar.connectors.microsoft_clients().is_none());
+
+        // Filled: offered with no operator configuration at all, chosen by redirect.
+        let mut only_builtin = cfg("");
+        only_builtin.calendar.connectors.builtin = TEST_BUILTINS;
+        let g = only_builtin.calendar.connectors.google_clients().unwrap();
+        assert!(g.is_offered());
+        let desk = g
+            .client_for_redirect("http://127.0.0.1:5123/callback")
+            .unwrap();
+        assert_eq!(desk.client_id, "b-desk");
+        assert_eq!(
+            desk.client_secret.as_deref(),
+            Some("installed-app-sentinel")
+        );
+        assert_eq!(
+            g.client_for_redirect("https://ext.chromiumapp.org/connectors")
+                .unwrap()
+                .client_id,
+            "b-web"
+        );
+        let m = only_builtin
+            .calendar
+            .connectors
+            .microsoft_clients()
+            .unwrap();
+        assert_eq!(m.all_clients()[0].tenant.as_deref(), Some("common"));
+        assert!(only_builtin.calendar.connectors.is_builtin("b-desk"));
+
+        // The operator's own client comes first and wins the redirect it names.
+        let mut both = cfg("[calendar.connectors.google]\nclient_id = \"op-desk\"\n\
+             redirect_uris = [\"http://127.0.0.1/callback\"]\n");
+        both.calendar.connectors.builtin = TEST_BUILTINS;
+        let g = both.calendar.connectors.google_clients().unwrap();
+        let ids: Vec<_> = g.all_clients().into_iter().map(|c| c.client_id).collect();
+        assert_eq!(ids, ["op-desk", "b-desk", "b-web"]);
+        assert_eq!(
+            g.client_for_redirect("http://127.0.0.1:5123/callback")
+                .unwrap()
+                .client_id,
+            "op-desk"
+        );
+        // …and a redirect only a built-in client admits still reaches it.
+        assert_eq!(
+            g.client_for_redirect("https://ext.chromiumapp.org/connectors")
+                .unwrap()
+                .client_id,
+            "b-web"
+        );
+        assert!(!both.calendar.connectors.is_builtin("op-desk"));
+        // A built-in id the operator registers itself counts as the operator's.
+        let mut same = cfg("[calendar.connectors.google]\nclient_id = \"b-web\"\n\
+             client_secret = \"op\"\nredirect_uris = [\"https://ext.chromiumapp.org/connectors\"]\n");
+        same.calendar.connectors.builtin = TEST_BUILTINS;
+        let g = same.calendar.connectors.google_clients().unwrap();
+        assert_eq!(
+            g.all_clients()
+                .iter()
+                .filter(|c| c.client_id == "b-web")
+                .count(),
+            1
+        );
+        assert_eq!(
+            g.client_by_id("b-web").unwrap().client_secret.as_deref(),
+            Some("op")
+        );
+        assert!(!same.calendar.connectors.is_builtin("b-web"));
+
+        // Turned off: only the operator's clients.
+        let mut off = cfg("[calendar.connectors]\nbuiltin_clients = false\n\
+             [calendar.connectors.google]\nclient_id = \"op-desk\"\n\
+             redirect_uris = [\"http://127.0.0.1/callback\"]\n");
+        off.calendar.connectors.builtin = TEST_BUILTINS;
+        let g = off.calendar.connectors.google_clients().unwrap();
+        assert_eq!(g.all_clients().len(), 1);
+        assert!(
+            g.client_for_redirect("https://ext.chromiumapp.org/connectors")
+                .is_none()
+        );
+        assert!(g.client_by_id("b-desk").is_none());
+        assert!(off.calendar.connectors.microsoft_clients().is_none());
+        assert!(!off.calendar.connectors.is_builtin("b-desk"));
+
+        // The attestation view says which built-in clients are in use, never their secrets,
+        // and the configuration file never carries the table.
+        let view = String::from_utf8(both.compute_config_attestation_view().unwrap()).unwrap();
+        assert!(view.contains("builtin_in_use"));
+        assert!(view.contains("b-desk") && view.contains("b-ms"));
+        assert!(!view.contains("installed-app-sentinel"));
+        let off_view = String::from_utf8(off.compute_config_attestation_view().unwrap()).unwrap();
+        assert!(!off_view.contains("builtin_in_use"));
+        let file = toml::to_string_pretty(&both).unwrap();
+        assert!(!file.contains("b-desk") && !file.contains("builtin_in_use"));
+        assert!(!format!("{:?}", TEST_BUILTINS).contains("installed-app-sentinel"));
+    }
+
     #[test]
     fn config_attestation_view_strips_secrets_and_capture_fields() {
         let mut config = cfg("[auth]\njwt_signing_key = \"jwt-secret-sentinel\"\n\
-             [secrets]\nseed = \"seed-secret-sentinel\"\n");
+             [secrets]\nseed = \"seed-secret-sentinel\"\n\
+             [calendar.connectors.google]\nclient_id = \"g-client\"\n\
+             client_secret = \"google-secret-sentinel\"\n\
+             [calendar.connectors.microsoft]\nclient_id = \"m-client\"\n\
+             client_secret = \"microsoft-secret-sentinel\"\n");
         config.effective_config_digest = Some(vec![0x11; 48]);
         config.effective_config_view = Some(b"prior-view-sentinel".to_vec());
 
@@ -2144,6 +3124,9 @@ mod validate_tests {
         let text = std::str::from_utf8(&bytes).expect("JSON is UTF-8");
         assert!(!text.contains("jwt-secret-sentinel"));
         assert!(!text.contains("seed-secret-sentinel"));
+        assert!(!text.contains("google-secret-sentinel"));
+        assert!(!text.contains("microsoft-secret-sentinel"));
+        assert!(text.contains("g-client"), "the client id is no secret");
         assert!(!text.contains("prior-view-sentinel"));
 
         let view: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON view");
@@ -2197,6 +3180,22 @@ mod validate_tests {
         std::fs::write(&path, contents).expect("write config");
         let config = AppConfig::load(Some(path)).expect("load config");
         (config, dir)
+    }
+
+    /// `[crypto] posture = "pq"` is refused when the file is loaded while
+    /// `PQ_POSTURE_AVAILABLE` is off, naming `hybrid`.
+    #[test]
+    fn a_pq_posture_is_refused_at_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[crypto]\nposture = \"pq\"\n").expect("write config");
+        let loaded = AppConfig::load(Some(path));
+        if vti_common::config::PQ_POSTURE_AVAILABLE {
+            assert!(loaded.is_ok());
+        } else {
+            let err = loaded.expect_err("refused").to_string();
+            assert!(err.contains("posture = \"hybrid\""), "{err}");
+        }
     }
 
     /// The hardened / KMS boot writes the JWT signing key into memory only
@@ -2346,6 +3345,29 @@ mod validate_tests {
         assert!(!written.contains("from-env"), "{written}");
     }
 
+    /// A write that stops part way leaves the file as it was, or absent when
+    /// there was none.
+    #[test]
+    fn a_partial_write_puts_the_old_file_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let partial = |path: &std::path::Path| {
+            std::fs::write(path, "[mess")?;
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        };
+
+        let err = replace_file(&path, partial).expect_err("the write failed");
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert!(!path.exists());
+
+        std::fs::write(&path, "vta_name = \"before\"\n").expect("write");
+        replace_file(&path, partial).expect_err("the write failed");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "vta_name = \"before\"\n"
+        );
+    }
+
     #[test]
     fn runtime_toml_refuses_to_overwrite_a_file_that_does_not_parse() {
         let (config, dir) = load("");
@@ -2357,16 +3379,77 @@ mod validate_tests {
     /// booting) and is recorded as the retired key, which `validate` names in
     /// its own warning; it sets nothing. `suspend` (VTI-NTF-098) is off unless
     /// set.
+    /// hcp.md §4.1, decision 9: with no `[hcp]` section the VTA names the two
+    /// DTG registry draft purposes, each with a description; a section replaces
+    /// them and names the Client Operator and the Management Client.
+    #[test]
+    fn hcp_decision_9_purposes_default_to_the_dtg_registry_drafts_and_are_configurable() {
+        let (config, _dir) = load("");
+        let codes: Vec<&str> = config
+            .hcp
+            .purposes
+            .iter()
+            .map(|p| p.code.as_str())
+            .collect();
+        assert_eq!(
+            codes,
+            vec![HCP_PURPOSE_TASK_EXECUTION, HCP_PURPOSE_PERSONALISATION]
+        );
+        assert!(
+            config
+                .hcp
+                .purposes
+                .iter()
+                .all(|p| !p.description.is_empty())
+        );
+        assert!(config.hcp.client_operator.is_none());
+        assert!(config.hcp.management_client.is_none());
+        assert!(config.hcp.management_client_removal_delay_secs.is_none());
+        assert!(config.hcp.election_window_secs.is_none());
+        assert!(config.hcp.renewal_horizon_days.is_none());
+        assert!(config.hcp.credential_status_interval_secs.is_none());
+        assert!(config.hcp.max_entries_per_client.is_none());
+
+        let (config, _dir) = load(
+            "[hcp]\nmanagement_client = \"did:key:z6MkKeyring\"\nmanagement_client_removal_delay_secs = 7200\n\
+             election_window_secs = 600\nrenewal_horizon_days = 90\n\
+             credential_status_interval_secs = 900\nmax_entries_per_client = 250\n\
+             purposes = [{ code = \"https://registry.trustoverip.org/dtg/purpose/task-execution/2\", description = \"Do a task\" }]\n\
+             [hcp.client_operator]\nid = \"https://operator.example\"\nname = \"Operator\"\n",
+        );
+        assert!(config.unknown_keys.is_empty(), "{:?}", config.unknown_keys);
+        assert_eq!(config.hcp.purposes.len(), 1);
+        assert!(config.hcp.purposes[0].code.ends_with("task-execution/2"));
+        assert_eq!(
+            config.hcp.client_operator.as_ref().map(|o| o.name.as_str()),
+            Some("Operator")
+        );
+        assert_eq!(
+            config.hcp.management_client.as_deref(),
+            Some("did:key:z6MkKeyring")
+        );
+        assert_eq!(config.hcp.management_client_removal_delay_secs, Some(7200));
+        assert_eq!(config.hcp.election_window_secs, Some(600));
+        assert_eq!(config.hcp.renewal_horizon_days, Some(90));
+        assert_eq!(config.hcp.credential_status_interval_secs, Some(900));
+        assert_eq!(config.hcp.max_entries_per_client, Some(250));
+    }
+
     #[test]
     fn vti_ntf_098_the_retired_collect_by_default_key_loads_and_sets_nothing() {
         for value in ["true", "false"] {
             let (config, _dir) = load(&format!("[collection]\ncollect_by_default = {value}\n"));
             assert!(
                 config
-                    .unknown_keys
+                    .retired
                     .iter()
-                    .any(|k| k == RETIRED_COLLECT_BY_DEFAULT_KEY),
+                    .any(|r| r.path == RETIRED_COLLECT_BY_DEFAULT_KEY),
                 "{:?}",
+                config.retired
+            );
+            assert!(
+                config.unknown_keys.is_empty(),
+                "a retired key is not reported as unknown: {:?}",
                 config.unknown_keys
             );
             assert!(!config.collection.suspend, "the retired key never suspends");

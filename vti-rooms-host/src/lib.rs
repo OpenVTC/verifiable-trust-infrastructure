@@ -87,6 +87,22 @@ pub enum RoomAudit<'a> {
     /// A signal-delay change (`rooms/signal-delay/set/0.1` item 5): the setting replaced, the
     /// one recorded and the reason.
     SignalDelay(&'a vti_rooms::signal_delay::SignalDelayAudit),
+    /// A curation (`rooms/records/curate/0.1`): the record, the standing and pin it now has,
+    /// the version the curation assigned, and the member's stated reason. Each curation
+    /// records its result, so the trail read in order is the record's curation history —
+    /// which the record itself, holding only its latest state, is not (VTI-B022).
+    Curation {
+        /// The record curated.
+        record_key: &'a str,
+        /// The standing it moved to.
+        status: vti_rooms::RecordStatus,
+        /// Whether it is now pinned.
+        pinned: bool,
+        /// The version the curation assigned.
+        version: u64,
+        /// Why, as the member wrote it. Untrusted free text: escape it and bound it.
+        reason: Option<&'a str>,
+    },
 }
 
 impl RoomAudit<'_> {
@@ -96,6 +112,7 @@ impl RoomAudit<'_> {
         match self {
             Self::Operation { operation, .. } | Self::Retention { operation, .. } => *operation,
             Self::SignalDelay(_) => RoomOperation::SetSignalDelay,
+            Self::Curation { .. } => RoomOperation::CurateRecord,
         }
     }
 }
@@ -186,6 +203,10 @@ pub trait RoomHost: Send + Sync + 'static {
 pub struct RoomCtx {
     host: Arc<dyn RoomHost>,
     presenter: String,
+    /// The document exactly as the host's spine received it, proof included, where the
+    /// spine handed it over ([`dispatch_received`]). A `rooms/epoch/prune` keeps it as the
+    /// authority for the floor it sets (`EpochFloorAuthority`): never a re-serialised copy.
+    received: Option<Arc<Value>>,
 }
 
 /// The registered handlers, and which of them only read.
@@ -246,6 +267,7 @@ static ROOMS: std::sync::LazyLock<Rooms> = std::sync::LazyLock::new(|| {
     .read(f::handle_list_records_v8)
     .write(f::handle_records_prune)
     .read(f::handle_epoch_chain_v2)
+    .read(f::handle_epoch_chain_v3)
     .write(f::handle_epoch_prune_v2)
     .read(f::handle_get_record_v2)
     .read(f::handle_get_record_v3)
@@ -324,10 +346,24 @@ pub async fn dispatch(
     doc: TrustTask<Value>,
     presenter: &str,
 ) -> TrustTaskOutcome {
+    dispatch_received(host, doc, None, presenter).await
+}
+
+/// [`dispatch`], with the document exactly as the spine received it. A host should call
+/// this: a `rooms/epoch/prune` dispatched without it raises the room's floor with no
+/// authority kept for it, and `rooms/epoch/chain/0.3` then serves that floor without one,
+/// which no member's key holder will act on (`EpochFloorAuthority`).
+pub async fn dispatch_received(
+    host: Arc<dyn RoomHost>,
+    doc: TrustTask<Value>,
+    received: Option<Arc<Value>>,
+    presenter: &str,
+) -> TrustTaskOutcome {
     let moved_room = doc.payload["roomId"].as_str().map(str::to_string);
     let ctx = RoomCtx {
         host: Arc::clone(&host),
         presenter: presenter.to_string(),
+        received,
     };
     let outcome = dispatch_task(doc, ctx).await;
     if outcome.status.is_success()
@@ -396,6 +432,7 @@ mod tests {
             .collect();
         for uri in [
             vti_rooms::wire::ROOMS_EPOCH_CHAIN_V2_TYPE,
+            vti_rooms::wire::ROOMS_EPOCH_CHAIN_V3_TYPE,
             vti_rooms::wire::ROOMS_EPOCH_COMMITS_TYPE,
             vti_rooms::blob_tasks::BLOB_GET_V2_TYPE,
             vti_rooms::blob_tasks::DOWNLOAD_CHUNK_TYPE,
@@ -414,7 +451,7 @@ mod tests {
         ] {
             assert!(reads.contains(&uri), "{uri} is a read");
         }
-        assert_eq!(reads.len(), 16, "no other task is a read: {reads:?}");
+        assert_eq!(reads.len(), 17, "no other task is a read: {reads:?}");
         for uri in AS_RECEIVED_URIS {
             assert!(is_consequential(uri), "{uri} changes room state");
         }

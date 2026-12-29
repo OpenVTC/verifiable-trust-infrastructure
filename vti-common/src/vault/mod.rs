@@ -225,7 +225,8 @@ impl VaultEntry {
     /// if `now >= grace_until` (the sweeper has purged it or is about to).
     /// The `now >= grace_until` comparison is lexical over RFC 3339 strings —
     /// consistent with the rest of this module's timestamp handling (both
-    /// stamps are produced by `chrono::Utc::now().to_rfc3339()`).
+    /// stamps are written in the form chrono's `to_rfc3339()` wrote: UTC,
+    /// `+00:00`, `vta_sdk::tt_time::rfc3339_offset`).
     pub fn restore(&mut self, now: &str, actor: Option<&str>) -> Result<(), LifecycleError> {
         if self.status != VaultStatus::Deleted {
             return Err(LifecycleError::NotDeleted);
@@ -1191,11 +1192,14 @@ struct EntryOnly {
 /// Stored rows one page of [`list_vault_entries_page`] reads.
 const LIST_SCAN_PAGE: usize = 256;
 
-/// One page of vault entries matching `filter` and `visible`, in `id` order,
-/// strictly after `after`: up to `limit` entries, and whether more match.
+/// One page of vault entries matching `filter` and `visible`, in storage order,
+/// strictly after the row of `after`: up to `limit` entries, and whether more
+/// match.
 ///
-/// Rows are `vault:{id}`, so storage order is `id` order and a page is a range
-/// read from the cursor that stops once one entry past the page matches — not
+/// Storage order is `id` order only while keys are stored in clear; a store
+/// that hides its keys orders rows by token, so nothing here compares ids — the
+/// store resumes after the cursor's row. A page is a range read from the
+/// cursor that stops once one entry past the page matches — not
 /// every entry decoded (secrets included) per page (#2627). Returns the
 /// metadata projection only; the secret half of each row is never decoded.
 pub async fn list_vault_entries_page(
@@ -1216,9 +1220,11 @@ pub async fn list_vault_entries_page(
         if page.is_empty() {
             return Ok((out, false));
         }
-        for (_, bytes) in page {
+        for (key, bytes) in page {
             let stored: EntryOnly = serde_json::from_slice(&bytes)?;
-            if after.is_some_and(|after| stored.entry.id.as_str() <= after)
+            // The cursor names an entry by its id and resumes after that id's
+            // row, so an entry whose id disagrees with its row is not served.
+            if key.as_slice() != vault_key(&stored.entry.id).as_bytes()
                 || !matches_filter(&stored.entry, filter)
                 || !visible(&stored.entry)
             {

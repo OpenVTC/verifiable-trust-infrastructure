@@ -28,10 +28,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -41,7 +40,7 @@ use trust_tasks_rs::TrustTask;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 use vti_specs::git_ns::bridge::{
-    event::v0_6 as event_wire, job::v0_7 as job_wire, result::v0_2 as result_wire,
+    event::v0_6 as event_wire, job::v0_8 as job_wire, result::v0_2 as result_wire,
 };
 
 use crate::credentials::LocalSigner;
@@ -60,12 +59,24 @@ use super::rules;
 use super::store::{self, Snapshot};
 use super::wire;
 
-/// `git-ns/bridge/job/0.7` — the only job version the VTC sends. A bridge is
-/// sent a job only once it has listed 0.7 in its `trust-task-discovery`
-/// answer ([`bridge_job_support`]); `vgi-bridge` has taken 0.7 since v0.31.0.
-/// The schema is 0.6's: what 0.7 adds is the bridge's — binding an owner
-/// again, and a job naming an orphaned namespace returning it to bound.
+/// `git-ns/bridge/job/0.8` — the job version the VTC sends to a bridge that
+/// lists it in its `trust-task-discovery` answer ([`bridge_job_support`]).
+/// 0.8 is 0.7 over `git-ns/_shared/0.7`, whose `Did` admits 4,096 characters
+/// (an ML-DSA-65 or -87 `did:key`), with the array bounds a latest version
+/// must declare (`desiredRoles` 10,000, `removeAccounts` 1,000, `steps` 64),
+/// so it does not extend 0.7 (trust-tasks-tf #1544).
 pub const JOB_TYPE: &str = <job_wire::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `git-ns/bridge/job/0.7` — sent to a bridge that lists 0.7 and not 0.8, and
+/// only a job whose every DID fits 0.7's 2,048 characters
+/// ([`fits_job_version`]). `vgi-bridge` has taken 0.7 since v0.31.0. Never
+/// anything older: a bridge before 0.4 would read a `git.ns.admin` entry as
+/// ownership. The schema is 0.6's: what 0.7 adds is the bridge's — binding an
+/// owner again, and a job naming an orphaned namespace returning it to bound.
+// The 0.7 module is deprecated (superseded by 0.8); it is still sent here.
+#[allow(deprecated)]
+pub const JOB_TYPE_0_7: &str =
+    <vti_specs::git_ns::bridge::job::v0_7::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 /// `trust-task-discovery/0.3`: the VTC asks a bridge whether it takes
 /// [`JOB_TYPE`] before sending it a job.
 pub const DISCOVERY_TYPE: &str = "https://trusttasks.org/spec/trust-task-discovery/0.3";
@@ -74,7 +85,7 @@ pub const DISCOVERY_TYPE: &str = "https://trusttasks.org/spec/trust-task-discove
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a bridge's answer is trusted before it is asked again — so an
 /// upgraded bridge is noticed without a VTC restart.
-const DISCOVERY_TTL_MINUTES: i64 = 60;
+const DISCOVERY_TTL_MINUTES: u64 = 60;
 
 /// How long an in-line `begin*` job waits for the bridge's acknowledgement.
 const INLINE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -83,11 +94,11 @@ const QUEUED_TIMEOUT: Duration = Duration::from_secs(60);
 /// A job the bridge accepted and never reported on is sent again after this —
 /// the specification's recovery path: "for a `jobId` it has already finished,
 /// answers `accepted: false` … and sends its result again".
-const RESULT_WAIT_MINUTES: i64 = 30;
+const RESULT_WAIT_MINUTES: u64 = 30;
 /// Attempts before a bounded job gives up.
 const MAX_ATTEMPTS: u32 = 20;
-const BACKOFF_BASE_SECONDS: i64 = 5;
-const BACKOFF_CAP_SECONDS: i64 = 3600;
+const BACKOFF_BASE_SECONDS: u64 = 5;
+const BACKOFF_CAP_SECONDS: u64 = 3600;
 
 // ── the job record ──────────────────────────────────────────────────────────
 
@@ -169,10 +180,13 @@ pub struct BridgeJob {
     pub attempts: u32,
     /// Revokes and role removals retry forever (R7.2); the rest give up.
     pub retry_forever: bool,
-    pub created_at: DateTime<Utc>,
-    pub next_attempt_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub next_attempt_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accepted_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub accepted_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     /// The bridge's `git-ns/bridge/result` payload, once recorded.
@@ -444,25 +458,54 @@ pub struct BridgeJobSupport {
     /// existed, which reads as "no" until the record is next refreshed.
     #[serde(default)]
     pub takes_v0_7: bool,
-    pub checked_at: DateTime<Utc>,
+    /// Lists `git-ns/bridge/job/0.8`. Absent in a record written before 0.8
+    /// existed, which reads as "no" until the record is next refreshed.
+    #[serde(default)]
+    pub takes_v0_8: bool,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub checked_at: SystemTime,
 }
 
 impl BridgeJobSupport {
     /// The version a job goes out as, or `None` when this bridge may be sent
-    /// no job: 0.7, to a bridge that lists it.
+    /// no job: the newer of 0.8 and 0.7 that it lists.
     pub fn job_type(&self) -> Option<&'static str> {
-        self.takes_v0_7.then_some(JOB_TYPE)
+        if self.takes_v0_8 {
+            Some(JOB_TYPE)
+        } else {
+            self.takes_v0_7.then_some(JOB_TYPE_0_7)
+        }
     }
 
     /// Whether the bridge lists a job version with `closePullRequest`.
     pub fn closes_pull_requests(&self) -> bool {
-        self.takes_v0_7
+        self.takes_any()
     }
 
     /// Whether the bridge lists any job version the VTC sends.
     pub fn takes_any(&self) -> bool {
-        self.takes_v0_7
+        self.takes_v0_7 || self.takes_v0_8
     }
+}
+
+/// Whether `payload` is a job of the version `type_uri` names.
+///
+/// A job is built once, as 0.8's. At 0.8 it must meet 0.8's array bounds; at
+/// 0.7 it must also name no DID longer than 0.7's 2,048 characters, so a job
+/// for a member whose DID is an ML-DSA-65 or -87 `did:key` waits for a bridge
+/// that takes 0.8 rather than go out as a document its version cannot carry.
+fn fits_job_version(type_uri: &str, payload: &Value) -> Result<(), String> {
+    use trust_tasks_rs::validate::ValidatedPayload;
+    if type_uri == JOB_TYPE_0_7 {
+        // The 0.7 module is deprecated (superseded by 0.8); it is still sent.
+        #[allow(deprecated)]
+        let checked =
+            <vti_specs::git_ns::bridge::job::v0_7::Payload as ValidatedPayload>::validate_value(
+                payload,
+            );
+        return checked.map_err(|e| e.to_string());
+    }
+    <job_wire::Payload as ValidatedPayload>::validate_value(payload).map_err(|e| e.to_string())
 }
 
 fn support_key(bridge_did: &str) -> String {
@@ -471,8 +514,8 @@ fn support_key(bridge_did: &str) -> String {
 
 fn outdated(bridge_did: &str) -> BridgeSendError {
     BridgeSendError::Outdated(format!(
-        "the git-ns bridge {bridge_did} does not take git-ns/bridge/job 0.7, the only version \
-         this VTC sends; upgrade the bridge (vgi-bridge v0.31.0 or later)"
+        "the git-ns bridge {bridge_did} takes neither git-ns/bridge/job 0.8 nor 0.7, the \
+         versions this VTC sends; upgrade the bridge (vgi-bridge v0.31.0 or later)"
     ))
 }
 
@@ -487,7 +530,12 @@ pub async fn cached_job_support(state: &AppState, bridge_did: &str) -> Option<Br
         .await
         .ok()
         .flatten();
-    cached.filter(|c| c.checked_at + chrono::Duration::minutes(DISCOVERY_TTL_MINUTES) > now())
+    cached.filter(|c| {
+        vti_rooms::clock::add(
+            c.checked_at,
+            Duration::from_secs(DISCOVERY_TTL_MINUTES * 60),
+        ) > now()
+    })
 }
 
 /// Which `git-ns/bridge/job` versions `bridge_did` takes, asking it with
@@ -505,25 +553,32 @@ pub async fn bridge_job_support(
     let ks = &state.git_ns.jobs_ks;
     let cached: Option<BridgeJobSupport> = ks.get(support_key(bridge_did)).await.ok().flatten();
     if let Some(c) = &cached
-        && c.checked_at + chrono::Duration::minutes(DISCOVERY_TTL_MINUTES) > now()
+        && vti_rooms::clock::add(
+            c.checked_at,
+            Duration::from_secs(DISCOVERY_TTL_MINUTES * 60),
+        ) > now()
     {
         return Ok(c.clone());
     }
-    let takes_v0_7 = match state
+    let (takes_v0_7, takes_v0_8) = match state
         .git_ns
         .bridge
         .discover_jobs(bridge_did, DISCOVERY_TIMEOUT)
         .await
     {
-        Ok(types) => types.iter().any(|t| t == JOB_TYPE),
+        Ok(types) => (
+            types.iter().any(|t| t == JOB_TYPE_0_7),
+            types.iter().any(|t| t == JOB_TYPE),
+        ),
         Err(BridgeSendError::Rejected { code, .. }) => {
             debug!(bridge = %bridge_did, %code, "the bridge refused trust-task-discovery");
-            false
+            (false, false)
         }
         Err(e) => return Err(e),
     };
     let record = BridgeJobSupport {
         takes_v0_7,
+        takes_v0_8,
         checked_at: now(),
     };
     let takes = record.takes_any();
@@ -531,8 +586,8 @@ pub async fn bridge_job_support(
     if !takes && took.is_none_or(|t| t) {
         warn!(
             bridge = %bridge_did,
-            "the git-ns bridge does not take git-ns/bridge/job 0.7, the only version this VTC \
-             sends; no job is sent to it until it is upgraded"
+            "the git-ns bridge takes neither git-ns/bridge/job 0.8 nor 0.7, the versions this \
+             VTC sends; no job is sent to it until it is upgraded"
         );
     } else if takes && took == Some(false) {
         info!(bridge = %bridge_did, "the git-ns bridge now takes git-ns/bridge/job");
@@ -543,8 +598,10 @@ pub async fn bridge_job_support(
     Ok(record)
 }
 
-/// Send one job as `git-ns/bridge/job/0.7` — once the bridge has shown it
-/// takes 0.7 ([`bridge_job_support`]).
+/// Send one job as `git-ns/bridge/job/0.8`, or as 0.7 to a bridge that lists
+/// only 0.7 — once the bridge has shown it takes the version
+/// ([`bridge_job_support`]). A job the version cannot carry is not sent
+/// ([`fits_job_version`]): it waits, as it does for an outdated bridge.
 pub async fn send_versioned(
     state: &AppState,
     bridge_did: &str,
@@ -555,6 +612,13 @@ pub async fn send_versioned(
     let Some(type_uri) = support.job_type() else {
         return Err(outdated(bridge_did));
     };
+    if let Err(why) = fits_job_version(type_uri, payload) {
+        return Err(BridgeSendError::Outdated(format!(
+            "the job is not one {type_uri} can carry ({why}); the git-ns bridge {bridge_did} \
+             takes no newer job version, and a job naming a DID longer than 2,048 characters \
+             needs one that takes git-ns/bridge/job 0.8"
+        )));
+    }
     let out = state
         .git_ns
         .bridge
@@ -749,11 +813,11 @@ pub fn classify_reply(reply: &TrustTask<Value>) -> Result<job_wire::Response, Br
     })
 }
 
-fn backoff(attempts: u32) -> chrono::Duration {
+fn backoff(attempts: u32) -> Duration {
     let secs = BACKOFF_BASE_SECONDS
-        .saturating_mul(2i64.saturating_pow(attempts.min(16)))
+        .saturating_mul(2u64.saturating_pow(attempts.min(16)))
         .min(BACKOFF_CAP_SECONDS);
-    chrono::Duration::seconds(secs)
+    Duration::from_secs(secs)
 }
 
 /// Send every due job, in queue order.
@@ -764,9 +828,9 @@ pub async fn dispatch_due(state: &AppState) -> Result<(), AppError> {
         // An accepted job whose result never came is asked for again.
         if job.state == JobState::Accepted
             && !job.kind.is_begin()
-            && job
-                .accepted_at
-                .is_some_and(|a| a + chrono::Duration::minutes(RESULT_WAIT_MINUTES) < t)
+            && job.accepted_at.is_some_and(|a| {
+                vti_rooms::clock::add(a, Duration::from_secs(RESULT_WAIT_MINUTES * 60)) < t
+            })
         {
             job.state = JobState::Pending;
             job.next_attempt_at = t;
@@ -827,7 +891,7 @@ pub async fn dispatch_due(state: &AppState) -> Result<(), AppError> {
                 if !job.retry_forever && job.attempts >= MAX_ATTEMPTS {
                     job.state = JobState::Failed;
                 } else {
-                    job.next_attempt_at = t + backoff(job.attempts);
+                    job.next_attempt_at = vti_rooms::clock::add(t, backoff(job.attempts));
                 }
             }
         }
@@ -961,7 +1025,7 @@ pub fn highest_repo_rights(
     ns_rows: &[RightRow],
     repo_res: &Resource,
     repo_rows: &[RightRow],
-    t: DateTime<Utc>,
+    t: SystemTime,
 ) -> BTreeMap<String, Right> {
     let mut out: BTreeMap<String, Right> = BTreeMap::new();
     let consider = |rows: &[RightRow], on: &Resource, out: &mut BTreeMap<String, Right>| {
@@ -1011,7 +1075,7 @@ pub fn projected_repo_right(
     ns: &Namespace,
     repo: &Repo,
     member: &str,
-    t: DateTime<Utc>,
+    t: SystemTime,
 ) -> Option<Right> {
     let repo_res = repo.resource()?;
     let own_name = |rows: &[RightRow]| -> Vec<RightRow> {
@@ -1717,7 +1781,7 @@ async fn unknown_namespace(state: &AppState, ns_id: &str) -> OpError {
 pub async fn handle_event(
     state: &AppState,
     issuer: &str,
-    issued_at: DateTime<Utc>,
+    issued_at: SystemTime,
     p: event_wire::Payload,
 ) -> OpResult<event_wire::Response> {
     let ns_id = p.namespace.to_string();
@@ -2170,8 +2234,8 @@ pub async fn handle_event(
             {
                 info!(
                     namespace = %ns.id,
-                    issued_at = %report.issued_at,
-                    held = %held.issued_at,
+                    issued_at = %vta_sdk::tt_time::display_utc(report.issued_at),
+                    held = %vta_sdk::tt_time::display_utc(held.issued_at),
                     "ignoring a role-map report issued before the one held"
                 );
                 return Ok(ack);
@@ -2667,6 +2731,25 @@ async fn complete_account_link(
 mod tests {
     use super::*;
 
+    /// Job-queue and mirror records chrono wrote read back and write out byte
+    /// for byte (RFC 3339, `Z`, as many fraction digits as the instant had).
+    #[test]
+    fn stored_job_and_mirror_records_written_by_chrono_round_trip() {
+        fn round_trips<T: Serialize + serde::de::DeserializeOwned>(fixture: &str) {
+            let parsed: T = serde_json::from_str(fixture).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), fixture);
+        }
+        round_trips::<BridgeJob>(
+            r#"{"jobId":"j1","namespaceId":"ns1","bridgeDid":"did:key:zBridge","kind":"createRepo","payload":{},"state":"accepted","attempts":2,"retryForever":false,"createdAt":"2026-09-23T12:00:00.123Z","nextAttemptAt":"2026-09-23T12:00:05Z","acceptedAt":"2026-09-23T12:00:01.000001Z"}"#,
+        );
+        round_trips::<BridgeJobSupport>(
+            r#"{"takesV07":true,"takesV08":false,"checkedAt":"2026-09-23T12:00:00.500Z"}"#,
+        );
+        round_trips::<super::super::projection::Published>(
+            r#"{"entity":"did:key:zB","action":"git.repo.own","resource":"github.com/acme/widgets","context":{},"publishedAt":"2026-09-23T12:00:00Z"}"#,
+        );
+    }
+
     /// Only 0.7 goes out, and only to a bridge that lists it; a record
     /// written by an earlier VTC — `takesV06` beside it — still reads, and a
     /// bridge it says took only 0.6 is sent nothing (`git-ns/bridge/job/0.7`).
@@ -2674,9 +2757,10 @@ mod tests {
     fn a_job_goes_out_as_0_7_only_to_a_bridge_that_lists_it() {
         let takes = BridgeJobSupport {
             takes_v0_7: true,
+            takes_v0_8: false,
             checked_at: now(),
         };
-        assert_eq!(takes.job_type(), Some(JOB_TYPE));
+        assert_eq!(takes.job_type(), Some(JOB_TYPE_0_7));
         assert!(takes.closes_pull_requests());
         let old: BridgeJobSupport = serde_json::from_value(json!({
             "takesV06": true,
@@ -2687,9 +2771,42 @@ mod tests {
         assert!(!old.closes_pull_requests());
         assert!(!old.takes_any());
         assert_eq!(
-            JOB_TYPE,
+            JOB_TYPE_0_7,
             "https://trusttasks.org/spec/git-ns/bridge/job/0.7"
         );
+    }
+
+    /// 0.8 goes out to a bridge that lists it, 0.7 to one that lists only
+    /// 0.7, and a job naming an ML-DSA-87 `did:key` (over 2,048 characters)
+    /// fits 0.8 and not 0.7 (`git-ns/_shared/0.7` `Did`, trust-tasks-tf #1544).
+    #[test]
+    fn a_job_goes_out_as_0_8_where_listed_and_a_pq_did_fits_only_0_8() {
+        let both = BridgeJobSupport {
+            takes_v0_7: true,
+            takes_v0_8: true,
+            checked_at: now(),
+        };
+        assert_eq!(both.job_type(), Some(JOB_TYPE));
+        assert_eq!(
+            JOB_TYPE,
+            "https://trusttasks.org/spec/git-ns/bridge/job/0.8"
+        );
+        let job = |subject: &str| {
+            json!({
+                "jobId": "job-1",
+                "namespace": "ns-1",
+                "kind": "beginAccountLink",
+                "subject": subject,
+            })
+        };
+        let ed25519 = job("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
+        assert_eq!(fits_job_version(JOB_TYPE, &ed25519), Ok(()));
+        assert_eq!(fits_job_version(JOB_TYPE_0_7, &ed25519), Ok(()));
+        let did = crate::git_ns::tests::ml_dsa_87_did_key();
+        assert!(did.len() > 2048 && did.len() <= 4096, "{}", did.len());
+        let pq = job(&did);
+        assert_eq!(fits_job_version(JOB_TYPE, &pq), Ok(()));
+        assert!(fits_job_version(JOB_TYPE_0_7, &pq).is_err());
     }
 
     const ADMIN: &str = "did:key:admin";
@@ -2699,8 +2816,8 @@ mod tests {
     const NS_SIGNER: &str = "did:key:ns-signer";
     const ADMIN_SIGNER: &str = "did:key:admin-signer";
 
-    fn t() -> DateTime<Utc> {
-        "2026-09-25T12:00:00Z".parse().unwrap()
+    fn t() -> SystemTime {
+        vti_rooms::clock::parse_rfc3339("2026-09-25T12:00:00Z").unwrap()
     }
 
     fn row(subject: &str, right: Right) -> RightRow {
@@ -2772,7 +2889,7 @@ mod tests {
     #[test]
     fn an_admin_whose_own_lapsed_falls_back_to_ns_admin() {
         let mut own = row(ADMIN_OWNER, Right::RepoOwn);
-        own.expires_at = Some(t() - chrono::Duration::days(1));
+        own.expires_at = Some(vti_rooms::clock::sub(t(), Duration::from_secs(86_400)));
         let got = rights(&[row(ADMIN_OWNER, Right::NsAdmin)], &[own]);
         assert_eq!(got.get(ADMIN_OWNER), Some(&Right::NsAdmin));
     }
@@ -2803,7 +2920,7 @@ mod tests {
     #[test]
     fn a_lapsed_admin_is_not_sent() {
         let mut lapsed = row(ADMIN, Right::NsAdmin);
-        lapsed.expires_at = Some(t() - chrono::Duration::days(1));
+        lapsed.expires_at = Some(vti_rooms::clock::sub(t(), Duration::from_secs(86_400)));
         assert!(rights(&[lapsed], &[]).is_empty());
     }
 }

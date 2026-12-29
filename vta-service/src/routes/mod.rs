@@ -118,12 +118,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Minimal responses only; detailed info requires authentication.
 ///
 /// `/health` is unchanged for existing monitors. `/livez` and `/readyz` are
-/// the orchestrator probes (`vti_common::health`): liveness checks nothing
-/// but the server, readiness answers `503` while the store is unavailable.
+/// the orchestrator probes (`vti_common::health`): liveness answers `503`
+/// only once the store is poisoned, readiness while it is unavailable.
 pub fn health_router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health::health))
-        .route("/livez", get(vti_common::health::livez))
+        .route("/livez", get(health::livez))
         .route("/readyz", get(health::readyz))
 }
 

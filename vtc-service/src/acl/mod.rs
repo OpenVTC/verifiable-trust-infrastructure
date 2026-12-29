@@ -7,10 +7,12 @@ pub mod bound_step_up;
 pub mod capability;
 pub mod console_key;
 pub mod delegation;
+pub mod departure;
 pub mod elevation;
 pub mod entry;
 pub mod granting;
 pub mod group_grant;
+pub mod lineage;
 pub mod migrate;
 /// The operations its Trust Tasks run, over their generated payloads (#2574).
 pub(crate) mod ops;
@@ -19,6 +21,7 @@ pub mod role;
 pub mod roles;
 pub mod single_admin;
 pub mod storage;
+pub mod suspended;
 
 pub use actor::{AdminActor, MemberSigner};
 pub use capability::{
@@ -28,10 +31,13 @@ pub use capability::{
 pub use entry::{Suspension, VtcAclEntry};
 pub use role::{VtcRole, as_vti_role};
 pub use storage::{
-    auth_role_for, capability_refusal, delete_acl_entry, get_acl_entry, holds_authority,
-    list_acl_entries, list_acl_entries_paginated, list_authority_entries, move_acl_entry,
-    rebuild_authority_index, require_any_capability, require_capability, resolve_auth_role,
-    store_acl_entry,
+    AclWriteRetry, BoundRow, CreateRefused, auth_role_for, bytes_if_still, capability_refusal,
+    create_acl_entry_if_absent, create_refusal, delete_acl_entry, delete_acl_entry_if_unchanged,
+    get_acl_entry, get_acl_entry_with_bytes, holds_authority, list_acl_entries,
+    list_acl_entries_paginated, list_authority_entries, modify_acl_entry, modify_acl_entry_with,
+    move_acl_entry, rebuild_authority_index, replace_acl_entry_if_unchanged,
+    require_any_capability, require_capability, resolve_auth_role, store_acl_entry,
+    upsert_acl_entry,
 };
 /// The authority a test fixture written before role-based administration
 /// means by `(community role, contexts)`.

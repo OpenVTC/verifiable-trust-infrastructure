@@ -28,7 +28,7 @@
 
 use std::path::Path;
 
-use chrono::Duration;
+use std::time::Duration;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -55,7 +55,7 @@ pub const MAX_OPEN_BUNDLES_PER_DID: usize = 3;
 
 /// One [`DEFAULT_BUNDLE_TTL_SECS`], as a duration.
 pub fn bundle_ttl() -> Duration {
-    Duration::seconds(DEFAULT_BUNDLE_TTL_SECS as i64)
+    std::time::Duration::from_secs(DEFAULT_BUNDLE_TTL_SECS)
 }
 
 /// Refuse a new bundle for `did` when it already holds
@@ -201,13 +201,13 @@ mod abort_tests {
         .unwrap();
         let ks = store.keyspace("backup_bundles_abort_test").unwrap();
         for _ in 0..40 {
-            let now = chrono::Utc::now();
+            let now = affinidi_time::now();
             let record = BundleRecord {
                 bundle_id: Uuid::new_v4(),
                 kind: BundleKind::Import,
                 state: BundleState::ImportPending,
                 created_at: now,
-                expires_at: now + Duration::hours(1),
+                expires_at: now + std::time::Duration::from_secs(3_600),
                 created_by: "did:example:admin".into(),
                 algorithm: "stream".into(),
                 expected_sha256: "0".repeat(64),

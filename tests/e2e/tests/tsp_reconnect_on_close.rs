@@ -9,13 +9,21 @@
 //! server — kept the dead socket, and every request after the first quarter
 //! of an hour failed at once with "TSP websocket closed by the mediator".
 //!
-//! `request` now treats a closed socket as a reason to reconnect once (a fresh
+//! `request` now treats a closed socket as a reason to reconnect (a fresh
 //! authentication, so a fresh token) and keep waiting on the same waiter. The
 //! request went out over the HTTP post, so the reply is in the inbox and the
 //! new socket's flush-on-connect delivers it. Nothing is resent.
 //!
-//! Non-vacuous: before the change both tests below fail with "closed by the
-//! mediator" — the client's socket is closed before its request is sent.
+//! It does so each time the socket closes before the reply comes, not only the
+//! first: a reopened socket carries a token of the full access lifetime, and a
+//! reply slower than that met a second close that failed the request with its
+//! deadline still running (`a_reply_slower_than_the_reopened_socket_still_arrives`;
+//! it surfaced as an intermittent CI failure of the first test, where a slow
+//! runner stretched the reply past the reopened token).
+//!
+//! Non-vacuous: before the change the first two tests fail with "closed by the
+//! mediator" — the client's socket is closed before its request is sent — and
+//! the third fails the same way on the second close.
 //!
 //! Hermetic — an embedded `TestMediator` with a short access-token lifetime, a
 //! client, and a peer playing the community.
@@ -64,12 +72,14 @@ fn spawn_responder(
     client_did: String,
     mediator_did: String,
     count: usize,
+    reply_after: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         for _ in 0..count {
             let Ok(Some(frame)) = peer.receive_next(20).await else {
                 break;
             };
+            tokio::time::sleep(reply_after).await;
             let doc: serde_json::Value = serde_json::from_str(&frame).expect("request is JSON");
             let request_id = doc["id"].as_str().unwrap_or_default().to_string();
             let reply = serde_json::to_vec(&serde_json::json!({
@@ -125,6 +135,7 @@ async fn a_request_after_the_token_expired_reconnects_and_gets_its_reply() {
         client_did.clone(),
         mediator_did.clone(),
         1,
+        Duration::ZERO,
     );
 
     let result = client
@@ -189,6 +200,7 @@ async fn concurrent_requests_on_a_closed_socket_all_get_their_replies() {
         client_did.clone(),
         mediator_did.clone(),
         REQUESTS,
+        Duration::ZERO,
     );
 
     let mut waiting = Vec::new();
@@ -223,4 +235,75 @@ async fn concurrent_requests_on_a_closed_socket_all_get_their_replies() {
         let reply = reply.unwrap_or_else(|e| panic!("{id} got no reply: {e}"));
         assert!(reply.contains(&format!("{id}#reply")), "{id} got {reply}");
     }
+}
+
+/// The reopened socket's token expires too while the request waits: the reply
+/// comes only after that second close, and the request still gets it.
+///
+/// Timeline (5 s tokens): the client's first socket closes at 5 s; the request
+/// at 7 s reopens it with a token to about 12 s; the peer holds the reply for
+/// 6 s, so the reopened socket is closed before it lands. The request's own
+/// 20 s deadline is still running, so it reopens again and the new socket's
+/// flush-on-connect delivers the reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_slower_than_the_reopened_socket_still_arrives() {
+    common::init_tracing();
+    let (client_did, client_priv) = did_key_from_seed(0xc1);
+    let (peer_did, peer_priv) = did_key_from_seed(0xc2);
+
+    let mediator = TestMediator::builder()
+        .local_did(client_did.clone())
+        .local_did(peer_did.clone())
+        .local_direct_delivery(true, false)
+        .jwt_expiry(ACCESS_TOKEN_LIFETIME, Duration::from_secs(600))
+        .spawn()
+        .await
+        .expect("spawn test mediator");
+    let mediator_did = mediator.did().to_string();
+
+    let client = TspSession::connect(&client_did, &client_priv, &mediator_did)
+        .await
+        .expect("client TSP session connects");
+    client
+        .relate(&peer_did)
+        .await
+        .expect("client forms a TSP relationship with the peer");
+
+    tokio::time::sleep(ACCESS_TOKEN_LIFETIME + Duration::from_secs(2)).await;
+
+    let peer = TspSession::connect(&peer_did, &peer_priv, &mediator_did)
+        .await
+        .expect("peer TSP session connects");
+    let responder = spawn_responder(
+        peer,
+        peer_did.clone(),
+        client_did.clone(),
+        mediator_did.clone(),
+        1,
+        ACCESS_TOKEN_LIFETIME + Duration::from_secs(1),
+    );
+
+    let result = client
+        .request(
+            &peer_did,
+            &mediator_did,
+            &request_doc(
+                "urn:uuid:slower-than-the-reopened-socket",
+                &client_did,
+                &peer_did,
+            ),
+            Duration::from_secs(20),
+        )
+        .await
+        .map_err(|e| e.to_string());
+    client.shutdown().await;
+    let _ = responder.await;
+    mediator.shutdown();
+    mediator.join().await.expect("mediator joins cleanly");
+
+    let reply = result.expect("a socket closed twice before the reply must be reopened again");
+    assert!(
+        reply.contains("urn:uuid:slower-than-the-reopened-socket#reply"),
+        "the reply to this request: {reply}"
+    );
 }

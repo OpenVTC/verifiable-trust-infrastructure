@@ -26,9 +26,9 @@ pub mod storage;
 #[cfg(test)]
 mod invitation_e2e_test;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use uuid::Uuid;
 
 pub use orchestrate::{
@@ -106,7 +106,9 @@ pub struct JoinRequest {
     /// `null` on rows persisted before Phase 2.
     #[serde(default)]
     pub vp_claims: JsonValue,
-    pub submitted_at: DateTime<Utc>,
+    #[schema(value_type = String, format = DateTime)]
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub submitted_at: SystemTime,
     pub status: JoinStatus,
     /// Set by Phase 2's policy step on approve / reject. Always
     /// `None` in Phase 1.
@@ -187,7 +189,9 @@ pub struct JoinDecision {
     /// When the decision was taken — not when the poll answering it was
     /// produced. For an admin reject the two diverge by however long the
     /// applicant takes to poll.
-    pub decided_at: DateTime<Utc>,
+    #[schema(value_type = String, format = DateTime)]
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub decided_at: SystemTime,
 }
 
 /// One answer an applicant gave to the manifest's `requestedAttributes`: a
@@ -207,7 +211,7 @@ impl JoinRequest {
             applicant_did: applicant_did.into(),
             vp,
             vp_claims: JsonValue::Null,
-            submitted_at: Utc::now(),
+            submitted_at: vti_rooms::clock::now(),
             status: JoinStatus::Pending,
             policy_decision: None,
             registry_consent: false,
@@ -230,9 +234,7 @@ impl JoinRequest {
     /// An **admin** reject predating the field has nothing to recover:
     /// its reason only ever reached the audit log. Those rows return
     /// `None` and the poll answers exactly as it did before.
-    pub fn decision_for_applicant(
-        &self,
-    ) -> Option<(String, Option<String>, Option<DateTime<Utc>>)> {
+    pub fn decision_for_applicant(&self) -> Option<(String, Option<String>, Option<SystemTime>)> {
         if self.status != JoinStatus::Rejected {
             return None;
         }
@@ -306,7 +308,7 @@ mod tests {
 
     #[test]
     fn a_stored_decision_is_returned_verbatim() {
-        let at = Utc::now();
+        let at = vti_rooms::clock::now();
         let r = rejected(
             Some(JoinDecision {
                 code: "membership-required".into(),
@@ -328,7 +330,7 @@ mod tests {
     /// Rows rejected before `decision` existed are not lost: an auto-deny
     /// always wrote the serialized `Deny` verdict, so the code and reason are
     /// still recoverable. Only the timestamp is not — it was never recorded,
-    /// and reporting `None` is honest where back-filling `Utc::now()` would
+    /// and reporting `None` is honest where back-filling `vti_rooms::clock::now()` would
     /// tell the applicant they were rejected the instant they polled.
     #[test]
     fn a_legacy_auto_deny_row_falls_back_to_the_policy_verdict() {
@@ -378,8 +380,29 @@ mod tests {
         deferred.decision = Some(JoinDecision {
             code: "should-not-surface".into(),
             reason: None,
-            decided_at: Utc::now(),
+            decided_at: vti_rooms::clock::now(),
         });
         assert_eq!(deferred.decision_for_applicant(), None);
+    }
+}
+
+#[cfg(test)]
+mod chrono_fixtures {
+    use super::*;
+
+    /// Reads `json` as chrono wrote it and writes it back: it must come out unchanged.
+    fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>(json: &str) {
+        let parsed: T = serde_json::from_str(json).expect(json);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn a_stored_join_request_written_by_chrono_round_trips() {
+        round_trips::<JoinRequest>(
+            r#"{"id":"6f1c2b9e-1d2a-4c55-9a7e-3a1f0e5b7c11","applicantDid":"did:key:zApplicant","vp":{},"vpClaims":null,"submittedAt":"2026-03-04T05:06:07.123Z","status":"approved","registryConsent":false,"decision":{"code":"approved","decidedAt":"2026-03-05T00:00:00Z"}}"#,
+        );
+        round_trips::<JoinRequest>(
+            r#"{"id":"6f1c2b9e-1d2a-4c55-9a7e-3a1f0e5b7c11","applicantDid":"did:key:zApplicant","vp":{},"vpClaims":null,"submittedAt":"2026-03-04T05:06:07Z","status":"pending","registryConsent":true,"decision":null}"#,
+        );
     }
 }

@@ -244,6 +244,41 @@ pub async fn show_token(keyring_key: &str) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+/// `pnm auth upgrade-pq`: move this session onto a fresh post-quantum
+/// did:peer ([`SessionStore::upgrade_to_post_quantum_with_transport`]), over
+/// the mediator the VTA advertises, else its REST endpoint.
+pub async fn upgrade_pq(
+    keyring_key: &str,
+    url_override: Option<&str>,
+    transport: vta_sdk::session::TransportChoice,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let upgrade = store()
+        .upgrade_to_post_quantum_with_transport(keyring_key, url_override, transport)
+        .await?;
+    println!("Moved this session onto a post-quantum identity.");
+    println!("  previous: {}", upgrade.previous_did);
+    println!("  now:      {}", upgrade.client_did);
+    println!("Trust Tasks from this session are now signed with an Ed25519 + ML-DSA-65 proof set.");
+    if store().has_ml_kem_key(keyring_key) {
+        println!(
+            "It publishes an ML-KEM-1024 key, so DIDComm to it can be sealed in the hybrid \
+             envelope (didcomm/v2;env=pq-hybrid)."
+        );
+    }
+    if store().has_tsp_kem_key(keyring_key) {
+        println!(
+            "It publishes an MLKEM768-X25519 key, so TSP to it is sealed with the hybrid \
+             post-quantum KEM."
+        );
+    }
+    Ok(())
+}
+
+/// The DID an unfinished `pnm auth upgrade-pq` is waiting with.
+pub fn parked_upgrade_did(keyring_key: &str) -> Option<String> {
+    store().parked_upgrade_did(keyring_key)
+}
+
 /// Connect to the VTA using the preferred transport (DIDComm or REST).
 ///
 /// Transport selection priority:

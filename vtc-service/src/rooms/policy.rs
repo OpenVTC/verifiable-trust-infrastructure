@@ -32,9 +32,9 @@
 //! the same reason: a policy that branched on an unproven actor would be
 //! deciding about somebody who had not been shown to be there.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 
 use crate::policy::engine::{CompiledPolicy, evaluate};
 use vti_common::error::AppError;
@@ -46,7 +46,8 @@ use vti_rooms::Visibility;
 pub struct RoomCreationFacts {
     /// Evaluation timestamp, so a policy compares against this rather than
     /// reading a wall clock — the same reason the ceremony facts carry one.
-    pub now: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub now: SystemTime,
     pub actor: Actor,
     pub room: RoomRequest,
 }
@@ -234,7 +235,7 @@ mod tests {
 
     fn facts(role: Option<&str>, member: bool, visibility: Visibility) -> VerifiedRoomCreation {
         VerifiedRoomCreation::assemble(RoomCreationFacts {
-            now: "2026-09-07T12:00:00Z".parse().unwrap(),
+            now: vti_rooms::clock::parse_rfc3339("2026-09-07T12:00:00Z").unwrap(),
             actor: Actor {
                 did: "did:key:zCreator".into(),
                 role: role.map(str::to_string),
@@ -343,7 +344,7 @@ mod tests {
     #[test]
     fn an_unsigned_registration_never_reaches_a_policy() {
         let err = VerifiedRoomCreation::assemble(RoomCreationFacts {
-            now: Utc::now(),
+            now: vti_rooms::clock::now(),
             actor: Actor {
                 did: "  ".into(),
                 role: None,

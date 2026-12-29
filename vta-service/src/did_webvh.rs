@@ -9,7 +9,7 @@ use url::Url;
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 use vta_sdk::protocols::did_management::create::WebvhPathMode;
 
-use crate::acl::{AclEntry, Role, store_acl_entry};
+use crate::acl::{AclEntry, Role};
 use crate::config::AppConfig;
 use crate::keys::seed_store::create_seed_store;
 use crate::operations;
@@ -40,7 +40,7 @@ pub async fn run_create_did_webvh(
     args: CreateDidWebvhArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::load(args.config_path)?;
-    let store = Store::open(&config.store)?;
+    let store = Store::open(&config.store)?.with_layouts(crate::keyspaces::layouts::LAYOUTS);
     let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
     let imported_ks = store.keyspace(crate::keyspaces::IMPORTED_SECRETS)?;
     let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS)?;
@@ -87,18 +87,13 @@ pub async fn run_create_did_webvh(
         .to_string();
 
     // Build base DID document using shared helper (without services)
-    let seed_store = create_seed_store(&config)?;
-    let seed = crate::keys::seeds::load_seed_bytes(
-        &keys_ks,
-        &*seed_store,
-        Some(
-            crate::keys::seeds::get_active_seed_id(&keys_ks)
-                .await
-                .map_err(|e| format!("{e}"))?,
-        ),
-    )
-    .await
-    .map_err(|e| format!("{e}"))?;
+    let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
+        Arc::from(create_seed_store(&config)?);
+    let key_engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
+    let active_seed_id = key_engine
+        .active_seed_id(&keys_ks)
+        .await
+        .map_err(|e| format!("{e}"))?;
 
     // In non-interactive mode, the operation derives keys and builds the
     // document itself. In interactive mode we must render a document *first*,
@@ -108,8 +103,15 @@ pub async fn run_create_did_webvh(
     // sides is what made the DID advertise keys the store could not sign
     // with; `derive_entity_keys` allocates a fresh path index per call.
     let (did_document, pre_derived) = if interactive {
-        let (doc, derived) =
-            build_interactive_did_document(&seed, &ctx.base_path, label, &config, &keys_ks).await?;
+        let (doc, derived) = build_interactive_did_document(
+            &key_engine,
+            active_seed_id,
+            &ctx.base_path,
+            label,
+            &config,
+            &keys_ks,
+        )
+        .await?;
         (Some(doc), Some(derived))
     } else {
         (None, None)
@@ -186,7 +188,7 @@ pub async fn run_create_did_webvh(
         webvh_ks: &webvh_ks,
         did_templates_ks: &did_templates_ks,
         audit: &audit,
-        seed_store: &*seed_store,
+        key_engine: &key_engine,
         config: &config,
         did_resolver: &did_resolver,
         didcomm_bridge: &no_bridge,
@@ -203,13 +205,24 @@ pub async fn run_create_did_webvh(
     // Optionally grant the new DID admin in the target context. Mirrors
     // `create-did-key --admin` (`vta-service/src/did_key.rs`): same
     // `AclEntry::new(..).with_label(..).with_contexts(..)` +
-    // `store_acl_entry` call, scoped to the target context.
+    // `create_acl_entry_if_absent` call, scoped to the target context.
     if args.admin {
         let acl_ks = store.keyspace(crate::keyspaces::ACL)?;
         let entry = AclEntry::new(final_did.clone(), Role::Admin, "cli:create-did-webvh")
             .with_label(args.label.clone())
             .with_contexts(vec![args.context.clone()]);
-        store_acl_entry(&acl_ks, &entry).await?;
+        // Only while the DID has no entry: one written meanwhile is kept, not
+        // replaced by this one.
+        if vti_common::acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
+            .await?
+            .is_err()
+        {
+            return Err(format!(
+                "an ACL entry already exists for {final_did}; nothing was written — use \
+                 `vta acl update` to change it"
+            )
+            .into());
+        }
         eprintln!(
             "ACL entry created: {final_did} (admin, context: {})",
             args.context
@@ -284,7 +297,7 @@ pub async fn run_create_did_webvh(
             &imported_ks,
             &contexts_ks,
             &acl_ks,
-            &Arc::from(seed_store),
+            &key_engine,
             &audit,
             &auth,
             &result.signing_key_id,
@@ -305,7 +318,7 @@ pub async fn run_create_did_webvh(
                 &imported_ks,
                 &contexts_ks,
                 &acl_ks,
-                &Arc::from(create_seed_store(&config)?),
+                &key_engine,
                 &audit,
                 &auth,
                 &result.ka_key_id,
@@ -352,20 +365,22 @@ pub async fn run_create_did_webvh(
 /// letting it derive its own pair would store keys this document does not
 /// name, which is precisely the mismatch the non-interactive path had.
 async fn build_interactive_did_document(
-    seed: &[u8],
+    engine: &crate::keys::engine::KeyEngine,
+    seed_id: u32,
     base_path: &str,
     label: &str,
     config: &AppConfig,
     keys_ks: &vti_common::store::KeyspaceHandle,
 ) -> Result<(serde_json::Value, crate::keys::DerivedEntityKeys), Box<dyn std::error::Error>> {
-    let derived = crate::keys::derive_entity_keys(
-        seed,
-        base_path,
-        &format!("{label} signing key"),
-        &format!("{label} key-agreement key"),
-        keys_ks,
-    )
-    .await?;
+    let derived = engine
+        .entity_keys(
+            keys_ks,
+            seed_id,
+            base_path,
+            &format!("{label} signing key"),
+            &format!("{label} key-agreement key"),
+        )
+        .await?;
     let mut doc = operations::did_webvh::build_did_document(&derived, config, false, &None);
 
     if let Some(ref msg) = config.messaging {
@@ -505,7 +520,9 @@ mod tests {
         // Bootstrap the seed generation record (the bytes live in the
         // config-seed backend); record generation 0 as active.
         let config = AppConfig::load(Some(config_path.clone())).expect("load config");
-        let store = Store::open(&config.store).expect("open store");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
 
@@ -515,7 +532,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: chrono::Utc::now(),
+                created_at: affinidi_time::now(),
                 retired_at: None,
             },
         )
@@ -548,7 +565,9 @@ mod tests {
         run_create_did_webvh(args).await.expect("create-did-webvh");
 
         // Reopen the store and assert the side effects.
-        let store = Store::open(&config.store).expect("reopen store");
+        let store = Store::open(&config.store)
+            .expect("reopen store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).unwrap();
         let acl_ks = store.keyspace(crate::keyspaces::ACL).unwrap();
 
@@ -605,7 +624,9 @@ mod tests {
         .unwrap();
 
         let config = AppConfig::load(Some(config_path.clone())).expect("load config");
-        let store = Store::open(&config.store).expect("open store");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
 
@@ -615,7 +636,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: chrono::Utc::now(),
+                created_at: affinidi_time::now(),
                 retired_at: None,
             },
         )
@@ -686,7 +707,9 @@ mod tests {
         .unwrap();
 
         let config = AppConfig::load(Some(config_path.clone())).expect("load config");
-        let store = Store::open(&config.store).expect("open store");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
 
@@ -696,7 +719,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: chrono::Utc::now(),
+                created_at: affinidi_time::now(),
                 retired_at: None,
             },
         )
@@ -779,13 +802,16 @@ mod tests {
             .expect("DID doc must have an Ed25519 key");
 
         // Fetch the same key from the store (same path the VTA REST would use)
-        let store = Store::open(&config.store).expect("reopen store");
+        let store = Store::open(&config.store)
+            .expect("reopen store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let imported_ks = store.keyspace(crate::keyspaces::IMPORTED_SECRETS).unwrap();
         let audit_ks = store.keyspace(crate::keyspaces::AUDIT).unwrap();
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
         let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks.clone());
-        let seed_store = Arc::from(create_seed_store(&config).unwrap());
+        let key_engine =
+            crate::keys::engine::KeyEngine::new(Arc::from(create_seed_store(&config).unwrap()));
         let auth = cli_super_admin();
 
         let did = entry
@@ -801,7 +827,7 @@ mod tests {
             &imported_ks,
             &contexts_ks,
             &acl_ks,
-            &seed_store,
+            &key_engine,
             &audit,
             &auth,
             &key_id,
@@ -877,7 +903,9 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let (config, _config_path) = setup_seeded_store(&dir, None).await;
 
-        let store = Store::open(&config.store).expect("open store");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let imported_ks = store.keyspace(crate::keyspaces::IMPORTED_SECRETS).unwrap();
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
@@ -885,27 +913,26 @@ mod tests {
         let audit_ks = store.keyspace(crate::keyspaces::AUDIT).unwrap();
         let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks.clone());
         let did_templates_ks = store.keyspace(crate::keyspaces::DID_TEMPLATES).unwrap();
-        let seed_store = create_seed_store(&config).unwrap();
+        let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
+            Arc::from(create_seed_store(&config).unwrap());
+        let key_engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
 
         let ctx = crate::contexts::get_context(&contexts_ks, "test-ctx")
             .await
             .unwrap()
             .expect("context");
-        let seed = crate::keys::seeds::load_seed_bytes(&keys_ks, &*seed_store, Some(0))
-            .await
-            .expect("load seed");
-
         // Derive once, exactly as the interactive preview does, and build the
         // document from that pair.
-        let derived = crate::keys::derive_entity_keys(
-            &seed,
-            &ctx.base_path,
-            "test signing key",
-            "test key-agreement key",
-            &keys_ks,
-        )
-        .await
-        .expect("derive");
+        let derived = key_engine
+            .entity_keys(
+                &keys_ks,
+                0,
+                &ctx.base_path,
+                "test signing key",
+                "test key-agreement key",
+            )
+            .await
+            .expect("derive");
         let preview_signing_pub = derived.signing_pub.clone();
         let did_document =
             operations::did_webvh::build_did_document(&derived, &config, false, &None);
@@ -922,7 +949,7 @@ mod tests {
             webvh_ks: &webvh_ks,
             did_templates_ks: &did_templates_ks,
             audit: &audit,
-            seed_store: &*seed_store,
+            key_engine: &key_engine,
             config: &config,
             did_resolver: &did_resolver,
             didcomm_bridge: &no_bridge,
@@ -971,7 +998,7 @@ mod tests {
             &imported_ks,
             &contexts_ks,
             &store.keyspace(crate::keyspaces::ACL).unwrap(),
-            &Arc::from(create_seed_store(&config).unwrap()),
+            &crate::keys::engine::KeyEngine::new(Arc::from(create_seed_store(&config).unwrap())),
             &audit,
             &cli_super_admin(),
             &format!("{}#key-0", result.did),
@@ -1024,7 +1051,9 @@ mod tests {
         let audit_ks = store.keyspace(crate::keyspaces::AUDIT).unwrap();
         let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks.clone());
         let did_templates_ks = store.keyspace(crate::keyspaces::DID_TEMPLATES).unwrap();
-        let seed_store = create_seed_store(config).unwrap();
+        let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
+            Arc::from(create_seed_store(config).unwrap());
+        let key_engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
 
         let did_resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
             .await
@@ -1038,7 +1067,7 @@ mod tests {
             webvh_ks: &webvh_ks,
             did_templates_ks: &did_templates_ks,
             audit: &audit,
-            seed_store: &*seed_store,
+            key_engine: &key_engine,
             config,
             did_resolver: &did_resolver,
             didcomm_bridge: &no_bridge,
@@ -1102,7 +1131,9 @@ mod tests {
         String,
     ) {
         let (config, _config_path) = setup_seeded_store(dir, None).await;
-        let store = Store::open(&config.store).expect("open store");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let did_templates_ks = store.keyspace(crate::keyspaces::DID_TEMPLATES).unwrap();
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
 
@@ -1271,6 +1302,7 @@ mod tests {
             &keys_ks,
             &cli_super_admin(),
             operations::keys::ListKeysParams {
+                owner_handle: None,
                 cursor: None,
                 limit: Some(100),
                 status: None,
@@ -1346,7 +1378,9 @@ mod tests {
     async fn a_primary_slot_with_no_classical_fallback_is_refused_with_guidance() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let (config, _config_path) = setup_seeded_store(&dir, None).await;
-        let store = Store::open(&config.store).expect("open store");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let did_templates_ks = store.keyspace(crate::keyspaces::DID_TEMPLATES).unwrap();
 
         let template = pqc_template("pq-only", vec!["mldsa44"]);

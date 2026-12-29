@@ -223,7 +223,9 @@ Client -> POST /auth/  (signed challenge envelope)
 Server -> {access_token, refresh_token}               (15min / 24h defaults)
 ```
 
-The JWT is signed with an Ed25519 key. Sessions progress through
+The JWT is HS384 (HMAC-SHA-384) under a key derived from the service's
+session secret: only the issuing service verifies it, and a MAC does not
+fall to a quantum-capable forger. Sessions progress through
 `ChallengeSent` → `Authenticated` and are cleaned up by a background
 sweeper.
 
@@ -284,7 +286,7 @@ tasks; the VTC contributes the `openvtc/vtc/...` tasks.
 | Cryptography | ed25519-dalek, ed25519-dalek-bip32, hpke (X25519 + ChaCha20-Poly1305), aws-lc-rs (KMS CMS) |
 | DID resolution | affinidi-did-resolver-cache-sdk |
 | DIDComm | affinidi-tdk 0.7, affinidi-messaging-didcomm-service |
-| JWT | jsonwebtoken (EdDSA / Ed25519) |
+| JWT | jsonwebtoken (HS384) |
 | VC / VP | affinidi-vc, affinidi-data-integrity (eddsa-jcs-2022) |
 | Status lists | affinidi-status-list (Bitstring Status List v1.0) |
 | Policy engine | regorus (embedded Rego) — VTC only |

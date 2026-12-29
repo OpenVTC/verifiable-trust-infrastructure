@@ -363,8 +363,8 @@ fn a_0_1_manifest_is_refused_by_name() {
 fn vot_010_a_new_manifest_is_checked_against_the_clock() {
     use vti_voting::rules::check_new_manifest;
     let v = manifest_json();
-    let before_close = "2026-11-07T17:59:59Z".parse().unwrap();
-    let at_close = "2026-11-07T18:00:00Z".parse().unwrap();
+    let before_close = affinidi_time::parse_rfc3339("2026-11-07T17:59:59Z").unwrap();
+    let at_close = affinidi_time::parse_rfc3339("2026-11-07T18:00:00Z").unwrap();
     let m = check_new_manifest(&v, before_close).expect("open until votingClosesAt");
     assert_eq!(m.election_id.as_str(), "agm-2027");
     let err = check_new_manifest(&v, at_close).unwrap_err().to_string();

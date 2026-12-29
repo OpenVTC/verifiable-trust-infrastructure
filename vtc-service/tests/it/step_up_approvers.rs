@@ -16,6 +16,8 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
+use vtc_service::clock;
 use vti_rooms_dtg::test_support::Party;
 
 use vtc_service::acl::VtcRole;
@@ -439,7 +441,7 @@ async fn vti_apv_015_a_console_key_cannot_sign_an_approver_answer() {
     let (admin, approver) = wallet_admin(&vtc).await;
     let member = party_with_role(&vtc, VtcRole::Member, &[]).await;
     let console = Party::new();
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
     vtc_service::acl::console_key::store_delegation(
         &vtc.state.console_keys_ks,
         &vtc_service::acl::console_key::ConsoleKeyDelegation {
@@ -448,7 +450,7 @@ async fn vti_apv_015_a_console_key_cannot_sign_an_approver_answer() {
             scope: vtc_service::acl::console_key::DelegationScope::Console,
             label: Some("console".into()),
             created_at: now,
-            expires_at: now + chrono::Duration::days(1),
+            expires_at: now + clock::days(1),
             last_used_at: None,
             revoked_at: None,
             revoked_by: None,
@@ -514,7 +516,7 @@ async fn a_dedicated_factor_supersedes_the_subjects_session_passkeys() {
     assert!(request.get("webauthn").is_none());
 
     // A passkey assertion over this challenge is not a gate it offered.
-    let options: webauthn_rs::prelude::RequestChallengeResponse = serde_json::from_value(json!({
+    let options: vti_passkey::webauthn::RequestChallengeResponse = serde_json::from_value(json!({
         "publicKey": {
             "challenge": request["challenge"],
             "rpId": "vtc.example.com",
@@ -569,21 +571,24 @@ async fn enrol_session_passkey(
     authenticator: &mut SoftEd25519Authenticator,
     did: &str,
 ) {
-    use vti_common::auth::passkey::store::{
-        PasskeyUser, store_credential_mapping, store_passkey_user,
-    };
+    use vti_passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
     let webauthn = vtc.state.webauthn.clone().expect("webauthn is configured");
     let user_uuid = uuid::Uuid::new_v4();
     let (ccr, reg) = vtc_service::webauthn::start_passkey_registration(
         &webauthn,
         user_uuid,
-        &vti_common::auth::passkey::AuthenticatorName::for_did(did),
+        &vti_passkey::AuthenticatorName::for_did(did),
         None,
+        vti_passkey::AttestationConveyance::None,
     )
     .unwrap();
     let (cred, _) = authenticator.register(&ccr, RP_ORIGIN);
-    let passkey =
-        vtc_service::webauthn::finish_passkey_registration(&webauthn, &cred, &reg).unwrap();
+    let passkey = vtc_service::webauthn::finish_passkey_registration(
+        &webauthn,
+        &cred,
+        vti_webauthn::rp::ceremony::MemoryStore::taken(&reg),
+    )
+    .unwrap();
     let hex_id = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
     store_passkey_user(
         &vtc.state.passkey_ks,
@@ -1034,7 +1039,7 @@ async fn self_service_enrolment_refuses_a_console_key_and_a_subject_with_no_fact
 
     let (admin, _approver) = wallet_admin(&vtc).await;
     let console = Party::new();
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
     vtc_service::acl::console_key::store_delegation(
         &vtc.state.console_keys_ks,
         &vtc_service::acl::console_key::ConsoleKeyDelegation {
@@ -1043,7 +1048,7 @@ async fn self_service_enrolment_refuses_a_console_key_and_a_subject_with_no_fact
             scope: vtc_service::acl::console_key::DelegationScope::Console,
             label: None,
             created_at: now,
-            expires_at: now + chrono::Duration::days(1),
+            expires_at: now + clock::days(1),
             last_used_at: None,
             revoked_at: None,
             revoked_by: None,

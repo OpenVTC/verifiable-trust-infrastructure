@@ -6,9 +6,9 @@
 //! rewrites only the index and the card's `did` (VTI-DIR-050, VTI-DIR-122).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::SystemTime;
 
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
@@ -114,7 +114,7 @@ pub async fn all(ks: &KeyspaceHandle) -> Result<Vec<Card>, AppError> {
 /// A new card as a member starts with it (`card/show` item 3): no values but
 /// the name they gave themselves, every visibility at its default, the
 /// community's listing, `byName`, never external, introductions from anyone.
-pub fn fresh(did: &str, settings: &Settings, own_label: Option<&str>, now: DateTime<Utc>) -> Card {
+pub fn fresh(did: &str, settings: &Settings, own_label: Option<&str>, now: SystemTime) -> Card {
     let mut values = BTreeMap::new();
     // A label the member set on their own entry is the name they chose for
     // this community; one an administrator set is not theirs to publish.
@@ -160,7 +160,7 @@ pub async fn ensure(
     if let Some(card) = by_did(ks, did).await? {
         return Ok(card);
     }
-    let card = fresh(did, settings, own_label, Utc::now());
+    let card = fresh(did, settings, own_label, SystemTime::now());
     let mut batch = Batch::new();
     batch
         .require_absent(index_key(did))
@@ -320,8 +320,8 @@ pub fn apply_member_update(
     update: &MemberUpdate,
     writer: Writer,
     document_id: &str,
-    issued_at: DateTime<Utc>,
-    now: DateTime<Utc>,
+    issued_at: SystemTime,
+    now: SystemTime,
 ) -> Result<Applied, CardError> {
     // VTI-DIR-012: never apply an update issued before the one in force.
     if card
@@ -460,7 +460,7 @@ pub fn apply_assertion(
     card: &Card,
     schema: &[FieldDef],
     values: &BTreeMap<String, Option<Value>>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Applied, CardError> {
     let schema = schema_map(schema);
     let mut next = card.clone();
@@ -501,7 +501,7 @@ pub fn apply_assertion(
 pub fn apply_presented(
     card: &Card,
     values: &BTreeMap<String, Option<Value>>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Applied, CardError> {
     let mut next = card.clone();
     let mut changed = Vec::new();
@@ -533,7 +533,7 @@ pub fn apply_presented(
 /// Withdraw every verified value whose `validUntil` has passed
 /// (`card/present` item 7), from `card` as it is now. `None` when nothing
 /// lapsed.
-pub fn without_lapsed(card: &Card, schema: &[FieldDef], now: DateTime<Utc>) -> Option<Applied> {
+pub fn without_lapsed(card: &Card, schema: &[FieldDef], now: SystemTime) -> Option<Applied> {
     let claim_fields: BTreeSet<&str> = schema
         .iter()
         .filter(|f| f.source == FieldSource::Credential)
@@ -709,18 +709,24 @@ pub fn listing_of(card: &Card) -> Listing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock;
     use crate::directory::fields::base_fields;
     use serde_json::json;
 
     fn card() -> Card {
-        fresh("did:example:carol", &Settings::default(), None, Utc::now())
+        fresh(
+            "did:example:carol",
+            &Settings::default(),
+            None,
+            SystemTime::now(),
+        )
     }
 
     fn update(p: Value) -> MemberUpdate {
         MemberUpdate::from_payload(&p).unwrap()
     }
 
-    fn apply(c: &Card, p: Value, at: DateTime<Utc>) -> Result<Applied, CardError> {
+    fn apply(c: &Card, p: Value, at: SystemTime) -> Result<Applied, CardError> {
         apply_member_update(
             c,
             &base_fields(),
@@ -747,7 +753,7 @@ mod tests {
             "did:example:x",
             &Settings::default(),
             Some("Carol"),
-            Utc::now(),
+            SystemTime::now(),
         );
         assert_eq!(c.values.get("displayName"), Some(&json!("Carol")));
         assert!(c.visibility.is_empty());
@@ -759,9 +765,9 @@ mod tests {
     #[test]
     fn vti_dir_012_an_older_update_is_superseded() {
         let c = card();
-        let t1 = Utc::now();
+        let t1 = SystemTime::now();
         let a = apply(&c, json!({ "values": { "displayName": "Carol" } }), t1).unwrap();
-        let earlier = t1 - chrono::Duration::seconds(5);
+        let earlier = t1 - clock::seconds(5);
         assert_eq!(
             apply(
                 &a.card,
@@ -780,7 +786,7 @@ mod tests {
     #[test]
     fn vti_dir_013_a_member_writes_only_member_fields() {
         let c = card();
-        let now = Utc::now();
+        let now = SystemTime::now();
         assert_eq!(
             apply(&c, json!({ "values": { "role": "admin" } }), now).unwrap_err(),
             CardError::FieldNotWritable("role".into())
@@ -801,7 +807,12 @@ mod tests {
     fn a_visibility_above_the_ceiling_is_refused_not_clamped() {
         let c = card();
         assert_eq!(
-            apply(&c, json!({ "visibility": { "did": "public" } }), Utc::now()).unwrap_err(),
+            apply(
+                &c,
+                json!({ "visibility": { "did": "public" } }),
+                SystemTime::now()
+            )
+            .unwrap_err(),
             CardError::AboveCeiling {
                 field: "did".into(),
                 ceiling: Audience::Members
@@ -817,7 +828,7 @@ mod tests {
             "discoverability": { "listing": "listed", "search": "byName", "external": true }
         });
         assert_eq!(
-            apply(&c, on.clone(), Utc::now()).unwrap_err(),
+            apply(&c, on.clone(), SystemTime::now()).unwrap_err(),
             CardError::NotAvailable
         );
         // Already on: `true` is no change, and `false` withdraws.
@@ -826,14 +837,14 @@ mod tests {
         published.external_card = Some(crate::directory::model::ExternalCard {
             state: crate::directory::model::ExternalState::Published,
             card_digest: Some("zQmExample".into()),
-            published_at: Some(Utc::now()),
+            published_at: Some(SystemTime::now()),
         });
-        let kept = apply(&published, on, Utc::now()).unwrap();
+        let kept = apply(&published, on, SystemTime::now()).unwrap();
         assert_eq!(kept.card.published_digest(), Some("zQmExample"));
         let off = apply(
             &published,
             json!({ "discoverability": { "listing": "listed", "search": "byName", "external": false } }),
-            Utc::now(),
+            SystemTime::now(),
         )
         .unwrap();
         assert!(!off.card.discoverability.external);
@@ -850,8 +861,8 @@ mod tests {
             &update(json!({ "visibility": { "displayName": "public" } })),
             Writer::Delegated,
             "urn:uuid:2",
-            Utc::now(),
-            Utc::now(),
+            SystemTime::now(),
+            SystemTime::now(),
         );
         assert_eq!(r.unwrap_err(), CardError::NeedsMembershipDid);
     }
@@ -859,7 +870,7 @@ mod tests {
     #[test]
     fn narrowing_is_told_apart_from_widening() {
         let c = card();
-        let now = Utc::now();
+        let now = SystemTime::now();
         let narrow = apply(
             &c,
             json!({
@@ -899,7 +910,7 @@ mod tests {
         let mut values = BTreeMap::new();
         values.insert("displayName".to_string(), Some(json!("X")));
         assert_eq!(
-            apply_assertion(&c, &base_fields(), &values, Utc::now()).unwrap_err(),
+            apply_assertion(&c, &base_fields(), &values, SystemTime::now()).unwrap_err(),
             CardError::FieldNotWritable("displayName".into())
         );
     }

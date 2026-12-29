@@ -21,7 +21,6 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 time = "0.3"
-chrono = "0.4"
 serde_json = "1"
 # The parse + verify entry points under test (issue #449). `attest-verify`
 # pulls in the local COSE/CBOR decoder + cert-chain verifier; `sealed-transfer`
@@ -34,6 +33,15 @@ vta-sdk = { path = "../vta-sdk", features = ["attest-verify", "sealed-transfer",
 # `keyring`: vtc-service does not build with no features at all today
 # (`url`, `website` and the TSP sealing are used outside their gates).
 vtc-service = { path = "../vtc-service", default-features = false, features = ["setup", "website", "tsp"] }
+# What an HCP agent client may send with no ACL entry (hcp.md §4.3): the
+# generated `hcp/*` wire types, the grant request's consent effects, and a
+# presented token's hash. The spine's routing predicates around them are
+# string comparisons in vta-service and are not driven here.
+vta-hcp = { path = "../vta-hcp" }
+# The WebAuthn relying party (`vti_webauthn::rp`): passkey registration and
+# assertion responses, parsed and verified before anything is authenticated.
+vti-webauthn = { path = "../vti-webauthn", features = ["test-store"] }
+url = "2"
 
 [[bin]]
 name = "fuzz_nitro_quote"
@@ -84,5 +92,26 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fuzz_hcp_admission"
+path = "fuzz_targets/fuzz_hcp_admission.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hcp_vc_evidence"
+path = "fuzz_targets/fuzz_hcp_vc_evidence.rs"
+test = false
+doc = false
+bench = false
+
 # Nested workspace: keep this crate out of the root workspace graph.
 [workspace]
+
+[[bin]]
+name = "fuzz_webauthn_rp"
+path = "fuzz_targets/fuzz_webauthn_rp.rs"
+test = false
+doc = false
+bench = false

@@ -1,4 +1,5 @@
-//! AAL step-up gate verification (`auth/step-up/approve-response/0.7`).
+//! AAL step-up gate verification (`auth/step-up/approve-response/0.7` and
+//! `0.8`).
 //!
 //! The relying party (this VTA) elevates a session only when the approve-
 //! response carries exactly one verifiable cryptographic gate, per the spec's
@@ -12,10 +13,15 @@
 //!   `verify_passkey_login`), by a passkey verification method of the
 //!   approver's own DID, with user verification.
 //!
-//! A proof, wherever one is carried, is the approver's own attestation: made
-//! for `assertionMethod` with a key the approver lists under `assertionMethod`
-//! ([`crate::auth::verify_approval_proof`]), as the did-hosting RP's
-//! `verify_approval` requires. A proof made for `authentication` is refused.
+//! A proof, wherever one is carried, is the approver's own: on 0.7 made for
+//! `assertionMethod` with a key the approver lists under `assertionMethod`, as
+//! the did-hosting RP's `verify_approval` requires; on 0.8 made for
+//! `authentication` with a key the approver lists under `authentication` — the
+//! version an approver at key level 2 or 3 signs with its `operational` key
+//! (VTI-KEY-089, VTI-KEY-234). [`crate::auth::verify_approval_proof`] picks
+//! the relationship by the document's version and refuses the other. The two
+//! versions' payloads are one schema, read through 0.7's generated type
+//! ([`read_payload`]).
 //! 0.7 requires one on a `didSigned` answer and on every denial; a `webauthn`
 //! approval may carry none, its assertion being the evidence, and then decides
 //! nothing the assertion and this VTA's own state do not (consumer item 4a).
@@ -39,7 +45,6 @@
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
 use std::time::Duration;
 
-use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_secrets_resolver::secrets::Secret;
 use base64::Engine as _;
@@ -47,6 +52,7 @@ use base64::engine::general_purpose;
 use serde_json::{Value, json};
 use vti_specs::auth::step_up::approve_request::v0_5 as approve_request;
 use vti_specs::auth::step_up::approve_response::v0_7 as approve_response;
+use vti_specs::auth::step_up::approve_response::v0_8 as approve_response_v0_8;
 // Only the DIDComm sends name the envelope; TSP carries the document bytes
 // directly, so this is unused when the binding is compiled out. Imported from the
 // binding crate rather than copied — one source, no local literals (#900).
@@ -64,7 +70,8 @@ use crate::operations::passkey_login::{VtaVmResolver, verify_passkey_login};
 use crate::server::AppState;
 use vti_common::acl::{delegated_any_approver_covers, get_acl_entry};
 use vti_common::auth::step_up::{
-    ConsumeOutcome, consume_pending_step_up, new_pending_step_up, store_pending_step_up,
+    ConsumeOutcome, PendingStepUp, consume_pending_step_up, get_pending_step_up,
+    new_pending_step_up, store_pending_step_up,
 };
 use vti_common::store::KeyspaceHandle;
 
@@ -91,9 +98,10 @@ pub(super) enum GateError {
 /// identity: the proof's `verificationMethod` DID MUST equal the signer, and the
 /// `eddsa-jcs-2022` signature MUST verify under that `did:key`.
 ///
-/// The proof must be made for `assertionMethod`, with a key listed under the
-/// signer's `assertionMethod` relationship: the approval is an attestation by
-/// the approver, not an operational message.
+/// The proof must be made for the relationship the document's version names —
+/// `assertionMethod` on 0.7, `authentication` on 0.8 (VTI-KEY-089) — with a
+/// key listed under it, and from an approver that separates its keys by role,
+/// with its `operational` key (VTI-KEY-234).
 ///
 /// `did:key` resolution is local (no I/O); the mobile holder key is always a
 /// `did:key`, matching the engine's signing side.
@@ -136,9 +144,27 @@ pub(super) async fn verify_did_signed_gate(
     Ok(())
 }
 
+/// Read an approve-response's payload, of either served version, as 0.7's
+/// generated type.
+///
+/// 0.8's payload schema is 0.7's: the versions differ only in the relationship
+/// the approver's proof is verified under (approve-response/0.8, Changes from
+/// 0.7), which [`verify_did_signed_gate`] reads from the document's own type.
+/// A 0.8 payload is parsed as 0.8's generated type first, so it is held to its
+/// own schema; nothing is mirrored.
+pub(super) fn read_payload(doc: &TrustTask<Value>) -> Result<approve_response::Payload, String> {
+    if doc.type_uri.bare().to_string()
+        == vta_sdk::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8
+    {
+        serde_json::from_value::<approve_response_v0_8::Payload>(doc.payload.clone())
+            .map_err(|e| e.to_string())?;
+    }
+    serde_json::from_value(doc.payload.clone()).map_err(|e| e.to_string())
+}
+
 /// A `task_failed` reject carrying a spec error code (e.g.
 /// `auth/step-up/approve-response:challengeUnknown`) as the reason.
-fn step_up_failure(code: &str) -> RejectReason {
+pub(super) fn step_up_failure(code: &str) -> RejectReason {
     RejectReason::TaskFailed {
         reason: code.to_string(),
         details: None,
@@ -176,6 +202,7 @@ fn gate_err_to_reject(e: GateError) -> RejectReason {
 async fn verify_webauthn_gate(
     state: &AppState,
     #[cfg_attr(not(feature = "webvh"), allow(unused))] approver: &str,
+    subject: &str,
     challenge: &str,
     assertion: &approve_response::AssertionResponse,
 ) -> Result<(), RejectReason> {
@@ -246,13 +273,110 @@ async fn verify_webauthn_gate(
         verification_method: vm_url,
     };
 
+    let vm_url = payload.verification_method.clone();
     verify_passkey_login(&payload, challenge.as_bytes(), &resolver, &config)
         .await
-        .map(|_| ())
-        .map_err(|_| invalid())
+        .map_err(|_| invalid())?;
+    // `[webauthn.require]`, for both the approver's role and the subject's
+    // (the stricter): a delegated approver of a lower role cannot answer an
+    // administrator's step-up with a passkey below the administrator's
+    // requirement. Re-checked now (a model revoked since enrolment stops).
+    crate::operations::passkey_requirement::approver_passkey_meets_requirement(
+        &crate::operations::passkey_requirement::PasskeyRequirementDeps::of(state).await,
+        approver,
+        subject,
+        &vm_url,
+        "stepUp",
+    )
+    .await
+    .map_err(|_| invalid())
 }
 
-/// Handler for `auth/step-up/approve-response/0.7`.
+/// The checks that tie an approve-response's signer to the step-up it answers:
+/// the echoed subject and session, and that the issuer is the approver the
+/// relying party addressed (or, for delegated-any, an admin covering the
+/// subject). Read-only, so it can run on a peeked record before the
+/// single-use consume as well as on the consumed one (VTI-B180).
+async fn authorize_step_up_signer(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    pending: &PendingStepUp,
+    subject: &str,
+    payload: &approve_response::Payload,
+    issuer: &str,
+) -> Result<(), TrustTaskOutcome> {
+    // Echoes: `sessionId` is present exactly when the pending step-up has a
+    // session, and equals it when present (0.4 let a bound approval carry none).
+    let pending_session = (!pending.session_id.is_empty()).then_some(pending.session_id.as_str());
+    if pending.subject != subject
+        || payload.session_id.as_deref().map(String::as_str) != pending_session
+    {
+        return Err(reject_with(
+            doc,
+            step_up_failure("auth/step-up/approve-response:subjectMismatch"),
+        ));
+    }
+    // 4b. Authorize the signer. The gate (4/5) proves the proof VM == issuer;
+    //     this ties that issuer to the step-up the relying party minted.
+    if pending.approver_any {
+        // delegated-any: no single bound approver. The issuer must meet the
+        // maintainer's criterion — an admin whose contexts cover the subject's
+        // (super-admin covers all). Expired approver entries can't ratify.
+        let now = now_epoch();
+        let issuer_entry = match get_acl_entry(&state.acl_ks, issuer).await {
+            Ok(Some(e)) if vti_common::acl::entry_stands(&state.acl_ks, &e, now).await => e,
+            _ => {
+                return Err(reject_with(
+                    doc,
+                    step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
+                ));
+            }
+        };
+        let subject_entry = match get_acl_entry(&state.acl_ks, subject).await {
+            Ok(Some(e)) => e,
+            _ => {
+                return Err(reject_with(
+                    doc,
+                    step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
+                ));
+            }
+        };
+        if !delegated_any_approver_covers(&issuer_entry, &subject_entry) {
+            return Err(reject_with(
+                doc,
+                step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
+            ));
+        }
+    } else {
+        // self / delegated: the relying party elevates only for the approver it
+        // addressed the request to — the subject itself (self) or the delegated
+        // approver recorded at mint. An in-flight record written before the
+        // `approver` field existed has it empty → fall back to self.
+        let authorized_signer = if pending.approver.is_empty() {
+            subject
+        } else {
+            pending.approver.as_str()
+        };
+        if issuer != authorized_signer {
+            return Err(reject_with(
+                doc,
+                step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `previewId` of the key-role plan a pending step-up is bound to, if it
+/// is bound to one (`dids_step_up::PLAN_BINDING`).
+fn plan_binding(pending: &PendingStepUp) -> Option<&str> {
+    pending
+        .bound_to
+        .as_deref()
+        .and_then(|b| b.strip_prefix(super::dids_step_up::PLAN_BINDING))
+}
+
+/// Handler for `auth/step-up/approve-response/0.7` and `0.8`.
 ///
 /// Consumes the approver's ratification of a pending step-up and, on a verified
 /// gate, elevates the *subject's* session `amr`/`acr` — or, for a step-up bound
@@ -269,7 +393,8 @@ async fn verify_webauthn_gate(
 /// issuer is authorized against the recorded approver before the subject's
 /// session is elevated.
 ///
-/// 0.1–0.6 are no longer served. The `approverSigned` gate is never offered
+/// 0.8 is 0.7 with the approver's proof made for `authentication` (VTI-KEY-089,
+/// VTI-KEY-234); both are served. 0.1–0.6 are no longer served. The `approverSigned` gate is never offered
 /// by this VTA, so it is refused as `noGate` like any gate not offered.
 ///
 /// The proof is settled before the pending step-up is consumed (0.7 consumer
@@ -281,7 +406,7 @@ pub(super) async fn handle_approve_response(
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
     // 1. Parse the typed payload.
-    let payload: approve_response::Payload = match serde_json::from_value(doc.payload.clone()) {
+    let payload: approve_response::Payload = match read_payload(&doc) {
         Ok(p) => p,
         Err(e) => {
             return reject_with(
@@ -316,9 +441,10 @@ pub(super) async fn handle_approve_response(
         );
     }
 
-    // 2a. The proof, before anything is consulted (0.7 consumer item 1a). A
-    //     proof, when carried, must be the approver's own — made for
-    //     `assertionMethod` by the issuer. Only a `webauthn` approval may come
+    // 2a. The proof, before anything is consulted (0.7 / 0.8 consumer item
+    //     1a). A proof, when carried, must be the approver's own — made by the
+    //     issuer for the relationship the version names (`assertionMethod` on
+    //     0.7, `authentication` on 0.8). Only a `webauthn` approval may come
     //     without one: a `didSigned` answer's proof is its evidence, and a
     //     refusal is a statement the assertion could not make.
     let proved = doc.proof.is_some();
@@ -335,7 +461,23 @@ pub(super) async fn handle_approve_response(
         return reject_with(&doc, RejectReason::ProofRequired);
     }
 
-    // 3. Locate + consume the pending step-up by echoed challenge (single use).
+    // 3. Authorize the signer against the pending step-up BEFORE consuming it
+    //    (VTI-B180). An unproved `webauthn` approval passes step 2a with no
+    //    signature checked yet, so a sender who knew a live challenge but was
+    //    not its approver used to take the row and only then be refused —
+    //    burning the real approver's step-up. Peek, refuse an unauthorized
+    //    issuer with the row left in place, then consume; the checks are run
+    //    again on the consumed record, which is what the rest of the handler
+    //    acts on.
+    if let Ok(Some(peeked)) = get_pending_step_up(&state.sessions_ks, &challenge).await
+        && peeked.expires_at > now_epoch()
+        && let Err(refused) =
+            authorize_step_up_signer(state, &doc, &peeked, &subject, &payload, &issuer).await
+    {
+        return refused;
+    }
+
+    // 3a. Locate + consume the pending step-up by echoed challenge (single use).
     let pending = match consume_pending_step_up(&state.sessions_ks, &challenge, now_epoch()).await {
         Ok(ConsumeOutcome::Found(p)) => *p,
         Ok(ConsumeOutcome::NotFound) => {
@@ -360,72 +502,31 @@ pub(super) async fn handle_approve_response(
             );
         }
     };
-    // Echoes: `sessionId` is present exactly when the pending step-up has a
-    // session, and equals it when present (0.4 let a bound approval carry none).
-    let pending_session = (!pending.session_id.is_empty()).then_some(pending.session_id.as_str());
-    if pending.subject != subject
-        || payload.session_id.as_deref().map(String::as_str) != pending_session
+    if let Err(refused) =
+        authorize_step_up_signer(state, &doc, &pending, &subject, &payload, &issuer).await
     {
-        return reject_with(
-            &doc,
-            step_up_failure("auth/step-up/approve-response:subjectMismatch"),
-        );
+        return refused;
     }
     let session_id = pending.session_id.clone();
-
-    // 4b. Authorize the signer. The gate (4/5) proves the proof VM == issuer;
-    //     this ties that issuer to the step-up the relying party minted.
-    if pending.approver_any {
-        // delegated-any: no single bound approver. The issuer must meet the
-        // maintainer's criterion — an admin whose contexts cover the subject's
-        // (super-admin covers all). Expired approver entries can't ratify.
-        let now = now_epoch();
-        let issuer_entry = match get_acl_entry(&state.acl_ks, &issuer).await {
-            Ok(Some(e)) if !e.is_expired(now) => e,
-            _ => {
-                return reject_with(
-                    &doc,
-                    step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
-                );
-            }
-        };
-        let subject_entry = match get_acl_entry(&state.acl_ks, &subject).await {
-            Ok(Some(e)) => e,
-            _ => {
-                return reject_with(
-                    &doc,
-                    step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
-                );
-            }
-        };
-        if !delegated_any_approver_covers(&issuer_entry, &subject_entry) {
-            return reject_with(
-                &doc,
-                step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
-            );
-        }
-    } else {
-        // self / delegated: the relying party elevates only for the approver it
-        // addressed the request to — the subject itself (self) or the delegated
-        // approver recorded at mint. An in-flight record written before the
-        // `approver` field existed has it empty → fall back to self.
-        let authorized_signer = if pending.approver.is_empty() {
-            subject.as_str()
-        } else {
-            pending.approver.as_str()
-        };
-        if issuer != authorized_signer {
-            return reject_with(
-                &doc,
-                step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
-            );
-        }
-    }
 
     // 4. A `denied` decision is a signed refusal — its proof, by the
     //    approver/issuer key, was verified in 2a — so audit, and elevate
     //    nothing.
     if payload.decision == approve_response::PayloadDecision::Denied {
+        // A refusal of a step-up bound to a key-role plan ends its hold
+        // (`vta/dids/create/1.2`, *A step-up hold is a next step*, item 3).
+        if let Some(preview_id) = plan_binding(&pending) {
+            return super::dids_step_up::answer(
+                state,
+                &doc,
+                &pending,
+                preview_id,
+                &issuer,
+                &challenge,
+                super::dids_step_up::Decision::Denied(payload.denied_reason.map(|r| r.to_string())),
+            )
+            .await;
+        }
         audit!(
             "auth.step_up_denied",
             actor = &subject,
@@ -474,7 +575,7 @@ pub(super) async fn handle_approve_response(
             // The assertion is the gate, by a passkey of the issuer's own DID
             // (the approver, authorized above), with user verification. Any
             // proof beside it was verified in 2a.
-            match verify_webauthn_gate(state, &issuer, &challenge, assertion).await {
+            match verify_webauthn_gate(state, &issuer, &subject, &challenge, assertion).await {
                 Ok(()) => "passkey",
                 Err(reason) => return reject_with(&doc, reason),
             }
@@ -528,6 +629,21 @@ pub(super) async fn handle_approve_response(
     // can arrive after its preview expired or was consumed; the disclosure it
     // would have authorised is gone, the holder previews again, and the honest
     // response is to have changed nothing.
+    //
+    // A key-role plan is marked in its own store, never among persona
+    // previews (CONVENTIONS §6.2).
+    if let Some(preview_id) = plan_binding(&pending) {
+        return super::dids_step_up::answer(
+            state,
+            &doc,
+            &pending,
+            preview_id,
+            &issuer,
+            &challenge,
+            super::dids_step_up::Decision::Approved,
+        )
+        .await;
+    }
     if let Some(preview_id) = pending.bound_to.as_deref() {
         let store = super::persona::store(state);
         match store.approve_preview(preview_id).await {
@@ -608,13 +724,16 @@ pub(super) async fn handle_approve_response(
 
     // 8. Elevated ack with the updated session snapshot. The client refreshes
     //    to mint a new access token at the elevated acr (refresh preserves it).
-    let issued_at = chrono::DateTime::from_timestamp(session.created_at as i64, 0)
-        .map(|d| d.to_rfc3339())
+    let issued_at = i64::try_from(session.created_at)
+        .ok()
+        .and_then(crate::clock::from_unix_secs)
+        .map(crate::clock::rfc3339_offset)
         .unwrap_or_default();
     let expires_at = session
         .refresh_expires_at
-        .and_then(|e| chrono::DateTime::from_timestamp(e as i64, 0))
-        .map(|d| d.to_rfc3339())
+        .and_then(|e| i64::try_from(e).ok())
+        .and_then(crate::clock::from_unix_secs)
+        .map(crate::clock::rfc3339_offset)
         .unwrap_or_default();
     success_response(
         &doc,
@@ -633,8 +752,8 @@ pub(super) async fn handle_approve_response(
 }
 
 /// Target assurance level and lifetime for a minted step-up challenge.
-const STEP_UP_TARGET_ACR: &str = "aal2";
-const STEP_UP_TTL_SECS: u64 = 300;
+pub(crate) const STEP_UP_TARGET_ACR: &str = "aal2";
+pub(super) const STEP_UP_TTL_SECS: u64 = 300;
 /// How long a step-up elevation stays in force on the elevated session, after
 /// which the raised `acr` lapses back to `aal1`. Matches the REST access-token
 /// lifetime so intrinsic-sender and REST callers see the same elevation window.
@@ -673,17 +792,24 @@ fn reason_and_context(payload: &Value) -> (&str, Option<&Value>) {
     (reason, ctx)
 }
 
-/// Load the VTA's operational key for signing a step-up approve-request
-/// (`proofPurpose: authentication`, VTI-KEY-106). Thin wrapper over
-/// [`super::load_operational_secret`] (the same key task-consent requests are
-/// signed with) that logs the failure and flattens
-/// the error to `Err(())` for the gate surfaces' internal-error mapping.
-async fn load_step_up_signing_secret(state: &AppState, vta_did: &str) -> Result<Secret, ()> {
-    super::load_operational_secret(state, vta_did, "step-up")
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "failed to load VTA issuer key for step-up approve-request");
-        })
+/// Load the VTA's keys for signing a step-up approve-request to `approver`
+/// (`proofPurpose: authentication`, VTI-KEY-106): its operational key
+/// ([`super::load_operational_secret`], the same key task-consent requests are
+/// signed with), with its ML-DSA key where the approver needs that proof too
+/// ([`super::own_prompt_keys`]). Logs the failure and flattens the error to
+/// `Err(())` for the gate surfaces' internal-error mapping.
+async fn load_step_up_signers(
+    state: &AppState,
+    vta_did: &str,
+    approver: &str,
+) -> Result<Vec<Secret>, ()> {
+    let signers = match super::load_operational_secret(state, vta_did, "step-up").await {
+        Ok(classical) => super::own_prompt_keys(state, classical, Some(approver)).await,
+        Err(e) => Err(e),
+    };
+    signers.map_err(|e| {
+        tracing::error!(error = %e, "failed to load VTA issuer key for step-up approve-request");
+    })
 }
 
 /// Whether `did` already has at least one enrolled passkey verification
@@ -699,21 +825,23 @@ async fn load_step_up_signing_secret(state: &AppState, vta_did: &str) -> Result<
 /// Drives passkey-only step-up (security decision): once true for the
 /// approver a step-up will be answered by, `mint_pending_step_up` stops
 /// offering `did-signed` and `handle_approve_response` stops accepting it.
+///
+/// Only a method that meets `did`'s `[webauthn.require]` counts
+/// ([`has_qualifying_passkey_vm`](crate::operations::passkey_requirement::has_qualifying_passkey_vm)):
+/// a subject whose passkeys all fall below its requirement — or whose
+/// attestation records were lost to a restore — gets the gates of a subject
+/// with none, instead of a `webauthn`-only offer it cannot answer.
 #[cfg(feature = "webvh")]
-async fn subject_has_passkey(state: &AppState, did: &str) -> bool {
-    crate::operations::passkey_vms::has_passkey_vm(&state.webvh_ks, did)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(
-                did = %did, error = %e,
-                "could not determine passkey enrolment for step-up gating; treating as none"
-            );
-            false
-        })
+pub(super) async fn subject_has_passkey(state: &AppState, did: &str) -> bool {
+    crate::operations::passkey_requirement::has_qualifying_passkey_vm(
+        &crate::operations::passkey_requirement::PasskeyRequirementDeps::of(state).await,
+        did,
+    )
+    .await
 }
 
 #[cfg(not(feature = "webvh"))]
-async fn subject_has_passkey(_state: &AppState, _did: &str) -> bool {
+pub(super) async fn subject_has_passkey(_state: &AppState, _did: &str) -> bool {
     false // no webvh document, so no passkey VM either.
 }
 
@@ -745,7 +873,7 @@ async fn subject_has_passkey(_state: &AppState, _did: &str) -> bool {
 async fn mint_pending_step_up(
     sessions_ks: &KeyspaceHandle,
     vta_did: &str,
-    secret: &Secret,
+    signers: &[Secret],
     subject: &str,
     recipient: &str,
     approver_any: bool,
@@ -782,12 +910,7 @@ async fn mint_pending_step_up(
         )
     };
 
-    // 256 bits of challenge entropy (two UUIDv4s) — comfortably over the spec's
-    // ≥128-bit / ≥16-char minimum, using deps already present.
-    let mut raw = Vec::with_capacity(32);
-    raw.extend_from_slice(Uuid::new_v4().as_bytes());
-    raw.extend_from_slice(Uuid::new_v4().as_bytes());
-    let challenge = general_purpose::URL_SAFE_NO_PAD.encode(&raw);
+    let challenge = fresh_challenge();
 
     let mut pending = new_pending_step_up(
         challenge.clone(),
@@ -826,7 +949,7 @@ async fn mint_pending_step_up(
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": STEP_UP_APPROVE_REQUEST_TYPE,
         "issuer": vta_did,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     });
     // Address the request to the approver for `self`/`delegated`; `delegated-any`
@@ -843,31 +966,22 @@ async fn mint_pending_step_up(
         doc["payload"]["ext"] = json!({ EXT_KEY_AUTHZ_CONTEXT: ctx });
     }
     // Sign the complete document (spec: proof REQUIRED) — same pattern as
-    // `consent_request::mint_signed_requests`. The proof's verificationMethod
+    // `consent_request::mint_signed_requests`. Every proof's verificationMethod
     // resolves under the VTA DID, so issuer DID == proof VM DID.
-    let proof = match DataIntegrityProof::sign(
-        &doc,
-        secret,
-        SignOptions::new()
-            .with_proof_purpose("authentication")
-            .with_cryptosuite(CryptoSuite::EddsaJcs2022),
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to sign step-up approve-request");
-            return Err(());
-        }
-    };
-    match serde_json::to_value(&proof) {
-        Ok(p) => doc["proof"] = p,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to serialize step-up approve-request proof");
-            return Err(());
-        }
+    if !super::sign_prompt_with(signers, &mut doc).await {
+        tracing::error!("failed to sign step-up approve-request");
+        return Err(());
     }
     Ok(doc)
+}
+
+/// A fresh step-up challenge: 256 bits of entropy (two UUIDv4s, 244 random) —
+/// comfortably over the spec's ≥128-bit / ≥16-char minimum, base64url.
+pub(super) fn fresh_challenge() -> String {
+    let mut raw = Vec::with_capacity(32);
+    raw.extend_from_slice(Uuid::new_v4().as_bytes());
+    raw.extend_from_slice(Uuid::new_v4().as_bytes());
+    general_purpose::URL_SAFE_NO_PAD.encode(&raw)
 }
 
 /// Trust Task `type` of a step-up approve-request, from the generated module
@@ -879,6 +993,7 @@ async fn mint_pending_step_up(
 /// now reads the constant instead of repeating the literal, so the document and
 /// this name cannot drift apart — which is why the gate came off, the mint site
 /// not being DIDComm-specific.
+#[allow(deprecated)] // 0.5 is what approvers accept; 0.6 differs only in its framework version
 const STEP_UP_APPROVE_REQUEST_TYPE: &str =
     <approve_request::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
@@ -886,6 +1001,7 @@ const STEP_UP_APPROVE_REQUEST_TYPE: &str =
 /// generated type's schema check — the same shape as vtc-service's
 /// `approve_request_payload`. `sessionId` is present: this is a session
 /// step-up, whose response echoes it (`handle_approve_response`).
+#[allow(deprecated)] // 0.5 is what approvers accept; 0.6 differs only in its framework version
 fn approve_request_payload(
     subject: &str,
     session_id: &str,
@@ -1096,7 +1212,9 @@ pub(super) async fn push_to_device_with(
         Ok(push) => push,
         Err(e) => {
             tracing::warn!(
-                error = %e, recipient = %recipient, mediator = %mediator,
+                error = %e,
+                recipient = %vta_sdk::untrusted_text::sanitize_display(recipient),
+                mediator = %vta_sdk::untrusted_text::sanitize_display(&mediator),
                 "could not queue the push to the device; relay fallback applies"
             );
             return DevicePush::Refused;
@@ -1138,11 +1256,13 @@ async fn maybe_push_step_up(
     .await
     {
         DevicePush::Queued { push, mediator } => tracing::info!(
-            approver = %recipient, mediator = %mediator, push = %push,
+            approver = %vta_sdk::untrusted_text::sanitize_display(recipient),
+            mediator = %vta_sdk::untrusted_text::sanitize_display(&mediator),
+            push = %push,
             "delegated step-up approve-request queued for the approver"
         ),
         DevicePush::NoRoute { .. } => tracing::debug!(
-            approver = %recipient,
+            approver = %vta_sdk::untrusted_text::sanitize_display(recipient),
             "no mediator route for delegated approver; relying on the relay fallback"
         ),
         DevicePush::Refused => {}
@@ -1161,7 +1281,7 @@ pub(crate) fn push_wake_document(
     json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/push/wake/0.2",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": vta_did,
         "recipient": gateway,
         "payload": {
@@ -1214,15 +1334,18 @@ pub(super) async fn trigger_gateway_wake(
         &wake.handle,
         approver_mediator,
     );
-    if !super::sign_outbound_request(state, &mut wake_doc).await {
-        tracing::warn!(gateway = %wake.gateway, "push/wake not sent: it could not be signed");
-        return;
-    }
-    let bridge = state.didcomm_bridge.clone();
+    let state = state.clone();
     let gateway = wake.gateway.clone();
     let approver = recipient.to_string();
     tokio::spawn(async move {
-        match bridge
+        // Signed here: signing may wait for the gateway's DID document, and the
+        // next approver's push must not wait with it.
+        if !super::sign_outbound_request(&state, &mut wake_doc).await {
+            tracing::warn!(gateway = %gateway, "push/wake not sent: it could not be signed");
+            return;
+        }
+        match state
+            .didcomm_bridge
             .send_and_wait(
                 &gateway,
                 TRUST_TASK_ENVELOPE_TYPE,
@@ -1233,32 +1356,41 @@ pub(super) async fn trigger_gateway_wake(
             )
             .await
         {
-            Ok(reply) => match wake_reply_status(&reply.body) {
-                Some(push_wake::ResponseStatus::TokenUnregistered) => tracing::warn!(
-                    gateway = %gateway, approver = %approver,
-                    "push/wake: gateway reports tokenUnregistered — dead platform token, \
-                     handle dropped; mediator queue + pickup fallback applies"
-                ),
-                Some(push_wake::ResponseStatus::Delivered) => {
-                    tracing::info!(gateway = %gateway, approver = %approver, "push/wake delivered by gateway")
+            Ok(reply) => {
+                crate::operations::proof_set_peers::learn_from_unverified_reply(
+                    &state.service_state_ks,
+                    state.did_resolver.as_ref(),
+                    &gateway,
+                    &reply.body,
+                )
+                .await;
+                match wake_reply_status(&reply.body) {
+                    Some(push_wake::ResponseStatus::TokenUnregistered) => tracing::warn!(
+                        gateway = %gateway, approver = %approver,
+                        "push/wake: gateway reports tokenUnregistered — dead platform token, \
+                         handle dropped; mediator queue + pickup fallback applies"
+                    ),
+                    Some(push_wake::ResponseStatus::Delivered) => {
+                        tracing::info!(gateway = %gateway, approver = %approver, "push/wake delivered by gateway")
+                    }
+                    // `#[non_exhaustive]`: the registry can add a status after this
+                    // binary was built. Named separately from `None` because the two
+                    // say different things — `None` is "no status we could read at
+                    // all", this is "a status we read but do not know", and only the
+                    // second is worth an operator's attention. Either way the
+                    // mediator queue and pickup fallback still apply, so wake stays
+                    // best-effort rather than failing.
+                    Some(other) => tracing::warn!(
+                        gateway = %gateway, approver = %approver, status = ?other,
+                        "push/wake: gateway returned a status this build does not know; \
+                         treating as sent — mediator queue + pickup fallback applies"
+                    ),
+                    None => tracing::info!(
+                        gateway = %gateway, approver = %approver,
+                        "push/wake sent to gateway (no recognizable 0.2 response status)"
+                    ),
                 }
-                // `#[non_exhaustive]`: the registry can add a status after this
-                // binary was built. Named separately from `None` because the two
-                // say different things — `None` is "no status we could read at
-                // all", this is "a status we read but do not know", and only the
-                // second is worth an operator's attention. Either way the
-                // mediator queue and pickup fallback still apply, so wake stays
-                // best-effort rather than failing.
-                Some(other) => tracing::warn!(
-                    gateway = %gateway, approver = %approver, status = ?other,
-                    "push/wake: gateway returned a status this build does not know; \
-                     treating as sent — mediator queue + pickup fallback applies"
-                ),
-                None => tracing::info!(
-                    gateway = %gateway, approver = %approver,
-                    "push/wake sent to gateway (no recognizable 0.2 response status)"
-                ),
-            },
+            }
             Err(e) => tracing::warn!(
                 error = %e, gateway = %gateway, approver = %approver,
                 "push/wake to gateway failed (best-effort)"
@@ -1321,7 +1453,7 @@ pub(super) async fn initiate_disclosure_step_up(
         .vta_did
         .clone()
         .unwrap_or_default();
-    let secret = match load_step_up_signing_secret(state, &vta_did).await {
+    let signers = match load_step_up_signers(state, &vta_did, &auth.did).await {
         Ok(s) => s,
         Err(()) => {
             return Err(RejectReason::InternalError {
@@ -1371,7 +1503,7 @@ pub(super) async fn initiate_disclosure_step_up(
     match mint_pending_step_up(
         &state.sessions_ks,
         &vta_did,
-        &secret,
+        &signers,
         &auth.did,
         &auth.did, // the holder approves their own disclosure
         false,
@@ -1391,12 +1523,33 @@ pub(super) async fn initiate_disclosure_step_up(
                 // strong sense: the same preview, once approved.
                 "previewRetained": true,
                 "approveRequest": approve_request,
+                "expects": disclosure_step_up_expects(),
             }))
         }
         Err(()) => Err(RejectReason::InternalError {
             reason: "failed to initiate step-up for disclosure".to_string(),
         }),
     }
+}
+
+/// The approve-response versions a disclosure step-up refusal says it accepts,
+/// as `trust-task-next-step` `expects` entries: 0.7, and 0.8 beside it.
+///
+/// approve-response/0.8 consumer item 6a, VTI-KEY-089: the entries are
+/// alternatives. Without 0.8 named, a wallet whose key signs only for
+/// `authentication` — a holder at key level 2 or 3 — falls back to 0.7, which
+/// it cannot sign, and is shut out of the disclosure. 0.7 stays so a wallet
+/// that speaks only 0.7 can still answer. The approve-request itself is
+/// `approveRequest`, beside this list, so no entry repeats it as a `hint`.
+fn disclosure_step_up_expects() -> Value {
+    let reason = "a step-up bound to this disclosure's preview is required";
+    json!([{
+        "typeUri": <approve_response::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+        "reason": reason,
+    }, {
+        "typeUri": <approve_response_v0_8::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+        "reason": reason,
+    }])
 }
 
 pub(super) async fn initiate_self_step_up(
@@ -1412,7 +1565,7 @@ pub(super) async fn initiate_self_step_up(
         .clone()
         .unwrap_or_default();
     let (reason, authorization_context) = reason_and_context(payload);
-    let secret = match load_step_up_signing_secret(state, &vta_did).await {
+    let signers = match load_step_up_signers(state, &vta_did, &auth.did).await {
         Ok(s) => s,
         Err(()) => {
             return RejectReason::InternalError {
@@ -1424,7 +1577,7 @@ pub(super) async fn initiate_self_step_up(
     match mint_pending_step_up(
         &state.sessions_ks,
         &vta_did,
-        &secret,
+        &signers,
         &auth.did,
         &auth.did, // self-approve: the subject is its own approver
         false,
@@ -1575,7 +1728,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::SESSIONS).unwrap();
 
         // A did:key issuer so the minted proof can be verified end-to-end with
@@ -1588,7 +1742,7 @@ mod tests {
             "approveRequest": mint_pending_step_up(
                 &ks,
                 &vta_did,
-                &secret,
+                std::slice::from_ref(&secret),
                 "did:key:zHolder",
                 // self-approval: recipient == subject
                 "did:key:zHolder",
@@ -1702,7 +1856,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::SESSIONS).unwrap();
 
         let ctx = json!({
@@ -1719,7 +1874,7 @@ mod tests {
             "approveRequest": mint_pending_step_up(
                 &ks,
                 &vta_did,
-                &secret,
+                std::slice::from_ref(&secret),
                 "did:key:zHolder",
                 "did:key:zHolder",
                 false,
@@ -1766,7 +1921,7 @@ mod tests {
     }
 
     /// A signing `Secret` for `sk` with verification-method `id` — the shape
-    /// `load_vta_issuer_secret` hands the production mint path.
+    /// the production mint path signs with (through `load_vta_issuer_signer`).
     fn issuer_secret(sk: &SigningKey, id: &str) -> Secret {
         Secret::generate_ed25519(Some(id), Some(sk.as_bytes()))
     }
@@ -1784,7 +1939,7 @@ mod tests {
         let doc_json = json!({
             "id": "approve-resp-1",
             "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "issuer": subject,
             "recipient": "did:web:vta.example",
             "payload": {
@@ -1809,7 +1964,7 @@ mod tests {
         let sig = sk.sign(&input);
         di.proof_value = Some(multibase::encode(Base::Base58Btc, sig.to_bytes()));
         let proof_json = serde_json::to_value(&di).unwrap();
-        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap());
+        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap().into());
         doc
     }
 
@@ -1897,6 +2052,7 @@ mod tests {
         resolver_fail_doc
             .proof
             .as_mut()
+            .and_then(|p| p.iter_mut().next())
             .unwrap()
             .verification_method = "did:webvh:QmScid:example.com:glenn#key-0".to_string();
 
@@ -1939,7 +2095,7 @@ mod tests {
         let doc_json = json!({
             "id": format!("urn:uuid:{}", Uuid::new_v4()),
             "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "issuer": issuer_did,
             "recipient": "did:web:vta.example",
             "payload": payload,
@@ -1957,7 +2113,7 @@ mod tests {
         let sig = sk.sign(&input);
         di.proof_value = Some(multibase::encode(Base::Base58Btc, sig.to_bytes()));
         let proof_json = serde_json::to_value(&di).unwrap();
-        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap());
+        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap().into());
         doc
     }
 
@@ -2009,7 +2165,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::SESSIONS).unwrap();
 
         let sk = SigningKey::from_bytes(&[60u8; 32]);
@@ -2019,7 +2176,7 @@ mod tests {
         let doc = mint_pending_step_up(
             &ks,
             &vta_did,
-            &secret,
+            std::slice::from_ref(&secret),
             "did:key:zPasskeyHolder",
             "did:key:zPasskeyHolder",
             false,
@@ -2068,7 +2225,7 @@ mod tests {
         let req = mint_pending_step_up(
             &state.sessions_ks,
             &vta_did2,
-            &secret2,
+            std::slice::from_ref(&secret2),
             &subject_did,
             &subject_did,
             false,
@@ -2105,6 +2262,270 @@ mod tests {
             .unwrap();
         assert_eq!(session.acr, "aal2");
         assert!(session.amr.iter().any(|m| m == "did"));
+    }
+
+    /// Seed a passkey verification method `#passkey-x` for `did` from
+    /// `authenticator` — in the local WebVH store (what gate choice and the
+    /// credential lookup read) and the resolver cache (what the signature
+    /// check resolves). No attestation record is kept for it.
+    #[cfg(feature = "webvh")]
+    async fn seed_passkey_vm(
+        state: &AppState,
+        did: &str,
+        authenticator: &crate::test_support::SoftAuthenticator,
+    ) {
+        let registration = authenticator.register("vta.test", "https://vta.test", "unused");
+        let vm = format!("{did}#passkey-x");
+        let doc_json = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "verificationMethod": [{
+                "id": vm,
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": registration.public_key_multibase,
+                "webauthnCredentialId": registration.credential_id,
+            }],
+            "authentication": [vm],
+        });
+        let log_line = json!({
+            "versionId": "1-test",
+            "versionTime": "2026-05-06T00:00:00Z",
+            "parameters": {},
+            "state": doc_json,
+        });
+        crate::webvh_store::store_did_log(
+            &state.webvh_ks,
+            did,
+            &serde_json::to_string(&log_line).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut resolver = state.did_resolver.clone().expect("resolver configured");
+        resolver
+            .add_did_document(did, serde_json::from_value(doc_json).unwrap())
+            .await;
+    }
+
+    /// A `webauthn` approve-response over `challenge` by `authenticator`,
+    /// signed by `sk` (verification method `vm`) as `issuer`.
+    #[cfg(feature = "webvh")]
+    fn webauthn_response(
+        authenticator: &crate::test_support::SoftAuthenticator,
+        sk: &SigningKey,
+        issuer: &str,
+        vm: &str,
+        subject: &str,
+        session_id: &str,
+        challenge: &str,
+    ) -> TrustTask<Value> {
+        let a = authenticator.assert(
+            "vta.test",
+            "https://vta.test",
+            &general_purpose::URL_SAFE_NO_PAD.encode(challenge.as_bytes()),
+            true,
+        );
+        signed_approve_response(
+            sk,
+            issuer,
+            vm,
+            json!({
+                "subject": subject,
+                "sessionId": session_id,
+                "challenge": challenge,
+                "decision": "approved",
+                "grantedAcr": "aal2",
+                "evidence": {
+                    "kind": "webauthn",
+                    "assertion": {
+                        "id": a.credential_id,
+                        "rawId": a.credential_id,
+                        "type": "public-key",
+                        "response": {
+                            "authenticatorData": a.authenticator_data,
+                            "clientDataJSON": a.client_data_json,
+                            "signature": a.signature,
+                        },
+                    },
+                },
+            }),
+        )
+    }
+
+    /// `[webauthn.require]` at the step-up `webauthn` gate, and passkey-only
+    /// step-up's fallback: a subject whose only passkey method does not meet
+    /// its role's requirement is offered `didSigned` beside `webauthn` (as if
+    /// it had none), its passkey's answer is refused (`assertionInvalid`),
+    /// and its DID-signed answer elevates — so the requirement never
+    /// strands it.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn a_passkey_below_the_requirement_is_refused_and_did_signed_remains() {
+        use crate::acl::{AclEntry, Role, store_acl_entry};
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let sk = SigningKey::from_bytes(&[71u8; 32]);
+        let (subject_did, mb) = did_key(&sk);
+        let vm = format!("{subject_did}#{mb}");
+        store_acl_entry(
+            &state.acl_ks,
+            &AclEntry::new(&subject_did, Role::Admin, "test"),
+        )
+        .await
+        .unwrap();
+        let authenticator = crate::test_support::SoftAuthenticator::new(0x71);
+        seed_passkey_vm(&state, &subject_did, &authenticator).await;
+
+        assert!(subject_has_passkey(&state, &subject_did).await, "at any");
+        state.config.write().await.webauthn.require =
+            toml::from_str("admin = \"attested\"").unwrap();
+        let has = subject_has_passkey(&state, &subject_did).await;
+        assert!(!has, "no qualifying passkey: treated as none");
+
+        let session_id = "sess-below";
+        vti_common::auth::session::store_session(
+            &state.sessions_ks,
+            &fresh_session(session_id, &subject_did),
+        )
+        .await
+        .unwrap();
+        let auth = auth_claims_for(&subject_did, session_id);
+        let sk2 = SigningKey::from_bytes(&[72u8; 32]);
+        let (vta_did2, mb2) = did_key(&sk2);
+        let secret2 = issuer_secret(&sk2, &format!("{vta_did2}#{mb2}"));
+        let mint = || {
+            mint_pending_step_up(
+                &state.sessions_ks,
+                &vta_did2,
+                std::slice::from_ref(&secret2),
+                &subject_did,
+                &subject_did,
+                false,
+                session_id,
+                "reason",
+                None,
+                None,
+                has,
+            )
+        };
+
+        let req = mint().await.unwrap();
+        assert_eq!(req["payload"]["accepts"], json!(["didSigned", "webauthn"]));
+        let challenge = req["payload"]["challenge"].as_str().unwrap().to_string();
+        let doc = webauthn_response(
+            &authenticator,
+            &sk,
+            &subject_did,
+            &vm,
+            &subject_did,
+            session_id,
+            &challenge,
+        );
+        let body = body_text(&handle_approve_response(&state, &auth, doc).await);
+        assert!(body.contains("assertionInvalid"), "{body}");
+        let session = vti_common::auth::session::get_session(&state.sessions_ks, session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.acr, "aal1", "nothing elevated");
+
+        let req = mint().await.unwrap();
+        let challenge = req["payload"]["challenge"].as_str().unwrap().to_string();
+        let doc = signed_approve_response(
+            &sk,
+            &subject_did,
+            &vm,
+            json!({
+                "subject": subject_did,
+                "sessionId": session_id,
+                "challenge": challenge,
+                "decision": "approved",
+                "grantedAcr": "aal2",
+            }),
+        );
+        let body = body_text(&handle_approve_response(&state, &auth, doc).await);
+        assert!(
+            body.contains("\"elevated\""),
+            "did-signed still elevates: {body}"
+        );
+    }
+
+    /// Delegated step-up: the approver's passkey must meet the subject's
+    /// role requirement as well as its own. A `reader` approver (nothing
+    /// required) answering an `admin` subject's step-up (`attested`) with an
+    /// unattested passkey is refused; with the admin requirement lowered it
+    /// elevates.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn a_delegated_approver_must_meet_the_subjects_requirement_too() {
+        use crate::acl::{AclEntry, Role, store_acl_entry};
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let subject_sk = SigningKey::from_bytes(&[73u8; 32]);
+        let (subject_did, _) = did_key(&subject_sk);
+        let approver_sk = SigningKey::from_bytes(&[74u8; 32]);
+        let (approver_did, approver_mb) = did_key(&approver_sk);
+        let approver_vm = format!("{approver_did}#{approver_mb}");
+        store_acl_entry(
+            &state.acl_ks,
+            &AclEntry::new(&subject_did, Role::Admin, "test"),
+        )
+        .await
+        .unwrap();
+        store_acl_entry(
+            &state.acl_ks,
+            &AclEntry::new(&approver_did, Role::Reader, "test"),
+        )
+        .await
+        .unwrap();
+        let authenticator = crate::test_support::SoftAuthenticator::new(0x74);
+        seed_passkey_vm(&state, &approver_did, &authenticator).await;
+        state.config.write().await.webauthn.require =
+            toml::from_str("admin = \"attested\"").unwrap();
+
+        let session_id = "sess-delegated";
+        vti_common::auth::session::store_session(
+            &state.sessions_ks,
+            &fresh_session(session_id, &subject_did),
+        )
+        .await
+        .unwrap();
+        let auth = auth_claims_for(&approver_did, "sess-approver");
+        let sk2 = SigningKey::from_bytes(&[75u8; 32]);
+        let (vta_did2, mb2) = did_key(&sk2);
+        let secret2 = issuer_secret(&sk2, &format!("{vta_did2}#{mb2}"));
+        let answer = || async {
+            let req = mint_pending_step_up(
+                &state.sessions_ks,
+                &vta_did2,
+                std::slice::from_ref(&secret2),
+                &subject_did,
+                &approver_did,
+                false,
+                session_id,
+                "reason",
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            let challenge = req["payload"]["challenge"].as_str().unwrap().to_string();
+            let doc = webauthn_response(
+                &authenticator,
+                &approver_sk,
+                &approver_did,
+                &approver_vm,
+                &subject_did,
+                session_id,
+                &challenge,
+            );
+            body_text(&handle_approve_response(&state, &auth, doc).await)
+        };
+
+        let body = answer().await;
+        assert!(body.contains("assertionInvalid"), "{body}");
+        state.config.write().await.webauthn.require = Default::default();
+        let body = answer().await;
+        assert!(body.contains("\"elevated\""), "{body}");
     }
 
     #[cfg(feature = "webvh")]
@@ -2183,7 +2604,7 @@ mod tests {
         let req1 = mint_pending_step_up(
             &state.sessions_ks,
             &vta_did2,
-            &secret2,
+            std::slice::from_ref(&secret2),
             &subject_did,
             &subject_did,
             false,
@@ -2225,7 +2646,7 @@ mod tests {
         let req2 = mint_pending_step_up(
             &state.sessions_ks,
             &vta_did2,
-            &secret2,
+            std::slice::from_ref(&secret2),
             &subject_did,
             &subject_did,
             false,
@@ -2289,7 +2710,7 @@ mod tests {
         let req3 = mint_pending_step_up(
             &state.sessions_ks,
             &vta_did2,
-            &secret2,
+            std::slice::from_ref(&secret2),
             &subject_did,
             &subject_did,
             false,
@@ -2306,7 +2727,7 @@ mod tests {
             serde_json::from_value(json!({
                 "id": format!("urn:uuid:{}", Uuid::new_v4()),
                 "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                 "issuer": subject_did,
                 "recipient": "did:web:vta.example",
                 "payload": payload,
@@ -2374,6 +2795,77 @@ mod tests {
     /// an assertion that is user-verified, made over the challenge this step-up
     /// minted, and presented once. Each refusal leaves the session at `aal1`.
     #[cfg(feature = "webvh")]
+    /// VTI-B180: an unproved `webauthn` approval from a DID that is not the
+    /// step-up's approver is refused **without** consuming the pending row,
+    /// so the real approver can still answer it.
+    #[tokio::test]
+    async fn vti_b180_an_outsider_cannot_burn_a_pending_step_up() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let subject = "did:key:z6MkSubjectB180";
+        let outsider = "did:key:z6MkOutsiderB180";
+        let challenge = "b180-challenge-0123456789abcdef";
+        let session_id = "sess-b180";
+        store_pending_step_up(
+            &state.sessions_ks,
+            &new_pending_step_up(
+                challenge,
+                session_id,
+                subject,
+                subject,
+                false,
+                "aal2",
+                vec!["webauthn".into()],
+                300,
+            ),
+        )
+        .await
+        .unwrap();
+
+        let approval: TrustTask<Value> = serde_json::from_value(json!({
+            "id": format!("urn:uuid:{}", Uuid::new_v4()),
+            "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+            "issuer": outsider,
+            "recipient": "did:web:vta.example",
+            "payload": {
+                "subject": subject,
+                "sessionId": session_id,
+                "challenge": challenge,
+                "decision": "approved",
+                "evidence": {
+                    "kind": "webauthn",
+                    "assertion": {
+                        "id": "AA", "rawId": "AA", "type": "public-key",
+                        "response": {
+                            "authenticatorData": "AA",
+                            "clientDataJSON": "AA",
+                            "signature": "AA",
+                        },
+                    },
+                },
+            },
+        }))
+        .unwrap();
+        let out = handle_approve_response(
+            &state,
+            &auth_claims_for(outsider, "sess-outsider"),
+            approval,
+        )
+        .await;
+        assert!(
+            body_text(&out).contains("approverUnauthorized"),
+            "the outsider is refused: {}",
+            body_text(&out)
+        );
+        assert!(
+            get_pending_step_up(&state.sessions_ks, challenge)
+                .await
+                .unwrap()
+                .is_some(),
+            "the pending step-up survives for its real approver"
+        );
+    }
+
     #[tokio::test]
     async fn webauthn_step_up_refuses_no_uv_wrong_challenge_and_replay() {
         use crate::test_support::SoftAuthenticator;
@@ -2444,7 +2936,7 @@ mod tests {
             let req = mint_pending_step_up(
                 &state.sessions_ks,
                 vta_did,
-                vta_secret,
+                std::slice::from_ref(vta_secret),
                 subject,
                 subject,
                 false,
@@ -2469,32 +2961,32 @@ mod tests {
         let approval =
             |challenge: &str, assertion: &crate::test_support::SoftAssertion| -> TrustTask<Value> {
                 serde_json::from_value(json!({
-                "id": format!("urn:uuid:{}", Uuid::new_v4()),
-                "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                "issuer": subject_did,
-                "recipient": "did:web:vta.example",
-                "payload": {
-                    "subject": subject_did,
-                    "sessionId": session_id,
-                    "challenge": challenge,
-                    "decision": "approved",
-                    "evidence": {
-                        "kind": "webauthn",
-                        "assertion": {
-                            "id": assertion.credential_id,
-                            "rawId": assertion.credential_id,
-                            "type": "public-key",
-                            "response": {
-                                "authenticatorData": assertion.authenticator_data,
-                                "clientDataJSON": assertion.client_data_json,
-                                "signature": assertion.signature,
+                    "id": format!("urn:uuid:{}", Uuid::new_v4()),
+                    "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
+                    "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                    "issuer": subject_did,
+                    "recipient": "did:web:vta.example",
+                    "payload": {
+                        "subject": subject_did,
+                        "sessionId": session_id,
+                        "challenge": challenge,
+                        "decision": "approved",
+                        "evidence": {
+                            "kind": "webauthn",
+                            "assertion": {
+                                "id": assertion.credential_id,
+                                "rawId": assertion.credential_id,
+                                "type": "public-key",
+                                "response": {
+                                    "authenticatorData": assertion.authenticator_data,
+                                    "clientDataJSON": assertion.client_data_json,
+                                    "signature": assertion.signature,
+                                },
                             },
                         },
                     },
-                },
-            }))
-            .unwrap()
+                }))
+                .unwrap()
             };
         let b64 = |c: &str| general_purpose::URL_SAFE_NO_PAD.encode(c.as_bytes());
 
@@ -2594,7 +3086,7 @@ mod envelope_push_tests {
         let approve_request = json!({
             "id": "urn:uuid:11111111-1111-1111-1111-111111111111",
             "type": super::STEP_UP_APPROVE_REQUEST_TYPE,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "issuer": "did:key:zVta",
             "payload": { "subject": CALLER, "challenge": "c" },
         });
@@ -2768,7 +3260,9 @@ pub(crate) async fn wake_devices_in_context(state: &AppState, context: &str) {
             let Some(device) = entry.device.as_ref() else {
                 continue;
             };
-            if !device.push_capable() || entry.is_expired(now) || !entry.act_scope().covers(context)
+            if !device.push_capable()
+                || !entry.act_scope().covers(context)
+                || !vti_common::acl::entry_stands(&state.acl_ks, &entry, now).await
             {
                 continue;
             }

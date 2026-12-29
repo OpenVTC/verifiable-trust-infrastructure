@@ -8,7 +8,8 @@
 //! record separate is what lets it carry what the wire never shows — which seed
 //! generation wrapped the secret — without a wire type growing a member.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -55,8 +56,12 @@ pub struct Binding {
     pub rate_per_minute: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_cidrs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub granted_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub granted_at: Option<SystemTime>,
 }
 
 /// What the record says about a stored secret. The value itself lives in the
@@ -65,7 +70,8 @@ pub struct Binding {
 #[serde(rename_all = "camelCase")]
 pub struct SecretInfo {
     pub fingerprint: String,
-    pub set_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub set_at: SystemTime,
     /// The seed generation whose KEK wrapped it. Internal: a seed rotation
     /// keeps every generation, so the secret opens under the generation that
     /// sealed it.
@@ -92,8 +98,10 @@ pub struct AccountRecord {
     pub provider_setup_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_probe: Option<Value>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 impl AccountRecord {
@@ -134,8 +142,8 @@ impl AccountRecord {
         if let Some(probe) = &self.last_probe {
             out["lastProbe"] = probe_on_the_wire(probe);
         }
-        // `grantedAt` is a date-time in the schema; chrono's default form is
-        // RFC 3339 already, but render it the same way as every other instant.
+        // `grantedAt` is a date-time in the schema; the stored form is RFC 3339
+        // already, but render it the same way as every other instant.
         if let Some(bindings) = out["bindings"].as_array_mut() {
             for (wire, b) in bindings.iter_mut().zip(&self.bindings) {
                 if let Some(at) = b.granted_at {
@@ -171,8 +179,13 @@ pub fn model_of(settings: &Value) -> &str {
 
 /// RFC 3339 with whole seconds and a `Z`, the form every instant in the family
 /// is written in.
-pub fn rfc3339(at: DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+///
+/// # Panics
+///
+/// Only for a year outside 0000–9999, which no instant here (this VTA's clock,
+/// plus at most a `u32` of seconds) reaches.
+pub fn rfc3339(at: SystemTime) -> String {
+    vta_sdk::tt_time::stamp_secs(at)
 }
 
 #[cfg(test)]
@@ -180,9 +193,7 @@ mod tests {
     use super::*;
 
     fn record() -> AccountRecord {
-        let now = DateTime::parse_from_rfc3339("2026-10-10T09:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = affinidi_time::parse_rfc3339("2026-10-10T09:00:00Z").unwrap();
         AccountRecord {
             id: "r2-main".into(),
             label: "R2".into(),
@@ -243,5 +254,24 @@ mod tests {
         let back: AccountRecord =
             serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
         assert_eq!(back, r);
+    }
+
+    /// An account as chrono's serde stored it (JSON in the external-accounts
+    /// keyspace: RFC 3339 with `Z` and as many fractional digits as needed)
+    /// reads back and writes back byte for byte.
+    #[test]
+    fn a_record_keeps_the_form_chrono_stored() {
+        let row = r#"{"id":"r2-main","label":"R2","context":"community","settings":{"model":"s3-static-presign"},"state":"active","secret":{"fingerprint":"zQm","setAt":"2026-10-10T09:00:00.123Z","seedId":3},"bindings":[{"consumer":"did:key:z6Mk","maxTtlSeconds":900,"ratePerMinute":60,"grantedAt":"2026-10-10T09:00:00.123456Z"},{"consumer":"did:key:z6Mk2","maxTtlSeconds":60,"ratePerMinute":1}],"providerSetupRequired":false,"createdAt":"2026-10-10T09:00:00Z","updatedAt":"2026-10-11T09:00:00.000000001Z"}"#;
+        let rec: AccountRecord = serde_json::from_str(row).unwrap();
+        assert_eq!(serde_json::to_string(&rec).unwrap(), row);
+        assert_eq!(
+            rec.bindings[0].granted_at,
+            Some(affinidi_time::parse_rfc3339("2026-10-10T09:00:00.123456Z").unwrap())
+        );
+        // The wire keeps whole seconds, as it did.
+        let wire = rec.to_wire(&[]);
+        assert_eq!(wire["secret"]["setAt"], "2026-10-10T09:00:00Z");
+        assert_eq!(wire["bindings"][0]["grantedAt"], "2026-10-10T09:00:00Z");
+        assert_eq!(wire["updatedAt"], "2026-10-11T09:00:00Z");
     }
 }

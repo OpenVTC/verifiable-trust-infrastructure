@@ -135,6 +135,24 @@ describe("the signing-keys screen", () => {
     expect(await screen.findByText(/this browser signs/i)).toBeTruthy();
   });
 
+  it("revokes the key it renews, and no key it was not shown active", async () => {
+    const key = await generateConsoleKey();
+    vi.mocked(enrolThisBrowser).mockReturnValue(new Promise(() => {}));
+    listing([row(key.consoleDid, { label: "This laptop" })]);
+    const { unmount } = renderWithProviders(<ConsoleKeys />);
+    fireEvent.click(await screen.findByRole("button", { name: /renew this browser's key/i }));
+    await waitFor(() => expect(enrolThisBrowser).toHaveBeenCalled());
+    expect(vi.mocked(enrolThisBrowser).mock.calls[0]![2]?.revokePrevious).toBe(key.consoleDid);
+    unmount();
+
+    vi.mocked(enrolThisBrowser).mockClear();
+    listing([row(key.consoleDid, { active: false, revokedAt: "2026-09-22T09:00:00Z" })]);
+    renderWithProviders(<ConsoleKeys />);
+    fireEvent.click(await screen.findByRole("button", { name: /enable signing here/i }));
+    await waitFor(() => expect(enrolThisBrowser).toHaveBeenCalled());
+    expect(vi.mocked(enrolThisBrowser).mock.calls[0]![2]?.revokePrevious).toBeUndefined();
+  });
+
   it("shows the daemon's own message when the listing fails", async () => {
     vi.mocked(listConsoleKeys).mockRejectedValue(new Error("Caller is not an admin"));
     vi.spyOn(console, "error").mockImplementation(() => {});

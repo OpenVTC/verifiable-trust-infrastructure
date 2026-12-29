@@ -39,7 +39,10 @@ use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vti_common::acl::Capability;
 use vti_common::error::AppError;
-use vti_specs::rooms::keys::read_marker::set::v0_1 as set_spec;
+// Read and answered as 0.2 at both served versions: 0.2 is 0.1 with `member` admitting a
+// 4,096-character DID (trust-tasks-tf #1552); the spine holds a 0.1 request to 0.1's bound,
+// and the answer echoes the request's `member`.
+use vti_specs::rooms::keys::read_marker::set::v0_2 as set_spec;
 
 use crate::auth::AuthClaims;
 use crate::operations::{room_groups, room_member};
@@ -55,8 +58,10 @@ use super::helpers::{
 /// another, not a stream.
 #[cfg(not(test))]
 pub(crate) const MOVED_COALESCE: Duration = Duration::from_secs(3);
+/// Shorter for tests, but far longer than the few signed sets of a test burst take: at
+/// 50 ms a slow CI runner closed the window mid-burst and sent two notices.
 #[cfg(test)]
-pub(crate) const MOVED_COALESCE: Duration = Duration::from_millis(50);
+pub(crate) const MOVED_COALESCE: Duration = Duration::from_secs(1);
 
 /// The counter of sets that moved a marker — the one thing about markers this VTA records
 /// for its own operation (Recipient item 9): a total, with no room, member or time.
@@ -204,7 +209,7 @@ pub(crate) async fn moved_recipients(
     member: &str,
     setter: &str,
 ) -> Result<Vec<(String, String, String)>, AppError> {
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let mut out: Vec<(String, String, String)> = Vec::new();
     for w in state.room_key_watches.all().await? {
         if w.room_id != room_id
@@ -215,9 +220,14 @@ pub(crate) async fn moved_recipients(
         {
             continue;
         }
-        let Some(auth) = super::room_key_watch::standing_of(state, &w.caller).await? else {
+        let Some(auth) = super::room_key_watch::standing_of(state, &w.caller, &w.member).await?
+        else {
             continue;
         };
+        // Out of the caller's room scope: it is told nothing about this room.
+        if !room_member::in_room_scope(state, &auth, room_id).await? {
+            continue;
+        }
         if room_member::acting_as(state, &auth, room_id, Some(member))
             .await?
             .is_none()
@@ -229,8 +239,13 @@ pub(crate) async fn moved_recipients(
     Ok(out)
 }
 
-/// The `rooms/keys/read-marker/moved/0.1` document for one client: the room, the member and
+/// The `rooms/keys/read-marker/moved` document for one client: the room, the member and
 /// the marker in force — nothing about which client moved it, or when (Producer item 2).
+///
+/// 0.1 where the member fits its 2,048-character `member`, so a client from before
+/// trust-tasks-tf #1552 still reads it; 0.2 for a longer member (an ML-DSA-65 or -87
+/// `did:key`), which only a client that watched at `rooms/keys/watch/0.3` can be watching
+/// as.
 pub(crate) fn moved_document(
     vta_did: Option<&str>,
     recipient: &str,
@@ -240,9 +255,9 @@ pub(crate) fn moved_document(
 ) -> Value {
     let mut doc = json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        "type": vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_1,
+        "type": moved_type(member),
         "recipient": recipient,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {
             "roomId": room_id,
             "member": member,
@@ -253,6 +268,19 @@ pub(crate) fn moved_document(
         doc["issuer"] = json!(did);
     }
     doc
+}
+
+/// The `moved` version that carries `member` (trust-tasks-tf #1552).
+fn moved_type(member: &str) -> &'static str {
+    if super::room_did_bound::fits(
+        member,
+        super::room_did_bound::ROOM_DID_MAX_CHARS_BEFORE_1552,
+    ) {
+        #[allow(deprecated)] // 0.1 is still what a client from before #1552 reads
+        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_1
+    } else {
+        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_2
+    }
 }
 
 /// Send the marker now in force to the member's other watching clients, the way

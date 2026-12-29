@@ -21,6 +21,8 @@ import { Field } from "@/components/Field";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
 import { PageHeader } from "@/components/PageHeader";
+import { PasskeyDevice } from "@/components/PasskeyDevice";
+import { attestationFromExt, requirementFromExt } from "@/lib/passkey-attestation";
 
 export function MyPasskeys() {
   const queryClient = useQueryClient();
@@ -55,6 +57,7 @@ export function MyPasskeys() {
   });
 
   const passkeys = query.data?.credentials ?? [];
+  const ext = query.data?.ext;
   const onlyOne = passkeys.length === 1;
 
   return (
@@ -163,6 +166,11 @@ export function MyPasskeys() {
         <DataTable
           columns={[
             { key: "label", label: "Label" },
+            {
+              key: "device",
+              label: "Device",
+              tip: "What the passkey's registration recorded about the authenticator that made it. Phones and password managers usually send no attestation, which is normal.",
+            },
             { key: "credential-id", label: "Credential ID" },
             { key: "registered", label: "Registered" },
             { key: "last-used", label: "Last used" },
@@ -171,12 +179,12 @@ export function MyPasskeys() {
         >
           {query.isPending && (
             <tr>
-              <td colSpan={5}>Loading…</td>
+              <td colSpan={6}>Loading…</td>
             </tr>
           )}
           {passkeys.length === 0 && !query.isPending && (
             <tr>
-              <td colSpan={5}>
+              <td colSpan={6}>
                 <EmptyState icon={KeyRound} title="No passkeys registered">
                   Your session is authenticated another way — by your VTA
                   wallet — so there is no passkey here to add a second
@@ -190,6 +198,13 @@ export function MyPasskeys() {
           {passkeys.map((p) => (
             <tr key={p.credentialId}>
               <td>{p.deviceLabel ?? <span className="muted">—</span>}</td>
+              <td>
+                <PasskeyDevice
+                  attestation={attestationFromExt(ext, p.credentialId)}
+                  requirement={requirementFromExt(ext, p.credentialId)}
+                  name={p.deviceLabel ?? undefined}
+                />
+              </td>
               <td>
                 <code className="truncate" title={p.credentialId}>
                   {p.credentialId}
