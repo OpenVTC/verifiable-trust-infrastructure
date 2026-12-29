@@ -81,6 +81,8 @@ use crate::error::AppError;
 use crate::server::AppState;
 use vti_common::trust_task::envelope::EnvelopeRole;
 
+#[cfg(all(test, any(feature = "didcomm", feature = "tsp")))]
+mod access_withdrawn_tests;
 mod acl;
 mod app_state;
 #[cfg(feature = "tee")]
