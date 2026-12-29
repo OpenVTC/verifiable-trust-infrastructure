@@ -2656,6 +2656,16 @@ because you may update or delete identifiers in the room's trust context, which
 retiring does not need. Nothing the room issued keeps working, at any host you
 name, and the room can never issue, sign or be updated again.
 
+Your VTA knows a data room by the document its DID was made with, the one the `room`
+template renders. Retiring any other DID is a change to that DID, and asks for what
+such a change does: `key-mint`, as an administrator of the DID's trust context
+(`permissionDenied`, and the answer says so). A room made without the template, or
+from another DID you already had, is one of those. So is a room whose DID a trust
+context acts as. Your VTA's own DID asks for an administrator of the whole VTA whose
+entry is not narrowed. A retirement that stopped part way asks again when you repeat
+it, and your VTA carries it on by itself only if whoever asked for it held this. Such
+a retirement recorded by an earlier version waits for a repeat by somebody who does.
+
 ```bash
 pnm rooms retire <room-did> --signing-key <room's key> \
     --host <host-did> [--host <mirror-did>]... [--reason "the deal closed"]

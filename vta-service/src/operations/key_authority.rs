@@ -146,6 +146,12 @@ async fn own_here(here: &standing::Here) -> Result<Vec<String>, AppError> {
     recorded(here.state(), here.vta_did()).await
 }
 
+/// Whether `did` is one of this VTA's own, whoever asks.
+pub(crate) async fn is_of_this_vta(state: &AppState, did: &str) -> Result<bool, AppError> {
+    let vta_did = state.config.read().await.vta_did.clone();
+    Ok(names(&recorded(state, vta_did.as_deref()).await?, did))
+}
+
 async fn recorded(state: &AppState, vta_did: Option<&str>) -> Result<Vec<String>, AppError> {
     #[cfg(feature = "webvh")]
     let webvh_ks = Some(&state.webvh_ks);

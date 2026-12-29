@@ -55,6 +55,7 @@ use rand::RngExt as _;
 use tokio::time::Instant;
 
 use crate::auth::AuthClaims;
+use crate::operations::room_retirement_rights;
 use crate::operations::room_revocation::{self, OutstandingDelivery};
 use crate::server::AppState;
 
@@ -240,9 +241,10 @@ pub(crate) enum Resumed {
     Pending { why: String },
     /// The retirement's own signature cannot be made — the room's key unreadable, or no
     /// longer matching the room's document — or no request can be signed as the persona the
-    /// record names. Retried on the backoff, reported with `security_alert`: the room's keys
-    /// refuse every other use meanwhile, and the hosts may still honour its credentials.
-    /// Never dropped.
+    /// record names; or the DID asks for more than the retirement's request was found to hold
+    /// (`operations::room_retirement_rights`). Retried on the backoff, reported with
+    /// `security_alert`: the room's keys refuse every other use meanwhile, and the hosts may
+    /// still honour its credentials. Never dropped.
     Unsignable { why: String },
     /// A record kept before retirements kept their hosts: only a repeat, which names them,
     /// carries it on. Parked.
@@ -356,6 +358,12 @@ pub(crate) async fn resume_retirement(state: &AppState, room_id: &str) -> Resume
     }
     if rec.hosts.is_empty() {
         return Resumed::NoHosts;
+    }
+    // No caller is here to ask, so the record has to say that one was.
+    match room_retirement_rights::uncovered(state, &rec).await {
+        Ok(None) => {}
+        Ok(Some(why)) => return Resumed::Unsignable { why },
+        Err(e) => return pending(e.to_string()),
     }
     let Some(resolver) = state.did_resolver.clone() else {
         return pending("this agent has no DID resolver configured".into());
@@ -493,7 +501,16 @@ pub(crate) async fn republish_due(
         {
             continue;
         }
-        match super::room_owner_retire::publish(state, &resolver, &r.room_id).await {
+        let covered = match room_retirement_rights::uncovered(state, r).await {
+            Ok(None) => Ok(()),
+            Ok(Some(why)) => Err(vti_common::error::AppError::Forbidden(why)),
+            Err(e) => Err(e),
+        };
+        let published = match covered {
+            Ok(()) => super::room_owner_retire::publish(state, &resolver, &r.room_id).await,
+            Err(e) => Err(e),
+        };
+        match published {
             Ok(()) => {
                 crate::operations::room_retirement::mark_published(
                     &state.room_groups_ks,

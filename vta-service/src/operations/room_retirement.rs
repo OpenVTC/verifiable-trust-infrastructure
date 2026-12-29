@@ -50,6 +50,7 @@ use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
 
 use crate::operations::persona::PersonaStores;
+use crate::operations::room_retirement_rights::Asked;
 
 /// Prefix of a room's retirement record in `room_groups`: `room-retired/<roomId>`.
 const PREFIX: &str = "room-retired/";
@@ -118,6 +119,11 @@ pub struct Retirement {
     /// rely on, and is delivered to when the retirement is next carried on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) handed_off: Vec<String>,
+    /// What the DID asked for besides being the room's owner, when a request that held it had
+    /// it retired (`room_retirement_rights`). A record kept before this was recorded says
+    /// nothing more was asked.
+    #[serde(default, skip_serializing_if = "Asked::is_owner")]
+    pub(crate) asked: Asked,
 }
 
 /// The most hosts a retirement keeps (8 a request, repeats adding more).

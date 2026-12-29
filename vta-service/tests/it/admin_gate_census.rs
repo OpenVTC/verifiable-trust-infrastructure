@@ -278,6 +278,12 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
         "makes a new DID and gives its keys out: `key-export`; its administrator is written as `acl::validate_entry_write` allows",
     ),
     (
+        "operations/room_retirement_rights.rs",
+        1,
+        1,
+        "the retirement of a DID that is not only a data room",
+    ),
+    (
         "routes/passkey_vms.rs",
         1,
         0,

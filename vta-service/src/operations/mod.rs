@@ -157,6 +157,7 @@ pub mod room_oracle;
 /// `curate` or `admin` signs, and every check a reader applies before showing one.
 pub mod room_profile;
 pub(crate) mod room_retirement;
+pub(crate) mod room_retirement_rights;
 pub mod room_revocation;
 pub mod seeds;
 /// Sending a document as one of the principal's identifiers (VTI-TRN-023, 024).
