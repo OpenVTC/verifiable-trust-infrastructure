@@ -244,6 +244,50 @@ async fn an_unauthorized_flood_behind_one_address_does_not_stop_a_member_there()
     }
 }
 
+/// Asking to host a room shows nothing but a signature. A signer this community
+/// refuses one stays a stranger, and the refusal counts as a failure.
+#[tokio::test]
+async fn a_refused_room_creation_does_not_make_a_signer_known() {
+    let vtc = TestVtc::builder()
+        .with_room_rate_limits(RoomRateLimitsConfig {
+            address_burst: Some(100),
+            address_interval_ms: Some(3_600_000),
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let f = hosted(&vtc).await;
+    assert_eq!(info(&vtc, &f, &f.owner, NAT).await.status, StatusCode::OK);
+    let mut answered = 0;
+    for n in 0..40 {
+        let stranger = Party::new();
+        let create = signed(
+            &stranger,
+            "https://trusttasks.org/spec/rooms/create/0.2",
+            json!({
+                "roomId": format!("did:web:nowhere.example:r{n}"),
+                "ownerDid": stranger.did,
+                "visibility": "attributed",
+            }),
+        )
+        .await;
+        let r = post_from(&vtc, NAT, &create).await;
+        assert_ne!(r.status, StatusCode::OK, "{}", r.body);
+        answered += u32::from(r.limiter.is_none());
+        let failing = signed(
+            &stranger,
+            INFO,
+            json!({ "roomId": f.room.room_id, "presentation": f.as_owner() }),
+        )
+        .await;
+        let r = post_from(&vtc, NAT, &failing).await;
+        answered += u32::from(r.limiter.is_none());
+    }
+    assert_eq!(answered, 4, "100 at 26 each");
+    let r = info(&vtc, &f, &f.owner, NAT).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
 /// Room members hold no entry at the community, so their first document is
 /// charged to the budget all such signers share. After it each has a share of
 /// its own: the busiest does not refuse the others, nor do strangers. A refusal

@@ -55,8 +55,8 @@
 //!
 //! | the document | charged, and when |
 //! |---|---|
-//! | any `rooms/*` document | the address's room ceiling ([`ROOM_ADDRESS_LIMITER`]), **before** anything is verified |
-//! | one whose signer no room has lately authorized from that address | first, the address's budget for strangers (same size, same name) |
+//! | one whose signer a room has lately authorized from that address | that signer's budget there, and the address's room ceiling ([`ROOM_ADDRESS_LIMITER`]), **before** anything is verified |
+//! | any other `rooms/*` document | the address's budget for strangers (same size, same name) instead, **before** anything is verified |
 //! | one the room has authorized | its (room, presenter) budget ([`ROOM_PRESENTER_LIMITER`]), or for a file chunk the transfer budget ([`ROOM_TRANSFER_LIMITER`]), **after** the authorization and before the work |
 //! | one that never verifies, or that its room never authorizes | the budget for strangers again, [`ROOM_FAILURE_COST`] times |
 //!
@@ -67,8 +67,8 @@
 //! nobody can drain a member's budget by naming them. Its key is a hash under
 //! a per-process secret, so this map holds no list of who is in which room.
 //!
-//! The address ceiling bounds the verification work one address can cause: it
-//! is charged before the proof and the chain are checked. A document that fails
+//! Those two bound the verification work one address can cause: they are charged
+//! before the proof and the chain are checked, and neither spends the other. A document that fails
 //! either pays [`ROOM_FAILURE_COST`] more, so an address sending documents
 //! nothing authorizes is held to a few a second once its burst is spent.
 //!
@@ -420,10 +420,12 @@ impl RoomLimiters {
         let signer_key = signer.map(|did| self.signer_key(&address, did));
         let known =
             signer_key.filter(|key| self.known.has(key) && self.signers.check(*key).is_ok());
-        if known.is_none() {
+        // One or the other: what strangers send never spends the members' ceiling.
+        if known.is_some() {
+            self.charge_address(&address)?;
+        } else {
             Self::charge_source(&self.strangers, &address)?;
         }
-        self.charge_address(&address)?;
         Ok(RoomAdmission {
             limiters: self.clone(),
             address,
@@ -533,10 +535,6 @@ pub(crate) fn admit_room(room_id: &str, presenter: &str, traffic: RoomTraffic) -
     ROOM_ADMISSION
         .try_with(|room| {
             room.authorized.store(true, Ordering::SeqCst);
-            // The spine has verified the proof as the signer the document names.
-            if let Some(key) = room.signer_key {
-                room.limiters.known.note(key);
-            }
             match room.limiters.charge_member(room_id, presenter, traffic) {
                 Ok(()) => true,
                 Err(limited) => {
@@ -548,6 +546,14 @@ pub(crate) fn admit_room(room_id: &str, presenter: &str, traffic: RoomTraffic) -
             }
         })
         .unwrap_or(true)
+}
+
+/// This community refused to host the room the document in scope would create. The
+/// creation was charged as authorized, since no chain can authorize it, but all
+/// that was shown is a signature: it counts as failed, and its signer stays a
+/// stranger.
+pub(crate) fn room_creation_refused() {
+    let _ = ROOM_ADMISSION.try_with(|room| room.authorized.store(false, Ordering::SeqCst));
 }
 
 /// Whether the room document in scope is signed by `signer`, whose proof has
@@ -576,6 +582,12 @@ impl RoomAdmission {
     fn finish(&self) -> Result<(), RateLimited> {
         if let Some(limited) = self.refusal.lock().ok().and_then(|mut slot| slot.take()) {
             return Err(limited);
+        }
+        // The spine has verified the proof as the signer the document names.
+        if let Some(key) = self.signer_key
+            && self.authorized.load(Ordering::SeqCst)
+        {
+            self.limiters.known.note(key);
         }
         if !self.authorized.load(Ordering::SeqCst) && !self.turned_away.load(Ordering::SeqCst) {
             match self.signer_key {
