@@ -270,7 +270,7 @@ async fn persist_didcomm_enabled(
     setup_acl: bool,
 ) -> Result<(), EnableDidcommError> {
     let (contents, path) = {
-        let mut cfg = config.write().await;
+        let mut cfg = crate::operations::approvers::write_config(config).await;
         cfg.services.didcomm = true;
         cfg.messaging = Some(MessagingConfig {
             mediator_url: mediator_endpoint.to_string(),

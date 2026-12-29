@@ -97,6 +97,11 @@ pub async fn open_test_store() -> TestStore {
     let store =
         vti_common::store::test_fixture::open_with_keyspaces(&data_dir, crate::keyspaces::ALL)
             .expect("open store");
+    leave_test_config(
+        &store.keyspace(crate::keyspaces::KEYS).expect("keys ks"),
+        None,
+    )
+    .await;
     TestStore {
         contexts_ks: store
             .keyspace(crate::keyspaces::CONTEXTS)
@@ -132,6 +137,22 @@ pub async fn open_test_store() -> TestStore {
         _store: store,
         data_dir,
     }
+}
+
+/// Leave what the checks need of `config` with the store `handle` is of, as a
+/// start does: for a test that changes who approves, or the VTA's DID, in the
+/// config of a state it already has.
+pub async fn leave_known_config(handle: &KeyspaceHandle, config: &tokio::sync::RwLock<AppConfig>) {
+    let config = config.read().await;
+    crate::operations::approvers::leave_with(handle, &config);
+}
+
+/// Leave a config that names no approver with the store `handle` is of, as a
+/// running service leaves its own.
+pub(crate) async fn leave_test_config(handle: &KeyspaceHandle, vta_did: Option<&str>) {
+    let mut config = test_app_config(PathBuf::new());
+    config.vta_did = vta_did.map(str::to_string);
+    crate::operations::approvers::leave_with(handle, &config);
 }
 
 /// A minimal `AppConfig` suitable for in-memory tests. All external
@@ -876,6 +897,7 @@ impl TestAppContext {
     pub async fn adopt_vta_did(&self, did: &str) {
         use affinidi_secrets_resolver::SecretsResolver as _;
         self.config.write().await.vta_did = Some(did.to_string());
+        leave_known_config(&self.keys_ks, &self.config).await;
         let vm_id = format!("{did}#key-0");
         let key = crate::operations::keys::key_secret_for_test_support(
             &self.keys_ks,
@@ -943,6 +965,50 @@ impl TestAppContext {
         )
     }
 
+    /// Write the ACL row a hand-minted token for `did` stands for, when there is
+    /// none (a row the test seeded itself is left as it is).
+    ///
+    /// Every bearer request is authorized from the subject's stored entry, never
+    /// from the token's `role` / `contexts` claims (VTI-ACL-001, VTI-ACL-004), so
+    /// a token whose subject has no entry authenticates nothing. A test that
+    /// encodes its own claims calls this with the same role and contexts.
+    pub async fn ensure_acl_entry(&self, did: &str, role: &str, contexts: Vec<String>) {
+        if let Ok(parsed) = crate::acl::Role::parse(role)
+            && crate::acl::get_acl_entry(&self.acl_ks, did)
+                .await
+                .expect("read ACL")
+                .is_none()
+        {
+            seed_acl_entry(&self.acl_ks, did, parsed, contexts).await;
+        }
+    }
+
+    /// Give `did`'s entry exactly `role` and `contexts`, creating it if absent
+    /// and keeping every other member of an existing one.
+    ///
+    /// For a test that encodes its own claims to stand for "a caller with this
+    /// role in these contexts": the request is decided by the entry, so the
+    /// entry has to say what the token says. Several tokens for one DID with
+    /// different authority are successive states of its one entry — call this
+    /// before using each.
+    pub async fn set_acl_authority(&self, did: &str, role: &str, contexts: Vec<String>) {
+        let role = crate::acl::Role::parse(role).expect("a role the ACL knows");
+        let entry = match crate::acl::get_acl_entry(&self.acl_ks, did)
+            .await
+            .expect("read ACL")
+        {
+            Some(mut e) => {
+                e.role = role;
+                e.allowed_contexts = contexts;
+                e
+            }
+            None => crate::acl::AclEntry::new(did, role, "test-support").with_contexts(contexts),
+        };
+        crate::acl::store_acl_entry(&self.acl_ks, &entry)
+            .await
+            .expect("store acl entry");
+    }
+
     /// Mint an access token for `did` with `role` + `contexts`, bypassing the
     /// live challenge-response handshake. The SDK's `challenge_response` packs a
     /// DIDComm envelope the server unpacks via ATM; a REST-only `MockVta` has
@@ -956,14 +1022,7 @@ impl TestAppContext {
     /// itself is left as it is.
     pub async fn mint_token(&self, did: &str, role: &str, contexts: Vec<String>) -> String {
         use vti_common::auth::session::{Session, SessionState, store_session};
-        if let Ok(parsed) = crate::acl::Role::parse(role)
-            && crate::acl::get_acl_entry(&self.acl_ks, did)
-                .await
-                .expect("read ACL")
-                .is_none()
-        {
-            seed_acl_entry(&self.acl_ks, did, parsed, contexts.clone()).await;
-        }
+        self.ensure_acl_entry(did, role, contexts.clone()).await;
         let session_id = format!("sess-{}", uuid::Uuid::new_v4());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -982,21 +1041,24 @@ impl TestAppContext {
             amr: Vec::new(),
             acr: String::new(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         };
         store_session(&self.sessions_ks, &session)
             .await
             .expect("store session");
-        let claims = self.jwt_keys.new_claims(
-            did.to_string(),
-            session_id,
-            role.to_string(),
-            contexts,
-            900,
-            false,
-        );
+        let claims = self
+            .jwt_keys
+            .new_claims(
+                did.to_string(),
+                session_id,
+                role.to_string(),
+                contexts,
+                900,
+                false,
+            )
+            .with_jti("test-jti");
         self.jwt_keys.encode(&claims).expect("encode jwt")
     }
 }
@@ -1225,6 +1287,76 @@ pub async fn build_provisionable_test_app() -> (axum::Router, TestAppContext) {
 #[derive(Clone)]
 struct PreseededDidResolver {
     docs: Arc<std::collections::HashMap<String, affinidi_tdk::did_common::Document>>,
+    hold: Option<Arc<ResolutionHold>>,
+}
+
+/// Holds the first resolution of one pre-seeded DID that misses the cache
+/// ([`build_test_app_holding`]). It blocks the resolving
+/// thread, so a test that uses it needs a multi-thread runtime.
+#[derive(Debug)]
+pub struct ResolutionHold {
+    did: String,
+    stage: std::sync::Mutex<HoldStage>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HoldStage {
+    Waiting,
+    Reached,
+    Released,
+}
+
+impl ResolutionHold {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    pub fn new(did: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            did: did.into(),
+            stage: std::sync::Mutex::new(HoldStage::Waiting),
+            changed: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Returns once the DID is being resolved.
+    pub async fn reached(self: &Arc<Self>) {
+        let hold = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let stage = hold.stage.lock().expect("hold lock");
+            let (stage, _) = hold
+                .changed
+                .wait_timeout_while(stage, Self::LIMIT, |s| *s == HoldStage::Waiting)
+                .expect("hold lock");
+            assert_ne!(*stage, HoldStage::Waiting, "{} was not resolved", hold.did);
+        })
+        .await
+        .expect("the resolution is reached");
+    }
+
+    /// Let the resolution go on, and every later one pass.
+    pub fn release(&self) {
+        *self.stage.lock().expect("hold lock") = HoldStage::Released;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self, did: &str) {
+        if did != self.did {
+            return;
+        }
+        let mut stage = self.stage.lock().expect("hold lock");
+        if *stage != HoldStage::Waiting {
+            return;
+        }
+        *stage = HoldStage::Reached;
+        self.changed.notify_all();
+        tokio::task::block_in_place(|| {
+            drop(
+                self.changed
+                    .wait_timeout_while(stage, Self::LIMIT, |s| *s != HoldStage::Released)
+                    .expect("hold lock"),
+            );
+        });
+    }
 }
 
 impl affinidi_did_resolver_cache_sdk::Resolver for PreseededDidResolver {
@@ -1236,6 +1368,9 @@ impl affinidi_did_resolver_cache_sdk::Resolver for PreseededDidResolver {
         &self,
         did: &affinidi_tdk::did_common::DID,
     ) -> affinidi_did_resolver_cache_sdk::Resolution {
+        if let Some(hold) = &self.hold {
+            hold.pass(&did.to_string());
+        }
         self.docs.get(&did.to_string()).cloned().map(Ok)
     }
 }
@@ -1253,6 +1388,22 @@ impl Drop for RemoveDirOnDrop {
 
 /// Backing builder for [`build_test_app`] / [`build_provisionable_test_app`].
 pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestAppContext) {
+    Box::pin(build_test_app_inner(opts, None)).await
+}
+
+/// [`build_test_app_with`], where the resolution of one pre-seeded DID waits for
+/// the test.
+pub async fn build_test_app_holding(
+    opts: TestAppOptions,
+    hold: Arc<ResolutionHold>,
+) -> (axum::Router, TestAppContext) {
+    Box::pin(build_test_app_inner(opts, Some(hold))).await
+}
+
+async fn build_test_app_inner(
+    opts: TestAppOptions,
+    hold: Option<Arc<ResolutionHold>>,
+) -> (axum::Router, TestAppContext) {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
     use tokio::sync::watch;
@@ -1445,6 +1596,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
                             method,
                             Box::new(PreseededDidResolver {
                                 docs: preseeded_docs.clone(),
+                                hold: hold.clone(),
                             }),
                         )
                         .expect("prepend the preseeded-doc resolver for a fresh test method");
@@ -1626,6 +1778,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
         #[cfg(feature = "rest")]
         metrics_handle: None,
     };
+    leave_known_config(&state.policy_ks, &state.config).await;
     // As `server::build_app_state` does: the bridge signs what this VTA sends a
     // peer (a DID hosting service, among others) with its own key.
     #[cfg(any(feature = "didcomm", feature = "tsp"))]
@@ -2268,4 +2421,26 @@ pub async fn seed_room_membership(
         .await
         .expect("put the room credential in the vault");
     }
+}
+
+/// Give the running service's resolver the documents a start gives it
+/// ([`crate::server::preload_self_did_document`]).
+#[cfg(feature = "webvh")]
+pub async fn preload_as_at_start(state: &crate::server::AppState) {
+    let vta_did = state
+        .config
+        .read()
+        .await
+        .vta_did
+        .clone()
+        .expect("a VTA DID");
+    let mut resolver = state.did_resolver.clone().expect("a resolver");
+    crate::server::preload_self_did_document(
+        &mut resolver,
+        &vta_did,
+        Some(&state.webvh_ks),
+        Some(&state.webs_ks),
+        Some((&state.keys_ks, &state.contexts_ks)),
+    )
+    .await;
 }

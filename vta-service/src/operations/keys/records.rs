@@ -87,7 +87,9 @@ pub(super) async fn create_internal_key(
         created_at: now,
         updated_at: now,
     };
-    keys_ks.insert(keys::store_key(&key_id), &record).await?;
+    // The secret above is stored under the id only where none was, so a record
+    // that is there by now is not this key's.
+    keys::record_write::insert_new_key_record(keys_ks, &record).await?;
 
     audit::record_best_effort(
         audit,
@@ -438,8 +440,7 @@ pub async fn import_key(
     {
         private_bytes.zeroize();
         return Err(AppError::Conflict(format!(
-            "key {key_id} already exists — choose a different label, \
-             or rename the existing key first"
+            "key {key_id} already exists — choose a different label"
         )));
     }
 
@@ -453,7 +454,7 @@ pub async fn import_key(
         let seed = load_seed_bytes(keys_ks, &**seed_store, Some(active_id))
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
-        imported::store_secret(
+        vta_keys::stored_secret::store_imported(
             imported_ks,
             keys_ks,
             &seed,
@@ -694,6 +695,16 @@ pub(super) fn open_list_cursor(cursor: &str, filters: &str) -> Option<String> {
     String::from_utf8(raw).ok().filter(|s| !s.is_empty())
 }
 
+/// Whether a record stored as `key_id` is a key of a DID document the VTA
+/// holds: it is named by that document's DID URL. A `did:key`'s own is not, the
+/// key being all there is to that DID.
+fn names_a_did_documents_key(key_id: &str) -> bool {
+    key_id.starts_with("did:") && key_id.contains('#') && !key_id.starts_with("did:key:")
+}
+
+/// Rename a key. A DID document's key is never renamed: the VTA finds the keys
+/// of a DID, and the access-control entry they answer for, by the DID URL they
+/// are stored under.
 pub async fn rename_key(
     keys_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
@@ -702,16 +713,85 @@ pub async fn rename_key(
     new_key_id: &str,
     channel: &str,
 ) -> Result<RenameKeyResultBody, AppError> {
+    rename_key_in(None, keys_ks, audit, auth, key_id, new_key_id, channel).await
+}
+
+/// [`rename_key`] where the stored secrets of imported and internal keys can be
+/// read (`secrets`). Such a key is renamed only back to the name its secret is
+/// stored under, which an earlier version let it lose; without `secrets`, never.
+///
+/// Every rename is audited with both names, a refused one too.
+pub async fn rename_key_in(
+    secrets: Option<KeySecrets<'_>>,
+    keys_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    new_key_id: &str,
+    channel: &str,
+) -> Result<RenameKeyResultBody, AppError> {
+    let mut read = None;
+    let outcome = rename(
+        secrets, keys_ks, auth, key_id, new_key_id, channel, &mut read,
+    )
+    .await;
+    let (was, context) = match &read {
+        Some((id, context)) => (id.as_str(), context.as_deref()),
+        None => (key_id, None),
+    };
+    let from_to = format!(
+        "from={} to={}",
+        was.escape_debug(),
+        new_key_id.escape_debug()
+    );
+    let (resource, result, detail) = match &outcome {
+        Ok((stored_id, _)) => (stored_id.as_str(), "success", from_to),
+        Err(e) => (was, "denied", format!("{from_to}: {e}")),
+    };
+    audit!(
+        "key.rename",
+        actor = &auth.did,
+        resource = resource,
+        outcome = result
+    );
+    audit::record_with_detail_best_effort(
+        audit,
+        "key.rename",
+        &auth.did,
+        Some(resource),
+        result,
+        Some(channel),
+        context,
+        Some(&detail),
+    )
+    .await;
+    outcome.map(|(_, body)| body)
+}
+
+/// The rename itself: the id the key is stored under now, and the reply.
+/// `read` gets the stored id and context of the key, for the audit row.
+#[allow(clippy::too_many_arguments)]
+async fn rename(
+    secrets: Option<KeySecrets<'_>>,
+    keys_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    key_id: &str,
+    new_key_id: &str,
+    channel: &str,
+    read: &mut Option<(String, Option<String>)>,
+) -> Result<(String, RenameKeyResultBody), AppError> {
     // Same identifier class as create_key's key_id: rename must not be
     // a back door into VM-shaped or namespace-colliding names.
-    vti_common::identifier::validate_identifier("new_key_id", new_key_id)?;
+    let named = vti_common::identifier::validate_identifier("new_key_id", new_key_id);
 
     let old_store_key = keys::store_key(key_id);
 
-    let mut record: KeyRecord = keys_ks
-        .get(old_store_key.clone())
+    let as_read = keys_ks
+        .get_raw(old_store_key.clone())
         .await?
         .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
+    let mut record: KeyRecord = serde_json::from_slice(&as_read)?;
+    *read = Some((record.key_id.clone(), record.context_id.clone()));
 
     if let Some(ref ctx) = record.context_id {
         auth.require_context(ctx)?;
@@ -721,40 +801,83 @@ pub async fn rename_key(
         ));
     }
 
+    // After the scope check, so the answer tells a caller nothing of a key it
+    // cannot reach.
+    if names_a_did_documents_key(key_id) {
+        let reason = format!(
+            "key {key_id} is a key of a DID document and keeps the DID URL it is published under: \
+             the DID finds its own keys by those ids, so it is never renamed. To replace the key \
+             itself, rotate the DID's keys"
+        );
+        tracing::warn!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            key_id,
+            channel,
+            "key rename refused: the key belongs to a DID document",
+        );
+        return Err(AppError::Validation(reason));
+    }
+
+    // The secret of an imported or internal key is stored under the key's name,
+    // so the key keeps it. Only one that an earlier version renamed goes back to
+    // it. A security limit.
+    let home = match (has_stored_secret(&record), secrets) {
+        (true, Some(secrets)) => secrets.stored_as(keys_ks, &record).await?,
+        _ => None,
+    };
+    if home.as_deref() != Some(new_key_id) {
+        named?;
+        if has_stored_secret(&record) {
+            return Err(AppError::Validation(format!(
+                "key {key_id} is an imported or internal key and keeps its name, under which its \
+             secret is stored{}",
+                match &home {
+                    Some(home) if *home != key_id => {
+                        format!("; it can only be renamed back to {home}, where its secret is")
+                    }
+                    _ => String::new(),
+                }
+            )));
+        }
+    }
+
     let new_store_key = keys::store_key(new_key_id);
     record.key_id = new_key_id.to_string();
     record.updated_at = Utc::now();
 
-    if !keys_ks.swap(old_store_key, new_store_key, &record).await? {
+    let taken = || AppError::Conflict(format!("key {new_key_id} already exists"));
+    if keys_ks.get_raw(new_store_key.clone()).await?.is_some() {
+        return Err(taken());
+    }
+    // Over the record as read: a revocation or an export restriction that
+    // lands meanwhile is not undone by the copy under the new name.
+    let mut batch = vti_common::store::Batch::new();
+    batch.require_unchanged(old_store_key.clone(), as_read.to_vec());
+    batch.require_absent(new_store_key.clone());
+    batch.insert(new_store_key.clone(), &record)?;
+    batch.remove(old_store_key);
+    if !keys_ks.apply_batch(batch).await?.is_applied() {
+        if keys_ks.get_raw(new_store_key).await?.is_some() {
+            return Err(taken());
+        }
         return Err(AppError::Conflict(format!(
-            "key {new_key_id} already exists"
+            "key {key_id} changed while it was being renamed; try again"
         )));
     }
 
     info!(channel, old_id = %key_id, new_id = %new_key_id, "key renamed");
-    audit!(
-        "key.rename",
-        actor = &auth.did,
-        resource = new_key_id,
-        outcome = "success"
-    );
-    audit::record_best_effort(
-        audit,
-        "key.rename",
-        &auth.did,
-        Some(new_key_id),
-        "success",
-        Some(channel),
-        record.context_id.as_deref(),
-    )
-    .await;
 
-    Ok(RenameKeyResultBody {
+    let body = RenameKeyResultBody {
         key_id: new_key_id.to_string(),
         updated_at: record.updated_at,
-    })
+    };
+    Ok((new_key_id.to_string(), body))
 }
 
+/// Revoke a key without its stored secret at hand: an imported or internal
+/// key's stays stored, which is audited. Use [`revoke_key_in`] to destroy it.
 pub async fn revoke_key(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
@@ -764,10 +887,121 @@ pub async fn revoke_key(
     reason: Option<&str>,
     channel: &str,
 ) -> Result<RevokeKeyResultBody, AppError> {
+    revoke(
+        keys_ks,
+        SecretsOf::Named(imported_ks),
+        audit,
+        auth,
+        key_id,
+        reason,
+        channel,
+    )
+    .await
+    .map(|(body, _)| body)
+}
+
+/// [`revoke_key`] where the stored secrets of imported and internal keys can be
+/// read: the key's own is destroyed, whatever name it is under, and what became
+/// of it is answered and audited (`key.secret_destroy`).
+#[allow(clippy::too_many_arguments)]
+pub async fn revoke_key_in(
+    keys_ks: &KeyspaceHandle,
+    secrets: KeySecrets<'_>,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    reason: Option<&str>,
+    channel: &str,
+) -> Result<(RevokeKeyResultBody, SecretFate), AppError> {
+    revoke(
+        keys_ks,
+        SecretsOf::Any(secrets),
+        audit,
+        auth,
+        key_id,
+        reason,
+        channel,
+    )
+    .await
+}
+
+/// How a revocation finds the key's stored secret.
+#[derive(Clone, Copy)]
+enum SecretsOf<'a> {
+    /// Without the seed: not at all. Whether the one under the key's own name
+    /// is this key's cannot be told, so it stays, and that is audited.
+    Named(&'a KeyspaceHandle),
+    /// By the key itself.
+    Any(KeySecrets<'a>),
+}
+
+impl SecretsOf<'_> {
+    async fn destroy(&self, keys_ks: &KeyspaceHandle, record: &KeyRecord) -> SecretFate {
+        match self {
+            Self::Any(secrets) => secrets.destroy(keys_ks, record).await,
+            Self::Named(imported_ks) if record.origin == KeyOrigin::Imported => {
+                match imported_ks
+                    .get_raw(format!("secret:{}", record.key_id))
+                    .await
+                {
+                    Ok(None) => SecretFate::NotFound,
+                    Ok(Some(_)) => SecretFate::Failed(no_seed().to_string()),
+                    Err(e) => SecretFate::Failed(e.to_string()),
+                }
+            }
+            Self::Named(_) => SecretFate::NoneStored,
+        }
+    }
+}
+
+/// Audit what became of the secret of a key that is revoked or deleted, and
+/// alert where it is not known to be destroyed.
+pub(crate) async fn audit_secret_fate(
+    audit: &vta_audit::SharedAuditSink,
+    actor: &str,
+    record: &KeyRecord,
+    fate: &SecretFate,
+    channel: &str,
+) {
+    if *fate == SecretFate::NoneStored {
+        return;
+    }
+    let why = fate.not_destroyed();
+    if let Some(why) = &why {
+        tracing::error!(
+            security_alert = true,
+            key_id = %record.key_id,
+            why,
+            "the secret of a key that has ended is not known to be destroyed"
+        );
+    }
+    audit::record_with_detail_best_effort(
+        audit,
+        "key.secret_destroy",
+        actor,
+        Some(&record.key_id),
+        if why.is_none() { "success" } else { "failure" },
+        Some(channel),
+        record.context_id.as_deref(),
+        why.as_deref(),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn revoke(
+    keys_ks: &KeyspaceHandle,
+    secrets: SecretsOf<'_>,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    reason: Option<&str>,
+    channel: &str,
+) -> Result<(RevokeKeyResultBody, SecretFate), AppError> {
     let store_key = keys::store_key(key_id);
 
     let mut record: KeyRecord = keys_ks
-        .get(store_key.clone())
+        .get(store_key)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
 
@@ -780,20 +1014,38 @@ pub async fn revoke_key(
     }
 
     if record.status == KeyStatus::Revoked {
+        // A revocation cut short before it destroyed the secret is finished.
+        let fate = secrets.destroy(keys_ks, &record).await;
+        if !matches!(fate, SecretFate::NotFound) {
+            audit_secret_fate(audit, &auth.did, &record, &fate, channel).await;
+        }
+        let more = match &fate {
+            SecretFate::Destroyed => {
+                "; its secret was still stored, and is destroyed now".to_string()
+            }
+            SecretFate::Failed(_) => format!("; {}", fate.not_destroyed().unwrap_or_default()),
+            _ => String::new(),
+        };
         return Err(AppError::Conflict(format!(
-            "key {key_id} is already revoked"
+            "key {key_id} is already revoked{more}"
         )));
     }
 
-    // Secure deletion for imported keys: destroy the encrypted secret
-    if record.origin == KeyOrigin::Imported {
-        imported::delete_secret(imported_ks, key_id).await?;
-    }
+    record = keys::record_write::amend_key_record(
+        keys_ks,
+        key_id,
+        keys::record_write::Expected::of(&record),
+        |r| {
+            r.status = KeyStatus::Revoked;
+            r.updated_at = Utc::now();
+        },
+    )
+    .await?;
 
-    record.status = KeyStatus::Revoked;
-    record.updated_at = Utc::now();
-
-    keys_ks.insert(store_key, &record).await?;
+    // Destroy the stored secret, once no record gives it as active. A failure
+    // is answered and audited: the key is revoked all the same.
+    let fate = secrets.destroy(keys_ks, &record).await;
+    audit_secret_fate(audit, &auth.did, &record, &fate, channel).await;
 
     info!(channel, key_id = %key_id, "key revoked");
     audit!(
@@ -816,11 +1068,12 @@ pub async fn revoke_key(
     )
     .await;
 
-    Ok(RevokeKeyResultBody {
+    let body = RevokeKeyResultBody {
         key_id: key_id.to_string(),
         status: record.status,
         updated_at: record.updated_at,
-    })
+    };
+    Ok((body, fate))
 }
 
 /// Find an **active** key of context `context_id` by its multibase public key.
@@ -1043,11 +1296,76 @@ mod tests {
         let seed = load_seed_bytes(&h.keys_ks, &*h.seed_store, Some(active_id))
             .await
             .unwrap();
-        let secret =
-            imported::load_secret(&h.imported_ks, &h.keys_ks, &seed, "shared-name", "ed25519")
-                .await
-                .expect("first import's secret still decryptable");
+        let secret = vta_keys::imported::load_secret(
+            &h.imported_ks,
+            &h.keys_ks,
+            &seed,
+            "shared-name",
+            "ed25519",
+        )
+        .await
+        .expect("first import's secret still decryptable");
         assert_eq!(secret.as_slice(), &[0x11u8; 32]);
+    }
+
+    /// A revocation cut short between the record and the secret is finished by
+    /// the next one, which still says that the key is revoked.
+    #[tokio::test]
+    async fn a_second_revocation_destroys_an_imported_secret_left_behind() {
+        let h = TestHarness::new().await;
+        let auth = h.super_admin_auth();
+        import_key(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.seed_store,
+            &h.audit,
+            &auth,
+            ImportKeyParams {
+                key_type: KeyType::Ed25519,
+                private_key_bytes: vec![0x11u8; 32],
+                label: Some("left-behind".into()),
+                context_id: Some("test-ctx".into()),
+            },
+            "test",
+        )
+        .await
+        .expect("imported");
+        let row = keys::store_key("left-behind");
+        let mut record: KeyRecord = h.keys_ks.get(row.clone()).await.unwrap().unwrap();
+        record.status = KeyStatus::Revoked;
+        h.keys_ks.insert(row, &record).await.unwrap();
+        assert_eq!(h.imported_ks.prefix_iter_raw("").await.unwrap().len(), 1);
+
+        // Without the seed it cannot be told whose it is, and stays.
+        revoke_key(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.audit,
+            &auth,
+            "left-behind",
+            None,
+            "test",
+        )
+        .await
+        .expect_err("already revoked");
+        assert_eq!(h.imported_ks.prefix_iter_raw("").await.unwrap().len(), 1);
+
+        revoke_key_in(
+            &h.keys_ks,
+            KeySecrets {
+                imported_ks: &h.imported_ks,
+                internal_ks: &h.internal_ks,
+                seeds: Some(&*h.seed_store),
+            },
+            &h.audit,
+            &auth,
+            "left-behind",
+            None,
+            "test",
+        )
+        .await
+        .expect_err("already revoked");
+        assert!(h.imported_ks.prefix_iter_raw("").await.unwrap().is_empty());
     }
 
     #[tokio::test]

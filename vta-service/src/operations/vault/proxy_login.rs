@@ -82,6 +82,7 @@ pub(crate) async fn proxy_login(
     target: Option<SiteTarget>,
     nonce: Option<String>,
     ttl_hint: Option<u32>,
+    still_allowed: impl Future<Output = Result<(), AppError>>,
 ) -> Result<ProxyLoginOutput, ProxyLoginError> {
     // Driver dispatch. Each arm produces a `SessionBlob` (+ session_id +
     // expires_at); the shared tail below authcrypts + persists.
@@ -99,6 +100,7 @@ pub(crate) async fn proxy_login(
             let ttl_secs = ttl_hint
                 .map(|t| (t as u64).min(super::PROXY_LOGIN_ID_TOKEN_TTL_SECS))
                 .unwrap_or(super::PROXY_LOGIN_ID_TOKEN_TTL_SECS);
+            let method = super::entry_method(keys_ks, siop_did, signing_key_id).await?;
             let signing_key = super::load_signing_key_by_id(
                 keys_ks,
                 imported_ks,
@@ -112,7 +114,7 @@ pub(crate) async fn proxy_login(
             let iat = chrono::Utc::now().timestamp().max(0) as u64;
             let id_token = super::build_siop_id_token(
                 siop_did,
-                signing_key_id,
+                &method,
                 &audience,
                 nonce.as_deref(),
                 iat,
@@ -180,6 +182,9 @@ pub(crate) async fn proxy_login(
         session_body,
     )
     .await?;
+
+    // Sealing resolved the holder's DID, and its entry may have changed since.
+    still_allowed.await?;
 
     // Same lastUsedAt update as release — server-managed metadata, NOT a
     // version bump.

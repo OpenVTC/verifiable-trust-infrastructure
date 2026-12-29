@@ -61,6 +61,9 @@ pub fn state_from_jsonl_pub(
     state::state_from_jsonl(did_log)
 }
 
+/// [`state::validated_from_jsonl`], for the checks of stored and imported logs.
+pub(in crate::operations::did_webvh) use state::{ValidatedLog, normalized, validated_from_jsonl};
+
 #[cfg(test)]
 mod tests {
     use super::keys::{
@@ -774,10 +777,10 @@ mod pre_rotation_e2e_tests {
             config: cfg,
             did_resolver: resolver,
             didcomm_bridge: bridge,
-            acl_ks: None,
             // Offline: no mediator socket to lend, so the seam cannot choose
             #[cfg(feature = "tsp")]
             tsp: None,
+            acl_ks: None,
         };
         let result = create_did_webvh(
             &deps,
@@ -2994,6 +2997,7 @@ mod pre_rotation_e2e_tests {
             None,
             "test",
             Some(on_commit),
+            super::orchestrator::KeysFrom::Caller,
         );
         tokio::select! {
             _ = update => panic!("the update cannot finish while its commit work is held"),
@@ -3736,9 +3740,10 @@ mod pre_rotation_e2e_tests {
         )
         .await
         .expect("active update key");
-        let key = super::keys::derive_secret_for_handle(&ts.keys_ks, &seed_store, &handle)
-            .await
-            .expect("update secret");
+        let key =
+            super::keys::derive_secret_for_handle(&ts.keys_ks, &seed_store, &base_path, &handle)
+                .await
+                .expect("update secret");
         let config = didwebvh_rs::update::UpdateDIDConfig::<Secret, Secret>::builder_generic()
             .state(state)
             .signing_key(key)

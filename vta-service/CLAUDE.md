@@ -364,8 +364,9 @@ When adding a flow, add it here and a line to the root index.
     best-effort (a racing refresh can slip past it), so `/auth/refresh` also
     refuses any claimed token that is not the one its session *currently*
     issues — answered as `RefreshSuperseded`, same as above. Currency comes
-    from a `refresh-current:{session_id}` record written only by
-    `store_refresh_index` (i.e. login and rotation), **never** from
+    from a `refresh-current:{session_id}` record written only when a token is
+    issued (`start_session` at login, `rotate_session` at refresh, each in one
+    batch with the row), **never** from
     `session.refresh_token`: the row is read-modify-written without atomicity
     (`resolve_did_session` on every DIDComm/TSP message, `touch_last_seen`,
     step-up's `update_session`), which can write an older token back into it.
@@ -391,7 +392,18 @@ When adding a flow, add it here and a line to the root index.
     authenticate/refresh `{tokens,session}`) — those `deny_unknown_fields`, so
     don't add extras like `teeAttestation`.
 - **Claims**: `{ aud, sub, session_id, role, contexts, exp }`. Audience
-  separates VTA from VTC — cross-audience tokens are rejected.
+  separates VTA from VTC — cross-audience tokens are rejected. The token's
+  `role` / `contexts` are what the subject held at sign-in and authorize
+  nothing: sign-in, refresh and every bearer request
+  (`AuthState::current_authority`) read the stored entry through
+  `auth::backend::current_authority` (live, unexpired, device not disabled or
+  wiped). Never build `AuthClaims` from the token's claims.
+  The intrinsic-sender path (`messaging::auth::auth_from_did`, DIDComm and TSP)
+  reads the **same** rule for every message, and so does a watch caller's
+  standing (`room_key_watch::standing_of`) (VTI-ACL-001, VTI-ACL-004). There is
+  no task a disabled device keeps — no answer tells a device its own state — so
+  never add a per-task exception; such a sender falls to the zero-authority
+  paths like any DID the ACL does not know.
 - **Code**: `vta-service/src/routes/auth.rs`, `vti-common/src/auth/`.
 
 ### Context + context-admin bootstrap
@@ -1019,6 +1031,11 @@ When adding a flow, add it here and a line to the root index.
   serves a rung at or below it. A member's VTA keeps the floor in its own
   `room-epoch-floor` row, discards rungs at or below it before answering, applies it in
   every chain walk (`SealedRoom::apply_epoch_floor`), and never takes such a rung back.
+  A floor relayed on `rooms/keys/chain/0.2` is the caller's bare assertion: accept it
+  only from the member's own client (`room_act::require_not_delegate_as`) and apply it only
+  up to `relayed_floor_bound` (one below the held room epoch) — never let a caller's
+  number discard the keys a member reads at; the host's floor comes through catch-up and
+  backfill, unbounded.
   Hosts never prune on their own. **Newest first** (`rooms/records/list/0.7`,
   `rooms/keys/browse/0.5`; #1088): a cursor is bound to its order (`v<N>` / `n<N>`) and
   refused `invalidCursor` under the other; `sinceVersion` stays a lower bound; browse 0.5

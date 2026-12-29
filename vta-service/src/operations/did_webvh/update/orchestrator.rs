@@ -63,6 +63,7 @@ pub async fn plan_did_webvh_update(
         PublishTarget::DidLog,
         &mut Commit::NotCommitted,
         None,
+        KeysFrom::Caller,
     )
     .await?
     {
@@ -97,6 +98,7 @@ pub async fn update_did_webvh(
         PublishTarget::DidLog,
         &mut Commit::NotCommitted,
         None,
+        KeysFrom::Caller,
     )
     .await?
     {
@@ -117,6 +119,15 @@ pub enum Commit {
     NotCommitted,
     /// The new log entry is the DID's local head, whatever failed after it.
     Committed,
+}
+
+/// Who chose the keys an update's document brings in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeysFrom {
+    /// The document is the caller's, and any key new to it is one it chose.
+    Caller,
+    /// This VTA generated them for the update (`rotate-keys`), and holds them.
+    ThisVta,
 }
 
 /// Work that must follow the local log write once that write has started,
@@ -150,7 +161,17 @@ pub async fn update_did_webvh_reporting_commit(
     vta_did: Option<&str>,
     channel: &str,
 ) -> Result<UpdateDidWebvhResult, (UpdateDidWebvhError, Commit)> {
-    update_did_webvh_tracked(deps, auth, scid, opts, vta_did, channel, None).await
+    update_did_webvh_tracked(
+        deps,
+        auth,
+        scid,
+        opts,
+        vta_did,
+        channel,
+        None,
+        KeysFrom::Caller,
+    )
+    .await
 }
 
 /// [`update_did_webvh`], reporting on failure whether the new entry was
@@ -166,6 +187,7 @@ pub(super) async fn update_did_webvh_tracked(
     vta_did: Option<&str>,
     channel: &str,
     on_commit: Option<OnCommit>,
+    keys_from: KeysFrom,
 ) -> Result<UpdateDidWebvhResult, (UpdateDidWebvhError, Commit)> {
     let mut commit = Commit::NotCommitted;
     match run_update(
@@ -179,6 +201,7 @@ pub(super) async fn update_did_webvh_tracked(
         PublishTarget::DidLog,
         &mut commit,
         on_commit,
+        keys_from,
     )
     .await
     {
@@ -456,6 +479,7 @@ pub async fn agent_name_op(
         },
         &mut Commit::NotCommitted,
         None,
+        KeysFrom::Caller,
     )
     .await?
     {
@@ -589,6 +613,7 @@ async fn run_update(
     publish: PublishTarget,
     commit: &mut Commit,
     on_commit: Option<OnCommit>,
+    keys_from: KeysFrom,
 ) -> Result<Outcome, UpdateDidWebvhError> {
     // Re-bind the bundled deps to the historical local names so the (large) body
     // below is unchanged. All fields are `Copy` references — this copies the
@@ -885,11 +910,45 @@ async fn run_update(
     // plan needs the before-picture after that point.
     let prior_version_id = last_state.get_version_id().to_string();
     let prior_document = last_state.log_entry.get_state().clone();
+
+    // 4b-0. A document that brings in a key, a relationship or a controller
+    //     decides who authenticates as the DID. Where the DID is itself an
+    //     access-control subject here, that takes authority over its entry,
+    //     not over its context alone. In a plan as in the update it plans.
+    if keys_from == KeysFrom::Caller
+        && let Some(doc) = &new_doc
+        && !crate::operations::subject_authority::brought_in(&prior_document, doc, &record.did)
+            .is_empty()
+    {
+        crate::operations::subject_authority::require_authority_over_did(
+            deps.subjects(),
+            audit,
+            auth,
+            &record.did,
+            "a new key in a DID document",
+            channel,
+        )
+        .await
+        .map_err(|e| {
+            UpdateDidWebvhError::SubjectAuthority(match e {
+                crate::error::AppError::Forbidden(message) => message,
+                other => other.to_string(),
+            })
+        })?;
+    }
     // Snapshotted for the same reason, and needed for the same invariant the
     // other two serve: the new entry's `versionTime` must be strictly later
     // than this one — `next_version_time` clamps against it directly, making
     // no assumption about how the previous entry itself was stamped.
     let prior_version_time = last_state.log_entry.get_version_time();
+
+    // A document that takes a key, or a use of one, from the DID gives nobody
+    // anything, and asks nothing more. It is recorded once it is made.
+    let ends_keys = keys_from == KeysFrom::Caller
+        && new_doc.as_ref().is_some_and(|doc| {
+            !crate::operations::subject_authority::brought_in(doc, &prior_document, &record.did)
+                .is_empty()
+        });
 
     // 4c. The did:scid alias (`vta/webvh/dids/update/1.1`, VTI-KEY-164/166).
     //
@@ -1168,7 +1227,8 @@ async fn run_update(
         signing_version = %signing_handle.version_id,
         "update_did_webvh: signing key resolved"
     );
-    let signing_secret = derive_secret_for_handle(keys_ks, seed_store, &signing_handle).await?;
+    let signing_secret =
+        derive_secret_for_handle(keys_ks, seed_store, &context.base_path, &signing_handle).await?;
 
     // 9. Build the library config.
     let mut builder = UpdateDIDConfig::<Secret, Secret>::builder_generic()
@@ -1379,6 +1439,28 @@ async fn run_update(
     // call — do not re-add per-caller refreshes at the protocol layer.
     super::super::refresh_resolver_doc_from_log(did_resolver, &record.did, &new_log_jsonl, channel)
         .await;
+
+    {
+        use crate::operations::subject_authority as subjects;
+        if ends_keys {
+            let judged = match deps.subjects() {
+                Some(of) => subjects::refused_entry_of(&of, auth, &record.did).await,
+                None => Err(crate::error::AppError::Internal(
+                    "the subjects are not at hand".into(),
+                )),
+            };
+            let door = "a key taken from a DID document";
+            subjects::note_ended(judged, auth, &record.did, door, channel, audit).await;
+        }
+        subjects::warn_of_keys_kept_elsewhere(
+            keys_ks,
+            &record.did,
+            &record.context_id,
+            Some(&prior_document),
+            new_log_entry.get_state(),
+        )
+        .await;
+    }
 
     if !derived_auth.is_empty() {
         install_derived_webvh_keys(

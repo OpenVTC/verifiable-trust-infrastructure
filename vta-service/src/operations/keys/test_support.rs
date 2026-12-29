@@ -70,6 +70,8 @@ impl TestHarness {
         let acl_ks = store.keyspace(crate::keyspaces::ACL).unwrap();
         let sessions_ks = store.keyspace(crate::keyspaces::SESSIONS).unwrap();
 
+        crate::test_support::leave_test_config(&keys_ks, Some("did:web:vta.example")).await;
+
         // 32-byte seed; will be expanded to 64 bytes by BIP-32 internally
         let seed_store: Arc<dyn SeedStore> =
             Arc::new(MockSeedStore(Mutex::new(Some(vec![0xABu8; 32]))));

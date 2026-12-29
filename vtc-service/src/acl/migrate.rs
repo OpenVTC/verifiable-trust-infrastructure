@@ -151,9 +151,9 @@ pub async fn migrate_on_boot(state: &AppState) -> Result<BootMigration, AppError
                 "the ACL row for {did} predates role-based administration and cannot be \
                  migrated ({why}). Nothing was changed. With the daemon stopped, rewrite the \
                  entry — `vtc acl remove --did {did}`, then `vtc acl add --did {did} --role \
-                 <role> [--admin-role <role>]` — and start it again; or reinstall and restore \
-                 the community from a backup taken before the upgrade (`cnm backup import`), \
-                 which maps the same rows"
+                 <role> [--admin-role <role>]` — and start it again; or restore the \
+                 community from a backup taken before the upgrade (`vtc admin import-backup \
+                 <FILE>`), which maps the same rows"
             ))
         };
         let (entry, how) = migrate_row(&value).map_err(|e| refuse(e.to_string()))?;

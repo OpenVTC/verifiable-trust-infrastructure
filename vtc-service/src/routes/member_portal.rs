@@ -31,9 +31,7 @@ use vti_common::auth::passkey::store::{
     store_auth_state, store_credential_mapping, store_passkey_user, store_pending,
     store_registration_state, take_auth_state, take_registration_state,
 };
-use vti_common::auth::session::{
-    Session, SessionState, delete_session, now_epoch, store_refresh_index, store_session,
-};
+use vti_common::auth::session::{Session, SessionState, delete_session, now_epoch, start_session};
 use vti_specs::auth::refresh::v0_2 as refresh_spec;
 
 use crate::error::AppError;
@@ -310,10 +308,21 @@ pub async fn cookie_refresh(
     if let Some(csrf) = cookies::csrf_value(&headers) {
         set.push(cookies::csrf_cookie(&csrf, refresh_ttl));
     }
+    // The access token's own expiry, as the shared handler minted it. Adding
+    // `expires_in` to a second clock reading reports up to a second late.
+    let expires_at = chrono::DateTime::parse_from_rfc3339(&resp.session.expires_at)
+        .ok()
+        .and_then(|t| u64::try_from(t.timestamp()).ok())
+        .ok_or_else(|| {
+            AppError::Internal(format!(
+                "member refresh: the renewed session's expiresAt {:?} is not a time",
+                resp.session.expires_at
+            ))
+        })?;
     let mut response = Json(MemberSessionResponse {
         session_id: resp.session.id.clone(),
         subject: resp.session.subject.clone(),
-        expires_at: now_epoch().saturating_add(resp.tokens.expires_in),
+        expires_at,
     })
     .into_response();
     cookies::append(response.headers_mut(), set)?;
@@ -702,7 +711,7 @@ pub async fn passkey_login_finish(
         false,
     )
     .await?;
-    store_session(
+    start_session(
         &state.member_sessions_ks,
         &Session {
             session_id: session_id.clone(),
@@ -721,12 +730,7 @@ pub async fn passkey_login_finish(
             session_pubkey_b58btc: None,
             not_after: None,
         },
-    )
-    .await?;
-    store_refresh_index(
-        &state.member_sessions_ks,
         &minted.refresh_token,
-        &session_id,
     )
     .await?;
     info!(did = %user.did, %session_id, "member portal sign-in (passkey)");

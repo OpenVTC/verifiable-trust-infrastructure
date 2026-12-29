@@ -286,6 +286,8 @@ pub struct VsockStore {
     /// cache over one handle sees writes through any other — see
     /// `super::generation`.
     writes: super::generation::Generations,
+    /// What is left with the store (`KeyspaceHandle::leave_shared`).
+    shared: super::shared::Shared,
 }
 
 impl VsockStore {
@@ -315,6 +317,7 @@ impl VsockStore {
             locks: Arc::new(KeyLocks::default()),
             caps: Arc::new(Capabilities::new(caps, REPROBE_AFTER)),
             writes: Default::default(),
+            shared: Default::default(),
         })
     }
 
@@ -326,6 +329,8 @@ impl VsockStore {
             locks: Arc::clone(&self.locks),
             caps: Arc::clone(&self.caps),
             writes: self.writes.for_keyspace(name),
+            all_writes: self.writes.clone(),
+            shared: self.shared.clone(),
             keyspace: name.to_string(),
             #[cfg(feature = "encryption")]
             encryption_key: None,
@@ -358,6 +363,9 @@ pub struct VsockKeyspaceHandle {
     /// keyspace leaves the enclave, and ends it when the response arrives —
     /// or marks its outcome unknown if the request fails or is cancelled.
     writes: Arc<super::generation::KeyspaceWrites>,
+    /// Every keyspace's, for [`Self::sibling`].
+    all_writes: super::generation::Generations,
+    pub(super) shared: super::shared::Shared,
     keyspace: String,
     #[cfg(feature = "encryption")]
     encryption_key: Option<Arc<zeroize::Zeroizing<[u8; 32]>>>,
@@ -367,6 +375,15 @@ pub struct VsockKeyspaceHandle {
 pub type RawKvPair = (Vec<u8>, Vec<u8>);
 
 impl VsockKeyspaceHandle {
+    /// See `KeyspaceHandle::sibling`.
+    pub(super) fn sibling(&self, name: &str) -> Self {
+        Self {
+            writes: self.all_writes.for_keyspace(name),
+            keyspace: name.to_string(),
+            ..self.clone()
+        }
+    }
+
     /// Return a clone with AES-256-GCM encryption enabled.
     #[cfg(feature = "encryption")]
     pub fn with_encryption(mut self, key: [u8; 32]) -> Self {
@@ -1528,7 +1545,7 @@ mod tests {
 /// opcode", as the real proxy's dispatcher does). Every exactly-one test runs
 /// against both.
 #[cfg(test)]
-mod atomicity_tests {
+pub(crate) mod atomicity_tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
@@ -1574,6 +1591,11 @@ mod atomicity_tests {
         held: Arc<AtomicUsize>,
     }
 
+    /// A keyspace behind a proxy of either generation, for tests elsewhere.
+    pub(crate) async fn keyspace(atomic: bool) -> crate::store::KeyspaceHandle {
+        crate::store::KeyspaceHandle::Vsock(FakeParent::new(atomic).handle().await)
+    }
+
     impl FakeParent {
         fn new(atomic: bool) -> Self {
             Self {
@@ -1611,6 +1633,8 @@ mod atomicity_tests {
                 locks: Arc::new(KeyLocks::default()),
                 caps: Arc::new(Capabilities::new(ALL_CAPS, REPROBE_AFTER)),
                 writes: self.writes.for_keyspace("ks"),
+                all_writes: self.writes.clone(),
+                shared: Default::default(),
                 keyspace: "ks".into(),
                 #[cfg(feature = "encryption")]
                 encryption_key: None,
@@ -1631,6 +1655,8 @@ mod atomicity_tests {
                 locks: Arc::new(KeyLocks::default()),
                 caps: Arc::new(Capabilities::new(ALL_CAPS, REPROBE_AFTER)),
                 writes: self.writes.for_keyspace("ks"),
+                all_writes: self.writes.clone(),
+                shared: Default::default(),
                 keyspace: "ks".into(),
                 #[cfg(feature = "encryption")]
                 encryption_key: None,
@@ -1654,6 +1680,8 @@ mod atomicity_tests {
                 locks: Arc::new(KeyLocks::default()),
                 caps: Arc::new(Capabilities::new(ALL_CAPS, REPROBE_AFTER)),
                 writes: self.writes.for_keyspace("ks"),
+                all_writes: self.writes.clone(),
+                shared: Default::default(),
                 keyspace: "ks".into(),
                 #[cfg(feature = "encryption")]
                 encryption_key: None,
@@ -1709,6 +1737,8 @@ mod atomicity_tests {
                 locks: Arc::new(KeyLocks::default()),
                 caps: Arc::new(Capabilities::new(caps, reprobe_after)),
                 writes: self.writes.for_keyspace("ks"),
+                all_writes: self.writes.clone(),
+                shared: Default::default(),
                 keyspace: "ks".into(),
                 #[cfg(feature = "encryption")]
                 encryption_key: None,
@@ -2123,6 +2153,28 @@ mod atomicity_tests {
             .await;
             assert_eq!(wins, 1, "{}", mode(atomic));
         }
+    }
+
+    #[tokio::test]
+    async fn a_sibling_is_another_keyspace_of_the_same_parent() {
+        let parent = FakeParent::new(true);
+        let h = parent.handle().await;
+        let sibling = h.sibling("other");
+        sibling
+            .insert_raw(b"k".to_vec(), b"v".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(h.get_raw(b"k".to_vec()).await.unwrap(), None);
+        assert_eq!(
+            h.sibling("other").get_raw(b"k".to_vec()).await.unwrap(),
+            Some(b"v".to_vec())
+        );
+        let back = sibling.sibling("ks");
+        h.insert_raw(b"k".to_vec(), b"mine".to_vec()).await.unwrap();
+        assert_eq!(
+            back.get_raw(b"k".to_vec()).await.unwrap(),
+            Some(b"mine".to_vec())
+        );
     }
 
     #[tokio::test]

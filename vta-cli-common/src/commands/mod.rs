@@ -14,6 +14,7 @@ pub mod device;
 pub mod did_templates;
 pub mod dids;
 pub mod elections;
+pub mod elections_confirm;
 pub mod elections_trustee;
 pub mod external;
 pub mod keys;

@@ -71,10 +71,18 @@ impl From<AppError> for SignTrustTaskError {
     }
 }
 
-/// Validate `unsigned_envelope` against `secret`'s principal identity and
-/// attach an `eddsa-jcs-2022` proof signed as that principal.
+/// Sign `unsigned_envelope` as `secret`'s principal, for a caller this signature
+/// does not name.
 ///
-/// The caller has already gated capability + context scope + step-up.
+/// The caller is judged as one with no authority here: a document that acts at
+/// this VTA as the principal is refused with [`AppError::Forbidden`], whoever
+/// asks. A document for another recipient is signed. Kept because it is
+/// published; the `vault/sign-trust-task` Trust Task names its caller.
+#[deprecated(
+    note = "it names no caller, so it signs nothing that acts at this VTA: use the \
+                     vault/sign-trust-task task"
+)]
+#[allow(clippy::too_many_arguments)]
 pub async fn sign_envelope(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
@@ -83,6 +91,59 @@ pub async fn sign_envelope(
     seed_store: &dyn SeedStore,
     persona: crate::operations::persona::PersonaStores<'_>,
     entry_context_id: &str,
+    secret: &VaultSecret,
+    unsigned_envelope: &Value,
+) -> Result<SignedEnvelope, SignTrustTaskError> {
+    let acl_ks = keys_ks.sibling(crate::keyspaces::ACL)?;
+    let standing = crate::operations::standing_documents::StandingGate::new(
+        crate::operations::approvers::configured_vta_did(keys_ks),
+        contexts_ks,
+        &acl_ks,
+        audit,
+        persona,
+    );
+    let nobody = crate::auth::AuthClaims {
+        did: "unnamed caller".into(),
+        role: vti_common::acl::Role::Monitor,
+        ..Default::default()
+    };
+    sign_envelope_for(
+        keys_ks,
+        imported_ks,
+        contexts_ks,
+        audit,
+        seed_store,
+        persona,
+        entry_context_id,
+        &nobody,
+        &standing,
+        secret,
+        unsigned_envelope,
+    )
+    .await
+    .map_err(|e| match e {
+        SignTrustTaskError::App(AppError::Forbidden(why)) => AppError::Forbidden(format!(
+            "{why}. This call names no caller: use the vault/sign-trust-task Trust Task"
+        ))
+        .into(),
+        e => e,
+    })
+}
+
+/// Validate `unsigned_envelope` against `secret`'s principal identity and
+/// attach an `eddsa-jcs-2022` proof signed as that principal.
+///
+/// The caller has already gated capability + context scope + step-up.
+pub(crate) async fn sign_envelope_for(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    seed_store: &dyn SeedStore,
+    persona: crate::operations::persona::PersonaStores<'_>,
+    entry_context_id: &str,
+    caller: &crate::auth::AuthClaims,
+    standing: &crate::operations::standing_documents::StandingGate<'_>,
     secret: &VaultSecret,
     unsigned_envelope: &Value,
 ) -> Result<SignedEnvelope, SignTrustTaskError> {
@@ -174,6 +235,19 @@ pub async fn sign_envelope(
         }
     }
 
+    // A document that acts at this VTA as the entry's principal is signed only
+    // for a caller with authority over that principal's access-control entry:
+    // the vault entry says whose key signs, not who may act as it here.
+    crate::operations::standing_documents::require_authority_over_signer(
+        standing,
+        caller,
+        &principal_did,
+        unsigned_envelope,
+        "vault/sign-trust-task",
+        "vault-sign-trust-task",
+    )
+    .await?;
+
     // A key-role identity publishes a different key for each purpose
     // (VTI-KEY-072): its `operational` key under `authentication`, its
     // `attestation` key under `assertionMethod`. An entry stores one key id, so
@@ -191,10 +265,10 @@ pub async fn sign_envelope(
         crate::operations::persona::role_key_id_for(persona, &principal_did, relationship)
             .await?
             .unwrap_or(signing_key_id);
+    let method = super::entry_method(keys_ks, &principal_did, &signing_key_id).await?;
 
-    // Load the signing key as an affinidi Secret and sign. The proof's
-    // verificationMethod kid IS the key record's id.
-    let secret_key = super::load_signing_secret_by_id(
+    // Load the signing key as an affinidi Secret and sign, naming the method.
+    let mut secret_key = super::load_signing_secret_by_id(
         keys_ks,
         imported_ks,
         contexts_ks,
@@ -204,6 +278,7 @@ pub async fn sign_envelope(
         entry_context_id,
     )
     .await?;
+    secret_key.id = method;
     let proof = affinidi_data_integrity::DataIntegrityProof::sign(
         unsigned_envelope,
         &secret_key,

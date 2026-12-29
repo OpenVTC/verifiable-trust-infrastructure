@@ -386,6 +386,13 @@ fn assert_refused(status: StatusCode, body: &Value, code: &str) {
     );
 }
 
+/// A bearer request from a device whose entry no longer confers access: refused
+/// as unauthenticated, and never a signed envelope.
+fn assert_withdrawn(status: StatusCode, body: &Value) {
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(!body.to_string().contains("signedEnvelope"), "{body}");
+}
+
 // ─── identify ───────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -949,14 +956,17 @@ async fn disabling_or_wiping_one_device_leaves_the_others_signing_in() {
     let (s, b) = call(app, DISABLE, json!({ "deviceId": m.browser_a.device_id })).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
-    // A is refused — as disabled, not as unenrolled, so it does not try to
-    // register again — for both documents, and may not re-key.
+    // A's session ends with the disable: its very next request — either
+    // document, or a re-key — is refused as unauthenticated, before any
+    // handler runs (VTI-ACL-001), and signing in again is refused as a
+    // disabled device. `oobDeviceDisabled` / `deviceDisabled` remain the
+    // handlers' own answer to a sender with no session to end (DIDComm, TSP).
     let (s, b) = sign_as_device(app, &m.browser_a, &identify(app), None).await;
-    assert_refused(s, &b, "oobDeviceDisabled");
+    assert_withdrawn(s, &b);
     let g = grant(app);
     let d = passkey_decision_by(app, BROWSER_A, &m.auth_a, &g, true).await;
     let (s, b) = sign_as_device(app, &m.browser_a, &g, Some(d)).await;
-    assert_refused(s, &b, "oobDeviceDisabled");
+    assert_withdrawn(s, &b);
     let (s, b) = call_as(
         app,
         &m.browser_a,
@@ -964,11 +974,7 @@ async fn disabling_or_wiping_one_device_leaves_the_others_signing_in() {
         json!({ "ext": { "org.openvtc.uv-key": passkey_enrolment(&SoftAuthenticator::new(0x95)) } }),
     )
     .await;
-    assert!(
-        s != StatusCode::OK || b.to_string().contains("deviceDisabled"),
-        "{b}"
-    );
-    assert!(b.to_string().contains("deviceDisabled"), "{b}");
+    assert_withdrawn(s, &b);
 
     // The other two rows are untouched and sign in as before.
     assert_eq!(acl_json(app, &m.browser_b.did()).await, before_b);
@@ -985,7 +991,7 @@ async fn disabling_or_wiping_one_device_leaves_the_others_signing_in() {
     .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let (s, b) = sign_as_device(app, &m.phone, &identify(app), None).await;
-    assert_refused(s, &b, "oobDeviceDisabled");
+    assert_withdrawn(s, &b);
     assert_device_signs_in(&m, &m.browser_b).await;
 
     // Each device's state is its own in the listing.
@@ -1822,4 +1828,54 @@ async fn only_the_named_phone_approving_this_grant_counts() {
         }
     }
     assert_eq!(signed, 1, "exactly the approved grant is signed");
+}
+
+/// The entry of the DID `did`, an administrator of `contexts`.
+async fn set_entry(app: &App, did: &str, contexts: Vec<String>) {
+    let mut entry = vti_common::acl::get_acl_entry(&app.ctx.acl_ks, did)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| {
+            vti_common::acl::AclEntry::new(did, vti_common::acl::Role::Admin, "test")
+        });
+    entry.allowed_contexts = contexts;
+    vti_common::acl::store_acl_entry(&app.ctx.acl_ks, &entry)
+        .await
+        .unwrap();
+}
+
+/// This vault signs an approval only when it declines. Addressed to this VTA,
+/// one that does also needs authority over the persona's entry, or, where it
+/// has none, the widest there is.
+#[tokio::test]
+async fn an_approval_addressed_here_needs_authority_over_the_persona() {
+    let app = app(None).await;
+    let (device, _) = did_for_seed(DEVICE_SEED);
+    set_entry(&app, &device, vec![CONTEXT.into()]).await;
+    let to = |recipient: &str| {
+        json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": DECISION,
+            "issuer": app.principal,
+            "recipient": recipient,
+            "issuedAt": now(),
+            "payload": { "challenge": "c", "payloadDigest": "zQm", "decision": "deny" },
+        })
+    };
+    let refused = |(status, body): (StatusCode, Value)| {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["payload"]["code"], "permissionDenied", "{body}");
+    };
+
+    // No entry, and one that reaches further than the caller's.
+    refused(sign(&app, &to(&app.vta_did), None).await);
+    set_entry(&app, &app.principal, vec![]).await;
+    refused(sign(&app, &to(&app.vta_did), None).await);
+    // Elsewhere it stays the persona's own answer.
+    let (s, b) = sign(&app, &to(VTC), None).await;
+    assert_signed(s, &b, "assertionMethod");
+    // One the caller could write.
+    set_entry(&app, &app.principal, vec![CONTEXT.into()]).await;
+    let (s, b) = sign(&app, &to(&app.vta_did), None).await;
+    assert_signed(s, &b, "assertionMethod");
 }

@@ -53,29 +53,90 @@ const WRITE_ATTEMPTS: usize = 64;
 /// The credential `id` must be non-empty (it is the primary key); an empty
 /// id is rejected rather than silently writing to `cred:`.
 pub async fn put(vault: &KeyspaceHandle, cred: &StoredCredential) -> Result<(), AppError> {
-    if cred.id.trim().is_empty() {
+    let key = checked_record_key(&cred.id)?;
+    for _ in 0..WRITE_ATTEMPTS {
+        let (prev_raw, prev) = read_current(vault, &key).await?;
+        if replace(vault, &key, prev_raw, prev.as_ref(), cred).await? {
+            return Ok(());
+        }
+    }
+    Err(kept_changing(&cred.id))
+}
+
+/// Store a received credential in `custody`, the context that is to hold it,
+/// and return it as stored. The record is written once, with its context, so
+/// it is never there without one.
+///
+/// Ids are shared by every context and may be chosen by the caller, so an id
+/// that is in use is replaced only by its own holder:
+///
+/// - a credential in the same context is replaced;
+/// - without a `custody` (a caller of several contexts that named none), a
+///   credential is replaced if `may_access` admits its context, and stays in it;
+/// - an unscoped credential, which belongs to no context, is replaced;
+/// - any other is refused, with one answer that does not say who holds the id.
+pub async fn put_received(
+    vault: &KeyspaceHandle,
+    mut cred: StoredCredential,
+    custody: Option<&str>,
+    may_access: impl Fn(&str) -> bool,
+) -> Result<StoredCredential, AppError> {
+    let key = checked_record_key(&cred.id)?;
+    for _ in 0..WRITE_ATTEMPTS {
+        let (prev_raw, prev) = read_current(vault, &key).await?;
+        let held_by = prev.as_ref().and_then(|p| p.context_id.as_deref());
+        let context = match (held_by, custody) {
+            (None, custody) => custody,
+            (Some(held), Some(custody)) if held == custody => Some(held),
+            (Some(held), None) if may_access(held) => Some(held),
+            (Some(_), _) => {
+                return Err(AppError::Conflict(
+                    "this credential id is already in use; store the credential under another id"
+                        .to_string(),
+                ));
+            }
+        };
+        cred.context_id = context.map(str::to_string);
+        if replace(vault, &key, prev_raw, prev.as_ref(), &cred).await? {
+            return Ok(cred);
+        }
+    }
+    Err(kept_changing(&cred.id))
+}
+
+/// The primary key for `id`, refusing an empty one.
+fn checked_record_key(id: &str) -> Result<Vec<u8>, AppError> {
+    if id.trim().is_empty() {
         return Err(AppError::Validation(
             "StoredCredential.id must be non-empty".to_string(),
         ));
     }
-    let key = record_key(&cred.id);
-    for _ in 0..WRITE_ATTEMPTS {
-        let (prev_raw, prev) = read_current(vault, &key).await?;
-        let mut batch = Batch::new();
-        match prev_raw {
-            Some(raw) => batch.require_unchanged(key.clone(), raw),
-            None => batch.require_absent(key.clone()),
-        };
-        batch.insert(key.clone(), cred)?;
-        index::stage_reindex(&mut batch, prev.as_ref(), Some(cred));
-        if vault.apply_batch(batch).await?.is_applied() {
-            return Ok(());
-        }
-    }
-    Err(AppError::Conflict(format!(
-        "credential {} kept changing while it was being stored",
-        cred.id
-    )))
+    Ok(record_key(id))
+}
+
+/// Write `cred` and its index changes in one batch, only while the record at
+/// `key` is still `prev`. Whether it was written.
+async fn replace(
+    vault: &KeyspaceHandle,
+    key: &[u8],
+    prev_raw: Option<Vec<u8>>,
+    prev: Option<&StoredCredential>,
+    cred: &StoredCredential,
+) -> Result<bool, AppError> {
+    let mut batch = Batch::new();
+    match prev_raw {
+        Some(raw) => batch.require_unchanged(key.to_vec(), raw),
+        None => batch.require_absent(key.to_vec()),
+    };
+    batch.insert(key.to_vec(), cred)?;
+    index::stage_reindex(&mut batch, prev, Some(cred));
+    Ok(vault.apply_batch(batch).await?.is_applied())
+}
+
+fn kept_changing(id: &str) -> AppError {
+    AppError::Conflict(format!(
+        "credential {id} kept changing while it was being stored"
+    ))
 }
 
 /// Fetch a credential by its local id. Returns `Ok(None)` for an absent id
@@ -502,5 +563,26 @@ mod tests {
 
     fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// Two contexts storing under one new id at the same time: one gets it,
+    /// the other is refused, and the winner's record is whole.
+    #[tokio::test]
+    async fn only_one_context_gets_a_contested_id() {
+        let (_dir, _store, vault) = fresh_vault(None);
+        let store = |context: &'static str| {
+            let vault = vault.clone();
+            let mut cred = sample("contested");
+            cred.context_id = None;
+            async move { put_received(&vault, cred, Some(context), |_| false).await }
+        };
+        let (a, b) = tokio::join!(store("ctx-a"), store("ctx-b"));
+        let (won, lost) = match (a, b) {
+            (Ok(won), Err(lost)) | (Err(lost), Ok(won)) => (won, lost),
+            other => panic!("exactly one is stored: {other:?}"),
+        };
+        assert!(matches!(lost, AppError::Conflict(_)), "{lost}");
+        let held = get(&vault, "contested").await.unwrap().unwrap();
+        assert_eq!(held.context_id, won.context_id);
     }
 }

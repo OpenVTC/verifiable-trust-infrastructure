@@ -12,6 +12,9 @@ pub mod entry;
 pub mod granting;
 pub mod group_grant;
 pub mod migrate;
+#[cfg(test)]
+mod move_tests;
+pub(crate) mod moves;
 /// The operations its Trust Tasks run, over their generated payloads (#2574).
 pub(crate) mod ops;
 pub mod resource_grant;
@@ -33,6 +36,7 @@ pub use storage::{
     rebuild_authority_index, require_any_capability, require_capability, resolve_auth_role,
     store_acl_entry,
 };
+pub(crate) use storage::{get_acl_entry_with_bytes, replace_acl_entry_if_unchanged};
 /// The authority a test fixture written before role-based administration
 /// means by `(community role, contexts)`.
 ///

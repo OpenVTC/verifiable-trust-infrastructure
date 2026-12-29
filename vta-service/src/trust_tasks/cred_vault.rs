@@ -141,7 +141,7 @@ pub(super) async fn handle_receive(
 
     // Two wire shapes, one per credential family. The format tag decides;
     // absent means Data-Integrity, which is what every existing client sends.
-    let mut stored = match req.format.as_deref() {
+    let verified = match req.format.as_deref() {
         None | Some("ldp_vc") => {
             let Some(credential) = req.credential else {
                 return reject_with(
@@ -182,9 +182,7 @@ pub(super) async fn handle_receive(
                 }
             };
 
-            match receive::receive_di_vc(&state.vault_ks, &id, &body, &resolver, provenance, now)
-                .await
-            {
+            match receive::verify_di_vc(&id, &body, &resolver, provenance, now).await {
                 Ok(s) => s,
                 Err(e) => return app_error_to_reject(&doc, e),
             }
@@ -301,16 +299,8 @@ pub(super) async fn handle_receive(
                 .id
                 .unwrap_or_else(|| format!("urn:uuid:{}", Uuid::new_v4()));
 
-            match receive::receive_mdoc(
-                &state.vault_ks,
-                &id,
-                &body,
-                &issuer_pub,
-                &device_key.key_id,
-                provenance,
-                now,
-            )
-            .await
+            match receive::verify_mdoc(&id, &body, &issuer_pub, &device_key.key_id, provenance, now)
+                .await
             {
                 Ok(s) => s,
                 Err(e) => return app_error_to_reject(&doc, e),
@@ -329,14 +319,17 @@ pub(super) async fn handle_receive(
             );
         }
     };
-    // Persist the custody binding (receive_di_vc stores it unscoped). Only an
-    // extra write when a context was resolved.
-    if custody_context.is_some() {
-        stored.context_id = custody_context;
-        if let Err(e) = storage::put(&state.vault_ks, &stored).await {
-            return app_error_to_reject(&doc, e);
-        }
-    }
+    let stored = match storage::put_received(
+        &state.vault_ks,
+        verified,
+        custody_context.as_deref(),
+        |held| crate::vault::query::caller_may_access_custody(&auth.act_scope(), Some(held)),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => return app_error_to_reject(&doc, e),
+    };
 
     success_response(
         &doc,
@@ -1218,6 +1211,135 @@ mod tests {
         let without: ReceiveBody =
             serde_json::from_value(json!({ "credential": {"id": "x"} })).unwrap();
         assert_eq!(without.id, None);
+    }
+
+    /// A verifiable membership credential made out to `name`.
+    async fn signed_vc(name: &str) -> Value {
+        use affinidi_data_integrity::crypto_suites::CryptoSuite;
+        use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+        use affinidi_tdk::secrets_resolver::secrets::Secret;
+        let (did, vm) = crate::test_support::did_for_seed(0x31);
+        let secret = Secret::generate_ed25519(Some(&vm), Some(&[0x31; 32]));
+        let mut vc = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiableCredential", "MembershipCredential"],
+            "issuer": did,
+            "validFrom": "2020-01-01T00:00:00Z",
+            "credentialSubject": { "id": "did:key:zMember", "givenName": name },
+        });
+        let proof = DataIntegrityProof::sign(
+            &vc,
+            &secret,
+            SignOptions::new()
+                .with_proof_purpose("assertionMethod")
+                .with_cryptosuite(CryptoSuite::EddsaJcs2022),
+        )
+        .await
+        .unwrap();
+        vc["proof"] = serde_json::to_value(&proof).unwrap();
+        vc
+    }
+
+    /// Receive a credential made out to `name` under the id `held`, as an
+    /// admin of `contexts`; then the row's context and whether it is `name`'s.
+    async fn receive_held(
+        state: &AppState,
+        contexts: &[&str],
+        context_id: Option<&str>,
+        name: &str,
+    ) -> (TrustTaskOutcome, Option<String>, bool) {
+        let auth = AuthClaims {
+            did: format!("did:key:z{}", contexts.join("-")),
+            ..auth_scoped(contexts)
+        };
+        crate::acl::store_acl_entry(
+            &state.acl_ks,
+            &crate::acl::AclEntry::new(&auth.did, crate::acl::Role::Admin, "test")
+                .with_contexts(contexts.iter().map(|c| c.to_string()).collect()),
+        )
+        .await
+        .unwrap();
+        let mut payload = json!({ "id": "held", "credential": signed_vc(name).await });
+        if let Some(context_id) = context_id {
+            payload["contextId"] = json!(context_id);
+        }
+        let uri: trust_tasks_rs::TypeUri = vta_sdk::trust_tasks::TASK_VAULT_CREDENTIALS_RECEIVE_0_1
+            .parse()
+            .unwrap();
+        let outcome = handle_receive(
+            state,
+            &auth,
+            TrustTask::new("urn:uuid:test-receive", uri, payload),
+        )
+        .await;
+        let row = storage::get(&state.vault_ks, "held")
+            .await
+            .unwrap()
+            .unwrap();
+        let theirs = String::from_utf8(row.body).unwrap().contains(name);
+        (outcome, row.context_id, theirs)
+    }
+
+    /// Ids are shared by all contexts: one that another context holds is
+    /// refused, and the refusal names no holder. A security limit.
+    #[tokio::test]
+    async fn receive_never_replaces_another_contexts_credential() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let (first, context, _) = receive_held(&state, &["ctx-b"], None, "Alice").await;
+        assert!(first.status.is_success());
+        assert_eq!(context.as_deref(), Some("ctx-b"));
+
+        for (contexts, context_id) in [
+            (&["ctx-a"][..], None),
+            (&["ctx-a"][..], Some("ctx-a")),
+            // A caller of both contexts does not move it either.
+            (&["ctx-a", "ctx-b"][..], Some("ctx-a")),
+            // Nor one of several contexts, none of which holds it.
+            (&["ctx-a", "ctx-c"][..], None),
+        ] {
+            let (refused, context, replaced) =
+                receive_held(&state, contexts, context_id, "Mallory").await;
+            let body = String::from_utf8(refused.body.to_vec()).unwrap();
+            assert!(!refused.status.is_success(), "{contexts:?} {body}");
+            assert!(!body.contains("ctx-b"), "{body}");
+            assert_eq!(context.as_deref(), Some("ctx-b"), "{contexts:?}");
+            assert!(!replaced, "{contexts:?}");
+        }
+    }
+
+    /// The holder of an id still stores a newer credential under it, and the
+    /// credential stays in its context.
+    #[tokio::test]
+    async fn receive_replaces_the_callers_own_credential() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        for (contexts, context_id, name) in [
+            (&["ctx-b"][..], None, "first"),
+            (&["ctx-b"][..], None, "second"),
+            (&["ctx-b"][..], Some("ctx-b"), "third"),
+            // Without a context named, it stays where it is.
+            (&["ctx-a", "ctx-b"][..], None, "fourth"),
+        ] {
+            let (stored, context, replaced) =
+                receive_held(&state, contexts, context_id, name).await;
+            assert!(stored.status.is_success(), "{name}");
+            assert_eq!(context.as_deref(), Some("ctx-b"), "{name}");
+            assert!(replaced, "{name}");
+        }
+    }
+
+    /// An unscoped credential belongs to no context: it can be replaced, and
+    /// then belongs to the context it is stored in.
+    #[tokio::test]
+    async fn receive_replaces_an_unscoped_credential() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        seed_credential(&state.vault_ks, "held", None).await;
+        let (stored, context, replaced) =
+            receive_held(&state, &["ctx-a", "ctx-b"], None, "first").await;
+        assert!(stored.status.is_success() && replaced);
+        assert_eq!(context, None);
+        let (stored, context, replaced) = receive_held(&state, &["ctx-a"], None, "second").await;
+        assert!(stored.status.is_success() && replaced);
+        assert_eq!(context.as_deref(), Some("ctx-a"));
     }
 }
 

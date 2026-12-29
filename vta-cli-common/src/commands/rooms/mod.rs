@@ -178,7 +178,106 @@ async fn act_and_send_as(
     let principal = completed.principal.to_string();
     let document = serde_json::to_value(&completed.document)?;
     let reply = target.client().send_signed_room_document(&document).await?;
+    refuse_if_sealed(client, target.room_id, &reply).await?;
     Ok((principal, reply))
+}
+
+/// Whether a host's answer is one only an `open` room has: it calls the room open, or
+/// carries a record's content, or a listing row naming what is in one.
+fn reads_as_open(answer: &Value) -> bool {
+    let has = |v: &Value, m: &str| v.get(m).is_some_and(|x| !x.is_null());
+    answer.get("visibility").and_then(Value::as_str) == Some("open")
+        || has(answer, "cleartext")
+        || ["records", "results"].iter().any(|list| {
+            answer
+                .get(list)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(names_contents)
+        })
+}
+
+/// Whether a listing's row names what is in its record, as only an `open` room's does.
+fn names_contents(row: &Value) -> bool {
+    ["cleartext", "title", "description", "kind"]
+        .iter()
+        .any(|m| row.get(m).is_some_and(|x| !x.is_null()))
+}
+
+/// Refuse a host's `answer` that reads as an open room's ([`reads_as_open`]) when the
+/// operator's VTA holds the room's keys. A room's tier never changes and only a sealed one
+/// has keys, so that is known without the host, whose word would otherwise show text no
+/// member signed, and have a record written in the clear. Where the VTA cannot say, the
+/// answer is refused too.
+async fn refuse_if_sealed(
+    client: &VtaClient,
+    room_id: &str,
+    answer: &Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !reads_as_open(answer) {
+        return Ok(());
+    }
+    let held = client.room_list(false).await.map_err(|e| {
+        format!(
+            "the host answers for this room as an open one, and your VTA could not say \
+             whether it is: {e}"
+        )
+    })?;
+    let held = serde_json::to_value(held)?;
+    if held["rooms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|r| r["roomId"].as_str() == Some(room_id))
+    {
+        return Err(
+            "refusing the host's answer: your VTA holds the room's keys, so the room \
+                    is sealed, and the host answered as if it were open"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Take what a host served straight to this client in the clear — record `key`, or a listing
+/// naming it — only where the operator's VTA read that record too and knows of nothing that
+/// makes the room a sealed one (`rooms/keys/read`, `notKnownSealed`).
+///
+/// The VTA's list of the rooms it holds keys of does not name one whose Welcome is still to
+/// come, and that travels through the host; the VTA itself knows it prepared to join. A VTA
+/// that refuses, cannot be asked, or does not say it checked, is not taken for one that did.
+pub(super) async fn refuse_unless_open(
+    client: &VtaClient,
+    target: &RoomTarget<'_>,
+    member: Option<&str>,
+    key: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let host_did = target.host_did.ok_or(
+        "the host answers for this room as an open one, and your VTA checks that with the \
+         host, which it finds by its DID: pass --host-did",
+    )?;
+    let read = client
+        .room_read(target.room_id, host_did, key, member)
+        .await
+        .map_err(|e| {
+            format!(
+                "refusing the host's answer: it answers for this room as an open one, and your \
+                 VTA did not confirm it: {}\n\nIf the room is a sealed one, tell its owner. \
+                 Otherwise try again once your VTA can be reached and can reach {host_did}.",
+                inert_line(&e.to_string())
+            )
+        })?;
+    let read = serde_json::to_value(read)?;
+    if read.pointer("/ext/org.openvtc.rooms/notKnownSealed") != Some(&Value::Bool(true)) {
+        return Err(
+            "refusing the host's answer: it answers for this room as an open one, and your VTA \
+             did not say it checked that the room is not a sealed one. Update your VTA, then \
+             try again."
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Send `newest` (a type `rooms/keys/act/0.11` completes) as the member, falling back to
@@ -206,7 +305,10 @@ async fn act_and_send_newest(
             let principal = completed.principal.to_string();
             let document = serde_json::to_value(&completed.document)?;
             match target.client().send_signed_room_document(&document).await {
-                Ok(reply) => return Ok((principal, reply, true)),
+                Ok(reply) => {
+                    refuse_if_sealed(client, target.room_id, &reply).await?;
+                    return Ok((principal, reply, true));
+                }
                 Err(e)
                     if vtc_client::git_ns::task_error(&e)
                         .is_some_and(|(code, _)| code == "unsupportedType") =>
@@ -382,8 +484,13 @@ fn parse_reply<T: serde::de::DeserializeOwned>(
     what: &str,
     value: Value,
 ) -> Result<T, Box<dyn std::error::Error>> {
-    serde_json::from_value(value)
-        .map_err(|e| format!("the host's {what} response is not one this client reads: {e}").into())
+    serde_json::from_value(value).map_err(|e| {
+        format!(
+            "the host's {what} response is not one this client reads: {}",
+            inert_line(&e.to_string())
+        )
+        .into()
+    })
 }
 
 /// Resolve `--pin` / `--unpin` into the wire value.
@@ -412,12 +519,27 @@ pub struct RoomSigner<'a> {
     pub key_multibase: &'a str,
 }
 
-/// Strip what could drive a terminal from text another member wrote: control characters,
-/// escape sequences among them, except newline and tab.
-fn inert(text: &str) -> String {
+/// Strip what could drive a terminal from text another member wrote, or make it read as
+/// something else: control characters, escape sequences among them, except newline and tab,
+/// and the format characters that reorder or hide text, except the two joiners some scripts
+/// and emoji are written with.
+pub(super) fn inert(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .filter(|c| {
+            matches!(c, '\n' | '\t' | '\u{200c}' | '\u{200d}')
+                || !vta_sdk::untrusted_text::is_unsafe_display_char(*c)
+        })
         .collect()
+}
+
+/// [`inert`], on one line and with nothing that hides or reorders text: a message that may
+/// quote what another party wrote.
+pub(super) fn inert_line(text: &str) -> String {
+    inert(text)
+        .replace(['\n', '\t'], " ")
+        .replace(vta_sdk::untrusted_text::is_unsafe_display_char, "")
+        .trim_end()
+        .to_string()
 }
 
 /// A fresh opaque record key. On a sealed tier a key MUST say nothing about the record.
@@ -469,6 +591,8 @@ fn shell_word(value: &str) -> String {
 
 mod admin;
 mod files;
+#[cfg(test)]
+mod host_answers_tests;
 mod memberships;
 mod offers;
 mod owner;

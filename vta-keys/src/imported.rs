@@ -8,13 +8,13 @@ use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use hkdf::Hkdf;
 use sha2::Sha256;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
 const KEK_SALT_KEY: &str = "imported_kek_salt";
-const SECRET_PREFIX: &str = "secret:";
+pub(crate) const SECRET_PREFIX: &str = "secret:";
 const NONCE_LEN: usize = 12;
 
 /// Derive the KEK for imported secret encryption from the master seed and salt.
@@ -69,7 +69,75 @@ pub async fn get_salt(keys_ks: &KeyspaceHandle) -> Result<Option<Vec<u8>>, AppEr
     keys_ks.get_raw(KEK_SALT_KEY).await
 }
 
-/// Encrypt and store an imported secret.
+/// Opens and seals secrets under one seed's KEK, derived once.
+pub(crate) struct Opener {
+    cipher: Aes256Gcm,
+}
+
+impl Opener {
+    pub(crate) async fn new(keys_ks: &KeyspaceHandle, seed: &[u8]) -> Result<Self, AppError> {
+        let salt = get_or_create_salt(keys_ks).await?;
+        Self::with_salt(seed, &salt)
+    }
+
+    fn with_salt(seed: &[u8], salt: &[u8]) -> Result<Self, AppError> {
+        let mut kek = derive_kek(seed, salt);
+        let cipher = Aes256Gcm::new_from_slice(&kek)
+            .map_err(|e| AppError::Internal(format!("aes key: {e}")));
+        kek.zeroize();
+        Ok(Self { cipher: cipher? })
+    }
+
+    /// The secret in `blob`, `None` where it is not one sealed under this KEK
+    /// for a key of that name and type.
+    pub(crate) fn open(
+        &self,
+        key_id: &str,
+        key_type: &str,
+        blob: &[u8],
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        // At least one byte of ciphertext after the nonce.
+        let (nonce, sealed) = blob
+            .split_at_checked(NONCE_LEN)
+            .filter(|(_, sealed)| !sealed.is_empty())?;
+        self.cipher
+            .decrypt(
+                &Nonce::try_from(nonce).ok()?,
+                aes_gcm::aead::Payload {
+                    msg: sealed,
+                    aad: &build_aad(key_id, key_type),
+                },
+            )
+            .ok()
+            .map(Zeroizing::new)
+    }
+
+    /// `secret` as stored: the nonce, then the ciphertext.
+    fn seal(&self, key_id: &str, key_type: &str, secret: &[u8]) -> Result<Vec<u8>, AppError> {
+        use rand::Rng;
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        rand::rng().fill_bytes(&mut nonce_bytes);
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                (&nonce_bytes).into(),
+                aes_gcm::aead::Payload {
+                    msg: secret,
+                    aad: &build_aad(key_id, key_type),
+                },
+            )
+            .map_err(|e| AppError::Internal(format!("encrypt imported secret: {e}")))?;
+        let mut blob = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+        blob.extend_from_slice(&nonce_bytes);
+        blob.extend_from_slice(&ciphertext);
+        Ok(blob)
+    }
+}
+
+/// Encrypt and store a secret as `key_id`, in place of what is there.
+///
+/// For a secret whose keyspace and names are its owner's own. A key record's
+/// secret is stored with [`crate::stored_secret::store_imported`].
 pub async fn store_secret(
     imported_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
@@ -78,43 +146,38 @@ pub async fn store_secret(
     key_type: &str,
     secret_bytes: &[u8],
 ) -> Result<(), AppError> {
-    let salt = get_or_create_salt(keys_ks).await?;
-    let mut kek = derive_kek(seed, &salt);
-
-    let cipher =
-        Aes256Gcm::new_from_slice(&kek).map_err(|e| AppError::Internal(format!("aes key: {e}")))?;
-
-    // Random nonce
-    use rand::Rng;
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    rand::rng().fill_bytes(&mut nonce_bytes);
-    let nonce = (&nonce_bytes).into();
-
-    let aad = build_aad(key_id, key_type);
-    let ciphertext = cipher
-        .encrypt(
-            nonce,
-            aes_gcm::aead::Payload {
-                msg: secret_bytes,
-                aad: &aad,
-            },
-        )
-        .map_err(|e| AppError::Internal(format!("encrypt imported secret: {e}")))?;
-
-    // Store as nonce || ciphertext
-    let mut blob = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-    blob.extend_from_slice(&nonce_bytes);
-    blob.extend_from_slice(&ciphertext);
-
+    let blob = Opener::new(keys_ks, seed)
+        .await?
+        .seal(key_id, key_type, secret_bytes)?;
     imported_ks
         .insert_raw(format!("{SECRET_PREFIX}{key_id}"), blob)
         .await?;
-
-    kek.zeroize();
     Ok(())
 }
 
-/// Load and decrypt an imported secret.
+/// [`store_secret`] only where none is stored as `key_id`, in one step. `false`
+/// when one is, which stays.
+pub(crate) async fn store_new_secret(
+    imported_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    seed: &[u8],
+    key_id: &str,
+    key_type: &str,
+    secret_bytes: &[u8],
+) -> Result<bool, AppError> {
+    let blob = Opener::new(keys_ks, seed)
+        .await?
+        .seal(key_id, key_type, secret_bytes)?;
+    imported_ks
+        .insert_raw_if_absent(format!("{SECRET_PREFIX}{key_id}"), blob)
+        .await
+}
+
+/// Load and decrypt the secret stored as `key_id`, whichever key it is.
+///
+/// Where a key record names the key, load it with
+/// [`crate::stored_secret::load_imported`]: it refuses a secret that is not the
+/// record's.
 pub async fn load_secret(
     imported_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
@@ -126,43 +189,15 @@ pub async fn load_secret(
         .get_raw(format!("{SECRET_PREFIX}{key_id}"))
         .await?
         .ok_or_else(|| AppError::NotFound(format!("imported secret not found: {key_id}")))?;
-
-    if blob.len() < NONCE_LEN + 1 {
-        return Err(AppError::Internal("imported secret blob too short".into()));
-    }
-
-    let salt = get_or_create_salt(keys_ks).await?;
-    let mut kek = derive_kek(seed, &salt);
-
-    let cipher =
-        Aes256Gcm::new_from_slice(&kek).map_err(|e| AppError::Internal(format!("aes key: {e}")))?;
-
-    // `try_from` rather than the deprecated `from_slice`: the latter *panics* on a
-    // wrong length, and this parses a stored blob. The bounds check above already
-    // guarantees the slice is exactly NONCE_LEN, so this cannot fail — but a
-    // panicking conversion on a decrypt path is one refactor away from being
-    // reachable, and the fallible form costs nothing.
-    let nonce = Nonce::try_from(&blob[..NONCE_LEN])
-        .map_err(|_| AppError::Internal("stored nonce is not NONCE_LEN bytes".into()))?;
-    let aad = build_aad(key_id, key_type);
-    let mut plaintext = cipher
-        .decrypt(
-            &nonce,
-            aes_gcm::aead::Payload {
-                msg: &blob[NONCE_LEN..],
-                aad: &aad,
-            },
-        )
-        .map_err(|_| {
+    Opener::new(keys_ks, seed)
+        .await?
+        .open(key_id, key_type, &blob)
+        .map(|mut secret| std::mem::take(&mut *secret))
+        .ok_or_else(|| {
             AppError::Internal(
                 "imported secret decryption failed (AAD mismatch or corruption)".into(),
             )
-        })?;
-
-    kek.zeroize();
-
-    // Return plaintext; caller is responsible for zeroizing
-    Ok(std::mem::take(&mut plaintext))
+        })
 }
 
 /// Delete an imported secret.
@@ -183,6 +218,11 @@ pub async fn delete_secret(imported_ks: &KeyspaceHandle, key_id: &str) -> Result
 }
 
 /// Re-encrypt all imported secrets with a new KEK (used during seed rotation).
+///
+/// `key_records` are the keys the rotation must not lose. Every other stored
+/// secret is re-encrypted too where the old KEK opens it: one an earlier
+/// version left under a key's old name can then still be put right. Returns how
+/// many were.
 pub async fn reencrypt_all(
     imported_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
@@ -191,78 +231,44 @@ pub async fn reencrypt_all(
     key_records: &[(String, String)], // (key_id, key_type) for AAD
 ) -> Result<u32, AppError> {
     let salt = get_or_create_salt(keys_ks).await?;
-    let mut old_kek = derive_kek(old_seed, &salt);
-    let mut new_kek = derive_kek(new_seed, &salt);
-
-    let old_cipher = Aes256Gcm::new_from_slice(&old_kek)
-        .map_err(|e| AppError::Internal(format!("aes key: {e}")))?;
-    let new_cipher = Aes256Gcm::new_from_slice(&new_kek)
-        .map_err(|e| AppError::Internal(format!("aes key: {e}")))?;
+    let old = Opener::with_salt(old_seed, &salt)?;
+    let new = Opener::with_salt(new_seed, &salt)?;
+    let types: std::collections::HashMap<&str, &str> = key_records
+        .iter()
+        .map(|(id, key_type)| (id.as_str(), key_type.as_str()))
+        .collect();
 
     let mut count = 0u32;
-
-    for (key_id, key_type) in key_records {
-        let store_key = format!("{SECRET_PREFIX}{key_id}");
-        let Some(blob) = imported_ks.get_raw(store_key.clone()).await? else {
+    for (row, blob) in imported_ks.prefix_iter_raw(SECRET_PREFIX).await? {
+        let Some(key_id) = std::str::from_utf8(&row)
+            .ok()
+            .and_then(|row| row.strip_prefix(SECRET_PREFIX))
+        else {
             continue;
         };
-
-        if blob.len() < NONCE_LEN + 1 {
-            continue;
-        }
-
-        let Ok(old_nonce) = Nonce::try_from(&blob[..NONCE_LEN]) else {
-            // Unreachable given the length check above. `continue` rather than
-            // abort: this is a rewrap loop over every stored key, and one
-            // unreadable blob must not strand the rest mid-rotation.
-            continue;
-        };
-        let aad = build_aad(key_id, key_type);
-
-        // Decrypt with old KEK
-        let mut plaintext = old_cipher
-            .decrypt(
-                &old_nonce,
-                aes_gcm::aead::Payload {
-                    msg: &blob[NONCE_LEN..],
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| {
-                AppError::Internal(format!(
+        // Under another key's record, the secret may be of another type.
+        let recorded = types.get(key_id).copied();
+        let opened = recorded
+            .into_iter()
+            .chain(["ed25519", "x25519", "p256"])
+            .find_map(|t| old.open(key_id, t, &blob).map(|secret| (t, secret)));
+        let Some((key_type, secret)) = opened else {
+            if recorded.is_some() && blob.len() > NONCE_LEN {
+                return Err(AppError::Internal(format!(
                     "failed to decrypt imported secret {key_id} during re-encryption"
-                ))
-            })?;
-
-        // Re-encrypt with new KEK
-        use rand::Rng;
-        let mut new_nonce_bytes = [0u8; NONCE_LEN];
-        rand::rng().fill_bytes(&mut new_nonce_bytes);
-        let new_nonce = (&new_nonce_bytes).into();
-
-        let new_ciphertext = new_cipher
-            .encrypt(
-                new_nonce,
-                aes_gcm::aead::Payload {
-                    msg: plaintext.as_ref(),
-                    aad: &aad,
-                },
-            )
-            .map_err(|e| AppError::Internal(format!("re-encrypt: {e}")))?;
-
-        plaintext.zeroize();
-
-        let mut new_blob = Vec::with_capacity(NONCE_LEN + new_ciphertext.len());
-        new_blob.extend_from_slice(&new_nonce_bytes);
-        new_blob.extend_from_slice(&new_ciphertext);
-
-        imported_ks.insert_raw(store_key, new_blob).await?;
+                )));
+            }
+            tracing::warn!(
+                key_id,
+                "a stored secret no active key names cannot be read; left as it is"
+            );
+            continue;
+        };
+        imported_ks
+            .insert_raw(row.clone(), new.seal(key_id, key_type, &secret)?)
+            .await?;
         count += 1;
     }
-
-    old_kek.zeroize();
-    new_kek.zeroize();
-
     Ok(count)
 }
 

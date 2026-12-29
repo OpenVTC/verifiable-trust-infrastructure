@@ -136,7 +136,10 @@ pub async fn enable_rest(
             )
             .await
             .map_err(|e| format!("runtime state: {e}"))?;
-            deps.config.write().await.services.rest = true;
+            crate::operations::approvers::write_config(deps.config)
+                .await
+                .services
+                .rest = true;
             Ok(())
         },
     )

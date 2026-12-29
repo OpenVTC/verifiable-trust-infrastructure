@@ -14,6 +14,8 @@ repository.workspace = true
 # Verified agent-name resolution behind `--resolve-agent-names`.
 # Forwarded to `vta-sdk`; off by default because a lookup costs network.
 agent-names = ["vta-sdk/agent-names"]
+# Test helpers shared with the CLIs: what an answer from another party shows as.
+test-support = []
 
 [dependencies]
 # The generated Trust Task payloads, for commands that build one from flags
@@ -74,6 +76,8 @@ thiserror = { workspace = true }
 qrcode = { workspace = true }
 
 [dev-dependencies]
+# `VtaClient::loopback`: a VTA answered in-process, for the tests of a room client.
+vta-sdk = { path = "../vta-sdk", features = ["test-loopback"] }
 # `test-util` for `#[tokio::test(start_paused = true)]`: the consent loop sleeps
 # between polls, and a paused clock lets its tests assert the poll/stop
 # behaviour without spending the real interval on every run.

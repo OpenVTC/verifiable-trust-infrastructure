@@ -388,11 +388,14 @@ step-up's `update_session` — and each writes back whatever
 `refresh_token` it read. A rotation landing between such a read
 and write is reverted in the row, and a check against the row would
 refuse (and a sweep would delete) the token the client actually
-holds. `store_refresh_index` therefore records the current token's
-hash under its own key, `refresh-current:{session_id}`, which no
-other writer touches; it writes that record before the index entry,
-so an entry that exists was current when written and only a newer
-issuance can move the record off it. Sessions issued before the
+holds. Issuing a token therefore records its hash under its own key,
+`refresh-current:{session_id}`, which no other writer touches; that
+record is written before the index entry, so an entry that exists was
+current when written and only a newer issuance can move the record off
+it. A login (`start_session`) and a rotation (`rotate_session`) write
+the row, the record and the index entry in one store batch. Never
+write them apart: a session belongs only to the token stored with it. A
+rotation is also conditional on the row and the record it judged. Sessions issued before the
 record existed fall back to the row, which is the best evidence
 they have.
 

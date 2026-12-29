@@ -124,7 +124,7 @@ pub async fn enable_webauthn(
         channel,
         || async {
             let (contents, path) = {
-                let mut cfg = deps.config.write().await;
+                let mut cfg = crate::operations::approvers::write_config(deps.config).await;
                 cfg.services.webauthn = true;
                 let contents = cfg.to_runtime_toml().map_err(|e| e.to_string())?;
                 let path = cfg.config_path.clone();

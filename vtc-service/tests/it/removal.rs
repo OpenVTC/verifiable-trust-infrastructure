@@ -172,7 +172,7 @@ async fn seed_member_with_session(fix: &Fixture, did: &str, role: VtcRole) -> St
             amr: Vec::new(),
             acr: String::new(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         },
@@ -189,9 +189,10 @@ async fn seed_member_with_session(fix: &Fixture, did: &str, role: VtcRole) -> St
         // gate on role beyond "authenticated" so this is fine.
         _ => "reader",
     };
-    let claims =
-        fix.jwt_keys
-            .new_claims(did.into(), session_id, vti_role.into(), vec![], 3600, true);
+    let claims = fix
+        .jwt_keys
+        .new_claims(did.into(), session_id, vti_role.into(), vec![], 3600, true)
+        .with_jti("test-jti");
     fix.jwt_keys.encode(&claims).unwrap()
 }
 

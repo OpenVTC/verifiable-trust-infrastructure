@@ -90,6 +90,9 @@ pub mod error;
 pub use vti_specs as specs;
 pub mod hex;
 pub mod rate_limit;
+// Escapes control/format characters and bounds length before untrusted text
+// is printed or logged. Pure, so unconditional.
+pub mod untrusted_text;
 // Pure, dependency-light validators shared with clients so they apply the
 // VTA's canonical context-path / identifier rules without mirroring them.
 pub mod acl;

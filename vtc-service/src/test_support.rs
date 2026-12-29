@@ -1026,21 +1026,24 @@ impl TestVtc {
             amr: Vec::new(),
             acr: String::new(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         };
         store_session(&self.state.sessions_ks, &session)
             .await
             .expect("store test session");
-        let claims = self.jwt_keys.new_claims(
-            did.to_string(),
-            session_id,
-            role.to_string(),
-            contexts,
-            900,
-            false,
-        );
+        let claims = self
+            .jwt_keys
+            .new_claims(
+                did.to_string(),
+                session_id,
+                role.to_string(),
+                contexts,
+                900,
+                false,
+            )
+            .with_jti("test-jti");
         self.jwt_keys.encode(&claims).expect("encode test token")
     }
 

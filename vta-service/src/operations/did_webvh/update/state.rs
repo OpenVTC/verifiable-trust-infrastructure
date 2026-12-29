@@ -65,6 +65,31 @@ pub async fn resolve_webvh_did(
 pub(in crate::operations::did_webvh) fn state_from_jsonl(
     did_log: &str,
 ) -> Result<DIDWebVHState, UpdateDidWebvhError> {
+    match validated_from_jsonl(did_log)? {
+        ValidatedLog::Whole(state) => Ok(state),
+        ValidatedLog::WitnessesUnchecked { why, .. } => Err(UpdateDidWebvhError::Library(format!(
+            "chain validation: {why}"
+        ))),
+    }
+}
+
+/// A log whose every entry verifies: its hash chain, its SCID and its
+/// controller's proofs.
+pub(in crate::operations::did_webvh) enum ValidatedLog {
+    /// And so do the witness proofs its parameters ask for, or they ask for
+    /// none.
+    Whole(DIDWebVHState),
+    /// The log names witnesses. Their proofs are a file of their own beside a
+    /// published log, which this VTA does not keep, so they are not judged.
+    WitnessesUnchecked { state: DIDWebVHState, why: String },
+}
+
+/// Read and validate a JSONL log, telling missing witness proofs apart from an
+/// entry that does not verify.
+pub(in crate::operations::did_webvh) fn validated_from_jsonl(
+    did_log: &str,
+) -> Result<ValidatedLog, UpdateDidWebvhError> {
+    use didwebvh_rs::log_entry_state::LogEntryValidationStatus;
     let mut state = DIDWebVHState::default();
     for line in did_log.lines() {
         if line.trim().is_empty() {
@@ -83,12 +108,62 @@ pub(in crate::operations::did_webvh) fn state_from_jsonl(
                 validated_parameters: didwebvh_rs::parameters::Parameters::default(),
             });
     }
-    state
-        .validate()
-        .map_err(|e| UpdateDidWebvhError::Library(format!("chain validation: {e}")))?
-        .assert_complete()
-        .map_err(|e| UpdateDidWebvhError::Library(format!("chain validation: {e}")))?;
-    Ok(state)
+    let entries = state.log_entries().len();
+    match state.validate() {
+        Ok(report) => report
+            .assert_complete()
+            .map_err(|e| UpdateDidWebvhError::Library(format!("chain validation: {e}")))?,
+        Err(e) => {
+            // Witness proofs are judged last, once every entry has verified
+            // and been marked so: an entry that fails is left unmarked, and
+            // the ones after it are dropped.
+            let verified = state.log_entries().len() == entries
+                && state.log_entries().iter().all(|entry| {
+                    matches!(
+                        entry.validation_status,
+                        LogEntryValidationStatus::LogEntryOnly | LogEntryValidationStatus::Ok
+                    )
+                });
+            let witnessed = state
+                .log_entries()
+                .iter()
+                .any(|entry| entry.validated_parameters.active_witness.is_some());
+            return if verified && witnessed {
+                Ok(ValidatedLog::WitnessesUnchecked {
+                    state,
+                    why: e.to_string(),
+                })
+            } else {
+                Err(UpdateDidWebvhError::Library(format!(
+                    "chain validation: {e}"
+                )))
+            };
+        }
+    }
+    Ok(ValidatedLog::Whole(state))
+}
+
+/// `state`, already verified, as the one text of it this VTA keeps: written out
+/// from what was read, and verified again as that.
+pub(in crate::operations::did_webvh) fn normalized(
+    state: &DIDWebVHState,
+) -> Result<String, UpdateDidWebvhError> {
+    let log = state_to_jsonl(state)?;
+    let versions = |state: &DIDWebVHState| -> Vec<String> {
+        state
+            .log_entries()
+            .iter()
+            .map(|e| e.get_version_id().to_string())
+            .collect()
+    };
+    let (ValidatedLog::Whole(again) | ValidatedLog::WitnessesUnchecked { state: again, .. }) =
+        validated_from_jsonl(&log)?;
+    if versions(&again) != versions(state) {
+        return Err(UpdateDidWebvhError::Library(
+            "the log does not read the same once written out".into(),
+        ));
+    }
+    Ok(log)
 }
 
 /// Serialize a [`DIDWebVHState`]'s log entries back to JSONL for

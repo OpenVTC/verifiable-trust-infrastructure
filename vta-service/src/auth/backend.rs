@@ -97,14 +97,40 @@ impl AuthBackend for VtaAuthBackend {
         ttl_secs: u64,
         jti: &str,
     ) -> Result<String, Self::Error> {
+        self.mint_access_token_until(
+            subject,
+            session_id,
+            role,
+            contexts,
+            amr,
+            acr,
+            tee_attested,
+            crate::auth::session::now_epoch().saturating_add(ttl_secs),
+            jti,
+        )
+        .await
+    }
+
+    async fn mint_access_token_until(
+        &self,
+        subject: &str,
+        session_id: &str,
+        role: &Self::Role,
+        contexts: &[String],
+        amr: &[String],
+        acr: &str,
+        tee_attested: bool,
+        expires_at: u64,
+        jti: &str,
+    ) -> Result<String, Self::Error> {
         let claims = self
             .jwt_keys
-            .new_claims(
+            .new_claims_until(
                 subject.to_string(),
                 session_id.to_string(),
                 role.to_string(),
                 contexts.to_vec(),
-                ttl_secs,
+                expires_at,
                 tee_attested,
             )
             .with_aal(amr.to_vec(), acr.to_string())
@@ -115,20 +141,7 @@ impl AuthBackend for VtaAuthBackend {
     }
 
     async fn check_acl(&self, did: &str) -> Result<RoleResolution<Self::Role>, Self::Error> {
-        let (role, allowed_contexts) =
-            vti_common::acl::check_acl_full(&self.state.acl_ks, did).await?;
-
-        // A disabled or wiped device must not authenticate. The device kill
-        // switch (`device/disable`, `device/wipe`) is only meaningful if it
-        // actually revokes access — without this gate it would merely hide the
-        // binding from `device/list`. Only Service/Companion consumers carry a
-        // `DeviceBinding`; ordinary DIDs have none and pass straight through.
-        if let Some(entry) = vti_common::acl::get_acl_entry(&self.state.acl_ks, did).await? {
-            device_access_gate(&entry).inspect_err(|e| {
-                tracing::warn!(%did, "auth rejected: {e}");
-            })?;
-        }
-
+        let (role, allowed_contexts) = current_authority(&self.state.acl_ks, did).await?;
         Ok(RoleResolution::with_contexts(role, allowed_contexts))
     }
 
@@ -222,12 +235,38 @@ impl AuthBackend for VtaAuthBackend {
     }
 }
 
+/// The role and contexts `did` holds **now**, read from its stored ACL entry.
+///
+/// Refuses (`Forbidden`) a DID with no entry, a lapsed entry, and an entry whose
+/// device is disabled or wiped. Sign-in and refresh use it, and so do every
+/// bearer request (`AuthState::current_authority`) and every message on an
+/// intrinsic-sender transport (`messaging::auth::auth_from_did`). So a revoke, a
+/// narrowing, an expiry, `device/disable` and `device/wipe` bind every request
+/// that starts after them, on every transport (VTI-ACL-001, VTI-ACL-004);
+/// [`super::standing`] asks again for one already under way. One read of the
+/// entry, so role, contexts and device state come from the same version of it.
+pub(crate) async fn current_authority(
+    acl_ks: &vti_common::store::KeyspaceHandle,
+    did: &str,
+) -> Result<(vti_common::acl::Role, Vec<String>), AppError> {
+    let entry = vti_common::acl::check_acl_entry(acl_ks, did).await?;
+    // A disabled or wiped device must not authenticate. The device kill
+    // switch (`device/disable`, `device/wipe`) is only meaningful if it
+    // actually revokes access — without this gate it would merely hide the
+    // binding from `device/list`. Only Service/Companion consumers carry a
+    // `DeviceBinding`; ordinary DIDs have none and pass straight through.
+    device_access_gate(&entry).inspect_err(|e| {
+        tracing::warn!(%did, "auth rejected: {e}");
+    })?;
+    Ok((entry.role, entry.allowed_contexts))
+}
+
 /// Reject authentication for a disabled or wiped device binding.
 ///
 /// Entries without a `DeviceBinding` (ordinary DIDs) and entries whose device is
 /// active return `Ok(())`. This is what makes `device/disable` and `device/wipe`
 /// real kill switches rather than list-only cosmetics.
-fn device_access_gate(entry: &vti_common::acl::AclEntry) -> Result<(), AppError> {
+pub(super) fn device_access_gate(entry: &vti_common::acl::AclEntry) -> Result<(), AppError> {
     if let Some(binding) = entry.device.as_ref() {
         if binding.wiped_at.is_some() {
             return Err(AppError::Forbidden("device has been wiped".into()));

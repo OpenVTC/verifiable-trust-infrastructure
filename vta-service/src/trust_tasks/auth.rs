@@ -52,11 +52,16 @@ use super::helpers::{
 
 // ─── Pre-session family ────────────────────────────────────────────────────
 
+/// The tasks answered before a session exists.
+pub(crate) const PRE_SESSION_URIS: &[&str] = &[
+    vta_sdk::trust_tasks::TASK_AUTH_CHALLENGE_0_1,
+    vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
+    vta_sdk::trust_tasks::TASK_AUTH_REFRESH_0_2,
+];
+
 /// Does `type_uri` belong to the pre-session auth family?
 pub(crate) fn owns(type_uri: &str) -> bool {
-    type_uri == vta_sdk::trust_tasks::TASK_AUTH_CHALLENGE_0_1
-        || type_uri == vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3
-        || type_uri == vta_sdk::trust_tasks::TASK_AUTH_REFRESH_0_2
+    PRE_SESSION_URIS.contains(&type_uri)
 }
 
 /// Dispatch a pre-session auth document. `body` is the raw envelope bytes,
@@ -185,6 +190,21 @@ async fn dispatch_authenticate_v3(
                 },
             );
         }
+    };
+    // As the spine holds every other document to: a valid proof by some other
+    // DID is not a proof by the issuer.
+    let Some(signer_did) = super::issuer_if_signer(&doc, &signer_did) else {
+        tracing::warn!(
+            issuer = ?doc.issuer,
+            signer = %signer_did,
+            "authenticate proof verifies, but not as the document's issuer"
+        );
+        return reject_with(
+            &doc,
+            RejectReason::ProofInvalid {
+                reason: "the proof verifies as a DID other than the document's issuer".to_string(),
+            },
+        );
     };
     let payload: authenticate_v3::Payload = match serde_json::from_value(doc.payload.clone()) {
         Ok(p) => p,

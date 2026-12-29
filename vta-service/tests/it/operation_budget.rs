@@ -67,7 +67,7 @@ async fn app_on(opts: TestAppOptions, clock: BudgetClock) -> (axum::Router, Test
         amr: vec!["did".into()],
         acr: "aal1".into(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
@@ -81,14 +81,18 @@ async fn post(
     body: Vec<u8>,
 ) -> (StatusCode, axum::http::HeaderMap, Value) {
     let did = vta_service::test_support::did_for_seed(CALLER_SEED).0;
-    let claims = ctx.jwt_keys.new_claims(
-        did,
-        "sess-budget".into(),
-        "admin".into(),
-        vec![],
-        900,
-        false,
-    );
+    ctx.ensure_acl_entry(&did, "admin", vec![]).await;
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            did,
+            "sess-budget".into(),
+            "admin".into(),
+            vec![],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     let token = ctx.jwt_keys.encode(&claims).unwrap();
     let req = Request::builder()
         .method("POST")

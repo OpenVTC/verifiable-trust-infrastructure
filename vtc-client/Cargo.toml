@@ -49,6 +49,8 @@ vti-rooms = { path = "../vti-rooms", version = "0.41" }
 # envelope the VTC answers it with. Same crate `vta-sdk` builds the document
 # from, so one shape crosses the boundary.
 trust-tasks-rs = { workspace = true }
+# Tells a combining mark, which text keeps, from a character that shows nothing.
+unicode-normalization = { workspace = true }
 # The generated Trust Task wire types, at the versions VTI pins (CLAUDE.md,
 # "Pinning a task version").
 vti-specs = { path = "../vti-specs", version = "0.17" }

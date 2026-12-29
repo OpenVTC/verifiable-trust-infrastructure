@@ -105,6 +105,7 @@ pub mod acl;
 pub mod actions;
 pub mod boards;
 mod connect;
+pub mod election_disclosure;
 pub mod elections;
 pub mod git_ns;
 pub mod members;
@@ -328,7 +329,7 @@ pub enum VtcError {
     )]
     NotAuthenticated,
     /// The VTC returned a non-success HTTP status.
-    #[error("VTC returned HTTP {status}: {body}")]
+    #[error("VTC returned HTTP {status}: {}", shown(body))]
     Http { status: u16, body: String },
     /// A request URL could not be built.
     #[error("invalid request url: {0}")]
@@ -373,7 +374,7 @@ pub enum VtcError {
     /// [`Http`](Self::Http): it does not say the resource is absent, and
     /// reading it as though it did would send an operator after a member that
     /// may well exist.
-    #[error("not found ({code}): {message}")]
+    #[error("not found ({}): {}", shown(code), shown(message))]
     NotFound {
         /// The declared error code, as the VTC sent it.
         code: String,
@@ -412,7 +413,7 @@ pub enum VtcError {
     /// `code` is the community's own (`auth/oob/request:purposeUnsupported`,
     /// …) or this client's (`wrongCommunity`, `audienceNotServed`,
     /// `linkTooLong`, `unexpectedShape`).
-    #[error("sign-in refused ({code}): {message}")]
+    #[error("sign-in refused ({}): {}", shown(code), shown(message))]
     SignIn {
         code: String,
         message: String,
@@ -426,7 +427,7 @@ pub enum VtcError {
     /// endpoint — so a caller reads the specification's `code` and the
     /// refusal's `details` (an inline step-up request, say) the same way
     /// whichever transport carried the task.
-    #[error("the VTC refused the request: {document}")]
+    #[error("the VTC refused the request: {}", shown(document))]
     Refused {
         /// The `trust-task-error` document, serialized.
         document: String,
@@ -436,13 +437,19 @@ pub enum VtcError {
     /// (`trust-task-next-step/0.1`, VTI-APV-017). It completes itself when
     /// enough of them approve; nothing is to be sent again. Follow it with
     /// [`VtcClient::show_action`].
-    #[error("sent for approval as action {action_id}: {message}")]
+    #[error("sent for approval as action {}: {}", shown(action_id), shown(message))]
     Parked {
         /// The action to follow.
         action_id: String,
         /// The VTC's own sentence, e.g. "Sent for approval — 1 of 2 …".
         message: String,
     },
+}
+
+/// What a VTC wrote, as an error's text carries it: characters that would drive a terminal
+/// or split a log line escaped, and bounded. The field keeps what was sent.
+fn shown(text: &str) -> String {
+    vta_sdk::untrusted_text::sanitize_display_bounded(text, 8192)
 }
 
 /// `trust-task-next-step/0.1` — what the VTC answers a parked operation with.

@@ -78,6 +78,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "the imported-key KEK in release_key_secret (behind get_key_secret) and get_key_secret_internal; derived keys go through derive_record_key",
     ),
     (
+        "vta-service/src/operations/keys/stored.rs",
+        1,
+        "the imported-key KEK, to find, check and destroy a key's own stored secret; answers a name or an outcome, never a secret",
+    ),
+    (
         "vta-service/src/operations/keys/sign.rs",
         1,
         "the imported-key KEK in sign_payload; derived keys go through derive_record_key",

@@ -156,7 +156,10 @@ pub async fn enable_tsp(
             )
             .await
             .map_err(|e| format!("runtime state: {e}"))?;
-            deps.config.write().await.services.tsp = true;
+            crate::operations::approvers::write_config(deps.config)
+                .await
+                .services
+                .tsp = true;
             Ok(())
         },
     )

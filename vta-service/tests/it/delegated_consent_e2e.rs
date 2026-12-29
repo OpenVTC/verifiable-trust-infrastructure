@@ -211,6 +211,7 @@ async fn a_did_update_is_approved_by_a_human_and_the_keys_they_saw_are_the_keys_
             .approver_sets
             .insert("operators".into(), vec![ops.did.clone()]);
     }
+    vta_service::test_support::leave_known_config(&ctx.policy_ks, &ctx.config).await;
     install_policy(&ctx, REQUIRE_CONSENT).await;
 
     // ── 1. The caller proposes an edit. Note the camelCase — this is the wire
@@ -375,6 +376,7 @@ async fn an_approval_authorizes_exactly_one_execution() {
             .approver_sets
             .insert("operators".into(), vec![ops.did.clone()]);
     }
+    vta_service::test_support::leave_known_config(&ctx.policy_ks, &ctx.config).await;
     install_policy(&ctx, REQUIRE_CONSENT).await;
 
     let payload = json!({
@@ -455,6 +457,7 @@ async fn the_requester_cannot_approve_its_own_task() {
             .approver_sets
             .insert("operators".into(), vec![requester.did.clone()]);
     }
+    vta_service::test_support::leave_known_config(&ctx.policy_ks, &ctx.config).await;
     install_policy(&ctx, REQUIRE_CONSENT).await;
 
     let update = envelope(
@@ -540,6 +543,7 @@ async fn a_context_admin_approval_lets_a_cross_context_requester_execute() {
             .approver_sets
             .insert("operators".into(), vec![ops.did.clone()]);
     }
+    vta_service::test_support::leave_known_config(&ctx.policy_ks, &ctx.config).await;
     install_policy(&ctx, REQUIRE_CONSENT).await;
 
     // 1. The cross-context requester proposes the edit. The dry-run must succeed
@@ -652,6 +656,7 @@ async fn an_unsatisfiable_elevation_is_refused_before_any_consent_ceremony() {
             .approver_sets
             .insert("operators".into(), vec![ops.did.clone()]);
     }
+    vta_service::test_support::leave_known_config(&ctx.policy_ks, &ctx.config).await;
     install_policy(&ctx, REQUIRE_CONSENT).await;
 
     let update = envelope(
@@ -791,6 +796,7 @@ async fn rest_and_trust_task_reach_the_same_consent_decision() {
             .approver_sets
             .insert("operators".into(), vec![ops.did.clone()]);
     }
+    vta_service::test_support::leave_known_config(&ctx.policy_ks, &ctx.config).await;
     install_policy(&ctx, REQUIRE_CONSENT).await;
 
     // One grant, expressed identically on both transports.
@@ -944,6 +950,7 @@ async fn a_reprovision_is_refused_pending_consent_and_executes_once_approved() {
             .approver_sets
             .insert("operators".into(), vec![ops.did.clone()]);
     }
+    vta_service::test_support::leave_known_config(&ctx.policy_ks, &ctx.config).await;
     install_policy(&ctx, REQUIRE_CONSENT).await;
 
     let request = signed_bootstrap_request_value("vta-admin", "default").await;
@@ -1068,6 +1075,7 @@ async fn a_consent_refusal_keeps_its_coordinates_however_many_approvers() {
             cfg.policy.enforcement = true;
             cfg.policy.approver_sets.insert("operators".into(), set);
         }
+        vta_service::test_support::leave_known_config(&ctx.policy_ks, &ctx.config).await;
         install_policy(&ctx, REQUIRE_CONSENT).await;
 
         let update = envelope(
@@ -1166,6 +1174,7 @@ async fn a_relayed_request_is_answered_through_the_sdk() {
             .approver_sets
             .insert("operators".into(), vec![ops.did.clone()]);
     }
+    vta_service::test_support::leave_known_config(&ctx.policy_ks, &ctx.config).await;
     install_policy(&ctx, REQUIRE_CONSENT).await;
 
     let update = envelope(

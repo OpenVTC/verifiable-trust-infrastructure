@@ -679,6 +679,15 @@ pub(crate) enum ElectionCommands {
         /// Send the cast at once rather than after a random pause of up to 20 seconds.
         #[arg(long)]
         no_delay: bool,
+        /// Go on without asking you to confirm your answers at the terminal. Needs
+        /// `--manifest-digest`, which says the election they are for.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Vote only if the election still has this manifest digest, the one `elections show`
+        /// printed. Required where you are not asked: with `--yes` or `--json`, or without a
+        /// terminal.
+        #[arg(long, value_name = "DIGEST")]
+        manifest_digest: Option<String>,
         #[command(flatten)]
         target: ElectionTarget,
     },

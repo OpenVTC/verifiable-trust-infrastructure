@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Elections } from "@/plugins/elections";
@@ -13,6 +13,7 @@ import {
 } from "@/lib/elections-api";
 import { DRAFT_STORAGE_KEY } from "@/plugins/ElectionBuilder";
 import { ACTIONS_SHOW_TASK, NEXT_STEP_TYPE } from "@/lib/parked-action";
+import { digestOf } from "@/test/election-digest";
 import { mockFetch, renderWithProviders, sentPayloads, taskRoute, type MockRoute } from "@/test/render";
 
 // Every read and write is a signed document; the stand-in sends them unsigned
@@ -34,6 +35,10 @@ const manifest = {
   electionId: "agm-2027",
   community: "did:webvh:QmCommunity:community.example",
   title: "Annual meeting",
+  ballotBox: BOX,
+  board: { visibility: "public", auditors: [] },
+  revote: "replace",
+  roll: { rule: "members" },
   questions: [{ key: "chair", type: "choice", text: "Chair?" }],
   registrationOpensAt: "2026-11-01T00:00:00Z",
   votingOpensAt: "2026-11-08T00:00:00Z",
@@ -44,9 +49,9 @@ const manifest = {
 
 const head = { electionId: "agm-2027", treeSize: 7, rootHash: "zQmRoot", issuedAt: "2026-11-15T00:00:03Z" };
 
-const shown = (state: string, extra: object = {}) => ({
+const shown = (state: string, extra: { manifest?: object; [k: string]: unknown } = {}) => ({
   manifest,
-  manifestDigest: "zQmDigest",
+  manifestDigest: digestOf(extra.manifest ?? manifest),
   state,
   parameters: { suite: "ps-ddh-bls12381", votingKey: "zKey" },
   disclosure: {
@@ -190,6 +195,7 @@ describe("Elections", () => {
         taskRoute(
           ELECTIONS_SHOW_TASK,
           shown("voting", {
+            manifest: { ...manifest, roll: { rule: "credential", memberOf: "did:webvh:QmPartner:partner.example" } },
             disclosure: {
               ...shown("voting").disclosure,
               rollCredential: {
@@ -205,10 +211,38 @@ describe("Elections", () => {
     );
     renderWithProviders(<Elections />, { route: "/elections/agm-2027", path: "/elections/*" });
     expect(await screen.findByText("Whose credential counts")).toBeTruthy();
-    expect(screen.getByText("Partner community")).toBeTruthy();
+    expect(screen.getByTitle("did:webvh:QmPartner:partner.example")).toBeTruthy();
+    expect(screen.getByText(/this community says is called .Partner community. and is itself a member/)).toBeTruthy();
     expect(screen.getByText(/Claiming a ticket shows this community/)).toBeTruthy();
     expect(screen.getByText(/never appears in members/)).toBeTruthy();
     expect(screen.getByText(/there is no roll size/)).toBeTruthy();
+  });
+
+  describe("an answer that is not the election's own (VTI-VOT-011)", () => {
+    const refused = async (answer: object, why: RegExp) => {
+      mockFetch(routes([taskRoute(ELECTIONS_SHOW_TASK, answer)]));
+      renderWithProviders(<Elections />, { route: "/elections/agm-2027", path: "/elections/*" });
+      expect(await screen.findByText(why)).toBeTruthy();
+      expect(screen.queryByText("State", { selector: "dt" })).toBeNull();
+      cleanup();
+    };
+
+    it("refuses a disclosure its manifest contradicts (VTI-VOT-090)", async () => {
+      const a = shown("voting", { manifest: { ...manifest, revote: "refuse" } });
+      await refused(a, /do not agree on whether a vote can be changed/);
+      await refused({ ...a, manifest, manifestDigest: digestOf(manifest), disclosure: { ...a.disclosure, boardVisibility: "private" } }, /do not agree on who reads its board/);
+    });
+
+    it("refuses another manifest's digest, and a digest in place of a text", async () => {
+      await refused(shown("voting", { manifestDigest: "zQmAnother" }), /digest is not that of the manifest shown/);
+      const held = { ...manifest, questions: [{ key: "chair", type: "choice", textDigest: "zQmText" }] };
+      await refused(shown("voting", { manifest: held }), /shows a digest where it should show/);
+    });
+
+    it("refuses another election, or another community's", async () => {
+      await refused(shown("voting", { manifest: { ...manifest, electionId: "agm-2026" } }), /another election/);
+      await refused(shown("voting", { manifest: { ...manifest, community: "did:web:other.example" } }), /another election/);
+    });
   });
 
   it("shows no credential row under any other roll", async () => {
@@ -282,8 +316,7 @@ describe("Elections", () => {
     mockFetch(
       routes([
         taskRoute(ELECTIONS_SHOW_TASK, {
-          ...shown("tallied"),
-          manifest: m,
+          ...shown("tallied", { manifest: m }),
           certified: {
             certifiedAt: "2026-11-16T00:00:00Z",
             auditAttestations: [],
@@ -313,8 +346,7 @@ describe("Elections", () => {
     mockFetch(
       routes([
         taskRoute(ELECTIONS_SHOW_TASK, {
-          ...shown("tallied"),
-          manifest: m,
+          ...shown("tallied", { manifest: m }),
           certified: {
             certifiedAt: "2026-11-16T00:00:00Z",
             auditAttestations: [],

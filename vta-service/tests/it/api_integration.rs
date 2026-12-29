@@ -169,7 +169,7 @@ impl TestContext {
             amr: Vec::new(),
             acr: String::new(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         };
@@ -177,14 +177,17 @@ impl TestContext {
             .await
             .expect("store session");
 
-        let claims = self.jwt_keys().new_claims(
-            did.to_string(),
-            session_id,
-            role.to_string(),
-            contexts,
-            900,
-            false,
-        );
+        let claims = self
+            .jwt_keys()
+            .new_claims(
+                did.to_string(),
+                session_id,
+                role.to_string(),
+                contexts,
+                900,
+                false,
+            )
+            .with_jti("test-jti");
         self.jwt_keys().encode(&claims).expect("encode jwt")
     }
 

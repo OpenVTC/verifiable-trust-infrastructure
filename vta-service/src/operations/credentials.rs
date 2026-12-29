@@ -82,15 +82,56 @@ pub struct IssueParams<'a> {
     pub validity_seconds: u64,
 }
 
+/// Why a credential was not issued.
+pub(crate) enum IssueRefusal {
+    /// It would be valid past the end of the caller's own access-control entry.
+    ValidityTooLong {
+        requested_seconds: u64,
+        max_seconds: u64,
+        /// The entry's end, the latest `validUntil` this caller may ask for.
+        latest: String,
+    },
+    App(AppError),
+}
+
+impl From<AppError> for IssueRefusal {
+    fn from(e: AppError) -> Self {
+        Self::App(e)
+    }
+}
+
+/// Issues nothing, and always answers [`AppError::Forbidden`].
+///
+/// A credential states no more than the caller it is issued for may, and is
+/// valid no longer than that caller's access-control entry. This signature names
+/// no caller, so neither can be told. It is kept because it is published; ask
+/// for a credential with the `credentials/issue` Trust Task.
+#[deprecated(note = "it names no caller, so it always refuses: use the credentials/issue task")]
+pub async fn issue_credential(
+    _state: &AppState,
+    _params: IssueParams<'_>,
+) -> Result<IssuedCredentialRecord, AppError> {
+    Err(AppError::Forbidden(
+        "credential not issued: this call names no caller, so what the caller may issue cannot \
+         be told. Ask for the credential with the credentials/issue Trust Task"
+            .into(),
+    ))
+}
+
 /// Mint, sign, and store a scoped, time-boxed VC for `params.holder`.
+///
+/// The credential goes no further than the caller's own access-control entry:
+/// it ends no later than the entry does, and an entry with a key filter covers
+/// the key that signs.
 ///
 /// Returns the stored record (its `id`, the signed `credential`, and
 /// `expires_at`). The caller (the trust-task handler) is responsible for the
 /// step-up gate, the capability check, and the audit record.
-pub async fn issue_credential(
+pub(crate) async fn issue_credential_for(
     state: &AppState,
+    auth: &crate::auth::AuthClaims,
     params: IssueParams<'_>,
-) -> Result<IssuedCredentialRecord, AppError> {
+) -> Result<IssuedCredentialRecord, IssueRefusal> {
     // Validate claims up front: a VC with no subject claims is almost certainly
     // an operator error, and `deny_unknown_fields` already rejected typos.
     let claims_obj = params
@@ -98,14 +139,12 @@ pub async fn issue_credential(
         .as_object()
         .ok_or_else(|| AppError::Validation("claims must be a JSON object".to_string()))?;
     if claims_obj.is_empty() {
-        return Err(AppError::Validation(
-            "claims must be a non-empty object".to_string(),
-        ));
+        return Err(AppError::Validation("claims must be a non-empty object".to_string()).into());
     }
     if params.validity_seconds == 0 {
-        return Err(AppError::Validation(
-            "validitySeconds must be greater than zero".to_string(),
-        ));
+        return Err(
+            AppError::Validation("validitySeconds must be greater than zero".to_string()).into(),
+        );
     }
 
     let vta_did =
@@ -113,9 +152,24 @@ pub async fn issue_credential(
             AppError::Internal("VTA DID not configured; cannot issue".to_string())
         })?;
 
+    let now = Utc::now();
+    let entry = vti_common::acl::get_acl_entry(&state.acl_ks, &auth.did).await?;
+    require_within_entry(
+        entry.as_ref(),
+        now.timestamp().max(0) as u64,
+        params.validity_seconds,
+    )?;
+    if let Some(entry) = &entry {
+        let self_keys = crate::self_keys::self_keys_from_state(state, &vta_did).await;
+        crate::operations::keys::require_key_of_entry(
+            &state.keys_ks,
+            entry,
+            &self_keys.signing.record_id,
+        )
+        .await?;
+    }
     let issuer_secret = load_vta_issuer_secret(state, &vta_did, "credentials-issue").await?;
 
-    let now = Utc::now();
     let expires = now + Duration::seconds(params.validity_seconds as i64);
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
 
@@ -169,6 +223,28 @@ pub async fn issue_credential(
 
     store_put(&state.issued_credentials_ks, &record).await?;
     Ok(record)
+}
+
+/// Refuse a validity that ends after `entry`, the caller's own, does.
+fn require_within_entry(
+    entry: Option<&vti_common::acl::AclEntry>,
+    now_secs: u64,
+    requested_seconds: u64,
+) -> Result<(), IssueRefusal> {
+    let Some(end) = entry.and_then(|e| e.expires_at) else {
+        return Ok(());
+    };
+    let max_seconds = end.saturating_sub(now_secs);
+    if requested_seconds <= max_seconds {
+        return Ok(());
+    }
+    Err(IssueRefusal::ValidityTooLong {
+        requested_seconds,
+        max_seconds,
+        latest: DateTime::from_timestamp(end as i64, 0)
+            .map(rfc3339)
+            .unwrap_or_else(|| end.to_string()),
+    })
 }
 
 /// Revoke a previously-issued credential by id.

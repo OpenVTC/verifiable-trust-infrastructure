@@ -303,8 +303,7 @@ pub(super) async fn handle_mnemonic_export(
 }
 
 async fn entitled(state: &AppState, auth: &AuthClaims) -> Result<(), AppError> {
-    auth.require_super_admin()?;
-    operations::keys::ensure_may_export(&state.acl_ks, auth, "attestation/mnemonic-export").await
+    operations::attestation::require_root_seed(state, auth, transport::audit_channel()).await
 }
 
 /// The request is the caller's own signed document, addressed to this VTA and

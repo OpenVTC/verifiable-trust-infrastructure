@@ -11,6 +11,7 @@
 //! (`keyspaces::BACKED_UP` ∪ `EXCLUDED_FROM_BACKUP` == `ALL`) guarantees
 //! no keyspace is silently omitted.
 
+pub(crate) mod config_copy;
 /// The operations its Trust Tasks run, over their generated payloads (#2574).
 pub(crate) mod ops;
 use std::collections::BTreeMap;
@@ -286,6 +287,71 @@ pub async fn import_backup(
     password: &str,
     confirm: bool,
 ) -> Result<ImportResult, TaskError> {
+    import_backup_for(state, secret_store, envelope, password, confirm, None).await
+}
+
+/// [`import_backup`], audited as `actor`'s before the import counts as complete.
+pub(crate) async fn import_backup_for(
+    state: &AppState,
+    secret_store: &dyn SecretStore,
+    envelope: &BackupEnvelope,
+    password: &str,
+    confirm: bool,
+    actor: Option<&str>,
+) -> Result<ImportResult, TaskError> {
+    // One restore at a time: a second would clear what the first replays, and take down the
+    // sentinel the first still needs.
+    let _restoring = if confirm {
+        Some(state.elections.lock_restore().ok_or_else(|| {
+            AppError::Conflict(
+                "a backup is already being imported; nothing was changed by this request. Wait \
+                 for that import to end"
+                    .into(),
+            )
+        })?)
+    } else {
+        None
+    };
+    let done = import(state, secret_store, envelope, password, confirm, actor).await;
+    if confirm && done.is_err() {
+        config_copy::remove_if_untouched(&state.config.read().await.config_path);
+    }
+    match done {
+        Err(TaskError::App(e)) if import_in_progress(&state.config_ks).await? => {
+            tracing::error!(error = %e, security_alert = true, "{UNFINISHED_IMPORT}");
+            Err(TaskError::App(AppError::Conflict(UNFINISHED_IMPORT.into())))
+        }
+        done => done,
+    }
+}
+
+/// What an operator is told of an import that failed after it began to replace the community's
+/// state. What failed is in the service's log, as for any internal error.
+const UNFINISHED_IMPORT: &str = "the import did not finish, so this community's state is partly restored. No ticket is issued \
+     and no election is created until an import completes. The service logged what failed; fix \
+     that. Then, on the community's host, stop the service, run `vtc admin import-backup <FILE>` \
+     with the same backup, as the user the service runs as and with the service's `--config`, and start the service again (see \"Interrupted imports\" in \
+     docs/03-vtc/backup-restore.md)";
+
+/// A backup that opened under its password and may be restored here.
+struct Checked {
+    payload: BackupPayload,
+    counts: BTreeMap<String, usize>,
+    acl_rows: Vec<(
+        Vec<u8>,
+        crate::acl::VtcAclEntry,
+        crate::acl::migrate::Migrated,
+    )>,
+    regrant: String,
+}
+
+/// Every check an import makes before it changes anything. `running_did` is the DID this VTC is
+/// configured with.
+fn check(
+    running_did: Option<&str>,
+    envelope: &BackupEnvelope,
+    password: &str,
+) -> Result<Checked, TaskError> {
     // `vtc/backup/import:decryptionFailed` — the GCM tag did not verify, so
     // the password is wrong or the ciphertext was altered. The envelope's
     // shape checks (format, KDF bounds, encodings) stay undeclared 400s.
@@ -295,10 +361,7 @@ pub async fn import_backup(
     })?;
 
     // Identity guard before any mutation.
-    {
-        let running = state.config.read().await.vtc_did.clone();
-        check_vtc_did_compatibility(running.as_deref(), payload.config.vtc_did.as_deref())?;
-    }
+    check_vtc_did_compatibility(running_did, payload.config.vtc_did.as_deref())?;
 
     let counts: BTreeMap<String, usize> = payload
         .keyspaces
@@ -312,39 +375,90 @@ pub async fn import_backup(
     // it, and the preview reports the same re-grants the import will.
     let acl_rows = migrate_acl_rows(&payload)?;
     let regrant = regrant_note(&acl_rows);
+    Ok(Checked {
+        payload,
+        counts,
+        acl_rows,
+        regrant,
+    })
+}
+
+fn preview_of(
+    payload: &BackupPayload,
+    counts: BTreeMap<String, usize>,
+    regrant: &str,
+) -> ImportResult {
+    ImportResult {
+        status: "preview".into(),
+        source_did: payload.config.vtc_did.clone(),
+        counts,
+        message: format!(
+            "Preview only — pass confirm=true to apply. This will overwrite all community \
+             state.{regrant}"
+        ),
+    }
+}
+
+/// The preview of [`import_backup`] without a running service: what `vtc admin import-backup`
+/// shows before it asks. Nothing is read from the store or written.
+///
+/// # Errors
+/// What an import would be refused for: the password, the file, or another community's DID.
+pub fn preview_backup(
+    running_did: Option<&str>,
+    envelope: &BackupEnvelope,
+    password: &str,
+) -> Result<ImportResult, TaskError> {
+    let c = check(running_did, envelope, password)?;
+    Ok(preview_of(&c.payload, c.counts, &c.regrant))
+}
+
+async fn import(
+    state: &AppState,
+    secret_store: &dyn SecretStore,
+    envelope: &BackupEnvelope,
+    password: &str,
+    confirm: bool,
+    actor: Option<&str>,
+) -> Result<ImportResult, TaskError> {
+    let running = state.config.read().await.vtc_did.clone();
+    let Checked {
+        payload,
+        counts,
+        acl_rows,
+        regrant,
+    } = check(running.as_deref(), envelope, password)?;
 
     if !confirm {
-        return Ok(ImportResult {
-            status: "preview".into(),
-            source_did: payload.config.vtc_did.clone(),
-            counts,
-            message: format!(
-                "Preview only — pass confirm=true to apply. This will overwrite all community \
-                 state.{regrant}"
-            ),
-        });
+        return Ok(preview_of(&payload, counts, &regrant));
     }
+
+    // Before anything changes: a write of the configuration file that is cut short would take
+    // the operator's own settings with it.
+    let config_changes =
+        keep_config(state, &payload.config, payload.key_bundle_hex.as_deref()).await?;
 
     // Crash-safety: stamp the sentinel (in the excluded `config`
     // keyspace, so it survives the clear) + flush before mutating. The
     // value is *when*, not just *that* — purely informational (a refusal
     // message or `discard-interrupted-import` names it); it carries no
-    // expiry, see [`IMPORT_IN_PROGRESS_KEY`].
+    // expiry, see [`IMPORT_IN_PROGRESS_KEY`]. While it stands no ticket is
+    // issued: one under way is waited for, and is cleared with the rest.
+    let stamp = Utc::now().to_rfc3339();
+    let issuing = state.elections.restore_begins().await;
     state
         .config_ks
-        .insert_raw(
-            IMPORT_IN_PROGRESS_KEY.to_vec(),
-            Utc::now().to_rfc3339().into_bytes(),
-        )
+        .insert_raw(IMPORT_IN_PROGRESS_KEY.to_vec(), stamp.clone().into_bytes())
         .await?;
     state.config_ks.persist().await?;
+    drop(issuing);
 
     // Clear every backed-up keyspace, then replay.
     for name in keyspaces::BACKED_UP {
         let ks = backed_up_handle(state, name).ok_or_else(|| {
             AppError::Internal(format!("backup: no AppState handle for keyspace '{name}'"))
         })?;
-        clear_keyspace(ks).await?;
+        clear_backed_up(name, ks).await?;
     }
     for dump in &payload.keyspaces {
         // Ignore a keyspace the dump names but we don't back up (forward
@@ -370,31 +484,26 @@ pub async fn import_backup(
         ks.persist().await?;
     }
 
+    // A restored election issues no more tickets: those issued after the backup are not in it,
+    // and their holders could take a second (VTI-VOT-022). At once after the replay, before
+    // anything else that can fail, and durable before the sentinel goes.
+    close_issuance_after_restore(state).await?;
+
     // Restore identity config + the signing key bundle.
     apply_config(
         state,
         secret_store,
         &payload.config,
         payload.key_bundle_hex.as_deref(),
+        config_changes,
     )
     .await?;
 
-    // A restored election issues no more tickets: those issued after the backup are not in it,
-    // and their holders could take a second (VTI-VOT-022). Before the sentinel goes, so an
-    // import that fails here is still an interrupted one.
-    close_issuance_after_restore(state).await?;
-
-    // Done — clear the sentinel + flush.
-    state
-        .config_ks
-        .remove(IMPORT_IN_PROGRESS_KEY.to_vec())
-        .await?;
-    state.config_ks.persist().await?;
-
     // A restore never carries a sealed storage credential: every one held is destroyed,
     // and a restored `sealed` config reports `required` until an administrator sets it
-    // again (`vtc/storage/credentials/set/0.3` item 7). Before the reload, so no store
-    // is built over a credential that was set for the community as it was.
+    // again (`vtc/storage/credentials/set/0.3` item 7). Before the sentinel goes, so that an
+    // import that dies here is not taken for complete, and before the reload, so no store is
+    // built over a credential that was set for the community as it was.
     if let Some(sealed) = state.room_storage.sealed_credentials() {
         match sealed.clear().await {
             Ok(0) => {}
@@ -409,6 +518,34 @@ pub async fn import_backup(
             }
         }
     }
+    // Before the sentinel goes too: a completed import is always in the audit log.
+    if let (Some(actor), Some(writer)) = (actor, state.audit_writer.as_ref()) {
+        writer
+            .write(
+                actor,
+                None,
+                vtc_audit::AuditEvent::BackupImported(vtc_audit::BackupData {
+                    keyspace_count: counts.len() as u32,
+                    vtc_did: payload.config.vtc_did.clone(),
+                }),
+            )
+            .await?;
+    }
+
+    // Done — clear the sentinel + flush. Only this import's own: another's says that its
+    // replay has not ended.
+    if import_in_progress_since(&state.config_ks).await?.as_deref() != Some(stamp.as_str()) {
+        return Err(TaskError::App(AppError::Internal(
+            "backup import: the import marker is not the one this import set".into(),
+        )));
+    }
+    state
+        .config_ks
+        .remove(IMPORT_IN_PROGRESS_KEY.to_vec())
+        .await?;
+    state.config_ks.persist().await?;
+    config_copy::remove(&state.config.read().await.config_path);
+
     // The restored configs, not the ones this process opened with.
     if let Err(e) = state.room_storage.reload_stores().await {
         tracing::warn!(error = %e, "backup import: storage configs not reloaded; the restart reloads them");
@@ -602,11 +739,8 @@ pub async fn import_in_progress_since(
 /// and never implied by the sentinel's age.
 ///
 /// This is the "start over from empty" recovery, not a restore: it does
-/// not re-apply the original backup, because that bundle isn't
-/// necessarily still at hand (and this runs offline, with no password
-/// prompt). An operator who still has the bundle should prefer re-running
-/// the normal import with it once this clears the sentinel — that
-/// restores real state instead of leaving the community empty.
+/// not re-apply the original backup. An operator who has it runs `vtc admin import-backup`
+/// instead, which replaces the half-applied state with the backup's.
 ///
 /// Returns the interrupted import's stamp (as read, unparsed) if a
 /// sentinel was present and has now been cleared; `None` if there was
@@ -625,6 +759,19 @@ pub async fn discard_interrupted_import(store: &Store) -> Result<Option<String>,
     config_ks.remove(IMPORT_IN_PROGRESS_KEY.to_vec()).await?;
     config_ks.persist().await?;
     Ok(Some(since))
+}
+
+/// Empty what an interrupted import left, before a service is brought up over it to import again
+/// (`server::import_backup_offline`): half a community is nothing to open. The sentinel stays.
+/// Returns whether there was one.
+pub(crate) async fn clear_partly_restored(store: &Store) -> Result<bool, AppError> {
+    if !import_in_progress(&store.keyspace(keyspaces::CONFIG)?).await? {
+        return Ok(false);
+    }
+    for name in keyspaces::BACKED_UP {
+        clear_backed_up(name, &store.keyspace(name)?).await?;
+    }
+    Ok(true)
 }
 
 /// Test-only: stamp the import-in-progress sentinel as if an import had
@@ -728,6 +875,11 @@ fn backed_up_handle<'a>(state: &'a AppState, name: &str) -> Option<&'a KeyspaceH
     })
 }
 
+/// Clear keyspace `name` before a replay.
+async fn clear_backed_up(_name: &str, ks: &KeyspaceHandle) -> Result<(), AppError> {
+    clear_keyspace(ks).await
+}
+
 /// Remove every row from a keyspace (whole-keyspace clear — VTC
 /// keyspaces are single-purpose, unlike the VTA's prefix-shared ones).
 async fn clear_keyspace(ks: &KeyspaceHandle) -> Result<(), AppError> {
@@ -743,32 +895,64 @@ async fn clear_keyspace(ks: &KeyspaceHandle) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Apply the config snapshot + restore the signing key bundle, then
-/// persist `config.toml`.
-async fn apply_config(
+/// Whether the import changes `config.toml`; if so, a copy of it is kept beside
+/// it first ([`config_copy`]).
+///
+/// Against the file, not the running configuration, which an earlier attempt or
+/// the environment may have changed.
+///
+/// # Errors
+/// The file is damaged or cannot be read or copied. Nothing was changed.
+async fn keep_config(
     state: &AppState,
-    secret_store: &dyn SecretStore,
     bc: &BackupConfig,
     key_bundle_hex: Option<&str>,
-) -> Result<(), AppError> {
-    // Restore the bundle first. The config-secret backend is read-only
-    // at runtime (its bytes live inline in config.toml), so for it we
-    // write the hex into the config; every other backend takes a `set`.
-    if let Some(hex_s) = key_bundle_hex {
-        let bundle_bytes = hex::decode(hex_s)
-            .map_err(|e| AppError::Validation(format!("backup: bad key_bundle hex: {e}")))?;
-        let is_inline = state.config.read().await.secrets.secret.is_some();
-        if is_inline {
-            state.config.write().await.secrets.secret = Some(hex::encode(&bundle_bytes));
-        } else {
-            secret_store
-                .set(&bundle_bytes)
-                .await
-                .map_err(|e| AppError::SecretStore(format!("backup: restore key bundle: {e}")))?;
+) -> Result<bool, AppError> {
+    let (path, is_inline) = {
+        let config = state.config.read().await;
+        (config.config_path.clone(), config.secrets.secret.is_some())
+    };
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => {
+            return Err(AppError::Conflict(format!(
+                "{} could not be read: {e}. Nothing was changed",
+                path.display()
+            )));
         }
+    };
+    config_copy::check(&path)?;
+    // The parser's message quotes the file, which may hold a secret.
+    let file: crate::config::AppConfig = toml::from_str(&contents).map_err(|_| {
+        AppError::Conflict(format!(
+            "{} does not parse. Nothing was changed; repair it and import again",
+            path.display()
+        ))
+    })?;
+    let mut restored = file.clone();
+    restore_into(&mut restored, bc, key_bundle_hex.filter(|_| is_inline));
+    let text = |config: &crate::config::AppConfig| {
+        toml::to_string(config)
+            .map_err(|e| AppError::Config(format!("failed to serialize config: {e}")))
+    };
+    if text(&file)? == text(&restored)? {
+        return Ok(false);
     }
+    config_copy::keep(&path, contents.as_bytes())?;
+    Ok(true)
+}
 
-    let mut cfg = state.config.write().await;
+/// Set in `cfg` what a backup restores: its config snapshot and, for a
+/// configuration that holds the key bundle inline, that.
+fn restore_into(
+    cfg: &mut crate::config::AppConfig,
+    bc: &BackupConfig,
+    inline_key_bundle: Option<&str>,
+) {
+    if let Some(hex) = inline_key_bundle {
+        cfg.secrets.secret = Some(hex.to_owned());
+    }
     if let Some(v) = &bc.vtc_did {
         cfg.vtc_did = Some(v.clone());
     }
@@ -787,7 +971,38 @@ async fn apply_config(
     if let Some(v) = &bc.jwt_signing_key {
         cfg.auth.jwt_signing_key = Some(v.clone());
     }
-    cfg.save()?;
+}
+
+/// Apply the config snapshot + restore the signing key bundle, then
+/// persist `config.toml` if it `changes`.
+async fn apply_config(
+    state: &AppState,
+    secret_store: &dyn SecretStore,
+    bc: &BackupConfig,
+    key_bundle_hex: Option<&str>,
+    changes: bool,
+) -> Result<(), AppError> {
+    // Restore the bundle first. The config-secret backend is read-only
+    // at runtime (its bytes live inline in config.toml), so for it we
+    // write the hex into the config; every other backend takes a `set`.
+    let is_inline = state.config.read().await.secrets.secret.is_some();
+    if let Some(hex_s) = key_bundle_hex {
+        let bundle_bytes = hex::decode(hex_s)
+            .map_err(|e| AppError::Validation(format!("backup: bad key_bundle hex: {e}")))?;
+        if !is_inline {
+            secret_store
+                .set(&bundle_bytes)
+                .await
+                .map_err(|e| AppError::SecretStore(format!("backup: restore key bundle: {e}")))?;
+        }
+    }
+
+    let mut cfg = state.config.write().await;
+    restore_into(&mut cfg, bc, key_bundle_hex.filter(|_| is_inline));
+    if changes {
+        cfg.save()?;
+        config_copy::config_written(&cfg.config_path).map_err(AppError::Io)?;
+    }
     Ok(())
 }
 

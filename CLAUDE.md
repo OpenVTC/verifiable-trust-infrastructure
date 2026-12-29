@@ -83,7 +83,6 @@ Layer 4 (longest internal chain 4):
   vta-persona            → vti-common
   vta-policy             → vta-sdk, vti-common
   vta-vault              → vta-sdk, vti-common
-  vta-webvh              → vta-sdk, vti-common
   vtc-audit              → vti-common
   vti-rooms              → vti-common, vti-specs-rooms
   vti-secrets            → vta-sdk, vti-common
@@ -124,6 +123,7 @@ Layer 7 (longest internal chain 7):
   vta-external           → vta-keys, vta-sdk, vti-common, vti-specs
   vta-tee                → vta-config, vta-keys, vta-keyspaces, vta-support,
                            vti-common
+  vta-webvh              → vta-sdk, vta-support, vti-common
   vtc-service            → vta-sdk, vtc-audit, vti-common, vti-oob-server,
                            vti-rooms, vti-rooms-dtg, vti-rooms-host,
                            vti-secrets, vti-specs, vti-trust-task-server,

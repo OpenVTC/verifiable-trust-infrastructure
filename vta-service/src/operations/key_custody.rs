@@ -23,7 +23,7 @@ use vti_common::store::KeyspaceHandle;
 
 use crate::audit;
 use crate::auth::AuthClaims;
-use crate::contexts::{get_context, list_contexts};
+use crate::contexts::{get_context, list_contexts, list_contexts_strict};
 use crate::error::AppError;
 use crate::keys::KeyRecord;
 use crate::keys::custody::{self, CustodyViolation, RecordKey};
@@ -359,6 +359,42 @@ pub async fn require_referenced_key_in_scope(
     Ok(())
 }
 
+/// Rule 8: require that `record` is `context_id`'s own key, by its record and
+/// by the owner of its derivation path among the contexts that exist now, read
+/// whole. Audits a refusal.
+///
+/// Call this **after** the caller's scope check on the key, so a caller learns
+/// it only of a key it could already reach, and before recording an existing key
+/// again in `context_id` (a new DID's verification method named by
+/// `signingKeyId` / `kaKeyId`), so no record in one context carries a key from
+/// another's hierarchy.
+pub async fn require_key_of_context(
+    contexts_ks: &KeyspaceHandle,
+    record: &KeyRecord,
+    context_id: &str,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    let contexts = list_contexts_strict(contexts_ks).await?;
+    let pairs = contexts
+        .iter()
+        .map(|c| (c.id.as_str(), c.base_path.as_str()));
+    if let Err(v) = custody::check_key_of_context(record, context_id, pairs) {
+        report(
+            audit_sink,
+            actor,
+            &v,
+            Some(&record.key_id),
+            Some(context_id),
+            channel,
+        )
+        .await;
+        return Err(v.into());
+    }
+    Ok(())
+}
+
 /// Authorize a caller-chosen derivation path for a new key record (rules 3–5).
 ///
 /// Only a super-admin may choose a path at all. Everyone else is allocated one
@@ -548,6 +584,25 @@ async fn report(
         Some(&reason),
     )
     .await;
+}
+
+/// Delete the record of `key_id`. What it says of the key, its names and the
+/// context it was in is kept first ([`vta_support::ties`]): the same key may
+/// still be kept under another record.
+pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result<(), AppError> {
+    let store_key = crate::keys::store_key(key_id);
+    if let Some(raw) = keys_ks.get_raw(store_key.clone()).await? {
+        match serde_json::from_slice(&raw) {
+            Ok(record) => vta_support::ties::keep_key(keys_ks, &record).await?,
+            Err(e) => tracing::error!(
+                security_alert = true,
+                key_id,
+                error = %e,
+                "a key record that cannot be read is deleted, and nothing is kept of it"
+            ),
+        }
+    }
+    keys_ks.remove(store_key).await
 }
 
 #[cfg(test)]

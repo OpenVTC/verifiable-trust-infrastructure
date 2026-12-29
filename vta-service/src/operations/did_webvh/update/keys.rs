@@ -389,11 +389,19 @@ pub(in crate::operations::did_webvh) async fn load_pre_rotation_signing_key(
 /// in the previous entry's `update_keys` set. Secrets minted with the
 /// default kid (a random base64url u64) fail this check with
 /// `verification_method 'X' must contain '#' with multibase key`.
+///
+/// `base_path` is the stored base of the context the DID's record is in, and
+/// the handle's path must lie inside it, as every key minted for the DID there
+/// does (VTI-KEY-030). A handle is found by the DID's SCID and outlives its
+/// record, so the record alone does not say the key is its context's. Refused
+/// before the seed is read.
 pub(in crate::operations::did_webvh) async fn derive_secret_for_handle(
     keys_ks: &KeyspaceHandle,
     seed_store: &dyn SeedStore,
+    base_path: &str,
     handle: &WebvhKeyHandle,
 ) -> Result<Secret, UpdateDidWebvhError> {
+    require_in_base(base_path, handle)?;
     let seed = load_seed_bytes(keys_ks, seed_store, handle.seed_id)
         .await
         .map_err(|e| UpdateDidWebvhError::Persistence(format!("load seed: {e}")))?;
@@ -408,4 +416,59 @@ pub(in crate::operations::did_webvh) async fn derive_secret_for_handle(
     let mut secret = Secret::generate_ed25519(None, Some(derived.signing_key.as_bytes()));
     secret.id = format!("did:key:{mb}#{mb}", mb = handle.public_key);
     Ok(secret)
+}
+
+fn require_in_base(base_path: &str, handle: &WebvhKeyHandle) -> Result<(), UpdateDidWebvhError> {
+    if webvh_keys::lies_in_base(base_path, &handle.derivation_path)
+        .map_err(|e| UpdateDidWebvhError::Persistence(format!("{e}")))?
+    {
+        return Ok(());
+    }
+    tracing::error!(
+        audit = true,
+        security_alert = true,
+        scid = %handle.scid,
+        path = %handle.derivation_path,
+        base_path,
+        "DID update refused: its update key is another context's",
+    );
+    Err(UpdateDidWebvhError::SubjectAuthority(
+        "the key that signs this DID's log is not of the context its record is in. If the DID \
+         belongs to the context that keeps its keys, an operator puts its record there with \
+         `vta did-mgmt dids restore-log --context`"
+            .into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_handle_is_used_only_inside_its_records_base() {
+        let allowed = |path: &str| {
+            let handle = WebvhKeyHandle {
+                scid: "Q".into(),
+                version_id: "1-Q".into(),
+                hash: "Q".into(),
+                public_key: "z".into(),
+                derivation_path: path.into(),
+                seed_id: None,
+                role: WebvhKeyRole::UpdateKey,
+                label: String::new(),
+                created_at: Utc::now(),
+            };
+            require_in_base("m/26'/2'/1'", &handle).is_ok()
+        };
+        assert!(allowed("m/26'/2'/1'/0'"));
+        for other in [
+            "m/26'/2'/1'",
+            "m/26'/2'/10'/0'",
+            "m/26'/2'/2'/0'",
+            "",
+            "imported",
+        ] {
+            assert!(!allowed(other), "{other}");
+        }
+    }
 }

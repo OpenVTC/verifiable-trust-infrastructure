@@ -84,6 +84,15 @@ pub struct WebvhKeyHandle {
     pub created_at: DateTime<Utc>,
 }
 
+/// Whether the key at `path` is of the context whose keys lie under `base`.
+pub fn lies_in_base(
+    base: &str,
+    path: &str,
+) -> Result<bool, crate::keys::custody::CustodyViolation> {
+    use crate::keys::custody::{is_strictly_within, parse_path};
+    Ok(is_strictly_within(&parse_path(base)?, &parse_path(path)?))
+}
+
 const ACTIVE_PREFIX: &str = "webvh:";
 const SUPERSEDED_PREFIX: &str = "superseded:webvh:";
 
@@ -160,6 +169,24 @@ pub async fn find_handle_by_hash(
         }
     }
     Ok(None)
+}
+
+/// Every handle of `scid`, active and superseded: every key this VTA ever
+/// derived to authorize or pre-rotate the identifier's log.
+pub async fn all_handles(
+    keys_ks: &KeyspaceHandle,
+    scid: &str,
+) -> Result<Vec<WebvhKeyHandle>, AppError> {
+    let mut out = Vec::new();
+    for prefix in [ACTIVE_PREFIX, SUPERSEDED_PREFIX] {
+        let prefix = format!("{prefix}{scid}:");
+        for raw in keys_ks.prefix_keys(prefix.as_bytes().to_vec()).await? {
+            if let Some(handle) = keys_ks.get::<WebvhKeyHandle>(raw).await? {
+                out.push(handle);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Move every handle for `(scid, version_id)` from the active prefix

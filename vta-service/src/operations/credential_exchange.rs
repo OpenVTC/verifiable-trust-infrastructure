@@ -47,7 +47,7 @@ use uuid::Uuid;
 use vta_sdk::protocols::credential_exchange::Oid4vpSession;
 use vta_sdk::protocols::credential_exchange::{IssueBody, PresentBody, QueryBody, RequestBody};
 use vti_common::error::AppError;
-use vti_common::store::KeyspaceHandle;
+use vti_common::store::{Batch, KeyspaceHandle};
 
 use crate::auth::AuthClaims;
 use crate::keys::seed_store::SeedStore;
@@ -648,7 +648,7 @@ async fn present_single(
 ) -> Result<Value, AppError> {
     match &stored.format {
         CredentialFormat::SdJwtVc => {
-            let compact = vault::present_sd_jwt_vc(
+            let compact = vault::present_sd_jwt_vc_as_read(
                 vault,
                 &stored.id,
                 consent_record_id,
@@ -658,6 +658,7 @@ async fn present_single(
                 iat_unix,
                 status_resolver,
                 now,
+                Some(&stored.body),
             )
             .await?;
             Ok(Value::String(compact))
@@ -665,7 +666,7 @@ async fn present_single(
         CredentialFormat::EddsaJcs2022 => {
             // The DI VP is a JSON object, not a compact string — carry it through
             // as structured JSON.
-            let vp = vault::present_di_vc(
+            let vp = vault::present_di_vc_as_read(
                 vault,
                 &stored.id,
                 consent_record_id,
@@ -674,6 +675,7 @@ async fn present_single(
                 verifier_aud,
                 status_resolver,
                 now,
+                Some(&stored.body),
             )
             .await?;
             Ok(serde_json::from_str(&vp).unwrap_or(Value::String(vp)))
@@ -785,6 +787,7 @@ async fn present_matched_set(
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     matches: &[HeldMatch],
+    approved: Option<&pending::Bodies>,
     query: &QueryBody,
     verifier_did: &str,
     status_resolver: Option<&dyn crate::vault::status::StatusListResolver>,
@@ -800,6 +803,15 @@ async fn present_matched_set(
             .ok_or_else(|| {
                 AppError::Internal(format!("matched credential `{}` is gone", m.credential_id))
             })?;
+        // What was approved is what is presented: `stored` is the read that the
+        // presentation is built from.
+        if approved.is_some_and(|bodies| !bodies.has(&stored)) {
+            return Err(AppError::Conflict(format!(
+                "credential `{}` was replaced since it was listed for approval, so nothing was \
+                 presented; deny the request, and let the verifier ask again to review it",
+                stored.id
+            )));
+        }
         // The claims the query asks to disclose — the leaf of each disclosed path.
         let claims: Vec<String> = m
             .disclosed_paths
@@ -1043,6 +1055,48 @@ pub async fn present_query(
 ) -> Result<PresentOutcome, AppError> {
     // No early return on an empty match: the same work runs, and the same
     // decision below is reached, whether or not anything is held.
+    let matched = presentable_matches(vault, contexts_ks, query, verifier_did).await?;
+
+    if !policy.trusted_verifiers.contains(verifier_did) {
+        // Defer — list every credential the query would disclose for the
+        // approver. Possibly none: the verifier is answered the same way.
+        return Ok(PresentOutcome::ConsentRequired {
+            verifier_did: verifier_did.to_string(),
+            requested: requested_from_matches(matched),
+            purpose: query.purpose.clone(),
+        });
+    }
+    if matched.is_empty() {
+        return Err(AppError::NotFound(NO_PRESENTABLE_MATCH.to_string()));
+    }
+
+    let present = present_matched_set(
+        vault,
+        keys_ks,
+        contexts_ks,
+        seed_store,
+        audit,
+        auth,
+        &matched,
+        None,
+        query,
+        verifier_did,
+        status_resolver,
+        now,
+    )
+    .await?;
+    Ok(PresentOutcome::Presented(present))
+}
+
+/// The held credentials that satisfy `query` and that context policy lets
+/// `verifier_did` see: what a query may disclose, whether it is shown to an
+/// operator or presented.
+async fn presentable_matches(
+    vault: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    query: &QueryBody,
+    verifier_did: &str,
+) -> Result<Vec<HeldMatch>, AppError> {
     let mut matched = match_vault(vault, &query.dcql_query, query.oid4vp_session.as_ref()).await?;
 
     // Context-policy guardrail (resource-bound, actor-independent): each matched
@@ -1074,36 +1128,25 @@ pub async fn present_query(
             filtered.push(m);
         }
     }
-    let matched = filtered;
+    Ok(filtered)
+}
 
-    if !policy.trusted_verifiers.contains(verifier_did) {
-        // Defer — list every credential the query would disclose for the
-        // approver. Possibly none: the verifier is answered the same way.
-        return Ok(PresentOutcome::ConsentRequired {
-            verifier_did: verifier_did.to_string(),
-            requested: matched.into_iter().map(requested_from_match).collect(),
-            purpose: query.purpose.clone(),
-        });
-    }
-    if matched.is_empty() {
-        return Err(AppError::NotFound(NO_PRESENTABLE_MATCH.to_string()));
-    }
+/// The approver-facing view of `matches`, in one fixed order so that two of
+/// them compare.
+fn requested_from_matches(matches: Vec<HeldMatch>) -> Vec<RequestedCredential> {
+    let mut requested: Vec<_> = matches.into_iter().map(requested_from_match).collect();
+    sort_requested(&mut requested);
+    requested
+}
 
-    let present = present_matched_set(
-        vault,
-        keys_ks,
-        contexts_ks,
-        seed_store,
-        audit,
-        auth,
-        &matched,
-        query,
-        verifier_did,
-        status_resolver,
-        now,
-    )
-    .await?;
-    Ok(PresentOutcome::Presented(present))
+fn sort_requested(requested: &mut [RequestedCredential]) {
+    requested.sort_by(|a, b| {
+        (&a.credential_query_id, &a.credential_id, &a.claims).cmp(&(
+            &b.credential_query_id,
+            &b.credential_id,
+            &b.claims,
+        ))
+    });
 }
 
 /// Project a [`HeldMatch`] into the approver-facing [`RequestedCredential`] (the
@@ -1142,6 +1185,369 @@ pub mod pending {
         format!("{PREFIX}{id}").into_bytes()
     }
 
+    /// The row beside a record that has the rest of what its id is made from
+    /// ([`Basis`]), keyed by the same id. A record from before these rows has
+    /// none.
+    const THREAD_PREFIX: &str = "pending-present-thread:";
+
+    fn thread_key(id: &str) -> Vec<u8> {
+        format!("{THREAD_PREFIX}{id}").into_bytes()
+    }
+
+    /// What an approval id is a digest of, so it is never taken for another.
+    const ID_DOMAIN: &str = "vta/credential-exchange/pending-presentation/v1";
+
+    /// How many deferrals one verifier may have waiting.
+    pub const MAX_PER_VERIFIER: usize = 16;
+    /// How many deferrals may wait altogether. A security limit, beside the one
+    /// for each verifier.
+    pub const MAX_TOTAL: usize = 1_000;
+    /// How large a deferral may be as it is stored. [`MAX_TOTAL`] of these stay
+    /// below 16 MiB, the most that a store returns in one read. So do their
+    /// [`Basis`] rows, which are read apart: for each credential one has the id
+    /// and a digest, little more than the record has for it.
+    pub const MAX_RECORD_BYTES: usize = 12 * 1024;
+    // 512 for a row's key, the approval id and what encryption adds.
+    const _: () = assert!(MAX_TOTAL * (MAX_RECORD_BYTES + 512) < 16 * 1024 * 1024);
+    /// How long the thread id of a deferral may be.
+    pub const MAX_THREAD_BYTES: usize = 256;
+
+    fn require_size(what: &str, bytes: usize, most: usize) -> Result<(), AppError> {
+        if bytes <= most {
+            return Ok(());
+        }
+        Err(AppError::Conflict(format!(
+            "the {what} is too large to defer: {bytes} bytes, at most {most}"
+        )))
+    }
+
+    /// Held while deferrals are counted and one is added, and while they are
+    /// swept.
+    static WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// The records an approval of this process works on. A taken record that is
+    /// not here lost its approval, to a restart for one.
+    static IN_HAND: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+
+    fn in_hand() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+        IN_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A record's place in [`IN_HAND`], given up when the approval ends in
+    /// whatever way.
+    struct InHand(String);
+
+    impl InHand {
+        fn new(id: &str) -> Option<Self> {
+            in_hand()
+                .insert(id.to_string())
+                .then(|| Self(id.to_string()))
+        }
+    }
+
+    impl Drop for InHand {
+        fn drop(&mut self) {
+            in_hand().remove(&self.0);
+        }
+    }
+
+    /// What an approval stands on beside the record's own members.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    pub(super) struct Basis {
+        verifier_did: String,
+        /// The thread the verifier asked on.
+        pub(super) thread: String,
+        pub(super) bodies: Bodies,
+        /// Random, so that each deferral has an id of its own.
+        salt: String,
+    }
+
+    /// The SHA-256 of each listed credential's stored body, by its id:
+    /// what an approval covers beside the list.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    pub(super) struct Bodies(std::collections::BTreeMap<String, String>);
+
+    impl Bodies {
+        async fn read(
+            vault: &KeyspaceHandle,
+            requested: &[RequestedCredential],
+        ) -> Result<Self, AppError> {
+            let mut bodies = std::collections::BTreeMap::new();
+            for one in requested {
+                if let Some(cred) = vault::storage::get(vault, &one.credential_id).await? {
+                    bodies.insert(cred.id.clone(), digest_of(&cred));
+                }
+            }
+            Ok(Self(bodies))
+        }
+
+        /// Whether `cred` is as it was when it was listed.
+        pub(super) fn has(&self, cred: &StoredCredential) -> bool {
+            self.0.get(&cred.id) == Some(&digest_of(cred))
+        }
+    }
+
+    fn digest_of(cred: &StoredCredential) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(&cred.body))
+    }
+
+    /// What is deferred: who asked, on which thread, what, and which
+    /// credentials answer it. Two of these being equal is the same deferral.
+    fn content_of(record: &PendingPresentation, basis: &Basis) -> Value {
+        serde_json::json!({
+            "verifierDid": record.verifier_did,
+            "thread": basis.thread,
+            "query": record.query,
+            "requested": record.requested,
+            "bodies": basis.bodies,
+        })
+    }
+
+    /// The approval id of a deferral: a digest over its content and its salt.
+    /// An approval names nothing but this id
+    /// (`credential-exchange/pending/approve/0.1`), so it can only ever mean
+    /// what the operator was shown under it, once.
+    fn id_of(record: &PendingPresentation, basis: &Basis) -> Result<String, AppError> {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json_canonicalizer::to_vec(&serde_json::json!({
+            "domain": ID_DOMAIN,
+            "salt": basis.salt,
+            "content": content_of(record, basis),
+        }))
+        .map_err(|e| AppError::Internal(format!("pending presentation id: {e}")))?;
+        Ok(hex::encode(Sha256::digest(bytes)))
+    }
+
+    enum Admission {
+        New,
+        /// The same deferral is waiting already.
+        Waiting(Box<PendingPresentation>),
+        Refused(AppError),
+    }
+
+    async fn admit(
+        vault: &KeyspaceHandle,
+        record: &PendingPresentation,
+        basis: &Basis,
+        now: DateTime<Utc>,
+    ) -> Result<Admission, AppError> {
+        let (mut total, mut own) = (0, 0);
+        for (k, raw) in vault.prefix_iter_raw(THREAD_PREFIX).await? {
+            total += 1;
+            let Ok(row) = serde_json::from_slice::<Basis>(&raw) else {
+                continue;
+            };
+            if row.verifier_did != record.verifier_did {
+                continue;
+            }
+            own += 1;
+            if row.thread != basis.thread {
+                continue;
+            }
+            let id = String::from_utf8_lossy(&k[THREAD_PREFIX.len()..]).into_owned();
+            return Ok(match get(vault, &id).await? {
+                Some(held)
+                    if held.status == PendingStatus::Pending
+                        && held.expires_at > now
+                        && content_of(&held, &row) == content_of(record, basis) =>
+                {
+                    Admission::Waiting(Box::new(held))
+                }
+                _ => Admission::Refused(AppError::Conflict(
+                    "a query of this verifier is waiting, or being decided, on this thread".into(),
+                )),
+            });
+        }
+        Ok(if own >= MAX_PER_VERIFIER || total >= MAX_TOTAL {
+            Admission::Refused(AppError::Conflict(format!(
+                "too many deferred queries are waiting ({own} of this verifier, {total} in all)"
+            )))
+        } else {
+            Admission::New
+        })
+    }
+
+    /// Store a new deferral of `thread`, under an id of its own. The same
+    /// deferral again changes nothing and returns the one that waits.
+    ///
+    /// Refused while a different query of the same verifier waits on `thread`,
+    /// while an approval works on the one that waited there, for one larger than
+    /// [`MAX_RECORD_BYTES`] or on a thread longer than [`MAX_THREAD_BYTES`], and
+    /// past [`MAX_PER_VERIFIER`] or [`MAX_TOTAL`]. A record is never
+    /// replaced.
+    pub(super) async fn open(
+        vault: &KeyspaceHandle,
+        mut record: PendingPresentation,
+        thread: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PendingPresentation, AppError> {
+        // Before anything is read for it.
+        require_size("thread id", thread.len(), MAX_THREAD_BYTES)?;
+        require_size("query", encode(&record)?.len(), MAX_RECORD_BYTES)?;
+        sort_requested(&mut record.requested);
+        let basis = Basis {
+            verifier_did: record.verifier_did.clone(),
+            thread: thread.to_string(),
+            bodies: Bodies::read(vault, &record.requested).await?,
+            salt: hex::encode(rand::random::<[u8; 16]>()),
+        };
+        record.id = id_of(&record, &basis)?;
+        let _guard = WRITE_LOCK.lock().await;
+        let mut swept = false;
+        loop {
+            match admit(vault, &record, &basis, now).await? {
+                Admission::New => break,
+                Admission::Waiting(held) => return Ok(*held),
+                Admission::Refused(e) if swept => return Err(e),
+                // What stands in the way may only be waiting to be reclaimed.
+                Admission::Refused(_) => {
+                    sweep_locked(vault, now).await?;
+                    swept = true;
+                }
+            }
+        }
+        let mut batch = Batch::new();
+        batch.require_absent(key(&record.id));
+        batch.insert(key(&record.id), &record)?;
+        batch.insert(thread_key(&record.id), &basis)?;
+        if !vault.apply_batch(batch).await?.is_applied() {
+            return Err(AppError::Conflict("this query is already deferred".into()));
+        }
+        Ok(record)
+    }
+
+    /// A record as stored, for a write that must find it unchanged.
+    pub(super) struct Read {
+        raw: Vec<u8>,
+        pub(super) record: PendingPresentation,
+    }
+
+    pub(super) async fn read(vault: &KeyspaceHandle, id: &str) -> Result<Option<Read>, AppError> {
+        let Some(raw) = vault.get_raw(key(id)).await? else {
+            return Ok(None);
+        };
+        let record = serde_json::from_slice(&raw)
+            .map_err(|e| AppError::Internal(format!("pending record decode: {e}")))?;
+        Ok(Some(Read { raw, record }))
+    }
+
+    /// What `record`'s id is made from, or `None` for a record of an
+    /// earlier release.
+    pub(super) async fn basis_of(
+        vault: &KeyspaceHandle,
+        record: &PendingPresentation,
+    ) -> Result<Option<Basis>, AppError> {
+        let Some(basis) = vault.get::<Basis>(thread_key(&record.id)).await? else {
+            return Ok(None);
+        };
+        Ok((id_of(record, &basis)? == record.id).then_some(basis))
+    }
+
+    fn decided_elsewhere() -> AppError {
+        AppError::Conflict("this deferred presentation is being decided by another request".into())
+    }
+
+    /// Take the record for one approval: of two decisions on one id, one gets
+    /// it. While it is taken it is neither listed, decided again nor swept.
+    ///
+    /// Nothing may leave the VTA before [`Taken::finish`]. So a record that is
+    /// still stored was not presented, and one whose approval was cut short can
+    /// wait again ([`sweep`]).
+    pub(super) async fn take(vault: &KeyspaceHandle, read: Read) -> Result<Taken, AppError> {
+        let mut record = read.record;
+        // Before the write, so a sweep that finds the record taken finds it here.
+        let hand = InHand::new(&record.id).ok_or_else(decided_elsewhere)?;
+        record.status = PendingStatus::Approved;
+        let raw = encode(&record)?;
+        let mut batch = Batch::new();
+        batch
+            .require_unchanged(key(&record.id), read.raw.clone())
+            .insert_raw(key(&record.id), raw.clone());
+        if !vault.apply_batch(batch).await?.is_applied() {
+            return Err(decided_elsewhere());
+        }
+        Ok(Taken {
+            hand,
+            waiting: read.raw,
+            taken: raw,
+        })
+    }
+
+    fn encode(record: &PendingPresentation) -> Result<Vec<u8>, AppError> {
+        serde_json::to_vec(record)
+            .map_err(|e| AppError::Internal(format!("pending record encode: {e}")))
+    }
+
+    /// A record one approval holds ([`take`]).
+    pub(super) struct Taken {
+        hand: InHand,
+        waiting: Vec<u8>,
+        taken: Vec<u8>,
+    }
+
+    impl Taken {
+        /// The process that took it is gone.
+        #[cfg(test)]
+        pub(super) fn forget(&mut self) {
+            in_hand().remove(&self.hand.0);
+        }
+
+        /// Nothing was presented: the record waits again.
+        pub(super) async fn give_back(self, vault: &KeyspaceHandle) {
+            let id = &self.hand.0;
+            let mut batch = Batch::new();
+            batch
+                .require_unchanged(key(id), self.taken)
+                .insert_raw(key(id), self.waiting);
+            let error = match vault.apply_batch(batch).await {
+                Ok(done) if done.is_applied() => return,
+                Ok(_) => "it is gone".to_string(),
+                Err(e) => e.to_string(),
+            };
+            tracing::warn!(
+                pending = %id,
+                error,
+                "a deferred presentation that failed could not be put back; if it is not listed \
+                 again, the verifier must ask again"
+            );
+        }
+
+        /// End the deferral, so that what was made for it may leave. Refused
+        /// when this approval no longer holds the record.
+        pub(super) async fn finish(&self, vault: &KeyspaceHandle) -> Result<(), AppError> {
+            let id = &self.hand.0;
+            let mut batch = Batch::new();
+            batch
+                .require_unchanged(key(id), self.taken.clone())
+                .remove(key(id))
+                .remove(thread_key(id));
+            if vault.apply_batch(batch).await?.is_applied() {
+                Ok(())
+            } else {
+                Err(decided_elsewhere())
+            }
+        }
+    }
+
+    /// Delete the record as it was read.
+    pub(super) async fn remove_read(vault: &KeyspaceHandle, read: Read) -> Result<(), AppError> {
+        let id = &read.record.id;
+        let mut batch = Batch::new();
+        batch
+            .require_unchanged(key(id), read.raw)
+            .remove(key(id))
+            .remove(thread_key(id));
+        if vault.apply_batch(batch).await?.is_applied() {
+            Ok(())
+        } else {
+            Err(decided_elsewhere())
+        }
+    }
+
     /// Where a deferred presentation stands.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     #[serde(rename_all = "snake_case")]
@@ -1149,7 +1555,8 @@ pub mod pending {
     pub enum PendingStatus {
         /// Awaiting the holder's out-of-band approval.
         Pending,
-        /// Approved — the `vp_token` was produced and sent.
+        /// An approval works on it. Nothing was sent while the record is stored
+        /// so; it is deleted before the `vp_token` leaves.
         Approved,
         /// Denied by the holder; no presentation was made.
         Denied,
@@ -1160,15 +1567,16 @@ pub mod pending {
     /// re-present is byte-faithful (same nonce, same claims).
     #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
     pub struct PendingPresentation {
-        /// The approval id — the DIDComm thread id, so the verifier can be told
-        /// "your request `<id>` is pending" and a later present replies on-thread.
+        /// The approval id, of this one deferral. The thread a present replies
+        /// on is kept beside the record. A record of an earlier release can be
+        /// denied, not approved.
         pub id: String,
         /// The verifier that asked (the authcrypt sender). The presentation, once
         /// approved, binds to this audience.
         pub verifier_did: String,
-        /// Every held credential the query would disclose (informational — the
-        /// approve path re-matches to be robust to vault changes). What the
-        /// approver sees and authorizes.
+        /// Every held credential the query would disclose. What the approver
+        /// sees and authorizes: approval refuses if the vault answers the query
+        /// with anything else by then.
         pub requested: Vec<RequestedCredential>,
         /// The verifier's stated purpose, shown to the approver.
         pub purpose: String,
@@ -1184,7 +1592,9 @@ pub mod pending {
         pub expires_at: DateTime<Utc>,
     }
 
-    /// Persist (or overwrite) a pending-presentation record.
+    /// Persist (or overwrite) a pending-presentation record as it is. Not how a
+    /// query is deferred: that is [`super::defer_presentation`], and a record
+    /// stored here cannot be approved.
     pub async fn put(vault: &KeyspaceHandle, record: &PendingPresentation) -> Result<(), AppError> {
         vault.insert(key(&record.id), record).await
     }
@@ -1215,45 +1625,101 @@ pub mod pending {
     /// Delete a pending-presentation record by id. Idempotent — removing an
     /// absent id is a no-op.
     pub async fn remove(vault: &KeyspaceHandle, id: &str) -> Result<(), AppError> {
-        vault.remove(key(id)).await
+        let mut batch = Batch::new();
+        batch.remove(key(id)).remove(thread_key(id));
+        vault.apply_batch(batch).await?;
+        Ok(())
     }
 
     /// Reclaim pending-presentation records that can no longer be acted on, so
     /// the namespace doesn't grow unbounded at DIDComm message rate (P0.12).
-    /// A record is reclaimed when it is **terminal** (`Approved`/`Denied`) or
-    /// **stale** (`expires_at <= now` — its verifier nonce is no longer fresh,
-    /// so approval would refuse anyway). Undecodable rows are garbage that can
-    /// never be acted on, so they're reclaimed too (logged). Returns the count
-    /// removed.
+    /// A record is reclaimed when it is **terminal** (`Denied`, or `Approved` by
+    /// an earlier release) or **stale** (`expires_at <= now` — its verifier nonce
+    /// is no longer fresh, so approval would refuse anyway). Undecodable rows are
+    /// garbage that can never be acted on, so they're reclaimed too (logged).
+    /// Returns the count removed.
+    ///
+    /// A record an approval works on is left alone. One whose approval was cut
+    /// short, by a restart for one, was not presented: it waits again, for the
+    /// operator to decide.
     ///
     /// Tolerant by design (mirrors the steady-state list paths): one bad or
-    /// stuck row never aborts the whole pass — a delete that errors is left for
+    /// stuck row never aborts the whole pass — a write that errors is left for
     /// the next pass rather than failing the sweep.
     pub async fn sweep(vault: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
-        let raw = vault.prefix_iter_raw(PREFIX.as_bytes().to_vec()).await?;
+        let _guard = WRITE_LOCK.lock().await;
+        sweep_locked(vault, now).await
+    }
+
+    /// [`sweep`], with [`WRITE_LOCK`] held.
+    async fn sweep_locked(vault: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
+        let threads: std::collections::HashSet<Vec<u8>> = vault
+            .prefix_keys(THREAD_PREFIX)
+            .await?
+            .into_iter()
+            .map(|k| k[THREAD_PREFIX.len()..].to_vec())
+            .collect();
+        // Read after the thread rows, and none is added while the lock is held:
+        // a thread row without a record here has none.
+        let rows = vault.prefix_iter_raw(PREFIX.as_bytes().to_vec()).await?;
+        let mut orphans = threads.clone();
         let mut removed = 0usize;
-        for (k, v) in raw {
-            let reclaim = match serde_json::from_slice::<PendingPresentation>(&v) {
-                Ok(rec) => rec.status != PendingStatus::Pending || rec.expires_at <= now,
+        for (k, v) in rows {
+            let id = k.strip_prefix(PREFIX.as_bytes()).unwrap_or(&k).to_vec();
+            orphans.remove(&id);
+            // Every write below requires the row as it was read: a decision made
+            // meanwhile stands.
+            let mut batch = Batch::new();
+            batch.require_unchanged(k.clone(), v.clone());
+            let mut restores = false;
+            match serde_json::from_slice::<PendingPresentation>(&v) {
+                Ok(mut rec) => {
+                    let taken = rec.status == PendingStatus::Approved && threads.contains(&id);
+                    if taken && in_hand().contains(&rec.id) {
+                        continue;
+                    }
+                    if taken && rec.expires_at > now {
+                        restores = true;
+                        rec.status = PendingStatus::Pending;
+                        batch.insert_raw(k.clone(), encode(&rec)?);
+                    } else if rec.status == PendingStatus::Pending && rec.expires_at > now {
+                        continue;
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
                         "pending-present sweeper: reclaiming an undecodable record"
                     );
-                    true
-                }
-            };
-            if reclaim {
-                match vault.remove(k).await {
-                    Ok(()) => removed += 1,
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "pending-present sweeper: delete failed; retry next pass"
-                        );
-                    }
                 }
             }
+            if !restores {
+                batch
+                    .remove(k)
+                    .remove([THREAD_PREFIX.as_bytes(), &id].concat());
+            }
+            match vault.apply_batch(batch).await {
+                Ok(done) if !done.is_applied() => {}
+                Ok(_) if restores => tracing::warn!(
+                    pending = %String::from_utf8_lossy(&id),
+                    "the approval of a deferred presentation was cut short before anything was \
+                     sent; it waits for a decision again"
+                ),
+                Ok(_) => removed += 1,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "pending-present sweeper: write failed; retry next pass"
+                    );
+                }
+            }
+        }
+        // A thread row whose record is gone: an earlier release removed only the
+        // record.
+        for id in orphans {
+            vault
+                .remove([THREAD_PREFIX.as_bytes(), &id].concat())
+                .await?;
         }
         Ok(removed)
     }
@@ -1261,18 +1727,28 @@ pub mod pending {
 
 /// Record a deferred presentation for later out-of-band approval. Called by the
 /// wire layer when [`present_query`] returns [`PresentOutcome::ConsentRequired`].
-/// `id` is the request/thread id the verifier can poll on; `requested` is every
-/// credential the query would disclose.
+/// `thread` is the thread the verifier asked on; `requested` is every credential
+/// the query would disclose.
+///
+/// The returned record's `id`, which the operator approves, stands for the
+/// verifier, the thread, the query, `requested` and the stored credentials those
+/// name, in this one deferral. The same query again returns the record that waits
+/// already; once that is decided, it gets another id. A different one from the
+/// same verifier on the same thread is refused while that waits or is being
+/// approved, and so is one that is too large ([`pending::MAX_RECORD_BYTES`],
+/// [`pending::MAX_THREAD_BYTES`]) or past the number of deferrals kept
+/// ([`pending::MAX_PER_VERIFIER`], [`pending::MAX_TOTAL`]).
 pub async fn defer_presentation(
     vault: &KeyspaceHandle,
-    id: &str,
+    thread: &str,
     verifier_did: &str,
     requested: Vec<RequestedCredential>,
     query: &QueryBody,
     now: DateTime<Utc>,
 ) -> Result<pending::PendingPresentation, AppError> {
     let record = pending::PendingPresentation {
-        id: id.to_string(),
+        // Made when it is stored.
+        id: String::new(),
         verifier_did: verifier_did.to_string(),
         requested,
         purpose: query.purpose.clone(),
@@ -1282,8 +1758,7 @@ pub async fn defer_presentation(
         // The verifier's nonce ages out; keep the approval window bounded.
         expires_at: now + chrono::Duration::hours(24),
     };
-    pending::put(vault, &record).await?;
-    Ok(record)
+    pending::open(vault, record, thread, now).await
 }
 
 /// Approve a deferred presentation: mint the query-scoped consent the holder is
@@ -1292,8 +1767,13 @@ pub async fn defer_presentation(
 /// (delete-on-terminal, P0.12b) — the `vp_token` has been produced and there is
 /// nothing left to act on, so no `Approved` tombstone is left for the sweeper.
 ///
-/// Refuses a record that is absent (already approved/denied → deleted) or whose
-/// deferral window has lapsed (`expires_at` past — the verifier's nonce is stale).
+/// Refuses a record that is absent (already approved/denied → deleted), whose
+/// deferral window has lapsed (`expires_at` past — the verifier's nonce is
+/// stale), that an earlier release recorded, or whose query the vault now
+/// answers with other credentials than the operator was shown. Of several
+/// decisions on one record at the same time, one succeeds. A record that was
+/// not presented waits on, also when this future is dropped or the process ends
+/// in the middle ([`pending::sweep`] puts it back).
 #[allow(clippy::too_many_arguments)]
 pub async fn approve_pending_presentation(
     vault: &KeyspaceHandle,
@@ -1306,12 +1786,56 @@ pub async fn approve_pending_presentation(
     status_resolver: Option<&dyn crate::vault::status::StatusListResolver>,
     now: DateTime<Utc>,
 ) -> Result<PresentBody, AppError> {
-    let record = pending::get(vault, id)
+    approve_deferred_presentation(
+        vault,
+        keys_ks,
+        contexts_ks,
+        seed_store,
+        audit,
+        auth,
+        id,
+        status_resolver,
+        now,
+    )
+    .await
+    .map(|approved| approved.present)
+}
+
+/// An approved deferral, as [`approve_deferred_presentation`] returns it.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ApprovedPresentation {
+    /// The verifier it was made for.
+    pub verifier_did: String,
+    /// The thread the verifier asked on.
+    pub thread: String,
+    pub present: PresentBody,
+}
+
+/// [`approve_pending_presentation`], with where the presentation goes.
+///
+/// The record is deleted before this returns, so a presentation that is not sent
+/// then is lost. The audit log has a `started` row from before the deletion: one
+/// without a later outcome is an approval that was cut short.
+#[allow(clippy::too_many_arguments)]
+pub async fn approve_deferred_presentation(
+    vault: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    seed_store: &Arc<dyn SeedStore>,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    id: &str,
+    status_resolver: Option<&dyn crate::vault::status::StatusListResolver>,
+    now: DateTime<Utc>,
+) -> Result<ApprovedPresentation, AppError> {
+    let read = pending::read(vault, id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("no pending presentation `{id}`")))?;
+    let record = read.record.clone();
 
-    // With delete-on-terminal a non-`Pending` record cannot persist, but guard
-    // anyway: a legacy `Approved`/`Denied` row predating P0.12b is not actionable.
+    // Another approval has it, or an earlier release left it `Approved` or
+    // `Denied`.
     if record.status != pending::PendingStatus::Pending {
         return Err(AppError::Validation(format!(
             "pending presentation `{id}` is {:?}, not awaiting approval",
@@ -1325,20 +1849,32 @@ pub async fn approve_pending_presentation(
         )));
     }
 
-    // Re-match the stored query (robust to vault changes since the deferral) and
-    // present every match, each under its own holder key + freshly-minted consent.
-    let matched = match_vault(
-        vault,
-        &record.query.dcql_query,
-        record.query.oid4vp_session.as_ref(),
-    )
-    .await?;
+    let Some(basis) = pending::basis_of(vault, &record).await? else {
+        return Err(AppError::Validation(format!(
+            "pending presentation `{id}` was recorded by an earlier release and can only be \
+             denied; the verifier must ask again"
+        )));
+    };
+
+    // What the stored query discloses now, by the rule that decided what the
+    // operator was shown. Anything else than that was not approved.
+    let matched =
+        presentable_matches(vault, contexts_ks, &record.query, &record.verifier_did).await?;
     if matched.is_empty() {
         return Err(AppError::NotFound(
             "no held credential satisfies the deferred query".to_string(),
         ));
     }
-    let present = present_matched_set(
+    if requested_from_matches(matched.clone()) != record.requested {
+        return Err(AppError::Conflict(format!(
+            "the credentials that answer pending presentation `{id}` are no longer those it was \
+             listed with, so nothing was presented; deny it, and let the verifier ask again to \
+             review the new list"
+        )));
+    }
+
+    let taken = pending::take(vault, read).await?;
+    let present = match present_matched_set(
         vault,
         keys_ks,
         contexts_ks,
@@ -1346,17 +1882,46 @@ pub async fn approve_pending_presentation(
         audit,
         auth,
         &matched,
+        Some(&basis.bodies),
         &record.query,
         &record.verifier_did,
         status_resolver,
         now,
     )
-    .await?;
+    .await
+    {
+        Ok(present) => present,
+        Err(e) => {
+            taken.give_back(vault).await;
+            return Err(e);
+        }
+    };
 
-    // Delete-on-terminal (P0.12b): the presentation is delivered, so drop the
-    // record now rather than leaving an `Approved` tombstone for the sweeper.
-    pending::remove(vault, id).await?;
-    Ok(present)
+    // Delete-on-terminal (P0.12b), before anything leaves: a record that is
+    // still stored was not presented.
+    let ended = async {
+        vta_audit::record_with_detail(
+            audit,
+            "credential-exchange.pending-approve",
+            &auth.did,
+            Some(id),
+            "started",
+            None,
+            None,
+            Some(&format!("verifier={}", record.verifier_did)),
+        )
+        .await?;
+        taken.finish(vault).await
+    };
+    if let Err(e) = ended.await {
+        taken.give_back(vault).await;
+        return Err(e);
+    }
+    Ok(ApprovedPresentation {
+        verifier_did: record.verifier_did,
+        thread: basis.thread,
+        present,
+    })
 }
 
 /// Deny a deferred presentation — the holder refuses disclosure. No presentation
@@ -1366,9 +1931,10 @@ pub async fn deny_pending_presentation(
     vault: &KeyspaceHandle,
     id: &str,
 ) -> Result<pending::PendingPresentation, AppError> {
-    let mut record = pending::get(vault, id)
+    let read = pending::read(vault, id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("no pending presentation `{id}`")))?;
+    let mut record = read.record.clone();
     if record.status != pending::PendingStatus::Pending {
         return Err(AppError::Validation(format!(
             "pending presentation `{id}` is {:?}, not awaiting approval",
@@ -1377,7 +1943,7 @@ pub async fn deny_pending_presentation(
     }
     // Delete-on-terminal: nothing is left to act on after a denial, so remove
     // the record rather than leaving a `Denied` tombstone for the sweeper.
-    pending::remove(vault, id).await?;
+    pending::remove_read(vault, read).await?;
     record.status = pending::PendingStatus::Denied;
     Ok(record)
 }
@@ -3203,7 +3769,7 @@ mod tests {
         )
         .await
         .expect("present_query");
-        let requested = match outcome {
+        let (id, requested) = match outcome {
             PresentOutcome::ConsentRequired { requested, .. } => {
                 assert_eq!(requested.len(), 1);
                 assert_eq!(requested[0].credential_query_id, "membership");
@@ -3213,7 +3779,7 @@ mod tests {
                         .await
                         .expect("defer");
                 assert_eq!(rec.status, pending::PendingStatus::Pending);
-                requested
+                (rec.id, requested)
             }
             other => panic!("expected ConsentRequired, got {other:?}"),
         };
@@ -3221,7 +3787,7 @@ mod tests {
         // It shows up on the holder's local approval surface.
         let list = pending::list(&vault).await.unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, "req-1");
+        assert_eq!(list[0].id, id);
         assert_eq!(list[0].requested, requested);
 
         // 2. Out-of-band approval mints consent + re-presents.
@@ -3232,7 +3798,7 @@ mod tests {
             &seed_store,
             &audit,
             &auth,
-            "req-1",
+            &id,
             None,
             now,
         )
@@ -3250,7 +3816,7 @@ mod tests {
         // Delete-on-terminal: the record is gone, and a second approval finds
         // nothing to approve.
         assert!(
-            pending::get(&vault, "req-1").await.unwrap().is_none(),
+            pending::get(&vault, &id).await.unwrap().is_none(),
             "approved record is deleted, not left as an Approved tombstone"
         );
         let twice = approve_pending_presentation(
@@ -3260,7 +3826,7 @@ mod tests {
             &seed_store,
             &audit,
             &auth,
-            "req-1",
+            &id,
             None,
             now,
         )
@@ -3285,17 +3851,16 @@ mod tests {
             credential_id: "urn:cred:1".into(),
             claims: vec!["givenName".into()],
         }];
-        defer_presentation(&vault, "req-2", verifier, requested, &query, now)
+        let id = defer_presentation(&vault, "req-2", verifier, requested, &query, now)
             .await
-            .expect("defer");
+            .expect("defer")
+            .id;
 
         // The returned record reflects the terminal status, but the row is gone.
-        let denied = deny_pending_presentation(&vault, "req-2")
-            .await
-            .expect("deny");
+        let denied = deny_pending_presentation(&vault, &id).await.expect("deny");
         assert_eq!(denied.status, pending::PendingStatus::Denied);
         assert!(
-            pending::get(&vault, "req-2").await.unwrap().is_none(),
+            pending::get(&vault, &id).await.unwrap().is_none(),
             "denied record is deleted, not left as a Denied tombstone"
         );
 
@@ -3312,7 +3877,7 @@ mod tests {
             &seed_store,
             &audit,
             &auth,
-            "req-2",
+            &id,
             None,
             now,
         )
@@ -3336,7 +3901,7 @@ mod tests {
         let now = Utc::now();
 
         // (1) Live pending (future expiry) — must survive the sweep.
-        defer_presentation(&vault, "live", verifier, requested(), &query, now)
+        let live = defer_presentation(&vault, "live", verifier, requested(), &query, now)
             .await
             .expect("defer live");
         // (2) Terminal (denied) — must be reclaimed. Approve/deny now
@@ -3375,7 +3940,7 @@ mod tests {
 
         let remaining = pending::list(&vault).await.expect("list");
         assert_eq!(remaining.len(), 1, "only the live pending record survives");
-        assert_eq!(remaining[0].id, "live");
+        assert_eq!(remaining[0].id, live.id);
 
         // Idempotent: a second sweep with nothing terminal/stale removes nothing.
         assert_eq!(pending::sweep(&vault, now).await.expect("sweep2"), 0);
@@ -3397,7 +3962,7 @@ mod tests {
             credential_id: "urn:cred:1".into(),
             claims: vec!["givenName".into()],
         }];
-        defer_presentation(
+        let id = defer_presentation(
             &vault,
             "req-3",
             "did:web:stranger.example",
@@ -3406,7 +3971,8 @@ mod tests {
             created,
         )
         .await
-        .expect("defer");
+        .expect("defer")
+        .id;
 
         let auth = AuthClaims {
             role: Role::Admin,
@@ -3420,7 +3986,7 @@ mod tests {
             &seed_store,
             &audit,
             &auth,
-            "req-3",
+            &id,
             None,
             Utc::now(),
         )
@@ -3428,6 +3994,585 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, AppError::Validation(_)), "{err:?}");
     }
+
+    /// A holder with one credential, and what an operator needs to decide on
+    /// deferred queries for it.
+    struct Deferrals {
+        _dirs: Vec<tempfile::TempDir>,
+        _stores: Vec<Store>,
+        vault: KeyspaceHandle,
+        keys_ks: KeyspaceHandle,
+        contexts_ks: KeyspaceHandle,
+        engine: Arc<dyn SeedStore>,
+        audit: vta_audit::SharedAuditSink,
+    }
+
+    const ASKED: &str = "did:web:asked.example";
+    const STRANGER: &str = "did:web:stranger.example";
+
+    /// [`membership_query`] with a nonce of its own.
+    fn query_with(nonce: &str) -> QueryBody {
+        QueryBody {
+            nonce: nonce.into(),
+            ..membership_query()
+        }
+    }
+
+    impl Deferrals {
+        async fn new() -> Self {
+            let (d1, vault, keys_ks, engine, _) = holder_fixture().await;
+            let (d2, s2, contexts_ks) = fresh_contexts().await;
+            let (d3, s3, audit) = fresh_audit();
+            Self {
+                _dirs: vec![d1, d2, d3],
+                _stores: vec![s2, s3],
+                vault,
+                keys_ks,
+                contexts_ks,
+                engine,
+                audit,
+            }
+        }
+
+        fn operator() -> AuthClaims {
+            AuthClaims {
+                role: crate::acl::Role::Admin,
+                ..Default::default()
+            }
+        }
+
+        /// What `verifier`'s query would show the operator.
+        async fn shown(&self, verifier: &str, query: &QueryBody) -> Vec<RequestedCredential> {
+            match present_query(
+                &self.vault,
+                &self.keys_ks,
+                &self.contexts_ks,
+                &self.engine,
+                &self.audit,
+                &Self::operator(),
+                query,
+                verifier,
+                &ConsentPolicy::default(),
+                None,
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            {
+                PresentOutcome::ConsentRequired { requested, .. } => requested,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        async fn defer(
+            &self,
+            verifier: &str,
+            thread: &str,
+            query: &QueryBody,
+        ) -> Result<pending::PendingPresentation, AppError> {
+            let requested = self.shown(verifier, query).await;
+            defer_presentation(&self.vault, thread, verifier, requested, query, Utc::now()).await
+        }
+
+        async fn approve(&self, id: &str) -> Result<ApprovedPresentation, AppError> {
+            approve_deferred_presentation(
+                &self.vault,
+                &self.keys_ks,
+                &self.contexts_ks,
+                &self.engine,
+                &self.audit,
+                &Self::operator(),
+                id,
+                None,
+                Utc::now(),
+            )
+            .await
+        }
+
+        /// Hold another credential of the same holder, of type `vct`.
+        async fn hold(&self, id: &str, vct: &str, context: Option<&str>) {
+            let held = match_vault(&self.vault, &membership_query().dcql_query, None)
+                .await
+                .unwrap();
+            let mut stored = crate::vault::storage::get(&self.vault, &held[0].credential_id)
+                .await
+                .unwrap()
+                .unwrap();
+            stored.id = id.into();
+            stored.types = vec![vct.into()];
+            stored.context_id = context.map(str::to_string);
+            stored.body = membership_for(stored.subject_did.as_deref().unwrap(), vct, "Bob");
+            crate::vault::storage::put(&self.vault, &stored)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// An SD-JWT-VC about `subject`, as an issuer sends it.
+    fn membership_for(subject: &str, vct: &str, name: &str) -> Vec<u8> {
+        let issuer = SigningKey::from_bytes(&[9u8; 32]);
+        let issuer_did =
+            affinidi_crypto::did_key::ed25519_pub_to_did_key(issuer.verifying_key().as_bytes());
+        crate::vault::mint::mint_sd_jwt_vc(
+            &crate::vault::mint::MintRequest {
+                vct,
+                issuer_did: &issuer_did,
+                subject_did: subject,
+                claims: &json!({ "givenName": name }),
+                disclosable: &["givenName"],
+                iat: 1_700_000_000,
+                exp: Some(1_900_000_000),
+            },
+            &EddsaSigner {
+                key: issuer,
+                kid: format!("{issuer_did}#key-0"),
+            },
+        )
+        .unwrap()
+        .into_bytes()
+    }
+
+    /// The nonce and audience a presentation is bound to.
+    fn bound_to(present: &PresentBody) -> (String, String) {
+        let token = present.vp_token["membership"]
+            .as_str()
+            .expect("one presentation");
+        let parsed =
+            affinidi_sd_jwt::SdJwt::parse(token, &affinidi_sd_jwt::hasher::Sha256Hasher).unwrap();
+        let kb = parsed.kb_jwt.expect("holder kb-jwt");
+        let claims: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(kb.split('.').nth(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        (
+            claims["nonce"].as_str().unwrap().into(),
+            claims["aud"].as_str().unwrap().into(),
+        )
+    }
+
+    /// An approval covers the deferral that has its id, and no other.
+    #[tokio::test]
+    async fn an_approval_presents_what_was_shown() {
+        let d = Deferrals::new().await;
+        let shown = d
+            .defer(ASKED, "thread", &query_with("first"))
+            .await
+            .unwrap();
+
+        let second = d.defer(ASKED, "thread", &query_with("second")).await;
+        assert!(matches!(second, Err(AppError::Conflict(_))), "{second:?}");
+        let other = d
+            .defer(STRANGER, "thread", &query_with("third"))
+            .await
+            .unwrap();
+        assert_ne!(other.id, shown.id);
+        // The same query again is the same deferral.
+        let again = d
+            .defer(ASKED, "thread", &query_with("first"))
+            .await
+            .unwrap();
+        assert_eq!(again.id, shown.id);
+        assert_eq!(pending::list(&d.vault).await.unwrap().len(), 2);
+
+        let approved = d.approve(&shown.id).await.unwrap();
+        assert_eq!(approved.verifier_did, ASKED);
+        assert_eq!(approved.thread, "thread");
+        assert_eq!(bound_to(&approved.present), ("first".into(), ASKED.into()));
+
+        // Decided, so the thread is free again, and the other one still waits.
+        assert!(matches!(
+            d.approve(&shown.id).await,
+            Err(AppError::NotFound(_))
+        ));
+        let next = d
+            .defer(ASKED, "thread", &query_with("second"))
+            .await
+            .unwrap();
+        assert_ne!(next.id, shown.id);
+        assert_eq!(d.approve(&other.id).await.unwrap().verifier_did, STRANGER);
+    }
+
+    /// Of two decisions on one id at the same time, one succeeds.
+    #[tokio::test]
+    async fn a_deferral_is_decided_once() {
+        let d = Deferrals::new().await;
+        for round in 0..20 {
+            let query = query_with(&format!("n-{round}"));
+            let id = d.defer(ASKED, "thread", &query).await.unwrap().id;
+            let (a, b) = tokio::join!(d.approve(&id), d.approve(&id));
+            assert!(a.is_ok() != b.is_ok(), "{round}: {a:?} {b:?}");
+
+            let id = d.defer(ASKED, "thread", &query).await.unwrap().id;
+            let (approved, denied) =
+                tokio::join!(d.approve(&id), deny_pending_presentation(&d.vault, &id));
+            assert!(
+                approved.is_ok() != denied.is_ok(),
+                "{round}: {approved:?} {denied:?}"
+            );
+            assert!(pending::list(&d.vault).await.unwrap().is_empty());
+        }
+    }
+
+    impl Deferrals {
+        async fn status(&self, id: &str) -> Option<pending::PendingStatus> {
+            pending::get(&self.vault, id)
+                .await
+                .unwrap()
+                .map(|r| r.status)
+        }
+
+        async fn take(&self, id: &str) -> pending::Taken {
+            let read = pending::read(&self.vault, id).await.unwrap().unwrap();
+            pending::take(&self.vault, read).await.unwrap()
+        }
+    }
+
+    /// While an approval works on a record, neither a sweep nor the verifier's
+    /// repeated query touches it, and no second decision gets it.
+    #[tokio::test]
+    async fn a_record_under_approval_is_left_alone() {
+        let d = Deferrals::new().await;
+        let query = query_with("n");
+        let id = d.defer(ASKED, "thread", &query).await.unwrap().id;
+        let taken = d.take(&id).await;
+
+        let again = d.defer(ASKED, "thread", &query).await;
+        assert!(matches!(again, Err(AppError::Conflict(_))), "{again:?}");
+        for now in [Utc::now(), Utc::now() + chrono::Duration::hours(25)] {
+            assert_eq!(pending::sweep(&d.vault, now).await.unwrap(), 0);
+        }
+        assert_eq!(pending::list(&d.vault).await.unwrap().len(), 1);
+        assert_eq!(d.status(&id).await, Some(pending::PendingStatus::Approved));
+        assert!(d.approve(&id).await.is_err());
+        assert!(deny_pending_presentation(&d.vault, &id).await.is_err());
+
+        // The approval fails, and the record waits as before.
+        taken.give_back(&d.vault).await;
+        assert_eq!(d.defer(ASKED, "thread", &query).await.unwrap().id, id);
+        assert!(d.approve(&id).await.is_ok());
+    }
+
+    /// An approval that ends in the middle presented nothing. Its record waits
+    /// again for the operator, and is presented only when they decide.
+    #[tokio::test]
+    async fn an_approval_cut_short_waits_again() {
+        let d = Deferrals::new().await;
+        let id = d.defer(ASKED, "thread", &query_with("n")).await.unwrap().id;
+        {
+            let approval = d.approve(&id);
+            tokio::pin!(approval);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut approval => panic!("the approval was over before it was seen"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                if d.status(&id).await != Some(pending::PendingStatus::Pending) {
+                    break;
+                }
+            }
+        }
+        assert_eq!(d.status(&id).await, Some(pending::PendingStatus::Approved));
+        assert_eq!(pending::sweep(&d.vault, Utc::now()).await.unwrap(), 0);
+        assert_eq!(d.status(&id).await, Some(pending::PendingStatus::Pending));
+        assert!(d.approve(&id).await.is_ok());
+    }
+
+    /// After a restart nothing works on a taken record. An approval of the
+    /// process before it, should it go on, can no longer present.
+    #[tokio::test]
+    async fn a_restart_leaves_a_taken_record_waiting() {
+        let d = Deferrals::new().await;
+        let id = d.defer(ASKED, "thread", &query_with("n")).await.unwrap().id;
+        let mut before = d.take(&id).await;
+        before.forget();
+
+        assert_eq!(pending::sweep(&d.vault, Utc::now()).await.unwrap(), 0);
+        assert_eq!(d.status(&id).await, Some(pending::PendingStatus::Pending));
+        let late = before.finish(&d.vault).await;
+        assert!(matches!(late, Err(AppError::Conflict(_))), "{late:?}");
+        assert!(d.approve(&id).await.is_ok());
+
+        // Expired by then, it is reclaimed.
+        let id = d.defer(ASKED, "thread", &query_with("n")).await.unwrap().id;
+        d.take(&id).await.forget();
+        let tomorrow = Utc::now() + chrono::Duration::hours(25);
+        assert_eq!(pending::sweep(&d.vault, tomorrow).await.unwrap(), 1);
+        assert_eq!(d.status(&id).await, None);
+    }
+
+    /// An id is good for one decision: the same query deferred again has another.
+    #[tokio::test]
+    async fn an_id_that_was_decided_decides_nothing_later() {
+        let d = Deferrals::new().await;
+        let query = query_with("n");
+        let first = d.defer(ASKED, "thread", &query).await.unwrap().id;
+        d.approve(&first).await.unwrap();
+        let second = d.defer(ASKED, "thread", &query).await.unwrap().id;
+        deny_pending_presentation(&d.vault, &second).await.unwrap();
+        let third = d.defer(ASKED, "thread", &query).await.unwrap().id;
+        assert!(first != second && second != third && first != third);
+
+        for old in [&first, &second] {
+            assert!(matches!(d.approve(old).await, Err(AppError::NotFound(_))));
+            assert!(matches!(
+                deny_pending_presentation(&d.vault, old).await,
+                Err(AppError::NotFound(_))
+            ));
+        }
+        assert_eq!(
+            d.status(&third).await,
+            Some(pending::PendingStatus::Pending)
+        );
+    }
+
+    /// A credential received since the operator looked was not approved.
+    /// Nothing is presented, and the record waits as it was.
+    #[tokio::test]
+    async fn approval_refuses_other_credentials_than_were_shown() {
+        let d = Deferrals::new().await;
+        let shown = d.defer(ASKED, "thread", &query_with("n")).await.unwrap();
+        // Its id sorts first, so the query now takes it.
+        d.hold("urn:cred:later", MEMBERSHIP_VCT, None).await;
+
+        let refused = d.approve(&shown.id).await;
+        assert!(matches!(refused, Err(AppError::Conflict(_))), "{refused:?}");
+        let held = pending::list(&d.vault).await.unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].status, pending::PendingStatus::Pending);
+        assert_eq!(held[0].requested, shown.requested);
+
+        // Denied, the verifier may ask again, and the new list is approved.
+        deny_pending_presentation(&d.vault, &shown.id)
+            .await
+            .unwrap();
+        let again = d.defer(ASKED, "thread", &query_with("n")).await.unwrap();
+        assert_ne!(again.id, shown.id);
+        assert_eq!(again.requested[0].credential_id, "urn:cred:later");
+        d.approve(&again.id).await.unwrap();
+    }
+
+    /// An approval covers the credentials as they were stored when they were
+    /// listed.
+    #[tokio::test]
+    async fn approval_refuses_a_credential_replaced_under_its_id() {
+        let d = Deferrals::new().await;
+        let shown = d.defer(ASKED, "thread", &query_with("n")).await.unwrap();
+        let id = shown.requested[0].credential_id.clone();
+        let first = crate::vault::storage::get(&d.vault, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut replaced = first.clone();
+        replaced.body = membership_for(
+            first.subject_did.as_deref().unwrap(),
+            MEMBERSHIP_VCT,
+            "Carol",
+        );
+        crate::vault::storage::put(&d.vault, &replaced)
+            .await
+            .unwrap();
+        assert_eq!(
+            d.shown(ASKED, &shown.query).await,
+            shown.requested,
+            "the list is the same"
+        );
+
+        let refused = d.approve(&shown.id).await;
+        assert!(matches!(refused, Err(AppError::Conflict(_))), "{refused:?}");
+        assert_eq!(
+            pending::list(&d.vault).await.unwrap()[0].status,
+            pending::PendingStatus::Pending
+        );
+        // The credential that was listed is back, and is what was approved.
+        crate::vault::storage::put(&d.vault, &first).await.unwrap();
+        assert!(d.approve(&shown.id).await.is_ok());
+    }
+
+    /// A credential whose context withholds it from this verifier is neither
+    /// shown to the operator nor presented on their approval.
+    #[tokio::test]
+    async fn approval_presents_nothing_context_policy_withholds() {
+        let d = Deferrals::new().await;
+        d.hold(
+            "urn:cred:withheld",
+            "https://example.com/badge",
+            Some("staff"),
+        )
+        .await;
+        crate::contexts::store_context(
+            &d.contexts_ks,
+            &crate::contexts::ContextRecord {
+                id: "staff".into(),
+                name: "Staff".into(),
+                did: None,
+                description: None,
+                parent: None,
+                base_path: "m/26'/2'/7'".into(),
+                index: 7,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                context_policy: Some(vta_sdk::context_policy::ContextPolicy {
+                    trusted_verifiers: Some([STRANGER.to_string()].into_iter().collect()),
+                    ..vta_sdk::context_policy::ContextPolicy::unrestricted()
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        // One query for each of the two credentials.
+        let query = QueryBody {
+            dcql_query: DcqlQuery::from_json(&json!({
+                "credentials": [
+                    {
+                        "id": "membership",
+                        "format": "dc+sd-jwt",
+                        "meta": { "vct_values": [MEMBERSHIP_VCT] },
+                        "claims": [{ "path": ["givenName"] }]
+                    },
+                    {
+                        "id": "badge",
+                        "format": "dc+sd-jwt",
+                        "meta": { "vct_values": ["https://example.com/badge"] },
+                        "claims": [{ "path": ["givenName"] }]
+                    }
+                ]
+            }))
+            .unwrap(),
+            ..query_with("n")
+        };
+        let shown = d.defer(ASKED, "thread", &query).await.unwrap();
+        assert_eq!(shown.requested.len(), 1);
+        assert_eq!(shown.requested[0].credential_query_id, "membership");
+        let approved = d.approve(&shown.id).await.unwrap();
+        assert_eq!(bound_to(&approved.present), ("n".into(), ASKED.into()));
+        assert!(approved.present.vp_token.get("badge").is_none());
+    }
+
+    /// The deferrals of each verifier are counted apart, and what has expired
+    /// makes room.
+    #[tokio::test]
+    async fn deferrals_are_bounded_per_verifier() {
+        let d = Deferrals::new().await;
+        let query = query_with("n");
+        let requested = d.shown(ASKED, &query).await;
+        let defer = async |verifier: &str, thread: &str, at| {
+            defer_presentation(&d.vault, thread, verifier, requested.clone(), &query, at).await
+        };
+        for i in 0..pending::MAX_PER_VERIFIER {
+            defer(ASKED, &format!("t-{i}"), Utc::now()).await.unwrap();
+        }
+        let over = defer(ASKED, "one-more", Utc::now()).await;
+        assert!(matches!(over, Err(AppError::Conflict(_))), "{over:?}");
+        defer(STRANGER, "one-more", Utc::now()).await.unwrap();
+
+        let tomorrow = Utc::now() + chrono::Duration::hours(25);
+        defer(ASKED, "one-more", tomorrow).await.unwrap();
+        assert_eq!(pending::list(&d.vault).await.unwrap().len(), 1);
+    }
+
+    /// A deferral over the size limit, or on too long a thread id, is not stored.
+    #[tokio::test]
+    async fn a_deferral_is_bounded_in_size() {
+        let d = Deferrals::new().await;
+        let query = query_with("n");
+        let requested = d.shown(ASKED, &query).await;
+        let long = query_with(&"n".repeat(pending::MAX_RECORD_BYTES));
+        let many = vec![requested[0].clone(); 200];
+        let thread = "t".repeat(pending::MAX_THREAD_BYTES);
+        let longer = format!("{thread}t");
+        for (thread, requested, query) in [
+            ("thread", requested.clone(), &long),
+            ("thread", many, &query),
+            (longer.as_str(), requested.clone(), &query),
+        ] {
+            let refused =
+                defer_presentation(&d.vault, thread, ASKED, requested, query, Utc::now()).await;
+            assert!(matches!(refused, Err(AppError::Conflict(_))), "{refused:?}");
+        }
+        assert!(pending::list(&d.vault).await.unwrap().is_empty());
+        d.defer(ASKED, &thread, &query).await.unwrap();
+    }
+
+    /// A query as large as a verifier has reason to send is deferred: four
+    /// credentials with twelve claims each, and every element of a mobile driving
+    /// licence, over an OpenID4VP session.
+    #[tokio::test]
+    async fn a_large_but_ordinary_query_is_deferred() {
+        let d = Deferrals::new().await;
+        let claims: Vec<String> = (0..12).map(|i| format!("credential_claim_{i}")).collect();
+        let mut asked = Vec::new();
+        let mut requested = Vec::new();
+        for i in 0..4 {
+            asked.push(json!({
+                "id": format!("credential-{i}"),
+                "format": "dc+sd-jwt",
+                "meta": { "vct_values": [format!("https://issuer.example/credentials/Type{i}")] },
+                "claims": claims.iter().map(|c| json!({ "path": [c] })).collect::<Vec<_>>(),
+            }));
+            requested.push(RequestedCredential {
+                credential_query_id: format!("credential-{i}"),
+                credential_id: format!("urn:uuid:c80ba4c4-bf18-462b-805c-c16895619{i:03}"),
+                claims: claims.clone(),
+            });
+        }
+        // ISO/IEC 18013-5, table 5, has 33 elements.
+        let elements: Vec<String> = (0..33).map(|i| format!("driving_element_{i}")).collect();
+        asked.push(json!({
+            "id": "licence",
+            "format": "mso_mdoc",
+            "meta": { "doctype_value": "org.iso.18013.5.1.mDL" },
+            "claims": elements
+                .iter()
+                .map(|e| json!({ "path": ["org.iso.18013.5.1", e] }))
+                .collect::<Vec<_>>(),
+        }));
+        requested.push(RequestedCredential {
+            credential_query_id: "licence".into(),
+            credential_id: "urn:uuid:c80ba4c4-bf18-462b-805c-c168956196f0".into(),
+            claims: elements,
+        });
+        let query = QueryBody {
+            dcql_query: DcqlQuery::from_json(&json!({ "credentials": asked })).unwrap(),
+            nonce: "n".repeat(43),
+            purpose: "p".repeat(500),
+            oid4vp_session: Some(Oid4vpSession {
+                client_id: "x509_san_dns:verifier.example".into(),
+                response_uri: "https://verifier.example/oid4vp/response/0123456789".into(),
+                jwk_thumbprint: Some("t".repeat(43)),
+            }),
+        };
+        let verifier = format!("did:webvh:{}:verifier.example:tenants:one", "Q".repeat(46));
+        let record =
+            defer_presentation(&d.vault, "thread", &verifier, requested, &query, Utc::now())
+                .await
+                .unwrap();
+        let bytes = serde_json::to_vec(&record).unwrap().len();
+        println!("a large but ordinary deferral: {bytes} bytes");
+        assert!(bytes < pending::MAX_RECORD_BYTES * 2 / 3, "{bytes}");
+    }
+
+    /// A record of an earlier release can be listed and denied, not approved.
+    #[tokio::test]
+    async fn a_record_of_an_earlier_release_can_only_be_denied() {
+        let d = Deferrals::new().await;
+        let mut record = d.defer(ASKED, "thread", &query_with("n")).await.unwrap();
+        pending::remove(&d.vault, &record.id).await.unwrap();
+        record.id = "thread".into();
+        pending::put(&d.vault, &record).await.unwrap();
+
+        assert_eq!(pending::list(&d.vault).await.unwrap().len(), 1);
+        let refused = d.approve("thread").await;
+        assert!(
+            matches!(refused, Err(AppError::Validation(_))),
+            "{refused:?}"
+        );
+        deny_pending_presentation(&d.vault, "thread").await.unwrap();
+        assert!(pending::list(&d.vault).await.unwrap().is_empty());
+    }
+
     // ── mdoc: the match gate and the present path must agree ─────────
 
     /// Build a stored mdoc with a device-key binding, as `receive_mdoc` would.

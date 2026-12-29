@@ -47,6 +47,7 @@ use vta_keys::seed_store::SeedStore;
 use vta_keys::seeds::{SeedRecord, get_active_seed_id, save_seed_record, set_active_seed_id};
 use vta_support::restore_stage::{self, StageMeta};
 use vta_support::seal::SealRecord;
+use vta_support::ties;
 use vti_common::auth::AuthClaims;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -517,6 +518,7 @@ pub async fn stage_import(
             .map(restore_stage::sha256_hex),
         anchor: prepared.anchor.clone(),
     };
+    let known = ties::carried(&req.target.tied()?).await?;
     let result = import_result(
         &payload,
         "imported",
@@ -524,7 +526,8 @@ pub async fn stage_import(
     );
 
     let staged = async {
-        restore_stage::write_stage(&req.target.bootstrap()?, &seed, meta, payload).await?;
+        restore_stage::write_stage_with_ties(&req.target.bootstrap()?, &seed, meta, payload, known)
+            .await?;
         // The point of no return: from here the next boot opens the stage.
         req.committer.commit(&secrets, prepared).await
     }

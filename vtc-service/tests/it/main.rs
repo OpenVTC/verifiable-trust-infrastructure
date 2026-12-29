@@ -54,6 +54,7 @@ mod community_profile;
 mod community_rooms;
 mod community_theme;
 mod community_verbs_spine;
+mod config_file;
 mod config_identity;
 mod console_list_limits;
 mod console_signed_document;

@@ -15,6 +15,9 @@
 //! examples.
 
 mod accepted_ids_record;
+mod access_withdrawn_during_request;
+mod access_withdrawn_mid_session;
+mod another_subjects_keys;
 mod api_integration;
 mod app_state_single_construction;
 mod approvals_breakglass_cli;
@@ -27,9 +30,11 @@ mod client_round_trip;
 mod delegated_consent_e2e;
 mod idempotency_trust_task;
 mod key_custody_census;
+mod key_record_names;
 mod keyring_vti_09_23_https;
 mod memory_audit;
 mod offline_cli_audit;
+mod older_release_rows;
 mod openapi_schema_names;
 mod operation_budget;
 mod payload_type_census;
@@ -44,7 +49,9 @@ mod room_record_members_gate;
 mod security;
 mod session_jti_pin;
 mod sessions_list_trust_task;
+mod signing_as_another_subject;
 mod step_up_approve_response;
+mod stored_key_secrets;
 mod trust_task_admin;
 mod trust_task_did_management;
 mod tsp_mediator_account_acl;

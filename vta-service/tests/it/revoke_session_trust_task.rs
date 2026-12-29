@@ -49,7 +49,7 @@ async fn seed_session(ctx: &TestAppContext, session_id: &str, did: &str) {
         amr: vec!["did".into()],
         acr: "aal1".into(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
@@ -66,14 +66,18 @@ async fn revoke(
     target: &str,
     doc_id: &str,
 ) -> (StatusCode, Value) {
-    let claims = ctx.jwt_keys.new_claims(
-        caller(),
-        caller_session.into(),
-        role.into(),
-        vec![],
-        900,
-        false,
-    );
+    ctx.set_acl_authority(&caller(), role, vec![]).await;
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            caller(),
+            caller_session.into(),
+            role.into(),
+            vec![],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     let token = ctx.jwt_keys.encode(&claims).unwrap();
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("urn:uuid:{doc_id}"),

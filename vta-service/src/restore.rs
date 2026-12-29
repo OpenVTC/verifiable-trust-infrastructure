@@ -108,7 +108,7 @@ pub async fn audit_restore_once(state: &AppState) -> Result<(), AppError> {
         return Ok(());
     }
     let detail = format!(
-        "restore={} source={} source_env={} target_env={} staged_at={}{}{}",
+        "restore={} source={} source_env={} target_env={} staged_at={}{}{}{}",
         p.restore_id,
         p.source_did.as_deref().unwrap_or("unknown"),
         p.source_environment
@@ -124,6 +124,12 @@ pub async fn audit_restore_once(state: &AppState) -> Result<(), AppError> {
             String::new()
         } else {
             format!(" hosted_dids_detached={}", p.hosted_dids_detached.join(","))
+        },
+        // What to check is in the log of the restore and the backup guide.
+        if vta_backup::restore::ties_lost(&target, &p).await? {
+            " key_names_lost=true"
+        } else {
+            ""
         },
     );
     crate::audit::record_with_detail(

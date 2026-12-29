@@ -623,6 +623,18 @@ pub(super) async fn handle_decision(
         {
             return app_error_to_reject(&doc, e);
         }
+        // And the grant outlives the caller's own entry, so one that is
+        // narrowed does not write it.
+        if let Err(e) = crate::operations::subject_authority::require_authority_over_all(
+            state,
+            auth,
+            "consent/decision",
+            TRANSPORT_TRUST_TASK,
+        )
+        .await
+        {
+            return app_error_to_reject(&doc, e);
+        }
         ("did-signed", None, None)
     };
 

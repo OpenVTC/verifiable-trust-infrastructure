@@ -134,6 +134,23 @@ pnm elections vote agm-2027 --answer chair=alice --vtc … --vtc-did … --membe
 pnm elections verify agm-2027 --vtc … --vtc-did … --member … --context …
 ```
 
+`show` prints each option's label beside the key `--answer` takes, and the election's manifest
+digest, which `pnm` computes from what it shows. At a terminal, `vote` prints your answers by
+their labels and asks before it takes a ticket or sends anything; anything but `y` or `yes` stops
+it. `--manifest-digest <digest>` refuses to vote if the election no longer has that digest. It is
+required wherever you are not asked: with `--yes`, which skips the question, with `--json`, and where
+stdin or stderr is not a terminal. Read the election first and give the value `show` printed
+(`manifestDigest` with `--json`).
+
+Every read of an election is refused if its digest is not that of the manifest shown, if two
+questions or two options share a key, or if the answer is not written as its specification has it:
+an unknown state, a date that is none, `1.0` for `1`. If your VTA does not say which digest a ticket
+was taken for, `show` says that it was not compared with your ticket.
+
+Text that a community, a ballot box or a VTA wrote is shown without characters that control the
+terminal, show nothing or reorder text. A line longer than the terminal is wide goes on under
+`    | `, and the question before a vote shortens very long wording and says so.
+
 `verify` is VTI-VOT-053's check. The VTA keeps every receipt (`vta/pcs/voter/receipts/list`);
 `pnm` reads the head the community kept at close, fetches each cast's inclusion proof from the
 ballot box over its own connection, and the VTA answers `included` or `notIncluded`. A cast the
@@ -162,7 +179,9 @@ The manifest must be valid as the ballot box would judge it, this community's ow
 trusted ballot box, and use an identifier the community has not used. A sealed or
 tallied-encrypted manifest names its trustees (`trustees.dids`, `threshold`): at least two, the
 threshold at least two, and neither the community nor the ballot box among them; it allows no
-running totals, and a tallied-encrypted one asks choice questions only (VTI-VOT-061 – 064). It is then recorded and registered **remote first**:
+running totals, and a tallied-encrypted one asks choice questions only (VTI-VOT-061 – 064). The ballot box is asked
+whether it already holds the election, and nothing is created until it answers
+([after a restore](backup-restore.md#elections-stop-issuing-tickets)). It is then recorded and registered **remote first**:
 `registered` only once the ballot box said so; refused at once means nothing is kept
 (`ballotBoxRefused`); no answer leaves it `pendingRegistration`, and the community's own sweeper
 is the one retry owner, with a capped backoff. No ticket is issued before registration.

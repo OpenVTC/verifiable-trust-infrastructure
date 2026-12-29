@@ -64,7 +64,8 @@ use serde_json::Value;
 use trust_tasks_rs::TrustTask;
 use vta_sdk::protocols::credential_exchange::{
     self as cx, IssueBody, OfferBody, PendingApproveBody, PendingDenyBody, PendingDenyResponse,
-    PendingListResponse, PendingPresentationSummary, QueryBody, RequestedCredentialSummary,
+    PendingListResponse, PendingPresentationSummary, PresentBody, QueryBody,
+    RequestedCredentialSummary,
 };
 
 use crate::acl::Role;
@@ -72,14 +73,15 @@ use crate::audit::audit;
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::operations::credential_exchange::{
-    ConsentPolicy, NO_PRESENTABLE_MATCH, PresentOutcome, RequestedCredential,
-    approve_pending_presentation, build_credential_request_for_offer, defer_presentation,
+    ApprovedPresentation, ConsentPolicy, NO_PRESENTABLE_MATCH, PresentOutcome, RequestedCredential,
+    approve_deferred_presentation, build_credential_request_for_offer, defer_presentation,
     deny_pending_presentation, pending, present_query, receive_issued_credential,
 };
 use crate::server::AppState;
 
 use super::helpers::{
-    acknowledge, app_error_to_reject, error_response, parse_payload, success_response,
+    TRANSPORT_TRUST_TASK, acknowledge, app_error_to_reject, error_response, parse_payload,
+    success_response,
 };
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
 use super::idempotency::IDEMPOTENCY_KEY_MEMBER;
@@ -92,16 +94,33 @@ const CONSENT_REQUIRED_MESSAGE: &str = "the holder decides this query out of ban
 
 /// The upper bound of the random delay before a `consentRequired` answer.
 ///
-/// The no-match path skips the one keyspace write a deferral makes, so without
-/// this the answer to an unheld type would come back measurably sooner. The
-/// task leaves timing to the implementer and suggests varying this response
-/// time. Uniform jitter of up to 50 ms is far wider than that write and below
-/// what a verifier on a mediated transport would notice; it is kept small
-/// because the wait holds one of the collector's in-flight slots. Averaging
-/// many probes could still narrow it, but each probe for a held type leaves a
-/// pending record in front of the operator, and the task tells a verifier not
-/// to re-send.
+/// The answer waits for no write: a deferral is stored by a task of its own
+/// ([`defer`]). The task leaves timing to the implementer and suggests varying
+/// this response time. Up to 50 ms is below what a verifier on a mediated
+/// transport would notice; it is kept small because the wait holds one of the
+/// collector's in-flight slots. Keep it: the answer must not say whether
+/// something matched.
 const CONSENT_REQUIRED_JITTER_MS: u64 = 50;
+
+/// How many deferrals may be on their way into the store at a time. One past it
+/// is dropped, and the verifier may ask again.
+const MAX_DEFERRING: usize = 64;
+static DEFERRING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_DEFERRING);
+
+/// How much of the waiting deferrals one `pending/list` answer carries, in bytes
+/// of its JSON.
+///
+/// The answer has to pass a mediator, whose default limit for a message is 1 MiB
+/// (`limits.message_size`), as is this VTA's for a request. Signing, encryption
+/// and the envelope of the route each write the text in base64, a third more
+/// each time: 256 KiB then take about 620 KiB. A deferral is at most 12 KiB
+/// ([`pending::MAX_RECORD_BYTES`]), so an answer has at least twenty, and what is
+/// decided makes room for the next.
+const PENDING_LIST_BUDGET_BYTES: usize = 256 * 1024;
+
+/// The `ext` namespace in which a `pending/list` answer says how many deferrals
+/// wait beside the ones it has: `{ "more": <count> }`. Absent where it has all.
+const PENDING_LIST_EXT: &str = "org.openvtc.pending-presentations";
 
 /// How long a pushed exchange step may take to be delivered. A counterparty
 /// that misses one can ask again: an issuer re-offers, a verifier re-queries.
@@ -319,9 +338,9 @@ pub(super) async fn handle_issue(
 /// other verifier is answered `credential-exchange/query:consentRequired`,
 /// identically whether or not anything matched (the task's Conformance: "noMatch
 /// and \"held but not consented\" MUST be indistinguishable to the verifier").
-/// Only a query that matched is persisted, as a pending presentation keyed by
-/// its thread, for the operator to approve (`pending-approve`, which then
-/// pushes the `present`) or deny.
+/// Only a query that matched is persisted, as a pending presentation with an id
+/// of its own, for the operator to approve (`pending-approve`, which then
+/// pushes the `present` on the query's thread) or deny.
 pub(super) async fn handle_query(
     state: &AppState,
     auth: &AuthClaims,
@@ -394,44 +413,78 @@ pub(super) async fn handle_query(
         PresentOutcome::ConsentRequired {
             requested, purpose, ..
         } => {
-            let requested_count = requested.len();
-            if requested_count > 0 {
-                // A failed write is logged, not answered: an error here would
-                // tell the verifier that something matched, and
-                // `consentRequired` already allows for "nothing will follow".
-                match defer_presentation(
-                    &state.vault_ks,
-                    &thread,
-                    &verifier_did,
-                    requested,
-                    &body,
-                    chrono::Utc::now(),
-                )
-                .await
-                {
-                    Ok(_) => tracing::info!(
-                        verifier = %verifier_did,
-                        approval_id = %thread,
-                        requested = requested_count,
-                        %purpose,
-                        "credential query deferred — holder consent required (pending approval persisted)"
-                    ),
-                    Err(e) => tracing::error!(
-                        verifier = %verifier_did,
-                        approval_id = %thread,
-                        error = %e,
-                        "credential query matched, but its deferral could not be persisted"
-                    ),
-                }
-            } else {
+            if requested.is_empty() {
                 tracing::debug!(
                     verifier = %verifier_did,
                     "credential query from an untrusted verifier matched nothing presentable; nothing deferred"
                 );
+            } else {
+                defer(state, thread, verifier_did, requested, body, purpose);
             }
             consent_required(&doc).await
         }
     }
+}
+
+/// Store a deferral in a task of its own. The answer does not wait for it.
+///
+/// A failed write is logged, not answered: an error would tell the verifier that
+/// something matched, and `consentRequired` already allows for "nothing will
+/// follow".
+fn defer(
+    state: &AppState,
+    thread: String,
+    verifier_did: String,
+    requested: Vec<RequestedCredential>,
+    query: QueryBody,
+    purpose: String,
+) {
+    let Ok(permit) = DEFERRING.try_acquire() else {
+        tracing::warn!(
+            verifier = %verifier_did,
+            %thread,
+            "credential query matched, but too many deferrals are being stored; it was dropped"
+        );
+        return;
+    };
+    let vault_ks = state.vault_ks.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let requested_count = requested.len();
+        match defer_presentation(
+            &vault_ks,
+            &thread,
+            &verifier_did,
+            requested,
+            &query,
+            chrono::Utc::now(),
+        )
+        .await
+        {
+            Ok(record) => tracing::info!(
+                verifier = %verifier_did,
+                approval_id = %record.id,
+                %thread,
+                requested = requested_count,
+                %purpose,
+                "credential query deferred — holder consent required (pending approval persisted)"
+            ),
+            // Another query of this verifier waits on the thread, or too many
+            // wait: the verifier is told nothing of it.
+            Err(e @ AppError::Conflict(_)) => tracing::warn!(
+                verifier = %verifier_did,
+                %thread,
+                error = %e,
+                "credential query matched, but it was not deferred"
+            ),
+            Err(e) => tracing::error!(
+                verifier = %verifier_did,
+                %thread,
+                error = %e,
+                "credential query matched, but its deferral could not be persisted"
+            ),
+        }
+    });
 }
 
 /// The one answer every untrusted verifier gets: `consentRequired`, fixed
@@ -484,8 +537,46 @@ fn summarize_requested(r: RequestedCredential) -> RequestedCredentialSummary {
     }
 }
 
+/// As many of `waiting` as one answer carries, oldest first, and how many more
+/// there are. The verifiers take turns. One that does not fit is passed over: a
+/// record of an earlier release may be of any size.
+fn first_answer(
+    mut waiting: Vec<PendingPresentationSummary>,
+) -> Result<(Vec<PendingPresentationSummary>, usize), AppError> {
+    waiting.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    let mut turns = std::collections::HashMap::<String, usize>::new();
+    let mut by_turn: Vec<(usize, PendingPresentationSummary)> = waiting
+        .into_iter()
+        .map(|one| {
+            let turn = turns.entry(one.verifier_did.clone()).or_default();
+            *turn += 1;
+            (*turn, one)
+        })
+        .collect();
+    // Stable: within a turn the oldest stays first.
+    by_turn.sort_by_key(|(turn, _)| *turn);
+
+    let (mut bytes, mut more) = (0, 0);
+    let mut listed = Vec::new();
+    for (_, one) in by_turn {
+        // And the comma.
+        let size = 1 + serde_json::to_vec(&one)
+            .map_err(|e| AppError::Internal(format!("pending summary encode: {e}")))?
+            .len();
+        if bytes + size > PENDING_LIST_BUDGET_BYTES {
+            more += 1;
+            continue;
+        }
+        bytes += size;
+        listed.push(one);
+    }
+    listed.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    Ok((listed, more))
+}
+
 /// `credential-exchange/pending-list/1.0` — list the actionable deferred
-/// presentations (status `Pending`, not yet expired). Super-admin only.
+/// presentations (status `Pending`, not yet expired), oldest first and as many as
+/// one answer carries ([`PENDING_LIST_BUDGET_BYTES`]). Super-admin only.
 pub(super) async fn handle_pending_list(
     state: &AppState,
     auth: &AuthClaims,
@@ -495,6 +586,10 @@ pub(super) async fn handle_pending_list(
         return app_error_to_reject(&doc, e);
     }
 
+    // An approval that a restart cut short waits again, and is listed at once.
+    if let Err(e) = pending::sweep(&state.vault_ks, chrono::Utc::now()).await {
+        tracing::warn!(error = %e, "pending presentations could not be swept before listing");
+    }
     let records = match pending::list(&state.vault_ks).await {
         Ok(r) => r,
         Err(e) => return app_error_to_reject(&doc, e),
@@ -503,11 +598,15 @@ pub(super) async fn handle_pending_list(
     // Only surface what the holder can still act on — terminal records are
     // deleted (delete-on-terminal), and approval refuses an expired deferral.
     let now = chrono::Utc::now();
-    let pending_out: Vec<PendingPresentationSummary> = records
+    let waiting = records
         .into_iter()
         .filter(|r| r.status == pending::PendingStatus::Pending && r.expires_at > now)
         .map(summarize)
         .collect();
+    let (listed, more) = match first_answer(waiting) {
+        Ok(answer) => answer,
+        Err(e) => return app_error_to_reject(&doc, e),
+    };
 
     audit!(
         "credential-exchange.pending-list",
@@ -515,12 +614,18 @@ pub(super) async fn handle_pending_list(
         resource = "pending-present",
         outcome = "success"
     );
-    success_response(
-        &doc,
-        PendingListResponse {
-            pending: pending_out,
-        },
-    )
+    let listed_count = listed.len();
+    let mut reply = serde_json::json!(PendingListResponse { pending: listed });
+    if more > 0 {
+        tracing::warn!(
+            listed = listed_count,
+            more,
+            "more deferred presentations wait than one answer carries; deciding the listed ones \
+             brings up the next"
+        );
+        reply["ext"] = serde_json::json!({ PENDING_LIST_EXT: { "more": more } });
+    }
+    success_response(&doc, reply)
 }
 
 /// `credential-exchange/pending-approve/1.0` — approve a deferral and
@@ -539,56 +644,85 @@ pub(super) async fn handle_pending_approve(
         Err(resp) => return resp,
     };
 
-    // Read before approving: approval deletes the record, and the verifier it
-    // names is who the presentation goes to.
-    let verifier_did = match pending::get(&state.vault_ks, &body.id).await {
-        Ok(Some(record)) => record.verifier_did,
-        Ok(None) => {
-            return app_error_to_reject(
-                &doc,
-                AppError::NotFound(format!("no pending presentation `{}`", body.id)),
-            );
-        }
-        Err(e) => return app_error_to_reject(&doc, e),
+    // A task of its own: the caller's connection may end at any point, and what
+    // was approved is presented, sent and recorded all the same.
+    let task = {
+        let (state, auth, id) = (state.clone(), auth.clone(), body.id);
+        tokio::spawn(async move { approve_and_send(&state, &auth, &id).await })
     };
+    match task.await {
+        Ok(Ok(present)) => success_response(&doc, present),
+        Ok(Err(e)) => app_error_to_reject(&doc, e),
+        Err(e) => app_error_to_reject(
+            &doc,
+            AppError::Internal(format!("the approval ended without a result: {e}")),
+        ),
+    }
+}
 
-    let present = match approve_pending_presentation(
+/// Approve the deferral `id` and push the presentation to its verifier. Run to
+/// its end by [`handle_pending_approve`].
+async fn approve_and_send(
+    state: &AppState,
+    auth: &AuthClaims,
+    id: &str,
+) -> Result<PresentBody, AppError> {
+    let ApprovedPresentation {
+        verifier_did,
+        thread,
+        present,
+        ..
+    } = approve_deferred_presentation(
         &state.vault_ks,
         &state.keys_ks,
         &state.contexts_ks,
         &state.seed_store,
         &state.audit_sink,
         auth,
-        &body.id,
+        id,
         state.status_list_resolver.as_deref(),
         chrono::Utc::now(),
     )
-    .await
-    {
-        Ok(p) => p,
-        Err(e) => return app_error_to_reject(&doc, e),
-    };
-
+    .await?;
     audit!(
         "credential-exchange.pending-approve",
         actor = &auth.did,
-        resource = &body.id,
+        resource = id,
         outcome = "success"
     );
-    // The verifier asked on a thread whose id is this record's; the present
-    // answers on it. The operator's response still carries the `vp_token`, so a
-    // failed push leaves a relay path rather than a lost presentation.
-    match serde_json::to_value(&present) {
-        Ok(payload) => {
-            if let Err(e) = push_step(state, &verifier_did, cx::PRESENT, payload, &body.id).await {
-                tracing::warn!(verifier = %verifier_did, pending = %body.id, error = %e, "approved presentation could not be pushed to the verifier; the vp_token is in the response for relay");
-            }
-        }
+    // The present answers on the thread the verifier asked on. The operator's
+    // response still carries the `vp_token`, so a failed push leaves a relay path
+    // rather than a lost presentation. The deferral does not wait again then: the
+    // present may have gone out, and one approval presents once.
+    let pushed = match serde_json::to_value(&present) {
+        Ok(payload) => push_step(state, &verifier_did, cx::PRESENT, payload, &thread).await,
+        Err(e) => Err(AppError::Internal(format!("present serialise: {e}"))),
+    };
+    let (outcome, detail) = match &pushed {
+        Ok(_) => (
+            "success",
+            format!("verifier={verifier_did}: queued for delivery"),
+        ),
         Err(e) => {
-            tracing::warn!(error = %e, "approved presentation did not serialise for the push")
+            tracing::warn!(verifier = %verifier_did, pending = %id, error = %e, "approved presentation could not be pushed to the verifier; the vp_token is in the response for relay");
+            (
+                "failure",
+                format!("verifier={verifier_did}: not known to be sent: {e}"),
+            )
         }
-    }
-    success_response(&doc, present)
+    };
+    vta_audit::record_with_detail_best_effort(
+        &state.audit_sink,
+        "credential-exchange.pending-approve",
+        &auth.did,
+        Some(id),
+        outcome,
+        Some(TRANSPORT_TRUST_TASK),
+        None,
+        Some(&detail),
+    )
+    .await;
+    Ok(present)
 }
 
 /// `credential-exchange/pending-deny/1.0` — deny a deferral (no presentation).
@@ -828,6 +962,189 @@ mod tests {
             .len()
     }
 
+    /// The deferral is stored after the answer.
+    async fn until_deferred(state: &AppState) {
+        for _ in 0..500 {
+            if pending_count(state).await > 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("nothing was deferred");
+    }
+
+    /// One larger than a whole answer keeps no other off the list.
+    #[test]
+    fn a_deferral_too_large_to_list_is_passed_over() {
+        let now = chrono::Utc::now();
+        let one = |id: &str, bytes: usize| PendingPresentationSummary {
+            id: id.into(),
+            verifier_did: "did:web:stranger.example".into(),
+            requested: Vec::new(),
+            purpose: "p".repeat(bytes),
+            created_at: now,
+            expires_at: now,
+        };
+        let (listed, more) =
+            first_answer(vec![one("a", PENDING_LIST_BUDGET_BYTES), one("b", 10)]).expect("listed");
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].id.as_str(), more), ("b", 1));
+    }
+
+    /// More deferrals than one answer carries still reach the operator: the
+    /// oldest first, each verifier in turn, and the rest as those are decided.
+    #[tokio::test]
+    async fn the_pending_list_is_bounded_and_goes_on() {
+        const MANY: &str = "did:web:many.example";
+        const LATE: &str = "did:web:late.example";
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let operator = AuthClaims {
+            did: "did:key:z6MkOperator".into(),
+            role: Role::Admin,
+            ..Default::default()
+        };
+        let query: QueryBody =
+            serde_json::from_value(query_doc(HELD_VCT).payload).expect("a query");
+        let base = chrono::Utc::now() - chrono::Duration::seconds(1000);
+        let mut waiting = Vec::new();
+        for i in 0..32 {
+            let verifier = if i < 16 { MANY } else { LATE };
+            let requested = vec![RequestedCredential {
+                credential_query_id: "membership".into(),
+                credential_id: "urn:uuid:not-held".into(),
+                claims: vec!["c".repeat(11_000)],
+            }];
+            let record = defer_presentation(
+                &state.vault_ks,
+                &format!("thread-{i}"),
+                verifier,
+                requested,
+                &query,
+                base + chrono::Duration::seconds(i),
+            )
+            .await
+            .expect("deferred");
+            waiting.push(record.id);
+        }
+
+        let mut answers = 0;
+        while !waiting.is_empty() {
+            let answer =
+                handle_pending_list(&state, &operator, doc(cx::PENDING_LIST, json!({}))).await;
+            let answer = body(&answer)["payload"].clone();
+            let text = answer.to_string();
+            assert!(
+                text.len() < PENDING_LIST_BUDGET_BYTES + 256,
+                "{}",
+                text.len()
+            );
+            let listed = answer["pending"].as_array().expect("a list");
+            assert_eq!(listed[0]["id"], waiting[0], "the oldest is there");
+            let more = waiting.len() - listed.len();
+            if more > 0 {
+                assert_eq!(answer["ext"][PENDING_LIST_EXT]["more"], more);
+            } else {
+                assert!(answer.get("ext").is_none());
+            }
+            if answers == 0 {
+                assert!(more > 0 && listed.len() >= 20, "{}", listed.len());
+                assert!(listed.iter().any(|one| one["verifierDid"] == LATE));
+            }
+            for one in listed {
+                let id = one["id"].as_str().expect("an id").to_string();
+                let denied = handle_pending_deny(
+                    &state,
+                    &operator,
+                    doc(cx::PENDING_DENY, json!({ "id": id })),
+                )
+                .await;
+                assert_eq!(denied.status.as_u16(), 200, "{}", body(&denied));
+                waiting.retain(|w| *w != id);
+            }
+            answers += 1;
+        }
+        assert_eq!(answers, 2);
+    }
+
+    /// An operator whose connection ends in the middle of an approval has still
+    /// decided: the presentation is made and sent, and the outcome is recorded.
+    #[tokio::test]
+    async fn an_approval_ends_without_its_caller() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        state.config.write().await.trusted_presentation_verifiers = Vec::new();
+        let subject = crate::test_support::seed_holder_key(&state, "m/26'/2'/0'/0'", None).await;
+        crate::test_support::seed_held_credential(&state.vault_ks, HELD_VCT, "givenName", &subject)
+            .await;
+        let verifier = super::super::ceremony::ceremony_claims("did:web:stranger.example");
+        handle_query(&state, &verifier, query_doc(HELD_VCT)).await;
+        until_deferred(&state).await;
+        let id = pending::list(&state.vault_ks).await.expect("list")[0]
+            .id
+            .clone();
+
+        let operator = AuthClaims {
+            did: "did:key:z6MkOperator".into(),
+            role: Role::Admin,
+            ..Default::default()
+        };
+        {
+            let approval = handle_pending_approve(
+                &state,
+                &operator,
+                doc(cx::PENDING_APPROVE, json!({ "id": id })),
+            );
+            tokio::pin!(approval);
+            // Dropped as soon as the record is taken.
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut approval => panic!("the approval was over before it was seen"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                match pending::get(&state.vault_ks, &id).await.expect("read") {
+                    Some(r) if r.status == pending::PendingStatus::Pending => {}
+                    _ => break,
+                }
+            }
+        }
+
+        for _ in 0..500 {
+            let outcomes = approval_outcomes(&state).await;
+            // `failure`: this build of the state has no transport to send over.
+            if outcomes.contains(&"success") || outcomes.contains(&"failure") {
+                assert!(outcomes.contains(&"started"), "{outcomes:?}");
+                assert_eq!(pending_count(&state).await, 0);
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "the approval did not end: {:?}",
+            approval_outcomes(&state).await
+        );
+    }
+
+    /// The outcomes the audit log has for approvals.
+    async fn approval_outcomes(state: &AppState) -> Vec<&'static str> {
+        let rows = state
+            .audit_ks
+            .prefix_iter_raw("")
+            .await
+            .expect("audit rows");
+        let rows: Vec<String> = rows
+            .iter()
+            .map(|(_, raw)| String::from_utf8_lossy(raw).into_owned())
+            .filter(|row| row.contains("credential-exchange.pending-approve"))
+            .collect();
+        ["started", "success", "failure"]
+            .into_iter()
+            .filter(|outcome| {
+                rows.iter()
+                    .any(|row| row.contains(&format!("\"{outcome}\"")))
+            })
+            .collect()
+    }
+
     /// From a verifier the holder does not trust, a query for a type it holds
     /// and one for a type it does not are answered identically —
     /// `consentRequired`, same message, same `details` — and only the held one
@@ -851,6 +1168,7 @@ mod tests {
         let held_query = query_doc(HELD_VCT);
         let held_thread = held_query.id.clone();
         let held = handle_query(&state, &verifier, held_query).await;
+        until_deferred(&state).await;
 
         assert_eq!(
             observable(&unheld),
@@ -874,8 +1192,33 @@ mod tests {
 
         let deferred = pending::list(&state.vault_ks).await.expect("list pending");
         assert_eq!(deferred.len(), 1, "only the held query is deferred");
-        assert_eq!(deferred[0].id, held_thread);
+        assert_ne!(
+            deferred[0].id, held_thread,
+            "the approval id is not the thread id"
+        );
         assert_eq!(deferred[0].verifier_did, "did:web:stranger.example");
+
+        // One too large to defer, or on too long a thread, is answered the same.
+        let mut large = query_doc(HELD_VCT);
+        large.payload["nonce"] = json!("n".repeat(pending::MAX_RECORD_BYTES));
+        let mut long = query_doc(HELD_VCT);
+        long.thread_id = Some("t".repeat(pending::MAX_THREAD_BYTES + 1));
+        for query in [large, long] {
+            let refused = handle_query(&state, &verifier, query).await;
+            assert_eq!(observable(&refused), observable(&held));
+        }
+        // The one after them is stored, and they are not.
+        let last = query_doc(HELD_VCT);
+        handle_query(&state, &verifier, last).await;
+        for _ in 0..500 {
+            if pending_count(&state).await > 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let deferred = pending::list(&state.vault_ks).await.expect("list pending");
+        assert_eq!(deferred.len(), 2);
+        assert!(deferred.iter().all(|r| r.query.nonce == "verifier-nonce"));
     }
 
     /// A trusted verifier is told `noMatch` with one fixed answer, whether

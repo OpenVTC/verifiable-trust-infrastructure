@@ -111,7 +111,7 @@ impl TestContext {
             amr: Vec::new(),
             acr: String::new(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         };
@@ -119,14 +119,17 @@ impl TestContext {
             .await
             .expect("store session");
 
-        let claims = self.jwt_keys().new_claims(
-            did.clone(),
-            session_id,
-            role.to_string(),
-            contexts,
-            900,
-            false,
-        );
+        let claims = self
+            .jwt_keys()
+            .new_claims(
+                did.clone(),
+                session_id,
+                role.to_string(),
+                contexts,
+                900,
+                false,
+            )
+            .with_jti("test-jti");
         let token = self.jwt_keys().encode(&claims).expect("encode jwt");
         Caller { seed, did, token }
     }
@@ -927,6 +930,9 @@ async fn create_did_webvh_final_mode_stores_record() {
     );
     let log_entry = created["logEntry"].as_str().expect("logEntry string");
 
+    // Imported by a VTA that does not keep the DID: an import adds one, and
+    // replaces none.
+    let (app, ctx) = TestApp::new().await;
     let admin2 = setup_context(&app, &ctx, "test-final-2").await;
     let (status, body) = webvh_create(
         &app,

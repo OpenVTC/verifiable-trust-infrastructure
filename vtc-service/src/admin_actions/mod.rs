@@ -537,6 +537,42 @@ fn suspends(rec: &ActionRecord) -> bool {
         && rec.category == Category::Approval
 }
 
+/// Whether `act` takes authority away from its subject.
+fn reduces(act: Act) -> bool {
+    matches!(act, Act::ReduceUnrestricted | Act::ReduceGroupAuthority)
+}
+
+/// Hold every change to the action list while `did`'s entry moves to a new key.
+/// Refused while a reduction of `did` is undecided or executing: it names `did`,
+/// so it would find nobody after the move. No reduction of `did` can be raised
+/// while the guard is held ([`park`] takes the same lock).
+pub(crate) async fn hold_for_move(
+    state: &AppState,
+    did: &str,
+) -> Result<tokio::sync::MutexGuard<'static, ()>, AppError> {
+    let guard = ACTION_LOCK.lock().await;
+    let now = now_epoch();
+    let waiting = all(state).await?.into_iter().find(|r| {
+        r.subject == did
+            && reduces(r.act)
+            && match r.status {
+                Status::Executing => true,
+                Status::Open => r.cooling_off_until.is_some() || now < r.expires_at,
+                _ => false,
+            }
+    });
+    match waiting {
+        None => Ok(guard),
+        Some(r) if suspends(&r) => Err(suspension_of(&r).refusal(did)),
+        // Its subject does not see such an action ([`visible_to`]), so the
+        // refusal does not name it.
+        Some(_) => Err(AppError::Conflict(format!(
+            "a change to {did}'s entry is waiting for a decision, and it names this DID: the \
+             entry moves to a new key once that is closed. Nothing was moved"
+        ))),
+    }
+}
+
 fn suspension_of(rec: &ActionRecord) -> crate::acl::Suspension {
     crate::acl::Suspension {
         action_id: rec.id.clone(),
@@ -1509,6 +1545,17 @@ pub(crate) async fn park(state: &AppState, p: Parking<'_>) -> Result<ActionRecor
         // The limits again, under the lock: two submissions racing past the
         // first check cannot both take the last slot.
         check_limits(state, p.act, p.requester, p.subject).await?;
+        // A reduction names its subject by DID, and the subject may have moved
+        // its entry to another key since this was gated: under the lock a move
+        // holds ([`hold_for_move`]), the entry must still be the one pinned.
+        if reduces(p.act) && admin_consent::pin_for(state, p.act, p.subject).await? != rec.state_pin
+        {
+            return Err(AppError::Conflict(format!(
+                "{} changed while this was being raised; nothing was raised — re-read it and \
+                 send it again",
+                p.subject
+            )));
+        }
         // One cooling-off per subject (`vtc-action-list.md` §8.2), again under
         // the lock: two racing past the gate's check cannot both suspend.
         if suspends(&rec)

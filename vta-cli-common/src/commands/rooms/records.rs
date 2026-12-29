@@ -2,6 +2,9 @@
 //! curate, and the provenance a record states.
 
 use super::*;
+// What a host, a community or another member wrote is in what is printed here, so none of
+// it goes to the terminal as it came. JSON goes out through `render::print_json`.
+use crate::{terminal_eprintln as eprintln, terminal_println as println};
 
 /// `rooms list` — the room's records, metadata only, read as the member.
 pub async fn cmd_rooms_list(
@@ -21,6 +24,13 @@ pub async fn cmd_rooms_list(
         let next = list_page(client, &target, prefix, since_version, Some(&c)).await?;
         cursor = next.cursor.clone();
         listing.records.extend(next.records);
+    }
+    // One record settles it for the listing: a tier is the room's, and never changes.
+    let named = listing.records.iter().find(|r| names_contents(r));
+    if let Some(key) = named.and_then(|r| r.get("key")).and_then(Value::as_str) {
+        refuse_unless_open(client, &target, None, key).await?;
+    } else if named.is_some() {
+        return Err("the host lists a record with no key".into());
     }
 
     if crate::render::is_json_output() {
@@ -88,7 +98,7 @@ pub async fn cmd_rooms_list(
         named.sort();
         println!("\nMembers' names in this room (each one's own claim, not verified):");
         for (did, name) in named {
-            println!("  {}  {}", inert(did), inert(name));
+            println!("  {}  {}", inert_line(did), inert_line(name));
         }
     }
     Ok(())
@@ -172,7 +182,11 @@ pub(super) fn list_row(r: &Value, names: &vti_rooms::member_profile::Names) {
         .and_then(Value::as_str)
         .and_then(|d| names.name(d).map(|n| format!("  — by \"{}\"", inert(n))))
         .unwrap_or_default();
-    println!("  {key}  v{version}  {status:<10} {title}{by}");
+    println!(
+        "  {}  v{version}  {:<10} {title}{by}",
+        inert_line(key),
+        inert_line(status)
+    );
 }
 
 /// One page of `rooms/records/list`, as the member.
@@ -307,7 +321,11 @@ pub(super) async fn browse_newest(
         .room_browse(target.room_id, host_did, &options, None)
         .await
     {
-        Ok(listing) => Ok(serde_json::to_value(listing)?),
+        Ok(listing) => {
+            let listing = serde_json::to_value(listing)?;
+            refuse_if_sealed(client, target.room_id, &listing).await?;
+            Ok(listing)
+        }
         Err(VtaError::UnsupportedTaskType { .. }) if page.before_version.is_some() => Err(format!(
             "your VTA does not serve `rooms/keys/browse/0.6`, which pages older by \
                  version. Upgrade it, or page older with the cursor instead:\n  {by_cursor}"
@@ -476,13 +494,16 @@ pub async fn cmd_rooms_get(
     key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let payload = serde_json::json!({ "roomId": target.room_id, "key": key });
-    let (_, record, _) = act_and_send_newest(
+    let (member, record, _) = act_and_send_newest(
         client,
         &target,
         (vti_rooms::wire::ROOMS_RECORDS_GET_V3_TYPE, payload.clone()),
         Some((vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE, payload)),
     )
     .await?;
+    if record.get("cleartext").is_some_and(|c| !c.is_null()) {
+        refuse_unless_open(client, &target, Some(&member), key).await?;
+    }
     let stored = stored_line(&record);
 
     // An `open`-tier record arrives readable. A sealed one arrives as
@@ -534,7 +555,12 @@ pub async fn cmd_rooms_get(
         serde_json::from_value(record.get("sealed").cloned().ok_or(
             "the record carried neither cleartext nor sealed content; it may be retracted",
         )?)
-        .map_err(|e| format!("the host's sealed record is malformed: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "the host's sealed record is malformed: {}",
+                inert_line(&e.to_string())
+            )
+        })?;
     let version = record
         .get("version")
         .and_then(Value::as_u64)
@@ -656,6 +682,7 @@ pub async fn cmd_rooms_read(
             .room_read_batch(target.room_id, host_did, &refs, None)
             .await?;
         let answer = serde_json::to_value(answer)?;
+        refuse_if_sealed(client, target.room_id, &answer).await?;
         if let Some(Value::Object(at)) = answer.pointer("/ext/org.openvtc.rooms/sealedAt") {
             sealed_at.extend(at.clone());
         }
@@ -748,7 +775,7 @@ pub async fn cmd_rooms_read(
         let shown = match shown {
             Ok(s) => s,
             Err(e) => {
-                println!("  refused: {e}");
+                println!("  refused: {}", inert_line(&e));
                 continue;
             }
         };
@@ -1076,7 +1103,7 @@ pub(super) async fn own_name_record_since(
         .iter()
         .filter_map(|r| r.get("key").and_then(Value::as_str).map(str::to_string))
         .collect();
-    let mut mine = std::collections::HashSet::new();
+    let mut mine = std::collections::HashSet::<String>::new();
     for chunk in keys.chunks(vta_sdk::client::ROOM_READ_MAX_KEYS) {
         let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
         let answer = serde_json::to_value(
@@ -1084,26 +1111,7 @@ pub(super) async fn own_name_record_since(
                 .room_read_batch(target.room_id, host_did, &refs, None)
                 .await?,
         )?;
-        for r in answer["results"].as_array().into_iter().flatten() {
-            let Some(plaintext) = r["plaintext"].as_str() else {
-                continue;
-            };
-            let Ok(bytes) = base64::Engine::decode(
-                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-                plaintext,
-            ) else {
-                continue;
-            };
-            let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
-            if vti_rooms::member_profile::is_member_profile(&body)
-                && body.get("author").and_then(Value::as_str) == Some(member)
-                && let Some(k) = r["key"].as_str()
-            {
-                mine.insert(k.to_string());
-            }
-        }
+        mine.extend(names_signed_by(target, member, &answer).await.into_keys());
     }
     Ok(pick(
         candidates
@@ -1117,6 +1125,63 @@ pub(super) async fn own_name_record_since(
     ))
 }
 
+/// The `memberProfile` bodies in `answer`, a `rooms/keys/read` response, that `member`
+/// signed for the record and version each was read at ([`verify_record_body`]), by key.
+async fn names_signed_by(
+    target: &RoomTarget<'_>,
+    member: &str,
+    answer: &Value,
+) -> std::collections::HashMap<String, serde_json::Map<String, Value>> {
+    let sealed_at = answer.pointer("/ext/org.openvtc.rooms/sealedAt");
+    let mut resolver = None;
+    let mut signed = std::collections::HashMap::new();
+    for r in answer["results"].as_array().into_iter().flatten() {
+        let (Some(key), Some(version), Some(plaintext)) = (
+            r["key"].as_str(),
+            r["version"].as_u64(),
+            r["plaintext"].as_str(),
+        ) else {
+            continue;
+        };
+        let Ok(bytes) =
+            base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, plaintext)
+        else {
+            continue;
+        };
+        let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if !vti_rooms::member_profile::is_member_profile(&body)
+            || body.get("author").and_then(Value::as_str) != Some(member)
+        {
+            continue;
+        }
+        if resolver.is_none() {
+            resolver = Some(
+                vta_sdk::trust_task_proof::TrustTaskVmResolver::from_optional(
+                    vta_sdk::resolver::shared_did_resolver_from_env().await.ok(),
+                ),
+            );
+        }
+        let Some(resolver) = &resolver else { continue };
+        let location = RecordLocation {
+            room_id: target.room_id,
+            key,
+            version: sealed_at
+                .and_then(|at| at.get(key))
+                .and_then(Value::as_u64)
+                .unwrap_or(version),
+        };
+        if verify_record_body(&bytes, location, r["author"].as_str(), resolver)
+            .await
+            .is_ok_and(|checked| checked.body().author == member)
+        {
+            signed.insert(key.to_string(), body);
+        }
+    }
+    signed
+}
+
 /// How far, in versions, a member's name record may fall behind a record it writes before it
 /// writes the name again (`MemberProfileRecord`, *Near the room's head*): the largest page
 /// `rooms/records/list/0.6` returns.
@@ -1128,12 +1193,15 @@ pub fn name_needs_rewrite(written: u64, name_version: u64) -> bool {
     written > name_version.saturating_add(NAME_HEAD_DISTANCE)
 }
 
-/// The current version of the member's name record `key`: its name (`None` where it is
-/// withdrawn or not a name) and the `writtenAt` and `editedAt` it carries.
+/// The current version of `member`'s name record `key`: its name (`None` where it is
+/// withdrawn or not a name) and the `writtenAt` and `editedAt` it carries. An error where
+/// `member` did not write that version: on a sealed tier, sign it; on `open`, be the author
+/// the host recorded for it.
 pub(super) async fn name_record_content(
     client: &VtaClient,
     target: &RoomTarget<'_>,
     sealed_tier: bool,
+    member: &str,
     key: &str,
 ) -> Result<(Option<String>, Option<String>, Option<String>), Box<dyn std::error::Error>> {
     let object = if sealed_tier {
@@ -1145,15 +1213,11 @@ pub(super) async fn name_record_content(
                 .room_read_batch(target.room_id, host_did, &[key], None)
                 .await?,
         )?;
-        let plaintext = answer["results"]
-            .as_array()
-            .and_then(|r| r.first())
-            .and_then(|r| r["plaintext"].as_str())
-            .ok_or("the VTA could not open the name record")?
-            .to_string();
-        let bytes =
-            base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, plaintext)?;
-        serde_json::from_slice::<Value>(&bytes)?
+        let body = names_signed_by(target, member, &answer)
+            .await
+            .remove(key)
+            .ok_or_else(|| format!("record {key} could not be read as a name {member} signed"))?;
+        Value::Object(body)
     } else {
         let payload = serde_json::json!({ "roomId": target.room_id, "key": key });
         let (_, record, _) = act_and_send_newest(
@@ -1163,6 +1227,13 @@ pub(super) async fn name_record_content(
             None,
         )
         .await?;
+        if record.get("author").and_then(Value::as_str) != Some(member) {
+            return Err(format!(
+                "the current version of record {key} was not written by {member}; \
+                 `pnm rooms name set` replaces it"
+            )
+            .into());
+        }
         record.get("cleartext").cloned().unwrap_or(Value::Null)
     };
     let Value::Object(obj) = object else {
@@ -1218,7 +1289,7 @@ pub(super) async fn keep_name_near_head_inner(
         return Ok(());
     }
     let (name, written_at, edited_at) =
-        name_record_content(client, target, sealed_tier, &key).await?;
+        name_record_content(client, target, sealed_tier, &member, &key).await?;
     // A withdrawn name is not written again.
     let Some(name) = name.filter(|n| !member_profile::is_withdrawal(n)) else {
         return Ok(());
@@ -1287,15 +1358,15 @@ pub(super) fn name_record_line(
     match member_profile::check(obj, open) {
         Err(e) => format!(
             "A member-name record by {}, refused as a name: {e}",
-            inert(author)
+            inert_line(author)
         ),
         Ok(()) => match member_profile::name_of(obj, open) {
             Some(n) => format!(
                 "{}'s name in this room: \"{}\" — their own claim, not verified.",
-                inert(author),
-                inert(n)
+                inert_line(author),
+                inert_line(n)
             ),
-            None => format!("{} withdrew their name in this room.", inert(author)),
+            None => format!("{} withdrew their name in this room.", inert_line(author)),
         },
     }
 }

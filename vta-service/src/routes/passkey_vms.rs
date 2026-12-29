@@ -30,7 +30,8 @@ use vta_sdk::protocols::did_management::passkey_vms::{
     EnrollPasskeySubmitResponse, ListPasskeyVmsResponse,
 };
 
-use crate::auth::AdminAuth;
+use crate::auth::standing::{self, ClaimsSource};
+use crate::auth::{AdminAuth, AuthClaims};
 use crate::error::AppError;
 use crate::operations;
 use crate::server::AppState;
@@ -51,6 +52,14 @@ async fn ensure_webauthn_enabled(state: &AppState) -> Result<(), AppError> {
         ));
     }
     Ok(())
+}
+
+/// The administrator as it stands once the whole request is in: the extractor
+/// judged it on the headers, before the body arrived.
+async fn admin_now(state: &AppState, auth: AdminAuth) -> Result<AuthClaims, AppError> {
+    let auth = standing::reread(state, ClaimsSource::Bearer, &auth.0).await?;
+    auth.require_admin()?;
+    Ok(auth)
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
@@ -75,15 +84,18 @@ pub async fn enroll_challenge_handler(
     State(state): State<AppState>,
     Json(body): Json<EnrollPasskeyChallengeBody>,
 ) -> Result<Json<EnrollPasskeyChallengeResponse>, AppError> {
+    let auth = admin_now(&state, auth).await?;
     ensure_webauthn_enabled(&state).await?;
     let config = state.config.read().await;
-    let result = operations::passkey_vms::start_enrollment(
+    let result = operations::passkey_vms::start_enrollment_over(
         &state.webvh_ks,
         &state.passkey_vms_ks,
+        &state.audit_sink,
         &config,
-        &auth.0,
+        &auth,
         &body.did,
         body.label,
+        "rest",
     )
     .await?;
     Ok(Json(result))
@@ -105,6 +117,7 @@ pub async fn enroll_submit_handler(
     State(state): State<AppState>,
     Json(body): Json<EnrollPasskeySubmitBody>,
 ) -> Result<Json<EnrollPasskeySubmitResponse>, AppError> {
+    let auth = admin_now(&state, auth).await?;
     ensure_webauthn_enabled(&state).await?;
     let did_resolver = state
         .did_resolver
@@ -117,7 +130,7 @@ pub async fn enroll_submit_handler(
         &deps,
         &state.passkey_vms_ks,
         &state.sessions_ks,
-        &auth.0,
+        &auth,
         body,
         vta_did.as_deref(),
         &config,
@@ -143,7 +156,8 @@ pub async fn list_passkeys_handler(
     State(state): State<AppState>,
     Query(q): Query<PasskeyVmDidQuery>,
 ) -> Result<Json<ListPasskeyVmsResponse>, AppError> {
-    let result = operations::passkey_vms::list_passkeys(&state.webvh_ks, &auth.0, &q.did).await?;
+    let auth = admin_now(&state, auth).await?;
+    let result = operations::passkey_vms::list_passkeys(&state.webvh_ks, &auth, &q.did).await?;
     Ok(Json(result))
 }
 
@@ -168,6 +182,7 @@ pub async fn revoke_passkey_handler(
     Path(fragment): Path<String>,
     Query(q): Query<PasskeyVmDidQuery>,
 ) -> Result<StatusCode, AppError> {
+    let auth = admin_now(&state, auth).await?;
     let did_resolver = state
         .did_resolver
         .as_ref()
@@ -176,7 +191,7 @@ pub async fn revoke_passkey_handler(
     let deps = operations::did_webvh::WebvhDeps::from_app_state(&state, did_resolver);
     operations::passkey_vms::revoke_passkey(
         &deps,
-        &auth.0,
+        &auth,
         &q.did,
         &fragment,
         vta_did.as_deref(),

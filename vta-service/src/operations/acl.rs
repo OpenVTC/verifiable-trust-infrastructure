@@ -7,11 +7,12 @@ use vta_sdk::protocols::acl_management::{
     swap::AclSwapPresentation,
 };
 
+use super::acl_move;
 use crate::acl::{
     AclEntry, ApproveScope, Capability, PurposeScope, Role, capabilities_beyond_role,
-    delete_acl_entry, effective_capabilities, get_acl_entry, is_acl_entry_auditable,
-    is_acl_entry_visible, store_acl_entry, update_acl_entry_versioned, validate_acl_modification,
-    validate_additive_capability_grant, validate_approve_scope_grant, validate_role_assignment,
+    effective_capabilities, get_acl_entry, is_acl_entry_auditable, is_acl_entry_visible,
+    store_acl_entry, validate_acl_modification, validate_additive_capability_grant,
+    validate_approve_scope_grant, validate_role_assignment,
 };
 use crate::auth::AuthClaims;
 use crate::auth::session::now_epoch;
@@ -20,6 +21,28 @@ use crate::error::AppError;
 use crate::store::KeyspaceHandle;
 use vti_common::auth::step_up::StepUpMode;
 
+/// Runs between a write's checks and the write, for tests of what happens when
+/// another write lands there.
+#[cfg(test)]
+pub(crate) mod write_hook {
+    use std::sync::{Arc, Mutex};
+    pub(crate) type Hook = Arc<Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>>;
+    tokio::task_local! {
+        /// Taken by the first write that runs under it.
+        pub(crate) static BEFORE_WRITE: Hook;
+    }
+    pub(crate) async fn run() {
+        let taken = BEFORE_WRITE
+            .try_with(|hook| hook.lock().unwrap().take())
+            .ok()
+            .flatten();
+        if let Some(f) = taken {
+            f.await;
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct UpdateAclParams {
     pub role: Option<Role>,
     pub label: Option<String>,
@@ -280,13 +303,24 @@ async fn caller_entry(acl_ks: &KeyspaceHandle, auth: &AuthClaims) -> Result<AclE
              (VTI-ACL-004)",
             auth.did
         ))),
-        Some(entry) => Ok(entry),
+        Some(entry) => {
+            crate::auth::standing::require_unchanged(auth, &entry)?;
+            Ok(entry)
+        }
         None => Err(AppError::Forbidden(format!(
             "{} has no ACL entry of its own, so there is no authority to bound this change by \
              (VTI-ACL-001, VTI-ACL-053)",
             auth.did
         ))),
     }
+}
+
+/// Refuse a caller whose own entry no longer says what its claims do.
+pub(crate) async fn require_caller_unchanged(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+) -> Result<(), AppError> {
+    caller_entry(acl_ks, auth).await.map(|_| ())
 }
 
 /// Refuse a change to the caller's own entry (VTI-ACL-052).
@@ -473,6 +507,51 @@ fn validate_within_caller(
     Ok(())
 }
 
+/// Whether `auth` could itself write `entry` now, as it stands: every rule a
+/// create of it applies ([`create_acl`]), measured from the caller's own stored
+/// entry and not from its token. Only an administrator writes another's entry
+/// whole. The local CLI principal, which has no entry, writes any.
+pub(crate) async fn caller_could_write(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    entry: &AclEntry,
+) -> Result<bool, AppError> {
+    if auth.is_local_cli_principal() {
+        return Ok(true);
+    }
+    let me = match caller_entry(acl_ks, auth).await {
+        Ok(me) => me,
+        // No entry, or an expired one.
+        Err(AppError::Forbidden(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if me.role != Role::Admin {
+        return Ok(false);
+    }
+    let claims = claims_of(&me);
+    Ok(caller_covers_entry(&claims, entry)
+        && validate_role_assignment(&claims, &entry.role).is_ok()
+        && validate_acl_modification(&claims, &entry.role, &entry.allowed_contexts).is_ok()
+        && validate_additive_capability_grant(&claims, &entry.capabilities).is_ok()
+        && validate_approve_scope_grant(&claims, &entry.approve_scope).is_ok()
+        && validate_within_caller(&claims, &me, entry).is_ok()
+        && validate_purposes_within_caller(&me, &entry.purposes).is_ok())
+}
+
+/// The claims an entry's subject holds by the entry alone, with no session.
+pub(crate) fn claims_of(entry: &AclEntry) -> AuthClaims {
+    AuthClaims {
+        did: entry.did.clone(),
+        role: entry.role.clone(),
+        allowed_contexts: entry.allowed_contexts.clone(),
+        session_id: String::new(),
+        access_expires_at: 0,
+        issued_at: 0,
+        amr: Vec::new(),
+        acr: String::new(),
+    }
+}
+
 /// Build the hand-off marker a create is asked to set (VTI-ACL-054).
 ///
 /// The bound is the granter as it acts now: the token's role and contexts
@@ -590,11 +669,21 @@ pub async fn exercise_handoff(
             "the granter's authority this hand-off is bounded by has expired (VTI-ACL-055)".into(),
         ));
     }
+    crate::auth::standing::require_unchanged(auth, &me)?;
     if successor.did == auth.did {
         return Err(AppError::Validation(
             "a hand-off's successor must be a different subject".into(),
         ));
     }
+
+    super::acl_subject::refuse_a_key_of_another_context(
+        &acl_ks.sibling(crate::keyspaces::KEYS)?,
+        audit,
+        auth,
+        &successor.did,
+        channel,
+    )
+    .await?;
 
     // The granter, as it stood when it set the marker.
     let granter = AuthClaims {
@@ -679,8 +768,7 @@ pub async fn exercise_handoff(
     )
     .await?;
 
-    let outcome =
-        vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, expected, &entry).await;
+    let outcome = acl_move::move_entry(acl_ks, &auth.did, expected, &entry, now_epoch()).await;
     let refusal = match outcome {
         Ok(crate::store::MoveOutcome::Moved) => None,
         Ok(crate::store::MoveOutcome::SourceMissing) => Some(AppError::Conflict(
@@ -951,6 +1039,25 @@ pub async fn create_acl(
             "ACL entry already exists for DID: {did}"
         )));
     }
+    acl_move::require_free(acl_ks, auth, did).await?;
+    // One whose keys cannot be read could be any key, and holds back the
+    // release of keys in contexts the caller may have nothing to do with.
+    if !super::subject_authority::subject_decodes(did) {
+        return Err(AppError::Validation(format!(
+            "`{did}` cannot be decoded, so nobody can sign in as it. Give a `did:peer:4` in its \
+             long form, and check any other for a missing part"
+        )));
+    }
+
+    // Nor a key kept in a context the caller does not administer.
+    super::acl_subject::refuse_a_key_of_another_context(
+        &acl_ks.sibling(crate::keyspaces::KEYS)?,
+        audit,
+        auth,
+        did,
+        channel,
+    )
+    .await?;
 
     let entry = AclEntry::new(did, role, auth.did.clone())
         .with_label(label)
@@ -1106,9 +1213,36 @@ async fn update_acl(
     auth.require_admin()?;
     refuse_self_modification(auth, did, "update")?;
 
-    let mut entry = get_acl_entry(acl_ks, did)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
+    let mut attempts = acl_move::Attempts::new();
+    loop {
+        // Judged on the entry as read and written only over that row: judged
+        // again when another write to it landed first.
+        let params = params.clone();
+        if let Some(updated) =
+            update_acl_as_read(acl_ks, audit, contexts_ks, auth, did, params, channel).await?
+        {
+            return Ok(updated);
+        }
+        attempts.again(did)?;
+    }
+}
+
+/// One attempt of [`update_acl`]. `None`: the entry changed after it was read,
+/// and nothing was written.
+async fn update_acl_as_read(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    contexts_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    did: &str,
+    params: UpdateAclParams,
+    channel: &str,
+) -> Result<Option<CreateAclResultBody>, AppError> {
+    let Some((mut entry, expected)) =
+        vti_common::acl::get_acl_entry_with_bytes(acl_ks, did).await?
+    else {
+        return Err(acl_move::not_found(acl_ks, auth, did).await);
+    };
 
     if !is_acl_entry_visible(auth, &entry) {
         return Err(not_manageable(auth, &entry, did, "update"));
@@ -1268,7 +1402,11 @@ async fn update_acl(
     validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
     validate_within_caller(auth, &me, &entry)?;
 
-    store_acl_entry(acl_ks, &entry).await?;
+    #[cfg(test)]
+    write_hook::run().await;
+    if !acl_move::replace_entry(acl_ks, expected, &entry).await? {
+        return Ok(None);
+    }
 
     info!(channel, did = %did, "ACL entry updated");
     audit!(
@@ -1295,7 +1433,7 @@ async fn update_acl(
         detail.as_deref(),
     )
     .await;
-    Ok(to_result_body(&entry))
+    Ok(Some(to_result_body(&entry)))
 }
 
 /// `acl/change-role/0.1` — transition a subject's role, compare-and-swapped
@@ -1335,17 +1473,6 @@ async fn change_role(
     auth.require_admin()?;
     refuse_self_modification(auth, subject, "change the role of")?;
 
-    let mut entry = get_acl_entry(acl_ks, subject)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {subject}")))?;
-
-    if !is_acl_entry_visible(auth, &entry) {
-        return Err(not_manageable(auth, &entry, subject, "change-role"));
-    }
-    if !caller_covers_entry(auth, &entry) {
-        return Err(not_covered(subject, "change-role"));
-    }
-
     // `Role::parse` owns the vocabulary, but maps an unknown value to
     // `Internal` — a 500 for what is a caller mistake. Re-map it: an
     // unrecognized role is a bad request, which is also what canonical's
@@ -1361,31 +1488,51 @@ async fn change_role(
     let from = parse(from_role)?;
     let to = parse(to_role)?;
 
-    // The compare-and-swap. Report what was actually found — an operator
-    // racing another admin needs to see the role they lost to, not just
-    // that they lost.
-    if entry.role != from {
-        return Err(AppError::Conflict(format!(
-            "role of {subject} is {}, not {from} — the change was based on stale state. \
+    let mut attempts = acl_move::Attempts::new();
+    let entry = loop {
+        let Some((mut entry, expected)) =
+            vti_common::acl::get_acl_entry_with_bytes(acl_ks, subject).await?
+        else {
+            return Err(acl_move::not_found(acl_ks, auth, subject).await);
+        };
+
+        if !is_acl_entry_visible(auth, &entry) {
+            return Err(not_manageable(auth, &entry, subject, "change-role"));
+        }
+        if !caller_covers_entry(auth, &entry) {
+            return Err(not_covered(subject, "change-role"));
+        }
+
+        // The compare-and-swap. Report what was actually found — an operator
+        // racing another admin needs to see the role they lost to, not just
+        // that they lost.
+        if entry.role != from {
+            return Err(AppError::Conflict(format!(
+                "role of {subject} is {}, not {from} — the change was based on stale state. \
              Re-read the entry and retry with the current role",
-            entry.role,
-        )));
-    }
+                entry.role,
+            )));
+        }
 
-    validate_role_assignment(auth, &to)?;
-    validate_acl_modification(auth, &to, &entry.allowed_contexts)?;
+        validate_role_assignment(auth, &to)?;
+        validate_acl_modification(auth, &to, &entry.allowed_contexts)?;
 
-    let expected_version = entry.version;
-    entry.role = to;
-    // A promotion raises the entry's capability ceiling with its role, so the
-    // result is bounded by the caller's own, as a grant is (VTI-ACL-053).
-    let me = caller_entry(acl_ks, auth).await?;
-    validate_within_caller(auth, &me, &entry)?;
+        entry.role = to.clone();
+        // A promotion raises the entry's capability ceiling with its role, so the
+        // result is bounded by the caller's own, as a grant is (VTI-ACL-053).
+        let me = caller_entry(acl_ks, auth).await?;
+        validate_within_caller(auth, &me, &entry)?;
 
-    // Versioned write rather than a plain store: the role check above is
-    // read-then-compare, so on its own it still leaves a window for another
-    // writer to land between the two. The version guard closes it.
-    update_acl_entry_versioned(acl_ks, entry.clone(), expected_version).await?;
+        // Written only over the row the checks above were made on; judged again
+        // when another write to it landed first.
+        entry.version = entry.version.saturating_add(1);
+        #[cfg(test)]
+        write_hook::run().await;
+        if acl_move::replace_entry(acl_ks, expected, &entry).await? {
+            break entry;
+        }
+        attempts.again(subject)?;
+    };
 
     info!(channel, did = %subject, from = %from_role, to = %to_role, "ACL role changed");
     audit!(
@@ -1457,30 +1604,43 @@ pub async fn delete_acl(
         ));
     }
 
-    let entry = get_acl_entry(acl_ks, did)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
-    if !is_acl_entry_visible(auth, &entry) {
-        return Err(not_manageable(auth, &entry, did, "delete"));
-    }
-    // Deleting an entry withdraws its authority everywhere it holds any, so
-    // the caller must hold all of it — overlap is enough to see the row, not
-    // to revoke the subject from a context the caller does not administer.
-    if !caller_covers_entry(auth, &entry) {
-        return Err(not_covered(did, "delete"));
-    }
+    // Judged on the entry as read and removed only while it is still that row:
+    // judged again when another write to it landed first.
+    let mut attempts = acl_move::Attempts::new();
+    loop {
+        let Some((entry, expected)) =
+            vti_common::acl::get_acl_entry_with_bytes(acl_ks, did).await?
+        else {
+            return Err(acl_move::not_found(acl_ks, auth, did).await);
+        };
+        if !is_acl_entry_visible(auth, &entry) {
+            return Err(not_manageable(auth, &entry, did, "delete"));
+        }
+        // Deleting an entry withdraws its authority everywhere it holds any, so
+        // the caller must hold all of it — overlap is enough to see the row, not
+        // to revoke the subject from a context the caller does not administer.
+        if !caller_covers_entry(auth, &entry) {
+            return Err(not_covered(did, "delete"));
+        }
 
-    // Caller must be at least as privileged as the entry they are
-    // deleting; otherwise an Initiator whose `allowed_contexts`
-    // overlaps an Admin entry could remove that Admin. `update_acl`
-    // is already protected by `require_admin()` at its top so this
-    // shape concern is exclusive to the delete path. Visibility
-    // alone is not sufficient — a context-admin / Initiator may
-    // legitimately *see* an Admin ACL entry without being allowed
-    // to mutate it.
-    validate_role_assignment(auth, &entry.role)?;
+        // Caller must be at least as privileged as the entry they are
+        // deleting; otherwise an Initiator whose `allowed_contexts`
+        // overlaps an Admin entry could remove that Admin. `update_acl`
+        // is already protected by `require_admin()` at its top so this
+        // shape concern is exclusive to the delete path. Visibility
+        // alone is not sufficient — a context-admin / Initiator may
+        // legitimately *see* an Admin ACL entry without being allowed
+        // to mutate it.
+        validate_role_assignment(auth, &entry.role)?;
+        caller_entry(acl_ks, auth).await?;
 
-    delete_acl_entry(acl_ks, did).await?;
+        #[cfg(test)]
+        write_hook::run().await;
+        if acl_move::remove_entry(acl_ks, did, expected).await? {
+            break;
+        }
+        attempts.again(did)?;
+    }
 
     info!(channel, caller = %auth.did, did = %did, "ACL entry deleted");
     audit!(
@@ -1523,6 +1683,10 @@ pub async fn swap_acl(
     vta_did: &str,
     channel: &str,
 ) -> Result<CreateAclResultBody, AppError> {
+    // How often the entry has moved comes first, before anything is resolved
+    // or recorded; the move below asks again.
+    acl_move::require_may_move(acl_ks, &auth.did, now_epoch()).await?;
+
     // Resolve the *claimed* new DID so we can verify the proof was made by a
     // key in its document. The claim is untrusted until `verify` succeeds.
     let pres = AclSwapPresentation::new(presentation);
@@ -1546,11 +1710,19 @@ pub async fn swap_acl(
             "new DID equals current DID; nothing to swap".into(),
         ));
     }
+    super::acl_subject::refuse_a_key_of_another_context(
+        &acl_ks.sibling(crate::keyspaces::KEYS)?,
+        audit,
+        auth,
+        &new_did,
+        channel,
+    )
+    .await?;
 
     // The caller's own entry is what gets moved — and only while it is live.
     // An expired entry confers nothing (VTI-ACL-004), so it has nothing to
     // move; renaming it would resurrect it under a fresh subject.
-    let old = get_acl_entry(acl_ks, &auth.did)
+    let (old, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, &auth.did)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("no ACL entry for caller: {}", auth.did)))?;
     if old.is_expired(now) {
@@ -1585,10 +1757,30 @@ pub async fn swap_acl(
     // new subject would re-set it (VTI-ACL-054). Dropping it only narrows.
     entry.handoff = None;
 
-    // Create new before deleting old: a crash between the two leaves the old
-    // DID authoritative (stale, not locked out).
-    store_acl_entry(acl_ks, &entry).await?;
-    delete_acl_entry(acl_ks, &auth.did).await?;
+    // One conditional write: the new row appears and the old one goes together,
+    // and only while the old row is still the entry checked above and the new
+    // DID still has none.
+    #[cfg(test)]
+    write_hook::run().await;
+    match acl_move::move_entry(acl_ks, &auth.did, expected, &entry, now).await? {
+        crate::store::MoveOutcome::Moved => {}
+        crate::store::MoveOutcome::SourceMissing => {
+            return Err(AppError::NotFound(format!(
+                "no ACL entry for caller: {}",
+                auth.did
+            )));
+        }
+        crate::store::MoveOutcome::SourceChanged => {
+            return Err(AppError::Conflict(
+                "the caller's ACL entry changed while the rotation was prepared; retry".into(),
+            ));
+        }
+        crate::store::MoveOutcome::TargetExists => {
+            return Err(AppError::Conflict(format!(
+                "ACL entry already exists for DID: {new_did}"
+            )));
+        }
+    }
 
     info!(
         channel,

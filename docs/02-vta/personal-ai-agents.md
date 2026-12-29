@@ -144,7 +144,12 @@ pnm acl update <agent-did> --capabilities-all
 the entry holds everything its role implies, and an agent that authenticates
 inside that window is authorized by what it found there.
 
-The gate reads the stored entry on every call, so a narrowing binds the agent's
+Every authenticated request is decided by the stored entry as it stands, never
+by what the agent's access token recorded at sign-in: the role, the contexts and
+the capabilities are read again on each call, and an entry that has been
+removed, has passed its `expiresAt`, or whose device is disabled or wiped
+refuses the request as unauthenticated (VTI-ACL-001, VTI-ACL-004). So a
+narrowing — of capabilities or of contexts — or a revoke binds the agent's
 **next request** rather than waiting for its token to expire. Pick the role
 whose derived set is the ceiling you want, then narrow within it.
 

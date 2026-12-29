@@ -508,6 +508,15 @@ impl AuthState for AppState {
     fn sessions_ks(&self) -> &KeyspaceHandle {
         &self.sessions_ks
     }
+    /// The subject's entry as it stands, under sign-in's own rule
+    /// ([`crate::auth::backend::current_authority`]) — never the token's
+    /// `role` / `contexts` claims (VTI-ACL-001, VTI-ACL-004).
+    async fn current_authority(
+        &self,
+        claims: &vti_common::auth::jwt::Claims,
+    ) -> Result<(vti_common::acl::Role, Vec<String>), AppError> {
+        crate::auth::backend::current_authority(&self.acl_ks, &claims.sub).await
+    }
 }
 
 /// Run-path-specific shared components injected into [`build_app_state`].
@@ -713,10 +722,29 @@ pub async fn build_app_state(
         Err(e) => warn!(error = %e, "could not read staged did:webs rotations"),
     }
 
+    // Say which stored key records do not match their DIDs, this VTA's own
+    // first of all: it loads its keys by them. Nothing is changed.
+    #[cfg(feature = "webvh")]
+    crate::operations::key_record_check::report_key_records(
+        &keys_ks,
+        &webvh_ks,
+        Some(&webs_ks),
+        config.vta_did.as_deref(),
+    )
+    .await;
+    crate::operations::keys::KeySecrets {
+        imported_ks: &imported_ks,
+        internal_ks: &internal_ks,
+        seeds: Some(&*seed_store),
+    }
+    .report(&keys_ks)
+    .await;
+
     let auth = init_auth(
         &config,
         &*seed_store,
         &keys_ks,
+        &contexts_ks,
         #[cfg(feature = "webvh")]
         Some(&webvh_ks),
         #[cfg(not(feature = "webvh"))]
@@ -784,6 +812,7 @@ pub async fn build_app_state(
         .unwrap_or_else(|| vta_audit::shared_chained_sink(audit_ks.clone(), audit_key_ks.clone()));
 
     let readiness = vti_common::health::ReadinessProbe::new(keys_ks.clone());
+    crate::operations::approvers::leave_with(&policy_ks, &config);
     let state = AppState {
         readiness,
         keys_ks,
@@ -1388,6 +1417,33 @@ pub async fn run(
             )
             .await?
         };
+
+        // What each did:webs states now is kept, for one an earlier version
+        // stored. It must be in place before the first change to one.
+        #[cfg(feature = "webs")]
+        if let Err(e) = crate::webs_store::keep_all_ties(&app_state.webs_ks).await {
+            tracing::error!(error = %e, "what the stored did:webs state could not be kept");
+        }
+
+        // Every stored did:webvh log is checked once, beside the rest of the
+        // start: it stops nothing, and reports what an operator should see.
+        #[cfg(feature = "webvh")]
+        {
+            let (webvh_ks, keys_ks) = (app_state.webvh_ks.clone(), app_state.keys_ks.clone());
+            let contexts_ks = app_state.contexts_ks.clone();
+            let audit = app_state.audit_sink.clone();
+            let vta_did = app_state.config.read().await.vta_did.clone();
+            tokio::spawn(async move {
+                crate::operations::did_webvh::log_check::report_stored_logs(
+                    &webvh_ks,
+                    &keys_ks,
+                    &contexts_ks,
+                    vta_did.as_deref(),
+                    &audit,
+                )
+                .await;
+            });
+        }
 
         // A did:webs VTA minted by setup is published here, at its first boot:
         // registered at its host on its own authority, before messaging starts
@@ -2167,6 +2223,11 @@ fn run_storage_thread(
                             crate::acl_sweeper::sweep_expired(&acl_ks, &audit_sink).await
                         {
                             warn!("acl sweeper error: {e}");
+                        }
+                        if let Err(e) =
+                            crate::operations::acl_move::sweep(&acl_ks, crate::auth::session::now_epoch()).await
+                        {
+                            warn!("acl move sweep error: {e}");
                         }
                         // Prune expired pending consents (never answered) and
                         // lapsed grants, so the consent keyspace can't grow
@@ -2986,6 +3047,8 @@ async fn init_auth(
     config: &AppConfig,
     seed_store: &dyn SeedStore,
     keys_ks: &KeyspaceHandle,
+    // Which context each key is of.
+    contexts_ks: &KeyspaceHandle,
     // Local `did.jsonl` source for the self-DID resolver preload (webvh only).
     // Always present in the signature; the caller passes `None` when the
     // `webvh` feature is off. Keeps the signature identical across feature sets.
@@ -3078,7 +3141,14 @@ async fn init_auth(
 
     // 1.2. Preload the VTA's DID document into the resolver so that DIDComm consumers
     // can resolve it without a network round-trip.
-    preload_self_did_document(&mut did_resolver, &vta_did, webvh_ks, webs_ks).await;
+    preload_self_did_document(
+        &mut did_resolver,
+        &vta_did,
+        webvh_ks,
+        webs_ks,
+        Some((keys_ks, contexts_ks)),
+    )
+    .await;
 
     // 2. Secrets resolver with VTA's Ed25519 + X25519 secrets
     let (secrets_resolver, _handle) = ThreadedSecretsResolver::new(None).await;
@@ -3347,6 +3417,9 @@ pub(crate) async fn preload_self_did_document(
     vta_did: &str,
     webvh_ks: Option<&KeyspaceHandle>,
     webs_ks: Option<&KeyspaceHandle>,
+    // The keys this VTA keeps and the contexts they are of, for what a stored
+    // log is judged by (`did_webvh::log_check`).
+    kept: Option<(&KeyspaceHandle, &KeyspaceHandle)>,
 ) {
     // A did:webs VTA: its document is derived from the key event log it
     // stores, exactly as its host serves it (design note did-webs-in-the-vta
@@ -3373,7 +3446,7 @@ pub(crate) async fn preload_self_did_document(
         // Without the `webvh` feature there is no local webvh log to seed from;
         // nothing to preload. Consume the params so the non-webvh build is
         // warning-clean under `-D warnings`.
-        let _ = (&did_resolver, vta_did, webvh_ks);
+        let _ = (&did_resolver, vta_did, webvh_ks, kept);
     }
 
     #[cfg(feature = "webvh")]
@@ -3387,6 +3460,21 @@ pub(crate) async fn preload_self_did_document(
             }
             return;
         };
+        use crate::operations::did_webvh::log_check;
+        let held = match kept {
+            Some((keys_ks, _)) => log_check::Held::load(keys_ks)
+                .await
+                .inspect_err(|e| warn!(error = %e, "the keys kept here could not be read"))
+                .ok(),
+            None => None,
+        };
+        let kept = kept
+            .zip(held.as_ref())
+            .map(|((keys_ks, contexts_ks), held)| log_check::Kept {
+                keys_ks,
+                contexts_ks,
+                held,
+            });
         // Every did:scid identity this VTA holds resolves here by its bare DID
         // after a restart: its own document and its source, from the local log
         // (VTI-KEY-161, VTI-KEY-162). A serverless one is reachable no other way.
@@ -3396,13 +3484,27 @@ pub(crate) async fn preload_self_did_document(
                     if let Ok(Some(log)) =
                         crate::webvh_store::get_did_log(webvh_ks, &identity.webvh_did).await
                     {
-                        crate::operations::did_webvh::refresh_resolver_doc_from_log(
-                            did_resolver,
+                        // Only with keys this VTA holds itself; any other
+                        // resolves from its source, added below.
+                        let own = vta_did == identity.webvh_did
+                            || vta_sdk::did_scid::identity(vta_did) == identity.scid_did;
+                        if log_check::may_preload(
+                            webvh_ks,
+                            kept.as_ref(),
                             &identity.webvh_did,
                             &log,
-                            "boot",
+                            own,
                         )
-                        .await;
+                        .await
+                        {
+                            crate::operations::did_webvh::refresh_resolver_doc_from_log(
+                                did_resolver,
+                                &identity.webvh_did,
+                                &log,
+                                "boot",
+                            )
+                            .await;
+                        }
                     }
                     did_resolver.scid_sources().add_source(&identity.did_url());
                 }
@@ -3426,6 +3528,10 @@ pub(crate) async fn preload_self_did_document(
             warn!(did = %vta_did, "no local did.jsonl found for resolver preload");
             return;
         };
+
+        if !log_check::may_preload(webvh_ks, kept.as_ref(), vta_did, &did_log, true).await {
+            return;
+        }
 
         let doc_value = match crate::operations::protocol::document::current_document_from_log(
             &did_log,
@@ -4542,7 +4648,7 @@ mod tests {
         )
         .await
         .unwrap();
-        preload_self_did_document(&mut resolver, &did, None, Some(&ts.webs_ks)).await;
+        preload_self_did_document(&mut resolver, &did, None, Some(&ts.webs_ks), None).await;
         let resolved = resolver
             .resolve(&did)
             .await
@@ -4611,7 +4717,9 @@ mod tests {
     #[cfg(feature = "webvh")]
     #[tokio::test]
     async fn preload_self_did_document_makes_vta_did_resolvable_from_cache() {
-        let (_store, webvh_ks, _dir) = temp_webvh_ks();
+        let (store, webvh_ks, _dir) = temp_webvh_ks();
+        let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
+        let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
         let did = "did:webvh:QmScid:vta.example.com:vta";
 
         let log_line = serde_json::json!({
@@ -4632,7 +4740,14 @@ mod tests {
             .await
             .expect("resolver init");
 
-        preload_self_did_document(&mut resolver, did, Some(&webvh_ks), None).await;
+        preload_self_did_document(
+            &mut resolver,
+            did,
+            Some(&webvh_ks),
+            None,
+            Some((&keys_ks, &contexts_ks)),
+        )
+        .await;
 
         let resolved = resolver.resolve(did).await.expect("resolve preloaded did");
         assert!(
@@ -4656,7 +4771,9 @@ mod tests {
     #[cfg(feature = "webvh")]
     #[tokio::test]
     async fn preload_self_did_document_ignores_malformed_local_log() {
-        let (_store, webvh_ks, _dir) = temp_webvh_ks();
+        let (store, webvh_ks, _dir) = temp_webvh_ks();
+        let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
+        let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
         let did = "did:webvh:QmBadScid:vta.example.com:vta";
 
         webvh_store::store_did_log(&webvh_ks, did, "not-json")
@@ -4667,7 +4784,14 @@ mod tests {
             .await
             .expect("resolver init");
 
-        preload_self_did_document(&mut resolver, did, Some(&webvh_ks), None).await;
+        preload_self_did_document(
+            &mut resolver,
+            did,
+            Some(&webvh_ks),
+            None,
+            Some((&keys_ks, &contexts_ks)),
+        )
+        .await;
 
         let result = resolver.resolve(did).await;
         assert!(

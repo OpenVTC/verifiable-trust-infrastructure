@@ -111,6 +111,29 @@ const SIGN_TRUST_TASK_CHANNEL: &str = "vault-sign-trust-task-internal";
 /// login token.
 pub const PROXY_LOGIN_ID_TOKEN_TTL_SECS: u64 = 300;
 
+/// The verification method a vault entry acting as `did` signs under with the
+/// key `key_id`: always one of `did`'s own. An entry naming a key of another
+/// DID is refused, at each use and where it is written.
+pub async fn entry_method(
+    keys_ks: &KeyspaceHandle,
+    did: &str,
+    key_id: &str,
+) -> Result<String, AppError> {
+    // A free-standing key has a name, not a method: a `did:key` made of it
+    // states its own.
+    if !(key_id.starts_with("did:") && key_id.contains('#'))
+        && let Some(mb) = did.strip_prefix("did:key:")
+        && let Some(record) = keys_ks
+            .get::<vta_sdk::keys::KeyRecord>(crate::keys::store_key(key_id))
+            .await?
+        && record.public_key == mb
+    {
+        return Ok(format!("{did}#{mb}"));
+    }
+    crate::operations::standing_documents::require_own_method(did, key_id)?;
+    Ok(key_id.to_string())
+}
+
 /// Load an Ed25519 signing key by its key-record id from the vault's
 /// keystore. Accepts any key id (which is exactly what a
 /// `did-self-issued` vault entry's `signing_key_id` field references).

@@ -513,6 +513,40 @@ async fn witnessed_with_membership_naming_the_relationship_did() {
     );
 }
 
+/// A credential that another context holds under the id stays that context's, also when it is
+/// the same VWC. The session can be accepted once the id is free.
+#[tokio::test]
+async fn accept_takes_over_no_other_contexts_credential() {
+    let w = World::new(false).await;
+    let (session, _, _, outcome) = w.run_to_outcome(false).await;
+    let vwc = outcome["payload"]["vwc"].clone();
+    let id = vwc["id"].as_str().unwrap();
+    w.store(id, vwc.clone()).await;
+    let mut theirs = crate::vault::storage::get(&w.state.vault_ks, id)
+        .await
+        .unwrap()
+        .unwrap();
+    theirs.context_id = Some("ctx-theirs".into());
+    crate::vault::storage::put(&w.state.vault_ks, &theirs)
+        .await
+        .unwrap();
+
+    let refused = w.accept_as(&w.auth, &session, &outcome).await;
+    assert!(!refused.status.is_success());
+    let said = String::from_utf8_lossy(&refused.body);
+    assert!(said.contains("already in use"), "{said}");
+    assert!(!said.contains("ctx-theirs"), "{said}");
+    let held = crate::vault::storage::get(&w.state.vault_ks, id)
+        .await
+        .unwrap();
+    assert_eq!(held, Some(theirs));
+
+    crate::vault::storage::delete(&w.state.vault_ks, id)
+        .await
+        .unwrap();
+    ok(&w.accept_as(&w.auth, &session, &outcome).await);
+}
+
 /// A repeated present builds a fresh submission; the witness spends its challenge on the first
 /// it accepts, so at most one VWC results (conventions §5).
 #[tokio::test]

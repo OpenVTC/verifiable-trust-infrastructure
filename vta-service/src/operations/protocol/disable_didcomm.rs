@@ -194,7 +194,7 @@ pub async fn disable_didcomm(
         .await
         .map_err(|e| DisableDidcommError::ConfigPersistence(format!("runtime state: {e}")))?;
     {
-        let mut cfg = deps.config.write().await;
+        let mut cfg = crate::operations::approvers::write_config(deps.config).await;
         cfg.services.didcomm = false;
     }
 

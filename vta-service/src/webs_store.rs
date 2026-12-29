@@ -170,10 +170,80 @@ mod base64_bytes {
     }
 }
 
-/// Store `record`, replacing any row for its DID.
+/// The document `record`'s own key event stream implies: no resolution, since
+/// an answer from the network is one a host can shape.
+#[cfg(feature = "webs")]
+pub fn document_of(record: &WebsDidRecord) -> Result<serde_json::Value, AppError> {
+    let did = &record.did;
+    let parsed = affinidi_did_webs::DidWebs::parse(did)
+        .map_err(|e| AppError::Internal(format!("{did} is not a did:webs: {e}")))?;
+    let document = affinidi_did_webs::resolve_from_artifacts(&parsed, &record.keri_cesr, None)
+        .map_err(|e| AppError::Internal(format!("read the document of {did}: {e}")))?;
+    serde_json::to_value(&document)
+        .map_err(|e| AppError::Internal(format!("encode the document of {did}: {e}")))
+}
+
+/// What the raw row of a record states of its DID ([`vta_support::ties`]).
+/// Where its document cannot be read, it could state anything.
+#[cfg(feature = "webs")]
+fn tie_of(did: String, context: String, raw: &[u8]) -> vta_support::ties::Tie {
+    let mut stated = vta_support::ties::Stated::default();
+    match serde_json::from_slice::<WebsDidRecord>(raw)
+        .map_err(AppError::from)
+        .and_then(|record| document_of(&record))
+    {
+        Ok(document) => stated.add_document(&document),
+        Err(_) => stated.unreadable = true,
+    }
+    vta_support::ties::Tie {
+        did,
+        context: Some(context),
+        stated,
+    }
+}
+
+#[cfg(not(feature = "webs"))]
+fn tie_of(did: String, context: String, _raw: &[u8]) -> vta_support::ties::Tie {
+    vta_support::ties::Tie {
+        did,
+        context: Some(context),
+        stated: vta_support::ties::Stated {
+            unreadable: true,
+            ..Default::default()
+        },
+    }
+}
+
+/// Store `record`, replacing any row for its DID. What the DID now states, and
+/// what the row replaced said, is kept first: a record holds its present
+/// document alone.
 #[cfg(feature = "webs")]
 pub async fn put(ks: &KeyspaceHandle, record: &WebsDidRecord) -> Result<(), AppError> {
+    keep_ties(ks, &record.did).await?;
+    let raw = serde_json::to_vec(record)?;
+    let now = tie_of(record.did.clone(), record.context_id.clone(), &raw);
+    vta_support::ties::keep(ks, &now).await?;
     ks.insert(did_key(&record.did), record).await
+}
+
+/// Keep what the row of `did` states, if it has one.
+#[cfg(feature = "webs")]
+async fn keep_ties(ks: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
+    let Some(raw) = ks.get_raw(did_key(did)).await? else {
+        return Ok(());
+    };
+    let record: WebsDidRecord = serde_json::from_slice(&raw)?;
+    vta_support::ties::keep(ks, &tie_of(record.did, record.context_id, &raw)).await
+}
+
+/// Keep what every record states now, for those stored by a version that did
+/// not. Run at start; run again, it changes nothing.
+#[cfg(feature = "webs")]
+pub async fn keep_all_ties(ks: &KeyspaceHandle) -> Result<(), AppError> {
+    for record in list(ks).await? {
+        keep_ties(ks, &record.did).await?;
+    }
+    Ok(())
 }
 
 /// The record for `did`, if this VTA holds it.
@@ -208,6 +278,7 @@ pub async fn list_by_context(
 /// Remove the record for `did`.
 #[cfg(feature = "webs")]
 pub async fn delete(ks: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
+    keep_ties(ks, did).await?;
     ks.remove(did_key(did)).await
 }
 
@@ -255,7 +326,8 @@ pub async fn held_slots(
         .collect()
 }
 
-/// Remove every record of `context_id`, returning how many went.
+/// Remove every record of `context_id`, returning how many went. What each DID
+/// stated stays ([`vta_support::ties`]).
 ///
 /// Reads only `contextId`, so it runs in a build without the `webs` feature.
 /// A row it cannot read is left in place and reported, never guessed at.
@@ -263,6 +335,8 @@ pub async fn purge_context(ks: &KeyspaceHandle, context_id: &str) -> Result<usiz
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Scoped {
+        #[serde(default)]
+        did: String,
         context_id: String,
     }
     let mut removed = 0;
@@ -274,6 +348,7 @@ pub async fn purge_context(ks: &KeyspaceHandle, context_id: &str) -> Result<usiz
             ))
         })?;
         if scoped.context_id == context_id {
+            vta_support::ties::keep(ks, &tie_of(scoped.did, scoped.context_id, &value)).await?;
             ks.remove(key).await?;
             removed += 1;
         }

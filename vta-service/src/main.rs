@@ -712,6 +712,13 @@ enum KeyCliCommands {
         #[arg(long)]
         context: Option<String>,
     },
+    /// Check that the key records of this VTA's DIDs match the DIDs
+    ///
+    /// Reports each record that holds another key than its DID's document gives
+    /// the method, or is in another context than the DID. Changes nothing.
+    /// Fails when there is one.
+    #[cfg(feature = "webvh")]
+    Check,
     /// List seed generations and their status
     Seeds,
     /// Rotate to a new master seed (retires the current seed)
@@ -979,6 +986,31 @@ enum WebvhCommands {
         #[arg(long = "yes", short = 'y', alias = "force")]
         yes: bool,
     },
+    /// List the stored DIDs whose log does not verify or lacks the version its
+    /// host confirmed, and, apart from them, those with something to look at.
+    ///
+    /// Reads only. The VTA daemon must be stopped (fjall lock); it makes the
+    /// same check each time it starts.
+    CheckLogs,
+    /// Put a DID's log back from a `did.jsonl`, such as the one its host
+    /// publishes, and its record into its keys' context. The log must verify,
+    /// and one that can be seen to be older than what is kept is refused.
+    /// The VTA daemon must be stopped (fjall lock).
+    RestoreLog {
+        /// The DID, as this VTA records it (did:webvh).
+        did: String,
+        /// The `did.jsonl` to put back.
+        #[arg(long)]
+        file: PathBuf,
+        /// The file is what the DID's host publishes now. Needed only where
+        /// nothing kept here can tell.
+        #[arg(long)]
+        current: bool,
+        /// The context the DID belongs to. Needed only where several keep keys
+        /// named for it.
+        #[arg(long)]
+        context: Option<String>,
+    },
     /// Print the raw `did.jsonl` log for a webvh DID the VTA knows.
     ///
     /// Snapshot from provisioning time — use this for audit or
@@ -1226,6 +1258,31 @@ enum DidMgmtDidCommands {
         #[arg(long = "yes", short = 'y', alias = "force")]
         yes: bool,
     },
+    /// List the stored DIDs whose log does not verify or lacks the version its
+    /// host confirmed, and, apart from them, those with something to look at.
+    ///
+    /// Reads only. The VTA daemon must be stopped (fjall lock); it makes the
+    /// same check each time it starts.
+    CheckLogs,
+    /// Put a DID's log back from a `did.jsonl`, such as the one its host
+    /// publishes, and its record into its keys' context. The log must verify,
+    /// and one that can be seen to be older than what is kept is refused.
+    /// The VTA daemon must be stopped (fjall lock).
+    RestoreLog {
+        /// The DID, as this VTA records it (did:webvh).
+        did: String,
+        /// The `did.jsonl` to put back.
+        #[arg(long)]
+        file: PathBuf,
+        /// The file is what the DID's host publishes now. Needed only where
+        /// nothing kept here can tell.
+        #[arg(long)]
+        current: bool,
+        /// The context the DID belongs to. Needed only where several keep keys
+        /// named for it.
+        #[arg(long)]
+        context: Option<String>,
+    },
     /// Print the raw `did.jsonl` log for a DID the VTA knows.
     ///
     /// Snapshot from provisioning time — use this for audit or
@@ -1320,6 +1377,18 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     did,
                     local_only,
                     yes,
+                },
+                DidMgmtDidCommands::CheckLogs => WebvhCommands::CheckLogs,
+                DidMgmtDidCommands::RestoreLog {
+                    did,
+                    file,
+                    current,
+                    context,
+                } => WebvhCommands::RestoreLog {
+                    did,
+                    file,
+                    current,
+                    context,
                 },
                 DidMgmtDidCommands::GetLog { did, out } => WebvhCommands::DidLog { did, out },
             },
@@ -2073,6 +2142,8 @@ async fn main() {
             // SEALED CHECK: secrets export and seed rotation
             match &command {
                 KeyCliCommands::List { .. } | KeyCliCommands::Seeds => {}
+                #[cfg(feature = "webvh")]
+                KeyCliCommands::Check => {}
                 KeyCliCommands::Secrets { .. }
                 | KeyCliCommands::RotateSeed { .. }
                 | KeyCliCommands::Bundle { .. } => {
@@ -2086,6 +2157,8 @@ async fn main() {
                 KeyCliCommands::Secrets { key_ids, context } => {
                     keys_cli::run_keys_secrets(cli.config, key_ids, context).await
                 }
+                #[cfg(feature = "webvh")]
+                KeyCliCommands::Check => keys_cli::run_keys_check(cli.config).await,
                 KeyCliCommands::Seeds => keys_cli::run_keys_seeds_list(cli.config).await,
                 KeyCliCommands::RotateSeed { mnemonic } => {
                     keys_cli::run_rotate_seed(cli.config, mnemonic).await
@@ -2704,6 +2777,7 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
     match &command {
         WebvhCommands::ListServers
         | WebvhCommands::ListDids { .. }
+        | WebvhCommands::CheckLogs
         | WebvhCommands::DidLog { .. } => {}
         _ => check_seal(&config_path).await,
     }
@@ -2753,6 +2827,13 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
             local_only,
             yes,
         } => webvh_cli::run_delete_did(config_path, did, local_only, yes).await,
+        WebvhCommands::CheckLogs => webvh_cli::run_check_logs(config_path).await,
+        WebvhCommands::RestoreLog {
+            did,
+            file,
+            current,
+            context,
+        } => webvh_cli::run_restore_log(config_path, did, file, current, context).await,
         WebvhCommands::DidLog { did, out } => webvh_cli::run_did_log(config_path, did, out).await,
         WebvhCommands::EditDid {
             did,

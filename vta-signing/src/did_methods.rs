@@ -101,7 +101,8 @@ fn method_key(vm: &Map<String, Value>) -> Option<[u8; 32]> {
 /// The Ed25519 verification methods `did`'s document lists, in the order it
 /// lists them — in `verificationMethod` or embedded in a relationship — each
 /// with the signing relationships that name it. A relative identifier
-/// (`#key-1`) is read against `did`.
+/// (`#key-1`) is read against `did`; a method of another DID, which a document
+/// may refer to, is not one `did` signs with and is left out.
 pub fn signer_methods(did: &str, document: &Value) -> Vec<SignerMethod> {
     let absolute = |id: &str| {
         if id.starts_with('#') {
@@ -110,13 +111,19 @@ pub fn signer_methods(did: &str, document: &Value) -> Vec<SignerMethod> {
             id.to_string()
         }
     };
+    // `did` as asked, or without its query (a `did:scid` named with its `src`).
+    let bare = did.split('?').next().unwrap_or(did);
+    let own = |id: &str| {
+        id.split_once('#')
+            .is_some_and(|(of, fragment)| !fragment.is_empty() && (of == did || of == bare))
+    };
     let mut methods: Vec<SignerMethod> = Vec::new();
     let mut push = |vm: &Map<String, Value>| {
         let (Some(id), Some(key)) = (vm.get("id").and_then(Value::as_str), method_key(vm)) else {
             return;
         };
         let id = absolute(id);
-        if !methods.iter().any(|m| m.id == id) {
+        if own(&id) && !methods.iter().any(|m| m.id == id) {
             methods.push(SignerMethod {
                 id,
                 key,
@@ -318,6 +325,33 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Only the DID's own methods, wherever the document lists another's.
+    #[test]
+    fn a_method_of_another_did_is_left_out() {
+        let (mb1, _) = key_text(1);
+        let (mb2, _) = key_text(2);
+        let did = "did:web:example.com";
+        let other = format!("did:key:{mb2}#{mb2}");
+        let method =
+            |id: &str, mb: &str| json!({ "id": id, "type": "Multikey", "publicKeyMultibase": mb });
+        let document = json!({
+            "id": did,
+            "verificationMethod": [
+                method(&other, &mb2),
+                method("did:web:example.com:more#key-1", &mb2),
+                method("did:web:example.com#", &mb2),
+                method("did:web:example.com", &mb2),
+                method("#key-1", &mb1),
+            ],
+            "assertionMethod": [other, method("did:web:other.example#key-1", &mb2), "#key-1"],
+            "authentication": [other],
+        });
+        let methods = signer_methods(did, &document);
+        assert_eq!(methods.len(), 1, "{methods:?}");
+        assert_eq!(methods[0].id, format!("{did}#key-1"));
+        assert_eq!(methods[0].purposes, vec!["assertionMethod"]);
     }
 
     #[test]

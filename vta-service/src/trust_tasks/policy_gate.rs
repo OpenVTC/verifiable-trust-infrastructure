@@ -320,12 +320,12 @@ async fn decide(
 pub(crate) async fn effective_approver_sets(
     state: &AppState,
 ) -> Result<std::collections::HashMap<String, Vec<String>>, AppError> {
-    let mut sets = state.config.read().await.policy.approver_sets.clone();
-    let model = crate::policy::approvals::load(&state.policy_ks).await?;
-    for (name, members) in &model.approver_sets {
-        sets.insert(name.clone(), members.clone());
-    }
-    Ok(sets)
+    // The sets the subject checks go by, so that who approves and whom they
+    // count as an approver are one answer.
+    crate::operations::approvers::Approvers::beside(&state.policy_ks)
+        .ok_or_else(|| AppError::Internal("the approver sets are not at hand".into()))?
+        .sets()
+        .await
 }
 
 pub(crate) async fn approver_set_members(
@@ -883,6 +883,7 @@ mod tests {
             set.to_string(),
             members.iter().map(|m| (*m).to_string()).collect(),
         );
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
     }
 
     /// The regression. A set written to the declarative row — which is what
@@ -1177,6 +1178,7 @@ mod tests {
                 .approver_sets
                 .insert("ops".into(), vec!["did:key:zApprover".into()]);
         }
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
         crate::policy::storage::store_policy(
             &state.policy_ks,
             &module("consent", 0, REQUIRE_CONSENT),
@@ -1282,6 +1284,7 @@ mod tests {
                 .approver_sets
                 .insert("ops".into(), vec!["did:key:zApprover".into()]);
         }
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
         crate::policy::storage::store_policy(
             &state.policy_ks,
             &module("consent", 0, REQUIRE_CONSENT),
@@ -1318,6 +1321,7 @@ mod tests {
                 .approver_sets
                 .insert("ops".into(), vec!["did:key:zApprover".into()]);
         }
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
         crate::policy::storage::store_policy(
             &state.policy_ks,
             &module("consent", 0, REQUIRE_CONSENT),
@@ -1349,6 +1353,7 @@ mod tests {
                 .approver_sets
                 .insert("ops".into(), vec![auth.did.clone()]);
         }
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
         crate::policy::storage::store_policy(
             &state.policy_ks,
             &module("consent", 0, REQUIRE_CONSENT_EXCLUDE_REQUESTER),
@@ -1417,6 +1422,7 @@ mod tests {
                 drain_inbox_on_start: false,
             });
         }
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
         crate::policy::storage::store_policy(
             &state.policy_ks,
             &module("consent", 0, REQUIRE_CONSENT),
@@ -1487,6 +1493,7 @@ mod tests {
                 .approver_sets
                 .insert("ops".into(), vec!["did:key:zApprover".into()]);
         }
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
         crate::policy::storage::store_policy(
             &state.policy_ks,
             &module("consent", 0, REQUIRE_CONSENT),
@@ -1519,6 +1526,7 @@ mod tests {
                 .approver_sets
                 .insert("ops".into(), vec!["did:key:zSomeoneElse".into()]);
         }
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
 
         assert!(
             policy_gate(&state, &auth, UNGATED_URI, &d, &mut Vec::new())
@@ -1544,6 +1552,7 @@ mod tests {
                 .approver_sets
                 .insert("ops".into(), vec!["did:key:zApprover".into()]);
         }
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
         crate::policy::storage::store_policy(
             &state.policy_ks,
             &module("consent", 0, REQUIRE_CONSENT),
@@ -1594,6 +1603,7 @@ mod tests {
                 .approver_sets
                 .insert("ops".into(), vec!["did:key:zA".into(), "did:key:zB".into()]);
         }
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
         // The policy now demands two approvals.
         crate::policy::storage::store_policy(
             &state.policy_ks,
@@ -1656,6 +1666,7 @@ mod tests {
                 .approver_sets
                 .insert("ops".into(), vec!["did:key:zApprover".into()]);
         }
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
         crate::policy::storage::store_policy(
             &state.policy_ks,
             &module("consent", 0, REQUIRE_CONSENT),
@@ -1720,6 +1731,7 @@ mod tests {
                 .approver_sets
                 .insert("ops".into(), vec!["did:key:zApprover".into()]);
         }
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
         crate::policy::storage::store_policy(
             &state.policy_ks,
             &module("consent", 0, REQUIRE_CONSENT),
@@ -1797,6 +1809,7 @@ mod tests {
                 .approver_sets
                 .insert("ops".into(), vec!["did:key:zApprover".into()]);
         }
+        crate::test_support::leave_known_config(&state.policy_ks, &state.config).await;
         crate::policy::storage::store_policy(&state.policy_ks, &module("base", 0, ALLOW_ALL))
             .await
             .unwrap();
