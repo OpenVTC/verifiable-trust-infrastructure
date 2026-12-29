@@ -17,9 +17,11 @@
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_did_resolver_cache_sdk::{ResolveResponse, errors::DIDCacheError};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, watch};
 
 /// The least time between two forced re-resolutions of the same DID.
 ///
@@ -46,7 +48,7 @@ pub const FRESH_RESOLVE_DID_MAX_LEN: usize = crate::resolver::MAX_RESOLVABLE_DID
 /// The per-DID refresh floor: when each DID was last force-refreshed.
 ///
 /// Only a DID whose document is in the cache is ever offered to it (see
-/// [`evict_for_fresh_resolve`]), so it grows only as fast as documents are
+/// [`refresh_cached`]), so it grows only as fast as documents are
 /// cached, not as fast as an attacker can invent identifiers. It is still
 /// capped: when full, entries past their window go first, and if every entry is
 /// live the oldest is forgotten. A genuine refresh is therefore never refused
@@ -55,8 +57,31 @@ pub const FRESH_RESOLVE_DID_MAX_LEN: usize = crate::resolver::MAX_RESOLVABLE_DID
 /// DIDs were refreshed in the meantime, so a flood still cannot aim more than a
 /// trickle of fetches at any one host.
 struct RefreshFloor {
-    last: Mutex<HashMap<String, Instant>>,
+    last: Mutex<HashMap<String, LastRefresh>>,
     capacity: usize,
+}
+
+/// A DID's last forced refresh.
+struct LastRefresh {
+    at: Instant,
+    outcome: watch::Receiver<Outcome>,
+}
+
+/// How a forced refresh stands.
+#[derive(Clone, Debug)]
+enum Outcome {
+    Running,
+    /// The cache holds what the DID's host now serves, or a later version.
+    Current,
+    Failed(DIDCacheError),
+}
+
+/// What [`RefreshFloor::admit`] answers.
+enum Slot {
+    /// The DID may be refreshed; whoever does so reports the outcome here.
+    Free(watch::Sender<Outcome>),
+    /// It was refreshed within the window, or is being refreshed.
+    Taken(watch::Receiver<Outcome>),
 }
 
 impl RefreshFloor {
@@ -68,28 +93,32 @@ impl RefreshFloor {
     }
 
     /// Record a refresh of `did` at `now`, unless it had one within
-    /// [`FRESH_RESOLVE_MIN_INTERVAL`]. Returns whether it was admitted.
-    fn admit(&self, did: &str, now: Instant) -> bool {
+    /// [`FRESH_RESOLVE_MIN_INTERVAL`].
+    fn admit(&self, did: &str, now: Instant) -> Slot {
         let mut last = self
             .last
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if last
+        if let Some(recent) = last
             .get(did)
-            .is_some_and(|t| now.duration_since(*t) < FRESH_RESOLVE_MIN_INTERVAL)
+            .filter(|l| now.duration_since(l.at) < FRESH_RESOLVE_MIN_INTERVAL)
         {
-            return false;
+            return Slot::Taken(recent.outcome.clone());
         }
         if !last.contains_key(did) && last.len() >= self.capacity {
-            last.retain(|_, t| now.duration_since(*t) < FRESH_RESOLVE_MIN_INTERVAL);
+            last.retain(|_, l| now.duration_since(l.at) < FRESH_RESOLVE_MIN_INTERVAL);
             if last.len() >= self.capacity
-                && let Some(oldest) = last.iter().min_by_key(|(_, t)| **t).map(|(d, _)| d.clone())
+                && let Some(oldest) = last
+                    .iter()
+                    .min_by_key(|(_, l)| l.at)
+                    .map(|(d, _)| d.clone())
             {
                 last.remove(&oldest);
             }
         }
-        last.insert(did.to_string(), now);
-        true
+        let (report, outcome) = watch::channel(Outcome::Running);
+        last.insert(did.to_string(), LastRefresh { at: now, outcome });
+        Slot::Free(report)
     }
 
     #[cfg(test)]
@@ -104,6 +133,19 @@ impl RefreshFloor {
 static LAST_FRESH_RESOLVE: LazyLock<RefreshFloor> =
     LazyLock::new(|| RefreshFloor::new(FRESH_RESOLVE_TRACKED_MAX));
 
+/// Most forced refreshes running at once. Each runs to its end even if the
+/// request that caused it is gone, so open requests do not bound them.
+const FRESH_RESOLVE_RUNNING_MAX: usize = 256;
+
+static RUNNING: Semaphore = Semaphore::const_new(FRESH_RESOLVE_RUNNING_MAX);
+
+/// The identity `did` names: a `did:scid` without its `?src=` locator, which
+/// is not part of the identity (VTI-KEY-160). The cache holds one document per
+/// identity, so the refresh floor counts per identity too.
+fn identity(did: &str) -> Cow<'_, str> {
+    affinidi_did_common::scid::strip_scid_src(did)
+}
+
 /// Whether `resolver`'s cache currently holds a document for `did`.
 ///
 /// Only such a DID can be stale, so only such a DID is worth a forced refresh.
@@ -112,28 +154,114 @@ fn is_cached(resolver: &DIDCacheClient, did: &str) -> bool {
     did.len() <= FRESH_RESOLVE_DID_MAX_LEN
         && resolver
             .get_cache()
-            .contains_key(&DIDCacheClient::hash_did(did))
+            .contains_key(&DIDCacheClient::hash_did(&identity(did)))
 }
 
-/// Evict `did` from `resolver`'s cache so its next resolution fetches the
-/// current document — VTI-KEY-062's means of forcing re-resolution.
+/// What [`refresh_cached`] did.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Refreshed {
+    /// The document was fetched again, for this call or for one that was
+    /// already waiting, and the cache holds it.
+    Fetched,
+    /// It was not fetched, because the cached document is known to be current:
+    /// it was fetched within [`FRESH_RESOLVE_MIN_INTERVAL`], or the host
+    /// answered with an older version.
+    Current,
+    /// Nothing was asked: the cache holds no document for the DID (so nothing
+    /// is stale), no source is known for a `did:scid`, or too many refreshes
+    /// are running.
+    NotAsked,
+    /// The document could not be fetched, now or within
+    /// [`FRESH_RESOLVE_MIN_INTERVAL`]. The cached one stays.
+    Failed(DIDCacheError),
+}
+
+/// Fetch `did`'s document again when `resolver`'s cache holds one, and replace
+/// the cached document only with what was found: VTI-KEY-062's means of forcing
+/// re-resolution.
 ///
-/// Returns `false`, evicting nothing and taking no rate-limit slot, when the
-/// cache holds no document for `did` (there is nothing stale to drop), or when
-/// the same DID was force-refreshed within [`FRESH_RESOLVE_MIN_INTERVAL`] (the
-/// document in the cache is then at most that old, so refetching it would buy
-/// nothing but load).
+/// What asks for a refresh is a proof or a message that failed, which anyone
+/// can send, so none of this depends on the sender:
 ///
-/// Every clone of a [`DIDCacheClient`] shares one cache, so this evicts for all
-/// of them. In network mode (`resolver_url`) it clears only the local cache: the
-/// remote resolver answers from its own cache until that entry expires too, so
-/// there a refresh follows a rotation only once the remote copy is current.
-pub async fn evict_for_fresh_resolve(resolver: &DIDCacheClient, did: &str) -> bool {
-    if !is_cached(resolver, did) || !LAST_FRESH_RESOLVE.admit(did, Instant::now()) {
-        return false;
+/// - The cached document stays in use while the fetch runs, and when it fails.
+///   Naming a key a peer's document does not list, while its host is down, does
+///   not take the document away from everybody else.
+/// - The fetch runs in a task of its own. A sender that hangs up does not stop
+///   it, which would use up the DID's slot and leave the old document in place.
+///   Whoever else needs the refresh meanwhile waits for its result.
+/// - For a `did:scid` it goes to the sources already known for the identity,
+///   never to a `?src=` in `did`.
+///
+/// Every clone of a [`DIDCacheClient`] shares one cache, so this refreshes for
+/// all of them. In network mode (`resolver_url`) the remote resolver answers
+/// from its own cache until that entry expires, so there a refresh follows a
+/// rotation only once the remote copy is current.
+pub async fn refresh_cached(resolver: &DIDCacheClient, did: &str) -> Refreshed {
+    let did = identity(did);
+    let did = did.as_ref();
+    if !is_cached(resolver, did)
+        || (did.starts_with("did:scid:") && resolver.scid_sources().source(did).is_none())
+    {
+        return Refreshed::NotAsked;
     }
-    resolver.remove(did).await;
-    true
+    let Ok(permit) = RUNNING.try_acquire() else {
+        return Refreshed::NotAsked;
+    };
+    let mut outcome = match LAST_FRESH_RESOLVE.admit(did, Instant::now()) {
+        Slot::Taken(outcome) => outcome,
+        Slot::Free(report) => {
+            let outcome = report.subscribe();
+            let (resolver, did) = (resolver.clone(), did.to_string());
+            tokio::spawn(async move {
+                let _permit = permit;
+                report.send_replace(match resolver.refresh(&did).await {
+                    Ok(_) | Err(DIDCacheError::OlderVersion { .. }) => Outcome::Current,
+                    Err(e) => Outcome::Failed(e),
+                });
+            });
+            outcome
+        }
+    };
+    let running = matches!(*outcome.borrow(), Outcome::Running);
+    let outcome = outcome
+        .wait_for(|o| !matches!(o, Outcome::Running))
+        .await
+        .map(|o| o.clone());
+    match outcome {
+        Ok(Outcome::Failed(e)) => Refreshed::Failed(e),
+        Ok(_) if running => Refreshed::Fetched,
+        Ok(_) => Refreshed::Current,
+        // The task ended without an answer: it panicked.
+        Err(_) => Refreshed::Failed(DIDCacheError::DIDError(
+            "the DID document could not be fetched again".to_string(),
+        )),
+    }
+}
+
+/// Make sure the next resolution of `did` gives its current document or fails,
+/// for a verifier whose verdict must not rest on a stale copy. Returns whether
+/// the cached document was replaced or dropped.
+///
+/// Unlike [`refresh_cached`] this drops the cached document when the current
+/// one could not be fetched. So use it only where the check is this node's own
+/// to start, not on what a stranger sends.
+pub async fn refresh_or_drop(resolver: &DIDCacheClient, did: &str) -> bool {
+    match refresh_cached(resolver, did).await {
+        Refreshed::Fetched => true,
+        Refreshed::Current => false,
+        Refreshed::NotAsked | Refreshed::Failed(_) => resolver.remove(did).await.is_some(),
+    }
+}
+
+/// Fetch `did`'s document again if the cache holds one. Returns whether the
+/// cache now holds a document just fetched.
+///
+/// This once dropped the cached document and left the fetch to the next
+/// resolution, hence the name. [`refresh_cached`] says more about what
+/// happened.
+pub async fn evict_for_fresh_resolve(resolver: &DIDCacheClient, did: &str) -> bool {
+    matches!(refresh_cached(resolver, did).await, Refreshed::Fetched)
 }
 
 /// Whether `doc` lists the verification method `vm`, absolutely or relatively.
@@ -155,19 +283,26 @@ fn lists_vm(doc: &affinidi_did_common::Document, vm: &str) -> bool {
 /// holding the older document would refuse a genuine proof as a forgery until
 /// its cache entry aged out. A document that was fetched for this call, rather
 /// than served from the cache, is not fetched again.
+///
+/// A fetch that fails is an error, and leaves the cached document in place
+/// ([`refresh_cached`]).
 pub async fn resolve_for_vm(
     resolver: &DIDCacheClient,
     did: &str,
     vm: &str,
 ) -> Result<ResolveResponse, DIDCacheError> {
     let resolved = resolver.resolve(did).await?;
-    if resolved.cache_hit
-        && !lists_vm(&resolved.doc, vm)
-        && evict_for_fresh_resolve(resolver, did).await
-    {
-        return resolver.resolve(did).await;
+    if !resolved.cache_hit || lists_vm(&resolved.doc, vm) {
+        return Ok(resolved);
     }
-    Ok(resolved)
+    match refresh_cached(resolver, did).await {
+        // `Current` too: it may have become so after `resolved` was read.
+        Refreshed::Fetched | Refreshed::Current => resolver.resolve(did).await,
+        Refreshed::NotAsked => Ok(resolved),
+        // Not "the key is not listed": that is only known of a document that
+        // may be out of date.
+        Refreshed::Failed(e) => Err(e),
+    }
 }
 
 /// The DID an authcrypt JWE's protected header names as its sender (`skid`),
@@ -197,7 +332,7 @@ pub fn authcrypt_claimed_sender(jwe: &str) -> Option<String> {
 /// its DID document. A sender that rotated that key since this node cached its
 /// document sends messages the cached copy cannot open, and without this every
 /// one of them fails until the cache entry ages out. `resolver` must be the
-/// resolver `atm` resolves through, or the eviction reaches a different cache.
+/// resolver `atm` resolves through, or the refresh reaches a different cache.
 ///
 /// Only a sender whose document was in the cache before the first attempt is
 /// refreshed, and the refresh is rate-limited per DID
@@ -269,11 +404,11 @@ mod tests {
 
     /// A resolver whose cache holds a document under each of `dids` — any
     /// document; the floor only cares that one is there to go stale.
+    /// The host those DIDs are fetched from answers.
     async fn resolver_caching(dids: &[&str]) -> DIDCacheClient {
-        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
-        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
-            .await
-            .unwrap();
+        let host = super::scripted_host::ScriptedHost::default();
+        host.serve(Some(placeholder_doc().await));
+        let mut resolver = host.client().await;
         for did in dids {
             resolver
                 .add_did_document(did, placeholder_doc().await)
@@ -300,21 +435,18 @@ mod tests {
     }
 
     /// The refresh floor: a second forced re-resolution of the same DID inside
-    /// the window evicts nothing, so a stream of failing proofs costs at most
+    /// the window fetches nothing, so a stream of failing proofs costs at most
     /// one fetch per DID per window.
     #[tokio::test]
     async fn a_forced_refresh_is_rate_limited_per_did() {
         let did = unique_did("refresh-floor");
         let other = unique_did("refresh-floor-other");
-        let mut resolver = resolver_caching(&[&did, &other]).await;
+        let resolver = resolver_caching(&[&did, &other]).await;
         assert!(
             evict_for_fresh_resolve(&resolver, &did).await,
             "first refresh"
         );
-        // Cached again (the re-resolution), then failing again at once.
-        resolver
-            .add_did_document(&did, placeholder_doc().await)
-            .await;
+        // Failing again at once.
         assert!(
             !evict_for_fresh_resolve(&resolver, &did).await,
             "a second refresh inside the window is refused"
@@ -326,7 +458,7 @@ mod tests {
     }
 
     /// A DID with no cached document has nothing stale to drop: it is not
-    /// evicted and takes no slot in the floor, so a genuine refresh of the same
+    /// fetched and takes no slot in the floor, so a genuine refresh of the same
     /// DID once it is cached still goes through.
     #[tokio::test]
     async fn an_uncached_did_takes_no_refresh_slot() {
@@ -381,22 +513,24 @@ mod tests {
     /// first, then the oldest, and the window for the DIDs it keeps holds.
     #[test]
     fn a_full_floor_never_refuses_a_new_did() {
+        let admitted =
+            |floor: &RefreshFloor, did, at| matches!(floor.admit(did, at), Slot::Free(_));
         let floor = RefreshFloor::new(3);
         let t0 = Instant::now();
-        assert!(floor.admit("did:web:a", t0));
-        assert!(floor.admit("did:web:b", t0 + Duration::from_millis(1)));
-        assert!(floor.admit("did:web:c", t0 + Duration::from_millis(2)));
+        assert!(admitted(&floor, "did:web:a", t0));
+        assert!(admitted(&floor, "did:web:b", t0 + Duration::from_millis(1)));
+        assert!(admitted(&floor, "did:web:c", t0 + Duration::from_millis(2)));
         // All live: the oldest ("a") is forgotten and the newcomer admitted.
         let t1 = t0 + Duration::from_millis(3);
-        assert!(floor.admit("did:web:d", t1));
+        assert!(admitted(&floor, "did:web:d", t1));
         assert!(!floor.tracks("did:web:a"));
-        assert!(!floor.admit("did:web:b", t1), "b's window still holds");
-        assert!(!floor.admit("did:web:d", t1), "d's window still holds");
+        assert!(!admitted(&floor, "did:web:b", t1), "b's window still holds");
+        assert!(!admitted(&floor, "did:web:d", t1), "d's window still holds");
         // Once windows pass, expired entries are pruned before anything live.
         let t2 = t0 + FRESH_RESOLVE_MIN_INTERVAL + Duration::from_millis(2);
-        assert!(floor.admit("did:web:e", t2));
+        assert!(admitted(&floor, "did:web:e", t2));
         assert!(floor.tracks("did:web:d"), "d was live, so it was kept");
-        assert!(floor.admit("did:web:b", t2), "b's window has passed");
+        assert!(admitted(&floor, "did:web:b", t2), "b's window has passed");
     }
 
     /// Before the first unpack attempt, only a sender with a cached document
@@ -421,34 +555,260 @@ mod tests {
         );
         assert_eq!(refresh_target(&resolver, &jwe_from(&fresh)), None);
     }
+}
 
-    /// A cached document that lists the method is used as it is; one that
-    /// does not is re-resolved once, fresh (VTI-KEY-134).
-    #[tokio::test]
-    async fn a_cached_document_missing_the_method_is_re_resolved() {
-        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
-        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+/// A DID host under a test's control, for a resolver built over it.
+#[cfg(test)]
+pub(crate) mod scripted_host {
+    use affinidi_did_common::{DID, Document};
+    use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, MethodName};
+    use affinidi_did_resolver_traits::{AsyncResolver, Resolution, ResolverError};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+
+    /// Answers every resolution with `document`, or fails while there is none,
+    /// and records the DID each was asked for. Answers wait for `gate`.
+    #[derive(Clone, Default)]
+    pub(crate) struct ScriptedHost {
+        pub(crate) gate: Arc<tokio::sync::RwLock<()>>,
+        document: Arc<Mutex<Option<Document>>>,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ScriptedHost {
+        /// Serve `document` from now on; `None` is a host that is down.
+        pub(crate) fn serve(&self, document: Option<Document>) {
+            *self.document.lock().unwrap() = document;
+        }
+
+        /// The DIDs asked for since the last call.
+        pub(crate) fn asked(&self) -> Vec<String> {
+            std::mem::take(&mut self.asked.lock().unwrap())
+        }
+
+        /// A resolver that asks this host for every did:web and did:scid.
+        pub(crate) async fn client(&self) -> DIDCacheClient {
+            let config = DIDCacheConfigBuilder::default()
+                .with_max_did_size_in_bytes(crate::resolver::MAX_RESOLVABLE_DID_BYTES)
+                .build();
+            let mut client = DIDCacheClient::new(config).await.unwrap();
+            for method in [MethodName::Web, MethodName::Scid] {
+                client.set_resolver(method, Box::new(self.clone()));
+            }
+            client
+        }
+    }
+
+    impl AsyncResolver for ScriptedHost {
+        fn name(&self) -> &str {
+            "scripted-host"
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            did: &'a DID,
+        ) -> Pin<Box<dyn Future<Output = Resolution> + Send + 'a>> {
+            self.asked.lock().unwrap().push(did.to_string());
+            let answer = self
+                .document
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| ResolverError::ResolutionFailed("the host is down".into()));
+            Box::pin(async move {
+                let _open = self.gate.read().await;
+                Some(answer)
+            })
+        }
+    }
+}
+
+/// A peer's document that changed, or whose host is down, behind a real cache.
+#[cfg(test)]
+mod changed_document_tests {
+    use super::scripted_host::ScriptedHost;
+    use super::*;
+    use affinidi_did_common::Document;
+
+    /// A document for `did` listing one method, `#<key>`.
+    fn document(did: &str, key: &str) -> Document {
+        serde_json::from_value(serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#{key}"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            }],
+        }))
+        .unwrap()
+    }
+
+    /// A resolver holding `did`'s first document, fetched as `named`; the host
+    /// has moved on to one that lists `#key-2` instead of `#key-1`.
+    async fn holding_the_old_document(did: &str, named: &str) -> (DIDCacheClient, ScriptedHost) {
+        let host = ScriptedHost::default();
+        let client = host.client().await;
+        host.serve(Some(document(did, "key-1")));
+        client.scid_sources().add_source(named);
+        client
+            .resolve(if did.starts_with("did:scid:") {
+                named
+            } else {
+                did
+            })
             .await
             .unwrap();
-        // A did:key resolves locally, so "fresh" is deterministic: seed the
-        // cache with a stale copy that lists no methods at all.
-        let did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
-        let fresh = resolver.resolve(did).await.unwrap().doc;
-        let vm = fresh.verification_method[0].id.to_string();
-        let mut stale = fresh.clone();
-        stale.verification_method.clear();
-        resolver.add_did_document(did, stale).await;
-        let before = resolver.resolve(did).await.unwrap();
-        assert!(before.cache_hit && before.doc.verification_method.is_empty());
+        host.serve(Some(document(did, "key-2")));
+        host.asked();
+        (client, host)
+    }
 
-        let resolved = resolve_for_vm(&resolver, did, &vm).await.unwrap();
-        assert!(!resolved.cache_hit, "re-resolved rather than served stale");
+    /// A cached document that lists the method is used as it is; one that does
+    /// not is fetched again, once, and replaced (VTI-KEY-134).
+    #[tokio::test]
+    async fn a_cached_document_missing_the_method_is_fetched_again() {
+        let did = "did:web:rotated.example";
+        let (client, host) = holding_the_old_document(did, did).await;
+
+        let old = format!("{did}#key-1");
         assert!(
-            resolved
-                .doc
-                .verification_method
-                .iter()
-                .any(|m| m.id.as_str() == vm)
+            resolve_for_vm(&client, did, &old).await.unwrap().cache_hit,
+            "listed: served from the cache"
         );
+        assert!(host.asked().is_empty());
+
+        let new = format!("{did}#key-2");
+        let resolved = resolve_for_vm(&client, did, &new).await.unwrap();
+        assert!(lists_vm(&resolved.doc, &new), "not served stale");
+        let cached = client.resolve(did).await.unwrap();
+        assert!(cached.cache_hit && lists_vm(&cached.doc, &new));
+
+        // A made-up key within the window costs no fetch.
+        host.asked();
+        resolve_for_vm(&client, did, &format!("{did}#made-up"))
+            .await
+            .unwrap();
+        assert!(host.asked().is_empty());
+    }
+
+    /// A sender that hangs up does not stop the fetch it caused, which would
+    /// keep the new key out for the rest of the window; and whoever needs the
+    /// new key while the fetch runs waits for it.
+    #[tokio::test]
+    async fn a_sender_that_hangs_up_does_not_keep_a_new_key_out() {
+        let did = "did:web:hung-up.example";
+        let (client, host) = holding_the_old_document(did, did).await;
+        let slow = host.gate.write().await;
+        let made_up = format!("{did}#made-up");
+        let hung_up = resolve_for_vm(&client, did, &made_up);
+        tokio::time::timeout(Duration::from_millis(50), hung_up)
+            .await
+            .expect_err("the host has not answered");
+        assert_eq!(host.asked(), [did]);
+
+        let new = format!("{did}#key-2");
+        let (resolved, ()) = tokio::join!(resolve_for_vm(&client, did, &new), async {
+            tokio::task::yield_now().await;
+            drop(slow);
+        });
+        assert!(lists_vm(&resolved.unwrap().doc, &new));
+        assert!(host.asked().is_empty(), "one fetch for both");
+    }
+
+    /// With no source known, a `did:scid` is not fetched from the one a proof
+    /// names, and takes no slot in the floor.
+    #[tokio::test]
+    async fn a_did_scid_with_no_known_source_is_not_fetched() {
+        let did = "did:scid:vh:1:QmNoSource";
+        let host = ScriptedHost::default();
+        let mut client = host.client().await;
+        client.add_did_document(did, document(did, "key-1")).await;
+        host.serve(Some(document(did, "key-2")));
+
+        let named = format!("{did}?src=elsewhere.example");
+        let resolved = resolve_for_vm(&client, &named, &format!("{named}#key-2"))
+            .await
+            .unwrap();
+        assert!(resolved.cache_hit);
+        assert!(host.asked().is_empty());
+        assert!(!LAST_FRESH_RESOLVE.tracks(did));
+    }
+
+    /// A check that must not rest on a stale copy drops it when the current
+    /// one cannot be fetched, also when the refresh that failed was somebody
+    /// else's, and keeps one that was just fetched.
+    #[tokio::test]
+    async fn a_document_that_must_be_current_is_dropped_when_it_cannot_be() {
+        let did = "did:web:must-be-current.example";
+        let (client, _host) = holding_the_old_document(did, did).await;
+        assert!(refresh_or_drop(&client, did).await);
+        assert!(!refresh_or_drop(&client, did).await, "fetched just now");
+        assert!(client.resolve(did).await.unwrap().cache_hit);
+
+        for (did, provoked) in [
+            ("did:web:must-be-current-down.example", false),
+            ("did:web:must-be-current-provoked.example", true),
+        ] {
+            let (client, host) = holding_the_old_document(did, did).await;
+            host.serve(None);
+            if provoked {
+                let failed = refresh_cached(&client, did).await;
+                assert!(matches!(failed, Refreshed::Failed(_)), "{failed:?}");
+            }
+            assert!(refresh_or_drop(&client, did).await);
+            assert!(client.resolve(did).await.is_err(), "{did}: nothing stale");
+        }
+    }
+
+    /// A `did:scid` is one identity however it is named (VTI-KEY-160), so its
+    /// new key is found whether the proof names it bare or with `?src=`.
+    #[tokio::test]
+    async fn a_did_scid_named_with_its_source_follows_a_key_change() {
+        for (i, named_with) in ["", "?src=home.example/vta"].into_iter().enumerate() {
+            let did = format!("did:scid:vh:1:QmFollows{i}");
+            let home = format!("{did}?src=home.example/vta");
+            let (client, _host) = holding_the_old_document(&did, &home).await;
+
+            let named = format!("{did}{named_with}");
+            let vm = format!("{named}#key-2");
+            let resolved = resolve_for_vm(&client, &named, &vm).await.unwrap();
+            assert!(lists_vm(&resolved.doc, &vm), "{named}: the new key is seen");
+        }
+    }
+
+    /// The refresh asks where the cached document is known to come from, never
+    /// where the proof says: its `?src=` is the sender's own choice.
+    #[tokio::test]
+    async fn a_refresh_never_asks_the_source_a_proof_names() {
+        let did = "did:scid:vh:1:QmKnownSource";
+        let (client, host) =
+            holding_the_old_document(did, &format!("{did}?src=home.example/vta")).await;
+
+        let named = format!("{did}?src=elsewhere.example");
+        let vm = format!("{named}#key-2");
+        let resolved = resolve_for_vm(&client, &named, &vm).await.unwrap();
+        assert!(lists_vm(&resolved.doc, &vm));
+        assert_eq!(host.asked(), [did], "one fetch, from the known source");
+    }
+
+    /// Anyone can name a key a document does not list. While its host is down
+    /// that must not take the document away from everybody else.
+    #[tokio::test]
+    async fn a_refresh_that_fails_leaves_the_cached_document() {
+        for did in ["did:web:host-down.example", "did:scid:vh:1:QmHostDown"] {
+            let (client, host) =
+                holding_the_old_document(did, &format!("{did}?src=home.example/vta")).await;
+            host.serve(None);
+
+            resolve_for_vm(&client, did, &format!("{did}#made-up"))
+                .await
+                .expect_err("the host could not be asked");
+            let cached = client.resolve(did).await.expect("still held");
+            assert!(cached.cache_hit);
+            assert!(lists_vm(&cached.doc, &format!("{did}#key-1")));
+        }
     }
 }

@@ -37,7 +37,7 @@
 //! ever authenticate, which is not a security property — it is the absence of a
 //! feature the rest of the stack already assumes.
 
-use crate::did_refresh::{evict_for_fresh_resolve, resolve_for_vm};
+use crate::did_refresh::{Refreshed, refresh_cached, refresh_or_drop, resolve_for_vm};
 use affinidi_data_integrity::did_vm::resolve_did_key;
 use affinidi_data_integrity::{DataIntegrityError, ResolvedKey};
 
@@ -153,9 +153,10 @@ impl TrustTaskVmResolver {
         }
     }
 
-    /// Evict `did` for a fresh resolution if — and only if — this resolver was
-    /// handed its document from the cache. Returns whether it did, i.e. whether
-    /// a retry could see a different document.
+    /// Fetch `did`'s document again if — and only if — this resolver was
+    /// handed its document from the cache. Returns whether it was fetched, i.e.
+    /// whether a retry could see a different document. A fetch that fails
+    /// leaves the cached document in place ([`refresh_cached`]).
     ///
     /// For a verification that failed against a listed key: the key id is
     /// unchanged but its material was replaced, which [`resolve_for_vm`]
@@ -169,30 +170,33 @@ impl TrustTaskVmResolver {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(did);
-        was_cached && evict_for_fresh_resolve(resolver, did).await
+        was_cached && matches!(refresh_cached(resolver, did).await, Refreshed::Fetched)
     }
 
-    /// Evict `did` for a fresh resolution whenever the cache holds it, whether
-    /// or not this resolver was handed that copy: for a verifier that must
-    /// judge against the current document before it verifies, rather than
-    /// only retry after a failure ([`Self::refresh_if_cached`]). Returns
-    /// whether it evicted.
+    /// Fetch `did`'s document again whenever the cache holds it, whether or
+    /// not this resolver was handed that copy: for a verifier that must judge
+    /// against the current document before it verifies, rather than only retry
+    /// after a failure ([`Self::refresh_if_cached`]). Returns whether the
+    /// cached copy was replaced or dropped.
+    ///
+    /// A document that could not be fetched is dropped, so the verification
+    /// that follows is refused rather than judged against a stale copy
+    /// ([`refresh_or_drop`]).
     ///
     /// Rate-limited per DID as every forced refresh is
     /// ([`crate::did_refresh::FRESH_RESOLVE_MIN_INTERVAL`], 5 s), and the limit
     /// is one per process, shared with the failure-triggered retries
-    /// (VTI-KEY-134). A refresh asked for within that window of the last one
-    /// is refused, returns `false`, and the caller proceeds on the cached
-    /// copy, which that last refresh fetched anew: so it is at most about 5 s
-    /// old (plus its fetch time).
+    /// (VTI-KEY-134). A refresh asked for within that window of one that
+    /// succeeded returns `false`, and the caller proceeds on the cached copy,
+    /// which that last refresh fetched: so it is at most about 5 s old (plus
+    /// its fetch time).
     ///
-    /// The eviction is of this process's cache. With a remote resolver
+    /// The refresh is of this process's cache. With a remote resolver
     /// (`resolver_url`, the cache's network mode) the remote resolver keeps
-    /// answering from its own cache until that entry expires, so the next
-    /// resolution is fresh only as far as the remote copy is. This resolver
-    /// still reports [`PurposeVmResolver::can_refresh`] as `true` in that
-    /// mode: the refresh is real for the local cache and does nothing for the
-    /// remote one.
+    /// answering from its own cache until that entry expires, so the document
+    /// is fresh only as far as the remote copy is. This resolver still reports
+    /// [`PurposeVmResolver::can_refresh`] as `true` in that mode: the refresh
+    /// is real for the local cache and does nothing for the remote one.
     pub async fn refresh_now(&self, did: &str) -> bool {
         let Some(resolver) = self.resolver.as_ref() else {
             return false;
@@ -201,7 +205,7 @@ impl TrustTaskVmResolver {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(did);
-        evict_for_fresh_resolve(resolver, did).await
+        refresh_or_drop(resolver, did).await
     }
 
     /// Whether this resolver can resolve a method other than `did:key`.
@@ -597,7 +601,7 @@ impl PurposeVmResolver for TrustTaskVmResolver {
         self.resolve(vm, purpose).await
     }
 
-    /// [`TrustTaskVmResolver::refresh_now`]: evicts this process's DID cache
+    /// [`TrustTaskVmResolver::refresh_now`]: replaces or drops this process's DID cache
     /// entry. In network mode (`resolver_url`) that does **not** reach the
     /// remote resolver's copy, which keeps answering until its own entry
     /// expires.
@@ -606,7 +610,7 @@ impl PurposeVmResolver for TrustTaskVmResolver {
     }
 
     /// `true` whenever a DID resolver is configured, **including network mode
-    /// (`resolver_url`)**, where a refresh evicts only the local cache and the
+    /// (`resolver_url`)**, where a refresh changes only the local cache and the
     /// remote resolver may still serve a stale copy. So `true` means "this
     /// process will not answer from its own stale copy", not "the next
     /// resolution is current". A caller that needs the latter must resolve
@@ -1152,38 +1156,40 @@ mod tests {
         assert!(s.contains("network_resolution: false"), "got {s}");
     }
 
-    /// `refresh_document` evicts a cached document whether or not this
+    /// `refresh_document` replaces a cached document whether or not this
     /// resolver was the one handed it, so a verifier asking before it verifies
-    /// resolves the current document (#3358 review L1); a DID not cached is
-    /// left alone, and a resolver with no network evicts nothing.
+    /// resolves the current document (#3358 review L1), and drops it when the
+    /// host does not answer; a DID not cached is left alone, and a resolver
+    /// with no network refreshes nothing.
     #[tokio::test]
-    async fn refresh_document_evicts_a_cached_document() {
+    async fn refresh_document_replaces_or_drops_a_cached_document() {
         use super::super::purpose::PurposeVmResolver;
-        use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
 
-        let mut cache = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
-            .await
-            .unwrap();
-        let key = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
-        let doc = cache.resolve(key).await.unwrap().doc;
-        let did = format!("did:web:refresh-now-{}.example", std::process::id());
-        cache.add_did_document(&did, doc).await;
+        let host = crate::did_refresh::scripted_host::ScriptedHost::default();
+        let cache = host.client().await;
+        let (did, down) = (
+            "did:web:refresh-now.example",
+            "did:web:refresh-down.example",
+        );
+        for did in [down, did] {
+            host.serve(Some(affinidi_did_common::Document::new(did).unwrap()));
+            cache.resolve(did).await.unwrap();
+        }
 
         let resolver = super::TrustTaskVmResolver::new(cache.clone());
         assert!(resolver.can_refresh(), "a network resolver can refresh");
         assert!(!super::TrustTaskVmResolver::did_key_only().can_refresh());
-        assert!(
-            resolver.refresh_document(&did).await,
-            "a cached document is evicted"
-        );
-        assert!(
-            !resolver.refresh_document(&did).await,
-            "nothing left to evict"
-        );
+        assert!(resolver.refresh_document(did).await, "fetched again");
+        assert!(!resolver.refresh_document(did).await, "fetched just now");
+        assert!(cache.resolve(did).await.unwrap().cache_hit);
+
+        host.serve(None);
+        assert!(resolver.refresh_document(down).await, "dropped");
+        assert!(!resolver.refresh_document(down).await, "nothing left");
+        assert!(cache.resolve(down).await.is_err());
         assert!(
             !super::TrustTaskVmResolver::did_key_only()
-                .refresh_document(&did)
+                .refresh_document(did)
                 .await
         );
     }

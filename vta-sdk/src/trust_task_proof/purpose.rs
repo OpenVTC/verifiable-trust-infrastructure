@@ -289,9 +289,9 @@ pub trait PurposeVmResolver: Send + Sync {
         purpose: ProofPurpose,
     ) -> Result<Vec<KeyType>, DataIntegrityError>;
 
-    /// Drop any cached copy of `did`'s DID document, so the next resolution
-    /// fetches the current one (VTI-KEY-062). Returns whether anything was
-    /// dropped.
+    /// Replace or drop any cached copy of `did`'s DID document, so the next
+    /// resolution gives the current one or fails (VTI-KEY-062). Returns
+    /// whether a copy was replaced or dropped.
     ///
     /// A verifier whose verdict must hold against the identity's *current*
     /// document calls this before verifying: a cached document from before a
@@ -317,7 +317,7 @@ pub trait PurposeVmResolver: Send + Sync {
 
     /// Whether [`Self::refresh_document`] can bring this resolver's view of a
     /// network-resolved identity up to date: `true` for a resolver that
-    /// resolves documents over the network and evicts its cache on request,
+    /// resolves documents over the network and refreshes its cache on request,
     /// and for a wrapper over one.
     ///
     /// The default is `false`, so a resolver that predates the method reads
@@ -330,9 +330,9 @@ pub trait PurposeVmResolver: Send + Sync {
     /// [`Self::refresh_document`] honestly drops nothing.
     ///
     /// `true` is about this process's cache only: with a remote resolver
-    /// (`resolver_url`, the cache's network mode) an eviction clears only the
+    /// (`resolver_url`, the cache's network mode) a refresh reaches only the
     /// local copy, and the remote resolver keeps answering from its own until
-    /// that entry expires ([`crate::did_refresh::evict_for_fresh_resolve`]).
+    /// that entry expires ([`crate::did_refresh::refresh_or_drop`]).
     fn can_refresh(&self) -> bool {
         false
     }
