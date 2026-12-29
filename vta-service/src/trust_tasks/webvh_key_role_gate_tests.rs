@@ -61,9 +61,13 @@ async fn seed(state: &AppState, scid: &str, document: fn(&str) -> Value) -> Stri
         .unwrap();
     let entry = json!({ "versionId": "1-Qm", "versionTime": "2026-12-01T00:00:00Z",
         "parameters": {}, "state": document(&did) });
-    vta_webvh::webvh_store::store_did_log(&state.webvh_ks, &did, &format!("{entry}\n"))
-        .await
-        .unwrap();
+    crate::operations::did_webvh::log_check::store_as_verified(
+        &state.webvh_ks,
+        &did,
+        &format!("{entry}\n"),
+    )
+    .await
+    .unwrap();
     did
 }
 

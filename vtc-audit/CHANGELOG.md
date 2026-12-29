@@ -2,6 +2,12 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.32.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.30.0...vtc-audit-v0.32.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
 ## [0.30.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.29.0...vtc-audit-v0.30.0) — 2026-12-27
 
 

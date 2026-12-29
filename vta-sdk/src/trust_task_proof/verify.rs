@@ -81,6 +81,13 @@ pub enum DiProofError {
         /// The method-name component of the signer's DID.
         method: String,
     },
+    /// The proof verifies, and it is not by the document's `issuer`: the
+    /// document names another one, or none ([`verify_trust_task_issuer`]).
+    NotIssuer {
+        /// The DID the proof verifies as. For a caller that knows whose
+        /// document it expected; the rendered text does not name it.
+        signer: String,
+    },
     /// The document is a version of an approval task whose proof purpose
     /// this party does not know
     /// ([`super::purpose::UnclassifiedVersion`]), so it is refused rather
@@ -141,6 +148,7 @@ impl std::fmt::Display for DiProofError {
                 f,
                 "proof verification failed: did:{method} is not a method this party resolves"
             ),
+            Self::NotIssuer { .. } => write!(f, "the proof is not by the document's issuer"),
             Self::UnclassifiedVersion(_) => write!(
                 f,
                 "this version of the approval task is not one this party verifies"
@@ -180,7 +188,7 @@ fn classify(e: DataIntegrityError) -> DiProofError {
 /// [`verify_trust_task_proof_with`] and a configured resolver.
 ///
 /// Typed, so it re-serialises: for a document this process built. A document
-/// that arrived over the network goes through [`verify_trust_task_proof_value`]
+/// that arrived over the network goes through [`verify_trust_task_issuer`]
 /// (see [`verify_trust_task_proof_with`] for why).
 pub async fn verify_trust_task_proof(doc: &TrustTask<Value>) -> Result<String, DiProofError> {
     verify_trust_task_proof_with(doc, &TrustTaskVmResolver::did_key_only()).await
@@ -212,7 +220,7 @@ pub async fn verify_trust_task_proof(doc: &TrustTask<Value>) -> Result<String, D
 /// same way. Each of those breaks a correctly signed document.
 ///
 /// Every network ingress verifies the received JSON instead, with
-/// [`verify_trust_task_proof_value`]. This form remains for documents this
+/// [`verify_trust_task_issuer`]. This form remains for documents this
 /// process produced and checks against itself (its own signing, tests).
 ///
 /// # Generic over the payload
@@ -228,12 +236,74 @@ pub async fn verify_trust_task_proof_with<P: Serialize + Clone + Sync>(
     verify_core(&unsigned, &proofs, resolver).await
 }
 
+/// Verify a Trust Task document as received and as its `issuer`'s: its proof
+/// verifies, and the signer is the DID the document names as `issuer`
+/// (framework SPEC §4.7). Returns that DID.
+///
+/// **The verifier to use** for a document that arrived over the network. A
+/// proof alone says that somebody signed the document; its `issuer` is only a
+/// claim until the two are compared. [`verify_trust_task_proof_signer_only`]
+/// leaves that comparison to its caller.
+///
+/// A document whose `issuer` is absent, or is another DID, is refused as
+/// [`DiProofError::NotIssuer`]. A `did:scid`'s `src` is not part of its
+/// identity (VTI-KEY-160), so it is not compared. Whether the issuer is the
+/// party the caller expected remains the caller's check.
+pub async fn verify_trust_task_issuer(
+    received: &Value,
+    resolver: &TrustTaskVmResolver,
+) -> Result<String, DiProofError> {
+    let signer = verify_trust_task_proof_signer_only(received, resolver).await?;
+    match received.get("issuer").and_then(Value::as_str) {
+        Some(issuer) if crate::did_scid::same_reference(issuer, &signer) => Ok(signer),
+        _ => Err(DiProofError::NotIssuer { signer }),
+    }
+}
+
+/// [`verify_trust_task_issuer`] for the reply to a request this process sent.
+///
+/// The one difference is a `trust-task-error` that names no `issuer`: its
+/// signer is returned. A VTA before 0.43, and a VTC of that time, signed a
+/// refusal of a request it could not read without naming itself, and refusing that reply would hide
+/// why the request failed. An `issuer` that is present must be the signer, and
+/// every other reply must name one. The caller compares the returned DID with
+/// the peer it asked.
+pub async fn verify_trust_task_reply(
+    received: &Value,
+    resolver: &TrustTaskVmResolver,
+) -> Result<String, DiProofError> {
+    let is_refusal = received
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.starts_with("https://trusttasks.org/spec/trust-task-error/"));
+    if is_refusal && received.get("issuer").is_none_or(Value::is_null) {
+        return verify_trust_task_proof_signer_only(received, resolver).await;
+    }
+    verify_trust_task_issuer(received, resolver).await
+}
+
+/// The former name of [`verify_trust_task_proof_signer_only`].
+#[deprecated(
+    note = "does not compare the signer with the document's `issuer`: use \
+            `verify_trust_task_issuer`, or `verify_trust_task_proof_signer_only` where the \
+            caller compares it"
+)]
+pub async fn verify_trust_task_proof_value(
+    received: &Value,
+    resolver: &TrustTaskVmResolver,
+) -> Result<String, DiProofError> {
+    verify_trust_task_proof_signer_only(received, resolver).await
+}
+
 /// Verify the `eddsa-jcs-2022` Data-Integrity proof on a Trust Task document
 /// **as it was received** — `received` parsed straight from the wire bytes —
-/// and return the proven signer DID.
+/// and return the proven signer DID, **without comparing it with the
+/// document's `issuer`**.
 ///
-/// This is the form for every network ingress (VTI-45). `serde_json::Value`
-/// keeps every string verbatim, so what is canonicalised here is exactly the
+/// Use [`verify_trust_task_issuer`] unless the caller makes that comparison
+/// itself, and say so where this is called.
+///
+/// `serde_json::Value` keeps every string verbatim, so what is canonicalised here is exactly the
 /// members the producer signed: only the top-level `proof` member is removed,
 /// and the proof itself is read from the received JSON rather than from a typed
 /// `trust_tasks_rs::Proof` (which would rewrite `created`).
@@ -261,7 +331,7 @@ pub async fn verify_trust_task_proof_with<P: Serialize + Clone + Sync>(
 /// does not cover is not one this verifier should appear to have checked.
 /// Lifting the limitation belongs in `affinidi-data-integrity` (hash the proof
 /// configuration as received), not here.
-pub async fn verify_trust_task_proof_value(
+pub async fn verify_trust_task_proof_signer_only(
     received: &Value,
     resolver: &TrustTaskVmResolver,
 ) -> Result<String, DiProofError> {
@@ -313,7 +383,7 @@ fn parse_proofs(proof: &Value) -> Result<Vec<DataIntegrityProof>, DiProofError> 
 
 /// Parse a proof object, refusing one whose members the verifier would not
 /// carry into the proof configuration it hashes (see
-/// [`verify_trust_task_proof_value`], *The proof configuration*).
+/// [`verify_trust_task_proof_signer_only`], *The proof configuration*).
 fn parse_proof(proof: &Value) -> Result<DataIntegrityProof, DiProofError> {
     let di: DataIntegrityProof =
         serde_json::from_value(proof.clone()).map_err(|_| DiProofError::NotDataIntegrity)?;
@@ -548,7 +618,7 @@ pub async fn verify_approval_proof_with<P: Serialize + Clone + Sync>(
 
 /// [`verify_approval_proof_with`] over the document **as received** — the form
 /// for every network ingress, for the reasons
-/// [`verify_trust_task_proof_value`] gives.
+/// [`verify_trust_task_proof_signer_only`] gives.
 pub async fn verify_approval_proof_value(
     received: &Value,
     resolver: &TrustTaskVmResolver,
@@ -694,11 +764,59 @@ mod proof_set_tests {
         let doc = unsigned(&did);
         let signed = with_proof(doc.clone(), proof(&doc, &key, "authentication").await);
         assert_eq!(
-            verify_trust_task_proof_value(&signed, &resolver())
+            verify_trust_task_proof_signer_only(&signed, &resolver())
                 .await
                 .unwrap(),
             did
         );
+    }
+
+    /// A document is its issuer's only when the issuer signed it; a refusal
+    /// that names no issuer is its signer's, as a reply.
+    #[tokio::test]
+    async fn the_signer_is_the_documents_issuer() {
+        let (did, key) = signer(15);
+        let (other, _) = signer(16);
+        let signed = |doc: Value| {
+            let key = &key;
+            async move {
+                let p = proof(&doc, key, "authentication").await;
+                with_proof(doc, p)
+            }
+        };
+        let own = signed(unsigned(&did)).await;
+        let foreign = signed(unsigned(&other)).await;
+        let mut doc = unsigned(&did);
+        doc.as_object_mut().unwrap().remove("issuer");
+        let unnamed = signed(doc.clone()).await;
+        doc["issuer"] = Value::Null;
+        let null = signed(doc.clone()).await;
+        doc["type"] = json!("https://trusttasks.org/spec/trust-task-error/0.6");
+        let refusal = signed(doc.clone()).await;
+        doc["issuer"] = json!(other);
+        let foreign_refusal = signed(doc).await;
+
+        let r = resolver();
+        assert_eq!(verify_trust_task_issuer(&own, &r).await.unwrap(), did);
+        assert_eq!(verify_trust_task_reply(&own, &r).await.unwrap(), did);
+        assert_eq!(verify_trust_task_reply(&refusal, &r).await.unwrap(), did);
+        for doc in [&foreign, &unnamed, &null, &foreign_refusal] {
+            // Each proof is good; only the issuer is not its signer.
+            assert_eq!(
+                verify_trust_task_proof_signer_only(doc, &r).await.unwrap(),
+                did
+            );
+            for answer in [
+                verify_trust_task_issuer(doc, &r).await,
+                verify_trust_task_reply(doc, &r).await,
+            ] {
+                assert!(
+                    matches!(&answer, Err(DiProofError::NotIssuer { signer }) if *signer == did),
+                    "{answer:?}"
+                );
+            }
+        }
+        assert!(verify_trust_task_issuer(&refusal, &r).await.is_err());
     }
 
     /// A set of the same signer's proofs verifies, each over the document
@@ -713,7 +831,7 @@ mod proof_set_tests {
         ]);
         let signed = with_proof(doc, set);
         assert_eq!(
-            verify_trust_task_proof_value(&signed, &resolver())
+            verify_trust_task_proof_signer_only(&signed, &resolver())
                 .await
                 .unwrap(),
             did
@@ -744,7 +862,7 @@ mod proof_set_tests {
         ));
         let signed = with_proof(doc, json!([good, bad]));
         assert!(matches!(
-            verify_trust_task_proof_value(&signed, &resolver()).await,
+            verify_trust_task_proof_signer_only(&signed, &resolver()).await,
             Err(DiProofError::VerifyFailed(_))
         ));
     }
@@ -760,7 +878,7 @@ mod proof_set_tests {
         other["cryptosuite"] = json!("made-up-2099");
         let signed = with_proof(doc, json!([good, other]));
         assert!(
-            verify_trust_task_proof_value(&signed, &resolver())
+            verify_trust_task_proof_signer_only(&signed, &resolver())
                 .await
                 .is_err()
         );
@@ -776,7 +894,7 @@ mod proof_set_tests {
             proof(&doc, &key, "authentication").await,
             proof(&doc, &other_key, "authentication").await,
         ]);
-        let err = verify_trust_task_proof_value(&with_proof(doc, set), &resolver())
+        let err = verify_trust_task_proof_signer_only(&with_proof(doc, set), &resolver())
             .await
             .unwrap_err();
         assert!(matches!(err, DiProofError::VerifyFailed(_)), "{err:?}");
@@ -792,7 +910,7 @@ mod proof_set_tests {
             proof(&doc, &key, "assertionMethod").await,
         ]);
         assert!(matches!(
-            verify_trust_task_proof_value(&with_proof(doc, set), &resolver()).await,
+            verify_trust_task_proof_signer_only(&with_proof(doc, set), &resolver()).await,
             Err(DiProofError::VerifyFailed(_))
         ));
     }
@@ -806,7 +924,7 @@ mod proof_set_tests {
             let signed = with_proof(unsigned(&did), proof.clone());
             assert!(
                 matches!(
-                    verify_trust_task_proof_value(&signed, &resolver()).await,
+                    verify_trust_task_proof_signer_only(&signed, &resolver()).await,
                     Err(DiProofError::NotDataIntegrity)
                 ),
                 "{proof}"
@@ -1081,7 +1199,7 @@ mod tests {
                 .expect("the proof itself is valid");
             let mut signed = doc.clone();
             signed["proof"] = serde_json::to_value(&proof).expect("proof serialises");
-            let result = verify_trust_task_proof_value(&signed, &resolver).await;
+            let result = verify_trust_task_proof_signer_only(&signed, &resolver).await;
             if accepted {
                 assert_eq!(result.unwrap_or_else(|e| panic!("{suite}: {e:?}")), did);
             } else {
@@ -1121,13 +1239,14 @@ mod tests {
         assert_eq!(proof.cryptosuite, CryptoSuite::EcdsaJcs2019);
         doc["proof"] = serde_json::to_value(&proof).expect("proof serialises");
 
-        let signer = verify_trust_task_proof_value(&doc, &TrustTaskVmResolver::did_key_only())
-            .await
-            .expect("a P-256 did:key proof verifies");
+        let signer =
+            verify_trust_task_proof_signer_only(&doc, &TrustTaskVmResolver::did_key_only())
+                .await
+                .expect("a P-256 did:key proof verifies");
         assert_eq!(signer, did);
 
         doc["payload"] = serde_json::json!({ "tampered": true });
-        let err = verify_trust_task_proof_value(&doc, &TrustTaskVmResolver::did_key_only())
+        let err = verify_trust_task_proof_signer_only(&doc, &TrustTaskVmResolver::did_key_only())
             .await
             .expect_err("a changed document must not verify");
         assert!(matches!(err, DiProofError::VerifyFailed(_)), "{err:?}");
@@ -1175,7 +1294,7 @@ mod tests {
             doc["proof"] = serde_json::to_value(&proof).expect("proof serialises");
             let resolver = TrustTaskVmResolver::did_key_only();
             assert_eq!(
-                verify_trust_task_proof_value(&doc, &resolver)
+                verify_trust_task_proof_signer_only(&doc, &resolver)
                     .await
                     .unwrap_or_else(|e| panic!("{suite}: {e:?}")),
                 did
@@ -1184,7 +1303,7 @@ mod tests {
             let mut relabelled = doc.clone();
             relabelled["proof"]["cryptosuite"] = serde_json::json!(other);
             assert!(
-                verify_trust_task_proof_value(&relabelled, &resolver)
+                verify_trust_task_proof_signer_only(&relabelled, &resolver)
                     .await
                     .is_err(),
                 "{suite} relabelled {other}"
@@ -1193,7 +1312,7 @@ mod tests {
             doc["payload"] = serde_json::json!({ "tampered": true });
             assert!(
                 matches!(
-                    verify_trust_task_proof_value(&doc, &resolver).await,
+                    verify_trust_task_proof_signer_only(&doc, &resolver).await,
                     Err(DiProofError::VerifyFailed(_))
                 ),
                 "{suite}: tampered"

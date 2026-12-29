@@ -2197,7 +2197,7 @@ async fn keep_receipt(
         return Err(ReceiptError::NotAddressed);
     }
     let signer =
-        vti_common::auth::verify_trust_task_proof_value(document, &state.trust_task_vm_resolver())
+        vti_common::auth::verify_trust_task_issuer(document, &state.trust_task_vm_resolver())
             .await
             .map_err(|e| ReceiptError::ProofInvalid(e.to_string()))?;
     if signer.split('#').next() != Some(issuer.as_str()) {

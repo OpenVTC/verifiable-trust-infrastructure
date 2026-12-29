@@ -137,7 +137,8 @@ use vta_sdk::protocols::device_management::{
     WakeHandle,
 };
 use vta_sdk::protocols::did_management::servers::{
-    AgentOnlyDid, HostOnlyDid, ListWebvhServerDomainsBody, ListWebvhServerDomainsResultBody,
+    AgentOnlyDid, HELD_HERE_EXT, HeldHereSlot, HostOnlyDid, ListWebvhServerDomainsBody,
+    ListWebvhServerDomainsResultBody, OTHER_OWNER_EXT, OtherOwnerSlot,
     ReconcileWebvhServerDidsBody, ReconcileWebvhServerDidsResultBody, RetireOrphanSlotBody,
     RetireOrphanSlotResultBody, WebvhServerDomainEntry,
 };
@@ -1551,6 +1552,19 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         context_id: "production".into(),
                     }],
                     in_both: 14,
+                    ext: Some(serde_json::json!({
+                        OTHER_OWNER_EXT: [OtherOwnerSlot::new(
+                            "attract-case",
+                            "did:webvh:QmZ4rT9xK2mN8vB5cD1sA7wE3fH6jL0pQ:did.example.com:attract-case",
+                            "the VTA did:web:vta.example",
+                            true,
+                        )],
+                        HELD_HERE_EXT: [HeldHereSlot::new(
+                            "quiet-harbour",
+                            "did:webvh:QmZ4rT9xK2mN8vB5cD1sA7wE3fH6jL0pQ:did.example.com:quiet-harbour",
+                            None,
+                        )],
+                    })),
                 })
             ),
         ),
@@ -8893,6 +8907,100 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
+    // ─── vta/dids/keys/rotate/1.6 and vta/dids/changes/*: a held role ─
+    //
+    // The change as `operations::did_webvh::key_roles_held::view` builds it.
+    // The applied response of 1.6 is 1.3's; the one here is what it adds.
+    // `trust_tasks::held_rotation_tests` parses the live ones.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmRegistryScid:registry.example";
+        const CHANGE: &str = "urn:uuid:5f0e7d21-6c3b-4a9e-9d10-2b3c4d5e6f70";
+        let change = |state: &str, confirmations: serde_json::Value| {
+            json!({
+                "changeId": CHANGE,
+                "did": DID,
+                "contextId": "registry",
+                "kind": "rotation",
+                "roles": ["messaging"],
+                "state": state,
+                "predecessors": [format!("{DID}#z6LSOldMessaging")],
+                "successors": [format!("{DID}#z6LSNewMessaging")],
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "holders": [{
+                    "holder": "did:key:z6MkRegistryCredential",
+                    "confirmations": confirmations,
+                    "lastNoticeAt": "2027-01-10T09:00:00Z",
+                    "adoptBefore": "2027-01-11T09:00:00Z",
+                }],
+                "startedBy": "did:key:z6MkAdmin",
+                "startedAt": "2027-01-10T09:00:00Z",
+                "reason": "routine rotation",
+            })
+        };
+        let mut waiting = change("waitingForHolder", json!([]));
+        waiting["waitingFor"] = json!("loaded");
+        let advanced = change(
+            "waitingForTime",
+            json!([{
+                "gate": "loaded",
+                "confirmedBy": "administrator",
+                "administrator": "did:key:z6MkAdmin",
+                "reason": "loaded by hand",
+                "recordedAt": "2027-01-10T15:00:01Z",
+            }]),
+        );
+        let mut aborted = change("aborted", json!([]));
+        aborted["endedAt"] = json!("2027-01-10T16:00:01Z");
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ROTATE_1_6,
+            checked!(
+                specs::vta::dids::keys::rotate::v1_6::Payload,
+                specs::vta::dids::keys::rotate::v1_6::Response,
+                json!({
+                    "did": DID,
+                    "role": "messaging",
+                    "previewId": "pv_0123456789abcdef0123456789abcdef",
+                    "reason": "routine rotation",
+                }),
+                json!({ "did": DID, "outcome": "waitingForHolder", "change": waiting.clone() })
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_CHANGES_LIST_0_1,
+            checked!(
+                specs::vta::dids::changes::list::v0_1::Payload,
+                specs::vta::dids::changes::list::v0_1::Response,
+                json!({ "contextId": "registry", "includeEnded": true }),
+                json!({ "changes": [waiting, aborted.clone()] })
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_CHANGES_ADVANCE_0_1,
+            checked!(
+                specs::vta::dids::changes::advance::v0_1::Payload,
+                specs::vta::dids::changes::advance::v0_1::Response,
+                json!({
+                    "did": DID,
+                    "changeId": CHANGE,
+                    "holder": "did:key:z6MkRegistryCredential",
+                    "gate": "loaded",
+                    "reason": "loaded by hand",
+                }),
+                json!({ "change": advanced })
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_CHANGES_ABORT_0_1,
+            checked!(
+                specs::vta::dids::changes::abort::v0_1::Payload,
+                specs::vta::dids::changes::abort::v0_1::Response,
+                json!({ "did": DID, "changeId": CHANGE, "reason": "not now" }),
+                json!({ "change": aborted })
+            ),
+        ));
+    }
+
     // ─── vta/dids/keys/retire/1.1 and 1.2: a key retired (step 10) ─
     //
     // The applied responses — a plain retirement (1.1) and a rotation completed
@@ -12487,6 +12595,32 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_CONTEXTS_SECRETS_ADOPTED_0_2,
+            (
+                json!({
+                    "changeId": "urn:uuid:5f0e7d21-6c3b-4a9e-9d10-2b3c4d5e6f70",
+                    "did": "did:webvh:QmExample:example.com:rooms:host-1",
+                    "phase": "loaded",
+                    "bundleDigest": "0".repeat(64),
+                    "proofs": [{
+                        "keyId": "did:webvh:QmExample:example.com:rooms:host-1#key-2",
+                        "value": "hR3vN8kQ1mT6wY0zA4cE7gJ2lO5qS9uX3bD6fH8iK1n",
+                    }],
+                }),
+                parses::<ctx::secrets::adopted::v0_2::Payload>,
+                validates::<ctx::secrets::adopted::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "changeId": "urn:uuid:5f0e7d21-6c3b-4a9e-9d10-2b3c4d5e6f70",
+                    "phase": "loaded",
+                    "recordedAt": "2027-01-10T09:00:21Z",
+                    "nextNoticeAfter": "2027-01-11T09:05:00Z",
+                }),
+                parses::<ctx::secrets::adopted::v0_2::Response>,
+            ),
+        ),
+        (
             uris::TASK_CONTEXTS_PREVIEW_DELETE_2_0,
             (
                 json!({ "id": "personal" }),
@@ -12769,7 +12903,8 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<wv::dids::register_with_server::v1_0::Payload>,
             ),
             (
-                json!({ "did": did, "serverId": "prod", "logEntryCount": 4 }),
+                json!({ "did": did, "serverId": "prod", "logEntryCount": 4,
+                  "ext": { vta_sdk::protocols::did_management::servers::WARNINGS_EXT: ["a sentence"] } }),
                 parses::<wv::dids::register_with_server::v1_0::Response>,
             ),
         ),

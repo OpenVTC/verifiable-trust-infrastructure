@@ -16,7 +16,7 @@ use affinidi_did_resolver_cache_sdk::{
 };
 use didwebvh_rs::prelude::*;
 use serde_json::{Value, json};
-use vta_sdk::trust_task_proof::{TrustTaskVmResolver, verify_trust_task_proof_value};
+use vta_sdk::trust_task_proof::{TrustTaskVmResolver, verify_trust_task_issuer};
 use vta_sdk::trust_task_sign::{HolderKey, build_signed_with};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -104,7 +104,7 @@ async fn a_did_scid_signs_as_itself_and_a_stranger_verifies() {
     assert_eq!(doc["issuer"], url.as_str(), "{doc}");
     assert_eq!(doc["proof"]["verificationMethod"], format!("{url}#key-0"));
 
-    let signer = verify_trust_task_proof_value(&doc, &verifier().await)
+    let signer = verify_trust_task_issuer(&doc, &verifier().await)
         .await
         .expect("a stranger resolves the did:scid through its src and accepts the proof");
     assert_eq!(vta_sdk::did_scid::identity(&signer), bare);
@@ -119,7 +119,7 @@ async fn a_bare_did_scid_needs_a_source_the_verifier_holds() {
 
     // A stranger has no source for the bare DID.
     assert!(
-        verify_trust_task_proof_value(&doc, &verifier().await)
+        verify_trust_task_issuer(&doc, &verifier().await)
             .await
             .is_err()
     );
@@ -127,8 +127,8 @@ async fn a_bare_did_scid_needs_a_source_the_verifier_holds() {
     // One that has seen it through its src verifies the bare form too.
     let known = verifier().await;
     let first = signed_as(&format!("{url}#key-0"), &private).await;
-    verify_trust_task_proof_value(&first, &known).await.unwrap();
-    let signer = verify_trust_task_proof_value(&doc, &known)
+    verify_trust_task_issuer(&first, &known).await.unwrap();
+    let signer = verify_trust_task_issuer(&doc, &known)
         .await
         .expect("the bare did:scid resolves through the source seen");
     assert_eq!(signer, bare);
@@ -143,7 +143,7 @@ async fn another_did_scid_cannot_borrow_the_key() {
     let forged = format!("did:scid:vh:1:QmNotTheScid?src=localhost:{port}#key-0");
     let doc = signed_as(&forged, &private).await;
     assert!(
-        verify_trust_task_proof_value(&doc, &verifier().await)
+        verify_trust_task_issuer(&doc, &verifier().await)
             .await
             .is_err()
     );

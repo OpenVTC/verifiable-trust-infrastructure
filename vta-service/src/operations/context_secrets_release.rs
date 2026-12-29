@@ -70,18 +70,20 @@
 //! A retired or revoked key is refused for every use, at every door, with one
 //! exception, served here and nowhere else: a `messaging` key a holder of
 //! record holds stays `retiring` until the cache horizon of the entry that
-//! removes it (CONVENTIONS §8), and during that hold its private half goes to
+//! removes it, plus the time a message sent then can wait at a mediator, its
+//! delivery wait (CONVENTIONS §8), and during that hold its private half goes to
 //! the holder of record alone, as `state: retiring` with its `holdUntil`, for
 //! decryption only.
 //!
 //! - **Before the removal is published**, a planned rotation's `messaging`
 //!   predecessor past its switch carries its planned hold: `overlapUntil`
-//!   plus the cache horizon of the document's current validity period. It is
+//!   plus the cache horizon of the document's current validity period and the
+//!   delivery wait. It is
 //!   not past its hold while no removal is published, whatever the planned
 //!   hold says (§8 "`holdUntil`" item 3).
 //! - **When the entry removing it is published**, the activation that retires
 //!   its record records its `holdUntil` — that entry's `versionTime` plus its
-//!   cache horizon — and the `entryId`s of the identity's holders of record
+//!   cache horizon and the delivery wait — and the `entryId`s of the identity's holders of record
 //!   as snapshot before the entry was published (`role_keys::HolderSnapshot`,
 //!   `role_keys::DecryptionHold`, VTI-KEY-236 item 1), however late the
 //!   activation (the reconciler) comes. Until that instant it
@@ -277,8 +279,8 @@ pub enum ReleaseState {
     Staged,
     /// A `messaging` key in its decryption hold (VTI-KEY-236, CONVENTIONS §8):
     /// to a holder of record alone, for decryption only, with its `holdUntil`
-    /// (Unix seconds) — the cache horizon recorded when the entry removing it
-    /// was published, or its planned hold while that entry is not.
+    /// (Unix seconds) — the end recorded when the entry removing it was
+    /// published, or its planned hold while that entry is not.
     Retiring {
         /// `holdUntil`, Unix seconds.
         hold_until: i64,
@@ -828,11 +830,12 @@ async fn strict_key_records(
     Ok(out)
 }
 
-/// The key's public key without its multicodec header (an unsigned varint),
-/// as the other forms carry it.
+/// The key's public key without its multicodec header (an unsigned varint, of
+/// up to four bytes for a private-use code such as `mlkem768x25519`'s), as the
+/// other forms carry it.
 fn strip_multicodec(bytes: &[u8]) -> Option<&[u8]> {
     let header = bytes.iter().position(|b| b & 0x80 == 0)? + 1;
-    if header > 3 || header >= bytes.len() {
+    if header > 4 || header >= bytes.len() {
         return None;
     }
     Some(&bytes[header..])
@@ -850,15 +853,58 @@ impl KeyMaterial {
     /// `None` when the record's public key cannot be read: the condition is
     /// then unestablished, which refuses.
     pub fn of(record: &vta_sdk::keys::KeyRecord) -> Option<Self> {
-        let (_, bytes) = multibase::decode(record.public_key.as_str()).ok()?;
-        let raw = strip_multicodec(&bytes)?.to_vec();
+        Self::of_key(&record.public_key, Some(&record.key_type))
+    }
+
+    pub(super) fn of_tie(tie: &vta_support::ties::KeyTie) -> Option<Self> {
+        Self::of_key(&tie.public_key, tie.key_type.as_ref())
+    }
+
+    fn of_key(public_key: &str, key_type: Option<&vta_sdk::keys::KeyType>) -> Option<Self> {
+        use vta_sdk::keys::KeyType;
+        let (_, bytes) = multibase::decode(public_key).ok()?;
+        // An earlier version stored these two types without their header, as
+        // the key's 32 bytes alone.
+        let bare = bytes.len() == 32
+            && matches!(key_type, None | Some(KeyType::Ed25519 | KeyType::X25519));
+        let raw = match bare {
+            true => bytes.clone(),
+            false => strip_multicodec(&bytes)?.to_vec(),
+        };
         let mut forms = vec![raw.clone()];
-        if record.key_type == vta_sdk::keys::KeyType::Ed25519 {
+        let ed25519 = match key_type {
+            Some(key_type) => *key_type == KeyType::Ed25519,
+            None => bare || bytes.starts_with(&[0xed, 0x01]),
+        };
+        if ed25519 {
             let pk: [u8; 32] = raw.as_slice().try_into().ok()?;
-            let x = affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&pk).ok()?;
-            forms.push(x.to_vec());
+            match affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&pk) {
+                Ok(x) => forms.push(x.to_vec()),
+                Err(_) if key_type.is_none() => {}
+                Err(_) => return None,
+            }
         }
         Some(Self { forms })
+    }
+
+    /// The public forms of the key, without a header.
+    #[cfg(feature = "webvh")]
+    pub(super) fn into_forms(self) -> Vec<Vec<u8>> {
+        self.forms
+    }
+
+    /// Whether the two are one key, in one form or the other.
+    pub(super) fn shares(&self, other: &Self) -> bool {
+        self.forms.iter().any(|form| other.is(form))
+    }
+
+    /// Take in the forms of `other`, a record of the same key.
+    pub(super) fn add(&mut self, other: Self) {
+        for form in other.forms {
+            if !self.is(&form) {
+                self.forms.push(form);
+            }
+        }
     }
 
     fn is(&self, raw: &[u8]) -> bool {
@@ -871,10 +917,20 @@ impl KeyMaterial {
 /// `did:key` may write it in, and for an Ed25519 key the X25519 `did:key`
 /// (`z6LS…`) of the same key. `None` when the public key cannot be read.
 pub fn key_identifiers(record: &vta_sdk::keys::KeyRecord) -> Option<Vec<String>> {
-    let mb = record.public_key.as_str();
+    key_identifiers_of(&record.into())
+}
+
+/// [`key_identifiers`] of what is kept of a record.
+pub(super) fn key_identifiers_of(tie: &vta_support::ties::KeyTie) -> Option<Vec<String>> {
+    use vta_sdk::keys::KeyType;
+    let mb = tie.public_key.as_str();
     let (_, bytes) = multibase::decode(mb).ok()?;
-    let mut encodings: Vec<Vec<u8>> = vec![bytes];
-    let material = KeyMaterial::of(record)?;
+    let mut encodings: Vec<Vec<u8>> = vec![match (bytes.len(), &tie.key_type) {
+        (32, Some(KeyType::Ed25519)) => [&[0xed, 0x01], bytes.as_slice()].concat(),
+        (32, Some(KeyType::X25519)) => [&[0xec, 0x01], bytes.as_slice()].concat(),
+        _ => bytes,
+    }];
+    let material = KeyMaterial::of_tie(tie)?;
     if let Some(x) = material.forms.get(1) {
         let mut b = vec![0xec, 0x01];
         b.extend_from_slice(x);
@@ -902,9 +958,55 @@ pub fn subject_names_key(subject: &str, material: &KeyMaterial) -> bool {
     subject_decodes_to(subject, material).unwrap_or(true)
 }
 
+/// Whether `subject` can be compared with a key at all: every DID, unless it is
+/// of a method that carries its keys in the identifier and they cannot be read
+/// from it. The short form of a `did:peer:4`, a hash alone, is one that cannot,
+/// and nobody signs in as it: a resolver needs the long form.
+pub(crate) fn subject_decodes(subject: &str) -> bool {
+    subject_decodes_to(subject, &KeyMaterial { forms: Vec::new() }).is_some()
+}
+
+/// Whether the DID document `document` holds the key `material` is, wherever
+/// in it the key is written. Key material of a form this does not read names no
+/// key.
+pub(crate) fn document_names_key(document: &serde_json::Value, material: &KeyMaterial) -> bool {
+    let mut stated = vta_support::ties::Stated::default();
+    stated.add_document(document);
+    stated_key(&stated.keys, material)
+}
+
+/// The bytes of a key as [`stated_key`] is given it, without a header: a
+/// multikey, or a JWK of one coordinate.
+#[cfg(feature = "webvh")]
+pub(super) fn key_bytes(key: &serde_json::Value) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    match key.as_str() {
+        Some(multikey) => {
+            let (_, bytes) = multibase::decode(multikey).ok()?;
+            strip_multicodec(&bytes).map(<[u8]>::to_vec)
+        }
+        None if key.get("y").is_some() => None,
+        None => base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(key.get("x")?.as_str()?.trim_end_matches('='))
+            .ok(),
+    }
+}
+
+/// Whether the key `material` is, is one of `keys`, as
+/// [`Stated::keys`](vta_support::ties::Stated::keys) has them.
+pub(super) fn stated_key(keys: &[serde_json::Value], material: &KeyMaterial) -> bool {
+    keys.iter().any(|key| {
+        match key.as_str() {
+            Some(multikey) => multikey_is(multikey, material),
+            None => jwk_value_names(key, material),
+        }
+        .unwrap_or(false)
+    })
+}
+
 /// [`subject_names_key`] before its fail-closed default: `None` when the
 /// subject is of a decoded method and cannot be decoded.
-fn subject_decodes_to(subject: &str, material: &KeyMaterial) -> Option<bool> {
+pub(crate) fn subject_decodes_to(subject: &str, material: &KeyMaterial) -> Option<bool> {
     if let Some(rest) = subject.strip_prefix("did:jwk:") {
         jwk_names(rest, material)
     } else if let Some(rest) = subject.strip_prefix("did:peer:0") {
@@ -939,7 +1041,7 @@ fn bare(s: &str) -> &str {
 }
 
 /// A multibase multicodec key (`z6Mk…`): `Some(true)` when it is the key.
-fn multikey_is(encoded: &str, material: &KeyMaterial) -> Option<bool> {
+pub(super) fn multikey_is(encoded: &str, material: &KeyMaterial) -> Option<bool> {
     let (_, bytes) = multibase::decode(bare(encoded)).ok()?;
     Some(material.is(strip_multicodec(&bytes)?))
 }
@@ -1310,7 +1412,8 @@ async fn read_did_document(deps: &ExportDeps<'_>, did: &str) -> Result<DidDocume
 ///
 /// - a planned rotation's predecessor past its switch, whose removal is not
 ///   yet published: its planned hold, `overlapUntil` plus the cache horizon of
-///   the document's current validity period (§8 "`holdUntil`" item 2) — past
+///   the document's current validity period plus its delivery wait, the time a
+///   message can still wait at a mediator (§8 "`holdUntil`" item 2) — past
 ///   which it is still held while no removal is published (item 3);
 /// - a key a published entry removed: the hold recorded when that entry was
 ///   published (`role_keys::DecryptionHold`), only to a holder of record that
@@ -1348,8 +1451,12 @@ async fn scan_keys(
     }
     let now = crate::clock::now_secs();
     // The planned hold's cache horizon: the document's current validity
-    // period, or the verifier cache cap (CONVENTIONS §8 "`holdUntil`" item 2).
-    let horizon = vta_key_roles::rotate::horizon_secs(doc.head.as_ref().and_then(|h| h.ttl));
+    // period, or the verifier cache cap, and the delivery wait after it
+    // (CONVENTIONS §8 "`holdUntil`" item 2).
+    let after_overlap =
+        vta_key_roles::rotate::horizon_secs(doc.head.as_ref().and_then(|h| h.ttl)).saturating_add(
+            vta_key_roles::rotate::delivery_wait_secs([doc.head.as_ref().map(|h| &h.document)]),
+        );
     for record in records {
         let Some(kid) = select_secret_kid(did, &record.key_id, None) else {
             continue;
@@ -1440,7 +1547,7 @@ async fn scan_keys(
                         Some(ScheduledState::Retiring | ScheduledState::Retired)
                     ) =>
             {
-                Some(s.overlap_until.saturating_add(horizon))
+                Some(s.overlap_until.saturating_add(after_overlap))
             }
             _ => None,
         };
@@ -1515,6 +1622,30 @@ async fn scan_keys(
                 && role_binding
                     .as_ref()
                     .is_some_and(|b| doc.log_did.as_deref() == Some(b.did.as_str())));
+        // A successor no version published is a holder's only while a change
+        // delivers it: one whose change was never opened, or has ended, is
+        // waiting to be destroyed (CONVENTIONS §22.8).
+        if staged && published.is_none() {
+            let unreadable = |e: AppError| ("schedule-unreadable", e.to_string());
+            let unpublished =
+                crate::operations::dids::role_keys::schedule(deps.keys_ks, &record.key_id)
+                    .await
+                    .map_err(unreadable)?
+                    .is_some_and(|s| s.is_unpublished());
+            if unpublished {
+                let log_did = doc.log_did.as_deref().unwrap_or(did);
+                let delivering = crate::operations::dids::held_change::is_delivering(
+                    deps.webvh_ks,
+                    log_did,
+                    &record.key_id,
+                )
+                .await
+                .map_err(unreadable)?;
+                if !delivering {
+                    continue;
+                }
+            }
+        }
         fingerprint.push(format!(
             "{kid}|{}|{}",
             if staged { "staged" } else { "active" },
@@ -2292,6 +2423,7 @@ pub async fn deliver(
                     deps.imported_ks,
                     deps.contexts_ks,
                     deps.acl_ks,
+                    deps.persona_stores(),
                     deps.engine,
                     deps.audit,
                     auth,
@@ -2339,9 +2471,7 @@ pub async fn deliver(
     // recorded before they leave, as 1.0 records it (VTI-KEY-227, VTI-KEY-233).
     if plan.authority == Authority::KeyExport
         && !secrets.is_empty()
-        && crate::webvh_store::mark_secrets_exported(deps.webvh_ks, &plan.did, &plan.binding)
-            .await
-            .is_err()
+        && record_exported(deps, auth, &plan).await.is_err()
     {
         zeroize_all(&mut secrets);
         refusal.record("export-unrecorded", None).await;
@@ -2374,6 +2504,7 @@ pub async fn deliver(
             fingerprint: plan.fingerprint,
             version: plan.version,
             ids,
+            states,
         },
     })
 }
@@ -2389,6 +2520,9 @@ pub struct Commit {
     fingerprint: String,
     version: BundleVersion,
     ids: Vec<String>,
+    /// The state of each key, as [`Self::ids`].
+    #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
+    states: Vec<ReleaseState>,
 }
 
 /// Finish a release once its bundle is sealed: raise `bundleVersion` to the
@@ -2434,6 +2568,33 @@ pub async fn commit(
         Err(_) => {
             tracing::warn!(%did, "bundleVersion could not be raised");
             refusal.record("bundle-version-unwritten", None).await;
+            return Err(Refused::Internal);
+        }
+    }
+    // What the holder's answer to a key change is checked against
+    // (`vta/contexts/secrets/adopted`, `bundleDigest`), recorded before the
+    // bundle leaves.
+    #[cfg(feature = "webvh")]
+    {
+        let keys: Vec<(String, &'static str)> = commit
+            .ids
+            .iter()
+            .cloned()
+            .zip(commit.states.iter().map(|s| s.as_str()))
+            .collect();
+        if super::dids::held_change::record_released(
+            deps.webvh_ks,
+            did,
+            &commit.entry_id,
+            digest,
+            commit.version.version,
+            &keys,
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(%did, "a released bundle could not be recorded; it is discarded");
+            refusal.record("bundle-unrecorded", None).await;
             return Err(Refused::Internal);
         }
     }
@@ -2512,6 +2673,24 @@ impl Released {
             .map(|s| s.key_id().to_string())
             .collect()
     }
+}
+
+/// Record a release under `key-export`: the DID's marker, and the credential
+/// that took the keys (`dids::holder_record`).
+#[cfg(feature = "webvh")]
+async fn record_exported(
+    deps: &ExportDeps<'_>,
+    auth: &AuthClaims,
+    plan: &ReleasePlan,
+) -> Result<(), AppError> {
+    super::dids::holder_record::record_exported(
+        deps.webvh_ks,
+        deps.acl_ks,
+        &plan.did,
+        Some(&auth.did),
+        &plan.binding,
+    )
+    .await
 }
 
 /// The 2.0 cleartext (`ContextSecretsPayload`) of `secrets`, with each key's

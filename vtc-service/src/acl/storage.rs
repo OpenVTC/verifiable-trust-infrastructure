@@ -457,10 +457,26 @@ pub async fn rebuild_authority_index(ks: &KeyspaceHandle) -> Result<usize, AppEr
 }
 
 /// Move `old_did`'s entry to `successor.did` (a key rotation) with its index
-/// rows, as one conditional store batch: applied only while `old_did`'s row is
-/// present — and, with `expected`, still exactly those bytes — and
-/// `successor.did` has no entry. The authority and grant-holder rows move with
-/// the entry, so a rotated administrator is never missing from either index.
+/// rows, as one conditional store batch. The authority and grant-holder rows
+/// move with the entry, so a rotated administrator is never missing from
+/// either index.
+///
+/// A move renames an entry and does nothing else (VTI-CLT-029), and it is this
+/// function that holds every caller to that:
+///
+/// - `successor` must be the entry **as stored now**, apart from its DID and
+///   its `updated_*` stamps, and with `expected` the row must also still be
+///   those bytes. Anything else is `SourceChanged`: a change made since the
+///   caller read the entry is never undone.
+/// - An entry whose reduction is cooling off does not move
+///   (`vtc-action-list.md` §8.2): the suspension and the action name its DID.
+///   Refused with the suspension's own refusal, and a condition of the batch,
+///   so one raised meanwhile refuses the move too.
+/// - Nor does a dependant suspended by its writer's departure (VTI-ACL-075).
+/// - `successor.did` has no entry, and no suspension is held on it.
+///
+/// A reduction still waiting for others' consent sets no suspension; the
+/// callers hold it off with `crate::acl::ops::hold_for_move`.
 pub async fn move_acl_entry(
     ks: &KeyspaceHandle,
     old_did: &str,
@@ -470,27 +486,37 @@ pub async fn move_acl_entry(
     use vti_common::store::{BatchOutcome, MoveOutcome};
     let old_key = acl_key(old_did);
     let new_key = acl_key(&successor.did);
-    // The entry keeps its id across a rotation: what it wrote names that id.
-    let prior = match &expected {
-        Some(b) => decoded(b),
-        None => ks
-            .get_raw(old_key.as_bytes())
-            .await?
-            .as_deref()
-            .and_then(decoded),
+    let Some(stored) = ks.get_raw(old_key.as_bytes()).await? else {
+        return Ok(MoveOutcome::SourceMissing);
     };
-    let successor = &stamp(ks, successor, prior.as_ref()).await?;
-    let mut batch = Batch::new();
-    // Check 0: the source is there.
-    batch.require_present(old_key.clone());
-    // Check 1 (with `expected`): it is unchanged.
-    let changed_check = expected.is_some();
-    if let Some(expected) = expected {
-        batch.require_unchanged(old_key.clone(), expected);
+    if expected.is_some_and(|e| e != stored) {
+        return Ok(MoveOutcome::SourceChanged);
     }
-    // The last check: the target is free.
-    let target_check = if changed_check { 2 } else { 1 };
+    let current = decode(&stored)?;
+    if renamed_form(&current)? != renamed_form(successor)? {
+        return Ok(MoveOutcome::SourceChanged);
+    }
+    if let Some(s) = get_suspension(ks, old_did).await? {
+        return Err(s.refusal(old_did));
+    }
+    if let Some(s) = &current.lineage.suspension {
+        return Err(AppError::Forbidden(s.message(old_did)));
+    }
+    // The entry keeps its id across a rotation: what it wrote names that id.
+    let mut successor = successor.clone();
+    successor.lineage = current.lineage.clone();
+    let successor = &stamp(ks, &successor, Some(&current)).await?;
+    let mut batch = Batch::new();
+    // Checks 0 and 1: the source is there, exactly as read.
+    batch.require_present(old_key.clone());
+    batch.require_unchanged(old_key.clone(), stored);
+    // Checks 2 and 3: the target is free.
     batch.require_absent(new_key.clone());
+    batch.require_absent(suspension_key(&successor.did));
+    // Check 4: no reduction of the entry is cooling off.
+    batch.require_absent(suspension_key(old_did));
+    // The entry's last moves are still those checked against the interval.
+    super::moves::move_into_batch(ks, &mut batch, old_did, &successor.did).await?;
     batch.insert(new_key, successor)?;
     batch.remove(old_key);
     batch.remove(authority_key(old_did));
@@ -499,13 +525,37 @@ pub async fn move_acl_entry(
     let outcome = match ks.apply_batch(batch).await? {
         BatchOutcome::Applied => MoveOutcome::Moved,
         BatchOutcome::Refused { check: 0 } => MoveOutcome::SourceMissing,
-        BatchOutcome::Refused { check } if check == target_check => MoveOutcome::TargetExists,
+        BatchOutcome::Refused { check: 2 | 3 } => MoveOutcome::TargetExists,
+        BatchOutcome::Refused { check: 4 } => {
+            return Err(match get_suspension(ks, old_did).await? {
+                Some(s) => s.refusal(old_did),
+                None => AppError::Conflict(format!(
+                    "{old_did} was suspended while its entry was being moved; nothing was \
+                     moved — send it again"
+                )),
+            });
+        }
         BatchOutcome::Refused { .. } => MoveOutcome::SourceChanged,
     };
     if outcome == MoveOutcome::Moved {
         crate::admin_events::notify_authority();
     }
     Ok(outcome)
+}
+
+/// `entry` as stored, without what a move may change — its DID and who last
+/// updated it — and without its lineage, which the move takes from the row
+/// itself.
+fn renamed_form(entry: &VtcAclEntry) -> Result<serde_json::Value, AppError> {
+    let mut entry = entry.clone();
+    entry.lineage = Default::default();
+    let mut v = serde_json::to_value(&entry)?;
+    if let Some(o) = v.as_object_mut() {
+        for k in ["did", "updated_at", "updated_by"] {
+            o.remove(k);
+        }
+    }
+    Ok(v)
 }
 
 /// Store (create or overwrite) an ACL entry.
@@ -523,16 +573,20 @@ pub async fn move_acl_entry(
 /// store is for a writer that owns the row outright (a restore, test
 /// fixtures).
 pub async fn store_acl_entry(ks: &KeyspaceHandle, entry: &VtcAclEntry) -> Result<(), AppError> {
-    let prior = ks
-        .get_raw(acl_key(&entry.did).as_bytes())
-        .await?
-        .as_deref()
-        .and_then(decoded);
+    let prior = ks.get_raw(acl_key(&entry.did).as_bytes()).await?;
+    let exists = prior.is_some();
+    let prior = prior.as_deref().and_then(decoded);
     let entry = &stamp(ks, entry, prior.as_ref()).await?;
     let mut batch = Batch::new();
+    super::moves::entry_into_batch(ks, &mut batch, &entry.did, exists).await?;
     batch.insert(acl_key(&entry.did), entry)?;
     index_rows(&mut batch, entry);
-    ks.apply_batch(batch).await?;
+    if !ks.apply_batch(batch).await?.is_applied() {
+        return Err(AppError::Conflict(format!(
+            "{}'s entry moved to a new key meanwhile; nothing was written",
+            entry.did
+        )));
+    }
     // Authority moved: open console streams re-check their callers' readable
     // topics before their next byte (`crate::admin_events`).
     crate::admin_events::notify_authority();
@@ -616,6 +670,7 @@ pub async fn create_acl_entry_if_absent(
     if let Some((did, bytes)) = granter {
         batch.require_unchanged(acl_key(did), bytes);
     }
+    super::moves::entry_into_batch(ks, &mut batch, &entry.did, false).await?;
     batch.insert(acl_key(&entry.did), entry)?;
     index_rows(&mut batch, entry);
     match ks.apply_batch(batch).await? {
@@ -857,6 +912,7 @@ async fn try_delete(
                 kept.extend(grants);
                 batch.insert(departed_key.clone(), &kept)?;
             }
+            super::moves::removal_into_batch(ks, &mut batch, did).await?;
             batch.remove(key.clone());
         }
         // The expected row went meanwhile: nothing of it is left to remove.
@@ -905,6 +961,7 @@ pub(crate) async fn removal_into_batch(
         kept.extend(grants);
         batch.insert(departed_key, &kept)?;
     }
+    super::moves::removal_into_batch(ks, batch, did).await?;
     batch.remove(acl_key(did));
     batch.remove(super::resource_grant::holder_key(did));
     batch.remove(authority_key(did));
@@ -1763,6 +1820,85 @@ mod tests {
                 .unwrap(),
             MoveOutcome::TargetExists
         );
+    }
+
+    /// VTI-CLT-029: a move renames the entry as stored now. A successor made
+    /// from an earlier read is refused, whether or not the caller passed the
+    /// bytes it read; and while a reduction is cooling off nothing moves.
+    #[tokio::test]
+    async fn only_the_entry_as_stored_moves_and_never_a_suspended_one() {
+        use vti_common::store::MoveOutcome;
+        let (ks, _dir) = temp_ks().await;
+        let (old, new) = ("did:key:zOld", "did:key:zNew");
+        let stale = admin(new);
+        // Reduced since `stale` was read.
+        store_acl_entry(&ks, &entry(old, VtcRole::Member))
+            .await
+            .unwrap();
+        assert_eq!(
+            move_acl_entry(&ks, old, None, &stale).await.unwrap(),
+            MoveOutcome::SourceChanged
+        );
+        assert!(get_acl_entry(&ks, new).await.unwrap().is_none());
+
+        let held = Suspension {
+            action_id: "act-1".into(),
+            lands_at: u64::MAX,
+            requester: "did:key:zOther".into(),
+        };
+        let successor = entry(new, VtcRole::Member);
+        put_suspension(&ks, old, &held).await.unwrap();
+        assert!(matches!(
+            move_acl_entry(&ks, old, None, &successor).await,
+            Err(AppError::Forbidden(m)) if m.contains("act-1")
+        ));
+        assert!(get_acl_entry(&ks, old).await.unwrap().is_some());
+        assert!(get_acl_entry(&ks, new).await.unwrap().is_none());
+
+        remove_suspension(&ks, old).await.unwrap();
+        assert_eq!(
+            move_acl_entry(&ks, old, None, &successor).await.unwrap(),
+            MoveOutcome::Moved
+        );
+    }
+
+    /// A custom role's definition is resolved onto an entry when it is read and
+    /// is no part of what is stored, so it never keeps an entry from moving.
+    #[tokio::test]
+    async fn an_entry_with_a_custom_role_moves_as_read() {
+        use crate::acl::{AdminRole, CapRef, Capability, roles};
+        let (ks, _dir) = temp_ks().await;
+        let ceiling = vec![CapRef::new(Capability::SurfaceAdmin, None)];
+        roles::put(
+            &ks,
+            &roles::RoleDefinition {
+                name: "events-team".into(),
+                description: None,
+                ceiling: ceiling.clone(),
+                approve_scope: ceiling,
+                created_at: 0,
+                created_by: "did:key:zA".into(),
+                updated_at: None,
+                updated_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        let (old, new) = ("did:key:zOld", "did:key:zNew");
+        let mut held = entry(old, VtcRole::Member);
+        held.admin = AdminAuthority::for_role(AdminRole::Custom("events-team".into()));
+        store_acl_entry(&ks, &held).await.unwrap();
+
+        let (mut successor, bytes) = get_acl_entry_with_bytes(&ks, old).await.unwrap().unwrap();
+        successor.did = new.into();
+        assert_eq!(
+            move_acl_entry(&ks, old, Some(bytes), &successor)
+                .await
+                .unwrap(),
+            vti_common::store::MoveOutcome::Moved
+        );
+        let moved = get_acl_entry(&ks, new).await.unwrap().unwrap();
+        assert_eq!(moved.admin, successor.admin);
     }
 
     /// #2602: entries written before the index existed (raw rows, as an older

@@ -281,6 +281,8 @@ impl vti_trust_task_server::ResponseSigner for AnswerSigner {
         // has no shape to sign; it goes unsigned, as it has no one to be attributed to.
         let mut typed: TrustTask<serde_json::Value> = serde_json::from_value(doc.clone())
             .map_err(|e| AppError::Internal(format!("not a Trust Task document: {e}")))?;
+        // The answer is this host's whatever the request named.
+        typed.issuer = Some(self.key.holder_did().to_string());
         vta_sdk::trust_task_sign::sign_in_place_with(&mut typed, &self.key)
             .await
             .map_err(|e| AppError::Internal(format!("sign the answer: {e}")))?;
@@ -916,7 +918,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let signer = vti_common::auth::verify_trust_task_proof_value(
+        let signer = vti_common::auth::verify_trust_task_issuer(
             &answer,
             &vti_common::auth::TrustTaskVmResolver::from_optional(Some(resolver)),
         )

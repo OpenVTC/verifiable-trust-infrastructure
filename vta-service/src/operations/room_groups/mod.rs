@@ -94,6 +94,16 @@ const GROUP: &str = "room-group";
 /// A pending KeyPackage, per member: `room-kp/<roomId>/<persona>`.
 const KEY_PACKAGE: &str = "room-kp";
 
+/// That the room is sealed: `room-sealed/<roomId>` for everybody, written by
+/// [`create_group`]. A room's tier never changes, so what is known of it outlives the keys.
+/// Holds nothing else.
+const SEALED: &str = "room-sealed";
+
+/// The same for one member alone: `room-sealed-for/<roomId>/<persona>`, written by
+/// [`forget`], by [`join`] where it discards an expired KeyPackage, and for a registration
+/// without the room's key ([`remember_sealed_for`]).
+const SEALED_FOR: &str = "room-sealed-for";
+
 /// The one pending epoch advance, per member: `room-advance/<roomId>/<persona>`.
 ///
 /// **One key, so one slot.** `rooms/owner/group/{add,remove}/0.1` item 3: a key holder
@@ -366,6 +376,17 @@ pub(crate) mod legacy_for_test {
         record: &RoomGroupRecord,
     ) {
         groups.insert(legacy::group(room_id), record).await.unwrap();
+    }
+
+    pub(crate) async fn store_key_package(
+        groups: &KeyspaceHandle,
+        room_id: &str,
+        pending: &PendingKeyPackage,
+    ) {
+        groups
+            .insert(legacy::key_package(room_id), pending)
+            .await
+            .unwrap();
     }
 
     pub(crate) async fn store_pending_add(

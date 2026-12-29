@@ -470,6 +470,23 @@ pub const TASK_CONTEXTS_SECRETS_1_0: &str = "https://trusttasks.org/spec/vta/con
 /// Payload and response: `vti_specs::vta::contexts::secrets::v2_0`.
 pub const TASK_CONTEXTS_SECRETS_2_0: &str = "https://trusttasks.org/spec/vta/contexts/secrets/2.0";
 
+/// `spec/vta/contexts/secrets/changed/0.2` — sent by the VTA, never served: a
+/// one-way notice to a holder of record that a change to the keys it holds
+/// needs it to act (VTI-KEY-228, VTI-KEY-229). It names keys and carries none.
+/// Payload: `vti_specs::vta::contexts::secrets::changed::v0_2`.
+pub const TASK_CONTEXTS_SECRETS_CHANGED_0_2: &str =
+    "https://trusttasks.org/spec/vta/contexts/secrets/changed/0.2";
+
+/// `spec/vta/contexts/secrets/adopted/0.2` — the holder's answer to
+/// [`TASK_CONTEXTS_SECRETS_CHANGED_0_2`]: it loaded, switched to, retired or
+/// destroyed the keys, with a proof of possession of each new one.
+///
+/// Accepted from a holder of record of the DID alone, whatever else its entry
+/// allows. Payload and response:
+/// `vti_specs::vta::contexts::secrets::adopted::v0_2`.
+pub const TASK_CONTEXTS_SECRETS_ADOPTED_0_2: &str =
+    "https://trusttasks.org/spec/vta/contexts/secrets/adopted/0.2";
+
 /// `spec/vta/contexts/update/1.0` — update name/did/description.
 /// Payload: [`crate::protocols::context_management::update::UpdateContextBody`].
 /// Auth: Super Admin only.
@@ -769,6 +786,40 @@ pub const TASK_VTA_DIDS_KEYS_ADD_1_4: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::add::v1_4::Payload,
     "https://trusttasks.org/spec/vta/dids/keys/add/1.4"
+);
+
+/// `spec/vta/dids/keys/rotate/1.6` — as 1.3 over `vta/dids/_shared/0.7`. Where
+/// a service holds the role's keys, the new ones go to it first and the answer
+/// is `waitingForHolder` with the change to follow (VTI-KEY-228, VTI-KEY-229);
+/// every earlier version is refused `heldElsewhere` there.
+pub const TASK_VTA_DIDS_KEYS_ROTATE_1_6: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::rotate::v1_6::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/rotate/1.6"
+);
+
+/// `spec/vta/dids/changes/list/0.1` — the changes to keys that services hold,
+/// and what each waits for, in the contexts the caller administers.
+pub const TASK_VTA_DIDS_CHANGES_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::changes::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/changes/list/0.1"
+);
+
+/// `spec/vta/dids/changes/advance/0.1` — an administrator's word, in place of a
+/// service's answer, that it has done what a change waits for.
+pub const TASK_VTA_DIDS_CHANGES_ADVANCE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::changes::advance::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/changes/advance/0.1"
+);
+
+/// `spec/vta/dids/changes/abort/0.1` — end a change before anything of it is
+/// published.
+pub const TASK_VTA_DIDS_CHANGES_ABORT_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::changes::abort::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/changes/abort/0.1"
 );
 
 /// `spec/vta/dids/keys/rotate/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
@@ -5895,6 +5946,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_CONTEXTS_UPDATE_DID_1_2,
     TASK_CONTEXTS_SECRETS_1_0,
     TASK_CONTEXTS_SECRETS_2_0,
+    TASK_CONTEXTS_SECRETS_ADOPTED_0_2,
     TASK_CONTEXTS_PREVIEW_DELETE_2_0,
     TASK_CONTEXTS_DELETE_1_2,
     // Method-neutral DIDs (spec/vta/dids/*)
@@ -5924,6 +5976,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_UPDATE_1_3,
     TASK_VTA_DIDS_KEYS_ADD_1_4,
     TASK_VTA_DIDS_KEYS_ROTATE_1_3,
+    TASK_VTA_DIDS_KEYS_ROTATE_1_6,
+    TASK_VTA_DIDS_CHANGES_LIST_0_1,
+    TASK_VTA_DIDS_CHANGES_ADVANCE_0_1,
+    TASK_VTA_DIDS_CHANGES_ABORT_0_1,
     TASK_VTA_DIDS_KEYS_RETIRE_1_3,
     TASK_VTA_DIDS_KEYS_REVOKE_1_3,
     TASK_VTA_DIDS_UPGRADE_1_3,

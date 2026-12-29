@@ -600,21 +600,15 @@ pub(crate) fn minted_vm_ids(
     // compared on the members that name the key (`kty`, `crv`, `x`, `y`), so a
     // template adding `alg` or `kid` to its JWK still matches.
     let id_carrying = |public_key: &str| -> Option<String> {
-        let jwk = public_jwk(public_key).ok();
         methods
             .iter()
-            .find(|vm| {
-                vm.get("publicKeyMultibase")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(public_key)
-                    || jwk.as_ref().is_some_and(|jwk| {
-                        vm.get("publicKeyJwk")
-                            .is_some_and(|published| same_jwk_key(published, jwk))
-                    })
-            })
+            .find(|vm| super::method_ids::carries(vm, public_key))
             .and_then(|vm| vm.get("id"))
             .and_then(serde_json::Value::as_str)
-            .map(|id| id.replace("{DID}", did))
+            .map(|id| match id.strip_prefix('#') {
+                Some(fragment) => format!("{did}#{fragment}"),
+                None => id.replace("{DID}", did),
+            })
     };
 
     let highest = highest_key_fragment(document);
@@ -665,7 +659,7 @@ pub(crate) fn public_jwk(public_multibase: &str) -> Result<serde_json::Value, Ap
 
 /// Whether two JWKs name the same public key: equal `kty`, `crv`, `x` and `y`
 /// (absent on both counts as equal), whatever else either carries.
-fn same_jwk_key(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+pub(super) fn same_jwk_key(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     ["kty", "crv", "x", "y"]
         .iter()
         .all(|m| a.get(m) == b.get(m))

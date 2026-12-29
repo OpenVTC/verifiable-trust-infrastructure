@@ -858,6 +858,8 @@ mod tests {
 
         fn deps(&self) -> WebvhDeps<'_> {
             WebvhDeps {
+                approvers: Some(&self.ts.approvers),
+                acl_ks: Some(&self.ts.acl_ks),
                 keys_ks: &self.ts.keys_ks,
                 imported_ks: &self.ts.imported_ks,
                 contexts_ks: &self.ts.contexts_ks,
@@ -889,6 +891,7 @@ mod tests {
         ) -> WebvhDidRecord {
             let config = test_app_config(self.ts.data_dir.clone());
             let deps = CreateDidWebvhDeps {
+                approvers: None,
                 keys_ks: &self.ts.keys_ks,
                 imported_ks: &self.ts.imported_ks,
                 contexts_ks: &self.ts.contexts_ks,

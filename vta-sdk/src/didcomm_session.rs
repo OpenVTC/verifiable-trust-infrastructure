@@ -440,9 +440,9 @@ impl DIDCommSession {
         // A private hub for this one identity — the shape this constructor has
         // always had, now expressed in terms of the shared machinery. Its
         // `shutdown()` tears the whole hub down, because nothing else uses it.
-        crate::connect_teardown::settle(client_did).await;
+        crate::connect_teardown::settle(client_did, Some(mediator_did)).await;
         let hub = SessionHub::new().await?;
-        let hub_teardown = hub.arm_shutdown(client_did);
+        let hub_teardown = hub.arm_shutdown(client_did, mediator_did);
         // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
         // and one held across an await makes this whole future non-`Send` —
         // which breaks every caller that `tokio::spawn`s a connect.

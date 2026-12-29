@@ -18,6 +18,9 @@
 //! A facilitator's acts (`create`, `update`, `decide`, `select`, `hide`) are `cnm boards`, signed
 //! with an operator key — never a member's portal or wallet key (VTI-BRD-051).
 
+// What another party wrote reaches the terminal through `tell!` and `tell_err!` alone.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use std::time::Duration;
 
 use rand::RngExt as _;
@@ -25,9 +28,11 @@ use serde_json::{Value, json};
 use vta_sdk::client::VtaClient;
 use vtc_client::VtcClient;
 use vtc_client::boards::{self as wire, task};
+use vtc_client::election_disclosure::{plain, plain_json};
 
 use crate::commands::elections::{self, VoteTarget};
 use crate::render::{BOLD, DIM, GREEN, RESET, YELLOW, is_json_output, print_json};
+use crate::{tell, tell_err};
 
 type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -122,10 +127,11 @@ async fn send(
     VtcClient::anonymous(t.vtc_url, t.vtc_did)
         .send_signed_document(signed)
         .await
-        .map_err(|e| format!("{}: {e}", t.vtc_did).into())
+        .map_err(|e| elections::community_refusal(t.vtc_did, &e.to_string()))
 }
 
 fn sign_refusal(text: String) -> Box<dyn std::error::Error> {
+    let text = plain(&text);
     if text.contains("SignTrustTask") || text.contains("permission") {
         return format!(
             "{text}\n\nYour VTA did not let this client sign as you: it needs the SignTrustTask \
@@ -217,6 +223,7 @@ fn election_line(e: &Value) -> String {
 }
 
 fn print_idea(i: &Value) {
+    let i = &plain_json(i);
     let id = i["ideaId"].as_str().unwrap_or("");
     let title = i["title"].as_str().unwrap_or("");
     let mut meta = vec![author(&i["proposer"])];
@@ -226,21 +233,21 @@ fn print_idea(i: &Value) {
         }
     }
     meta.push(format!("{} notes", i["noteCount"].as_u64().unwrap_or(0)));
-    println!("  {BOLD}{title}{RESET}  {DIM}{id}{RESET}");
-    println!("    {DIM}{}{RESET}", meta.join(" · "));
+    tell!("  {BOLD}{title}{RESET}  {DIM}{id}{RESET}");
+    tell!("    {DIM}{}{RESET}", meta.join(" · "));
     if let Some(e) = i.get("election").filter(|e| !e.is_null()) {
-        println!(
+        tell!(
             "    election {} — {}",
             e["electionId"].as_str().unwrap_or(""),
             election_line(e)
         );
     } else if i.get("opening").is_some_and(|o| !o.is_null()) {
-        println!("    {YELLOW}its election is opening{RESET}");
+        tell!("    {YELLOW}its election is opening{RESET}");
     }
     if let Some(d) = i.get("decision").filter(|d| !d.is_null())
         && let Some(r) = d["reason"].as_str()
     {
-        println!("    {DIM}{r}{RESET}");
+        tell!("    {DIM}{r}{RESET}");
     }
 }
 
@@ -258,22 +265,26 @@ pub async fn cmd_list(client: &VtaClient, t: BoardTarget<'_>, status: Option<&st
         return Ok(print_json(&json!({ "boards": boards }))?);
     }
     if boards.is_empty() {
-        println!("{DIM}there are no boards you can see{RESET}");
+        tell!("{DIM}there are no boards you can see{RESET}");
     }
-    for b in &boards {
-        println!(
+    print_boards(&boards);
+    Ok(())
+}
+
+fn print_boards(boards: &[Value]) {
+    for b in boards.iter().map(plain_json) {
+        tell!(
             "{BOLD}{}{RESET}  {DIM}{}{RESET}",
             b["title"].as_str().unwrap_or(""),
             b["boardId"].as_str().unwrap_or("")
         );
-        println!(
+        tell!(
             "  {} · proposals until {} · votes close {}",
             b["status"].as_str().unwrap_or(""),
             b["proposals"]["closesAt"].as_str().unwrap_or(""),
             b["voting"]["closesAt"].as_str().unwrap_or("")
         );
     }
-    Ok(())
 }
 
 /// `pnm boards show <board>`: the board and its ideas, lane by lane.
@@ -293,11 +304,17 @@ pub async fn cmd_show(
     if is_json_output() {
         return Ok(print_json(&json!({ "board": board, "ideas": ideas }))?);
     }
-    println!("{BOLD}{}{RESET}", board["title"].as_str().unwrap_or(""));
+    print_board(board, &ideas);
+    Ok(())
+}
+
+fn print_board(board: &Value, ideas: &[Value]) {
+    let board = &plain_json(board);
+    tell!("{BOLD}{}{RESET}", board["title"].as_str().unwrap_or(""));
     if let Some(d) = board["description"].as_str() {
-        println!("{DIM}{d}{RESET}");
+        tell!("  {DIM}{d}{RESET}");
     }
-    println!(
+    tell!(
         "{} · proposals {} → {} · voting {} → {}",
         board["status"].as_str().unwrap_or(""),
         board["proposals"]["opensAt"].as_str().unwrap_or(""),
@@ -306,7 +323,7 @@ pub async fn cmd_show(
         board["voting"]["closesAt"].as_str().unwrap_or("")
     );
     if let Some(r) = board["selectionRule"].as_str() {
-        println!("{DIM}how ideas are chosen: {r}{RESET}");
+        tell!("{DIM}how ideas are chosen: {r}{RESET}");
     }
     for state in [
         "proposed",
@@ -321,12 +338,11 @@ pub async fn cmd_show(
         if lane_ideas.is_empty() {
             continue;
         }
-        println!("\n{BOLD}{}{RESET} ({})", lane(state), lane_ideas.len());
+        tell!("\n{BOLD}{}{RESET} ({})", lane(state), lane_ideas.len());
         for i in lane_ideas {
             print_idea(i);
         }
     }
-    Ok(())
 }
 
 /// What a proposal or a change to one says.
@@ -357,7 +373,7 @@ impl Proposal<'_> {
 /// What the member is told before they first write on a board (VTI-BRD-070).
 fn disclose() {
     if !is_json_output() {
-        eprintln!(
+        tell_err!(
             "{DIM}What you write is shown under your name to everyone who can see this board, and \
              its facilitators can decline, merge or hide it. Voting on an idea is a separate \
              election: the board never learns whether you voted.{RESET}"
@@ -369,12 +385,12 @@ fn print_one(label: &str, answer: &Value, key: &str) -> CliResult {
     if is_json_output() {
         return Ok(print_json(answer)?);
     }
-    let v = &answer[key];
+    let v = &plain_json(&answer[key]);
     let id = v["ideaId"]
         .as_str()
         .or_else(|| v["noteId"].as_str())
         .unwrap_or("");
-    println!("{GREEN}{label}{RESET} {BOLD}{id}{RESET}");
+    tell!("{GREEN}{label}{RESET} {BOLD}{id}{RESET}");
     if key == "idea" {
         print_idea(v);
     }
@@ -441,9 +457,14 @@ pub async fn cmd_notes(
         return Ok(print_json(&json!({ "notes": notes }))?);
     }
     if notes.is_empty() {
-        println!("{DIM}no notes{RESET}");
+        tell!("{DIM}no notes{RESET}");
     }
-    for n in &notes {
+    print_notes(&notes);
+    Ok(())
+}
+
+fn print_notes(notes: &[Value]) {
+    for n in notes.iter().map(plain_json) {
         let text = match (n["state"].as_str(), n["text"].as_str()) {
             (Some("visible"), Some(t)) => t.to_string(),
             (Some("hidden"), _) => format!(
@@ -452,15 +473,14 @@ pub async fn cmd_notes(
             ),
             _ => format!("{DIM}withdrawn{RESET}"),
         };
-        println!("  {text}");
-        println!(
+        tell!("  {text}");
+        tell!(
             "    {DIM}{} · {} · {}{RESET}",
             author(&n["author"]),
             n["createdAt"].as_str().unwrap_or(""),
             n["noteId"].as_str().unwrap_or("")
         );
     }
-    Ok(())
 }
 
 /// `pnm boards note <board> <text> [--idea <idea>]`: add a note.
@@ -549,7 +569,7 @@ pub async fn cmd_take_tickets(client: &VtaClient, t: BoardTarget<'_>, board_id: 
                     outcome["error"].as_str().unwrap_or("")
                 ),
             };
-            println!("  {title} — {word}");
+            tell!("  {} — {word}", plain(title));
         }
         outcomes.push(outcome);
     }
@@ -557,9 +577,9 @@ pub async fn cmd_take_tickets(client: &VtaClient, t: BoardTarget<'_>, board_id: 
         return Ok(print_json(&json!({ "tickets": outcomes }))?);
     }
     if elections.is_empty() {
-        println!("{DIM}no idea on this board is open for votes yet{RESET}");
+        tell!("{DIM}no idea on this board is open for votes yet{RESET}");
     } else {
-        println!(
+        tell!(
             "{DIM}vote later, one idea at a time, with `pnm elections vote <electionId> …`: a vote \
              sent straight after its ticket could be paired with it by when each arrived{RESET}"
         );
@@ -583,6 +603,44 @@ mod tests {
         let mut changed = signed.clone();
         changed["payload"]["a"] = json!(2);
         assert!(!same_but_proof(&built, &changed));
+    }
+
+    #[test]
+    fn no_string_of_a_board_reaches_the_terminal_as_more_than_text() {
+        let idea = |rest: Value| {
+            let mut i = json!({ "ideaId": "i", "title": "Bikes", "state": "open", "noteCount": 1,
+                "proposer": { "name": "Ann" }, "format": "talk", "topic": "Identity",
+                "decision": { "reason": "too late" } });
+            for (k, v) in rest.as_object().unwrap() {
+                i[k] = v.clone();
+            }
+            i
+        };
+        let when = json!({ "opensAt": "2026", "closesAt": "2027" });
+        let answer = json!({
+            "board": { "boardId": "b", "title": "Ideas", "description": "Ours", "status": "open",
+                "proposals": when, "voting": when, "selectionRule": "the most votes" },
+            "ideas": [
+                idea(json!({ "election": { "electionId": "e", "state": "voting", "ballotsOnBoard": 2 } })),
+                idea(json!({ "election": { "electionId": "e", "state": "voting" } })),
+            ],
+            "notes": [
+                { "noteId": "n", "state": "visible", "text": "Yes", "createdAt": "2026",
+                  "author": { "name": "Bo" } },
+                { "noteId": "n", "state": "hidden", "hiddenReason": "rude", "createdAt": "2026",
+                  "author": { "name": "Bo" } },
+            ],
+        });
+        crate::test_support::shows_only_text(&answer, |a| {
+            let list = |k: &str| a[k].as_array().unwrap().clone();
+            print_boards(&[a["board"].clone()]);
+            print_board(&a["board"], &list("ideas"));
+            list("ideas").iter().for_each(print_idea);
+            print_notes(&list("notes"));
+        });
+        crate::test_support::is_only_text(
+            &sign_refusal(crate::test_support::SAID.into()).to_string(),
+        );
     }
 
     #[test]

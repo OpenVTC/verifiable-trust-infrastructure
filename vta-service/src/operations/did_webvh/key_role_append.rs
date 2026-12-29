@@ -156,6 +156,9 @@ pub struct AppendDeps<'a> {
     pub acl_ks: &'a KeyspaceHandle,
     pub webvh_ks: &'a KeyspaceHandle,
     pub plans_ks: &'a KeyspaceHandle,
+    /// The entries that sign as an identity, which a `pq` posture is refused
+    /// for (`vault::pq_principal`).
+    pub vault_ks: &'a KeyspaceHandle,
     /// The `provisioned:` markers and the audit trail: what the held-key
     /// guard reads (`holder_guard`, VTI-KEY-227).
     pub collection_ks: &'a KeyspaceHandle,
@@ -202,6 +205,7 @@ impl<'a> AppendDeps<'a> {
             acl_ks: &s.acl_ks,
             webvh_ks: &s.webvh_ks,
             plans_ks: &s.dids_plans_ks,
+            vault_ks: &s.vault_ks,
             collection_ks: &s.collection_ks,
             audit_ks: &s.audit_ks,
             audit: &s.audit_sink,
@@ -506,7 +510,8 @@ pub enum AppendError {
     /// landed. The plan stays claimed: the same request resumes it after the
     /// apply lease.
     PublishUnconfirmed(AppError),
-    /// A signed raise did not match its preview (VTI-KEY-180): nothing was
+    /// A key of the plan was put out of force since the preview, or a signed
+    /// raise did not match its preview (VTI-KEY-180): nothing was
     /// held or published, and the plan was set aside rather than released —
     /// the level-1 key's one admission is spent, so applying it again could
     /// only be refused. The message names the recovery.
@@ -688,6 +693,9 @@ async fn sign_entry(
 
     let state = state_from_jsonl_pub(&head.log)
         .map_err(|e| AppError::Internal(format!("read the log of {did}: {e}")))?;
+    // Before the update key signs anything: a head that names witnesses takes
+    // no entry this VTA can complete.
+    super::update::refuse_witnessed_log(&did, &state).map_err(AppError::from)?;
     let prior_time = state
         .log_entries()
         .last()
@@ -957,6 +965,38 @@ pub async fn refuse_in_flight_for(
     }
 }
 
+/// The first key `plan` would publish as `did`'s whose record exists and is
+/// not in force, or is another key's.
+async fn out_of_force(
+    deps: &AppendDeps<'_>,
+    plan: &Plan,
+    did: &str,
+) -> Result<Option<String>, AppError> {
+    for key in &plan.pending_keys {
+        let Ok(fragment) = key.fragment() else {
+            continue;
+        };
+        let id = format!("{did}#{fragment}");
+        let record: Option<crate::keys::KeyRecord> =
+            deps.keys_ks.get(crate::keys::store_key(&id)).await?;
+        if record.is_some_and(|r| {
+            r.status != crate::keys::KeyStatus::Active || r.public_key != key.public_key_multibase
+        }) {
+            return Ok(Some(id));
+        }
+        // One staged for a holder is published by its open change alone.
+        let staged = crate::operations::dids::role_keys::schedule(deps.keys_ks, &id)
+            .await?
+            .is_some_and(|row| row.is_unpublished());
+        if staged
+            && !crate::operations::dids::held_change::is_delivering(deps.webvh_ks, did, &id).await?
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
 /// Apply a claimed plan's entry: sign it (unless an interrupted apply already
 /// did), publish it, commit it, and spend the plan. See the module docs for
 /// the order and what each step leaves if the process dies after it.
@@ -1089,6 +1129,14 @@ pub async fn apply_for(
             if head.version_id != base {
                 plans.release(claimed).await?;
                 return Err(AppendError::VersionMovedPast);
+            }
+            // Under the update lock, last before the signature: a key whose
+            // record is out of force is never published.
+            if let Some(key) = out_of_force(deps, &plan, did).await? {
+                plans.set_aside(claimed, crate::clock::now_secs()).await?;
+                return Err(AppendError::PreviewMismatch(format!(
+                    "{key} is no longer one this VTA may publish; preview the change again"
+                )));
             }
             // A revocation for compromise: every check that can refuse it
             // past the plans in flight, before it signs; nothing is set aside
@@ -1256,6 +1304,7 @@ pub async fn apply_for(
                     deps.acl_ks,
                     did,
                     head.ttl,
+                    &head.document,
                 )
                 .await?;
                 crate::operations::dids::role_keys::snapshot_holders(
@@ -1590,20 +1639,23 @@ where
     claim_and_append_for(deps, auth, args, ChangePurpose::Routine, change, channel).await
 }
 
-/// [`claim_and_append`] for a change made for `purpose`
-/// ([`ChangePurpose::CompromiseRevocation`]: applied past every other plan in
-/// flight, which it sets aside).
-pub async fn claim_and_append_for<F>(
+/// What claiming the plan an apply request names came to.
+#[derive(Debug)]
+pub(crate) enum Claim {
+    /// The plan waits for its bound step-up; nothing was claimed.
+    AwaitingStepUp(Box<Plan>),
+    /// The plan is this request's alone, to apply, release or complete.
+    Claimed(Box<ClaimedPlan>),
+}
+
+/// Hold the plan `args` names for its step-up, or claim it, or resume an
+/// interrupted claim of this same request: the first half of
+/// [`claim_and_append`].
+pub(crate) async fn claim(
     deps: &AppendDeps<'_>,
     auth: &AuthClaims,
     args: ApplyArgs<'_>,
-    purpose: ChangePurpose,
-    change: F,
-    channel: &str,
-) -> Result<ApplyOutcome, ApplyError>
-where
-    F: FnOnce(&Plan) -> Result<EntryChange, AppError>,
-{
+) -> Result<Claim, ApplyError> {
     use vta_key_roles::plan::{ApplyRefusal, ApplyRequest, PlanState};
 
     use crate::operations::dids::plans::ClaimError;
@@ -1627,7 +1679,7 @@ where
         && plan.approval.is_none()
         && plan.check_apply(&apply_request, now).is_ok()
     {
-        return Ok(ApplyOutcome::AwaitingStepUp(Box::new(plan)));
+        return Ok(Claim::AwaitingStepUp(Box::new(plan)));
     }
 
     let claimed = match plans.claim(args.preview_id, &apply_request, now).await {
@@ -1671,9 +1723,30 @@ where
     if args.step_up && claimed.plan().approval.is_none() {
         let plan = claimed.plan().clone();
         plans.release(claimed).await?;
-        return Ok(ApplyOutcome::AwaitingStepUp(Box::new(plan)));
+        return Ok(Claim::AwaitingStepUp(Box::new(plan)));
     }
+    Ok(Claim::Claimed(Box::new(claimed)))
+}
 
+/// [`claim_and_append`] for a change made for `purpose`
+/// ([`ChangePurpose::CompromiseRevocation`]: applied past every other plan in
+/// flight, which it sets aside).
+pub async fn claim_and_append_for<F>(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    args: ApplyArgs<'_>,
+    purpose: ChangePurpose,
+    change: F,
+    channel: &str,
+) -> Result<ApplyOutcome, ApplyError>
+where
+    F: FnOnce(&Plan) -> Result<EntryChange, AppError>,
+{
+    let claimed = match claim(deps, auth, args).await? {
+        Claim::Claimed(claimed) => *claimed,
+        Claim::AwaitingStepUp(plan) => return Ok(ApplyOutcome::AwaitingStepUp(plan)),
+    };
+    let plans = PlanStore::new(deps.plans_ks);
     let plan = claimed.plan().clone();
     let change = match change(&plan) {
         Ok(c) => c,

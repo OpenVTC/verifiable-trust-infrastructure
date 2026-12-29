@@ -94,6 +94,14 @@ Under the hood this is the `backup/*` chunked upload over the same session:
 `finalize-import` carries the password, with `confirm: false` for the preview
 and `confirm: true` to apply.
 
+A restore replaces the whole ACL, so the VTC asks for a step-up bound to this
+upload. `cnm` prints the link where you confirm with your passkey (a console
+passkey, or a step-up passkey an administrator invited you to enrol), takes the
+answer code the page shows, and applies the backup it already uploaded. Confirm
+within five minutes. Where the community has other administrators who can
+restore, it then waits for their approval, and runs by itself once they have
+given it: `cnm` prints the action to follow.
+
 After a successful import, **restart the daemon** so it serves the restored
 identity.
 
@@ -122,16 +130,61 @@ voting has not closed. The tickets issued in that gap are not in the backup, so
 their holders would otherwise be issued a second ticket and could vote twice
 (VTI-VOT-022). Tickets already taken still vote. A member who took none before
 the backup cannot take one now: to hold the vote for everyone, cancel the
-election and create it again. Each closed election is audited
+election and create it again under another identifier. Each closed election is audited
 (`ElectionChanged`, change `issuanceClosedByRestore`) and logged. An election
 whose registration had not yet opened is left as it was.
 
+**An election created after the backup** is not in it, but its ballot box still holds it, with the
+votes cast in it. Create it again from the same manifest and identifier to take it back: the
+community asks the ballot box first, finds the election there, and records it with ticket issuance
+closed, because it cannot know who already took a ticket. The answer says so. You can then cancel
+it, which tells the ballot box too, and hold the vote again under another identifier. One whose
+tickets had not opened yet runs as it was created. Another manifest under that identifier is
+refused, and so is an election that has ended. While the ballot box cannot be reached, no election
+is created on it.
+
+**If the ballot box lost data too**, or was itself restored from a backup, it cannot say what it
+held. The community then creates the election as a new one and issues its tickets again, and a
+member who took one before could cast twice. So after such a loss, never reuse the identifier of an
+election created since the community's backup: create it under another one. Keep every manifest you
+create an election from outside the community, so that you can tell which these are.
+
+From the start of an import until one completes, the community issues no ticket and creates no
+election.
+
 ### Interrupted imports
 
-The import stamps a sentinel before it starts clearing and removes it only on
-success. If the process dies mid-import, the next boot **refuses to start** (the
-datastore is half-restored) and tells you to re-run the import with the same
-backup to finish it.
+The import stamps a sentinel before it starts clearing and removes it once the restored state is
+in place and its elections are marked. While one import runs, another is refused. An import that
+stops before its end leaves the community partly restored: tickets stay refused as above, and a
+service that is restarted **refuses to start**, naming the sentinel. The same steps complete it
+whether the service still runs or not. Fix what stopped the import first; the cause is in the
+service's log (a configuration file that cannot be written, a full disk). Then, on the community's
+host, as the user the service runs as:
+
+1. Stop the service.
+2. `vtc admin import-backup vtc-backup-<slug>-<timestamp>.vtcbak`, with the service's `--config`.
+   It asks for the backup password (or reads it from `--password-file <path>`, `-` for standard
+   input), shows what the backup holds, and asks before it replaces anything.
+3. Start the service.
+
+`vtc admin import-backup` makes the checks the service's own import makes, closes ticket issuance
+on the same elections, and writes the same audit entries, with `system:offline-backup-import` as
+the actor. It needs what the service needs to start: its configuration, its data directory and its
+secret store. It asks for no step-up, since whoever holds those already holds the community. Keep
+the backup file until it has completed.
+
+**The configuration file.** An import that changes `config.toml` first keeps a copy beside it,
+`config.toml.before-import`, readable by its owner only, and removes it when it has completed. So
+the service's user must be able to write to that folder, or the import stops before it changes
+anything; in a container, mount the folder and not the file alone, or the copy is lost with the
+container. If the import is stopped while it writes the file, the service and `vtc admin
+import-backup` refuse the damaged file and print the command that puts the copy back
+(`cp '…/config.toml.before-import' '…/config.toml'`). Run it, then import again.
+
+**Without the backup**, `vtc admin discard-interrupted-import` empties the community, irreversibly,
+and `vtc admin invite`, run before the service is started, prints the link a first administrator
+starts from.
 
 ## Signed documents: the chunked `backup/*` transfer
 

@@ -418,6 +418,14 @@ async fn add(
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
         return Err(not_found(did));
     };
+    // Another owner's change to make (VTI-KEY-226): at the preview and again
+    // at the apply.
+    super::holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri)
+        .await
+        .map_err(AppError::from)?;
+    if let Some(why) = super::key_roles_held::busy(deps, &log_did, request.role).await? {
+        return Err(in_progress(why));
+    }
     // CONVENTIONS §3.1: never guessed, never repaired.
     let identity =
         vta_key_roles::check_key_role_identity(&head.document).map_err(KeyRoleRefusal::from)?;

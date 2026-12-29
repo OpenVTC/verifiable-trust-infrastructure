@@ -715,6 +715,15 @@ pub(crate) enum ElectionCommands {
         /// Send the cast at once rather than after a random pause of up to 20 seconds.
         #[arg(long)]
         no_delay: bool,
+        /// Go on without asking you to confirm your answers at the terminal. Needs
+        /// `--manifest-digest`, which says the election they are for.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Vote only if the election still has this manifest digest, the one `elections show`
+        /// printed. Required where you are not asked: with `--yes` or `--json`, or without a
+        /// terminal.
+        #[arg(long, value_name = "DIGEST")]
+        manifest_digest: Option<String>,
         #[command(flatten)]
         target: ElectionTarget,
     },
@@ -4130,9 +4139,8 @@ pub(crate) enum WebvhCommands {
     ///
     /// **Non-interactive:** supply `--document <file>` (and
     /// optionally per-field flags) or `--options-file <file>` for
-    /// scripted updates. Witness changes need `--options-file`
-    /// because the multibase-id wire shape is awkward to express
-    /// on the command line.
+    /// scripted updates. Witnesses aren't supported yet: an options
+    /// file naming some is refused.
     ///
     /// The DID's top-level `id` is treated as a permanent
     /// commitment from the first LogEntry — changing it in the
@@ -4547,6 +4555,109 @@ pub(crate) enum DidMgmtCommands {
         #[command(subcommand)]
         command: DidMgmtAgentNameCommands,
     },
+    /// Rotate a role's key, and follow a rotation that waits for a service.
+    ///
+    /// A service that uses an identity (a trust registry, did-hosting, a
+    /// mediator) holds copies of its keys. The VTA gives it the new key first,
+    /// publishes the key once the service proves it has it, and removes the old
+    /// one once the service uses the new one: nothing needs a restart. `list`
+    /// shows what each change waits for.
+    KeyChanges {
+        #[command(subcommand)]
+        command: DidMgmtKeyChangeCommands,
+    },
+}
+
+/// `pnm did-mgmt key-changes {…}`.
+#[derive(Subcommand)]
+pub(crate) enum DidMgmtKeyChangeCommands {
+    /// Replace the key of one role of a key-role identity
+    /// (`vta/dids/keys/rotate/1.6`). The preview is shown first; nothing
+    /// changes until you confirm and approve.
+    Rotate {
+        /// The DID (a level-2 key-role identity).
+        #[arg(long)]
+        did: String,
+        /// The role whose key is replaced.
+        #[arg(value_parser = ["attestation", "operational", "messaging"])]
+        role: String,
+        /// The algorithm of every new key (e.g. ed25519, mldsa65, x25519,
+        /// mlkem1024). All keys of the role are replaced, and each keeps its
+        /// algorithm when this is left out. Leave it out where the role has
+        /// keys of several algorithms: naming one turns them all into it.
+        #[arg(long)]
+        key_type: Option<String>,
+        /// Keep the old key published until you retire it, rather than have
+        /// the VTA retire it when the overlap ends.
+        #[arg(long)]
+        keep_old_key: bool,
+        /// Reason recorded in the audit trail.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Skip the "Rotate?" confirmation prompt (the preview is still
+        /// shown).
+        #[arg(long = "yes", short = 'y')]
+        yes: bool,
+        /// Answer the step-up the VTA asks of this client without asking
+        /// "Approve this change?". An identity with a passkey still approves
+        /// with the passkey.
+        #[arg(long)]
+        approve: bool,
+    },
+    /// List the key changes in progress and what each waits for.
+    List {
+        /// FILTER: only this DID.
+        #[arg(long)]
+        did: Option<String>,
+        /// FILTER: only this context.
+        #[arg(long)]
+        context: Option<String>,
+        /// Also those that have ended.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Say, for a service that cannot answer, that it did what a change waits
+    /// for (`vta/dids/changes/advance/0.1`).
+    ///
+    /// The VTA has no proof of it: if it is not so, the service stops working
+    /// when the change goes on. It never makes the change faster, always needs
+    /// your approval, and is recorded as yours. A service that can answer
+    /// should be left to.
+    Advance {
+        /// The DID whose key changes.
+        #[arg(long)]
+        did: String,
+        /// The change, from `list`.
+        change_id: String,
+        /// The service's credential, from `list`.
+        #[arg(long)]
+        holder: String,
+        /// What it did: `loaded` the new key, `switched` to it, or `retired`
+        /// (destroyed) the old one.
+        #[arg(value_parser = ["loaded", "switched", "retired"])]
+        gate: String,
+        /// How you know. Recorded in the audit trail.
+        #[arg(long)]
+        reason: String,
+        /// Answer the step-up without asking "Approve this change?".
+        #[arg(long)]
+        approve: bool,
+    },
+    /// End a change before anything of it is published. The identity keeps its
+    /// keys and the new ones are destroyed.
+    Abort {
+        /// The DID whose key changes.
+        #[arg(long)]
+        did: String,
+        /// The change, from `list`.
+        change_id: String,
+        /// Reason recorded in the audit trail.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Go ahead without asking (needed when there is no terminal).
+        #[arg(long = "yes", short = 'y')]
+        yes: bool,
+    },
 }
 
 /// `pnm did-mgmt agent-names {…}` — bind and inspect agent names.
@@ -4738,9 +4849,8 @@ pub(crate) enum DidMgmtDidCommands {
     ///
     /// **Non-interactive:** supply `--document <file>` (and
     /// optionally per-field flags) or `--options-file <file>` for
-    /// scripted updates. Witness changes need `--options-file`
-    /// because the multibase-id wire shape is awkward to express
-    /// on the command line.
+    /// scripted updates. Witnesses aren't supported yet: an options
+    /// file naming some is refused.
     Edit {
         /// The DID to edit.
         #[arg(long)]
@@ -5124,6 +5234,9 @@ impl From<DidMgmtCommands> for WebvhCommands {
             // `WebvhCommands` equivalent to bridge into.
             DidMgmtCommands::AgentNames { .. } => {
                 unreachable!("agent-names is dispatched before the legacy bridge")
+            }
+            DidMgmtCommands::KeyChanges { .. } => {
+                unreachable!("key-changes is dispatched before the legacy bridge")
             }
             DidMgmtCommands::Dids { command } => match command {
                 DidMgmtDidCommands::Create {

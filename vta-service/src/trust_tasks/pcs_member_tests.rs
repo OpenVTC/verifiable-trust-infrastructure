@@ -209,7 +209,7 @@ async fn vti_evt_212_a_member_enrols_and_attests_through_the_vta() {
         "https://trusttasks.org/spec/vtc/events/classes/enrol/0.1"
     );
     assert_eq!(request["issuer"], member.as_str());
-    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_issuer(
         &request,
         &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
     )
@@ -288,7 +288,7 @@ async fn vti_evt_212_a_member_enrols_and_attests_through_the_vta() {
     );
     let issuer_did = d["issuer"].as_str().unwrap();
     assert!(issuer_did.starts_with("did:key:") && issuer_did != member && issuer_did != alias);
-    let proven = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+    let proven = vta_sdk::trust_task_proof::verify_trust_task_issuer(
         d,
         &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
     )
@@ -677,7 +677,7 @@ async fn vti_evt_253_an_anonymous_board_post_is_attested_and_verifies() {
             signer.starts_with("did:key:") && signer != member,
             "{operation}"
         );
-        let proven = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+        let proven = vta_sdk::trust_task_proof::verify_trust_task_issuer(
             d,
             &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
         )
@@ -915,7 +915,7 @@ async fn vti_evt_295_an_anonymous_feedback_answer_is_made_through_the_vta() {
     assert_eq!(d["payload"]["formId"], FORM);
     let signer = d["issuer"].as_str().unwrap();
     assert!(signer.starts_with("did:key:") && signer != member);
-    vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+    vta_sdk::trust_task_proof::verify_trust_task_issuer(
         d,
         &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
     )
@@ -1090,7 +1090,7 @@ async fn vti_evt_309_an_anonymous_seat_is_attested_and_verifies() {
             signer.starts_with("did:key:") && signer != member,
             "{operation}"
         );
-        vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+        vta_sdk::trust_task_proof::verify_trust_task_issuer(
             d,
             &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
         )

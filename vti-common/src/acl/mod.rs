@@ -1797,6 +1797,12 @@ fn acl_key(did: &str) -> String {
     format!("acl:{did}")
 }
 
+/// The row that says when the entry under `did` last moved to that DID. The
+/// services write it with the move; it goes when the entry does.
+fn moved_at_key(did: &str) -> String {
+    format!("moved-at:{did}")
+}
+
 mod creator_record;
 mod departure;
 mod revocation;
@@ -1820,9 +1826,10 @@ pub use revocation::{
     revoke_acl_entry_if_unchanged, subject_revoked, undo_revocation,
 };
 pub use secrets_holder::{
-    CAPABILITY_REMOVAL_PREFIX, CapabilityRemoval, HOLDER_GENERATION_PREFIX, SECRETS_HOLDER_PREFIX,
-    SecretsHolder, clear_capability_removal, is_secrets_holder, list_capability_removals,
-    list_secrets_holders, mark_secrets_holder, remove_secrets_holders_of_entry, secrets_holders,
+    CAPABILITY_REMOVAL_PREFIX, CapabilityRemoval, ConfirmedKeys, HOLDER_GENERATION_PREFIX,
+    SECRETS_HOLDER_PREFIX, SecretsHolder, clear_capability_removal, confirm_secrets_holder,
+    is_secrets_holder, list_capability_removals, list_secrets_holders, mark_secrets_holder,
+    remove_secrets_holders_of_entry, secrets_holders,
 };
 
 /// Retrieve an ACL entry by DID.
@@ -1857,6 +1864,19 @@ pub async fn move_acl_entry_if_unchanged(
     expected: Vec<u8>,
     successor: &AclEntry,
 ) -> Result<crate::store::MoveOutcome, AppError> {
+    move_acl_entry_if_unchanged_with(acl, old_did, expected, successor, |_| Ok(())).await
+}
+
+/// [`move_acl_entry_if_unchanged`], with the conditions and writes `rows` adds
+/// to the same batch. It runs once for each attempt, and must not name the rows
+/// the move itself writes.
+pub async fn move_acl_entry_if_unchanged_with(
+    acl: &KeyspaceHandle,
+    old_did: &str,
+    expected: Vec<u8>,
+    successor: &AclEntry,
+    rows: impl Fn(&mut Batch) -> Result<(), AppError>,
+) -> Result<crate::store::MoveOutcome, AppError> {
     use crate::store::{BatchOutcome, MoveOutcome};
     validate_context_secrets_release_scope(successor)?;
     for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
@@ -1872,6 +1892,9 @@ pub async fn move_acl_entry_if_unchanged(
         batch.require_unchanged(acl_key(old_did), expected.clone());
         batch.require_absent(acl_key(&successor.did));
         revocation::require_record_as_read(&mut batch, &successor.did, read);
+        // Before the entry itself: a store that takes the writes one by one
+        // then has them whatever interrupts it.
+        rows(&mut batch)?;
         batch.remove(acl_key(old_did));
         batch.insert(acl_key(&successor.did), successor)?;
         let previous: AclEntry = serde_json::from_slice(&expected)?;
@@ -1892,7 +1915,8 @@ pub async fn move_acl_entry_if_unchanged(
                 });
             }
             BatchOutcome::Refused { check: 1 } => return Ok(MoveOutcome::TargetExists),
-            // The successor's record changed meanwhile: judge it again.
+            // The successor's record, or a row `rows` conditions the move on,
+            // changed meanwhile: judge it again.
             BatchOutcome::Refused { .. } => continue,
         }
     }
@@ -2138,6 +2162,7 @@ pub async fn delete_acl_entry_if_unchanged(
         batch.require_unchanged(acl_key(other), bytes);
     }
     batch.remove(key);
+    batch.remove(moved_at_key(did));
     let withdrawn =
         secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), None).await?;
     if !acl.apply_batch(batch).await?.is_applied() {
@@ -2661,6 +2686,7 @@ pub async fn delete_acl_entry(acl: &KeyspaceHandle, did: &str) -> Result<(), App
         let mut batch = Batch::new();
         let previous = read_as_condition(acl, &mut batch, did).await?;
         batch.remove(acl_key(did));
+        batch.remove(moved_at_key(did));
         let withdrawn =
             secrets_holder::withdraw_in_batch(acl, &mut batch, previous.as_ref(), None).await?;
         if !acl.apply_batch(batch).await?.is_applied() {

@@ -194,9 +194,17 @@ impl ConsentRequest {
 
         // Over the request as received, never a re-serialisation of `doc`
         // (VTI-45).
-        let signer = crate::trust_task_proof::verify_trust_task_proof_value(&self.raw, resolver)
+        let signer = crate::trust_task_proof::verify_trust_task_issuer(&self.raw, resolver)
             .await
-            .map_err(|_| TaskConsentError::ProofInvalid)?;
+            .map_err(|e| match e {
+                crate::trust_task_proof::DiProofError::NotIssuer { signer } => {
+                    TaskConsentError::SignerNotIssuer {
+                        signer,
+                        issuer: doc.issuer.clone().unwrap_or_default(),
+                    }
+                }
+                _ => TaskConsentError::ProofInvalid,
+            })?;
         // The purpose is part of the signed proof configuration, so once the
         // proof verifies it is the node's own declaration.
         let purpose = self
@@ -209,6 +217,7 @@ impl ConsentRequest {
         }
         let issuer = doc.issuer.clone().unwrap_or_default();
         if signer != issuer {
+            // The same DID, spelled with a different `src`.
             return Err(TaskConsentError::SignerNotIssuer { signer, issuer });
         }
         if issuer != expected_issuer {

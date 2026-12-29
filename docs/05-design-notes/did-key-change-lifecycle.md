@@ -298,8 +298,8 @@ answer to who that is, so the owner is modelled explicitly, per DID:
 | **A service owner** | A service that rotates its own keys with no VTA: a did-hosting daemon in self-managed mode, which generates its keys and signs its own log | The service | Treats the DID as foreign for key changes (refuses `notOwner`). Such a DID stays at level 1: key roles need a VTA to hold the `attestation` and the routine `update` key (VTI-KEY-072, VTI-KEY-113). |
 
 The owner is a field of the holder record (below), set when the DID is minted
-or provisioned, and changed only by an explicit, audited hand-over (`pnm
-did-mgmt dids owner set`), never inferred from who last published
+or provisioned, and changed only by an explicit, audited hand-over (`vta
+holders set-owner`, offline), never inferred from who last published
 (VTI-KEY-226).
 
 #### A VTA-provisioned service DID is owned by the VTA (2026-12-23)
@@ -360,21 +360,31 @@ keys, plays the holder.
 
 ### The holder record
 
-There is one record per held DID, in the owner's store (a `dids` keyspace
-prefix, for example `holder:<did>`):
+There is one record per held DID, in the owner's store. It is put together when
+it is read (`operations::dids::holder_record`), so it cannot disagree with the
+evidence each release already leaves:
 
 ```text
-holder:<did> → {
-  owner,          // this-vta | vta:<did> | service:<did>   (who drives rotation)
-  context,        // the context whose secrets the holder fetches
-  holder,         // the integration's credential DID (did:key)
-  kind,           // mediator | vtc | witness | voting | room-host | registry | other
-  selfMediated,   // true when the VTA's own transport runs through it
-  transport,      // how a notice reaches it: tsp | didcomm | none (poll only, or sealed bundle only)
+webvh ▸ holder:<log DID> → {
+  owner,          // this VTA | another VTA | a service   (who drives rotation)
+  taken: [ {      // credentials that took the keys outside context-secrets-release
+    credential,   // absent for an offline export, sealed to a one-time key
+    entry,        // its ACL entry's id, which survives a credential change
+    kind,         // the template's kind, where provisioning said it
+    through, firstAt, lastAt } ],
+  clearedAt,      // an operator said nobody holds what was released until then
+  importedAt,     // the log was imported, signed elsewhere: the owner is assumed
+}
+acl ▸ acl-secrets-holder:<entryId>\0<DID> → {   // context-secrets-release
+  entry, subject, did, firstReleasedAt,
   confirmed: { keys: [kid…], bundleDigest, at },   // last proven possession
-  source,         // provision-integration | contexts-reprovision | first secrets fetch
 }
 ```
+
+What the first draft also stored is derived instead: the context is the
+identity's, `selfMediated` is the VTA's configured mediator, and the transport
+to a holder is chosen when a notice is sent. Only a holder with an ACL row can
+prove anything, because its row goes with its entry (VTI-CTX-032).
 
 **When it is written:**
 
@@ -383,8 +393,160 @@ holder:<did> → {
 - on the first `vta/contexts/secrets` fetch by a credential, since fetching is
   evidence that the credential operates the DID.
 
-`selfMediated` is set when the DID equals the VTA's configured mediator DID. An
-operator can list and correct the record with `pnm did-mgmt dids holders`.
+A holder may replace its credential, so `credential` is read through `entry`:
+the record answers the credential the entry has now. The `provisioned:` and
+`secrets_exported:` markers are never deleted. `clearedAt` ends what they say
+for key changes, and a release after it is in `taken`. The guard and the record
+read them under every name of the log (its did:webvh DID and its did:scid).
+
+An operator lists and corrects the record offline, with the VTA stopped:
+
+- `vta holders list [<did>]`: owner, holders, what each last proved, and the
+  evidence that names nobody.
+- `vta holders clear <did> [--credential <did>] --reason <text>`: forget a
+  holder that is gone. Audited. The next key change no longer allows for it, so
+  a holder that is still running is cut off by that change.
+- `vta holders confirm <did> --change <id> --holder <did> --gate <gate>
+  --reason <text>`: an operator's word that a holder did what a key change waits
+  for. Recorded and audited as that, never as a proof. For a revocation
+  (`--gate revoked`) no online task takes that word; a revocation cannot be
+  ended instead, being published already.
+- `vta holders set-owner <did> --vta <did> | --service <did> | --this-vta
+  --reason <text>`: record a hand-over. While another party owns the DID this
+  VTA refuses to write its log (`vta/dids:notOwner`). Refused while a change is
+  being applied, for this VTA's own identity, and with this VTA's own DID as
+  the other party (use `--this-vta`). A restore from a backup made before the
+  hand-over forgets it: record it again before starting the VTA, or two parties
+  can write one log. That works for a did:webvh this VTA has no log of as well
+  (created and handed over after the backup): name it as the host lists it.
+  `--this-vta` for a DID whose log is not here warns: this VTA cannot sign for
+  it, and its slot counts as an orphan again.
+
+A DID deactivated here is not handed over: the deactivation may still be waiting
+to be published. The record stays when the DID's log is deleted here, so a
+hand-back can still be recorded.
+
+While another party owns a DID, its published log is that party's too. This VTA
+does not delete it from the host. `vta did-mgmt dids delete --local-only`, and
+`vta/contexts/delete` with `abandonHostCopies`, forget the local log and leave
+the host's. Its slot then looks like an orphan, and so it does after a restore:
+`vta/webvh/servers/reconcile` names it in
+`ext["org.openvtc.other-owner"]`, and `servers/retire-orphan` refuses it
+(`notOrphaned`). Where the host names no DID at a slot and the DID is not listed
+elsewhere on that domain, the slot counts as its. This VTA does not push the log
+it holds either (`vta/webvh/dids/register-with-server`, what an operator runs
+after a restore), publish a deactivation, or retire a key on schedule.
+A did:webs identity has no holder record yet.
+
+A DID this VTA holds is no orphan either, whatever server its record names: a
+restore of another identity's backup detaches every record from its server.
+`servers/reconcile` names such slots in `ext["org.openvtc.held-here"]`, and
+`servers/retire-orphan` refuses them (`notOrphaned`).
+
+### Notices and answers
+
+What the VTA asked each holder, and what each answered, is kept in one row per
+DID (`webvh ▸ held-changes:<log DID>`, `operations::dids::held_change`), so it
+is in a backup. An ended change is kept 31 days.
+
+- **Notice.** `vta/contexts/secrets/changed/0.2`, signed, to the holder's own
+  credential as its ACL entry has it now. It is refused for the mediator this
+  VTA connects through, and for a holder reached only through the DID that is
+  changing. The push engine repeats it for seven days, each time with fresh
+  challenges; a change still waiting then gets a new one. Only challenges'
+  nonces and the digests of sealed values are kept.
+- **Answer.** `vta/contexts/secrets/adopted/0.2`. It counts only from a holder
+  of record that is one of the change's, for the phase the change is in, with
+  a proof for every challenge of one of the last eight notices, and naming a
+  bundle this VTA released to that entry with the keys in the right states
+  (`webvh ▸ held-bundles:<log DID>\0<entryId>`, the last eight, written by
+  every release). It is audited (`did.held_change.answered`), refused or not:
+  as `pending` before it is recorded, as `success` after.
+- **What an answer proves.** `loaded` proves possession of every new key. That a
+  holder has `switched`, or has `retired` or destroyed the old keys, is its own
+  word: the VTA checks only that it was given a bundle that lets it. A holder
+  that lies, or was taken over, can say so while still using the old keys. What
+  protects against that is the removal of the key from the document, not the
+  answer.
+- **A holder that left** (its entry removed or expired, or its release
+  capability withdrawn) is told nothing more and not waited for. What an entry
+  holds is read again for each notice and answer. The change records when it
+  left and which answers are missing, and it is audited
+  (`did.held_change.holder_left`): it had the old keys. One cut down to
+  `context-messaging-release` counts as having left for the other keys. If
+  nobody is left who holds the keys a step is about, a planned change waits for
+  an administrator before it publishes or removes anything.
+- **An access entry that cannot be read** may be a holder's, so it never counts
+  as one that left. A planned change is refused, or waits. A revocation is opened
+  all the same: the holders the VTA knows are told, the entry is named in the
+  answer, the audit trail and `changes/list`, and the revocation stays open,
+  whatever is confirmed, until the entry is repaired or removed, or 90 days have
+  passed.
+- **A repeat** of the last answer is told what was recorded. An earlier answer
+  is `phaseOutOfOrder`, and one for a change that ended is `unknownChange`: the
+  holder fetches its keys and follows their states.
+- **A revocation** is not opened by the running service yet: `keys/revoke`
+  tells no holder so far. What follows is how one behaves once it is. It closes
+  with the holder's answer, with `vta holders confirm` offline, when the holder's
+  entry is removed, or after 90 days. It first ends every open change that adds a key it revoked, and
+  takes the key out of every other, even when it can tell nobody. No step
+  publishes a revoked key. It is closed only by a bundle at or after the
+  `bundleVersion` it raised that no longer has the key, whatever became of the
+  replacement. It does not hold up a hand-over to another owner, and ends after
+  90 days without every answer, saying so.
+- **A holder that has only `context-messaging-release`** is told of messaging
+  keys alone, and a phase that gives it nothing to do does not wait for it.
+
+Nothing here publishes or removes a key: the operation that runs the change
+does, and asks for the next phase once every holder has answered.
+
+### Rotating a key a service holds, as built
+
+`vta/dids/keys/rotate/1.6` runs the phases below for the `operational` and
+`messaging` roles (`operations::did_webvh::key_roles_held`). Attestation and
+update keys never leave the VTA, and an identity no service holds rotates in
+one entry, as before.
+
+- **Start.** Once approved, the new key is minted and staged, nothing is
+  published, and the answer is `waitingForHolder` with the change. An earlier
+  version of the task cannot say that, so it is refused (`heldElsewhere`). So is
+  any version when somebody the VTA cannot ask has the keys: give them
+  `context-secrets-release`, or clear a record that is wrong
+  (`vta holders clear`).
+- **A key made for a holder is nobody's until a change delivers it.** The
+  approved plan is claimed before the key is made, and is the claim on the DID.
+  A holder is given the key, and an entry is signed with it, only while an open
+  change adds it. The pass destroys a key that neither a plan nor an open change
+  has. So a VTA that stops before the change is recorded gives the key to
+  nobody: the request sent again goes on, or the plan lapses and the key goes.
+  The request sent again after the change ended is `previewStale`.
+- **Publish** once every holder has answered `loaded`. The holders, the
+  initiator's access and the approved key changes are read again first. A holder
+  that appeared meanwhile is asked too; if the approved changes no longer fit
+  the document, the change ends as `superseded` and its keys are destroyed.
+- **Switch** no earlier than the cache horizon of that entry, and **remove** the
+  old key at the end of the overlap, but only when every holder has answered
+  `switched`. Until then `keys/retire` is refused, and no acknowledgement
+  overrides that.
+- **While a change is open**, another change of the same role is
+  `rotationInProgress`. A revocation is never held up. A new key that is
+  revoked, or that the published document lists as revoked, is not published or
+  switched to: the change ends as `superseded`. An old key that is revoked is no
+  longer named as one to keep.
+- **Ending it** (`changes/abort`) is possible until an entry of it is signed, by
+  any administrator who could have started it. This is decided under the
+  identity's update lock, where entries are signed, so also where publishing was
+  decided on and the administrator who started it has gone.
+- **If every holder leaves**, the change stops before its next step until an
+  administrator says what became of them, or ends it.
+- **What moves it on** is the reconciler's pass, from what is stored alone, so a
+  restart at any point continues where it stopped.
+- **An administrator** follows changes with `vta/dids/changes/list`, says that a
+  holder did its part with `changes/advance` (always with a step-up bound to that
+  request, recorded as their word, never for the VTA's own mediator), and ends an
+  unpublished change with `changes/abort`. A party to the change can do neither.
+  A credential that was ever given the identity's private keys needs a passkey
+  for both.
 
 ### The phases
 
@@ -578,15 +740,14 @@ change:<changeId> → { did, kind, phase, entries: [versionId…], holders: {cre
 - **Resuming.** Each step can be resumed. Entries are keyed by `changeId`. After
   a restart the VTA re-reads the change and the host's log and continues, as the
   VTA's own raise already does (R2.1, *Remote-First*).
-- **Commands:**
-  - `pnm did-mgmt dids changes list [--did]`
-  - `pnm did-mgmt dids changes status <changeId>`: the phase, the next gate,
-    each holder's acknowledgement, and the earliest next step.
-  - `pnm did-mgmt dids changes advance <changeId>`: confirms a manual gate, for
-    example a holder that has no notice transport. Needs a step-up.
-  - `pnm did-mgmt dids changes abort <changeId>`: allowed before D. In phase A
-    it discards the staged keys (nothing was published); after B it retires
-    the successor, as `keys/retire` aborts a rotation today.
+- **Commands:** `pnm did-mgmt key-changes`
+  - `rotate --did <did> <role>`: preview, approve and start.
+  - `list [--did] [--context] [--all]`: what each change waits for, each
+    holder's answers and the earliest next step.
+  - `advance --did <did> <changeId> --holder <credential> <gate> --reason <why>`:
+    the operator's word for a holder that cannot answer.
+  - `abort --did <did> <changeId>`: only before anything is published; the new
+    keys are destroyed. After that the change can only be completed.
 - **Transport.** Send these over REST when the DID is the VTA's own mediator,
   for the same reason `docs/02-vta/mediator-connection.md` gives for rotating
   the VTA's own keys.
@@ -695,11 +856,12 @@ true:
 - it is the VTA's configured mediator DID (its transport DID).
 
 **What the guard does.** It runs at preview and again at apply, on every
-operation that is break-before-make today: `upgrade`, `posture/set` lowering,
+operation that is break-before-make today: `upgrade`, `posture/set` lowering
+and raising (which publishes keys the holder has never had, VTI-KEY-228),
 `webvh/dids/rotate-keys`, `keys/retire`, `keys/revoke`, and
 `webvh/dids/update` dropping a key.
 
-- **Held DID, planned change** (`upgrade`, lowering `posture/set`,
+- **Held DID, planned change** (`upgrade`, `posture/set` in either direction,
   `rotate-keys`, `keys/retire`, an `update` that drops a key): refused with
   `vta/dids:heldElsewhere`, naming the holder evidence and the safe sequence,
   unless the request carries the explicit override. Every use of the override
@@ -741,6 +903,11 @@ overlap.
   successor, then re-send with the override."
 - **`posture/set` lowering:** "retires the PQ keys the holder decrypts with";
   same re-delivery sequence.
+- **`posture/set` raising:** names the new keys the holder does not have, and
+  says to leave the posture until they can be delivered first, or, to go ahead,
+  to confirm that the holder's software uses them, stop it, apply, re-deliver
+  and start it again. Lowering the posture is the way back, and retires the new
+  keys for good.
 - **`webvh/dids/update`:** names the dropped key ids.
 - **`keys/revoke`, last key:** "this leaves the holder no key in <role>. Stop
   the VTA and revoke offline, then re-deliver its keys."

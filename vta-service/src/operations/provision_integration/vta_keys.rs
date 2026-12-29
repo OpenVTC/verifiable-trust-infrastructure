@@ -521,6 +521,7 @@ mod tests {
             webs_ks: &deps.webs_ks,
             did_templates_ks: None,
             acl_ks: None,
+            approvers: None,
             audit: &deps.audit,
             key_engine: &deps.key_engine,
             config: &config,

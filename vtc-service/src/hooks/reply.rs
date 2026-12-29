@@ -122,7 +122,7 @@ impl PendingReplies {
         resolver: &vti_common::auth::TrustTaskVmResolver,
     ) -> bool {
         let signer = match document.proof.as_ref() {
-            Some(_) => vti_common::auth::verify_trust_task_proof_value(received, resolver)
+            Some(_) => vti_common::auth::verify_trust_task_issuer(received, resolver)
                 .await
                 .ok()
                 .map(|s| base_did(&s).to_string())

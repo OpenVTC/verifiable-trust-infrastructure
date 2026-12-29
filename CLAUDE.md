@@ -69,7 +69,8 @@ Layer 1 (longest internal chain 1):
                                    vti-specs-vtc, vti-specs-vtn
 
 Layer 2 (longest internal chain 2):
-  vta-sdk                        → vta-signing, vti-specs, vti-specs-rooms
+  vta-sdk                        → vta-signing, vti-specs, vti-specs-rooms,
+                                   vti-specs-vta, vti-specs-vtc
 
 Layer 3 (longest internal chain 3):
   vta-hcp-client                 → vta-sdk
@@ -86,7 +87,6 @@ Layer 4 (longest internal chain 4):
   vta-persona                    → vti-common
   vta-policy                     → vta-sdk, vti-common
   vta-vault                      → vta-sdk, vti-common
-  vta-webvh                      → vta-sdk, vti-common
   vtc-audit                      → vti-common
   vti-passkey                    → vta-sdk, vti-common, vti-webauthn
   vti-rooms                      → vti-common, vti-specs-rooms
@@ -135,8 +135,7 @@ Layer 7 (longest internal chain 7):
   vta-backup                     → vta-config, vta-keys, vta-keyspaces,
                                    vta-sdk, vta-support, vti-common
   vta-external                   → vta-keys, vta-sdk, vti-common, vti-specs
-  vta-tee                        → vta-config, vta-keys, vta-keyspaces,
-                                   vta-support, vta-webvh, vti-common
+  vta-webvh                      → vta-sdk, vta-support, vti-common
   vtc-service                    → vta-sdk, vtc-audit, vti-common,
                                    vti-oob-server, vti-passkey, vti-rooms,
                                    vti-rooms-dtg, vti-rooms-host, vti-secrets,
@@ -146,6 +145,10 @@ Layer 7 (longest internal chain 7):
                                    vti-oob-server
 
 Layer 8 (longest internal chain 8):
+  vta-tee                        → vta-config, vta-keys, vta-keyspaces,
+                                   vta-support, vta-webvh, vti-common
+
+Layer 9 (longest internal chain 9):
   vta-service                    → vta-audit, vta-backup, vta-cli-common,
                                    vta-config, vta-external, vta-hcp,
                                    vta-key-roles, vta-keys, vta-keyspaces,
@@ -157,11 +160,11 @@ Layer 8 (longest internal chain 8):
                                    vti-trust-task-server, vti-vetting-pcs,
                                    vti-voting, vti-webauthn
 
-Layer 9 (longest internal chain 9):
+Layer 10 (longest internal chain 10):
   vta-enclave                    → vta-service, vta-tee
   vta-test-support               → vta-sdk, vta-service, vti-common, vti-specs
 
-Layer 10 (longest internal chain 10):
+Layer 11 (longest internal chain 11):
   vta-mcp                        → vta-hcp, vta-hcp-client, vta-sdk,
                                    vta-service, vta-test-support,
                                    vti-mcp-common
@@ -457,15 +460,32 @@ twice), make its `trust-tasks.toml` value an array — `"vtc/members/list" =
 version is the same, then `trust-tasks remove <slug>/<old>` once nothing sends
 or serves the old one.
 
-Commit all three. The next build generates the new module
-(`vti_specs::vtc::members::list::v0_3`) and its index entries. Pin a version in
-exactly one crate (the facade test `the_generated_tables_are_disjoint` fails
+Commit all three, with the signing decision below. The next build generates the
+new module (`vti_specs::vtc::members::list::v0_3`) and its index entries. Pin a
+version in exactly one crate (the facade test `the_generated_tables_are_disjoint` fails
 otherwise), unpin one VTI no longer sends or serves (`trust-tasks remove
 <slug>/<M.N>`), and never pin a framework specification (`trust-task-*`): those
 stay in `trust_tasks_rs`. An unpinned Type URI answers `None` from
 `vti_specs::schema_index`, and a gate reading `None` as "nothing to check" fails
 open — so `vta-service`'s and `vtc-service`'s `trust_tasks::spec_pin_census`
 fail on any served, sent or `TASK_*` Type URI that is not pinned.
+
+**Each new pin, a new version included, needs a signing decision**
+(`vta-service`'s `operations::signing_decision_census` fails without one and
+prints the line to add). Would a receiver take the document, signed by a
+member's key, as that person's own decision (an approval, a consent, a sign-in)?
+
+- **No**: add one line to `vta-service/src/operations/signing_decisions.txt`, in
+  sorted place: `<slug>/<M.N> = <why it is nobody's decision>`. Any holder of the
+  signing capability over a key may then sign it.
+- **Yes, or not sure**: give the slug a `UserVerified` or `MemberOnly` row in
+  `signing_classification.rs`. It covers every version, so no line is needed.
+
+A new version is decided again unless its slug is gated, because its payload may
+have become an approval. A type whose name or schema looks like an approval needs
+a row in `signing_classification.rs` even when it is `Free`. Lines with no reason
+are the frozen baseline: never add or delete one. On unpinning, write `retired`
+after a baseline line, and delete a line that has a reason.
 
 `vta-sdk/tests/generated_wire_types_census.rs` enforces the first rule: it fails
 on a serde type whose doc summary names a generated task as its payload,

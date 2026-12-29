@@ -317,7 +317,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::credentials::issue::v0_2::error_codes::PROFILE_VIOLATION,
         s::vta::credentials::issue::v0_2::error_codes::SCOPE_EMPTY,
         s::vta::credentials::issue::v0_2::error_codes::STEP_UP_REQUIRED,
-        s::vta::credentials::issue::v0_2::error_codes::VALIDITY_TOO_LONG,
         s::vta::credentials::list::v0_1::error_codes::CURSOR_INVALID,
         s::vta::credentials::revoke::v0_1::error_codes::ALREADY_REVOKED,
         s::vta::credentials::revoke::v0_1::error_codes::NOT_FOUND,
@@ -403,7 +402,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::webvh::servers::remove::v1_0::error_codes::NOT_FOUND,
         s::vta::webvh::servers::retire_orphan::v0_1::error_codes::DID_MISMATCH,
         s::vta::webvh::servers::retire_orphan::v0_1::error_codes::LISTING_UNAVAILABLE,
-        s::vta::webvh::servers::retire_orphan::v0_1::error_codes::NOT_ORPHANED,
         s::vta::witness::open::v0_2::error_codes::WITNESS_UNRESOLVABLE,
         s::vta::witness::present::v0_2::error_codes::NOT_FOUND,
         // Dispatched only when a workspace build unifies features in; a
@@ -438,14 +436,12 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::dids::keys::rotate::v1_2::error_codes::RECOVERY_PROOF_INVALID,
         // `vta/dids/_shared/0.6` §22 (upgrade/1.5, posture/set/1.1, keys/retire/1.5,
         // keys/revoke/1.5): the VTA serves these versions for the held-key
-        // guard's codes (`holder_guard`), which are witnessed. `notOwner` (a
-        // caller other than the DID's owner rotating it) and
-        // `capabilityStranded` (a change leaving a published capability no
-        // key) need the lifecycle's ownership record and capability check,
-        // design note `did-key-change-lifecycle.md` phase A, not built yet.
-        // Witnessed when they are.
+        // guard's codes (`holder_guard`), which are witnessed, `notOwner`
+        // included. `capabilityStranded` (a change leaving a published
+        // capability no key) needs the lifecycle's capability check, design
+        // note `did-key-change-lifecycle.md` phase A, not built yet.
+        // Witnessed when it is.
         s::vta::dids::upgrade::v1_5::error_codes::CAPABILITY_STRANDED,
-        s::vta::dids::upgrade::v1_5::error_codes::NOT_OWNER,
         // BASELINE-END
     ]
 }
@@ -461,7 +457,10 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
 /// 354: raised by two for `vta/dids/_shared/0.6` §22's `notOwner` and
 /// `capabilityStranded` (see their rows), pending a maintainer's approval on
 /// the PR that serves those versions.
-const UNWITNESSED_CEILING: usize = 354;
+///
+/// 353: `notOwner` is emitted and witnessed (`dids::holder_record`).
+/// 352: `retire-orphan:notOrphaned` is witnessed (a slot another party owns).
+const UNWITNESSED_CEILING: usize = 352;
 
 /// Every declared code in scope, keyed by code, with the URI declaring it.
 fn declared_in_scope() -> BTreeMap<&'static str, (&'static str, DeclaredErrorCode)> {

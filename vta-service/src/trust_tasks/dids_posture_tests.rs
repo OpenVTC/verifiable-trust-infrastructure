@@ -17,6 +17,7 @@ use crate::operations::did_webvh::key_role_append::read_head;
 const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.3";
 const CREATE_1_5: &str = "https://trusttasks.org/spec/vta/dids/create/1.5";
 const POSTURE: &str = "https://trusttasks.org/spec/vta/dids/posture/set/1.0";
+const POSTURE_1_1: &str = "https://trusttasks.org/spec/vta/dids/posture/set/1.1";
 const UPDATE_1_3: &str = "https://trusttasks.org/spec/vta/dids/update/1.3";
 const CONTEXT: &str = "vtc-example";
 const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
@@ -404,6 +405,118 @@ async fn pq_is_refused_while_the_own_identity_is_classical() {
     assert_eq!(code(&b), "vta/dids:ownIdentityClassical", "{b}");
 }
 
+/// A vault entry that signs as `did`.
+fn persona_entry(did: &str) -> vti_common::vault::StoredVaultEntry {
+    serde_json::from_value(json!({
+        "entry": {
+            "id": "persona-entry",
+            "contextId": CONTEXT,
+            "targets": [{ "kind": "web-origin", "origin": "https://rp.example" }],
+            "label": "persona",
+            "secretKind": "didSelfIssued",
+            "tags": [],
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "version": 1,
+            "principalDid": did,
+        },
+        "secret": { "kind": "didSelfIssued", "did": did, "signingKeyId": format!("{did}#key-1") },
+    }))
+    .unwrap()
+}
+
+/// An identity a vault entry signs as is not moved to `pq`, whose single
+/// classical proofs every recipient refuses, and may go `hybrid`; an archived
+/// entry does not count.
+#[tokio::test]
+async fn pq_is_refused_for_an_identity_that_signs_through_the_vault() {
+    use vti_common::vault::put_stored_vault_entry;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.with_didcomm(&sa).await;
+    let ask = |posture: &str| json!({ "did": did, "posture": posture, "dryRun": true });
+    let mut stored = persona_entry(&did);
+    put_stored_vault_entry(&h.state.vault_ks, &stored)
+        .await
+        .unwrap();
+
+    let b = h.call(&sa, ask("pq")).await;
+    assert_eq!(code(&b), "vta/dids:postureUnsupported", "{b}");
+    let message = b["payload"]["message"].as_str().unwrap();
+    assert!(message.contains("persona-entry"), "{b}");
+    assert!(message.contains("`hybrid`"), "{b}");
+    let b = h.call(&sa, ask("hybrid")).await;
+    assert!(b["payload"]["preview"]["previewId"].is_string(), "{b}");
+
+    stored.entry.archive("2026-01-02T00:00:00Z", None).unwrap();
+    put_stored_vault_entry(&h.state.vault_ks, &stored)
+        .await
+        .unwrap();
+    let b = h.call(&sa, ask("pq")).await;
+    assert_eq!(code(&b), "vta/dids:ownIdentityClassical", "{b}");
+}
+
+/// The vault signs nothing as an identity whose document is `pq`, for an entry
+/// added after the posture was set.
+#[cfg(feature = "tsp")]
+#[tokio::test]
+async fn the_vault_does_not_sign_as_a_pq_identity() {
+    use vti_common::vault::put_stored_vault_entry;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    // An own identity that speaks the hybrid envelope can reach a `pq` one.
+    let (own, _held) = h.own_with_tsp(&sa, true).await;
+    h.set(&sa, json!({ "did": own, "posture": "hybrid" })).await;
+    let did = h.with_didcomm(&sa).await;
+    put_stored_vault_entry(&h.state.vault_ks, &persona_entry(&did))
+        .await
+        .unwrap();
+    let sign = || async {
+        let envelope = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": "https://trusttasks.org/spec/acl/list/0.3",
+            "issuer": did,
+            "recipient": "did:web:rp.example",
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+            "payload": {},
+        });
+        body(
+            &super::super::vault::handle_sign_trust_task(
+                &h.state,
+                &sa.auth,
+                doc_with(
+                    &sa.auth.did,
+                    "https://trusttasks.org/spec/vault/sign-trust-task/0.2",
+                    json!({ "entryId": "persona-entry", "unsignedEnvelope": envelope }),
+                ),
+            )
+            .await,
+        )
+    };
+
+    h.set(&sa, json!({ "did": did, "posture": "hybrid" })).await;
+    let b = sign().await;
+    assert!(
+        b["payload"]["signedEnvelope"]["proof"].is_object(),
+        "one proof as a hybrid identity: {b}"
+    );
+
+    // The entry is not there when the posture is set.
+    vti_common::vault::delete_vault_entry(&h.state.vault_ks, "persona-entry")
+        .await
+        .unwrap();
+    h.set(&sa, json!({ "did": did, "posture": "pq" })).await;
+    put_stored_vault_entry(&h.state.vault_ks, &persona_entry(&did))
+        .await
+        .unwrap();
+    let b = sign().await;
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    let message = b["payload"]["message"].as_str().unwrap();
+    assert!(message.contains("policyDeny"), "{b}");
+    assert!(message.contains("`pq` identity"), "{b}");
+    assert!(h.audit_text().await.contains("policyDeny pq-principal"));
+}
+
 /// CONVENTIONS §21.3, §21.6; keys/_shared/0.5 §10: `hybrid` on an identity
 /// with a TSP service mints its `mlkem768x25519` `messaging` key, publishes it
 /// as a `Multikey` under `keyAgreement` and names it in the service's
@@ -456,6 +569,7 @@ async fn a_tsp_service_gets_the_mlkem768x25519_key_and_its_secret_is_provisioned
         .await
         .unwrap();
     let deps = crate::operations::export::ExportDeps {
+        approvers: Some(&h.state.approvers),
         keys_ks: &h.state.keys_ks,
         contexts_ks: &h.state.contexts_ks,
         imported_ks: &h.state.imported_ks,
@@ -573,6 +687,7 @@ async fn a_peer_seals_hybrid_tsp_to_a_raised_identity_and_its_holder_opens_it() 
         .await
         .unwrap();
     let deps = crate::operations::export::ExportDeps {
+        approvers: Some(&h.state.approvers),
         keys_ks: &h.state.keys_ks,
         contexts_ks: &h.state.contexts_ks,
         imported_ks: &h.state.imported_ks,
@@ -932,11 +1047,19 @@ fn authentication_vm(doc: &Value, multibase_prefix: &str) -> String {
         .to_string()
 }
 
-/// VTI-KEY-223 scope: the operational ML-DSA-65 key signs TSP only. A
-/// `hybrid` DID publishing it under `authentication` still has its single
-/// Ed25519-signed Trust Task requests accepted — the published-algorithm rule
-/// (VTI-KEY-222) is not applied to authentication proofs — and the VTA's
-/// replies keep their single Ed25519 proof.
+/// A verifier that is not itself `hybrid` or `pq` accepts a single Ed25519
+/// proof from a `hybrid` DID, although the DID publishes an ML-DSA-65 key
+/// under `authentication`; and a `classical` VTA's replies keep one proof.
+///
+/// This holds because the VTA here is `classical`: its row of
+/// `vta/dids/_shared/0.5` §21.5 is "as today". It is not a limit on the key.
+/// VTI-KEY-223 puts it in `operational` "wherever it signs messages or Trust
+/// Task requests and replies", and by §21.5 a `hybrid` identity signs its
+/// requests with "a proof set: Ed25519 and ML-DSA-65", while a `hybrid`
+/// verifier "requires the ML-DSA proof wherever the signer publishes an
+/// ML-DSA key". `verify_trust_task_proof_value` does not look at the
+/// verifier's posture yet; once it does, this test stays as the `classical`
+/// case.
 #[tokio::test]
 async fn a_hybrid_dids_ed25519_trust_task_requests_are_accepted_and_replies_unchanged() {
     use affinidi_data_integrity::DataIntegrityProof;
@@ -1025,7 +1148,7 @@ async fn a_hybrid_dids_ed25519_trust_task_requests_are_accepted_and_replies_unch
         .add_did_document(&did, serde_json::from_value(doc.clone()).unwrap())
         .await;
     let resolver = vti_common::auth::TrustTaskVmResolver::new(cache);
-    let signer = vti_common::auth::verify_trust_task_proof_value(&request, &resolver)
+    let signer = vti_common::auth::verify_trust_task_issuer(&request, &resolver)
         .await
         .expect("a single Ed25519 proof from a hybrid DID is accepted");
     assert_eq!(signer, did);
@@ -1048,22 +1171,111 @@ async fn a_hybrid_dids_ed25519_trust_task_requests_are_accepted_and_replies_unch
     );
 }
 
+/// VTI-KEY-228 (`operations::did_webvh::holder_guard`): raising the posture of
+/// a DID held outside this VTA publishes keys its holder has never had, so it
+/// is refused at the preview and at the apply, minting and publishing nothing,
+/// unless the holder break is acknowledged — in the form of the request's
+/// version — and audited; on the mediator's DID whatever the acknowledgement.
+/// Once the keys are published, setting the same posture again is not refused.
+#[tokio::test]
+async fn vti_key_228_raising_a_held_dids_posture_needs_the_acknowledgement() {
+    use crate::operations::did_webvh::holder_guard::Family;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.with_didcomm(&sa).await;
+    let raise = json!({ "did": did, "posture": "hybrid" });
+    let with = |extra: Value| {
+        let mut p = raise.clone();
+        p.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let typed = |p: Value| async {
+        body(&handle_posture_set(&h.state, &sa.auth, doc_with(&sa.auth.did, POSTURE_1_1, p)).await)
+    };
+    // Previewed before the keys left the VTA: the apply is held to it too.
+    let b = h.call(&sa, with(json!({ "dryRun": true }))).await;
+    let stale = b["payload"]["preview"]["previewId"].clone();
+    assert!(stale.is_string(), "{b}");
+    crate::operations::collection::mark_provisioned(&h.state.collection_ks, &did)
+        .await
+        .unwrap();
+    let before = h.document(&did).await;
+
+    for refused in [json!({ "dryRun": true }), json!({ "previewId": stale })] {
+        let b = h.call(&sa, with(refused)).await;
+        assert_eq!(code(&b), "taskFailed", "{b}");
+        let message = b["payload"]["message"].as_str().unwrap();
+        for part in [
+            &format!("{}:", Family::Dids.held_elsewhere()) as &str,
+            "a new mldsa65 key in `operational`",
+            "a new mlkem1024 key in `messaging`",
+            "VTI-KEY-228",
+        ] {
+            assert!(message.contains(part), "{part}: {b}");
+        }
+        // Only a key the holder uses; `attestation` never leaves the VTA.
+        assert!(!message.contains("`attestation`"), "{b}");
+    }
+    let b = typed(with(json!({ "dryRun": true }))).await;
+    assert_eq!(code(&b), Family::Dids.held_elsewhere(), "{b}");
+    assert_eq!(
+        b["payload"]["details"]["holders"][0]["kind"], "provisioned",
+        "{b}"
+    );
+    assert!(
+        b["payload"]["details"]["safeSequence"]
+            .as_str()
+            .unwrap()
+            .contains("Leave the posture as it is"),
+        "{b}"
+    );
+    assert_eq!(h.document(&did).await, before, "nothing was published");
+    assert!(!h.audit_text().await.contains("did.keys.holder_break"));
+
+    let b = typed(with(
+        json!({ "dryRun": true, "acknowledgeHolderBreak": true }),
+    ))
+    .await;
+    assert!(b["payload"]["preview"].is_object(), "{b}");
+    let acknowledged = with(json!({ "ext": {
+        "org.openvtc.holder-break": { "acknowledge": true }
+    } }));
+    h.state.config.write().await.messaging =
+        Some(serde_json::from_value(json!({ "mediator_did": did })).unwrap());
+    let b = h.call(&sa, acknowledged.clone()).await;
+    assert!(
+        b["payload"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&format!("{}:", Family::Dids.would_strand_transport())),
+        "{b}"
+    );
+    h.state.config.write().await.messaging = None;
+
+    h.set(&sa, acknowledged).await;
+    assert_eq!(h.document(&did).await["cryptoPosture"], "hybrid");
+    assert!(h.audit_text().await.contains("did.keys.holder_break"));
+    let b = h.call(&sa, with(json!({ "dryRun": true }))).await;
+    assert!(b["payload"]["preview"].is_object(), "nothing to mint: {b}");
+}
+
 /// VTI-KEY-233, VTI-KEY-231 (`operations::did_webvh::holder_guard`):
 /// lowering the posture of a DID held outside this VTA retires the key its
 /// holder decrypts with, so it is refused unless acknowledged
 /// (`ext["org.openvtc.holder-break"]`), audited when it is; on the mediator's
-/// DID it is refused whatever the acknowledgement. Raising one retires
-/// nothing and is not held up.
+/// DID it is refused whatever the acknowledgement.
 #[tokio::test]
 async fn vti_key_233_lowering_a_held_dids_posture_needs_the_acknowledgement() {
     use crate::operations::did_webvh::holder_guard::Family;
     let h = H::new().await;
     let sa = Caller::super_admin();
     let did = h.with_didcomm(&sa).await;
+    h.set(&sa, json!({ "did": did, "posture": "hybrid" })).await;
     crate::operations::collection::mark_provisioned(&h.state.collection_ks, &did)
         .await
         .unwrap();
-    h.set(&sa, json!({ "did": did, "posture": "hybrid" })).await;
 
     let lower = json!({ "did": did, "posture": "classical", "dryRun": true });
     let b = h.call(&sa, lower.clone()).await;

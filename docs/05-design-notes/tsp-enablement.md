@@ -211,8 +211,9 @@ chosen  = first protocol in [Tsp, Didcomm, Rest] present in BOTH ours and theirs
   and a dispatch arm everywhere `match &self.transport` appears (notably
   `client/bootstrap.rs::provision_integration`, `rpc`, `rpc_void`, `rpc_tt`).
 - `vta-sdk/src/integration/{mod,auth}.rs`: extend `TransportPreference`
-  (`Auto` now = TSP→DIDComm→REST) and `decide_transport` / `TransportPlan` to a
-  3-way plan with the new no-match terminal state.
+  (`Auto` = TSP→DIDComm→REST) and plan the steps from what the VTA advertises,
+  with the no-match terminal state. **Done**: `TransportPreference::Allow` names
+  the transports that may be used, so a service can rule REST out.
 
 ### 3.3a TSP is selected **per surface**, and rides one socket per DID (#803)
 

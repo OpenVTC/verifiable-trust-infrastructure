@@ -20,7 +20,6 @@
 //! `consent/request`'s `contextHint` must be a context the caller may act in.
 //! Every refusal is audited.
 
-use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
@@ -452,18 +451,22 @@ async fn maybe_wake_consent_approver(
         );
         return;
     };
-    let secret =
+    let keys =
         match super::load_operational_secret(state, &vta_did, "consent-approve-request").await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e, approver = %approver,
-                    "could not load issuer key to sign consent approve-request, skipping wake"
-                );
-                return;
-            }
+            Ok(classical) => super::own_prompt_keys(state, classical, Some(approver)).await,
+            Err(e) => Err(e),
         };
-    let unsigned = serde_json::json!({
+    let keys = match keys {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::warn!(
+                error = %e, approver = %approver,
+                "could not load issuer key to sign consent approve-request, skipping wake"
+            );
+            return;
+        }
+    };
+    let mut approve_request = serde_json::json!({
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": CONSENT_APPROVE_REQUEST_TYPE,
         "issuer": vta_did,
@@ -474,31 +477,12 @@ async fn maybe_wake_consent_approver(
     // Fail closed: a document that cannot be authenticated must not be the one
     // that reaches the phone, and "no prompt" is recoverable in a way that
     // "unverifiable prompt" is not.
-    let proof = match DataIntegrityProof::sign(
-        &unsigned,
-        &secret,
-        SignOptions::new()
-            .with_proof_purpose("authentication")
-            .with_cryptosuite(CryptoSuite::EddsaJcs2022),
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(
-                error = %e, approver = %approver,
-                "failed to sign consent approve-request, skipping wake"
-            );
-            return;
-        }
-    };
-    let mut approve_request = unsigned;
-    match serde_json::to_value(&proof) {
-        Ok(v) => approve_request["proof"] = v,
-        Err(e) => {
-            tracing::warn!(error = %e, approver = %approver, "could not serialize proof");
-            return;
-        }
+    if !super::sign_prompt_with(&keys, &mut approve_request).await {
+        tracing::warn!(
+            approver = %approver,
+            "failed to sign consent approve-request, skipping wake"
+        );
+        return;
     }
 
     match super::step_up::push_to_device(
@@ -664,6 +648,18 @@ pub(super) async fn handle_decision(
             "consent.decision",
             None,
             auth.require_super_admin(),
+        )
+        .await
+        {
+            return app_error_to_reject(&doc, e);
+        }
+        // And the grant outlives the caller's own entry, so one that is
+        // narrowed does not write it.
+        if let Err(e) = crate::operations::subject_authority::require_authority_over_all(
+            state,
+            auth,
+            "consent/decision",
+            TRANSPORT_TRUST_TASK,
         )
         .await
         {

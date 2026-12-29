@@ -1007,7 +1007,8 @@ pub const PENDING_KEY_DESTROYED_ACTION: &str = "did.keys.pendingDestroyed";
 /// it is refusing that the key ever gained another. That is checked here —
 /// a pending key is refused destruction, and its plan kept, if a custodian
 /// record already binds the plan's keys (the plan was applied and must not be
-/// reaped) — and each destroyed key is audited with its public key, never its
+/// reaped; keys only staged for a holder are left to the pass that destroys
+/// them, [`only_staged_by`](crate::operations::dids::role_keys::only_staged_by)) — and each destroyed key is audited with its public key, never its
 /// path. Its path is never allocated again, so nothing derives it afterwards.
 pub async fn destroy_pending_role_keys(
     keys_ks: &KeyspaceHandle,
@@ -1017,7 +1018,9 @@ pub async fn destroy_pending_role_keys(
     if plan.pending_keys.is_empty() {
         return Ok(0);
     }
-    if crate::operations::dids::role_keys::plan_has_bound_keys(keys_ks, &plan.preview_id).await? {
+    let staged =
+        crate::operations::dids::role_keys::only_staged_by(keys_ks, &plan.preview_id).await?;
+    let Some(staged) = staged else {
         error!(
             security_alert = true,
             preview_id = %plan.preview_id,
@@ -1038,8 +1041,15 @@ pub async fn destroy_pending_role_keys(
             "plan `{}` has keys bound to an identity; it is not reaped",
             plan.preview_id
         )));
-    }
+    };
     for key in &plan.pending_keys {
+        // Recorded for a holder: destroyed with its record, not with the plan.
+        if key
+            .fragment()
+            .is_ok_and(|f| staged.iter().any(|id| id.ends_with(&format!("#{f}"))))
+        {
+            continue;
+        }
         match &key.material {
             vta_key_roles::role_keys::PendingMaterial::Derived { context_id, .. } => {
                 let detail = format!(
@@ -1886,13 +1896,18 @@ pub(crate) async fn rewrite_record_as_read(
     }
 }
 
-/// The `keys` keyspace prefix of a retired derivation path's tombstone:
-/// `retired_path:<canonical path>` → `{"keyId": …}`, the key whose record was
-/// deleted. Left where a record of a derived key is deleted with its
-/// identity or context, so [`refuse_retired_path`] still refuses the path
-/// once no record names it (#3252 review). In `keys`, so it is backed up.
-pub const RETIRED_PATH_PREFIX: &str = "retired_path:";
+use vta_support::ties::KeyTie;
+/// The tombstones of deleted key records, in `keys` and so backed up. Where a
+/// record of a derived key is deleted with its identity or context, its path
+/// stays refused ([`refuse_retired_path`], #3252 review). An imported or internal
+/// key is no function of a path, so it is kept by material
+/// ([`refuse_retired_material`], VTI-KEY-125). Each also says whose key it was
+/// and where it was kept, which outlives the record
+/// ([`subject_authority`](super::subject_authority)); none takes the place of
+/// another.
+pub use vta_support::ties::{RETIRED_MATERIAL_PREFIX, RETIRED_PATH_PREFIX};
 
+/// The path as a tombstone's key names it.
 fn retired_path_key(path: &str) -> String {
     let canonical = custody::parse_path(path)
         .map(|p| p.to_string())
@@ -1900,16 +1915,45 @@ fn retired_path_key(path: &str) -> String {
     format!("{RETIRED_PATH_PREFIX}{canonical}")
 }
 
-/// The `keys` keyspace prefix of a deleted non-derived key's tombstone:
-/// `retired_material:<hex of the key's multicodec material>` →
-/// `{"keyId", "publicKey", "keyType"}`. An imported or internal key is no
-/// function of a path, so it cannot be refused by [`RETIRED_PATH_PREFIX`];
-/// keyed by material instead, so a later deletion of another record under the
-/// same id never overwrites it, and read by [`refuse_retired_material`]: the
-/// material of an imported or internal key deleted with its identity or
-/// context is never imported again (VTI-KEY-125). In `keys`, so it is backed
-/// up.
-pub const RETIRED_MATERIAL_PREFIX: &str = "retired_material:";
+/// The key a tombstone of `tie`'s path is written under.
+fn path_tombstone_key(path: &str, tie: &KeyTie) -> Result<String, AppError> {
+    let seed = tie.seed_id.map_or_else(|| "-".into(), |id| id.to_string());
+    Ok(format!(
+        "{}@{seed}:{}",
+        retired_path_key(path),
+        tie.digest()?
+    ))
+}
+
+/// The first tombstone of `path`, whatever seed the key was derived from.
+pub(crate) async fn path_tombstone(
+    keys_ks: &KeyspaceHandle,
+    path: &str,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let key = retired_path_key(path);
+    if let Some(raw) = keys_ks.get_raw(key.clone()).await? {
+        return Ok(Some(raw.to_vec()));
+    }
+    // By the whole family: a store that hides its keys finds one by its key or
+    // reads them all.
+    Ok(keys_ks
+        .prefix_iter_raw(RETIRED_PATH_PREFIX)
+        .await?
+        .into_iter()
+        .find(|(of, _)| {
+            of.strip_prefix(key.as_bytes())
+                .is_some_and(|rest| rest.starts_with(b"@"))
+        })
+        .map(|(_, raw)| raw.to_vec()))
+}
+
+fn material_tombstone_key(material: &[u8], tie: &KeyTie) -> Result<String, AppError> {
+    Ok(format!(
+        "{RETIRED_MATERIAL_PREFIX}{}:{}",
+        hex::encode(material),
+        tie.digest()?
+    ))
+}
 
 /// Delete the record of `key_id`, leaving a tombstone in the same write: of
 /// its derivation path (with its public key, for [`refuse_retired_material`])
@@ -1958,14 +2002,20 @@ pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result
                 .and_then(|pk| materials_of(pk, key_type.as_ref()).into_iter().next());
             match (material, public_key) {
                 (Some(material), Some(public_key)) => {
-                    batch.insert(
-                        format!("{RETIRED_MATERIAL_PREFIX}{}", hex::encode(&material)),
-                        &serde_json::json!({
-                            "keyId": key_id,
-                            "publicKey": public_key,
-                            "keyType": key_type,
-                        }),
-                    )?;
+                    let text = |a: &str, b: &str| {
+                        let v = loose.as_ref()?;
+                        v[a].as_str().or(v[b].as_str()).map(str::to_string)
+                    };
+                    let tie = KeyTie {
+                        key_id: key_id.to_string(),
+                        public_key,
+                        key_type,
+                        context_id: text("contextId", "context_id"),
+                        label: text("label", "label"),
+                        seed_id: None,
+                        derivation_path: None,
+                    };
+                    batch.insert(material_tombstone_key(&material, &tie)?, &tie)?;
                 }
                 _ => error!(
                     security_alert = true,
@@ -1977,22 +2027,21 @@ pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result
             }
         }
         if let Some(Ok(record)) = &parsed {
-            let tombstone = serde_json::json!({
-                "keyId": key_id,
-                "publicKey": record.public_key,
-                "keyType": record.key_type,
-            });
+            let tombstone = KeyTie {
+                key_id: key_id.to_string(),
+                ..KeyTie::from(record)
+            };
             if record.origin == vta_sdk::keys::KeyOrigin::Derived
                 && custody::parse_path(&record.derivation_path).is_ok()
             {
-                batch.insert(retired_path_key(&record.derivation_path), &tombstone)?;
+                batch.insert(
+                    path_tombstone_key(&record.derivation_path, &tombstone)?,
+                    &tombstone,
+                )?;
             } else if let Some(material) =
                 materials_of(&record.public_key, Some(&record.key_type)).first()
             {
-                batch.insert(
-                    format!("{RETIRED_MATERIAL_PREFIX}{}", hex::encode(material)),
-                    &tombstone,
-                )?;
+                batch.insert(material_tombstone_key(material, &tombstone)?, &tombstone)?;
             } else {
                 error!(
                     security_alert = true,
@@ -2030,20 +2079,19 @@ pub async fn retire_derivation_path(
 ) -> Result<(), AppError> {
     custody::parse_path(path)
         .map_err(|e| AppError::Internal(format!("retire derivation path `{path}`: {e}")))?;
-    let key = retired_path_key(path);
-    if keys_ks.get_raw(key.clone()).await?.is_some() {
+    if path_tombstone(keys_ks, path).await?.is_some() {
         return Ok(());
     }
-    keys_ks
-        .insert(
-            key,
-            &serde_json::json!({
-                "keyId": key_id,
-                "publicKey": public_key,
-                "keyType": key_type,
-            }),
-        )
-        .await
+    let tie = KeyTie {
+        key_id: key_id.to_string(),
+        public_key: public_key.to_string(),
+        key_type: key_type.cloned(),
+        context_id: None,
+        label: None,
+        seed_id: None,
+        derivation_path: Some(path.to_string()),
+    };
+    keys_ks.insert(path_tombstone_key(path, &tie)?, &tie).await
 }
 
 /// The key material a public key names (multicodec bytes), and, for an
@@ -2289,7 +2337,7 @@ pub async fn refuse_retired_path(
     channel: &str,
 ) -> Result<(), AppError> {
     let mut holder: Option<String> = None;
-    if let Some(raw) = keys_ks.get_raw(retired_path_key(path)).await? {
+    if let Some(raw) = path_tombstone(keys_ks, path).await? {
         holder = Some(
             serde_json::from_slice::<serde_json::Value>(&raw)
                 .ok()
@@ -2536,9 +2584,27 @@ mod tests {
         keys_ks: KeyspaceHandle,
         imported_ks: KeyspaceHandle,
         contexts_ks: KeyspaceHandle,
+        approvers: crate::operations::approvers::Approvers,
+        #[cfg(feature = "webvh")]
+        webvh_ks: KeyspaceHandle,
+        #[cfg(feature = "webs")]
+        webs_ks: KeyspaceHandle,
         audit_ks: KeyspaceHandle,
         audit: vta_audit::SharedAuditSink,
         engine: KeyEngine,
+    }
+
+    impl H {
+        fn stores(&self) -> crate::operations::persona::PersonaStores<'_> {
+            crate::operations::persona::PersonaStores {
+                approvers: Some(&self.approvers),
+                keys_ks: &self.keys_ks,
+                #[cfg(feature = "webvh")]
+                webvh_ks: &self.webvh_ks,
+                #[cfg(feature = "webs")]
+                webs_ks: &self.webs_ks,
+            }
+        }
     }
 
     fn record(key_id: &str, ctx: Option<&str>, path: &str) -> KeyRecord {
@@ -2602,6 +2668,11 @@ mod tests {
             contexts_ks,
             audit: vta_audit::shared_keyspace_sink(audit_ks.clone()),
             audit_ks,
+            approvers: crate::test_support::stored_approvers(&store),
+            #[cfg(feature = "webvh")]
+            webvh_ks: store.keyspace(crate::keyspaces::WEBVH).unwrap(),
+            #[cfg(feature = "webs")]
+            webs_ks: store.keyspace(crate::keyspaces::WEBS).unwrap(),
             engine: KeyEngine::new(Arc::new(crate::test_support::TestSeedStore(vec![7u8; 64]))),
             _dir: dir,
         }
@@ -2795,6 +2866,7 @@ mod tests {
                 &h.imported_ks,
                 &h.contexts_ks,
                 &acl_ks,
+                h.stores(),
                 &h.engine,
                 &h.audit,
                 &auth,
@@ -2889,6 +2961,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &acl_ks,
+            h.stores(),
             &h.engine,
             &h.audit,
             &claims(&["tenant-a"]),
@@ -3009,5 +3082,44 @@ mod tests {
         assert_eq!(flagged, ["planted", "shadow"]);
         // Three inserted here, plus the VTA's own key from the harness.
         assert_eq!(report.checked, 4);
+    }
+
+    /// One path under two seeds is two keys, and the deletion of the second
+    /// leaves what the first one's said.
+    #[tokio::test]
+    async fn deletions_at_one_path_of_two_seeds_are_both_kept() {
+        let ts = crate::test_support::open_test_store().await;
+        for (seed, public) in [(1, "zOne"), (2, "zTwo")] {
+            let id = format!("did:web:h.example#key-{seed}");
+            crate::keys::save_key_record(
+                &ts.keys_ks,
+                &id,
+                "m/26'/2'/0'",
+                KeyType::Ed25519,
+                public,
+                &id,
+                Some("c"),
+                Some(seed),
+                crate::keys::KeyPurpose::DidVerificationMethod,
+            )
+            .await
+            .unwrap();
+            delete_key_record(&ts.keys_ks, &id).await.unwrap();
+        }
+        let mut kept: Vec<_> = vta_support::ties::all_keys(&ts.keys_ks)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|key| (key.seed_id, key.public_key))
+            .collect();
+        kept.sort();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!((kept[0].0, kept[1].0), (Some(1), Some(2)));
+        assert!(
+            path_tombstone(&ts.keys_ks, "m/26'/2'/0'")
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 }

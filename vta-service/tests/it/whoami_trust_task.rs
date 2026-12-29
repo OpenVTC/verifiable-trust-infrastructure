@@ -51,7 +51,7 @@ async fn whoami_reports_live_session_acr_not_stale_token() {
         amr: vec!["did".into(), "passkey".into()],
         acr: "aal2".into(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
@@ -59,14 +59,17 @@ async fn whoami_reports_live_session_acr_not_stale_token() {
 
     // The bearer token, however, was minted BEFORE the step-up: no `with_aal`,
     // so its `acr` is stale (empty / AAL1).
-    let claims = ctx.jwt_keys.new_claims(
-        did.into(),
-        session_id.into(),
-        "admin".into(),
-        vec![],
-        900,
-        false,
-    );
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            did.into(),
+            session_id.into(),
+            "admin".into(),
+            vec![],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     let token = ctx.jwt_keys.encode(&claims).unwrap();
 
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
@@ -171,20 +174,23 @@ async fn whoami_reports_effective_capabilities_including_an_additive_grant() {
         amr: vec!["did".into()],
         acr: "aal1".into(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
     store_session(&ctx.sessions_ks, &session).await.unwrap();
 
-    let claims = ctx.jwt_keys.new_claims(
-        did.into(),
-        session_id.into(),
-        "admin".into(),
-        vec!["ctx1".to_string()],
-        900,
-        false,
-    );
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            did.into(),
+            session_id.into(),
+            "admin".into(),
+            vec!["ctx1".to_string()],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     let token = ctx.jwt_keys.encode(&claims).unwrap();
 
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
@@ -263,20 +269,23 @@ async fn whoami_does_not_invent_a_capability_nobody_granted() {
         amr: vec!["did".into()],
         acr: "aal1".into(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
     store_session(&ctx.sessions_ks, &session).await.unwrap();
 
-    let claims = ctx.jwt_keys.new_claims(
-        did.into(),
-        session_id.into(),
-        "admin".into(),
-        vec!["ctx1".to_string()],
-        900,
-        false,
-    );
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            did.into(),
+            session_id.into(),
+            "admin".into(),
+            vec!["ctx1".to_string()],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     let token = ctx.jwt_keys.encode(&claims).unwrap();
 
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({

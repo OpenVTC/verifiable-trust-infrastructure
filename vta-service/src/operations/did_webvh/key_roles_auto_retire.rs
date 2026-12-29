@@ -146,6 +146,7 @@ use super::key_roles_retire::{self, KeyRoleRetire, KeyRoleRetireError};
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::operations::dids::DidStores;
+use crate::operations::dids::holder_record::other_owner;
 use crate::operations::dids::plans::PlanStore;
 use crate::operations::dids::role_keys::{SCHEDULE_PREFIX, schedule};
 use crate::server::AppState;
@@ -214,6 +215,14 @@ pub async fn auto_retire_due(
     }
     let mut out = Vec::with_capacity(due.len());
     for s in due {
+        // Handed over: the rotation is its owner's to finish, and nothing here
+        // is refused or worth an alert. Due again if it is handed back. A store
+        // error is met, and reported, by the attempt.
+        if let Ok(Some(owner)) = other_owner(deps.webvh_ks, &s.did).await {
+            tracing::debug!(did = %s.did, key_id = %s.key_id, %owner,
+                "a scheduled retirement is left to the DID's owner");
+            continue;
+        }
         let judged = auto_retire_one(state, deps, stores, &s).await;
         report(deps, &s, &judged.outcome, judged.class).await;
         out.push((s.key_id.clone(), judged.outcome));
@@ -361,7 +370,7 @@ fn deferred(why: impl Into<String>) -> Judged {
 /// The initiator's authority as it stands now: their live ACL entry's role
 /// and act scope, as a session of theirs would carry it. `None` when no entry
 /// is present, or it has expired.
-async fn initiator_claims(deps: &AppendDeps<'_>, initiator: &str) -> Option<AuthClaims> {
+pub(super) async fn initiator_claims(deps: &AppendDeps<'_>, initiator: &str) -> Option<AuthClaims> {
     let entry = vti_common::acl::check_acl_entry(deps.acl_ks, initiator)
         .await
         .ok()?;
@@ -416,7 +425,9 @@ fn read_plans(
     let type_uri = bare(vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2);
     let mut resume = None;
     for p in found {
-        if Some(p.preview_id.as_str()) == mine {
+        // This retirement's own, or the approval of a request, which changes
+        // nothing by itself (`payload_approval`).
+        if Some(p.preview_id.as_str()) == mine || p.roles.is_empty() {
             continue;
         }
         let own = p.caller == initiator && p.type_uri == type_uri && p.request_digest == digest;

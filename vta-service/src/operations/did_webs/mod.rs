@@ -70,6 +70,9 @@ pub struct WebsDeps<'a> {
     /// For the `KeyMint` gate; `None` only for offline callers (as for
     /// `did:webvh` creation).
     pub acl_ks: Option<&'a KeyspaceHandle>,
+    /// With `acl_ks`, what says whether the caller could write the entry a DID
+    /// answers for; `None` only for offline callers.
+    pub approvers: Option<&'a crate::operations::approvers::Approvers>,
     pub audit: &'a vta_audit::SharedAuditSink,
     /// Derivation through the custody doors, for a caller-named key.
     pub key_engine: &'a crate::keys::engine::KeyEngine,
@@ -84,6 +87,17 @@ pub struct WebsDeps<'a> {
 }
 
 impl<'a> WebsDeps<'a> {
+    /// What says who the access-control subjects are; `None` for a caller that
+    /// cannot reach them.
+    pub(crate) fn subjects(&self) -> Option<crate::operations::subject_authority::Subjects<'a>> {
+        Some(crate::operations::subject_authority::Subjects {
+            acl_ks: self.acl_ks?,
+            approvers: self.approvers?,
+            webvh_ks: self.webvh_ks,
+            webs_ks: Some(self.webs_ks),
+        })
+    }
+
     /// The deps of a request served by `s`, under its config `config`.
     pub fn from_app_state(
         s: &'a crate::server::AppState,
@@ -97,6 +111,7 @@ impl<'a> WebsDeps<'a> {
             webs_ks: &s.webs_ks,
             did_templates_ks: Some(&s.did_templates_ks),
             acl_ks: Some(&s.acl_ks),
+            approvers: Some(&s.approvers),
             audit: &s.audit_sink,
             key_engine: &s.key_engine,
             config,

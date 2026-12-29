@@ -84,6 +84,7 @@ use super::key_role_append::{
     commitment_of, committed_update_key, read_head, refuse_in_flight,
 };
 use super::key_roles::{APPLY_LEASE_SECS, derived_protection, role_key_view};
+use super::key_roles_held::RetireGate;
 use super::key_roles_rotate::is_own_identity;
 use crate::acl::Role;
 use crate::auth::AuthClaims;
@@ -228,6 +229,15 @@ fn not_found(did: &str) -> KeyRoleRetireError {
     )
 }
 
+/// `code` where `type_uri` declares it, else the conflict that says the same.
+fn waits_for_holder(code: &'static str, type_uri: &str, why: &str) -> KeyRoleRetireError {
+    if holder_guard::declares(type_uri, code) {
+        refused(code, why)
+    } else {
+        holder_guard::refusal(code, why).into()
+    }
+}
+
 fn conflict(why: impl Into<String>) -> KeyRoleRetireError {
     KeyRoleRetireError::App(AppError::Conflict(why.into()))
 }
@@ -259,6 +269,11 @@ fn names_ml_kem(type_uri: &str, mode: Mode) -> bool {
         || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_3
         || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5
 }
+
+/// The key's holder of record has not confirmed the switch to its successor
+/// (VTI-KEY-229).
+const HOLDER_NOT_CONFIRMED: &str = "vta/dids:holderNotConfirmed";
+const ROTATION_IN_PROGRESS: &str = "vta/dids:rotationInProgress";
 
 /// What a refusal to retire a key of the VTA's own identity says, on the wire
 /// and in the audit row.
@@ -775,6 +790,9 @@ async fn retire(
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
         return Err(not_found(did));
     };
+    // Another owner's change to make (VTI-KEY-226): at the preview and again
+    // at the apply.
+    holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri).await?;
     // CONVENTIONS §3.1: never guessed, never repaired.
     let identity =
         vta_key_roles::check_key_role_identity(&head.document).map_err(KeyRoleRefusal::from)?;
@@ -823,7 +841,34 @@ async fn retire(
     // apply resuming its own signed entry finishes what was checked (R2.1),
     // and the end of a rotation's overlap (`Mode::Scheduled`) is the
     // rotation's, approved with it.
-    if mode == Mode::ByRequest && resuming.is_none() && holder_guard::holder_may_hold(role) {
+    //
+    // A key of a rotation its holder is being taken through waits for that
+    // holder, whoever asks (VTI-KEY-229, CONVENTIONS §22.8): no
+    // acknowledgement overrides it, and once every holder has switched there
+    // is nobody left to strand.
+    let gate = if resuming.is_some() {
+        RetireGate::Free
+    } else {
+        super::key_roles_held::may_retire(deps, &log_did, role, &key.verification_method).await?
+    };
+    match &gate {
+        RetireGate::Free | RetireGate::Ready => {}
+        // Asked again by a later pass.
+        RetireGate::NotConfirmed(why) if mode == Mode::Scheduled => {
+            return Err(KeyRoleRetireError::Wait(why.clone()));
+        }
+        RetireGate::NotConfirmed(why) => {
+            return Err(waits_for_holder(HOLDER_NOT_CONFIRMED, type_uri, why));
+        }
+        RetireGate::Busy(why) => {
+            return Err(waits_for_holder(ROTATION_IN_PROGRESS, type_uri, why));
+        }
+    }
+    if mode == Mode::ByRequest
+        && resuming.is_none()
+        && gate == RetireGate::Free
+        && holder_guard::holder_may_hold(role)
+    {
         holder_guard::check(
             deps.guard_stores(),
             Family::Dids,

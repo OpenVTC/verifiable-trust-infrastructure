@@ -488,7 +488,8 @@ pub use crate::did_templates::{
 // into the submodule path.
 mod types;
 pub use dids::{
-    DidListFilter, DidListing, PostureRequest, UNREADABLE_DIDS_EXT, UnreadableDid, UpgradeRequest,
+    DidListFilter, DidListing, PostureRequest, RotateRoleRequest, UNREADABLE_DIDS_EXT,
+    UnreadableDid, UpgradeRequest,
 };
 pub use types::*;
 
@@ -2986,7 +2987,7 @@ impl VtaClient {
             crate::trust_task_proof::TrustTaskVmResolver::from_optional(resolver.clone());
         // Over the reply as received, never a re-serialisation of `parsed`
         // (VTI-45).
-        let signer = crate::trust_task_proof::verify_trust_task_proof_value(doc, &vm_resolver)
+        let signer = crate::trust_task_proof::verify_trust_task_reply(doc, &vm_resolver)
             .await
             .map_err(|e| match e {
                 crate::trust_task_proof::DiProofError::ResolverFailed(_) => {
@@ -2998,6 +2999,17 @@ impl VtaClient {
                         identity.vta_did
                     ))
                 }
+                crate::trust_task_proof::DiProofError::NotIssuer { signer }
+                    if signer == identity.vta_did =>
+                {
+                    VtaError::Protocol(format!(
+                        "the reply signed by `{signer}` names another issuer, or none, so it is \
+                         not that agent's answer"
+                    ))
+                }
+                crate::trust_task_proof::DiProofError::NotIssuer { signer } => {
+                    VtaError::Protocol(Self::foreign_signer_message(&identity.vta_did, &signer))
+                }
                 other => VtaError::Protocol(format!(
                     "the reply from `{}` is unsigned or its proof does not verify ({other}). An \
                      unsigned answer is bytes, not evidence — every specification that requires \
@@ -3007,14 +3019,20 @@ impl VtaClient {
             })?;
 
         if signer != identity.vta_did {
-            return Err(VtaError::Protocol(format!(
-                "the reply claiming to come from `{}` is signed by `{signer}`. The proof \
-                 verifies, which means somebody really signed it — just not the agent this \
-                 client is talking to",
-                identity.vta_did
+            return Err(VtaError::Protocol(Self::foreign_signer_message(
+                &identity.vta_did,
+                &signer,
             )));
         }
         Ok(())
+    }
+
+    fn foreign_signer_message(vta_did: &str, signer: &str) -> String {
+        format!(
+            "the reply claiming to come from `{vta_did}` is signed by `{signer}`. The proof \
+             verifies, which means somebody really signed it — just not the agent this client \
+             is talking to"
+        )
     }
 
     /// Whether `reply` answers `request`, checked on the documents as

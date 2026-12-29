@@ -11,7 +11,9 @@
 //! every construction of a signer over a held key or of the key itself
 //! ([`PATTERNS`]). Each site is attributed to its innermost enclosing
 //! function. A new function making one fails until it is listed: as a door,
-//! whose body must call `general_signer_refusal` or `vault_gate`; or as not
+//! whose body must call `general_signer_refusal` or `vault_gate`, and
+//! `require_authority_over_signer` (who may have a document that acts here
+//! signed as another DID), or be listed in [`DELEGATES`]; or as not
 //! one, with why. Every signer type implemented here is listed too
 //! ([`SIGNER_IMPLS`]), so a new one is found by its construction.
 //!
@@ -37,6 +39,14 @@ const DOORS: &[(&str, &str)] = &[
     ("src/operations/room_act.rs", "sign_as"),
     ("src/trust_tasks/room_act.rs", "sign_body"),
 ];
+
+/// Doors that sign through another door, which makes the check of the signer:
+/// `(file, function, callee)`. The callee is itself in [`DOORS`].
+const DELEGATES: &[(&str, &str, &str)] = &[(
+    "src/trust_tasks/vault.rs",
+    "sign_trust_task",
+    "sign_envelope_with_uv",
+)];
 
 /// Not doors: `(file, function, why)`. Each signs, or builds a signer over a
 /// held key for, only what this VTA builds; or never a document's proof.
@@ -92,6 +102,12 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
         "src/operations/vault/mod.rs",
         "entry_siop_id_token",
         "vault/proxy-login's SIOP id_token, a JWT this VTA builds; never a Trust Task",
+    ),
+    (
+        "src/trust_tasks/vault.rs",
+        "handle_upsert",
+        "vault/upsert: asks which key the entry would sign with, to refuse one that is not its \
+         DID's; signs nothing",
     ),
     // ── keys/* operations over formats with no Trust Task proof ────────────
     (
@@ -362,19 +378,9 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
     ),
     // ── This VTA's own requests and responses ───────────────────────────────
     (
-        "src/trust_tasks/consent_request.rs",
-        "mint_signed_requests",
-        "this VTA's own consent/approve-request, as its own DID",
-    ),
-    (
-        "src/trust_tasks/consent.rs",
-        "maybe_wake_consent_approver",
-        "this VTA's own prompt to an approver, as its own DID",
-    ),
-    (
         "src/trust_tasks/mod.rs",
         "attach_proof_in_place_with",
-        "this VTA's own responses and requests, as its own DID",
+        "this VTA's own responses, requests and approval prompts, as its own DID",
     ),
     (
         "src/operations/room_issuance.rs",
@@ -384,13 +390,8 @@ const NOT_DOORS: &[(&str, &str, &str)] = &[
     ),
     (
         "src/trust_tasks/mod.rs",
-        "sign_as_authentication_with",
-        "this VTA's own responses, as its own DID",
-    ),
-    (
-        "src/trust_tasks/step_up.rs",
-        "mint_pending_step_up",
-        "this VTA's own auth/step-up/approve-request, as its own DID",
+        "attach_proof_set",
+        "this VTA's own responses, requests and approval prompts, as its own DID",
     ),
 ];
 
@@ -1011,6 +1012,61 @@ fn every_door_consults_the_signing_classification() {
             calls(&body, "general_signer_refusal") || calls(&body, "vault_gate"),
             "{file}::{function} signs a caller's document as a held DID and does not consult \
              signing_classification"
+        );
+    }
+}
+
+/// Each door asks who may have the document signed as its signer
+/// (`operations::standing_documents`), itself or through the door it calls, so
+/// a new door cannot be listed without it.
+#[test]
+fn every_door_checks_the_callers_authority_over_the_signer() {
+    const CHECK: &str = "require_authority_over_signer";
+    let dir = manifest_dir();
+    for (file, function) in DOORS {
+        let body = body_of(&dir, file, function);
+        let delegate = DELEGATES
+            .iter()
+            .find(|(f, n, _)| f == file && n == function);
+        let covered = match delegate {
+            Some((_, _, callee)) => {
+                assert!(
+                    DOORS.iter().any(|(_, n)| n == callee)
+                        && !DELEGATES.iter().any(|(_, n, _)| n == callee),
+                    "{callee} makes no check of its own"
+                );
+                calls(&body, callee)
+            }
+            None => calls(&body, CHECK),
+        };
+        assert!(
+            covered,
+            "{file}::{function} signs a caller's document as a held DID and does not call \
+             standing_documents::{CHECK}"
+        );
+    }
+}
+
+/// Each door holds the method its proof names to be the signer it asked about,
+/// itself, through the door it calls, or by asking about the method's own DID
+/// (`sign_body`).
+#[test]
+fn every_door_names_a_method_of_the_signer_it_checked() {
+    const CHECK: &str = "require_own_method";
+    let dir = manifest_dir();
+    for (file, function) in DOORS {
+        let body = body_of(&dir, file, function);
+        let covered = match DELEGATES
+            .iter()
+            .find(|(f, n, _)| f == file && n == function)
+        {
+            Some((_, _, callee)) => calls(&body, callee),
+            None if *function == "sign_body" => body.contains("key.verification_method"),
+            None => calls(&body, CHECK),
+        };
+        assert!(
+            covered,
+            "{file}::{function} does not call standing_documents::{CHECK}"
         );
     }
 }

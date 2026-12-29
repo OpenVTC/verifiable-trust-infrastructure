@@ -18,7 +18,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vta_sdk::trust_task_proof::{
-    DiProofError, TrustTaskVmResolver, verify_approval_proof_value, verify_trust_task_proof_value,
+    DiProofError, TrustTaskVmResolver, verify_approval_proof_value, verify_trust_task_issuer,
     verify_trust_task_proof_with,
 };
 
@@ -104,7 +104,7 @@ async fn vti_45_a_javascript_whole_second_document_verifies_as_received() {
     );
 
     assert_eq!(
-        verify_trust_task_proof_value(&doc, &resolver())
+        verify_trust_task_issuer(&doc, &resolver())
             .await
             .expect("verifies as received"),
         did
@@ -164,7 +164,7 @@ async fn vti_45_every_measured_rewrite_verifies_as_received() {
             None,
         );
         assert_eq!(
-            verify_trust_task_proof_value(&doc, &resolver()).await.ok(),
+            verify_trust_task_issuer(&doc, &resolver()).await.ok(),
             Some(did.clone()),
             "{name}"
         );
@@ -186,9 +186,7 @@ async fn vti_45_a_signed_proof_nonce_verifies_as_received() {
         Some("n-0451"),
     );
     assert_eq!(
-        verify_trust_task_proof_value(&doc, &resolver())
-            .await
-            .unwrap(),
+        verify_trust_task_issuer(&doc, &resolver()).await.unwrap(),
         did
     );
 }
@@ -223,7 +221,7 @@ async fn vti_45_tampering_is_still_refused() {
         ("null member removed", null_dropped),
         ("proof created spelling", created),
     ] {
-        let err = verify_trust_task_proof_value(&doc, &resolver())
+        let err = verify_trust_task_issuer(&doc, &resolver())
             .await
             .expect_err(name);
         assert!(
@@ -251,7 +249,7 @@ async fn vti_45_an_uncarried_proof_member_is_refused_by_name() {
         None,
     );
     doc["proof"]["unrecognised"] = json!("c-1");
-    let err = verify_trust_task_proof_value(&doc, &resolver())
+    let err = verify_trust_task_issuer(&doc, &resolver())
         .await
         .unwrap_err();
     assert!(
@@ -300,7 +298,7 @@ async fn vti_45_purpose_binding_holds_on_the_received_form() {
         })
     ));
     // An assertion-only key does not make an `authentication` proof.
-    let err = verify_trust_task_proof_value(&operational, &resolver())
+    let err = verify_trust_task_issuer(&operational, &resolver())
         .await
         .unwrap_err();
     assert!(
@@ -316,12 +314,12 @@ async fn vti_45_a_missing_proof_is_no_proof() {
     let (did, _) = holder();
     let mut doc = javascript_document(&did);
     assert!(matches!(
-        verify_trust_task_proof_value(&doc, &resolver()).await,
+        verify_trust_task_issuer(&doc, &resolver()).await,
         Err(DiProofError::NoProof)
     ));
     doc["proof"] = Value::Null;
     assert!(matches!(
-        verify_trust_task_proof_value(&doc, &resolver()).await,
+        verify_trust_task_issuer(&doc, &resolver()).await,
         Err(DiProofError::NoProof)
     ));
 }

@@ -14,6 +14,10 @@
 //! update, rotate, delete, its log or key event log) stays with its method's
 //! own operations.
 
+#[cfg(feature = "webvh")]
+pub mod held_change;
+#[cfg(feature = "webvh")]
+pub mod holder_record;
 pub mod plans;
 pub mod primary;
 pub mod role_keys;
@@ -181,6 +185,7 @@ impl<'a> DidStores<'a> {
 
     fn persona(&self) -> PersonaStores<'a> {
         PersonaStores {
+            approvers: None,
             keys_ks: self.keys_ks,
             #[cfg(feature = "webvh")]
             webvh_ks: self.webvh_ks,

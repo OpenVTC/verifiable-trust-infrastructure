@@ -39,9 +39,9 @@ pub enum UpdateDidWebvhError {
     #[error("invalid document: {0}")]
     InvalidDocument(String),
 
-    /// Caller-supplied witness configuration is invalid (witness DID
-    /// did not resolve, malformed witness entry, …).
-    #[error("invalid witness configuration: {0}")]
+    /// Witnesses this VTA does not support yet: the caller names some, or the
+    /// log's next entry needs proofs by those it already names.
+    #[error("witnesses not supported: {0}")]
     InvalidWitness(String),
 
     /// Caller-supplied watcher URL is invalid (parse error, wrong
@@ -151,6 +151,13 @@ pub enum UpdateDidWebvhError {
     #[error("keyRoleIdentity: {0}")]
     KeyRoleIdentity(String),
 
+    /// The new document brings a key into the DID of an access-control subject
+    /// whose entry the caller could not write (`operations::subject_authority`).
+    /// Answered as a refusal, unlike [`Self::Forbidden`]: the caller already
+    /// administers the DID's context, so the DID is no secret to it.
+    #[error("{0}")]
+    SubjectAuthority(String),
+
     /// Failed to publish the new log entry to the webvh hosting server.
     /// The local log was written successfully; the operator can retry
     /// publication independently.
@@ -211,6 +218,7 @@ impl From<UpdateDidWebvhError> for AppError {
                 tracing::debug!(detail = %msg, "webvh DID not reachable by this caller");
                 AppError::NotFound(DID_NOT_REACHABLE.into())
             }
+            UpdateDidWebvhError::SubjectAuthority(msg) => AppError::Forbidden(msg),
             UpdateDidWebvhError::Conflict(msg) => AppError::Conflict(msg),
             UpdateDidWebvhError::InvalidDocument(msg)
             | UpdateDidWebvhError::InvalidWitness(msg)

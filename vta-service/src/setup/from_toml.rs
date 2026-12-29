@@ -2631,8 +2631,11 @@ async fn register_vta_did_on_host(
         .await
         .map_err(|e| format!("load the VTA's signing key to register it: {e}"))?,
     );
+    bridge.set_proof_set_peers(service_state_ks.clone());
     let resolver = vta_sdk::resolver::shared_did_resolver_from_env().await?;
     let deps = operations::did_webvh::WebvhDeps {
+        approvers: None,
+        acl_ks: None,
         delete_cascade: None,
         keys_ks,
         imported_ks,
@@ -2789,6 +2792,7 @@ async fn create_simple_webvh_did(
     };
 
     let deps = operations::did_webvh::CreateDidWebvhDeps {
+        approvers: None,
         keys_ks,
         imported_ks,
         contexts_ks,
@@ -2890,6 +2894,7 @@ async fn create_vta_did_webvh_level2(
     let no_bridge: Arc<crate::didcomm_bridge::DIDCommBridge> =
         Arc::new(crate::didcomm_bridge::DIDCommBridge::placeholder());
     let deps = operations::did_webvh::CreateDidWebvhDeps {
+        approvers: None,
         keys_ks,
         imported_ks,
         contexts_ks,
@@ -2972,6 +2977,7 @@ async fn create_vta_did_webs(
         webs_ks,
         did_templates_ks: None,
         acl_ks: None,
+        approvers: None,
         audit,
         key_engine,
         config,

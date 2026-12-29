@@ -62,6 +62,73 @@ pub fn horizon_secs(ttl_secs: Option<u32>) -> i64 {
     i64::from(ttl_secs.unwrap_or(0)).max(VERIFIER_CACHE_CAP_SECS)
 }
 
+/// The delivery wait used for a mediator whose message expiry the VTA does not
+/// know: 7 days, the least CONVENTIONS §8 allows.
+pub const UNKNOWN_DELIVERY_WAIT_SECS: i64 = 7 * 86_400;
+
+/// The longest time a message sent to the DID of `documents` can wait before
+/// its holder receives it (CONVENTIONS §8, "The delivery wait").
+///
+/// Zero only where every document is known and none names a mediator. No task
+/// tells a VTA a mediator's message expiry, so any mediator counts as one with
+/// an unknown expiry ([`UNKNOWN_DELIVERY_WAIT_SECS`]). So does a document that
+/// is not known (`None`) and a messaging service in a form this cannot read:
+/// too long keeps a key readable to its holder alone, too short loses messages
+/// for good.
+pub fn delivery_wait_secs<'a>(documents: impl IntoIterator<Item = Option<&'a Value>>) -> i64 {
+    if documents
+        .into_iter()
+        .any(|d| d.is_none_or(names_a_mediator))
+    {
+        UNKNOWN_DELIVERY_WAIT_SECS
+    } else {
+        0
+    }
+}
+
+/// Whether a DIDComm or TSP service of `document` is reached through another
+/// DID: a `did:` endpoint, or routing keys.
+fn names_a_mediator(document: &Value) -> bool {
+    let is_messaging = |service: &Value| {
+        let known = |t: &Value| {
+            matches!(
+                t.as_str(),
+                Some(crate::posture::DIDCOMM_SERVICE_TYPE | crate::posture::TSP_SERVICE_TYPE)
+            )
+        };
+        match service.get("type") {
+            Some(Value::Array(types)) => types.iter().any(known),
+            Some(t) => known(t),
+            None => false,
+        }
+    };
+    match document.get("service") {
+        None => false,
+        Some(Value::Array(services)) => services
+            .iter()
+            .filter(|s| is_messaging(s))
+            .any(|s| !s.get("serviceEndpoint").is_some_and(is_direct)),
+        Some(_) => true,
+    }
+}
+
+/// Whether a `serviceEndpoint` is read in full and names no DID to route
+/// through.
+fn is_direct(endpoint: &Value) -> bool {
+    match endpoint {
+        Value::String(uri) => !uri.is_empty() && !uri.starts_with("did:"),
+        Value::Array(all) => !all.is_empty() && all.iter().all(is_direct),
+        Value::Object(o) => {
+            o.get("uri").is_some_and(|u| u.is_string() && is_direct(u))
+                && ["routingKeys", "routing_keys"].iter().all(|k| {
+                    o.get(*k)
+                        .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Why a rotation cannot be planned.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -324,7 +391,28 @@ impl Switch {
             .unwrap_or_else(|| activates_at.saturating_add(DEFAULT_OVERLAP_SECS))
             .max(floor)
     }
+
+    /// [`Self::effective_overlap_until`] where the publication waited for the
+    /// holder of the role: a switch the horizon moved past `activates_at`
+    /// moves the end of the overlap by as much
+    /// (`vta/dids/keys/rotate/1.6`, *A role held outside the VTA*, item 4).
+    pub fn moved_overlap_until(&self, activates_at: i64) -> i64 {
+        let moved = self
+            .activates_at
+            .map_or(0, |asked| activates_at.saturating_sub(asked).max(0));
+        Self {
+            overlap_until: self.overlap_until.map(|at| at.saturating_add(moved)),
+            ..self.clone()
+        }
+        .effective_overlap_until(activates_at)
+    }
 }
+
+/// The `switch_at` of a successor that no version publishes yet: it was
+/// delivered to the service that holds the role, and is published once that
+/// service has proved it holds it (CONVENTIONS §22.3). It reads as `staged`
+/// for as long as the row says so, and activation replaces the row.
+pub const UNPUBLISHED: i64 = i64::MAX;
 
 /// Which side of a planned rotation a key is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +492,37 @@ impl ScheduledState {
 }
 
 impl KeySchedule {
+    /// The row of `key_id`, a successor delivered to its holder and not yet
+    /// published ([`UNPUBLISHED`]).
+    pub fn unpublished(
+        key_id: &str,
+        did: &str,
+        role: &str,
+        rotation_id: &str,
+        switch: &Switch,
+        initiated_by: &str,
+    ) -> Self {
+        Self {
+            key_id: key_id.to_string(),
+            did: did.to_string(),
+            role: role.to_string(),
+            rotation_id: rotation_id.to_string(),
+            side: ScheduleSide::Successor,
+            counterpart: switch.replaces.clone(),
+            started_in_version_id: String::new(),
+            cache_horizon_at: UNPUBLISHED,
+            switch_at: UNPUBLISHED,
+            overlap_until: UNPUBLISHED,
+            auto_retire: switch.auto_retire,
+            initiated_by: Some(initiated_by.to_string()),
+        }
+    }
+
+    /// Whether no version publishes this key yet.
+    pub fn is_unpublished(&self) -> bool {
+        self.switch_at == UNPUBLISHED
+    }
+
     /// The key's state at `now`.
     pub fn state_at(&self, now: i64) -> ScheduledState {
         match (self.side, now >= self.switch_at) {

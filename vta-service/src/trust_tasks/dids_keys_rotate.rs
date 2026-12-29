@@ -33,10 +33,17 @@ fn is_1_3(doc: &TrustTask<Value>) -> bool {
     doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3
 }
 
+fn is_1_6(doc: &TrustTask<Value>) -> bool {
+    doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6
+}
+
 /// Read `doc`'s payload against its version's generated type.
 #[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
-    if is_1_3(doc) {
+    if is_1_6(doc) {
+        super::helpers::parse_payload::<vti_specs::vta::dids::keys::rotate::v1_6::Payload>(doc)
+            .map(|_| ())
+    } else if is_1_3(doc) {
         super::helpers::parse_payload::<vti_specs::vta::dids::keys::rotate::v1_3::Payload>(doc)
             .map(|_| ())
     } else if is_1_2(doc) {
@@ -54,7 +61,10 @@ fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
 /// it against the schema on the way out.
 #[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOutcome> {
-    let checked = if is_1_3(doc) {
+    let checked = if is_1_6(doc) {
+        serde_json::from_value::<vti_specs::vta::dids::keys::rotate::v1_6::Response>(response)
+            .and_then(serde_json::to_value)
+    } else if is_1_3(doc) {
         serde_json::from_value::<vti_specs::vta::dids::keys::rotate::v1_3::Response>(response)
             .and_then(serde_json::to_value)
     } else if is_1_2(doc) {
@@ -119,6 +129,31 @@ pub(super) fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
                 end_of_overlap(&doc.payload, f.terse())
             ),
         }
+    })
+}
+
+/// [`step_up_reason`] for a role a service holds: who is given the new key
+/// first, and that nothing is published until it has it.
+fn held_step_up_reason(doc: &TrustTask<Value>, holders: &[String]) -> String {
+    let did = doc.payload["did"].as_str().unwrap_or("the identity");
+    let role = doc.payload["role"].as_str().unwrap_or("");
+    let auto = doc.payload["autoRetire"].as_bool().unwrap_or(true);
+    let end = if auto {
+        "This VTA then retires the old key itself at the end of the overlap, on your authority, \
+         unless your access or its policy no longer allows it (autoRetire)"
+    } else {
+        "The old key then stays published until retired by request (autoRetire: false)"
+    };
+    super::dids_step_up::fit_reason(None, |f| {
+        let to = match holders {
+            [one] => f.id(one),
+            many => format!("{} services", many.len()),
+        };
+        format!(
+            "Rotate the {role} key of {}: the new key goes to {to}, which holds the present one, \
+             and is published once it proves it has it. {end}",
+            f.id(did)
+        )
     })
 }
 
@@ -190,6 +225,18 @@ pub(super) async fn handle_keys_rotate(
         Ok(KeyRoleRotate::AwaitingStepUp(plan)) => {
             let reason = step_up_reason(&doc, plan.base_version_id.as_deref().unwrap_or("?"));
             hold_for_step_up(state, &doc, &plan, &reason).await
+        }
+        Ok(KeyRoleRotate::AwaitingStepUpHeld { plan, holders }) => {
+            let reason = held_step_up_reason(&doc, &holders);
+            hold_for_step_up(state, &doc, &plan, &reason).await
+        }
+        Ok(KeyRoleRotate::WaitingForHolder(response)) => {
+            // Told at once; the sweep of the push engine is behind it.
+            super::held_changes::send_due(state).await;
+            match conform(&doc, response) {
+                Ok(r) => success_response(&doc, r),
+                Err(r) => r,
+            }
         }
         Ok(KeyRoleRotate::Applied(response)) => {
             // A collected session of the identity re-reads its keys now.
