@@ -11,6 +11,9 @@
 //! - **abort** ends a change nothing of which can have been published, and
 //!   destroys its new keys.
 //!
+//! Both need the rights a change to a DID's keys does
+//! (`operations::key_authority`), as the rotation that started it did.
+//!
 //! A party to the change (its holder, or the identity itself) moves it by
 //! neither, whatever its entry allows. A credential that was ever given the
 //! identity's private keys may be a service's, so its request needs an approval
@@ -32,6 +35,7 @@ use crate::operations::did_webvh::key_roles_held as held;
 use crate::operations::dids::held_change::{self, Advance, Gate, HeldChange, State, StepRefusal};
 use crate::operations::dids::plans::PlanStore;
 use crate::operations::dids::{self, DidStores, holder_record};
+use crate::operations::key_authority;
 use vti_specs::vta::dids::changes as spec;
 
 /// The audit action of an administrator's word for a holder.
@@ -232,6 +236,17 @@ async fn find(
             "changing the keys of {did} needs the admin role in context `{context_id}`"
         )));
     }
+    if let Some(why) = key_authority::refusal(
+        auth,
+        Some(&context_id),
+        Some(did),
+        key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?
+    {
+        return Err(Refused::Denied(why));
+    }
     let log_did = holder_record::log_did(deps.webvh_ks, did).await?;
     let change = held_change::changes(deps.webvh_ks, &log_did)
         .await?
@@ -246,6 +261,8 @@ async fn find(
         ));
     }
     let change = change.ok_or_else(|| unknown(id))?;
+    // Directly before the change is moved.
+    crate::auth::standing::recheck(auth).await?;
     Ok(Found { log_did, change })
 }
 

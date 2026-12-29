@@ -98,7 +98,7 @@ impl Service {
         let config = self.state().config.read().await.clone();
         let resolver = self.state().did_resolver.as_ref().unwrap();
         let deps = AppendDeps::from_app_state(self.state(), &config, resolver);
-        let done = key_roles_held::run(&deps).await.unwrap();
+        let done = key_roles_held::run(self.state(), &deps).await.unwrap();
         auto_retire_due(self.state(), &deps).await.unwrap();
         done.into_iter().map(|(_, step)| step).collect()
     }
@@ -583,6 +583,87 @@ async fn who_holds_the_keys_and_who_may_change_them_are_read_again_before_publis
     vti_common::acl::delete_acl_entry(&s.state().acl_ks, &s.admin.auth.did)
         .await
         .unwrap();
+    let before = s.document().await;
+    step!(s, Step::Withheld(_));
+    assert_eq!(s.document().await, before);
+    admin_entry(&s.held.h, &s.admin).await;
+    step!(s, Step::Published { .. });
+}
+
+/// The whole way, for an administrator with the claims a session has: each step
+/// asks for its entry, and the VTA goes on without a request on that entry alone.
+#[tokio::test]
+async fn a_context_administrators_rotation_runs_to_its_end() {
+    let s = Service::new().await;
+    let sk = SigningKey::from_bytes(&[0x51; 32]);
+    let mut auth = auth_as(&did_key(&sk).0, Role::Admin, &[CONTEXT]);
+    auth.session_id = "session".into();
+    auth.amr = vec!["did".into()];
+    let who = Caller { sk, auth };
+    admin_entry(&s.held.h, &who).await;
+    let ask = async |payload: Value| {
+        let asked = s.ask(&who, ROTATE_1_6, payload);
+        crate::auth::standing::on_entry(s.state(), &who.auth, || asked).await
+    };
+
+    let mut apply = json!({ "did": s.held.did, "role": "messaging" });
+    let b = ask(apply.clone()).await;
+    apply["previewId"] = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let rotation = apply["previewId"].as_str().expect("a preview").to_string();
+    let hold = ask(apply.clone()).await;
+    s.held.h.approve(&who, &hold).await;
+    let b = ask(apply).await;
+    assert_eq!(b["payload"]["outcome"], "waitingForHolder", "{b}");
+    let change = b["payload"]["change"].clone();
+    let cid = change["changeId"].as_str().unwrap().to_string();
+    let (new, old) = (id(&change, "successors"), id(&change, "predecessors"));
+
+    s.holder_answers(&cid, "loaded").await;
+    step!(s, Step::Published { .. });
+    assert!(s.lists(&new).await && s.lists(&old).await);
+    s.pass_time(&rotation, DAY + 60).await;
+    step!(s, Step::Asked(_));
+    s.pass_time(&rotation, DAY + 60).await;
+    s.holder_answers(&cid, "switched").await;
+    s.pass().await;
+    assert!(s.lists(&new).await && !s.lists(&old).await);
+}
+
+/// Moving a key change takes the rights any change to a DID's keys does: the
+/// administrator's word and the end of a change ask for them, and so does the
+/// entry the VTA publishes for the administrator who started it.
+#[tokio::test]
+async fn an_administrator_without_the_right_to_mint_moves_no_key_change() {
+    let s = Service::new().await;
+    let (change, _) = s.rotate("messaging").await;
+    let cid = change["changeId"].as_str().unwrap().to_string();
+    let narrowed = async |whose: &Caller| {
+        let mut e = admin_entry(&s.held.h, whose).await;
+        e.capabilities = vec![Capability::VaultRead];
+        vti_common::acl::store_acl_entry(&s.state().acl_ks, &e)
+            .await
+            .unwrap();
+    };
+
+    let mut other = Caller::context_admin();
+    other.auth.session_id = "session".into();
+    other.auth.amr = vec!["did".into()];
+    narrowed(&other).await;
+    let end = json!({ "did": s.held.did, "changeId": cid });
+    let mut word = end.clone();
+    word["holder"] = json!(s.held.auth.did);
+    word["gate"] = json!("loaded");
+    word["reason"] = json!("loaded by hand");
+    for (task, payload) in [(ADVANCE, word), (ABORT, end)] {
+        let asked = s.ask(&other, task, payload);
+        let b = crate::auth::standing::on_entry(s.state(), &other.auth, || asked).await;
+        assert_eq!(code(&b), "permissionDenied", "{task}: {b}");
+        assert!(b.to_string().contains("key-mint"), "{task}: {b}");
+    }
+    assert_eq!(s.change(&cid).await["state"], "waitingForHolder");
+
+    s.holder_answers(&cid, "loaded").await;
+    narrowed(&s.admin).await;
     let before = s.document().await;
     step!(s, Step::Withheld(_));
     assert_eq!(s.document().await, before);

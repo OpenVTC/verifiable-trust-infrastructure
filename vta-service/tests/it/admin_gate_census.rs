@@ -73,6 +73,12 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
         "a change to a key-role identity",
     ),
     (
+        "operations/did_webvh/key_roles_held.rs",
+        0,
+        1,
+        "a delivered rotation, on its initiator's entry",
+    ),
+    (
         "operations/did_webvh/key_roles_posture.rs",
         0,
         1,
@@ -313,6 +319,12 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
         6,
         0,
         "consents; one of no context: `require_authority_over_all`",
+    ),
+    (
+        "trust_tasks/dids_changes.rs",
+        0,
+        1,
+        "a word for a holder, and the end of a change",
     ),
     (
         "trust_tasks/contexts.rs",

@@ -644,6 +644,8 @@ async fn rotate(
         return if holders.is_empty() {
             apply(deps, auth, &request, &head, preview_id, level).await
         } else {
+            // Directly before its new keys are staged.
+            crate::auth::standing::recheck(auth).await?;
             deliver(deps, auth, &request, &head, preview_id, level, holders).await
         };
     }

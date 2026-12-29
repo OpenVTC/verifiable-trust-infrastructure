@@ -387,7 +387,7 @@ pub fn spawn(
             }
             // Then the rotations delivered to the services that hold the keys
             // (CONVENTIONS §22.3): what their answers and the clock allow.
-            match super::key_roles_held::run(&deps).await {
+            match super::key_roles_held::run(&state, &deps).await {
                 Ok(done) => {
                     use super::key_roles_held::Step;
                     if done

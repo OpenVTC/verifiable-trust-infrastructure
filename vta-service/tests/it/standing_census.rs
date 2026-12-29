@@ -68,6 +68,12 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         ASKS,
+        "operations/did_webvh/key_roles_rotate.rs",
+        1,
+        "new keys are staged for the service that holds the old ones",
+    ),
+    (
+        ASKS,
         "operations/did_webvh/mod.rs",
         1,
         "the host gave an address; the DID is recorded and published",
@@ -131,6 +137,12 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         "trust_tasks/cred_vault.rs",
         1,
         "the issuer was looked up; the credential is stored",
+    ),
+    (
+        ASKS,
+        "trust_tasks/dids_changes.rs",
+        1,
+        "a key change is moved or ended",
     ),
     (
         ASKS,
@@ -235,6 +247,12 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         "operations/did_webvh/key_roles_auto_retire.rs",
         2,
         "a retirement on its initiator's entry",
+    ),
+    (
+        "standing::on_entry(",
+        "operations/did_webvh/key_roles_held.rs",
+        1,
+        "a delivered rotation, published on its initiator's entry",
     ),
     (
         "standing::to_its_end(",
@@ -618,7 +636,7 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
         "operations/dids/held_change.rs",
         "open",
         Nothing,
-        "no task opens a held change yet",
+        "a change its caller was asked about; publishing it reads its initiator's entry again",
     ),
     (
         "operations/hcp.rs",
