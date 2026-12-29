@@ -668,6 +668,32 @@
     "typeUri": "urn:openvtc:vtc:vetting:withdrawal-review"
   },
   {
+    "kind": "vetting.vetter.review",
+    "name": "vetter review",
+    "payload": {
+      "joinedAt": "2026-09-20T09:00:00Z",
+      "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+    },
+    "summary": {
+      "effect": "{member}, a member since {joinedAt}, was named a vetter automatically. No record is left of how they were admitted, so that grant has been revoked. Approving names them a vetter again, by your own decision; declining leaves them a member who is not a vetter.",
+      "fields": {
+        "member": {
+          "format": "did",
+          "pointer": "/member",
+          "value": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+        },
+        "joinedAt": {
+          "format": "datetime",
+          "pointer": "/joinedAt",
+          "value": "2026-09-20T09:00:00Z"
+        }
+      },
+      "templateDigest": "zQmSKWnQDHfeJqoPZjve8smz1WDKg7qhUkhppm1CXR1zH3x",
+      "title": "Name {member} a vetter again or leave the grant revoked"
+    },
+    "typeUri": "urn:openvtc:vtc:vetting:vetter-review"
+  },
+  {
     "kind": "member.admit",
     "name": "add a member directly",
     "payload": {

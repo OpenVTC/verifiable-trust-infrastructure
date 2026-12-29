@@ -233,6 +233,11 @@ pub enum Act {
     /// of `vtc.vetting.manage` to keep the member or start their removal. The
     /// subject is the member.
     VettingReview,
+    /// A **queue** item: the sweep revoked a member's automatic vetter grant
+    /// because no record is left of how they were admitted, for a holder of
+    /// `vtc.vetting.manage` to name them a vetter by hand or not. The subject
+    /// is the member.
+    VetterReview,
     /// A **queue** item: a member's report of a community event (`vtc/events/report`,
     /// VTI-EVT-081), for a holder of `vtc.events.manage` (unqualified) to uphold — which
     /// cancels the event as `vtc/events/cancel` would — or dismiss. The subject is the event.
@@ -366,6 +371,7 @@ impl Act {
             Self::BreakGlassReview => "git-ns/right/ratify",
             Self::JoinReview => "vtc/join-requests/decide",
             Self::VettingReview => "vtc/vetting/revocations",
+            Self::VetterReview => "vtc/vetting/vetters/grant",
             Self::EventReportReview => "VTI-EVT-081",
             Self::RoomDidRetirementReview => "rooms/owner/retire",
             Self::ElectionBallotBoxReview => "VTI-VOT-012",
@@ -402,7 +408,7 @@ impl Act {
             Self::OperatorWrite => "administrators",
             Self::BreakGlassReview => "namespace-administrators-except-subject",
             Self::JoinReview => "join-deciders",
-            Self::VettingReview => "vetting-managers-except-subject",
+            Self::VettingReview | Self::VetterReview => "vetting-managers-except-subject",
             Self::EventReportReview => "event-managers",
             Self::RoomDidRetirementReview
             | Self::ExpediteRoomRemoval
@@ -432,6 +438,7 @@ impl Act {
                 | Self::BreakGlassReview
                 | Self::JoinReview
                 | Self::VettingReview
+                | Self::VetterReview
                 | Self::DirectAdmission
         )
     }
@@ -446,6 +453,7 @@ impl Act {
             Self::BreakGlassReview
                 | Self::JoinReview
                 | Self::VettingReview
+                | Self::VetterReview
                 | Self::EventReportReview
                 | Self::RoomDidRetirementReview
                 | Self::ElectionBallotBoxReview
@@ -479,7 +487,9 @@ impl Act {
             // as its stake; unqualified is the community-wide holder.
             Self::BreakGlassReview => vec![CapRef::all(Capability::GitNsAdmin)],
             Self::JoinReview => vec![CapRef::all(Capability::JoinDecide)],
-            Self::VettingReview => vec![CapRef::all(Capability::VettingManage)],
+            Self::VettingReview | Self::VetterReview => {
+                vec![CapRef::all(Capability::VettingManage)]
+            }
             Self::EventReportReview => vec![CapRef::all(Capability::EventsManage)],
             Self::RoomDidRetirementReview
             | Self::ExpediteRoomRemoval
@@ -533,6 +543,7 @@ impl Act {
             Self::BreakGlassReview => s::KIND_BREAK_GLASS_REVIEW,
             Self::JoinReview => s::KIND_JOIN_REVIEW,
             Self::VettingReview => s::KIND_VETTING_REVIEW,
+            Self::VetterReview => s::KIND_VETTER_REVIEW,
             Self::EventReportReview => s::KIND_EVENT_REPORT_REVIEW,
             Self::RoomDidRetirementReview => s::KIND_ROOM_DID_RETIREMENT_REVIEW,
             Self::ElectionBallotBoxReview => s::KIND_ELECTION_BALLOT_BOX_REVIEW,
@@ -668,7 +679,7 @@ pub fn may_decide(entry: &VtcAclEntry, act: Act, stake: &[CapRef], now: u64) -> 
     match act {
         // A criterion-qualified vetting manager manages vetting too; the
         // removal this item can start applies its own rules.
-        Act::VettingReview => entry.can_any(Capability::VettingManage),
+        Act::VettingReview | Act::VetterReview => entry.can_any(Capability::VettingManage),
         _ => stake.iter().all(|c| entry.holds(c)),
     }
 }
@@ -1948,6 +1959,7 @@ pub(crate) fn requester_still_authorized(
         Act::BreakGlassReview
         | Act::JoinReview
         | Act::VettingReview
+        | Act::VetterReview
         | Act::EventReportReview
         | Act::RoomDidRetirementReview
         | Act::ElectionBallotBoxReview => true,
@@ -2029,6 +2041,7 @@ pub(crate) async fn pin_for(
         Act::BreakGlassReview
         | Act::JoinReview
         | Act::VettingReview
+        | Act::VetterReview
         | Act::EventReportReview
         | Act::RoomDidRetirementReview
         | Act::ElectionBallotBoxReview => json!(subject),

@@ -766,3 +766,55 @@ async fn vti_evt_081_dismissing_a_report_leaves_the_event() {
             .all(|r| r.closed)
     );
 }
+
+/// A vetter review names the member a vetter or leaves them as they are, by the
+/// decider's own authority; a grant made elsewhere closes it.
+#[tokio::test]
+async fn a_vetter_review_grants_by_hand_or_leaves_the_grant_revoked() {
+    use super::summary::KIND_VETTER_REVIEW;
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let a = admin(state).await;
+    let by_hand = async |did: &str| {
+        crate::vetting::vetters::live_grant(state, did, std::time::SystemTime::now())
+            .await
+            .unwrap()
+            .is_some_and(|g| !g.auto_granted)
+    };
+    for approve in [Some(true), Some(false), None] {
+        let m = Party::new();
+        seed(state, &m.did, AdminAuthority::none()).await;
+        let member = get_member(&state.members_ks, &m.did)
+            .await
+            .unwrap()
+            .unwrap();
+        super::queues::raise_vetter_review(state, &member, Uuid::new_v4())
+            .await
+            .unwrap();
+        let rec = items_of_kind(state, KIND_VETTER_REVIEW)
+            .await
+            .into_iter()
+            .find(|r| r.subject == m.did)
+            .unwrap();
+        let deciders: Vec<&str> = rec.approvers.iter().map(|s| s.did.as_str()).collect();
+        assert_eq!(deciders, vec![a.did.as_str()], "never the member");
+        match approve {
+            Some(yes) => {
+                decide_as(state, &a.did, &rec.id, yes, None).await.unwrap();
+            }
+            None => {
+                let body = serde_json::from_value(json!({ "memberDid": m.did })).unwrap();
+                crate::vetting::vetters::grant(state, &a.did, &body)
+                    .await
+                    .unwrap();
+                super::sweep_once(state).await.unwrap();
+            }
+        }
+        assert_eq!(by_hand(&m.did).await, approve != Some(false));
+        let expected = match approve {
+            Some(false) => Status::Declined,
+            _ => Status::Completed,
+        };
+        assert_eq!(item(state, &rec.id).await.status, expected);
+    }
+}

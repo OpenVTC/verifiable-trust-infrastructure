@@ -494,6 +494,25 @@ async fn taken_back(
     }))
 }
 
+/// Before the sweep revokes the automatic grant of a member nothing on record
+/// says how was admitted, put the question to an administrator.
+async fn ask_an_administrator(
+    state: &AppState,
+    did: &str,
+    now: SystemTime,
+) -> Result<(), AppError> {
+    let Some(grant) = vetters::live_grant(state, did, now)
+        .await?
+        .filter(|g| g.auto_granted)
+    else {
+        return Ok(());
+    };
+    if let Some(member) = get_member(&state.members_ks, did).await? {
+        crate::admin_actions::queues::raise_vetter_review(state, &member, grant.id).await?;
+    }
+    Ok(())
+}
+
 /// Run one sweep now, whatever the configuration says, record it as the last
 /// sweep, and audit it.
 ///
@@ -566,6 +585,11 @@ pub async fn run_sweep(state: &AppState) -> Result<AutoGrantSweep, AppError> {
                 }
             }
             Ok(Decision::Deny) => {
+                if facts.admitted_via == AdmittedVia::Unknown
+                    && let Err(e) = ask_an_administrator(state, &facts.did, now).await
+                {
+                    warn!(member = %facts.did, error = %e, "the vetter review could not be raised");
+                }
                 match vetters::revoke_auto_grants(state, &actor, &facts.did).await {
                     Ok(n) => {
                         revoked += n;

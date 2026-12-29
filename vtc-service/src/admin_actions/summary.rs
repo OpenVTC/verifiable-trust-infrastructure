@@ -94,6 +94,9 @@ pub const KIND_BREAK_GLASS_REVIEW: &str = "gitNs.breakGlass.review";
 pub const KIND_JOIN_REVIEW: &str = "member.join.review";
 /// A withdrawn vetting statement a current membership rests on.
 pub const KIND_VETTING_REVIEW: &str = "vetting.withdrawal.review";
+/// An automatic vetter grant the sweep revoked for want of any record of how
+/// its member was admitted.
+pub const KIND_VETTER_REVIEW: &str = "vetting.vetter.review";
 /// A member's report of a community event (VTI-EVT-081).
 pub const KIND_EVENT_REPORT_REVIEW: &str = "events.report.review";
 /// A removed community room whose DID the community's VTA has not deleted (#3179).
@@ -140,6 +143,8 @@ pub const BREAK_GLASS_REVIEW_URI: &str = "urn:openvtc:vtc:git-ns:break-glass-rev
 pub const JOIN_REVIEW_URI: &str = "urn:openvtc:vtc:join:review";
 /// The record type a vetting withdrawal review is raised under.
 pub const VETTING_REVIEW_URI: &str = "urn:openvtc:vtc:vetting:withdrawal-review";
+/// The record type a vetter review is raised under.
+pub const VETTER_REVIEW_URI: &str = "urn:openvtc:vtc:vetting:vetter-review";
 /// The record type an event report review is raised under.
 pub const EVENT_REPORT_REVIEW_URI: &str = "urn:openvtc:vtc:events:report-review";
 /// The record type a removed room's DID retirement review is raised under.
@@ -433,6 +438,11 @@ const MEMBER_MAKE_MEMBERSHIP_EFFECT: &str = "{subject} keeps exactly the role an
                                              access-control entry holds, and becomes a member: a \
                                              member record and membership credentials are \
                                              issued, without a join request.";
+const VETTER_REVIEW_EFFECT: &str = "{member}, a member since {joinedAt}, was named a vetter \
+                                    automatically. No record is left of how they were admitted, so \
+                                    that grant has been revoked. Approving names them a vetter \
+                                    again, by your own decision; declining leaves them a member \
+                                    who is not a vetter.";
 const VETTING_REVIEW_EFFECT: &str = "{issuer} withdrew the vetting statement {statementId}, which \
                                      {member}'s admission counted. Keeping the member records that \
                                      the admission stands; starting removal sends it through \
@@ -1282,6 +1292,16 @@ pub const TEMPLATES: &[Template] = &[
         ],
     },
     Template {
+        kind: KIND_VETTER_REVIEW,
+        type_uri: VETTER_REVIEW_URI,
+        title: "Name {member} a vetter again or leave the grant revoked",
+        effect: VETTER_REVIEW_EFFECT,
+        fields: &[
+            f("member", "/member", "did"),
+            f("joinedAt", "/joinedAt", "datetime"),
+        ],
+    },
+    Template {
         kind: KIND_MEMBER_ADMIT,
         type_uri: MEMBERS_ADMIT,
         title: "Add {subject} as a member, holding {role}",
@@ -1585,6 +1605,11 @@ pub const PINNED: &[(&str, &str, &str)] = &[
         KIND_ELECTION_BALLOT_BOX_REVIEW,
         ELECTION_BALLOT_BOX_REVIEW_URI,
         "zQmdTWjp5zvf6hvsfLfM8TmPag1Wdxjao3c3v2zcy8K6L59",
+    ),
+    (
+        KIND_VETTER_REVIEW,
+        VETTER_REVIEW_URI,
+        "zQmSKWnQDHfeJqoPZjve8smz1WDKg7qhUkhppm1CXR1zH3x",
     ),
     (
         KIND_MEMBER_ADMIT,
