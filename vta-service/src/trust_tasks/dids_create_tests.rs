@@ -516,6 +516,49 @@ async fn create_1_2_a_template_floor_refuses_a_lower_level() {
     );
 }
 
+/// A controller a template names, other than the DID, needs the rights for a key
+/// of the caller's.
+#[tokio::test]
+async fn a_template_with_another_controller_needs_the_rights_for_a_key() {
+    use crate::auth::standing;
+    use vti_common::acl::{AclEntry, Capability, Role};
+    let h = H::new(103).await;
+    for (name, controller) in [("vtc-own", "{DID}"), ("vtc-other", "{URL}")] {
+        store_variant(&h, name, |t| {
+            t["document"]["controller"] = json!(controller)
+        })
+        .await;
+    }
+    let auth = AuthClaims {
+        session_id: "session".into(),
+        amr: vec!["did".into()],
+        ..h.auth()
+    };
+    let mint = vec![Capability::KeyMint];
+    let both = vec![Capability::KeyMint, Capability::KeyExport];
+    for (template, rights, refused) in [
+        ("vtc-own", &mint, false),
+        ("vtc-other", &mint, true),
+        ("vtc-other", &both, false),
+    ] {
+        let entry = AclEntry::new(h.caller.clone(), Role::Admin, "test")
+            .with_contexts(vec![CONTEXT.into()])
+            .with_capabilities(rights.clone());
+        vti_common::acl::store_acl_entry(&h.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        let mut p = payload();
+        p["dryRun"] = json!(true);
+        p["template"] = json!(template);
+        let ask = h.send_as(&auth, p);
+        let (status, b) =
+            standing::with_dispatch(&h.state, standing::ClaimsSource::Entry, Vec::new(), ask).await;
+        let text = b.to_string();
+        assert_eq!(text.contains("key-export"), refused, "{template}: {b}");
+        assert_eq!(!status.is_success(), refused, "{template}: {b}");
+    }
+}
+
 /// CONVENTIONS §4 item 2: `authenticator` keys are enrolled, never created.
 #[tokio::test]
 async fn create_1_2_an_authenticator_layout_is_not_applicable() {

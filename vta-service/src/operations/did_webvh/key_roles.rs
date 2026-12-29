@@ -691,6 +691,18 @@ async fn preview(
     // The document's non-key members, before any key is minted, so a
     // template-variable mistake costs nothing.
     let non_key = render_non_key(deps, request, ctx, template)?;
+    // The keys are the VTA's; a controller other than the DID is not, and it
+    // may change the DID (`operations::key_authority`).
+    if super::method_ids::names_another_key(&non_key) {
+        crate::operations::key_authority::require(
+            auth,
+            Some(&ctx.id),
+            None,
+            crate::operations::key_authority::Change::TakesIn,
+            "a DID that has another controller",
+        )
+        .await?;
+    }
     // `vta/dids/create/1.5` item 8: the posture suite's keys beside the
     // layout's, for the channels the document has.
     let layout: Vec<(IdentityKeyRole, KeyType)> = requests

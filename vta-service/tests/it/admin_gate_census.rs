@@ -109,6 +109,12 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
         "a change to a key-role identity",
     ),
     (
+        "operations/did_webvh/key_roles.rs",
+        0,
+        1,
+        "a creation asks for `key-mint` in its own way, and for `key-export` with another controller",
+    ),
+    (
         "operations/did_webvh/mod.rs",
         2,
         2,
