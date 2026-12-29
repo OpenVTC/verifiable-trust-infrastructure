@@ -965,7 +965,10 @@ async fn consent_gate(
                          {min_approvals} member(s) of approver set `{}` may confer it: a member \
                          must hold approve authority over `{ctx}`, or administer it with the \
                          rights the change needs, and be neither the requester nor an entry the \
-                         requester could write. Grant an approver approve-scope (or admin) over `{ctx}`, \
+                         requester made or could write. A member with approve authority alone \
+                         must also not have made the requester's entry, be able to write it, or \
+                         share a maker without those rights with it; one whose maker is no longer \
+                         known does not count. Grant an approver approve-scope (or admin) over `{ctx}`, \
                          or run this as a principal that already holds the context — otherwise \
                          the approval would succeed but the update would still be refused.",
                     require.approver_set

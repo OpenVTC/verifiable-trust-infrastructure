@@ -212,7 +212,10 @@ pub(super) async fn move_entry(
 /// The entry that was under `did` and moved to another DID, as it stands now.
 /// `None` where `did` has an entry, or the one that left it is gone, also when
 /// the DID it had last was given a new entry since.
-async fn moved_away(acl: &KeyspaceHandle, did: &str) -> Result<Option<AclEntry>, AppError> {
+pub(super) async fn moved_away(
+    acl: &KeyspaceHandle,
+    did: &str,
+) -> Result<Option<AclEntry>, AppError> {
     match get_acl_entry(acl, did).await? {
         Some(_) => Ok(None),
         None => at_the_end_of(acl, did).await,

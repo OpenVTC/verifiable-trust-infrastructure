@@ -13,6 +13,7 @@ pub mod acl_v0_3;
 /// [`memory`] — clearing an agent's memory must stay safe, which it cannot be
 /// if account state lives there.
 pub mod app_state;
+mod approver_independence;
 pub mod approvers;
 #[cfg(feature = "tee")]
 pub mod attestation;
