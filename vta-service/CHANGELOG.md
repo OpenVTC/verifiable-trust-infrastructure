@@ -2,7 +2,7 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
-## [0.114.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.114.0...vta-service-v0.114.1) — 2026-12-29
+## [0.115.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.114.0...vta-service-v0.115.0) — 2026-12-29
 
 
 ### Added

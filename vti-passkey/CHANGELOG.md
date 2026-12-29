@@ -2,7 +2,7 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
-## [0.18.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-passkey-v0.17.0...vti-passkey-v0.18.0) — 2026-12-27
+## [0.19.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-passkey-v0.17.0...vti-passkey-v0.19.0) — 2026-12-27
 
 ### Changed
 
