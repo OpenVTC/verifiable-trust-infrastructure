@@ -666,9 +666,12 @@ jobs:
     # `auth/oob` request document, the redeem flow) only ever ran on a
     # developer's machine.
     #
-    # No Rust, no system packages, no secrets. Gated on the crate's own sources
-    # (`--own`): the page and its tests live there and nothing else changes
-    # them.
+    # The VTA's sign-in page (`vta-service/src/routes/auth_portal/`) is the same
+    # kind of page and runs here too.
+    #
+    # No Rust, no system packages, no secrets. Gated on the two crates' own
+    # sources (`--own`): the pages and their tests live there and nothing else
+    # changes them.
     name: Test (OIDC provider page)
     needs: [fmt, lockfile-self-pins, lockfile-resolves, deny, authz-context-types, tooling-lint, affects]
     if: needs.affects.outputs.oidc_page != 'false'
@@ -689,7 +692,7 @@ jobs:
           node-version: "22"
 
       - name: Page tests
-        run: node --test "vti-oidc-provider/web/*.test.js"
+        run: node --test "vti-oidc-provider/web/*.test.js" "vta-service/src/routes/auth_portal/*.test.mjs"
 
   clippy:
     name: Clippy
@@ -2116,9 +2119,9 @@ jobs:
         run: bash scripts/ci-affects.sh --except vtc-service
       - id: vtc_tests
         run: bash scripts/ci-affects.sh vtc-service,vtc-client
-      # The page script lives in the provider crate's own directory.
+      # The page scripts live in the two crates' own directories.
       - id: oidc_page
-        run: bash scripts/ci-affects.sh --own vti-oidc-provider
+        run: bash scripts/ci-affects.sh --own vti-oidc-provider,vta-service
       # `Feature combos` was the longest job on the graph and was the only
       # expensive one with no filter at all, so a CLI-only or docs-only pull
       # request waited ~45 minutes for it.
