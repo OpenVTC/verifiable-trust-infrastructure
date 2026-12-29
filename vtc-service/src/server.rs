@@ -502,7 +502,9 @@ pub async fn run(
     store: Store,
     secret_store: Box<dyn SecretStore>,
 ) -> Result<(), AppError> {
-    boot(config, store, secret_store, None).await.map(|_| ())
+    boot(config, store, secret_store, None, PoisonExit::default())
+        .await
+        .map(|_| ())
 }
 
 /// Who the audit log names for an import run on the host, where nobody signs.
@@ -523,7 +525,8 @@ pub async fn import_backup_offline(
     envelope: &crate::backup::BackupEnvelope,
     password: &str,
 ) -> Result<crate::backup::ImportResult, AppError> {
-    boot(config, store, secret_store, Some((envelope, password)))
+    let import = Some((envelope, password));
+    boot(config, store, secret_store, import, PoisonExit::default())
         .await?
         .ok_or_else(|| AppError::Internal("the service came up without importing".into()))
 }
@@ -534,6 +537,7 @@ async fn boot(
     store: Store,
     secret_store: Box<dyn SecretStore>,
     import: Option<(&crate::backup::BackupEnvelope, &str)>,
+    poison_exit: PoisonExit,
 ) -> Result<Option<crate::backup::ImportResult>, AppError> {
     // Before anything verifies: retired cryptosuites (VTI-KEY-013).
     config.crypto.apply()?;
@@ -2186,6 +2190,11 @@ async fn boot(
             .await;
     }
 
+    // A poisoned store refuses every write until it is reopened: stop with an
+    // error, for the supervisor to start the VTC again.
+    let poison_watch =
+        PoisonWatch::spawn(state.readiness.clone(), poison_exit, shutdown_tx.clone())?;
+
     // Spawn three named OS threads
     let mut rest_shutdown_rx = shutdown_rx.clone();
     let rest_state = state.clone();
@@ -2281,6 +2290,8 @@ async fn boot(
     if any_panic {
         return Err(AppError::Internal("one or more threads panicked".into()));
     }
+
+    poison_watch.outcome()?;
 
     info!("server shut down");
     Ok(None)
@@ -3204,6 +3215,7 @@ async fn build_website_state(
     })
 }
 
+use vti_common::health::{PoisonExit, PoisonWatch};
 use vti_common::runtime::shutdown_signal;
 
 /// How a wait for a background task's published handle ended.
@@ -3528,6 +3540,78 @@ mod p0_10_timeout_tests {
             StatusCode::OK,
             "a fast request must be unaffected by the timeout"
         );
+    }
+}
+
+#[cfg(test)]
+mod poisoned_store_tests {
+    use super::*;
+    use crate::keys::seed_store::PlaintextSecretStore;
+    use vti_common::config::{FjallTuning, StoreConfig};
+
+    /// The VTC, started as its binary starts it, returns an error once its
+    /// store has been poisoned for the grace time; `main` exits 1 on it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_vtc_with_a_poisoned_store_stops_with_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let mut tuning = FjallTuning::default();
+        tuning.write_buffer = Some(1024 * 1024);
+        let store = Store::open_with(
+            &StoreConfig {
+                data_dir: data_dir.clone(),
+            },
+            &tuning,
+        )
+        .unwrap();
+        let mut config: AppConfig = toml::from_str("").unwrap();
+        config.config_path = root.path().join("config.toml");
+        config.store.data_dir = data_dir.clone();
+        config.server.host = "127.0.0.1".into();
+        // Taken from the kernel and freed again: `boot` binds what it is given.
+        config.server.port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let livez = format!("http://127.0.0.1:{}/livez", config.server.port);
+        let writes = store.keyspace(keyspaces::CONFIG).unwrap();
+
+        let vtc = tokio::spawn(boot(
+            config,
+            store,
+            Box::new(PlaintextSecretStore::new(root.path())),
+            None,
+            PoisonExit {
+                check_every: Duration::from_millis(50),
+                grace: Duration::from_secs(1),
+                // Never within the test: it would end the test runner.
+                shutdown_limit: Duration::from_secs(3600),
+            },
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !reqwest::get(&livez).await.is_ok_and(|r| r.status() == 200) {
+            assert!(!vtc.is_finished(), "the VTC did not start");
+            assert!(std::time::Instant::now() < deadline, "no answer on /livez");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        std::fs::remove_dir_all(&data_dir).unwrap();
+        for n in 0..4_096u32 {
+            if writes
+                .insert_raw(format!("fill:{n}").into_bytes(), vec![7u8; 1024])
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+
+        let ended = tokio::time::timeout(Duration::from_secs(60), vtc)
+            .await
+            .expect("the VTC did not stop")
+            .unwrap();
+        let err = ended.expect_err("a poisoned store is not a clean stop");
+        assert!(err.to_string().contains("poisoned"), "{err}");
     }
 }
 

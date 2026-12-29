@@ -1426,13 +1426,43 @@ pub struct RunOptions {
 }
 
 /// [`run`], with the hosting knobs of [`RunOptions`].
+///
+/// Once its store is poisoned, so that only a new process can write to it
+/// again, the service stops by itself with an error
+/// ([`PoisonWatch`](vti_common::health::PoisonWatch)). Not when
+/// [`RunOptions::shutdown`] is set, nor with a `tee_context`: nothing would
+/// start it again.
 pub async fn run_with(
+    config: AppConfig,
+    store: Store,
+    seed_store: Arc<dyn SeedStore>,
+    storage_encryption_key: Option<[u8; 32]>,
+    tee_context: Option<TeeContext>,
+    options: RunOptions,
+) -> Result<(), AppError> {
+    run_with_poison_exit(
+        config,
+        store,
+        seed_store,
+        storage_encryption_key,
+        tee_context,
+        options,
+        Default::default(),
+    )
+    .await
+}
+
+/// [`run_with`], with the times of its poisoned-store exit: for the tests of
+/// that exit, which cannot wait for the real ones.
+#[doc(hidden)]
+pub async fn run_with_poison_exit(
     mut config: AppConfig,
     store: Store,
     seed_store: Arc<dyn SeedStore>,
     storage_encryption_key: Option<[u8; 32]>,
     tee_context: Option<TeeContext>,
     options: RunOptions,
+    poison_exit: vti_common::health::PoisonExit,
 ) -> Result<(), AppError> {
     let RunOptions {
         allow_degraded,
@@ -2096,6 +2126,21 @@ pub async fn run_with(
                 shutdown_rx.clone(),
             );
         }
+
+        // A poisoned store refuses every write until it is reopened, so the
+        // VTA stops with an error for its supervisor to start it again. Not
+        // when embedded (stopping would only take the agent away from its
+        // host), and not in an enclave: nothing restarts one from outside, and
+        // its store is the parent's.
+        let poison_watch = if external_shutdown.is_none() && tee_context.is_none() {
+            vti_common::health::PoisonWatch::spawn(
+                app_state.readiness.clone(),
+                poison_exit,
+                shutdown_tx.clone(),
+            )?
+        } else {
+            vti_common::health::PoisonWatch::off()
+        };
 
         // The did:scid version floors of every ACL subject, persisted as the
         // resolver learns them so a restart does not reset what it refuses
@@ -2786,6 +2831,9 @@ pub async fn run_with(
                 "mediator self-readiness gate timed out with on_timeout = \"fail\"".into(),
             ));
         }
+
+        // Before a soft restart is considered: it would keep the database open.
+        poison_watch.outcome()?;
 
         if !is_restart {
             info!("server shut down");

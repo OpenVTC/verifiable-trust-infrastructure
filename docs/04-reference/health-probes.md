@@ -21,8 +21,8 @@ application crash and recover, and a restart is that reopen. So once the store
 check finds the store poisoned, `/livez` answers `503` for the rest of the
 process's life, readiness answers `503` too, and the log says so once at
 `error` (`store is poisoned and refuses every write until it is reopened`).
-Without this, a poisoned VTA stays up, unready and refusing every write, until
-someone restarts it by hand.
+The process also [stops itself](#a-poisoned-store-ends-the-process), for the
+supervisors that call no probe.
 
 Nothing else fails `/livez`: not a missing data directory, a slow disk, an
 unreachable mediator or an unpublished DID. A restart would cure none of them
@@ -67,6 +67,39 @@ reconnect supervisor ([Mediator connection](../02-vta/mediator-connection.md)),
 and REST callers are served without them, so draining the instance would turn
 a degraded transport into an outage.
 
+## A poisoned store ends the process
+
+The VTA and the VTC look at their own store every 5 seconds. Once it has been
+poisoned for **30 seconds**, and is still poisoned then, the service logs one
+`error` that starts with `stopping: the store refuses every write`, shuts down
+as it does on SIGTERM, and exits with code **1**, so that its supervisor starts
+it again and the database is reopened. A shutdown that takes longer than
+60 seconds is cut short, also with code 1.
+
+Nothing else ends the process: not a failed write, a disk that is full without
+fjall having poisoned the database, a missing data directory, or a disk that is
+slow or stalled. Stopping the service yourself during the 30 seconds is an
+ordinary stop with exit code 0.
+
+**Set the supervisor to restart on failure**, with a pause between attempts:
+see [Docker](#docker) and [launchd and systemd](#launchd-and-systemd). Run from
+a terminal, or under a supervisor that does not restart, the service stays
+down until you start it.
+
+**If it keeps stopping**, the disk under the data directory is full or failing,
+and restarting does not cure that. The 30 seconds and the supervisor's pause
+keep such a loop slow. Alert on repeated restarts, then check the free space
+and the I/O errors in the system log.
+
+Two builds do not stop themselves:
+
+- **Enclave (`vta-enclave`)**: nothing restarts the process in an enclave from
+  outside, and the database is the parent's, not the enclave's. When the
+  parent's database is poisoned the enclave's `/readyz` answers `503`; restart
+  the parent's proxy.
+- **Embedded in another application**: the VTA stays up, able to read, until
+  the application stops it.
+
 ## Kubernetes
 
 ```yaml
@@ -89,12 +122,40 @@ instead.
 The image's `HEALTHCHECK` asks `/livez` on port `8100`, so a container whose
 store is poisoned turns `unhealthy` after three failed checks. Kubernetes
 ignores it; use the probes above there. Docker Swarm replaces an unhealthy
-container. Docker alone and Docker Compose only show the state, and a
-`restart:` policy acts only when the process exits: watch for `unhealthy` and
-restart the container.
+container. Docker alone and Docker Compose only show the state; what restarts
+the container there is its restart policy, once the process has
+[ended itself](#a-poisoned-store-ends-the-process). Set one, because the
+default is not to restart:
+
+```yaml
+services:
+  vta:
+    restart: unless-stopped   # docker run --restart unless-stopped
+```
+
+`on-failure` works too. A container that has been up for 10 seconds or more is
+restarted almost at once, so the service's own 30 seconds are what paces a
+loop.
 
 ## launchd and systemd
 
-Both restart a process that exits, and neither calls a probe. A VTA with a
-poisoned store keeps running, so probe `/livez` from your monitoring and
-restart the service when it answers `503`.
+Both restart a process that exits, and neither calls a probe, so they rely on
+the service [ending itself](#a-poisoned-store-ends-the-process).
+
+**systemd** restarts nothing unless told to. In the unit (shown for the VTA;
+the VTC is the same):
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/vta --config /etc/vta/config.toml
+Restart=on-failure
+RestartSec=30
+```
+
+`on-failure` leaves an ordinary stop alone. `RestartSec` also paces a service
+that cannot start, for example because the disk is still full; its default is
+100 ms.
+
+**launchd**: `KeepAlive` with `SuccessfulExit = false` and a
+`ThrottleInterval` of 30, as in
+[the VTA's template](../02-vta/macos-launchd.md#restart-behaviour).

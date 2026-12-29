@@ -87,6 +87,10 @@ access, and a config error. `ThrottleInterval` (30 s) keeps those retries
 apart. If `launchctl print` shows the job restarting over and over, the reason
 is in the last lines of `vta.log`; nothing on screen reports it.
 
+A VTA whose database refuses every write also exits non-zero, about 30 seconds
+after it finds out, and the restart reopens the database. See
+[A poisoned store ends the process](../04-reference/health-probes.md#a-poisoned-store-ends-the-process).
+
 Do not change this to a bare `<key>KeepAlive</key><true/>`. That also
 restarts after a clean shutdown, so `launchctl kill` could never stop the
 VTA.
