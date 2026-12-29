@@ -2,6 +2,24 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.43.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-trust-task-server-v0.43.0...vti-trust-task-server-v0.43.1) — 2026-12-29
+
+
+### Fixed
+
+- **auth**: A session answers only to its own token and subject
+
+- An access token is accepted only for the subject of its session, and only
+    while it is the token that session issued.
+  - A login, and a refresh, store the session together with its token.
+  - The assurance level is read from the session. A step-up counts only while its
+    window is open.
+  - A signed sign-in document must name its signer as the issuer.
+  - A signed Trust Task is verified as its issuer's by default. The check that
+    returns only the signer has a name that says so; the old name is deprecated.
+
+
+
 ## [0.43.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-trust-task-server-v0.42.0...vti-trust-task-server-v0.43.0) — 2026-12-27
 
 ### Changed
