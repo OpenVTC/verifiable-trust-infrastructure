@@ -2437,6 +2437,38 @@ async fn through_spine(h: &H, auth: &AuthClaims, body: &[u8]) -> Value {
     serde_json::from_slice::<Value>(&out.body).expect("a response document")
 }
 
+/// 2.0 *Retries* through the spine: a duplicate is dispatched again
+/// ([`reissued_on_redelivery`]) and answered from the DID's current keys, and
+/// no response — no sealed bundle — is kept in the accepted-document record.
+#[tokio::test]
+async fn vti_ctx_035_v2_through_the_spine_a_duplicate_is_evaluated_again() {
+    let h = H::new().await;
+    let (did, sk, auth) = spine_holder(&h, 0x75).await;
+    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let body = signed_v2(&h, &sk, &pk.to_multibase()).await;
+    let first = through_spine(&h, &auth, &body).await;
+    assert_eq!(code(&first), "", "{first}");
+    assert_eq!(first["payload"]["bundleVersion"], json!(1), "{first}");
+
+    edit_key(&h, &vm(&did, "key-1"), |k| {
+        k.status = vta_sdk::keys::KeyStatus::Revoked;
+    })
+    .await;
+    let dup = through_spine(&h, &auth, &body).await;
+    assert_eq!(code(&dup), "", "re-dispatched, not absorbed: {dup}");
+    assert_eq!(dup["payload"]["bundleVersion"], json!(2), "{dup}");
+    assert_eq!(v2_key_ids(&open_v2(&dup, &secret)), vec![vm(&did, "key-0")]);
+
+    for (key, raw) in h.state.accepted_ids_ks.prefix_iter_raw("").await.unwrap() {
+        assert!(
+            !String::from_utf8_lossy(&raw).contains("sealedSecrets")
+                && !String::from_utf8_lossy(&raw).contains("VTA SEALED BUNDLE"),
+            "a response kept under {}",
+            String::from_utf8_lossy(&key)
+        );
+    }
+}
+
 /// 2.0 Conformance item 1 through the spine, for a caller that signs with
 /// Ed25519 alone: refused when its document also lists an ML-DSA JWK, or an
 /// `AKP` JWK that cannot be read, under `authentication`, and the refusal
@@ -2516,38 +2548,6 @@ async fn vti_ctx_035_v2_through_the_spine_a_jwk_authentication_key_is_read() {
             assert_eq!(code(&answer), "permissionDenied", "{host}: {answer}");
             assert!(answer.to_string().contains(&format!("{caller}#pq")));
         }
-    }
-}
-
-/// 2.0 *Retries* through the spine: a duplicate is dispatched again
-/// ([`reissued_on_redelivery`]) and answered from the DID's current keys, and
-/// no response — no sealed bundle — is kept in the accepted-document record.
-#[tokio::test]
-async fn vti_ctx_035_v2_through_the_spine_a_duplicate_is_evaluated_again() {
-    let h = H::new().await;
-    let (did, sk, auth) = spine_holder(&h, 0x75).await;
-    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
-    let body = signed_v2(&h, &sk, &pk.to_multibase()).await;
-    let first = through_spine(&h, &auth, &body).await;
-    assert_eq!(code(&first), "", "{first}");
-    assert_eq!(first["payload"]["bundleVersion"], json!(1), "{first}");
-
-    edit_key(&h, &vm(&did, "key-1"), |k| {
-        k.status = vta_sdk::keys::KeyStatus::Revoked;
-    })
-    .await;
-    let dup = through_spine(&h, &auth, &body).await;
-    assert_eq!(code(&dup), "", "re-dispatched, not absorbed: {dup}");
-    assert_eq!(dup["payload"]["bundleVersion"], json!(2), "{dup}");
-    assert_eq!(v2_key_ids(&open_v2(&dup, &secret)), vec![vm(&did, "key-0")]);
-
-    for (key, raw) in h.state.accepted_ids_ks.prefix_iter_raw("").await.unwrap() {
-        assert!(
-            !String::from_utf8_lossy(&raw).contains("sealedSecrets")
-                && !String::from_utf8_lossy(&raw).contains("VTA SEALED BUNDLE"),
-            "a response kept under {}",
-            String::from_utf8_lossy(&key)
-        );
     }
 }
 
