@@ -677,7 +677,7 @@ fn lock_of(room_id: &str) -> Arc<AsyncMutex<()>> {
 /// authorized its log. Found by reading every key record, never by name pattern or count.
 /// Called only after the final list and the deactivation are kept, so nothing needs a key
 /// again; a key a seed derives is destroyed by refusing ever to derive it again
-/// (VTI-KEY-125). The identifier's record and log stay: withdrawing them is an
+/// (VTI-KEY-125), an internal or imported one with its stored secret. The identifier's record and log stay: withdrawing them is an
 /// administrator's act (VTI-VTA-021). Idempotent.
 ///
 /// Takes the persona stores, whose `did:webvh` logs exist only in a build with `webvh`: a
@@ -685,13 +685,16 @@ fn lock_of(room_id: &str) -> Arc<AsyncMutex<()>> {
 /// before anything is written.
 pub(crate) async fn retire_keys(
     stores: PersonaStores<'_>,
+    secrets: crate::operations::keys::KeySecrets<'_>,
+    audit: &vta_audit::SharedAuditSink,
+    actor: &str,
     room_id: &str,
     signing_key_record: &str,
 ) -> Result<(), AppError> {
-    use crate::operations::key_custody::delete_key_record;
+    use crate::operations::keys::delete_key_with_secret;
     let keys_ks = stores.keys_ks;
     for key_id in room_key_records(keys_ks, room_id, signing_key_record).await? {
-        delete_key_record(keys_ks, &key_id).await?;
+        delete_key_with_secret(keys_ks, secrets, audit, actor, &key_id, "trust-task").await?;
     }
     #[cfg(feature = "webvh")]
     if let Some(record) = crate::webvh_store::get_did(stores.webvh_ks, room_id).await? {

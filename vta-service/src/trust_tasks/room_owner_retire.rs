@@ -520,7 +520,7 @@ pub(super) async fn carry_on(
     deactivate_and_publish(state, resolver, actor, rec, pass).await?;
 
     // Items 7 and 8.
-    stop_and_retire_keys(state, rec)
+    stop_and_retire_keys(state, actor, rec)
         .await
         .map_err(Stopped::Store)?;
     Ok((list, deliveries))
@@ -603,6 +603,7 @@ pub(super) async fn deactivate_and_publish(
 /// collector excludes it from here on.
 pub(super) async fn stop_and_retire_keys(
     state: &AppState,
+    actor: &str,
     rec: &mut Retirement,
 ) -> Result<(), AppError> {
     if rec.list.is_none() || rec.deactivation.is_none() {
@@ -616,6 +617,13 @@ pub(super) async fn stop_and_retire_keys(
     if !rec.keys_retired {
         retirement::retire_keys(
             PersonaStores::from_state(state),
+            crate::operations::keys::KeySecrets {
+                imported_ks: &state.imported_ks,
+                internal_ks: &state.internal_ks,
+                engine: Some(&state.key_engine),
+            },
+            &state.audit_sink,
+            actor,
             &rec.room_id,
             &rec.signing_key_record,
         )

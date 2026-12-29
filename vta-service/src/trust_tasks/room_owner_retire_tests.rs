@@ -1832,3 +1832,25 @@ async fn rooms_owner_retire_0_1_needs_authority_over_the_rooms_own_entry() {
     assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
     assert!(key_record(&r, &r.room_key).await.is_none());
 }
+
+/// The secret of an internal or an imported key goes with its record; one of another
+/// context's key stays.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_key_125_destroys_the_stored_secrets_of_the_rooms_keys() {
+    let r = retiring(0, true).await;
+    let (inside, brought, theirs) = (
+        format!("{}#inside", r.room),
+        format!("{}#brought", r.room),
+        format!("{}#theirs", r.room),
+    );
+    crate::test_support::seed_stored_keys(&r.state, "rooms", &inside, &brought).await;
+    crate::test_support::seed_stored_keys(&r.state, "elsewhere", &theirs, "unrelated").await;
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    assert!(key_record(&r, &inside).await.is_none());
+    assert!(key_record(&r, &brought).await.is_none());
+    assert_eq!(
+        crate::test_support::stored_secrets(&r.state).await,
+        [format!("internal:{theirs}"), "secret:unrelated".to_string()]
+    );
+}

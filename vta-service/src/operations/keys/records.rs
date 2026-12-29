@@ -1311,6 +1311,31 @@ impl SecretsOf<'_> {
     }
 }
 
+/// Delete the record of `key_id`, then the stored secret it named, audited.
+/// The record goes first: it is the step that can be refused, and leaves the key
+/// whole. `None` where there was no record.
+pub(crate) async fn delete_key_with_secret(
+    keys_ks: &KeyspaceHandle,
+    secrets: KeySecrets<'_>,
+    audit: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    channel: &str,
+) -> Result<Option<(KeyRecord, SecretFate)>, AppError> {
+    // One that does not read names no secret, and is deleted all the same.
+    let record = keys_ks
+        .get_raw(keys::store_key(key_id))
+        .await?
+        .and_then(|raw| serde_json::from_slice::<KeyRecord>(&raw).ok());
+    crate::operations::key_custody::delete_key_record(keys_ks, key_id).await?;
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    let fate = secrets.destroy(keys_ks, &record).await;
+    audit_secret_fate(audit, actor, &record, &fate, channel).await;
+    Ok(Some((record, fate)))
+}
+
 /// Audit what became of the secret of a key that is revoked or deleted, and
 /// alert where it is not known to be destroyed.
 pub(crate) async fn audit_secret_fate(

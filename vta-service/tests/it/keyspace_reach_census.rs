@@ -311,6 +311,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/witness.rs",
             "vta-service/src/trust_tasks/contexts.rs",
             "vta-service/src/trust_tasks/keys.rs",
+            // A retired room's keys take their stored secrets along.
+            "vta-service/src/trust_tasks/room_owner_retire.rs",
             "vta-service/src/trust_tasks/seeds.rs",
             "vta-service/src/trust_tasks/vault.rs",
         ],
@@ -327,6 +329,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/room_issuance.rs",
             "vta-service/src/operations/witness.rs",
             "vta-service/src/trust_tasks/keys.rs",
+            // A retired room's keys take their stored secrets along.
+            "vta-service/src/trust_tasks/room_owner_retire.rs",
         ],
     ),
     (
