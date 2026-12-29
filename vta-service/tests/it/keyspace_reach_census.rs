@@ -323,6 +323,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
+            // A deleted DID's keys take their stored secrets along.
+            "vta-service/src/operations/did_webvh/mod.rs",
             "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/vta_keys.rs",

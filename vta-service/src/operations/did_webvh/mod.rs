@@ -145,6 +145,9 @@ pub struct DeleteCascadeDeps<'a> {
     /// copies, so removing our record would destroy the only means of revoking
     /// them. See [`vta_keyspaces::DidDeleteEffect`].
     pub issued_credentials_ks: &'a KeyspaceHandle,
+    /// The secrets of internal keys, which go with their records. Those of
+    /// imported keys are in [`WebvhDeps::imported_ks`].
+    pub internal_ks: &'a KeyspaceHandle,
 }
 
 pub struct WebvhDeps<'a> {
@@ -234,6 +237,7 @@ impl<'a> WebvhDeps<'a> {
                 acl_ks: &s.acl_ks,
                 sessions_ks: &s.sessions_ks,
                 issued_credentials_ks: &s.issued_credentials_ks,
+                internal_ks: &s.internal_ks,
             }),
             audit: &s.audit_sink,
             key_engine: &s.key_engine,
@@ -267,6 +271,7 @@ impl<'a> WebvhDeps<'a> {
                 acl_ks: &s.acl_ks,
                 sessions_ks: &s.sessions_ks,
                 issued_credentials_ks: &s.issued_credentials_ks,
+                internal_ks: &s.internal_ks,
             }),
             audit: &s.audit_sink,
             key_engine: &s.key_engine,
@@ -3034,7 +3039,20 @@ pub async fn delete_did_webvh_with(
             );
             continue;
         }
-        crate::operations::key_custody::delete_key_record(deps.keys_ks, &key_id).await?;
+        let secrets = crate::operations::keys::KeySecrets {
+            imported_ks: deps.imported_ks,
+            internal_ks: cascade.internal_ks,
+            engine: Some(deps.key_engine),
+        };
+        crate::operations::keys::delete_key_with_secret(
+            deps.keys_ks,
+            secrets,
+            deps.audit,
+            &auth.did,
+            &key_id,
+            channel,
+        )
+        .await?;
     }
 
     // Remove local DID record and log
@@ -3503,6 +3521,9 @@ const DID_DELETE_REACHES: &[(&str, vta_keyspaces::DidDeleteEffect)] = {
         // The DID's key records and its own log.
         (crate::keyspaces::KEYS, Cascade),
         (crate::keyspaces::WEBVH, Cascade),
+        // The stored secrets of its internal and imported keys.
+        (crate::keyspaces::INTERNAL_KEYS, Cascade),
+        (crate::keyspaces::IMPORTED_SECRETS, Cascade),
         // The authorization that named it, and the sessions already issued on it.
         (crate::keyspaces::ACL, Cascade),
         (crate::keyspaces::SESSIONS, Cascade),
