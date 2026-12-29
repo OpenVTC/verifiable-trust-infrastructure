@@ -5360,3 +5360,33 @@ async fn a_review_only_community_admits_nobody_on_submission_even_under_an_allow
     let (_status, body) = post_tt(&fix.router, doc).await;
     assert_eq!(verdict_effect(&body), "refer", "{body}");
 }
+
+/// A founder whose key change was interrupted stays one: the change is carried
+/// to its end, its audit row included.
+#[tokio::test]
+async fn a_founder_whose_key_change_was_interrupted_stays_one() {
+    use vtc_service::acl::{get_acl_entry, move_acl_entry};
+    let fix = open_community().await;
+    let (old, new) = (did_key_secret([0x70; 32]).0, did_key_secret([0x71; 32]).0);
+    seed_member(&fix, &old).await;
+    let acl_ks = &fix.state.acl_ks;
+    let mut entry = get_acl_entry(acl_ks, &old).await.unwrap().unwrap();
+    entry.did = new.clone();
+    move_acl_entry(acl_ks, &old, None, &entry).await.unwrap();
+    // Longer ago than a move takes.
+    let rows = acl_ks.prefix_iter_raw(b"move-pending:".to_vec()).await;
+    for (key, raw) in rows.unwrap() {
+        let mut row: Value = serde_json::from_slice(&raw).unwrap();
+        row["at"] = json!(row["at"].as_u64().unwrap() - 600);
+        let raw = serde_json::to_vec(&row).unwrap();
+        acl_ks.insert_raw(key, raw).await.unwrap();
+    }
+    vtc_service::admin_actions::sweep_once(&fix.state)
+        .await
+        .unwrap();
+    let facts = eligibility_of(&fix, [0x71; 32]).await;
+    assert_eq!(
+        serde_json::to_value(&facts).unwrap()["admittedVia"],
+        "genesis"
+    );
+}

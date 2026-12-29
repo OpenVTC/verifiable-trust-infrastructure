@@ -12,6 +12,7 @@ pub mod entry;
 pub mod granting;
 pub mod group_grant;
 pub mod migrate;
+pub(crate) mod move_finish;
 #[cfg(test)]
 pub(crate) mod move_tests;
 pub(crate) mod moves;

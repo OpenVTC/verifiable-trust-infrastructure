@@ -676,6 +676,7 @@ async fn depart(
         crate::acl::admin_consent::check_attrition(state, subject_did).await?;
     }
 
+    crate::acl::move_finish::carry_before_departure(state, subject_did).await?;
     let member = get_member(&state.members_ks, subject_did).await?;
     // Capture the revocation slot before the disposition path mutates
     // (purge deletes the row) or clears it.

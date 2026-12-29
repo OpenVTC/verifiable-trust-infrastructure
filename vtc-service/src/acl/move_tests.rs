@@ -339,3 +339,81 @@ async fn the_directory_card_follows_the_entry() {
         assert_eq!(cards::entry_of(ks, &m.did).await.unwrap(), None);
     }
 }
+
+/// `from`'s move to `to`, interrupted right after the entry moved, ten minutes
+/// ago.
+async fn interrupted(state: &AppState, from: &Party, to: &Party) {
+    let mut entry = get_acl_entry(&state.acl_ks, &from.did)
+        .await
+        .unwrap()
+        .unwrap();
+    entry.did = to.did.clone();
+    crate::acl::move_acl_entry(&state.acl_ks, &from.did, None, &entry)
+        .await
+        .unwrap();
+    for (key, raw) in state
+        .acl_ks
+        .prefix_iter_raw(b"move-pending:".to_vec())
+        .await
+        .unwrap()
+    {
+        let mut row: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        row["at"] = json!(row["at"].as_u64().unwrap() - 600);
+        let raw = serde_json::to_vec(&row).unwrap();
+        state.acl_ks.insert_raw(key, raw).await.unwrap();
+    }
+}
+
+/// What an interrupted move left behind follows the entry, and the move is in
+/// the audit log once.
+#[tokio::test]
+async fn an_interrupted_move_is_completed() {
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let (m, new) = (member(state, AdminAuthority::none()).await, Party::new());
+    interrupted(state, &m, &new).await;
+    for _ in 0..2 {
+        crate::admin_actions::sweep_once(state).await.unwrap();
+        let moved = get_member(&state.members_ks, &new.did).await.unwrap();
+        assert!(moved.is_some(), "the member record followed");
+        let left = get_member(&state.members_ks, &m.did).await.unwrap();
+        assert!(left.is_none());
+        let history = crate::audit_index::member_history(&state.audit_ks, &state.audit_index_ks);
+        let moves = history.await.unwrap().moves;
+        let moves: Vec<_> = moves.iter().map(|m| (&m.from, &m.to)).collect();
+        assert_eq!(moves, [(&m.did, &new.did)]);
+    }
+}
+
+/// Removed before the move was completed, the member leaves altogether.
+#[tokio::test]
+async fn a_member_removed_after_an_interrupted_move_leaves_nothing_behind() {
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let (m, new) = (member(state, AdminAuthority::none()).await, Party::new());
+    interrupted(state, &m, &new).await;
+    let plan = EffectPlan::Depart {
+        subject: new.did.clone(),
+        disposition: Some("purge".into()),
+    };
+    crate::ceremony::apply(state, plan, "did:key:zRemover")
+        .await
+        .unwrap();
+    crate::admin_actions::sweep_once(state).await.unwrap();
+    for did in [&m.did, &new.did] {
+        assert!(get_member(&state.members_ks, did).await.unwrap().is_none());
+    }
+}
+
+/// A move that ran to its end leaves nothing to complete.
+#[tokio::test]
+async fn a_completed_move_is_settled() {
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    for swapped in [true, false] {
+        let (m, new) = (member(state, AdminAuthority::none()).await, Party::new());
+        move_by(swapped, state, &m, &new).await;
+        let left = state.acl_ks.prefix_keys(b"move-pending:".to_vec()).await;
+        assert!(left.unwrap().is_empty(), "swapped {swapped}");
+    }
+}

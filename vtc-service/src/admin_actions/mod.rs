@@ -2273,6 +2273,10 @@ async fn effect_audited(
 /// cooling-off whose window has ended (VTI-APV-019, §8.2). What the sweeper
 /// runs each minute — and what a test drives directly.
 pub async fn sweep_once(state: &AppState) -> Result<(), AppError> {
+    use crate::acl::move_finish;
+    if let Err(e) = move_finish::finish_moves(state, move_finish::UNDER_WAY).await {
+        warn!(error = %e, "interrupted moves to a new key could not be completed");
+    }
     // Queue items (§8.2): raise any a record should have and has none, then
     // settle everything, then give new holders of each item's capability a
     // slot. A failure here must not stop the rest of the sweep.
