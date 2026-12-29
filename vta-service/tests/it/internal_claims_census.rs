@@ -107,10 +107,9 @@ fn the_nodes_own_claims_are_made_only_where_listed() {
     let mut wrong = Vec::new();
     for (rel, text) in &files {
         for line in code(text) {
-            for what in ["claims_everywhere("] {
-                if line.contains(what) {
-                    found.insert((what, rel.as_str()));
-                }
+            let what = "claims_everywhere(";
+            if line.contains(what) {
+                found.insert((what, rel.as_str()));
             }
             for what in NOWHERE {
                 if line.contains(what) && rel != MARKED_IN {
