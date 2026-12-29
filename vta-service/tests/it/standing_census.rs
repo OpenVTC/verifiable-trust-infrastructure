@@ -37,6 +37,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const ASKS: &str = "standing::recheck(";
+/// As [`ASKS`], of whoever sent the request under way.
+const ASKS_SENDER: &str = "standing::recheck_dispatched(";
 
 /// `(what is named, the file under src, how often, why)`.
 const PLACES: &[(&str, &str, usize, &str)] = &[
@@ -78,13 +80,25 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         "the recipient was looked up; the document is sent",
     ),
     (
-        ASKS,
-        "operations/pcs_trustee.rs",
-        2,
-        "the trustees, or the community, were looked up; a step is signed",
+        ASKS_SENDER,
+        "operations/outbound.rs",
+        1,
+        "as above, for a seam that is not told whose request it is",
     ),
     (
         ASKS,
+        "operations/pcs_trustee.rs",
+        1,
+        "the community was looked up; a step is signed",
+    ),
+    (
+        ASKS_SENDER,
+        "operations/pcs_trustee.rs",
+        1,
+        "the trustees were looked up; a step is signed",
+    ),
+    (
+        ASKS_SENDER,
         "operations/pcs_voter.rs",
         1,
         "the trustees were looked up; the ballot is cast",
@@ -665,7 +679,11 @@ fn unasked(files: &[(String, String)], callers_ask: &[&str]) -> Vec<(String, Str
             let Some(last) = waits.chain(calls).max() else {
                 continue;
             };
-            if body.rfind(ASKS).is_none_or(|asked| asked < last) {
+            if body
+                .rfind(ASKS)
+                .max(body.rfind(ASKS_SENDER))
+                .is_none_or(|asked| asked < last)
+            {
                 out.push((file.clone(), name));
             }
         }

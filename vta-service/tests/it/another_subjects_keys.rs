@@ -2348,7 +2348,16 @@ async fn a_deleted_did_takes_the_stored_secrets_of_its_keys() {
     let resolver = state.did_resolver.as_ref().unwrap();
     let deps = vta_service::operations::did_webvh::WebvhDeps::from_app_state(state, resolver);
     let operator = super_admin_claims();
-    vta_service::operations::did_webvh::delete_did_webvh(&deps, &operator, &did, None, "test")
+    // One that is not told where internal keys are stored leaves none behind: it
+    // changes nothing.
+    use vta_service::operations::did_webvh::{
+        DeleteDidOptions, delete_did_webvh, delete_did_webvh_with,
+    };
+    let no = delete_did_webvh(&deps, &operator, &did, None, "test").await;
+    assert!(no.unwrap_err().to_string().contains("internal key"));
+    assert_eq!(stored_secrets(state).await.len(), 4);
+    let told = DeleteDidOptions::default().with_internal_keys(&state.internal_ks);
+    delete_did_webvh_with(&deps, &operator, &did, None, "test", told)
         .await
         .unwrap();
     assert_eq!(

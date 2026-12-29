@@ -53,6 +53,18 @@ pub async fn plan_did_webvh_update(
     scid: &str,
     opts: UpdateDidWebvhOptions,
 ) -> Result<UpdatePlan, UpdateDidWebvhError> {
+    let (plan, _) = plan_did_webvh_update_and_needs(deps, auth, scid, opts).await?;
+    Ok(plan)
+}
+
+/// [`plan_did_webvh_update`], with what the update needs of whoever approves it
+/// for a requester without it.
+pub(crate) async fn plan_did_webvh_update_and_needs(
+    deps: &super::super::WebvhDeps<'_>,
+    auth: &AuthClaims,
+    scid: &str,
+    opts: UpdateDidWebvhOptions,
+) -> Result<(UpdatePlan, Needs), UpdateDidWebvhError> {
     match run_update(
         deps,
         auth,
@@ -68,7 +80,7 @@ pub async fn plan_did_webvh_update(
     )
     .await?
     {
-        Outcome::Planned(plan) => Ok(plan),
+        Outcome::Planned(plan, needs) => Ok((plan, needs)),
         Outcome::Executed(_) => Err(UpdateDidWebvhError::Library(
             "plan mode committed an update".into(),
         )),
@@ -104,7 +116,7 @@ pub async fn update_did_webvh(
     .await?
     {
         Outcome::Executed(result) => Ok(result),
-        Outcome::Planned(_) => Err(UpdateDidWebvhError::Library(
+        Outcome::Planned(..) => Err(UpdateDidWebvhError::Library(
             "execute mode returned a plan".into(),
         )),
     }
@@ -207,7 +219,7 @@ pub(super) async fn update_did_webvh_tracked(
     .await
     {
         Ok(Outcome::Executed(result)) => Ok(result),
-        Ok(Outcome::Planned(_)) => Err((
+        Ok(Outcome::Planned(..)) => Err((
             UpdateDidWebvhError::Library("execute mode returned a plan".into()),
             commit,
         )),
@@ -485,7 +497,7 @@ pub async fn agent_name_op(
     .await?
     {
         Outcome::Executed(result) => Ok(result),
-        Outcome::Planned(_) => Err(UpdateDidWebvhError::Library(
+        Outcome::Planned(..) => Err(UpdateDidWebvhError::Library(
             "execute mode returned a plan".into(),
         )),
     }
@@ -578,7 +590,8 @@ enum Mode {
 }
 
 enum Outcome {
-    Planned(UpdatePlan),
+    /// The plan, and what its approver needs.
+    Planned(UpdatePlan, Needs),
     Executed(UpdateDidWebvhResult),
 }
 
@@ -1408,7 +1421,7 @@ async fn run_update(
     // actual next log entry above. What it reports is not a description of the
     // update — it is the update, uncommitted.
     if mode == Mode::Plan {
-        return Ok(Outcome::Planned(UpdatePlan {
+        let plan = UpdatePlan {
             did: record.did.clone(),
             scid: scid.to_string(),
             prior_version_id,
@@ -1429,8 +1442,8 @@ async fn run_update(
             path_counter_pin,
             subject_context: record.context_id.clone(),
             requester_authorized,
-            needs,
-        }));
+        };
+        return Ok(Outcome::Planned(plan, needs));
     }
 
     // Asked once, here: the hosts were read above, and a change that is

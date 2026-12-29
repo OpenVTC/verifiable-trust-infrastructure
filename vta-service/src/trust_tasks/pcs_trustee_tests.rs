@@ -19,6 +19,29 @@ use vti_voting::{
     service::{BallotBox, Caller as BoxCaller},
 };
 
+/// A handler that asks about its caller, run for the task's sender as a dispatch
+/// runs it.
+macro_rules! dispatched {
+    ($($handler:ident),+ $(,)?) => {$(
+        async fn $handler(
+            state: &AppState,
+            auth: &AuthClaims,
+            doc: TrustTask<Value>,
+        ) -> TrustTaskOutcome {
+            use crate::auth::standing::{ClaimsSource, with_dispatch};
+            let handled = super::$handler(state, auth, doc);
+            with_dispatch(state, ClaimsSource::Sender, auth, Vec::new(), handled).await
+        }
+    )+};
+}
+
+dispatched!(
+    handle_trustee_deal,
+    handle_trustee_keys,
+    handle_trustee_justify,
+    handle_vote_encrypted,
+);
+
 /// The community, as a `did:key` that signs: its decryption authorization must verify as it.
 static COMMUNITY_KEY: std::sync::LazyLock<(String, HolderKey)> =
     std::sync::LazyLock::new(|| key_from_seed(43));

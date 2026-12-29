@@ -41,6 +41,7 @@ pub use servers::{
     list_webvh_server_domains, list_webvh_servers, reconcile_webvh_server_dids,
     register_webvh_server, remove_webvh_server, retire_orphan_slot,
 };
+pub(crate) use update::plan_did_webvh_update_and_needs;
 pub use update::{
     AgentNameVerb, Commit, RotateDidWebvhKeysOptions, StagedRotationRecovery, UpdateDidWebvhError,
     UpdateDidWebvhOptions, UpdateDidWebvhResult, UpdatePlan, agent_name_op, check_agent_name,
@@ -114,9 +115,6 @@ pub struct DeleteCascadeDeps<'a> {
     /// copies, so removing our record would destroy the only means of revoking
     /// them. See [`vta_keyspaces::DidDeleteEffect`].
     pub issued_credentials_ks: &'a KeyspaceHandle,
-    /// The secrets of internal keys, which go with their records. Those of
-    /// imported keys are in [`WebvhDeps::imported_ks`].
-    pub internal_ks: &'a KeyspaceHandle,
 }
 
 pub struct WebvhDeps<'a> {
@@ -185,7 +183,6 @@ impl<'a> WebvhDeps<'a> {
                 acl_ks: &s.acl_ks,
                 sessions_ks: &s.sessions_ks,
                 issued_credentials_ks: &s.issued_credentials_ks,
-                internal_ks: &s.internal_ks,
             }),
             audit: &s.audit_sink,
             seed_store: &*s.seed_store,
@@ -216,7 +213,6 @@ impl<'a> WebvhDeps<'a> {
                 acl_ks: &s.acl_ks,
                 sessions_ks: &s.sessions_ks,
                 issued_credentials_ks: &s.issued_credentials_ks,
-                internal_ks: &s.internal_ks,
             }),
             audit: &s.audit_sink,
             seed_store: &*s.seed_store,
@@ -2400,9 +2396,36 @@ pub struct DeleteDidOptions<'a> {
     /// subtree *before* any local record goes (so a refusal destroys nothing)
     /// and so must not have each DID's deletion try the host a second time.
     pub host_copy_settled: bool,
+    /// See [`DeleteDidOptions::with_internal_keys`].
+    internal_ks: Option<InternalKeys<'a>>,
+}
+
+/// The keyspace that holds the secrets of internal keys.
+#[derive(Clone, Copy)]
+struct InternalKeys<'a>(&'a KeyspaceHandle);
+
+impl std::fmt::Debug for InternalKeys<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InternalKeys")
+    }
 }
 
 impl<'a> DeleteDidOptions<'a> {
+    /// Where the secrets of internal keys are stored, which go with the records
+    /// of the DID's keys. Those of imported keys are in
+    /// [`WebvhDeps::imported_ks`].
+    ///
+    /// Within a Trust Task it is known without this. Elsewhere the deletion of a
+    /// DID that has an internal key is refused without it: the key's secret
+    /// would be left behind.
+    #[must_use]
+    pub fn with_internal_keys(self, internal_ks: &'a KeyspaceHandle) -> Self {
+        Self {
+            internal_ks: Some(InternalKeys(internal_ks)),
+            ..self
+        }
+    }
+
     /// Opt in to deleting only the local record of a DID whose hosting server
     /// is no longer registered. See [`DeleteDidOptions::local_only`].
     #[must_use]
@@ -2528,7 +2551,7 @@ pub async fn delete_did_webvh(
 /// Best effort: one that stays is still held to the DID's entry.
 async fn delete_key_of_deleted_did(
     deps: &WebvhDeps<'_>,
-    internal_ks: &KeyspaceHandle,
+    internal_ks: Option<&KeyspaceHandle>,
     actor: &str,
     key_id: &str,
     channel: &str,
@@ -2547,7 +2570,9 @@ async fn delete_key_of_deleted_did(
     let Some(record) = record else { return };
     let secrets = KeySecrets {
         imported_ks: deps.imported_ks,
-        internal_ks,
+        // `None` only where no key of the DID is an internal one, and that of an
+        // imported one is not looked for here.
+        internal_ks: internal_ks.unwrap_or(deps.imported_ks),
         seeds: Some(deps.seed_store),
     };
     let fate = secrets.destroy(keys_ks, &record).await;
@@ -2630,6 +2655,25 @@ pub async fn delete_did_webvh_with(
                 .into(),
         )
     })?;
+
+    // Nor one that would leave the secret of the DID's keys behind.
+    let dispatched = crate::auth::standing::dispatched_state();
+    let internal_ks = options
+        .internal_ks
+        .map(|InternalKeys(ks)| ks)
+        .or_else(|| dispatched.as_deref().map(|state| &state.internal_ks));
+    if internal_ks.is_none() {
+        for (key_id, _) in keys_named_for(deps.keys_ks, &record).await? {
+            let key: Option<KeyRecord> = deps.keys_ks.get(keys::store_key(&key_id)).await?;
+            if key.is_some_and(|k| k.origin == KeyOrigin::Internal) {
+                return Err(AppError::Internal(format!(
+                    "{did} has an internal key, {key_id}, and this code path cannot reach the \
+                     secret stored for it: give the deletion its keyspace \
+                     (`DeleteDidOptions::with_internal_keys`)"
+                )));
+            }
+        }
+    }
 
     // ---- Revoke before deleting -------------------------------------------
     //
@@ -2751,7 +2795,7 @@ pub async fn delete_did_webvh_with(
             );
             continue;
         }
-        delete_key_of_deleted_did(deps, cascade.internal_ks, &auth.did, &key_id, channel).await;
+        delete_key_of_deleted_did(deps, internal_ks, &auth.did, &key_id, channel).await;
     }
 
     // ---- Cascade the authorization that named it --------------------------

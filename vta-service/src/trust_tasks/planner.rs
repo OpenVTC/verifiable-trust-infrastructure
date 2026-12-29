@@ -112,12 +112,12 @@ async fn plan_webvh_update(
 
     // The gate runs before the handler's own dispatch. A plan reads the
     // caller's entry and changes nothing, so it asks about no session.
-    let plan = crate::auth::standing::with_dispatch(
+    let (plan, needs) = crate::auth::standing::with_dispatch(
         state,
         crate::auth::standing::ClaimsSource::Unbacked,
         auth,
         Vec::new(),
-        did_webvh::plan_did_webvh_update(&deps, auth, &req.did, options),
+        did_webvh::plan_did_webvh_update_and_needs(&deps, auth, &req.did, options),
     )
     .await
     .map_err(dry_run_error)?;
@@ -133,7 +133,7 @@ async fn plan_webvh_update(
         },
         subject_context: Some(plan.subject_context.clone()),
         requester_authorized: plan.requester_authorized,
-        needs: Some(plan.needs),
+        needs: Some(needs),
     })
 }
 

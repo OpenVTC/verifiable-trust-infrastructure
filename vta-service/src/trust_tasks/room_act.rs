@@ -4119,7 +4119,7 @@ mod tests {
 
         // DIDComm is wired: this VTA's own documents would still take it.
         let own = crate::operations::internal_authority::claims_everywhere("internal:test");
-        let out = crate::operations::outbound::Outbound::from_app_state(&f.state, &resolver, &own);
+        let out = crate::operations::outbound::Outbound::for_caller(&f.state, &resolver, &own);
         assert!(
             out.initiable_protocols(Some(&vta_did))
                 .contains(&vta_sdk::protocol::matching::Protocol::Didcomm),

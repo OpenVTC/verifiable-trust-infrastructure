@@ -1463,7 +1463,8 @@ pub async fn delete_context_reporting(
                     crate::operations::did_webvh::DeleteDidOptions::within_context_deletion(
                         &to_delete,
                     )
-                    .with_host_copy_settled();
+                    .with_host_copy_settled()
+                    .with_internal_keys(ks.internal);
                 for did in context_webvh_dids(webvh_ks, ctx_id).await? {
                     let result = crate::operations::did_webvh::delete_did_webvh_with(
                         cleanup.deps,

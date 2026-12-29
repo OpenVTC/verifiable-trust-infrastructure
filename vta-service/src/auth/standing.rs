@@ -94,6 +94,8 @@ pub(crate) async fn reread(
 struct Dispatch {
     state: Arc<AppState>,
     source: ClaimsSource,
+    /// The claims the handler was given.
+    auth: AuthClaims,
     /// The contexts a consumed consent grant conferred on this dispatch alone.
     delegated: Vec<String>,
     /// The DID this VTA is configured with. Read as the dispatch starts: a
@@ -124,19 +126,20 @@ pub(crate) fn with_dispatch<F: Future>(
 ) -> impl Future<Output = F::Output> + use<F> {
     let f = Box::pin(f);
     let state = shared(state);
-    let caller = (source != ClaimsSource::Unbacked).then(|| auth.did.clone());
+    let auth = auth.clone();
     async move {
         let vta_did = state.config.read().await.vta_did.clone();
-        let given = match caller {
-            Some(did) => given_to(&state, &did).await.unwrap_or_else(|error| {
-                tracing::warn!(%did, %error, "what a caller's entry gives it could not be read");
+        let given = match source {
+            ClaimsSource::Unbacked => None,
+            _ => given_to(&state, &auth.did).await.unwrap_or_else(|error| {
+                tracing::warn!(did = %auth.did, %error, "what a caller's entry gives it could not be read");
                 None
             }),
-            None => None,
         };
         let dispatch = Dispatch {
             state,
             source,
+            auth,
             delegated,
             vta_did,
             given,
@@ -264,6 +267,29 @@ pub(crate) async fn recheck(auth: &AuthClaims) -> Result<(), AppError> {
     Err(changed(auth))
 }
 
+/// [`recheck`] for an operation that is not given its caller's claims: the caller
+/// is the one this dispatch runs for, and has to be `did` where the operation
+/// knows whose request it is. Outside a dispatch nobody can be asked about, and
+/// the answer is a refusal.
+pub(crate) async fn recheck_dispatched(did: Option<&str>) -> Result<(), AppError> {
+    let auth = DISPATCH.try_with(|d| d.auth.clone()).map_err(|_| {
+        tracing::error!(
+            did,
+            "refused: a caller's standing was asked for outside a dispatch"
+        );
+        AppError::Internal("a caller's standing was asked for outside a dispatch".into())
+    })?;
+    if did.is_some_and(|did| did != auth.did) {
+        return Err(changed(&auth));
+    }
+    recheck(&auth).await
+}
+
+/// The state of the dispatch under way, if there is one.
+pub(crate) fn dispatched_state() -> Option<Arc<AppState>> {
+    DISPATCH.try_with(|d| d.state.clone()).ok()
+}
+
 /// Run `f`, the part of a request that must not stop half-way, for a caller who
 /// was asked about for all of it: for each of `dids`, and by [`recheck`] directly
 /// before it. Inside it the checks a step of `f` makes again are answered by
@@ -372,6 +398,50 @@ mod tests {
             }))
             .unwrap(),
         ))
+    }
+
+    /// An operation that is not told its caller asks about whoever sent the
+    /// request under way, and is refused where there is none, or another.
+    #[tokio::test]
+    async fn an_operation_without_claims_asks_about_the_requests_sender() {
+        let (state, _dir) = state().await;
+        assert!(recheck_dispatched(None).await.is_err());
+        let source = ClaimsSource::Bearer;
+        with_dispatch(&state, source, &claims(), Vec::new(), async {
+            recheck_dispatched(None).await.unwrap();
+            recheck_dispatched(Some(DID)).await.unwrap();
+            assert!(recheck_dispatched(Some("did:key:zOther")).await.is_err());
+            delete_acl_entry(&state.acl_ks, DID).await.unwrap();
+            assert!(recheck_dispatched(None).await.is_err());
+        })
+        .await;
+    }
+
+    /// The seam that is given the state alone sends for that sender only.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn the_seam_of_a_state_sends_for_the_requests_sender() {
+        use crate::operations::outbound::{Outbound, ReplyTrust};
+        let (state, _dir) = state().await;
+        let resolver = state.did_resolver.as_ref().unwrap();
+        let peer = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        let send = async || {
+            Outbound::from_app_state(&state, resolver)
+                .send(peer, serde_json::json!({}), ReplyTrust::SignedByRecipient)
+                .await
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(send().await.contains("outside a dispatch"));
+        let source = ClaimsSource::Bearer;
+        with_dispatch(&state, source, &claims(), Vec::new(), async {
+            let unasked = send().await;
+            delete_acl_entry(&state.acl_ks, DID).await.unwrap();
+            let asked = send().await;
+            assert!(asked.contains("access withdrawn"), "{asked}");
+            assert_ne!(unasked, asked, "the caller stood, the peer has no endpoint");
+        })
+        .await;
     }
 
     #[tokio::test]

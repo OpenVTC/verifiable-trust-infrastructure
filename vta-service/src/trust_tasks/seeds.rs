@@ -57,8 +57,13 @@ pub(super) async fn handle_rotate(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match operations::seeds::rotate_seed(state, auth, req.mnemonic.as_deref(), TRANSPORT_TRUST_TASK)
-        .await
+    match operations::seeds::rotate_seed_of(
+        state,
+        auth,
+        req.mnemonic.as_deref(),
+        TRANSPORT_TRUST_TASK,
+    )
+    .await
     {
         Ok(body) => success_response(&doc, body),
         Err(e) => app_error_to_reject(&doc, e),

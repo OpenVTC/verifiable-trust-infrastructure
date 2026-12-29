@@ -92,7 +92,7 @@ static ROTATE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 /// release and a backup
 /// ([`require_authority_over_all`](super::subject_authority::require_authority_over_all)).
 /// No approval stands in for that. Asked again once this rotation's turn comes.
-pub async fn rotate_seed(
+pub(crate) async fn rotate_seed_of(
     state: &AppState,
     auth: &AuthClaims,
     mnemonic: Option<&str>,
@@ -119,7 +119,56 @@ pub async fn rotate_seed(
     .await
 }
 
-/// [`rotate_seed`] in the given stores, for a caller `entitled` admits.
+/// [`rotate_seed_of`], for a caller that has the stores and not the state.
+///
+/// Whether the caller may do it is read from the state of the Trust Task under
+/// way. Outside one it cannot be read, and the rotation is refused.
+#[deprecated(
+    note = "outside a Trust Task it cannot ask whether its caller may do this, and refuses"
+)]
+#[allow(clippy::too_many_arguments)]
+pub async fn rotate_seed(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    seed_store: &Arc<dyn SeedStore>,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    mnemonic: Option<&str>,
+    channel: &str,
+) -> Result<RotateSeedResultBody, AppError> {
+    // The offline command line has no entry to read.
+    let here = match auth.is_local_cli_principal() {
+        true => None,
+        false => Some(crate::auth::standing::here(auth)?),
+    };
+    let entitled = || async {
+        match &here {
+            None => Ok(()),
+            Some(here) => {
+                super::subject_authority::require_authority_over_all(
+                    here.state(),
+                    auth,
+                    "vta/seeds/rotate",
+                    channel,
+                )
+                .await
+            }
+        }
+    };
+    rotate_in(
+        keys_ks,
+        imported_ks,
+        seed_store,
+        audit,
+        auth,
+        mnemonic,
+        channel,
+        entitled,
+    )
+    .await
+}
+
+/// [`rotate_seed_of`] in the given stores, for a caller `entitled` admits.
 #[allow(clippy::too_many_arguments)]
 async fn rotate_in<Asked: Future<Output = Result<(), AppError>>>(
     keys_ks: &KeyspaceHandle,
@@ -640,7 +689,7 @@ mod tests {
             let turn = ROTATE_LOCK.lock().await;
             let waiting = tokio::spawn({
                 let state = state.clone();
-                async move { super::rotate_seed(&state, &auth, None, "test").await }
+                async move { super::rotate_seed_of(&state, &auth, None, "test").await }
             });
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             assert!(!waiting.is_finished());
@@ -656,6 +705,47 @@ mod tests {
                 narrowed,
                 "{done:?}"
             );
+            assert_eq!(
+                get_active_seed_id(&state.keys_ks).await.unwrap(),
+                before + u32::from(!narrowed)
+            );
+        }
+    }
+
+    /// The form that is given the stores reads its caller's entry from the
+    /// request under way, and is refused where there is none.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn a_rotation_in_given_stores_asks_the_same() {
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        use vti_common::acl::{AclEntry, Capability, Role, store_acl_entry};
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let auth = crate::test_support::super_admin_claims();
+        let mut entry = AclEntry::new(auth.did.clone(), Role::Admin, "test");
+        store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+        let rotate = async || {
+            super::rotate_seed(
+                &state.keys_ks,
+                &state.imported_ks,
+                &state.seed_store,
+                &state.audit_sink,
+                &auth,
+                None,
+                "test",
+            )
+            .await
+        };
+        let before = get_active_seed_id(&state.keys_ks).await.unwrap();
+        assert!(rotate().await.is_err(), "no request is under way");
+        for narrowed in [true, false] {
+            entry.capabilities = match narrowed {
+                true => vec![Capability::KeyMint, Capability::Sign],
+                false => Vec::new(),
+            };
+            store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+            let done =
+                with_dispatch(&state, ClaimsSource::Sender, &auth, Vec::new(), rotate()).await;
+            assert_eq!(done.is_err(), narrowed, "{done:?}");
             assert_eq!(
                 get_active_seed_id(&state.keys_ks).await.unwrap(),
                 before + u32::from(!narrowed)

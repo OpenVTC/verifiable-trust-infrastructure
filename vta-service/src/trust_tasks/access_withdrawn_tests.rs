@@ -192,7 +192,7 @@ async fn take(step: Step, state: &AppState, auth: &AuthClaims) -> Result<(), App
     let resolver = state.did_resolver.as_ref().unwrap();
     let request = json!({ "id": "urn:uuid:1", "issuer": auth.did, "recipient": HOSTED });
     match step {
-        Step::Send => crate::operations::outbound::Outbound::from_app_state(state, resolver, auth)
+        Step::Send => crate::operations::outbound::Outbound::for_caller(state, resolver, auth)
             .send(
                 HOSTED,
                 request,

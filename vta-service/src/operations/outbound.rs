@@ -690,10 +690,21 @@ pub struct Outbound<'a> {
     https_base: Option<String>,
     /// Which peer endpoints a REST send may dial ([`send_rest_to`]).
     endpoint_policy: vta_sdk::http::EndpointPolicy,
-    /// Whose request this is, asked about again once the peer is looked up
-    /// ([`crate::auth::standing::recheck`]). `None` where the caller of the
-    /// seam asks for itself ([`Outbound::asking_for`]).
-    auth: Option<&'a crate::auth::AuthClaims>,
+    /// Who is asked about again once the peer is looked up.
+    asks: Asks<'a>,
+}
+
+/// Who [`Outbound`] asks about again, once the peer is looked up and before
+/// anything is sent.
+#[derive(Clone, Copy)]
+enum Asks<'a> {
+    /// Whoever these claims are of ([`crate::auth::standing::recheck`]).
+    Of(&'a crate::auth::AuthClaims),
+    /// Whoever the request under way is of. Outside one nothing is sent.
+    Dispatched,
+    /// Nobody: the caller of the seam asks for itself
+    /// ([`Outbound::asking_for`]).
+    ItsCaller,
 }
 
 impl<'a> Outbound<'a> {
@@ -719,7 +730,7 @@ impl<'a> Outbound<'a> {
     /// the seam asks for itself.
     #[must_use]
     pub(crate) fn asking_for(mut self, auth: Option<&'a crate::auth::AuthClaims>) -> Self {
-        self.auth = auth;
+        self.asks = auth.map_or(Asks::ItsCaller, Asks::Of);
         self
     }
 
@@ -738,6 +749,8 @@ impl<'a> Outbound<'a> {
     /// so silently removed TSP from selection for every webvh call. The name is
     /// the difference: a caller now has to pass *something* for TSP, and
     /// passing `None` is visible at the call site.
+    ///
+    /// It asks about nobody again before it sends: that is its caller's to do.
     pub fn from_parts(
         resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
         #[cfg(feature = "didcomm")] bridge: &'a DIDCommBridge,
@@ -751,7 +764,7 @@ impl<'a> Outbound<'a> {
             bridge,
             https_base: None,
             endpoint_policy: vta_sdk::http::EndpointPolicy::process_default(),
-            auth: None,
+            asks: Asks::ItsCaller,
         }
     }
 
@@ -765,10 +778,35 @@ impl<'a> Outbound<'a> {
     /// `resolver` is threaded separately because `AppState` holds it as an
     /// `Option` — the caller unwraps it, surfacing the typed "DID resolver not
     /// available" reject, before there is anything to send.
-    pub fn from_app_state(
+    ///
+    /// `auth` is whose request this is, asked about again once the peer is
+    /// looked up.
+    pub(crate) fn for_caller(
         state: &'a crate::server::AppState,
         resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
         auth: &'a crate::auth::AuthClaims,
+    ) -> Self {
+        Self::of_state(state, resolver, Asks::Of(auth))
+    }
+
+    /// The seam of `state` for the Trust Task under way: whoever sent it is asked
+    /// about again once the peer is looked up. Outside a Trust Task there is
+    /// nobody to ask about, and every send is refused.
+    #[deprecated(
+        note = "it cannot be told whose request it sends for, and refuses outside a \
+                         Trust Task"
+    )]
+    pub fn from_app_state(
+        state: &'a crate::server::AppState,
+        resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
+    ) -> Self {
+        Self::of_state(state, resolver, Asks::Dispatched)
+    }
+
+    fn of_state(
+        state: &'a crate::server::AppState,
+        resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
+        asks: Asks<'a>,
     ) -> Self {
         Self {
             resolver,
@@ -778,7 +816,7 @@ impl<'a> Outbound<'a> {
             bridge: state.didcomm_bridge.as_ref(),
             https_base: None,
             endpoint_policy: state.endpoint_policy,
-            auth: Some(auth),
+            asks,
         }
     }
 }
@@ -1077,8 +1115,10 @@ impl Outbound<'_> {
                 "`{recipient}` does not resolve, so there is nothing to send to: {e}"
             ))
         })?;
-        if let Some(auth) = self.auth {
-            crate::auth::standing::recheck(auth).await?;
+        match self.asks {
+            Asks::Of(auth) => crate::auth::standing::recheck(auth).await?,
+            Asks::Dispatched => crate::auth::standing::recheck_dispatched(None).await?,
+            Asks::ItsCaller => {}
         }
         let doc_value = serde_json::to_value(&resolved.doc)
             .map_err(|e| AppError::Internal(format!("serialise the peer's DID document: {e}")))?;

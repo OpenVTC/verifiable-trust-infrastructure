@@ -385,7 +385,7 @@ async fn send_watch(
     Ok(room_host::send_signed_room_task_typed(
         &state.room_groups_ks,
         &member,
-        &crate::operations::outbound::Outbound::from_app_state(state, resolver, auth),
+        &crate::operations::outbound::Outbound::for_caller(state, resolver, auth),
         host,
         completed.document,
         &format!("{type_uri}#response"),

@@ -832,7 +832,7 @@ pub async fn vote_encrypted(
     })
     .await;
     // The trustees were looked up meanwhile.
-    crate::auth::standing::recheck(caller.auth).await?;
+    crate::auth::standing::recheck_dispatched(Some(caller.did)).await?;
     let dids: Vec<&str> = trustees.dids.iter().map(|d| d.as_str()).collect();
     let c = vti_voting::steps::replay(
         requests,

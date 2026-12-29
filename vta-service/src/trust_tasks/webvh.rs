@@ -300,12 +300,13 @@ pub(super) async fn handle_dids_delete(
     };
     let vta_did = state.config.read().await.vta_did.clone();
     let deps = operations::did_webvh::WebvhDeps::from_app_state(state, did_resolver);
-    match operations::did_webvh::delete_did_webvh(
+    match operations::did_webvh::delete_did_webvh_with(
         &deps,
         auth,
         &log_did,
         vta_did.as_deref(),
         TRANSPORT_TRUST_TASK,
+        operations::did_webvh::DeleteDidOptions::default().with_internal_keys(&state.internal_ks),
     )
     .await
     {
