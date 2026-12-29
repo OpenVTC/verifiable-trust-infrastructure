@@ -40,7 +40,9 @@ vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.44" }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# `test-util` for `#[tokio::test(start_paused = true)]`: a request that lapses
+# during a hold lapses there on any machine.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 # `key_assurance::approver`, the role rule the test host's grant verifier applies.
 vta-sdk = { path = "../vta-sdk" }
 
