@@ -28,6 +28,10 @@
 //! belongs to no context, and the global DID templates, whose document may list
 //! a key.
 //!
+//! This VTA's own DID counts as the widest subject for the release of a key,
+//! with an entry or without: who holds one of its keys speaks as this VTA. Its
+//! document is `operations::key_authority`'s to guard.
+//!
 //! A subject that is the caller itself, and a DID that is no subject, ask
 //! nothing more. The on-host operator, who can open the store, is held to
 //! neither. Refusals say nothing of the subject's entry, and are audited under
@@ -124,7 +128,9 @@ const RELATIONSHIPS: [&str; 5] = [
 ];
 
 /// Refuse to release `record`'s private key to `auth` where it acts for an
-/// access-control subject whose entry `auth` could not write.
+/// access-control subject whose entry `auth` could not write, or for this VTA
+/// where `auth` is not an administrator of all of it whose entry is not
+/// narrowed.
 pub(crate) async fn require_authority_over_key(
     acl_ks: &KeyspaceHandle,
     stores: PersonaStores<'_>,
@@ -136,7 +142,10 @@ pub(crate) async fn require_authority_over_key(
     if auth.is_local_cli_principal() {
         return Ok(());
     }
-    let judged = refused_subject_of_key(acl_ks, stores, auth, record).await;
+    let judged = match super::key_authority::own_dids(auth).await {
+        Ok(own) => refused_subject_of_key(acl_ks, stores, auth, record, &own).await,
+        Err(e) => Err(e),
+    };
     if refusal(judged, auth, &record.key_id, "key release", channel, audit).await {
         return Err(AppError::Forbidden(format!(
             "key `{}` is not released to this caller: that needs authority beyond \
@@ -724,46 +733,56 @@ pub(super) async fn entries(
 }
 
 /// The first entry of a subject `record`'s key acts for that `auth` could not
-/// write, and what ties it to the key. `None` where there is none.
+/// write, and what ties it to the key; and where the key acts for one of `own`,
+/// this VTA's own DIDs, that DID, if `auth`'s entry is narrowed in any way.
+/// `None` where there is neither.
 pub(crate) async fn refused_subject_of_key(
     acl_ks: &KeyspaceHandle,
     stores: PersonaStores<'_>,
     auth: &AuthClaims,
     record: &KeyRecord,
+    own: &[String],
 ) -> Result<Option<String>, AppError> {
     let held = HeldDocuments::of(stores).await?;
     let key = SameKey::of(stores.keys_ks, record).await?;
     let names = names_of(&held, record, &key);
-    let entries = judged(
-        acl_ks,
-        stores.approvers().as_ref(),
-        auth,
-        &key.contexts,
-        |s| {
-            // The key carried in the subject itself; `None` where that cannot be
-            // read, on either side.
-            let carries = key.material.as_ref().and_then(|m| subject_decodes_to(s, m));
-            let named = |names: &BTreeMap<String, String>| {
-                own_names(s)
-                    .iter()
-                    .find_map(|name| names.get(name))
-                    .cloned()
-            };
-            if let Some(tie) = named(&names.confirmed) {
-                Some((Counts::Always, tie))
-            } else if carries == Some(true) && is_one_key(s) {
-                Some((Counts::Always, "it is the key".into()))
-            } else if let Some(tie) = named(&names.listed) {
-                Some((Counts::Reaching, tie))
-            } else if carries != Some(false) {
-                Some((Counts::Reaching, "it carries the key, or could".into()))
-            } else {
-                None
-            }
+    let acts_for = |s: &str| {
+        // The key carried in the subject itself; `None` where that cannot be
+        // read, on either side.
+        let carries = key.material.as_ref().and_then(|m| subject_decodes_to(s, m));
+        let named = |names: &BTreeMap<String, String>| {
+            own_names(s)
+                .iter()
+                .find_map(|name| names.get(name))
+                .cloned()
+        };
+        if let Some(tie) = named(&names.confirmed) {
+            Some((Counts::Always, tie))
+        } else if carries == Some(true) && is_one_key(s) {
+            Some((Counts::Always, "it is the key".into()))
+        } else if let Some(tie) = named(&names.listed) {
+            Some((Counts::Reaching, tie))
+        } else if carries != Some(false) {
+            Some((Counts::Reaching, "it carries the key, or could".into()))
+        } else {
+            None
+        }
+    };
+    let approvers = stores.approvers();
+    let entries = judged(acl_ks, approvers.as_ref(), auth, &key.contexts, acts_for).await?;
+    if let Some(refused) = refused_entry(acl_ks, auth, &entries).await? {
+        return Ok(Some(refused));
+    }
+    let Some((did, (_, tie))) = own.iter().find_map(|o| Some((o, acts_for(o)?))) else {
+        return Ok(None);
+    };
+    let me = vti_common::acl::get_acl_entry(acl_ks, &auth.did).await?;
+    Ok(
+        match auth.is_super_admin() && me.as_ref().is_some_and(is_not_narrowed) {
+            true => None,
+            false => Some(format!("{did}: this VTA's own DID, {tie}")),
         },
     )
-    .await?;
-    refused_entry(acl_ks, auth, &entries).await
 }
 
 /// [`refused_subject_of_key`] of the key kept as `key_id`, for [`note_ended`].
@@ -784,7 +803,7 @@ pub(crate) async fn of_key_to_end(
         _ => return None,
     }
     let stores = PersonaStores::from_state(state);
-    Some(refused_subject_of_key(&state.acl_ks, stores, auth, &record).await)
+    Some(refused_subject_of_key(&state.acl_ks, stores, auth, &record, &[]).await)
 }
 
 /// A key, over every record this VTA has or had of it. A record is one of its

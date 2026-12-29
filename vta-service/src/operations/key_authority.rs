@@ -112,22 +112,28 @@ fn lacks_for_own(auth: &AuthClaims, entry: Option<&AclEntry>, change: Change) ->
     lacks(auth, entry, change)
 }
 
-/// Whether `did` is this VTA's own: the DID it is configured with, or its own
-/// context's.
-pub(crate) async fn is_own(auth: &AuthClaims, did: &str) -> Result<bool, AppError> {
+/// This VTA's own DIDs, for what asks more of a caller there: the one it is
+/// configured with, and its own context's. None for a caller judged by its role
+/// alone.
+pub(crate) async fn own_dids(auth: &AuthClaims) -> Result<Vec<String>, AppError> {
     if auth.stands_without_entry() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
-    own_here(&standing::here(auth)?, did).await
+    own_here(&standing::here(auth)?).await
 }
 
-async fn own_here(here: &standing::Here, did: &str) -> Result<bool, AppError> {
-    let state = here.state();
-    let own =
-        super::standing_documents::recorded_identity(here.vta_did(), &state.contexts_ks).await?;
-    Ok(own
-        .iter()
-        .any(|o| super::standing_documents::same_identity(o, did)))
+/// Whether `did` is one of [`own_dids`].
+pub(crate) async fn is_own(auth: &AuthClaims, did: &str) -> Result<bool, AppError> {
+    Ok(names(&own_dids(auth).await?, did))
+}
+
+fn names(own: &[String], did: &str) -> bool {
+    own.iter()
+        .any(|o| super::standing_documents::same_identity(o, did))
+}
+
+async fn own_here(here: &standing::Here) -> Result<Vec<String>, AppError> {
+    super::standing_documents::recorded_identity(here.vta_did(), &here.state().contexts_ks).await
 }
 
 /// What `auth` lacks for what `needs` says, on its own entry alone.
@@ -182,7 +188,7 @@ pub(crate) async fn refusal(
         return Ok(None);
     }
     let own = match did {
-        Some(did) => own_here(&here, did).await?,
+        Some(did) => names(&own_here(&here).await?, did),
         None => false,
     };
     let needs = Needs { change, own };

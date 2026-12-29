@@ -215,7 +215,7 @@ async fn passkey_sign_in(w: &World, did: &str, vm: &str, a: &SoftAuthenticator) 
 }
 
 /// The private key a release over TSP answers `caller` with, if it does.
-async fn export(w: &World, key_id: &str) -> Result<String, String> {
+pub(super) async fn export(w: &World, key_id: &str) -> Result<String, String> {
     let reply = over_tsp(
         w,
         t::TASK_KEYS_EXPORT_SECRET_0_1,

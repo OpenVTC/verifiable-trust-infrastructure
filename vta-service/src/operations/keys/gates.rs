@@ -435,15 +435,18 @@ mod tests {
         let h = TestHarness::new().await;
         let record = mint_derived(&h, "k-persona").await;
         let auth = scoped_caller(&h, "did:key:zCtxAdmin", Role::Admin, vec![]).await;
-        let out = export(
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let asked = export(
             &h,
             &h.audit,
             &auth,
             "k-persona",
             ExportChannel::EndToEnd("didcomm"),
-        )
-        .await
-        .expect("an admin of the key's context holds key-export");
+        );
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        let out = with_dispatch(&state, ClaimsSource::Unbacked, Vec::new(), asked)
+            .await
+            .expect("an admin of the key's context holds key-export");
         assert_eq!(out.key_id, record.key_id);
     }
 
