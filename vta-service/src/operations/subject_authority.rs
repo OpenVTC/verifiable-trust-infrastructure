@@ -170,7 +170,7 @@ pub(crate) async fn require_authority_over_did(
 ) -> Result<(), AppError> {
     if auth.is_local_cli_principal()
         || same_identity(did, &auth.did)
-        || crate::auth::standing::under_way(Some(did))
+        || crate::auth::standing::under_way(did)
     {
         return Ok(());
     }

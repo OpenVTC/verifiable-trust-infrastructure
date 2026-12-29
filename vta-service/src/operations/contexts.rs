@@ -1060,6 +1060,164 @@ pub struct ContextDeletion {
     pub secrets_left: Vec<KeySecretLeft>,
 }
 
+/// What a context deletion is about to take: `id` with everything below it.
+struct Going<'a> {
+    #[cfg(feature = "webvh")]
+    id: &'a str,
+    contexts: &'a [String],
+    #[cfg(feature = "webvh")]
+    cleanup: Option<&'a ContextDidCleanup<'a>>,
+    #[cfg(feature = "webvh")]
+    webvh: &'a [String],
+    #[cfg(feature = "webs")]
+    webs: &'a [String],
+}
+
+/// Refuse a deletion of which any part is not `auth`'s to make, or must stay.
+/// Asked before the hosts are looked up, so that a refusal causes no look-up, and
+/// again after it.
+async fn refuse_what_must_stay(
+    ks: &super::Keyspaces<'_>,
+    auth: &AuthClaims,
+    going: &Going<'_>,
+    channel: &str,
+) -> Result<(), ContextError> {
+    let Going {
+        #[cfg(feature = "webvh")]
+        id,
+        contexts,
+        #[cfg(feature = "webvh")]
+        cleanup,
+        #[cfg(feature = "webvh")]
+        webvh,
+        #[cfg(feature = "webs")]
+        webs,
+    } = going;
+    // This VTA's own DID does not outlast the context that acts as it.
+    for context in *contexts {
+        let acts_as = crate::contexts::get_context(ks.contexts, context).await?;
+        if let Some(did) = acts_as.and_then(|c| c.did) {
+            crate::operations::key_authority::require(
+                auth,
+                Some(context),
+                Some(&did),
+                crate::operations::key_authority::Change::Other,
+                "a context deletion",
+            )
+            .await?;
+        }
+    }
+    // An entry goes with its last context, and what it may approve elsewhere
+    // with it: that is for someone who could write it.
+    super::subject_authority::require_authority_over_removed(ks.acl, auth, contexts, channel)
+        .await?;
+    #[cfg(feature = "webvh")]
+    let mut blockers: Vec<String> = Vec::new();
+    #[cfg(feature = "webvh")]
+    if let Some(cleanup) = *cleanup
+        && !webvh.is_empty()
+    {
+        // The break-glass CLI keeps its refusal for a server no longer
+        // registered; 1.1 counts that as one more unconfirmed host copy,
+        // settled below.
+        let options =
+            crate::operations::did_webvh::DeleteDidOptions::within_context_deletion(contexts);
+        let options = if cleanup.host_copies == HostCopies::ReportAfter {
+            options
+        } else {
+            options.with_host_copy_settled()
+        };
+        for did in *webvh {
+            // As each deletion asks, and here for all of them before the first.
+            crate::operations::key_authority::require(
+                auth,
+                Some(id),
+                Some(did),
+                crate::operations::key_authority::Change::Other,
+                "a DID deletion",
+            )
+            .await?;
+            crate::operations::subject_authority::require_authority_over_did(
+                cleanup.deps.subjects(),
+                cleanup.deps.audit,
+                auth,
+                did,
+                "a DID deletion",
+                channel,
+            )
+            .await?;
+            let plan = crate::operations::did_webvh::plan_did_deletion_with(
+                cleanup.deps,
+                auth,
+                did,
+                cleanup.vta_did,
+                options,
+            )
+            .await?;
+            blockers.extend(plan.blockers.into_iter().map(|b| format!("{did}: {b}")));
+        }
+    }
+    // The same two blockers a did:webvh meets: this VTA's own identity, and a
+    // DID some context outside the subtree acts as.
+    #[cfg(feature = "webs")]
+    if let Some(cleanup) = *cleanup {
+        let outside: Vec<_> = crate::contexts::list_contexts(ks.contexts)
+            .await?
+            .into_iter()
+            .filter(|c| !contexts.contains(&c.id))
+            .collect();
+        for did in *webs {
+            // As for a did:webvh above, and here for all of them before the
+            // first is ended.
+            crate::operations::key_authority::require(
+                auth,
+                Some(id),
+                Some(did),
+                crate::operations::key_authority::Change::Other,
+                "a DID deletion",
+            )
+            .await?;
+            crate::operations::subject_authority::require_authority_over_did(
+                cleanup.deps.subjects(),
+                cleanup.deps.audit,
+                auth,
+                did,
+                "a DID deletion",
+                channel,
+            )
+            .await?;
+            if cleanup.vta_did == Some(did.as_str()) {
+                blockers.push(format!(
+                    "{did}: this VTA's own DID — set the VTA up under another DID first"
+                ));
+            }
+            if let Some(c) = outside
+                .iter()
+                .find(|c| c.did.as_deref() == Some(did.as_str()))
+            {
+                blockers.push(format!(
+                    "{did}: context `{}` acts as it — reassign that context's DID first",
+                    c.id
+                ));
+            }
+        }
+    }
+    #[cfg(feature = "webvh")]
+    if !blockers.is_empty() {
+        return Err(ContextError::Other(AppError::Conflict(format!(
+            "context `{id}` cannot be deleted — {} DID blocker{} to resolve first:\n{}",
+            blockers.len(),
+            if blockers.len() == 1 { "" } else { "s" },
+            blockers
+                .iter()
+                .map(|b| format!("  - {b}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ))));
+    }
+    Ok(())
+}
+
 /// [`delete_context`], also reporting which keys' stored secrets it did not
 /// destroy: one it cannot tell from another key's is left where it is.
 #[allow(clippy::too_many_arguments)]
@@ -1172,8 +1330,6 @@ pub async fn delete_context_reporting(
     #[cfg(feature = "webs")]
     let subtree_webs = subtree_webs_dids(ks.webs, &to_delete).await?;
     #[cfg(feature = "webvh")]
-    let mut blockers: Vec<String> = Vec::new();
-    #[cfg(feature = "webvh")]
     let cleanup = {
         #[cfg(feature = "webs")]
         let holds_webs = !subtree_webs.is_empty();
@@ -1192,114 +1348,24 @@ pub async fn delete_context_reporting(
             })?)
         }
     };
-    #[cfg(feature = "webvh")]
-    if let Some(cleanup) = cleanup
-        && !subtree_dids.is_empty()
-    {
-        // The break-glass CLI keeps its refusal for a server no longer
-        // registered; 1.1 counts that as one more unconfirmed host copy,
-        // settled below.
-        let options =
-            crate::operations::did_webvh::DeleteDidOptions::within_context_deletion(&to_delete);
-        let options = if cleanup.host_copies == HostCopies::ReportAfter {
-            options
-        } else {
-            options.with_host_copy_settled()
-        };
-        for did in &subtree_dids {
-            // As each deletion asks, and here for all of them before the first.
-            crate::operations::key_authority::require(
-                auth,
-                Some(id),
-                Some(did),
-                crate::operations::key_authority::Change::Other,
-                "a DID deletion",
-            )
-            .await?;
-            crate::operations::subject_authority::require_authority_over_did(
-                cleanup.deps.subjects(),
-                cleanup.deps.audit,
-                auth,
-                did,
-                "a DID deletion",
-                channel,
-            )
-            .await?;
-            let plan = crate::operations::did_webvh::plan_did_deletion_with(
-                cleanup.deps,
-                auth,
-                did,
-                cleanup.vta_did,
-                options,
-            )
-            .await?;
-            blockers.extend(plan.blockers.into_iter().map(|b| format!("{did}: {b}")));
-        }
-    }
-    // The same two blockers a did:webvh meets: this VTA's own identity, and a
-    // DID some context outside the subtree acts as.
-    #[cfg(feature = "webs")]
-    if let Some(cleanup) = cleanup {
-        let outside: Vec<_> = crate::contexts::list_contexts(contexts_ks)
-            .await?
-            .into_iter()
-            .filter(|c| !to_delete.contains(&c.id))
-            .collect();
-        for did in &subtree_webs {
-            // As for a did:webvh above, and here for all of them before the
-            // first is ended.
-            crate::operations::key_authority::require(
-                auth,
-                Some(id),
-                Some(did),
-                crate::operations::key_authority::Change::Other,
-                "a DID deletion",
-            )
-            .await?;
-            crate::operations::subject_authority::require_authority_over_did(
-                cleanup.deps.subjects(),
-                cleanup.deps.audit,
-                auth,
-                did,
-                "a DID deletion",
-                channel,
-            )
-            .await?;
-            if cleanup.vta_did == Some(did.as_str()) {
-                blockers.push(format!(
-                    "{did}: this VTA's own DID — set the VTA up under another DID first"
-                ));
-            }
-            if let Some(c) = outside
-                .iter()
-                .find(|c| c.did.as_deref() == Some(did.as_str()))
-            {
-                blockers.push(format!(
-                    "{did}: context `{}` acts as it — reassign that context's DID first",
-                    c.id
-                ));
-            }
-        }
-    }
-    #[cfg(feature = "webvh")]
-    if !blockers.is_empty() {
-        return Err(ContextError::Other(AppError::Conflict(format!(
-            "context `{id}` cannot be deleted — {} DID blocker{} to resolve first:\n{}",
-            blockers.len(),
-            if blockers.len() == 1 { "" } else { "s" },
-            blockers
-                .iter()
-                .map(|b| format!("  - {b}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ))));
-    }
+    let going = Going {
+        #[cfg(feature = "webvh")]
+        id,
+        contexts: &to_delete,
+        #[cfg(feature = "webvh")]
+        cleanup,
+        #[cfg(feature = "webvh")]
+        webvh: &subtree_dids,
+        #[cfg(feature = "webs")]
+        webs: &subtree_webs,
+    };
+    refuse_what_must_stay(ks, auth, &going, channel).await?;
 
     // ---- The caller, for the last time -------------------------------------
     //
     // Once every host is looked up, and directly before the first host copy is
     // removed. From there on the deletion runs to its end: what each of its
-    // steps asks was asked above for all of them, and access that changes now
+    // steps asks is asked here for all of them, and access that changes after it
     // does not leave it half done.
     #[cfg(feature = "webvh")]
     let deadline = tokio::time::Instant::now() + HOST_SETTLE_BUDGET;
@@ -1327,6 +1393,8 @@ pub async fn delete_context_reporting(
     judged.extend(subtree_dids.iter().cloned());
     #[cfg(feature = "webs")]
     judged.extend(subtree_webs.iter().cloned());
+    // What stands about the DIDs and the entries may have changed in that time too.
+    refuse_what_must_stay(ks, auth, &going, channel).await?;
     crate::auth::standing::recheck(auth).await?;
     let whole = async {
         // ---- Host copies, before anything local --------------------------------

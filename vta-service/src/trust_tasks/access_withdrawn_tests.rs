@@ -383,10 +383,10 @@ async fn a_did_is_registered_with_a_host_only_for_a_caller_who_still_stands() {
 #[tokio::test]
 async fn a_step_run_to_its_end_covers_the_dids_it_was_asked_for() {
     use crate::auth::standing::{to_its_end, under_way};
-    let covered = || [None, Some("did:web:a"), Some("did:web:b")].map(under_way);
+    let covered = || ["did:web:a", "did:web:b"].map(under_way);
     let inside = to_its_end(vec!["did:web:a".into()], async { covered() }).await;
-    assert_eq!(inside, [true, true, false]);
-    assert_eq!(covered(), [false; 3]);
+    assert_eq!(inside, [true, false]);
+    assert_eq!(covered(), [false; 2]);
 }
 
 /// A context, and the DIDs in it, are deleted only for a caller whose access is as
@@ -395,7 +395,8 @@ async fn a_step_run_to_its_end_covers_the_dids_it_was_asked_for() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_context_is_deleted_only_for_a_caller_who_still_stands() {
     use crate::operations::did_webvh as ops;
-    for change in all_changes() {
+    // `None`: a DID of the context is given an entry that the caller could not write.
+    for change in all_changes().map(Some).chain([None]) {
         let hold = ResolutionHold::new(HOSTED);
         let ctx = Arc::new(world(hold.clone()).await);
         let state = &ctx.state;
@@ -403,9 +404,12 @@ async fn a_context_is_deleted_only_for_a_caller_who_still_stands() {
             .await
             .unwrap();
         let caller = did_for_seed(0x76).0;
-        store_acl_entry(&ctx.acl_ks, &AclEntry::new(&caller, Role::Admin, "test"))
-            .await
-            .unwrap();
+        store_acl_entry(
+            &ctx.acl_ks,
+            &AclEntry::new(&caller, Role::Admin, "test").with_contexts(vec!["made".into()]),
+        )
+        .await
+        .unwrap();
         let auth = crate::messaging::auth::auth_from_did(&caller, &ctx.acl_ks, &state.sessions_ks)
             .await
             .unwrap();
@@ -445,7 +449,12 @@ async fn a_context_is_deleted_only_for_a_caller_who_still_stands() {
             }
         });
         hold.reached().await;
-        apply_to(&ctx, &caller, change).await;
+        match change {
+            Some(change) => apply_to(&ctx, &caller, change).await,
+            None => store_acl_entry(&ctx.acl_ks, &AclEntry::new(&did, Role::Admin, "test"))
+                .await
+                .unwrap(),
+        }
         hold.release();
         let out = request.await.unwrap();
         let text = String::from_utf8_lossy(&out.body).to_string();
@@ -454,7 +463,7 @@ async fn a_context_is_deleted_only_for_a_caller_who_still_stands() {
             .unwrap();
         assert_eq!(
             left.is_some(),
-            change != Change::Nothing,
+            change != Some(Change::Nothing),
             "{change:?}: {text}"
         );
     }
