@@ -1805,3 +1805,30 @@ async fn rooms_owner_retire_0_1_keeps_a_key_of_another_context() {
     );
     assert!(record(&r).await.unwrap().complete());
 }
+
+/// The room's keys sign for the access-control entry its DID may have: only one who could
+/// write that entry ends them.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_needs_authority_over_the_rooms_own_entry() {
+    use vti_common::acl::{AclEntry, store_acl_entry};
+    let r = retiring_with(0, true, true).await;
+    let owner = crate::test_support::admin_claims_for_context("rooms");
+    let entry = |did: &str, contexts: &[&str]| {
+        AclEntry::new(did, crate::acl::Role::Admin, "test")
+            .with_contexts(contexts.iter().map(|c| c.to_string()).collect())
+    };
+    let acl_ks = &r.state.acl_ks;
+    store_acl_entry(acl_ks, &entry(&owner.did, &["rooms"])).await.unwrap();
+    store_acl_entry(acl_ks, &entry(&r.room, &["rooms", "elsewhere"])).await.unwrap();
+    let out = retire_as(&r, &owner, &r.room_key).await;
+    assert_eq!(out["payload"]["code"], "permissionDenied", "{out}");
+    assert!(record(&r).await.is_none());
+    assert!(key_record(&r, &r.room_key).await.is_some());
+    assert!(r.host.state.lock().unwrap().lists.is_empty());
+
+    // The same caller, once the entry reaches no further than its own.
+    store_acl_entry(acl_ks, &entry(&r.room, &["rooms"])).await.unwrap();
+    let out = retire_as(&r, &owner, &r.room_key).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    assert!(key_record(&r, &r.room_key).await.is_none());
+}

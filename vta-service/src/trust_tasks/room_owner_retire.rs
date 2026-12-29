@@ -269,6 +269,23 @@ pub(super) async fn handle_retire(
                     AppError::Internal("no signing key resolved for a new retirement".into()),
                 );
             };
+            // The room's keys sign for the access-control entry its DID may have, so whoever
+            // ends them must be able to write that entry, as for the DID's deletion.
+            #[cfg(feature = "webvh")]
+            if let Err(e) = crate::operations::subject_authority::require_authority_over_did(
+                Some(crate::operations::subject_authority::Subjects::from_state(
+                    state,
+                )),
+                &state.audit_sink,
+                auth,
+                &room_id,
+                "a room's retirement",
+                "trust-task",
+            )
+            .await
+            {
+                return app_error_to_reject(&doc, e);
+            }
             let retired_at = match vta_sdk::tt_time::rfc3339_secs(crate::clock::now()) {
                 Ok(t) => t,
                 Err(e) => return app_error_to_reject(&doc, AppError::Internal(e.to_string())),

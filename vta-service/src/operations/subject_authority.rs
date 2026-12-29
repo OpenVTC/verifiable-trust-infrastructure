@@ -17,8 +17,9 @@
 //!   generates for the change itself are not the caller's keys, and are
 //!   untouched.
 //!
-//! - the deletion of a DID, whose entry goes with it
-//!   ([`require_authority_over_did`]), and of a context, with which entries go
+//! - the deletion of a DID, whose entry goes with it, and the retirement of a
+//!   room, which ends its DID's keys ([`require_authority_over_did`]);
+//! - the deletion of a context, with which entries go
 //!   that may approve elsewhere ([`require_authority_over_removed`]).
 //!
 //! What reaches every subject at once, or gives authority over all of this VTA
