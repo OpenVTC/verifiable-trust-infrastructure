@@ -14,6 +14,10 @@
 //! one does, and outlasts the caller's entry. An entry limited to named keys
 //! has none of these: a change to a DID or a context is not one key's.
 //!
+//! This VTA's own DID is changed by an administrator of the whole VTA only, one
+//! whose own entry is not narrowed at all where the change takes in a key, a
+//! passkey, a relationship or a controller of the caller's choosing.
+//!
 //! Asked in the operation, so that every transport is asked, and of the entry as
 //! it is stored now. The offline command line and the node's own steps have no
 //! entry and are judged by their role alone
@@ -26,13 +30,15 @@
 //! what the change needs, for that one dispatch, where each approver counted
 //! [may confer it](may_confer): it holds the right itself, or was granted
 //! approve authority there, which this VTA grants for a whole context and never
-//! for a part of its capabilities. The caller itself never counts, nor does an
+//! for a part of its capabilities. For this VTA's own DID the approver is an
+//! administrator who could make the change, or has approve authority over all
+//! contexts. The caller itself never counts, nor does an
 //! entry it made or could write.
 //!
 //! `tests/it/admin_gate_census.rs` lists every operation that asks for the
 //! administrator role, with what it asks besides.
 
-use vti_common::acl::{AclEntry, Capability, KeyScope, Role, get_acl_entry};
+use vti_common::acl::{AclEntry, ApproveScope, Capability, KeyScope, Role, get_acl_entry};
 use vti_common::auth::session::now_epoch;
 
 use crate::auth::{AuthClaims, standing};
@@ -64,6 +70,8 @@ impl Change {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Needs {
     pub(crate) change: Change,
+    /// It changes this VTA's own DID.
+    pub(crate) own: bool,
 }
 
 /// What `entry` lacks for `change`; `None` where it lacks nothing.
@@ -92,29 +100,63 @@ fn conferred(delegated: &[String], context: Option<&str>) -> bool {
     })
 }
 
-/// What `auth` lacks for `change` in `context`, on its own entry alone.
+/// What `entry` lacks to change this VTA's own DID; `None` where nothing.
+fn lacks_for_own(auth: &AuthClaims, entry: Option<&AclEntry>, change: Change) -> Option<String> {
+    if !auth.is_super_admin() {
+        return Some("it is not an administrator of the whole VTA".into());
+    }
+    let whole = entry.is_some_and(super::subject_authority::is_not_narrowed);
+    if change == Change::TakesIn && !whole {
+        return Some("it is narrowed".into());
+    }
+    lacks(auth, entry, change)
+}
+
+/// Whether `did` is this VTA's own: the DID it is configured with, or its own
+/// context's.
+pub(crate) async fn is_own(auth: &AuthClaims, did: &str) -> Result<bool, AppError> {
+    if auth.stands_without_entry() {
+        return Ok(false);
+    }
+    own_here(&standing::here(auth)?, did).await
+}
+
+async fn own_here(here: &standing::Here, did: &str) -> Result<bool, AppError> {
+    let state = here.state();
+    let own =
+        super::standing_documents::recorded_identity(here.vta_did(), &state.contexts_ks).await?;
+    Ok(own
+        .iter()
+        .any(|o| super::standing_documents::same_identity(o, did)))
+}
+
+/// What `auth` lacks for what `needs` says, on its own entry alone.
 async fn lacks_now(
     state: &AppState,
     auth: &AuthClaims,
-    change: Change,
+    needs: Needs,
 ) -> Result<Option<String>, AppError> {
     let entry = get_acl_entry(&state.acl_ks, &auth.did).await.map_err(|e| {
         tracing::error!(error = %e, did = %auth.did, "a caller's entry could not be read; refused");
         AppError::Forbidden("this caller's access entry could not be read".into())
     })?;
-    Ok(lacks(auth, entry.as_ref(), change))
+    Ok(match needs.own {
+        true => lacks_for_own(auth, entry.as_ref(), needs.change),
+        false => lacks(auth, entry.as_ref(), needs.change),
+    })
 }
 
-/// Refuse `what`, a change of the kind `change` to a key or a DID in `context`,
-/// to a caller whose entry lacks what it needs. Asked besides the role and the
+/// Refuse `what`, a change of the kind `change` to a key or to `did`, kept in
+/// `context`, to a caller whose entry lacks what it needs. Asked besides the role and the
 /// context, once the caller is known to reach what it names.
 pub(crate) async fn require(
     auth: &AuthClaims,
     context: Option<&str>,
+    did: Option<&str>,
     change: Change,
     what: &str,
 ) -> Result<(), AppError> {
-    match refusal(auth, context, change, what).await? {
+    match refusal(auth, context, did, change, what).await? {
         Some(why) => Err(AppError::Forbidden(why)),
         None => Ok(()),
     }
@@ -128,6 +170,7 @@ pub(crate) async fn require(
 pub(crate) async fn refusal(
     auth: &AuthClaims,
     context: Option<&str>,
+    did: Option<&str>,
     change: Change,
     what: &str,
 ) -> Result<Option<String>, AppError> {
@@ -138,23 +181,39 @@ pub(crate) async fn refusal(
     if conferred(here.delegated(), context) {
         return Ok(None);
     }
-    Ok(lacks_now(here.state(), auth, change)
+    let own = match did {
+        Some(did) => own_here(&here, did).await?,
+        None => false,
+    };
+    let needs = Needs { change, own };
+    Ok(lacks_now(here.state(), auth, needs)
         .await?
-        .map(|lacking| refused(auth, what, change, &lacking)))
+        .map(|lacking| refused(auth, what, needs, &lacking)))
 }
 
-/// Whether `auth` could make `change` in `context` on its own entry, for a plan:
-/// what an approval conferred does not count.
+/// Whether `auth` holds what `needs` says on its own entry, for a plan: what an
+/// approval conferred does not count.
 #[cfg(feature = "webvh")]
-pub(crate) async fn holds(auth: &AuthClaims, change: Change) -> Result<bool, AppError> {
+pub(crate) async fn holds(auth: &AuthClaims, needs: Needs) -> Result<bool, AppError> {
     if auth.stands_without_entry() {
         return Ok(true);
     }
     let here = standing::here(auth)?;
-    Ok(lacks_now(here.state(), auth, change).await?.is_none())
+    Ok(lacks_now(here.state(), auth, needs).await?.is_none())
 }
 
-fn refused(auth: &AuthClaims, what: &str, change: Change, lacking: &str) -> String {
+fn refused(auth: &AuthClaims, what: &str, needs: Needs, lacking: &str) -> String {
+    let Needs { change, own } = needs;
+    if own {
+        tracing::warn!(did = %auth.did, what, lacking, "refused: a change to this VTA's own DID");
+        return format!(
+            "{what} is not open to {}: {lacking}. This is the VTA's own DID: only an \
+             administrator of the whole VTA whose entry carries key-mint changes it, and one \
+             whose entry is not narrowed where the change takes in a key or a passkey. The \
+             operator does either on the VTA's host",
+            auth.did
+        );
+    }
     let needs: Vec<&str> = change.needs().iter().map(|(_, name)| *name).collect();
     tracing::warn!(did = %auth.did, what, lacking, "refused: a change to a DID or a key");
     format!(
@@ -226,7 +285,10 @@ pub(crate) async fn may_confer(
     {
         return Ok(false);
     }
-    if entry.approve_scope.covers(context) {
+    if match needs.own {
+        true => entry.approve_scope == ApproveScope::All,
+        false => entry.approve_scope.covers(context),
+    } {
         return Ok(true);
     }
     let claims = AuthClaims {
@@ -235,7 +297,9 @@ pub(crate) async fn may_confer(
         allowed_contexts: entry.allowed_contexts.clone(),
         ..Default::default()
     };
-    Ok(claims.role == Role::Admin
-        && claims.has_context_access(context)
-        && lacks(&claims, Some(entry), needs.change).is_none())
+    let lacking = match needs.own {
+        true => lacks_for_own(&claims, Some(entry), needs.change),
+        false => lacks(&claims, Some(entry), needs.change),
+    };
+    Ok(claims.role == Role::Admin && claims.has_context_access(context) && lacking.is_none())
 }

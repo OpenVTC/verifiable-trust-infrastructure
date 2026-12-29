@@ -523,10 +523,26 @@ fn validate_within_caller(
     Ok(())
 }
 
-/// Whether `auth` could itself write `entry` now, as it stands: every rule a
-/// create of it applies ([`create_acl`]), measured from the caller's own stored
-/// entry and not from its token. Only an administrator writes another's entry
-/// whole. The local CLI principal, which has no entry, writes any.
+/// Whether the subject of `me`, an entry that stands, could write `entry` now:
+/// every rule a create of it applies ([`create_acl`]). Only an administrator
+/// writes another's entry whole.
+pub(crate) fn could_write(me: &AclEntry, entry: &AclEntry) -> bool {
+    if me.role != Role::Admin {
+        return false;
+    }
+    let claims = claims_of(me);
+    caller_covers_entry(&claims, entry)
+        && validate_role_assignment(&claims, &entry.role).is_ok()
+        && validate_acl_modification(&claims, &entry.role, &entry.allowed_contexts).is_ok()
+        && validate_additive_capability_grant(&claims, &entry.capabilities).is_ok()
+        && validate_approve_scope_grant(&claims, &entry.approve_scope).is_ok()
+        && validate_within_caller(&claims, me, entry).is_ok()
+        && validate_purposes_within_caller(me, &entry.purposes).is_ok()
+}
+
+/// Whether `auth` could itself write `entry` now, as it stands: [`could_write`],
+/// measured from the caller's own stored entry and not from its token. The
+/// local CLI principal, which has no entry, writes any.
 pub(crate) async fn caller_could_write(
     acl_ks: &KeyspaceHandle,
     auth: &AuthClaims,
@@ -541,17 +557,7 @@ pub(crate) async fn caller_could_write(
         Err(AppError::Forbidden(_)) => return Ok(false),
         Err(e) => return Err(e),
     };
-    if me.role != Role::Admin {
-        return Ok(false);
-    }
-    let claims = claims_of(&me);
-    Ok(caller_covers_entry(&claims, entry)
-        && validate_role_assignment(&claims, &entry.role).is_ok()
-        && validate_acl_modification(&claims, &entry.role, &entry.allowed_contexts).is_ok()
-        && validate_additive_capability_grant(&claims, &entry.capabilities).is_ok()
-        && validate_approve_scope_grant(&claims, &entry.approve_scope).is_ok()
-        && validate_within_caller(&claims, &me, entry).is_ok()
-        && validate_purposes_within_caller(&me, &entry.purposes).is_ok())
+    Ok(could_write(&me, entry))
 }
 
 /// The claims an entry's subject holds by the entry alone, with no session.

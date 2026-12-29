@@ -521,6 +521,7 @@ pub async fn rotate_did_webs_keys<H: WebsHost>(
     crate::operations::key_authority::require(
         auth,
         Some(&record.context_id),
+        Some(&record.did),
         crate::operations::key_authority::Change::Other,
         "a change to a DID's keys",
     )
@@ -666,6 +667,7 @@ pub async fn update_did_webs<H: WebsHost>(
     crate::operations::key_authority::require(
         auth,
         Some(&record.context_id),
+        Some(&record.did),
         crate::operations::key_authority::Change::Other,
         "a change to a DID",
     )
@@ -892,6 +894,7 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
     crate::operations::key_authority::require(
         auth,
         Some(&record.context_id),
+        Some(&record.did),
         crate::operations::key_authority::Change::Other,
         "a change to a DID's keys",
     )
@@ -1102,6 +1105,7 @@ pub async fn delete_did_webs<H: WebsHost>(
     crate::operations::key_authority::require(
         auth,
         Some(&record.context_id),
+        Some(&record.did),
         crate::operations::key_authority::Change::Other,
         "a DID deletion",
     )

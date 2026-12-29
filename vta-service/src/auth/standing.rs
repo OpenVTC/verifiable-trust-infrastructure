@@ -96,6 +96,9 @@ struct Dispatch {
     source: ClaimsSource,
     /// The contexts a consumed consent grant conferred on this dispatch alone.
     delegated: Vec<String>,
+    /// The DID this VTA is configured with. Read as the dispatch starts: a
+    /// handler may hold the configuration while its operation asks.
+    vta_did: Option<String>,
 }
 
 tokio::task_local! {
@@ -105,7 +108,7 @@ tokio::task_local! {
 /// Run a handler, `f`, with what its claims rest on recorded for
 /// [`require_unchanged`] and [`recheck`].
 ///
-/// `f` goes on the heap, and nothing here is `async`: a handler's future is
+/// `f` goes on the heap before anything here is `async`: a handler's future is
 /// large, and an `async fn` would hold it twice more on the stack (VTI-08).
 pub(crate) fn with_dispatch<F: Future>(
     state: &AppState,
@@ -114,12 +117,17 @@ pub(crate) fn with_dispatch<F: Future>(
     f: F,
 ) -> impl Future<Output = F::Output> + use<F> {
     let f = Box::pin(f);
-    let dispatch = Dispatch {
-        state: shared(state),
-        source,
-        delegated,
-    };
-    DISPATCH.scope(dispatch, f)
+    let state = shared(state);
+    async move {
+        let vta_did = state.config.read().await.vta_did.clone();
+        let dispatch = Dispatch {
+            state,
+            source,
+            delegated,
+            vta_did,
+        };
+        DISPATCH.scope(dispatch, f).await
+    }
 }
 
 /// The copy of the state is made in this function's frame, not its caller's.
@@ -156,6 +164,11 @@ impl Here {
     /// The contexts a consumed consent grant conferred on this dispatch.
     pub(crate) fn delegated(&self) -> &[String] {
         &self.0.delegated
+    }
+
+    /// The DID this VTA is configured with.
+    pub(crate) fn vta_did(&self) -> Option<&str> {
+        self.0.vta_did.as_deref()
     }
 }
 

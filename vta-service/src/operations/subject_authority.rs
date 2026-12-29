@@ -253,6 +253,15 @@ pub(crate) async fn require_authority_over_all(
     Ok(())
 }
 
+/// Whether `me` is an administrator of everything whose entry nothing narrows:
+/// one that could write the widest entry, as [`require_authority_over_all`]
+/// asks.
+pub(crate) fn is_not_narrowed(me: &AclEntry) -> bool {
+    let mut all = widest("did:any:subject");
+    all.step_up_require = me.step_up_require;
+    super::acl::could_write(me, &all)
+}
+
 /// Audit and log a refusal; `false` when `judged` admits. The rows name the
 /// subject and what ties it to `resource`; they belong to no context, so only
 /// one who reads the whole audit log sees them, and the caller's answer says

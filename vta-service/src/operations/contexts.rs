@@ -230,9 +230,17 @@ pub async fn list_contexts(
 }
 
 /// A context's DID is the identity it acts as (`operations::key_authority`).
-async fn require_did_change(auth: &AuthClaims, id: &str) -> Result<(), AppError> {
+async fn require_did_change(
+    auth: &AuthClaims,
+    record: &ContextRecord,
+    to: Option<&str>,
+) -> Result<(), AppError> {
     use crate::operations::key_authority::{Change, require};
-    require(auth, Some(id), Change::Other, "a change of a context's DID").await
+    let what = "a change of a context's DID";
+    for did in [record.did.as_deref(), to] {
+        require(auth, Some(&record.id), did, Change::Other, what).await?;
+    }
+    Ok(())
 }
 
 pub async fn update_context(
@@ -249,7 +257,7 @@ pub async fn update_context(
     // family gives, which is what `update:notFound` names.
     let mut record = reach_context(contexts_ks, auth, id).await?;
     if params.did.is_some() {
-        require_did_change(auth, id).await?;
+        require_did_change(auth, &record, params.did.as_deref()).await?;
     }
 
     if let Some(name) = params.name {
@@ -391,7 +399,7 @@ pub async fn update_context_did(
     }
 
     let mut record = reach_context(contexts_ks, auth, id).await?;
-    require_did_change(auth, id).await?;
+    require_did_change(auth, &record, did.as_deref()).await?;
 
     // `None` clears (`update-did/1.1`, `did: null`). Clearing a context that
     // has no DID is not an error — the requested state already holds. The DID
@@ -1019,6 +1027,7 @@ pub async fn delete_context_reporting(
     crate::operations::key_authority::require(
         auth,
         Some(id),
+        None,
         crate::operations::key_authority::Change::Other,
         "a context deletion",
     )
@@ -1031,6 +1040,21 @@ pub async fn delete_context_reporting(
     // Delete the subtree: each descendant (deepest first), then `id`.
     let mut to_delete = descendants;
     to_delete.push(id.to_string());
+
+    // This VTA's own DID does not outlast the context that acts as it.
+    for context in &to_delete {
+        let acts_as = crate::contexts::get_context(contexts_ks, context).await?;
+        if let Some(did) = acts_as.and_then(|c| c.did) {
+            crate::operations::key_authority::require(
+                auth,
+                Some(context),
+                Some(&did),
+                crate::operations::key_authority::Change::Other,
+                "a context deletion",
+            )
+            .await?;
+        }
+    }
 
     // What the deletion would destroy, measured over the whole subtree and
     // measured once — the same scan the force gate and the refusal message

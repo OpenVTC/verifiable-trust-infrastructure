@@ -213,6 +213,7 @@ mod tests {
             requester_authorized: true,
             needs: crate::operations::key_authority::Needs {
                 change: crate::operations::key_authority::Change::Other,
+                own: false,
             },
         }
     }
