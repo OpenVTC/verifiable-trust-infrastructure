@@ -2,6 +2,74 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.87.6](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.87.5...vta-service-v0.87.6) — 2026-12-29
+
+
+### Fixed
+
+- Hold keys, sessions, rooms and credentials to their owner (#3592)
+
+* fix(vta): act for another DID only with authority over its entry
+
+  A caller signs a document that acts at this VTA as another DID, releases that
+  DID's keys, changes its document or deletes it only if the caller could itself
+  write that DID's access-control entry. The rule covers every task and every way
+  in, and is audited.
+
+  - A DID log is imported only once it verifies, and only for a DID this VTA does
+    not keep yet. Stored logs are checked at every start.
+  - A DID's log is signed only with keys of the context its record is in.
+  - A new key record is stored only where none is, under a name of its own DID.
+  - The stored secret of an imported or internal key is used only for that key.
+    Such a key keeps its name.
+  - A backup, a restore and what reaches the whole VTA need an administrator whose
+    entry is not narrowed.
+  - `keys/derive-and-sign` signs its payload framed, as `keys/sign` does. A program
+    that checks such a signature must frame the payload too.
+
+  Two published functions now always need a caller they cannot name, and are
+  deprecated: `operations::credentials::issue_credential` refuses, and
+  `operations::vault::sign_trust_task::sign_envelope` refuses a document that acts
+  at this VTA. Use the `credentials/issue` and `vault/sign-trust-task` tasks.
+
+  For operators: with the VTA stopped, run `vta keys check` and
+  `vta did-mgmt dids check-logs` after the update. docs/02-vta/did-webvh-update.md
+  says what to do with each finding.
+
+- **vta**: Refuse witnesses until their proofs can be collected (#3577)
+
+* fix(vta): refuse witnesses until their proofs can be collected
+
+  Setting `witnesses` in an update of an ordinary DID succeeded, and every
+  entry after it then failed with "Couldn't find secret for witness": the
+  VTA does not collect witness proofs yet, and the entry that removes the
+  witnesses needs them too. The DID could not be updated or rotated again.
+
+  - An update naming witnesses is refused before anything is written, with
+    the framework's malformedRequest: the task declares no code for it. An
+    update that leaves them alone is unaffected.
+  - A DID whose log already names witnesses is refused every new entry with
+    a message that says why, before any key is minted or signed with. The
+    same check covers rotation.
+  - A WITNESSES value a template's document does not use is refused. The
+    room and vtc-group built-ins declared the variable and dropped it.
+  - The room anchor's refusal no longer advises configuring witnesses.
+
+  Backport of #3571. This branch has no key-role append, no did:webvh
+  deactivation and no vtc-event built-in, so those parts are left out, and
+  the template refusal uses an existing error variant.
+
+  (cherry picked from commit bd42b4656ffc94059b8b176fa39ded9a9e8aacfc)
+  Signed-off-by: Glenn Gore <glenn.g@affinidi.com>
+
+  * docs(vta): say that witnesses and room anchoring aren't supported yet
+
+  The data-rooms guide said witnessed anchoring works. No DID can be given
+  witnesses that its VTA can then update, so no room can be anchored.
+  Correct it there, in the update and template guides, the anchoring design
+  note, and the command help.
+
+
 ## [0.87.5](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.87.4...vta-service-v0.87.5) — 2026-12-26
 
 

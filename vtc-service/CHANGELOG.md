@@ -2,6 +2,60 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.35.5](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.35.4...vtc-service-v0.35.5) — 2026-12-29
+
+
+### Fixed
+
+- Hold keys, sessions, rooms and credentials to their owner (#3592)
+
+* fix(vta): act for another DID only with authority over its entry
+
+  A caller signs a document that acts at this VTA as another DID, releases that
+  DID's keys, changes its document or deletes it only if the caller could itself
+  write that DID's access-control entry. The rule covers every task and every way
+  in, and is audited.
+
+  - A DID log is imported only once it verifies, and only for a DID this VTA does
+    not keep yet. Stored logs are checked at every start.
+  - A DID's log is signed only with keys of the context its record is in.
+  - A new key record is stored only where none is, under a name of its own DID.
+  - The stored secret of an imported or internal key is used only for that key.
+    Such a key keeps its name.
+  - A backup, a restore and what reaches the whole VTA need an administrator whose
+    entry is not narrowed.
+  - `keys/derive-and-sign` signs its payload framed, as `keys/sign` does. A program
+    that checks such a signature must frame the payload too.
+
+  Two published functions now always need a caller they cannot name, and are
+  deprecated: `operations::credentials::issue_credential` refuses, and
+  `operations::vault::sign_trust_task::sign_envelope` refuses a document that acts
+  at this VTA. Use the `credentials/issue` and `vault/sign-trust-task` tasks.
+
+  For operators: with the VTA stopped, run `vta keys check` and
+  `vta did-mgmt dids check-logs` after the update. docs/02-vta/did-webvh-update.md
+  says what to do with each finding.
+
+- **cnm**: Answer the step-up a backup import needs (#3578)
+
+A restore needs a passkey step-up bound to the uploaded backup. The VTC
+  refused without passing that request on, cnm could not have answered it, and
+  each run uploaded another backup, so `cnm backup import` never completed.
+
+  The refusal now carries the request. cnm uploads once, previews, asks for the
+  step-up and restores the same upload; where other administrators have to
+  approve, it names the action that waits for them. vtc-client gains
+  `upload_backup` and `finalize_backup_import`.
+
+  Backport of #3572. This branch has no `sanitize_display`, so cnm makes the
+  VTC's text safe to print with its own `terminal_safe`. The test
+  helper that records a step-up gesture is also built for integration tests, in
+  test-support builds only, as on main.
+
+  (cherry picked from commit 2a40bbaee94fe7df85fa089ba010cb1106f0f3ef)
+  Signed-off-by: Glenn Gore <glenn.g@affinidi.com>
+
+
 ## [0.35.4](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.35.3...vtc-service-v0.35.4) — 2026-12-14
 
 
