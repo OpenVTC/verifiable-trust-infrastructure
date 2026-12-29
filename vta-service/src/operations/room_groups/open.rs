@@ -391,6 +391,9 @@ pub enum Search {
     /// reader checks the author's signed location against the version that opened, so the
     /// search recovers the record without trusting the host for the answer. Never above the
     /// version given: a body cannot have been sealed for a version the room had not reached.
+    ///
+    /// A signed body names its version, so it takes one attempt more. For any other body
+    /// the versions are tried in turn, within the request's `SearchBudget`.
     Earlier,
 }
 
@@ -399,6 +402,9 @@ pub enum Search {
 /// The returned version is the one the AEAD opened at — the location a reader verifies
 /// the author's signature against. It differs from `version` only where `search` is
 /// [`Search::Earlier`] and an earlier version opened.
+///
+/// A request of its own, by `member`: one that opens several records, or knows its caller,
+/// uses `open_record_within`.
 #[allow(clippy::too_many_arguments)]
 pub async fn open_record_at(
     groups: &KeyspaceHandle,
@@ -409,6 +415,26 @@ pub async fn open_record_at(
     nonce: &str,
     epoch: u32,
     search: Search,
+) -> Result<(Vec<u8>, u64), OpenError> {
+    let budget = SearchBudget::for_request(member.persona());
+    open_record_within(
+        groups, member, key, version, ciphertext, nonce, epoch, search, &budget,
+    )
+    .await
+}
+
+/// [`open_record_at`], where every open that serves one **request** takes the same `budget`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_record_within(
+    groups: &KeyspaceHandle,
+    member: &Member,
+    key: &str,
+    version: u64,
+    ciphertext: &str,
+    nonce: &str,
+    epoch: u32,
+    search: Search,
+    budget: &SearchBudget,
 ) -> Result<(Vec<u8>, u64), OpenError> {
     let room_id = member.room_id();
     // The membership that held `epoch` opens it (`rooms/keys/open/0.2`): the current one,
@@ -467,21 +493,15 @@ pub async fn open_record_at(
         e => OpenError::App(AppError::Validation(e.to_string())),
     };
 
-    let first = match room.open_record(key, version, &sealed) {
+    let body = room.sealed_body(key, &sealed).map_err(refuse)?;
+    let first = match body.open_at(version) {
         Ok(plaintext) => return Ok((plaintext, version)),
-        Err(e) => e,
+        Err(e) => refuse(e),
     };
-    if search == Search::Exact || !matches!(first, RoomKeyError::DidNotOpen) {
-        return Err(refuse(first));
+    match search {
+        Search::Exact => Err(first),
+        Search::Earlier => search::earlier(body, room_id, version, first, budget).await,
     }
-    for earlier in (1..version).rev() {
-        match room.open_record(key, earlier, &sealed) {
-            Ok(plaintext) => return Ok((plaintext, earlier)),
-            Err(RoomKeyError::DidNotOpen) => {}
-            Err(e) => return Err(refuse(e)),
-        }
-    }
-    Err(refuse(first))
 }
 
 /// The room's epoch floor this key holder holds for `member`, `0` when it has learnt none.

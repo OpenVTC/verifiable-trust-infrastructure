@@ -393,6 +393,7 @@ async fn read(
         ask_v4: AtomicBool::new(
             matches!(version, Version::V0_3 | Version::V0_4) && requested.is_some(),
         ),
+        searches: room_groups::SearchBudget::for_request(&auth.did),
     };
 
     match keys {
@@ -604,6 +605,8 @@ struct Reader<'a> {
     purpose: Option<String>,
     /// Ask get/0.4 first: a purpose was named and the host has not refused the version.
     ask_v4: AtomicBool,
+    /// What the request may spend on searches, over all its keys and both passes.
+    searches: room_groups::SearchBudget,
 }
 
 impl Reader<'_> {
@@ -850,7 +853,7 @@ impl Reader<'_> {
                 "no sealed body to open".into(),
             )));
         };
-        room_groups::open_record_at(
+        room_groups::open_record_within(
             &self.state.room_groups_ks,
             &self.presenting.member,
             &served.record.key,
@@ -859,6 +862,7 @@ impl Reader<'_> {
             &sealed.nonce,
             sealed.epoch,
             search,
+            &self.searches,
         )
         .await
     }

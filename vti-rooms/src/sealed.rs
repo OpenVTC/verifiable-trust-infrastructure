@@ -311,34 +311,39 @@ impl SealedRoom {
         version: u64,
         sealed: &SealedContent,
     ) -> Result<Vec<u8>, RoomKeyError> {
+        self.sealed_body(key, sealed)?.open_at(version)
+    }
+
+    /// `sealed` with the key of its epoch, ready to be opened at any version.
+    ///
+    /// For a body whose version is not known, where several are tried: the epoch's key is
+    /// walked out of the chain, and the ciphertext decoded, once. What it returns borrows
+    /// nothing, so the attempts can be made on another thread. Fails as
+    /// [`Self::open_record`] does, except for a body that does not open.
+    pub fn sealed_body(
+        &mut self,
+        key: &str,
+        sealed: &SealedContent,
+    ) -> Result<SealedBody, RoomKeyError> {
         self.reanchor()?;
         let storage_key = self.chain.key_for(sealed.epoch)?;
-        let aad = associated_data(&self.room_id, key, version, sealed.epoch);
-
         let ciphertext = B64
             .decode(&sealed.ciphertext)
             .map_err(|e| RoomKeyError::Seal(format!("decode ciphertext: {e}")))?;
         let nonce = B64
             .decode(&sealed.nonce)
             .map_err(|e| RoomKeyError::Seal(format!("decode nonce: {e}")))?;
-        if nonce.len() != 12 {
-            return Err(RoomKeyError::Seal(format!(
-                "nonce is {} bytes, expected 12",
-                nonce.len()
-            )));
-        }
-
-        let cipher = ChaCha20Poly1305::new(&Key::from(storage_key));
-        cipher
-            .decrypt(
-                &Nonce::try_from(&nonce[..])
-                    .map_err(|e| RoomKeyError::Seal(format!("nonce: {e}")))?,
-                Payload {
-                    msg: &ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| RoomKeyError::DidNotOpen)
+        let nonce = <[u8; 12]>::try_from(nonce.as_slice()).map_err(|_| {
+            RoomKeyError::Seal(format!("nonce is {} bytes, expected 12", nonce.len()))
+        })?;
+        Ok(SealedBody {
+            cipher: ChaCha20Poly1305::new(&Key::from(storage_key)),
+            nonce: Nonce::from(nonce),
+            ciphertext,
+            room_id: self.room_id.clone(),
+            key: key.to_string(),
+            epoch: sealed.epoch,
+        })
     }
 
     /// The key for a file about to be sealed, and the epoch it derives from: always the
@@ -408,6 +413,67 @@ impl SealedRoom {
     }
 }
 
+/// A sealed body and the key of the epoch it was sealed under ([`SealedRoom::sealed_body`]).
+/// Holds that key, so it has no `Debug` and is not for keeping.
+pub struct SealedBody {
+    cipher: ChaCha20Poly1305,
+    nonce: Nonce,
+    ciphertext: Vec<u8>,
+    room_id: String,
+    key: String,
+    epoch: u32,
+}
+
+impl SealedBody {
+    /// The body, if it was sealed at `version`; [`RoomKeyError::DidNotOpen`] if not.
+    pub fn open_at(&self, version: u64) -> Result<Vec<u8>, RoomKeyError> {
+        self.cipher
+            .decrypt(
+                &self.nonce,
+                Payload {
+                    msg: &self.ciphertext,
+                    aad: &associated_data(&self.room_id, &self.key, version, self.epoch),
+                },
+            )
+            .map_err(|_| RoomKeyError::DidNotOpen)
+    }
+
+    /// The version the body says it was sealed at, when it names a whole location: a
+    /// `roomId`, a `key` and a `version`, as every signed record body does.
+    ///
+    /// **A hint, not an answer.** Nothing is authenticated here: whoever chose the
+    /// ciphertext chose this number. The body is only what [`Self::open_at`] returns for
+    /// it, which fails for a number that is not true. Nothing else of what was read leaves
+    /// this function.
+    #[must_use]
+    pub fn named_version(&self) -> Option<u64> {
+        #[derive(serde::Deserialize)]
+        struct Named {
+            #[serde(rename = "roomId")]
+            _room_id: String,
+            #[serde(rename = "key")]
+            _key: String,
+            version: u64,
+        }
+        let sealed_len = self.ciphertext.len().checked_sub(16)?;
+        // The cipher is a key stream XORed onto the text, so applying it again takes it
+        // off. The tag this makes is dropped with the buffer: it would authenticate a
+        // forged body.
+        let text = self
+            .cipher
+            .encrypt(&self.nonce, &self.ciphertext[..sealed_len])
+            .ok()?;
+        let named: Named = serde_json::from_slice(&text[..sealed_len]).ok()?;
+        Some(named.version)
+    }
+
+    /// Bytes of ciphertext: what one attempt has to read.
+    #[must_use]
+    pub fn ciphertext_len(&self) -> usize {
+        self.ciphertext.len()
+    }
+}
+
 /// `roomId | key | version | epoch`, the associated data a record is bound to.
 ///
 /// Length-prefix-free but unambiguous by construction: `|` cannot appear in a base64url key
@@ -425,6 +491,36 @@ mod tests {
     fn room(did: &str) -> SealedRoom {
         let group = RoomGroup::create("did:key:zAlice").expect("group");
         SealedRoom::new(did, group)
+    }
+
+    /// A signed body names where it was sealed, so its version is read off it and then
+    /// proven, whatever version the host serves. A body that names none, or is not the
+    /// room's, gives none; a name that is not true opens nothing.
+    #[test]
+    fn a_body_that_names_its_version_is_opened_there() {
+        let mut r = room("did:webvh:zRoom");
+        let text = br#"{"roomId":"did:webvh:zRoom","key":"k1","version":7,"author":"did:key:zA"}"#;
+        let sealed = r.seal_record("k1", 7, text).expect("seal");
+        let body = r.sealed_body("k1", &sealed).expect("body");
+        assert_eq!(body.named_version(), Some(7));
+        assert_eq!(body.open_at(7).expect("opens"), text);
+
+        let lies = r.seal_record("k1", 8, text).expect("seal");
+        let body = r.sealed_body("k1", &lies).expect("body");
+        assert_eq!(body.named_version(), Some(7));
+        assert!(matches!(body.open_at(7), Err(RoomKeyError::DidNotOpen)));
+
+        for text in [&b""[..], b"text", br#"{"version":7}"#] {
+            let sealed = r.seal_record("k1", 7, text).expect("seal");
+            let body = r.sealed_body("k1", &sealed).expect("body");
+            assert_eq!(body.named_version(), None);
+        }
+        let short = SealedContent {
+            ciphertext: B64.encode([0; 15]),
+            ..sealed
+        };
+        let body = r.sealed_body("k1", &short).expect("body");
+        assert_eq!(body.named_version(), None);
     }
 
     /// The profile's location for an epoch is the same whether it is computed to write

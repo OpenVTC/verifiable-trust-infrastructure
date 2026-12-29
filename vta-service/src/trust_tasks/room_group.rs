@@ -1980,7 +1980,7 @@ async fn open_record(
     // predates `sealed.version` opens at neither, so earlier versions are searched — and the
     // answer says which opened, because the caller verifies the author's signed location
     // against it (rooms `_shared/0.1` `SealedRecordBody`).
-    let (plaintext, opened_at) = match room_groups::open_record_at(
+    let (plaintext, opened_at) = match room_groups::open_record_within(
         &state.room_groups_ks,
         &member,
         req.key.as_str(),
@@ -1989,6 +1989,7 @@ async fn open_record(
         req.sealed.nonce.as_str(),
         u32::try_from(u64::from(req.sealed.epoch)).unwrap_or(u32::MAX),
         room_groups::Search::Earlier,
+        &room_groups::SearchBudget::for_request(&auth.did),
     )
     .await
     {

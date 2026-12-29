@@ -124,6 +124,8 @@ pub(super) struct Speaker<'a> {
     /// The grants minted so far, by action. A walk fetches one location per epoch, and
     /// minting signs a leaf, so one is minted per action and reused for the request.
     presentations: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    /// What the walk may spend on searches, over all its epochs.
+    searches: room_groups::SearchBudget,
 }
 
 impl<'a> Speaker<'a> {
@@ -156,6 +158,7 @@ impl<'a> Speaker<'a> {
             principal,
             member,
             presentations: Default::default(),
+            searches: room_groups::SearchBudget::for_request(&auth.did),
         })
     }
 
@@ -176,6 +179,7 @@ impl<'a> Speaker<'a> {
             principal,
             member,
             presentations: Default::default(),
+            searches: room_groups::SearchBudget::for_request(&auth.did),
         }
     }
 
@@ -506,7 +510,7 @@ pub(super) async fn resolve(
         } else {
             room_groups::Search::Earlier
         };
-        let (plaintext, sealed_at) = match room_groups::open_record_at(
+        let (plaintext, sealed_at) = match room_groups::open_record_within(
             &sp.state.room_groups_ks,
             &sp.member,
             key,
@@ -515,6 +519,7 @@ pub(super) async fn resolve(
             &sealed_content.nonce,
             sealed_content.epoch,
             search,
+            &sp.searches,
         )
         .await
         {
