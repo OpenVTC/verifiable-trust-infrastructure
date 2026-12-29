@@ -512,7 +512,13 @@ mod tests {
             swap_acl(
                 &self.acl,
                 &self.audit,
-                &claims(&did(from), &["a", "b"]),
+                &AuthClaims {
+                    did: did(from),
+                    allowed_contexts: vec!["a".into(), "b".into()],
+                    // The move asks once more after the look-up, which needs a
+                    // dispatch: these stand on their own.
+                    ..super::super::internal_authority::claims_everywhere("internal:test")
+                },
                 &proof,
                 &self.resolver,
                 VTA,
