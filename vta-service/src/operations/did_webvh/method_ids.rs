@@ -62,6 +62,60 @@ pub(crate) fn same_multikey(a: &str, b: &str) -> bool {
         )
 }
 
+/// Whether `document`, rendered with stand-ins for the new DID's keys, states
+/// anything about keys but those: another verification method or key in one, a
+/// relationship of another method, or a controller that is not the new DID.
+fn names_another_key(document: &Value) -> bool {
+    let list = |member: &str| match document.get(member) {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(one) => vec![one],
+    };
+    let of_new_did =
+        |c: Option<&Value>| c.is_none_or(|c| c.as_str().is_some_and(names_the_new_did));
+    let is_own = |method: &Value| {
+        let mut keys = method
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| {
+                name.starts_with("publicKey")
+                    || *name == "blockchainAccountId"
+                    || *name == "ethereumAddress"
+            });
+        carries_pending(method)
+            && of_new_did(method.get("controller"))
+            && keys.all(|(name, value)| match name.as_str() {
+                "publicKeyMultibase" => value == PENDING_KEY,
+                "publicKeyJwk" => {
+                    value.get("x").is_some_and(|x| x == PENDING_KEY) && value.get("y").is_none()
+                }
+                _ => false,
+            })
+    };
+    // `#key-0` and `{DID}#key-0` are one method.
+    let own_id = |id: &str| {
+        id.split_once('#')
+            .filter(|(did, _)| names_the_new_did(did))
+            .map(|(_, fragment)| fragment.to_string())
+    };
+    let mut own = BTreeSet::new();
+    for method in list("verificationMethod") {
+        if !is_own(method) {
+            return true;
+        }
+        own.extend(method.get("id").and_then(Value::as_str).and_then(own_id));
+    }
+    let stated_elsewhere = RELATIONSHIPS
+        .iter()
+        .flat_map(|r| list(r))
+        .any(|entry| match entry {
+            Value::String(id) => own_id(id).is_none_or(|fragment| !own.contains(&fragment)),
+            embedded => !is_own(embedded),
+        });
+    stated_elsewhere || list("controller").into_iter().any(|c| !of_new_did(Some(c)))
+}
+
 /// Whether `method` carries the public key `public_multibase`, as a multikey or
 /// as a JWK.
 pub(crate) fn carries(method: &Value, public_multibase: &str) -> bool {
@@ -156,14 +210,15 @@ pub(super) fn check_published(document: &Value, did: &str, own: &[&str]) -> Resu
 
 /// Hold what `record` renders to the rule, before a key is made: rendered as
 /// [`create_did_webvh`](super::create_did_webvh) renders it, with stand-ins for
-/// the keys. `own` are the keys the caller brought.
+/// the keys. What it answers is whether that document names a key, or a use of
+/// one, that this VTA does not make for the new DID.
 pub(super) fn check_template(
     record: &DidTemplateRecord,
     vars: &std::collections::HashMap<String, Value>,
     slots: &[&str],
     config: &AppConfig,
     ctx: &ContextRecord,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let mut pending = TemplateVars::new();
     pending.insert_string("DID", "{DID}");
     let jwk = json!({ "kty": "OKP", "crv": "Ed25519", "x": PENDING_KEY });
@@ -206,7 +261,8 @@ pub(super) fn check_template(
             record.template.name
         ))
     })?;
-    check(&rendered, carries_pending, names_the_new_did)
+    check(&rendered, carries_pending, names_the_new_did)?;
+    Ok(names_another_key(&rendered))
 }
 
 /// The record id of the key-agreement key, and hold every id the new DID's

@@ -1077,6 +1077,39 @@ async fn change_of_create(
     Ok(Change::Other)
 }
 
+/// Ask the caller for the rights to make a DID as `change` says, and to make it
+/// its context's.
+async fn require_rights_to_create(
+    contexts_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    params: &CreateDidWebvhParams,
+    change: Change,
+) -> Result<(), AppError> {
+    if change == Change::TakesIn {
+        crate::operations::key_authority::require(
+            auth,
+            Some(&params.context_id),
+            None,
+            change,
+            "a DID made with a key of the caller's",
+        )
+        .await?;
+    }
+    if params.set_primary
+        && let Some(ctx) = crate::contexts::get_context(contexts_ks, &params.context_id).await?
+    {
+        crate::operations::key_authority::require_context_did(
+            auth,
+            &ctx,
+            None,
+            change,
+            "a new DID for a context",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub async fn create_did_webvh(
     deps: &CreateDidWebvhDeps<'_>,
     auth: &AuthClaims,
@@ -1139,28 +1172,7 @@ pub async fn create_did_webvh(
     // A key the caller chose stands for the new DID outside this VTA, as one put
     // into a document later does (`operations::key_authority`).
     let change = change_of_create(keys_ks, &params).await?;
-    if change == Change::TakesIn {
-        crate::operations::key_authority::require(
-            auth,
-            Some(&params.context_id),
-            None,
-            change,
-            "a DID made with a key of the caller's",
-        )
-        .await?;
-    }
-    if params.set_primary
-        && let Some(ctx) = crate::contexts::get_context(contexts_ks, &params.context_id).await?
-    {
-        crate::operations::key_authority::require_context_did(
-            auth,
-            &ctx,
-            None,
-            change,
-            "a new DID for a context",
-        )
-        .await?;
-    }
+    require_rights_to_create(contexts_ks, auth, &params, change).await?;
 
     // Template is mutually exclusive with raw did_document / did_log — it
     // renders into did_document, so specifying both would ambiguously
@@ -1441,7 +1453,12 @@ pub async fn create_did_webvh(
     // made (`method_ids`).
     if let Some(record) = &template_record {
         let slots: Vec<&str> = key_slots.keys().map(String::as_str).collect();
-        method_ids::check_template(record, &params.template_vars, &slots, config, &ctx)?;
+        // A template names no other key, or the caller needs the rights for one:
+        // its variables are the caller's.
+        if method_ids::check_template(record, &params.template_vars, &slots, config, &ctx)? {
+            let change = Change::TakesIn;
+            require_rights_to_create(contexts_ks, auth, &params, change).await?;
+        }
     }
 
     // Load or derive entity keys
