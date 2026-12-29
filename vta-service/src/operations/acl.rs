@@ -3457,6 +3457,16 @@ mod tests {
 
     /// Admin with no context restriction — `is_super_admin` is exactly that
     /// pair, which is the whole subject of #746.
+    /// `auth` for a step that asks about it again, outside a dispatch.
+    fn stands_alone(auth: &AuthClaims) -> AuthClaims {
+        AuthClaims {
+            did: auth.did.clone(),
+            role: auth.role.clone(),
+            allowed_contexts: auth.allowed_contexts.clone(),
+            ..crate::operations::internal_authority::claims_everywhere("internal:test")
+        }
+    }
+
     fn super_admin(did: &str) -> AuthClaims {
         ctx_admin(did, &[])
     }
@@ -6188,7 +6198,7 @@ mod tests {
             &acl_ks,
             &audit,
             &keys_ks_of(&_store),
-            &auth,
+            &stands_alone(&auth),
             &pres,
             &resolver,
             vta_did,
@@ -6611,7 +6621,7 @@ mod tests {
             &acl_ks,
             &audit,
             &keys_ks_of(&_store),
-            &auth,
+            &stands_alone(&auth),
             &pres,
             Some("did:key:zSomebodyElse"),
             &resolver,
@@ -6671,7 +6681,14 @@ mod tests {
                 tokio::spawn(async move {
                     barrier.wait().await;
                     swap_acl(
-                        &acl_ks, &audit, &keys_ks, &auth, &pres, &resolver, vta_did, "test",
+                        &acl_ks,
+                        &audit,
+                        &keys_ks,
+                        &stands_alone(&auth),
+                        &pres,
+                        &resolver,
+                        vta_did,
+                        "test",
                     )
                     .await
                 })
