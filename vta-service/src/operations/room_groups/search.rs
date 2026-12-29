@@ -1,0 +1,379 @@
+//! Finding the version a body was sealed at, when the record has moved past it and
+//! nothing says from where ([`Search::Earlier`]).
+//!
+//! The version to start from is the caller's or the host's word, and versions come from the
+//! **room's** counter: one curation can move a record past its body by as many versions as
+//! the room had writes in between. So neither a small limit nor none will do.
+//!
+//! 1. A signed body names its version ([`SealedBody::named_version`]): one attempt there.
+//! 2. For any other, the earlier versions are tried in turn, newest first, on the blocking
+//!    pool, as far as the request's [`SearchBudget`] goes.
+//!
+//! Only the second is work somebody could ask for on purpose, and only it waits for a
+//! [`Turn`]. An open that needs no search never does.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+use tokio::sync::{OwnedMutexGuard, Semaphore, SemaphorePermit};
+use vti_rooms::sealed::SealedBody;
+
+use super::*;
+
+/// The most versions one request tries, over all the records it opens.
+const MAX_VERSIONS: u64 = 16_384;
+
+/// The most ciphertext one request reads in searches, over all its attempts.
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Searches running at once, over the whole service.
+static RUNNING: Semaphore = Semaphore::const_new(4);
+
+/// Who is searching or waiting to. An entry is dead once its last holder is gone.
+static TURNS: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+/// What one request may spend on searches, however many records it opens and however often:
+/// the keys of a batch, the second pass after a repair, each epoch of a walk to a profile.
+pub(crate) struct SearchBudget {
+    caller: String,
+    left: Mutex<Left>,
+}
+
+struct Left {
+    versions: u64,
+    bytes: u64,
+}
+
+impl SearchBudget {
+    /// The budget of one request by `caller`, its authenticated DID.
+    #[must_use]
+    pub fn for_request(caller: &str) -> Self {
+        Self::of(caller, MAX_VERSIONS, MAX_BYTES)
+    }
+
+    fn of(caller: &str, versions: u64, bytes: u64) -> Self {
+        Self {
+            caller: caller.to_string(),
+            left: Mutex::new(Left { versions, bytes }),
+        }
+    }
+
+    /// Take up to `wanted` attempts at a body of `len` bytes, and say how many there were.
+    fn take(&self, wanted: u64, len: u64) -> u64 {
+        let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        let tries = wanted.min(left.versions).min(left.bytes / len);
+        left.versions -= tries;
+        left.bytes -= tries * len;
+        tries
+    }
+
+    fn give_back(&self, unused: u64, len: u64) {
+        let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        left.versions += unused;
+        left.bytes += unused * len;
+    }
+}
+
+/// The right to run one search: at most one for each caller and one for each room, so
+/// neither a caller nor a room's host keeps the others out, and a few in all. Whoever waits
+/// holds no thread, and leaves the queue when its request ends.
+struct Turn {
+    _caller: OwnedMutexGuard<()>,
+    _room: OwnedMutexGuard<()>,
+    _running: SemaphorePermit<'static>,
+}
+
+impl Turn {
+    async fn wait(caller: &str, room_id: &str) -> Result<Self, AppError> {
+        // Always the caller's first, so two searches never wait for each other.
+        let caller = one(format!("caller|{caller}")).lock_owned().await;
+        let room = one(format!("room|{room_id}")).lock_owned().await;
+        let running = RUNNING
+            .acquire()
+            .await
+            .map_err(|e| AppError::Internal(format!("wait to search a record: {e}")))?;
+        Ok(Self {
+            _caller: caller,
+            _room: room,
+            _running: running,
+        })
+    }
+}
+
+fn one(who: String) -> Arc<tokio::sync::Mutex<()>> {
+    let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(held) = turns.get(&who).and_then(Weak::upgrade) {
+        return held;
+    }
+    turns.retain(|_, t| t.strong_count() > 0);
+    let new = Arc::default();
+    turns.insert(who, Arc::downgrade(&new));
+    new
+}
+
+/// Raised when the request that asked for a search ends before it.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+/// Open `body`, which did not open at `version` (`refused`), at the version below it that
+/// it was sealed at.
+pub(super) async fn earlier(
+    body: SealedBody,
+    room_id: &str,
+    version: u64,
+    refused: OpenError,
+    budget: &SearchBudget,
+) -> Result<(Vec<u8>, u64), OpenError> {
+    // A body that names where it was sealed was sealed there, or no reader takes it: the
+    // author signed that location. So there is nothing to look for anywhere else.
+    if let Some(named) = body.named_version() {
+        return match (1..version).contains(&named).then(|| body.open_at(named)) {
+            Some(Ok(plaintext)) => Ok((plaintext, named)),
+            _ => Err(refused),
+        };
+    }
+    let below = version.saturating_sub(1);
+    if below == 0 {
+        return Err(refused);
+    }
+    let turn = Turn::wait(&budget.caller, room_id).await?;
+    let len = u64::try_from(body.ciphertext_len())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let tries = budget.take(below, len);
+    let last = version - tries;
+
+    let stop = StopOnDrop(Arc::default());
+    let stopped = stop.0.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        // Kept to the end of the work, which can outlive a request that is dropped.
+        let _turn = turn;
+        (last..version)
+            .rev()
+            .take_while(|_| !stopped.load(Relaxed))
+            .find_map(|v| body.open_at(v).ok().map(|plaintext| (plaintext, v)))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("search a record's earlier versions: {e}")))?;
+    if let Some((plaintext, opened_at)) = found {
+        budget.give_back(opened_at - last, len);
+        return Ok((plaintext, opened_at));
+    }
+    if tries == below {
+        return Err(refused);
+    }
+    Err(AppError::Validation(format!(
+        "{refused}. It may have been sealed at an earlier version: one request tries a limited \
+         number of them, and this one got down to version {last}. Open this record on its own \
+         with `rooms/keys/open` and `version` {} to go on from there",
+        last - 1
+    ))
+    .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use vti_common::config::StoreConfig;
+    use vti_common::store::Store;
+    use vti_rooms::wire::SealedContent;
+
+    use super::*;
+
+    const ROOM: &str = "did:webvh:room.example";
+    const BOB: &str = "did:key:zBob";
+
+    struct Sealed {
+        _dir: tempfile::TempDir,
+        ks: KeyspaceHandle,
+        bob: Member,
+        /// Seals into the room Bob has joined.
+        alice: SealedRoom,
+    }
+
+    impl Sealed {
+        async fn room() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&StoreConfig {
+                data_dir: dir.path().to_path_buf(),
+            })
+            .unwrap();
+            let ks = store.keyspace(crate::keyspaces::ROOM_GROUPS).unwrap();
+            let bob = Member::new(ROOM, BOB).unwrap();
+            let pending = mint_key_package(&ks, &bob, 3600, 0).await.unwrap();
+            let mut alice = SealedRoom::new(ROOM, RoomGroup::create("did:key:zAlice").unwrap());
+            let (added, _) = alice
+                .add_member(&B64.decode(&pending.key_package).unwrap())
+                .unwrap();
+            join(&ks, &bob, &added.welcome.unwrap(), 0).await.unwrap();
+            Self {
+                _dir: dir,
+                ks,
+                bob,
+                alice,
+            }
+        }
+
+        async fn open(
+            &self,
+            key: &str,
+            version: u64,
+            s: &SealedContent,
+            budget: &SearchBudget,
+        ) -> Result<(Vec<u8>, u64), OpenError> {
+            open_record_within(
+                &self.ks,
+                &self.bob,
+                key,
+                version,
+                &s.ciphertext,
+                &s.nonce,
+                s.epoch,
+                Search::Earlier,
+                budget,
+            )
+            .await
+        }
+    }
+
+    fn left(budget: &SearchBudget) -> u64 {
+        budget.left.lock().unwrap().versions
+    }
+
+    /// A signed body opens from any distance, and costs the budget nothing.
+    #[tokio::test]
+    async fn a_body_that_names_its_version_needs_no_search() {
+        let r = Sealed::room().await;
+        let budget = SearchBudget::of(BOB, 0, 0);
+        let text = serde_json::to_vec(&serde_json::json!({
+            "roomId": ROOM, "key": "k", "version": 3, "author": BOB, "body": "old",
+        }))
+        .unwrap();
+        let s = r.alice.seal_record("k", 3, &text).unwrap();
+        for version in [4, 5_000_000, u64::MAX] {
+            assert_eq!(
+                r.open("k", version, &s, &budget).await.unwrap(),
+                (text.clone(), 3)
+            );
+        }
+        // Served as another record, or as an older one than it is, it opens nowhere.
+        assert!(r.open("other", u64::MAX, &s, &budget).await.is_err());
+        assert!(r.open("k", 2, &s, &budget).await.is_err());
+    }
+
+    /// The version is a caller's or a host's word. A body that opens nowhere must not hold
+    /// the service: not for long, and not its one worker thread while it is looked for.
+    #[tokio::test]
+    async fn a_body_that_opens_nowhere_is_given_up_on_and_blocks_nobody() {
+        let r = Sealed::room().await;
+        for (size, version) in [(16, 4_000_000), (48 * 1024, 200_000), (16, u64::MAX)] {
+            let s = r.alice.seal_record("k", 1, &vec![7; size]).unwrap();
+            let budget = SearchBudget::for_request(BOB);
+            let started = Instant::now();
+            // On this runtime's only thread: how long nothing else could run.
+            let mut longest = Duration::ZERO;
+            let others = async {
+                loop {
+                    let at = Instant::now();
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    longest = longest.max(at.elapsed());
+                }
+            };
+            tokio::select! {
+                biased;
+                never = others => never,
+                opened = r.open("another key", version, &s, &budget) => assert!(opened.is_err()),
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{:?}",
+                started.elapsed()
+            );
+            assert!(longest < Duration::from_millis(500), "{longest:?}");
+        }
+    }
+
+    /// No body is out of reach for good: the refusal names where the next request goes on.
+    #[tokio::test]
+    async fn a_body_further_back_than_one_request_searches_opens_with_the_next() {
+        let r = Sealed::room().await;
+        let s = r.alice.seal_record("k", 5_000, b"old").unwrap();
+        let budget = || SearchBudget::of(BOB, 100, MAX_BYTES);
+        assert_eq!(
+            r.open("k", 5_100, &s, &budget()).await.unwrap(),
+            (b"old".to_vec(), 5_000),
+            "the furthest it reaches"
+        );
+        let refused = r.open("k", 5_101, &s, &budget()).await.unwrap_err();
+        assert!(refused.to_string().contains("`version` 5000"), "{refused}");
+        assert_eq!(
+            r.open("k", 5_000, &s, &budget()).await.unwrap(),
+            (b"old".to_vec(), 5_000)
+        );
+        // Every version was tried: there is nothing to go on with.
+        let refused = r.open("k", 50, &s, &budget()).await.unwrap_err();
+        assert!(!refused.to_string().contains("`version`"), "{refused}");
+    }
+
+    /// The budget is the request's: what one record spends, the next does not have.
+    #[tokio::test]
+    async fn the_records_of_one_request_share_its_budget() {
+        let r = Sealed::room().await;
+        let s = r.alice.seal_record("k", 5, b"text").unwrap();
+        let budget = SearchBudget::of(BOB, 100, MAX_BYTES);
+        r.open("k", 15, &s, &budget).await.unwrap();
+        assert_eq!(left(&budget), 90, "only what was tried");
+        r.open("other", 61, &s, &budget).await.unwrap_err();
+        assert_eq!(left(&budget), 30);
+        r.open("other", 61, &s, &budget).await.unwrap_err();
+        assert_eq!(left(&budget), 0);
+        let refused = r.open("k", 15, &s, &budget).await.unwrap_err();
+        assert!(refused.to_string().contains("`version` 14"), "{refused}");
+        // The version given is always tried.
+        r.open("k", 5, &s, &budget).await.unwrap();
+
+        let by_size = SearchBudget::of(BOB, 100, 200);
+        assert_eq!(by_size.take(1_000, 50), 4);
+        assert_eq!(by_size.take(1_000, 50), 0);
+    }
+
+    /// One caller has one search at a time, and one room has; an open that needs none waits
+    /// for nobody, and a request that ends leaves the queue.
+    #[tokio::test]
+    async fn a_search_waits_for_its_caller_and_its_room_only() {
+        let r = Sealed::room().await;
+        let s = r.alice.seal_record("k", 5, b"text").unwrap();
+        let soon = Duration::from_millis(200);
+
+        let held = Turn::wait("did:key:zSlow", ROOM).await.unwrap();
+        let mine = SearchBudget::for_request(BOB);
+        assert!(
+            tokio::time::timeout(soon, r.open("k", 9, &s, &mine))
+                .await
+                .is_err(),
+            "the room is taken"
+        );
+        r.open("k", 5, &s, &mine).await.unwrap();
+        assert!(
+            tokio::time::timeout(soon, Turn::wait("did:key:zSlow", "did:webvh:other"))
+                .await
+                .is_err(),
+            "the caller has one"
+        );
+        // Neither that caller nor that room.
+        tokio::time::timeout(soon, Turn::wait(BOB, "did:webvh:other"))
+            .await
+            .expect("nobody else waits")
+            .unwrap();
+        drop(held);
+        assert_eq!(r.open("k", 9, &s, &mine).await.unwrap().1, 5);
+    }
+}

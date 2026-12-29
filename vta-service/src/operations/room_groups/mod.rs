@@ -445,6 +445,7 @@ mod join;
 mod migrate;
 mod open;
 mod personal;
+mod search;
 
 pub use advance::*;
 pub use custody::*;
@@ -452,3 +453,4 @@ pub use join::*;
 pub use migrate::*;
 pub use open::*;
 pub use personal::*;
+pub(crate) use search::SearchBudget;
