@@ -773,6 +773,7 @@ pub async fn update_did_webs<H: WebsHost>(
     drop(signer);
 
     // ── Publish, then commit (R2.1) ────────────────────────────────────
+    crate::auth::standing::recheck(auth).await?;
     publish(host, &record, &stream).await?;
     if let Some((key, seed_id, cesr, x)) = new_ka {
         let id = format!("{}#{cesr}", record.did);
@@ -990,6 +991,8 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
     let (artifacts, state) = updated.into_parts();
 
     // ── Publish, then commit (R2.1) ────────────────────────────────────
+    // Asked once, here: what is published is committed whatever its caller loses.
+    crate::auth::standing::recheck(auth).await?;
     publish(host, &record, &artifacts.keri_cesr).await?;
     let mut rotated = Vec::new();
     for (role, id, path, key_type, public, key_label, seed_id) in minted {

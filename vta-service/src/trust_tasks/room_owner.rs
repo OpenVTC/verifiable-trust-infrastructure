@@ -717,7 +717,7 @@ async fn register_at(
         Ok(m) => m,
         Err(e) => return app_error_to_reject(&doc, e),
     };
-    let outbound = crate::operations::outbound::Outbound::from_app_state(state, &resolver);
+    let outbound = crate::operations::outbound::Outbound::from_app_state(state, &resolver, auth);
     let (outbound, member, host, owner_key, owner_did) =
         (&outbound, &member, &req.host, &owner_key, &owner_did);
     let send = |task: &'static str, body: Value| async move {

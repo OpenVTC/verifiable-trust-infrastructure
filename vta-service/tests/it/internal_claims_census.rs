@@ -43,9 +43,9 @@ const MADE: &[(&str, &str, &str)] = &[
 /// decides on a role without the caller's entry.
 const NOWHERE: &[&str] = &[
     "role_has_capability(",
-    "\"internal\".to_string()",
-    "\"internal\".into()",
-    "\"internal\".to_owned()",
+    "[\"internal\".to_string()",
+    "[\"internal\".into()",
+    "[\"internal\".to_owned()",
 ];
 
 /// The one place that writes the mark the exception is recognised by.

@@ -799,7 +799,11 @@ impl<'a> HostCall<'a> {
             signing_context(self.state, self.auth),
             &self.state.room_groups_ks,
             &self.owner_member,
-            &crate::operations::outbound::Outbound::from_app_state(self.state, self.resolver),
+            &crate::operations::outbound::Outbound::from_app_state(
+                self.state,
+                self.resolver,
+                self.auth,
+            ),
             host,
             &self.owner.key.key_id,
             &self.owner.did,

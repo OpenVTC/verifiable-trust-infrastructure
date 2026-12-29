@@ -1839,6 +1839,9 @@ pub async fn create_did_webvh(
         .iter()
         .map(|k| (k.slot.clone(), k.public_multibase.clone()))
         .collect();
+    // Asked once, here: the host was asked for an address above, and nothing
+    // is recorded or published yet.
+    crate::auth::standing::recheck(auth).await?;
     // Read from the document as published, where every placeholder is
     // filled in, and each method that carries one of these keys must be one of
     // this DID's (`method_ids`): a record is stored under its id.

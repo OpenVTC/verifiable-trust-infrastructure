@@ -690,6 +690,10 @@ pub struct Outbound<'a> {
     https_base: Option<String>,
     /// Which peer endpoints a REST send may dial ([`send_rest_to`]).
     endpoint_policy: vta_sdk::http::EndpointPolicy,
+    /// Whose request this is, asked about again once the peer is looked up
+    /// ([`crate::auth::standing::recheck`]). `None` where the caller of the
+    /// seam asks for itself ([`Outbound::from_parts`]).
+    auth: Option<&'a crate::auth::AuthClaims>,
 }
 
 impl<'a> Outbound<'a> {
@@ -738,6 +742,7 @@ impl<'a> Outbound<'a> {
             bridge,
             https_base: None,
             endpoint_policy: vta_sdk::http::EndpointPolicy::process_default(),
+            auth: None,
         }
     }
 
@@ -754,6 +759,7 @@ impl<'a> Outbound<'a> {
     pub fn from_app_state(
         state: &'a crate::server::AppState,
         resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
+        auth: &'a crate::auth::AuthClaims,
     ) -> Self {
         Self {
             resolver,
@@ -763,6 +769,7 @@ impl<'a> Outbound<'a> {
             bridge: state.didcomm_bridge.as_ref(),
             https_base: None,
             endpoint_policy: state.endpoint_policy,
+            auth: Some(auth),
         }
     }
 }
@@ -1061,6 +1068,9 @@ impl Outbound<'_> {
                 "`{recipient}` does not resolve, so there is nothing to send to: {e}"
             ))
         })?;
+        if let Some(auth) = self.auth {
+            crate::auth::standing::recheck(auth).await?;
+        }
         let doc_value = serde_json::to_value(&resolved.doc)
             .map_err(|e| AppError::Internal(format!("serialise the peer's DID document: {e}")))?;
         let mut caps = ServiceCapabilities::from_did_document(&doc_value);

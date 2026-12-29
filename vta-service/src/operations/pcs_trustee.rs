@@ -349,6 +349,7 @@ pub async fn enrol(
 /// with the deadline once `votingOpensAt` has come.
 async fn ceremony_from(
     state: &AppState,
+    auth: &crate::auth::AuthClaims,
     rec: &TrusteeRecord,
     manifest: &register::Manifest,
     requests: &Value,
@@ -365,6 +366,8 @@ async fn ceremony_from(
             .ok()
     })
     .await;
+    // The trustees were looked up meanwhile.
+    crate::auth::standing::recheck(auth).await?;
     let dids: Vec<&str> = manifest
         .trustees
         .as_ref()
@@ -443,7 +446,7 @@ pub async fn deal_task(
     let _guard = write_lock().await;
     let mut rec = record(state, &key).await?;
     let manifest = manifest_of(&rec, manifest_value)?;
-    let c = ceremony_from(state, &rec, &manifest, ceremony, now).await?;
+    let c = ceremony_from(state, caller.auth, &rec, &manifest, ceremony, now).await?;
     let tks: Vec<TransportKey> = c.transport_keys().copied().collect();
     if tks.len() != rec.trustees as usize {
         return Err(PcsError::CeremonyInvalid(
@@ -506,7 +509,7 @@ pub async fn keys(
     let _guard = write_lock().await;
     let mut rec = record(state, &key).await?;
     let manifest = manifest_of(&rec, manifest_value)?;
-    let c = ceremony_from(state, &rec, &manifest, ceremony, now).await?;
+    let c = ceremony_from(state, caller.auth, &rec, &manifest, ceremony, now).await?;
     let th = threshold(&rec)?;
     let ctx = election_ctx(&rec)?;
     let dealt: Vec<_> = c.dealings().cloned().collect();
@@ -622,7 +625,7 @@ pub async fn justify(
         return Err(PcsError::NoDealing);
     }
     let manifest = manifest_of(&rec, manifest_value)?;
-    let c = ceremony_from(state, &rec, &manifest, ceremony, now).await?;
+    let c = ceremony_from(state, caller.auth, &rec, &manifest, ceremony, now).await?;
     if !c
         .complaints()
         .iter()
@@ -722,6 +725,8 @@ pub async fn decrypt(
         return Err(PcsError::KeyNotHeld);
     }
     let digest = authorized(state, &rec, authorization, targets, now).await?;
+    // The community was looked up meanwhile.
+    crate::auth::standing::recheck(auth).await?;
     match &rec.decrypted {
         Some(d) if *d != digest => return Err(PcsError::AlreadyDecrypted),
         Some(_) => {}

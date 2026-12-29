@@ -489,7 +489,7 @@ async fn still_allowed(
     auth: &AuthClaims,
     cap: Capability,
 ) -> Result<(), AppError> {
-    crate::auth::standing::recheck(state, auth).await?;
+    crate::auth::standing::recheck(auth).await?;
     if crate::operations::acl::caller_has_capability(&state.acl_ks, auth, cap).await {
         return Ok(());
     }

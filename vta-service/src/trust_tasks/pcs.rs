@@ -121,6 +121,7 @@ async fn audit(
 
 fn caller(auth: &AuthClaims) -> Caller<'_> {
     Caller {
+        auth,
         did: &auth.did,
         channel: TRANSPORT_TRUST_TASK,
     }

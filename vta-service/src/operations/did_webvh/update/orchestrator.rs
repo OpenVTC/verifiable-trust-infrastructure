@@ -1392,6 +1392,17 @@ async fn run_update(
         }));
     }
 
+    // Asked once, here: the hosts were read above, and a change that is
+    // committed below is published whatever its caller loses.
+    crate::auth::standing::recheck(auth)
+        .await
+        .map_err(|e| match e {
+            crate::error::AppError::Forbidden(why) | crate::error::AppError::Unauthorized(why) => {
+                UpdateDidWebvhError::SubjectAuthority(why)
+            }
+            e => UpdateDidWebvhError::Persistence(format!("ask about the caller: {e}")),
+        })?;
+
     // 12. Persist new log + new key handles + updated record.
     let new_log_jsonl = state_to_jsonl(result.state())?;
     // The commit point: from here the new entry is the DID's local head, and

@@ -52,6 +52,7 @@ mod session_jti_pin;
 mod sessions_list_trust_task;
 mod signing_as_another_subject;
 mod source_scan;
+mod standing_census;
 mod step_up_approve_response;
 mod stored_key_secrets;
 mod trust_task_admin;
