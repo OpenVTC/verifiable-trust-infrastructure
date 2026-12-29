@@ -245,7 +245,7 @@ pub(crate) fn here(auth: &AuthClaims) -> Result<Here, AppError> {
 /// (but see [`carry`]), it is not known what they rest on, and the answer is a
 /// refusal.
 pub(crate) async fn recheck(auth: &AuthClaims) -> Result<(), AppError> {
-    if auth.stands_without_entry() || under_way(None) {
+    if auth.stands_without_entry() || UNDER_WAY.try_with(|_| ()).is_ok() {
         return Ok(());
     }
     let Here(d) = here(auth)?;
@@ -278,10 +278,10 @@ pub(crate) fn to_its_end<F: Future>(
     UNDER_WAY.scope(dids, Box::pin(f))
 }
 
-/// Whether this runs [`to_its_end`], and with `did`, where one is meant.
-pub(crate) fn under_way(did: Option<&str>) -> bool {
+/// Whether this runs [`to_its_end`] with `did` among the DIDs asked for.
+pub(crate) fn under_way(did: &str) -> bool {
     UNDER_WAY
-        .try_with(|dids| did.is_none_or(|did| dids.iter().any(|d| d == did)))
+        .try_with(|dids| dids.iter().any(|d| d == did))
         .unwrap_or(false)
 }
 
