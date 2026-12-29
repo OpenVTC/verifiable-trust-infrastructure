@@ -244,6 +244,64 @@ async fn an_unauthorized_flood_behind_one_address_does_not_stop_a_member_there()
     }
 }
 
+/// Room members hold no entry at the community, so their first document is
+/// charged to the budget all such signers share. After it each has a share of
+/// its own: the busiest does not refuse the others, nor do strangers. A refusal
+/// for want of budget is not a failure the address pays for.
+#[tokio::test]
+async fn a_room_member_does_not_spend_what_the_others_need() {
+    use vti_trust_task_server::budget::BudgetClock;
+    let vtc = TestVtc::builder()
+        .with_operation_budget(20, 3, BudgetClock::manual())
+        .with_room_rate_limits(RoomRateLimitsConfig {
+            address_burst: Some(60),
+            address_interval_ms: Some(3_600_000),
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let f = hosted(&vtc).await;
+    let (busy, quiet) = (NAT, [198, 51, 100, 8]);
+    assert_eq!(info(&vtc, &f, &f.owner, busy).await.status, StatusCode::OK);
+    assert_eq!(
+        info(&vtc, &f, &f.successor, quiet).await.status,
+        StatusCode::OK
+    );
+    for i in 0..20 {
+        let r = info(&vtc, &f, &f.owner, busy).await;
+        assert_eq!(r.status, StatusCode::OK, "read {i}: {}", r.body);
+    }
+    let r = info(&vtc, &f, &f.owner, busy).await;
+    assert_eq!(r.body["payload"]["code"], "unavailable", "its own share");
+    let r = info(&vtc, &f, &f.successor, quiet).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Strangers spend the shared budget, each from an address of its own.
+    let stranger = Party::new();
+    let refused_from = async |ip: [u8; 4]| {
+        let doc = signed(
+            &stranger,
+            INFO,
+            json!({ "roomId": f.room.room_id, "presentation": f.as_owner() }),
+        )
+        .await;
+        let r = post_from(&vtc, ip, &doc).await;
+        assert_eq!(r.limiter, None, "{}", r.body);
+        r.body["payload"]["code"].clone()
+    };
+    let mut from = 10;
+    while refused_from([198, 51, 100, from]).await != "unavailable" {
+        from += 1;
+        assert!(from < 30, "the shared budget has no end");
+    }
+    // Ten refusals: with a cost for failures, three would have spent the 60.
+    for _ in 0..10 {
+        assert_eq!(refused_from([198, 51, 100, 9]).await, "unavailable");
+    }
+    let r = info(&vtc, &f, &f.successor, quiet).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
 /// A presenter the room does not authorize buys nothing by signing: every
 /// such document costs the address's room ceiling extra, so a flood from one
 /// address stops there — after a handful, not after its burst.

@@ -430,6 +430,7 @@ impl RoomLimiters {
             signer_key,
             as_known: known.is_some(),
             authorized: AtomicBool::new(false),
+            turned_away: AtomicBool::new(false),
             refusal: Mutex::new(None),
         })
     }
@@ -510,6 +511,9 @@ pub(crate) struct RoomAdmission {
     as_known: bool,
     /// The room authorized the operation, and its budget was charged.
     authorized: AtomicBool,
+    /// This community had no budget left for the document: its room was never
+    /// asked, so nothing says it would have failed.
+    turned_away: AtomicBool,
     refusal: Mutex<Option<RateLimited>>,
 }
 
@@ -546,6 +550,25 @@ pub(crate) fn admit_room(room_id: &str, presenter: &str, traffic: RoomTraffic) -
         .unwrap_or(true)
 }
 
+/// Whether the room document in scope is signed by `signer`, whose proof has
+/// verified, and a room here has lately authorized that signer from there.
+pub(crate) fn is_known_room_signer(signer: &str) -> bool {
+    ROOM_ADMISSION
+        .try_with(|room| {
+            let limiters = &room.limiters;
+            limiters
+                .known
+                .has(&limiters.signer_key(&room.address, signer))
+        })
+        .unwrap_or(false)
+}
+
+/// The room document in scope, if one is, is refused because this community has no
+/// budget left for it: it does not pay what one that failed does.
+pub(crate) fn room_document_turned_away() {
+    let _ = ROOM_ADMISSION.try_with(|room| room.turned_away.store(true, Ordering::SeqCst));
+}
+
 impl RoomAdmission {
     /// The refusal the room handlers recorded, if any; otherwise, for a
     /// document never verified or never authorized by its room, the
@@ -554,7 +577,7 @@ impl RoomAdmission {
         if let Some(limited) = self.refusal.lock().ok().and_then(|mut slot| slot.take()) {
             return Err(limited);
         }
-        if !self.authorized.load(Ordering::SeqCst) {
+        if !self.authorized.load(Ordering::SeqCst) && !self.turned_away.load(Ordering::SeqCst) {
             match self.signer_key {
                 Some(key) if self.as_known => {
                     RoomLimiters::penalize(&self.limiters.signers, &key);
@@ -1271,6 +1294,21 @@ mod tests {
         let elsewhere = RoomSource::Address(IpAddr::from([198, 51, 100, 1]));
         let at_other = limiters.arrive(elsewhere, Some("did:key:zMember")).unwrap();
         assert!(!at_other.as_known);
+    }
+
+    /// A document this community had no budget for never reached its room: it
+    /// costs what it paid on arrival.
+    #[tokio::test]
+    async fn a_document_turned_away_does_not_pay_for_a_failure() {
+        let limiters = rooms(3, 1, 1);
+        for _ in 0..3 {
+            let room = room_admission(&limiters);
+            ROOM_ADMISSION
+                .scope(room.clone(), async { room_document_turned_away() })
+                .await;
+            room.finish().unwrap();
+        }
+        assert!(limiters.arrive(NAT, None).is_err());
     }
 
     /// A document may name anybody. Naming a member spends that member's budget

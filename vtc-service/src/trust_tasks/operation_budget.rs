@@ -14,6 +14,11 @@
 //! charged to the budget for signers without standing only, so strangers never spend
 //! what members need.
 //!
+//! One exception: a signer without an entry that a **room** here has lately authorized
+//! (`crate::routing::trust_task_admission`). Room members hold no entry, by design, and
+//! the busiest of them would refuse the others. So its room documents are charged to a
+//! share of its own, of the size a client has. Its first one is a stranger's.
+//!
 //! The charge is the spine's step 3a'' ([`vti_trust_task_server::Spine::with_budget`]):
 //! after the proof has verified and the HTTPS door's per-signer admission, before the
 //! duplicate-execution record is claimed, on every transport. A refused document is not
@@ -33,6 +38,7 @@ use vti_trust_task_server::budget::{
 };
 
 use crate::config::ServerConfig;
+use crate::routing::trust_task_admission::{is_known_room_signer, room_document_turned_away};
 use crate::server::AppState;
 
 /// The heaviest weight in [`weight`].
@@ -94,11 +100,18 @@ impl BudgetCharge for VtcBudget<'_> {
             .ok()
             .flatten()
             .is_some_and(|e| !e.is_expired(now));
-        let caller = if standing {
-            Caller::Client(signer)
+        let budget = &self.state.operation_budget;
+        let charged = if standing {
+            budget.charge(Caller::Client(signer), type_uri)
+        } else if is_known_room_signer(signer) {
+            // Not a key a client's DID could be, so it shares no bucket with one.
+            budget.charge_separately(&format!("rooms|{signer}"), type_uri)
         } else {
-            Caller::Unauthenticated
+            budget.charge(Caller::Unauthenticated, type_uri)
         };
-        self.state.operation_budget.charge(caller, type_uri)
+        if charged.is_err() {
+            room_document_turned_away();
+        }
+        charged
     }
 }

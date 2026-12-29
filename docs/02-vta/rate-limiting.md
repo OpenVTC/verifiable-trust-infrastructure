@@ -164,6 +164,12 @@ the file only and never a `config/patch` key.
   event (VTI-EVT-154), a credential-exchange counterparty, a party presenting a
   partner community's credential. Charged to the shared budget for signers
   without standing.
+- **Room members.** They hold no entry, by design. Once a room has authorized a
+  signer, its room documents from the same address (over DIDComm and TSP, from
+  the same sender) are charged to a share of its own for an hour after the last
+  one, of a client's size. The first one is charged to the shared budget. A room
+  document refused by one of these budgets does not count as failed at the
+  address (`room-address`, [data-rooms.md](data-rooms.md)).
 - **Where.** The spine's step after the proof has verified and the HTTPS door's
   per-signer admission, before the duplicate-execution record is claimed, on
   every transport. The VTC's per-address HTTPS limits stay in front as the
