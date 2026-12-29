@@ -192,7 +192,7 @@ async fn session_for(fix: &Fixture, did: &str) -> (String, String) {
             amr: vec!["passkey".into()],
             acr: "aal2".into(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         },
@@ -209,6 +209,7 @@ async fn session_for(fix: &Fixture, did: &str) -> (String, String) {
             900,
             false,
         )
+        .with_jti("test-jti")
         .with_aal(vec!["passkey".into()], "aal2");
     (session_id, fix.jwt_keys.encode(&claims).unwrap())
 }

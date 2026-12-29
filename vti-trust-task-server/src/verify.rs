@@ -8,7 +8,7 @@
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
 use vta_sdk::trust_task_proof::{
-    TrustTaskVmResolver, verify_approval_proof_value, verify_trust_task_proof_value,
+    TrustTaskVmResolver, verify_approval_proof_value, verify_trust_task_proof_signer_only,
 };
 use vti_common::error::AppError;
 
@@ -39,7 +39,12 @@ pub trait ProofVerifier: Send + Sync {
     }
 }
 
-/// Verify an operational document's `eddsa-jcs-2022` proof as received.
+/// Verify an operational document's `eddsa-jcs-2022` proof as received, and
+/// return its signer.
+///
+/// Signer only: the spine compares it with the document's `issuer` and answers
+/// `proofInvalid` (step 3 of [`crate::Spine`]). Any other caller makes that
+/// comparison itself, or calls [`verify_received_issuer`].
 ///
 /// A resolver failure and a bad signature render identically
 /// (`AppError::Unauthorized`), so an anonymous caller cannot learn whether a
@@ -50,7 +55,19 @@ pub async fn verify_received_proof(
     resolver: &TrustTaskVmResolver,
     received: &Value,
 ) -> Result<String, AppError> {
-    verify_trust_task_proof_value(received, resolver)
+    verify_trust_task_proof_signer_only(received, resolver)
+        .await
+        .map_err(vti_common::auth::proof_refusal)
+}
+
+/// [`verify_received_proof`] for a document no spine checks, such as one
+/// carried inside another: it is its `issuer`'s, or it is refused
+/// ([`vti_common::auth::verify_trust_task_issuer`]).
+pub async fn verify_received_issuer(
+    resolver: &TrustTaskVmResolver,
+    received: &Value,
+) -> Result<String, AppError> {
+    vti_common::auth::verify_trust_task_issuer(received, resolver)
         .await
         .map_err(vti_common::auth::proof_refusal)
 }

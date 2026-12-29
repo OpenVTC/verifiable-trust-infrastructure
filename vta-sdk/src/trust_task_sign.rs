@@ -759,7 +759,7 @@ mod tests {
             .expect("sign");
             let doc: Value = serde_json::from_str(&signed).unwrap();
             assert_eq!(doc["proof"]["cryptosuite"], "ecdsa-jcs-2019");
-            let signer = crate::trust_task_proof::verify_trust_task_proof_value(
+            let signer = crate::trust_task_proof::verify_trust_task_issuer(
                 &doc,
                 &crate::trust_task_proof::TrustTaskVmResolver::did_key_only(),
             )

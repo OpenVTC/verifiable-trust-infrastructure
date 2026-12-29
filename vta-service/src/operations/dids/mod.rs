@@ -185,6 +185,7 @@ impl<'a> DidStores<'a> {
 
     fn persona(&self) -> PersonaStores<'a> {
         PersonaStores {
+            approvers: None,
             keys_ks: self.keys_ks,
             #[cfg(feature = "webvh")]
             webvh_ks: self.webvh_ks,

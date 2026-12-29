@@ -98,8 +98,7 @@ async fn handle(state: &AppState, ctx: &JoinAuthCtx, doc: TrustTask<Value>) -> T
         Err(e) => return app_error_to_reject(&doc, &e),
     };
     if let Some(key) = session_key
-        && let Err(reject) =
-            bind_session_key(state, &doc, &claims.session_id, &key, as_subject).await
+        && let Err(reject) = bind_session_key(state, &doc, &claims, &key, as_subject).await
     {
         return reject;
     }
@@ -118,33 +117,40 @@ async fn handle(state: &AppState, ctx: &JoinAuthCtx, doc: TrustTask<Value>) -> T
 /// **different** key — by `auth/authenticate/0.3`, say — is rebound only on
 /// the subject's own signature: a console key acts for its administrator, but
 /// does not get to take a session key away from the subject's own client.
-/// A session that has ended is refused, and nothing is set.
+/// A session that has ended is refused, and nothing is set; so is one whose
+/// subject is not the token's.
 async fn bind_session_key(
     state: &AppState,
     doc: &TrustTask<Value>,
-    session_id: &str,
+    claims: &vti_common::auth::jwt::Claims,
     key: &str,
     as_subject: bool,
 ) -> Result<(), TrustTaskOutcome> {
     let mut held_by_another = false;
-    let updated =
-        vti_common::auth::session::update_session_with(&state.sessions_ks, session_id, |s| match s
-            .session_pubkey_b58btc
-            .as_deref()
-        {
-            Some(bound) if bound == key => false,
-            Some(_) if !as_subject => {
-                held_by_another = true;
-                false
+    let updated = vti_common::auth::session::update_session_with(
+        &state.sessions_ks,
+        &claims.session_id,
+        |s| {
+            held_by_another = false;
+            if s.did != claims.sub {
+                return false;
             }
-            _ => {
-                held_by_another = false;
-                s.session_pubkey_b58btc = Some(key.to_string());
-                true
+            match s.session_pubkey_b58btc.as_deref() {
+                Some(bound) if bound == key => false,
+                Some(_) if !as_subject => {
+                    held_by_another = true;
+                    false
+                }
+                _ => {
+                    s.session_pubkey_b58btc = Some(key.to_string());
+                    true
+                }
             }
-        })
-        .await
-        .map_err(|e| app_error_to_reject(doc, &e))?;
+        },
+    )
+    .await
+    .map_err(|e| app_error_to_reject(doc, &e))?
+    .filter(|s| s.did == claims.sub);
     match updated {
         None => Err(reject_with_code(
             doc,

@@ -2,8 +2,8 @@
 //! while its `jti` matches the session's `token_id`. Minting a fresh token
 //! rotates `token_id`, so every previously-issued token for the same session is
 //! superseded. This is the mechanism that keeps a session revocable even when
-//! its `session_id` does not rotate. Sessions with an unset `token_id` (legacy
-//! rows, intrinsic-sender sessions) are unaffected — the pin is opt-in.
+//! its `session_id` does not rotate. A session with no `token_id` issued no
+//! token — a DIDComm or TSP session is one — so no token authenticates as it.
 //!
 //! Exercises the real `AuthClaims` extractor through the trust-task dispatcher.
 
@@ -135,18 +135,80 @@ async fn matching_jti_authenticates_but_superseded_jti_is_rejected() {
     );
 }
 
+/// A session that issued no token admits none, whatever `jti` it carries: a
+/// row with no pin, and the session a DIDComm or TSP sender has, whose id is
+/// the DID.
 #[tokio::test]
-async fn unpinned_session_accepts_any_jti() {
+async fn a_session_that_issued_no_token_admits_none() {
     let (router, ctx) = build_test_app().await;
     let did = &vta_service::test_support::did_for_seed(0x81).0;
     seed_admin_acl(&ctx, did).await;
-    // token_id: None — a legacy / intrinsic-sender session; the pin is skipped.
-    seed_session(&ctx, "sess-legacy", did, None).await;
+    seed_session(&ctx, "sess-unpinned", did, None).await;
+    vti_common::auth::session::resolve_did_session(&ctx.sessions_ks, did, now_epoch())
+        .await
+        .unwrap();
 
-    let any = whoami_status(&ctx, &router, did, "sess-legacy", "whatever").await;
-    assert_eq!(
-        any,
-        StatusCode::OK,
-        "a session with no token_id must not enforce the pin (back-compat)"
-    );
+    for session_id in [did, "sess-unpinned"] {
+        for jti in ["", "whatever"] {
+            let status = whoami_status(&ctx, &router, did, session_id, jti).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{session_id} {jti:?}");
+        }
+    }
+}
+
+/// A session stored without a pin recovers by refreshing: the token it is
+/// issued then is pinned, and authenticates.
+#[tokio::test]
+async fn a_refresh_gives_an_unpinned_session_a_token_that_works() {
+    use http_body_util::BodyExt;
+    let (router, ctx) = build_test_app().await;
+    let did = &vta_service::test_support::did_for_seed(0x80).0;
+    seed_admin_acl(&ctx, did).await;
+    seed_session(&ctx, "sess-old", did, None).await;
+    vti_common::auth::session::store_refresh_index(&ctx.sessions_ks, "rt-sess-old", "sess-old")
+        .await
+        .unwrap();
+
+    let doc = serde_json::json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": "https://trusttasks.org/spec/auth/refresh/0.2",
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+        "issuer": did,
+        "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
+        "payload": { "refreshToken": "rt-sess-old" },
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/trust-tasks")
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", "203.0.113.9")
+        .body(Body::from(doc.to_string()))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let token = body["payload"]["tokens"]["accessToken"].as_str().unwrap();
+
+    let claims = ctx.jwt_keys.decode(token).unwrap();
+    let status = whoami_status(&ctx, &router, did, &claims.session_id, &claims.jti).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// A token authenticates only as its session's own subject, whatever else in
+/// it matches: here both identities hold an entry, and the token carries the
+/// session's id and current `jti`.
+#[tokio::test]
+async fn a_token_naming_a_subject_its_session_does_not_is_refused() {
+    let (router, ctx) = build_test_app().await;
+    let own = &vta_service::test_support::did_for_seed(0x80).0;
+    let other = &vta_service::test_support::did_for_seed(0x81).0;
+    seed_admin_acl(&ctx, own).await;
+    seed_admin_acl(&ctx, other).await;
+    seed_session(&ctx, "sess-own", own, Some("jti-A")).await;
+
+    let same = whoami_status(&ctx, &router, own, "sess-own", "jti-A").await;
+    assert_eq!(same, StatusCode::OK);
+    let differs = whoami_status(&ctx, &router, other, "sess-own", "jti-A").await;
+    assert_eq!(differs, StatusCode::UNAUTHORIZED);
 }

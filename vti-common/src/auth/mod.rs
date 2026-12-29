@@ -23,9 +23,12 @@ pub use issuer_binding::check_issuer_binding;
 pub use siop::{SiopError, VerifiedSiopIdToken, parse_unverified_iss, verify_siop_id_token};
 pub use vta_sdk::data_integrity_suites;
 pub use vta_sdk::trust_task_proof::TrustTaskVmResolver;
+#[allow(deprecated)] // the former name, for callers yet to move.
+pub use vta_sdk::trust_task_proof::verify_trust_task_proof_value;
 pub use vta_sdk::trust_task_proof::{
     DiProofError, verify_approval_proof, verify_approval_proof_value, verify_approval_proof_with,
-    verify_trust_task_proof, verify_trust_task_proof_value, verify_trust_task_proof_with,
+    verify_trust_task_issuer, verify_trust_task_proof, verify_trust_task_proof_signer_only,
+    verify_trust_task_proof_with, verify_trust_task_reply,
 };
 pub use vta_sdk::trust_task_proof::{
     ProofPurpose, PurposeBound, PurposeVmResolver, is_approval_document_type,

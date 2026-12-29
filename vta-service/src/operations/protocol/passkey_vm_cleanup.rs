@@ -122,6 +122,8 @@ pub async fn strip_all_passkey_vms(
             cfg.vta_did.clone()
         };
         let deps = crate::operations::did_webvh::WebvhDeps {
+            approvers: None,
+            acl_ks: None,
             keys_ks,
             imported_ks,
             contexts_ks,

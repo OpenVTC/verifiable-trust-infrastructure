@@ -379,7 +379,7 @@ async fn proven_by(
     what: &'static str,
 ) -> Result<(), Refused> {
     let resolver = state.trust_task_vm_resolver();
-    match vti_common::auth::verify_trust_task_proof_value(document, &resolver).await {
+    match vti_common::auth::verify_trust_task_issuer(document, &resolver).await {
         Ok(signer) if base_did(&signer) == site => Ok(()),
         Ok(_) => Err(HcpError::FetchedRequestInvalid("signed by another DID").into()),
         Err(vti_common::auth::DiProofError::ResolverFailed(e)) => {

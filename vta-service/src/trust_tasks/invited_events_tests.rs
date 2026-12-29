@@ -411,7 +411,7 @@ async fn vti_pev_033_show_opens_as_the_invited_identifier() {
         "sent as the invited identifier"
     );
     assert_eq!(sent[0]["recipient"], host.did());
-    let proven = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+    let proven = vta_sdk::trust_task_proof::verify_trust_task_issuer(
         &sent[0],
         &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
     )
@@ -476,7 +476,7 @@ async fn vti_pev_034_respond_registers_once_and_keeps_the_receipt() {
     assert_eq!(done["event"]["host"], host.did());
     let receipt = &done["receipt"];
     assert_eq!(receipt["issuer"], host.did());
-    vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+    vta_sdk::trust_task_proof::verify_trust_task_issuer(
         receipt,
         &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
     )

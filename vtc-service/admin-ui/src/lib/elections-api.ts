@@ -13,7 +13,9 @@
 // as an administrator action, and the signed door throws a `ParkedAction`
 // (`lib/parked-action.ts`) — a success, that completes itself on approval.
 
-import { postSignedRead } from "./api";
+import { postSignedRead, vtcDid } from "./api";
+import { manifestDigest } from "./election-manifest";
+import { disagreement, keysRepeat, plain, withholdsText } from "./election-shown";
 import { postSignedWithStepUp, type ConfirmGesture } from "./signed-act";
 
 export const ELECTIONS_CREATE_TASK = "https://trusttasks.org/spec/vtc/elections/create/0.5";
@@ -126,6 +128,8 @@ export interface ElectionResult {
   head: BoardHead;
 }
 
+/** What the community says of how the election is run. Shown only where the manifest does not
+ *  state it: nothing a ticket or a ballot is bound to covers it (`election-shown.ts`). */
 export interface Disclosure {
   ballotBox: string;
   ballotBoxOperator: string;
@@ -160,6 +164,10 @@ export interface Election {
     questions: { key: string; type: string; text?: string; options?: { key: string; label?: string }[] }[];
     textReleaseThreshold?: number;
     roll?: { rule: string; listed?: string[]; memberOf?: string };
+    community: string;
+    ballotBox: string;
+    board: { visibility: "public" | "private"; auditors: string[] };
+    revote: "replace" | "refuse";
   };
   manifestDigest: string;
   state: ElectionState;
@@ -205,7 +213,7 @@ export async function fetchElections(): Promise<ElectionListItem[]> {
       ELECTIONS_LIST_TASK,
       { limit: PAGE, ...(cursor ? { cursor } : {}) },
     );
-    out.push(...page.elections);
+    out.push(...plain(page.elections));
     if (!page.nextCursor) break;
     cursor = page.nextCursor;
   }
@@ -234,8 +242,27 @@ export async function fetchTrustedBallotBoxes(): Promise<TrustedBallotBox[] | nu
   return page.ballotBoxes;
 }
 
-export function fetchElection(electionId: string): Promise<Election> {
-  return postSignedRead<Election>(ELECTIONS_SHOW_TASK, { electionId });
+/** One election. An answer about another one, or whose manifest and disclosure do not agree, is
+ *  refused rather than shown (VTI-VOT-011, VTI-VOT-090). */
+export async function fetchElection(electionId: string): Promise<Election> {
+  const e = await postSignedRead<Election>(ELECTIONS_SHOW_TASK, { electionId });
+  const wrong = await malformed(e, electionId, await vtcDid());
+  if (wrong) throw new Error(`The answer about ${electionId} does not hold together: ${wrong}.`);
+  return plain(e);
+}
+
+/** Why `e` is not to be shown as `electionId`, or `null`. */
+async function malformed(e: Election, electionId: string, community: string): Promise<string | null> {
+  if (e.manifest.electionId !== electionId || e.manifest.community !== community) {
+    return "it is about another election than the one asked for";
+  }
+  if (withholdsText(e.manifest)) return "it shows a digest where it should show what the election asks";
+  if (keysRepeat(e.manifest.questions)) return "one key names two of its questions or options";
+  if (e.manifestDigest !== (await manifestDigest(e.manifest))) {
+    return "its manifest digest is not that of the manifest shown";
+  }
+  const differs = disagreement(e.manifest, e.disclosure as unknown as Record<string, unknown> | undefined);
+  return differs && `it and the election\u2019s manifest do not agree on ${differs}`;
 }
 
 /** `vtc/elections/create/0.5`. Throws a `ParkedAction` for a binding election. */

@@ -53,6 +53,23 @@ fn transport_unavailable(doc: &TrustTask<Value>, slug: &str) -> TrustTaskOutcome
     reject_with_code(doc, code, descriptors::TRANSPORT_UNAVAILABLE_MESSAGE, None)
 }
 
+/// Whether the caller may take a copy of the whole VTA, or put one in its
+/// place: an unrestricted administrator with authority over every subject.
+async fn require_whole_vta(
+    state: &AppState,
+    auth: &AuthClaims,
+    door: &str,
+) -> Result<(), AppError> {
+    auth.require_super_admin()?;
+    crate::operations::subject_authority::require_authority_over_all(
+        state,
+        auth,
+        door,
+        TRANSPORT_TRUST_TASK,
+    )
+    .await
+}
+
 /// The `initiate-*` preconditions the handler must answer itself, in the order
 /// a caller should learn them: entitlement first (an unauthorized caller learns
 /// nothing about this agent's deployment), then whether the transport exists.
@@ -62,7 +79,8 @@ async fn initiate_precheck(
     doc: &TrustTask<Value>,
     slug: &str,
 ) -> Result<(), TrustTaskOutcome> {
-    auth.require_super_admin()
+    require_whole_vta(state, auth, slug)
+        .await
         .map_err(|e| app_error_to_reject(doc, e))?;
     if descriptors::blob_transport_base_url(&state.config)
         .await
@@ -532,7 +550,7 @@ pub(super) async fn handle_initiate_export_1_1(
         // request never receives a chunked descriptor.
         return initiate_export_stream(state, auth, doc).await;
     }
-    if let Err(e) = auth.require_super_admin() {
+    if let Err(e) = require_whole_vta(state, auth, INITIATE_EXPORT_SLUG).await {
         return app_error_to_reject(&doc, e);
     }
     if let Err(resp) = refuse_hop_by_hop(&doc, "export") {
@@ -592,7 +610,7 @@ pub(super) async fn handle_initiate_import_1_1(
         Err(resp) => return resp,
     };
     let algorithm = req.algorithm.as_ref().map(|a| a.as_str());
-    if let Err(e) = auth.require_super_admin() {
+    if let Err(e) = require_whole_vta(state, auth, INITIATE_IMPORT_SLUG).await {
         return app_error_to_reject(&doc, e);
     }
     if let Err(resp) = refuse_hop_by_hop(&doc, "import") {
@@ -677,7 +695,7 @@ pub(super) async fn handle_finalize_import_1_1(
         Err(resp) => return resp,
     };
     // This carries the password: entitlement first, then the channel.
-    if let Err(e) = auth.require_super_admin() {
+    if let Err(e) = require_whole_vta(state, auth, "vta/backup/finalize-import").await {
         return app_error_to_reject(&doc, e);
     }
     if let Err(resp) = refuse_hop_by_hop(&doc, "import") {

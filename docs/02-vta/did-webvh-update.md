@@ -484,6 +484,188 @@ The DID identifier is unchanged. See
 `docs/02-vta/runtime-service-management.md` for the full
 walkthrough. Refused if the DID is already server-managed.
 
+## Checking and repairing stored logs
+
+At each start the VTA verifies every `did:webvh` log it stores and reports what it
+finds in its log output. To see the same list, stop the VTA and run
+`vta did-mgmt dids check-logs`.
+
+| Finding | What it means | What to do |
+|---|---|---|
+| The log does not verify | **A failure.** The VTA uses no document from it and does not serve it at `GET /did/{did}/log` or at its own `did.jsonl` path | Compare it with the `did.jsonl` its host publishes, and put the right one back with `vta did-mgmt dids restore-log <did> --file did.jsonl` |
+| It lacks the version its host confirmed | **A failure.** It may be an old copy | As above |
+| It was signed with a key of another context than its record's | **A failure.** An earlier version did not refuse such an entry. The log is not used at a start, served, registered at a server or updated, whatever its record says | Compare it with the `did.jsonl` its host publishes, entry by entry. Where the DID belongs to the context that keeps its keys, put the published log and the record there: `vta did-mgmt dids restore-log <did> --file did.jsonl --context <context>` |
+| A key that signed it lies under no context's keys | To look at. Its context was deleted, or an old version kept the key elsewhere. The DID resolves from its host, except this VTA's own | Nothing, where the DID resolves from its host |
+| Its witness proofs are not stored | To look at. The entries verify | Nothing, where the DID resolves from its host |
+| Its record is in another context than its keys | To look at. Usual where the keys were moved on purpose | Find who imported the DID and who changed it ([below](#who-imported-or-changed-a-did)), and check that you expect them. The DID can't be updated until its record is in the context of its keys (below) |
+| It lists, or once listed, a key only another context keeps | To look at. Usual where the DID was given that key on purpose | If the key was made for the DID, and was renamed or moved since, revoke it |
+
+Run `check-logs` after an upgrade, and after you restore a backup made by an earlier
+version: that backup holds logs as the earlier version kept them. A restore adds what
+this VTA knew of its DIDs and keys to what the backup brings; it never drops it.
+
+### Which stored logs a start uses
+
+The VTA knows a DID's document at a start, without its host, where it can tell from its
+own keys that the log is the DID's: the DID began with a key made in the context its
+record is in, no key of another context signed the log, and only keys kept there can
+sign the next entry. Every other DID resolves from its host, and the log output names
+it. That covers these cases:
+
+| DID | At a start |
+|---|---|
+| Made here, by any version, and in its own context | Known, as before |
+| In a backup restored here | Known: the backup brings its keys and its context with it |
+| Put in the context of its keys with `restore-log` | Known |
+| Imported again into the context that made it | Known while its document lists only keys kept here |
+| Made with a signing key of another context | Not used, and a failure in `check-logs`, until its record is in that context |
+| Begun elsewhere, or its first key no longer recorded here | From its host |
+| This VTA's own | Known, unless its record is in another context than `vta` or another context's key signed it. Even then, while its document lists only the VTA's own keys |
+
+### A DID whose record is in the wrong context
+
+Deleting a DID, or the context it is in, is refused while a key named for it is kept in
+a context the caller does not administer. A deletion never removes such a key, whoever
+asks. An operator settles whose the DID is, with the VTA stopped:
+
+- **It belongs to the context that keeps its keys.** Put the record there:
+  `vta did-mgmt dids restore-log <did> --file did.jsonl --context <context>`.
+- **It belongs to neither, or its record is not wanted.** Delete it:
+  `vta did-mgmt dids delete <did>`. The keys of other contexts stay. The DID's
+  access-control entry goes with it; grant it again if the DID still needs one.
+
+### A DID that another context imported first
+
+`vta/webvh/dids/create` with a `didLog` keeps one record for each DID, in the context
+that imported it. An import into a second context is refused, and the refusal tells the
+second caller that this VTA already keeps the DID. A `did:webvh` log is public, so the
+first importer need not be the DID's owner. An import gives its context no use of a key
+this VTA keeps for the DID in another context, so that context can't update the DID: the
+key that signs its log must be one of the context its record is in. If the wrong context
+has it, delete the record as above, then import it into the right one.
+
+Earlier versions did not make this check, and an upgrade does not change a stored log. So
+compare the log of such a DID, as below, before you rely on its stored document.
+
+### Before you grant a DID an access-control entry again
+
+An entry admits whoever holds a key the DID's document lists. Before you grant one to a
+`did:webvh` this VTA keeps, above all one that was deleted here or whose keys are
+elsewhere:
+
+1. Find who imported it and who changed it (below). Each must be one you expect, for the
+   context the DID belongs to.
+2. Compare its stored log with the `did.jsonl` its host publishes now. An entry the host
+   does not have was added here. With no host, compare the keys in the document with the
+   ones its owner gives you, by another way than this VTA.
+3. If either is not as expected, don't grant the entry. Delete the record, and import the
+   owner's log into the owner's context.
+
+Granting an entry again to a DID that was deleted here is safe only from this version on.
+Before you upgrade, don't do it.
+
+### Who imported or changed a DID
+
+| What happened | Where it is recorded |
+|---|---|
+| An import, by this version or a later one | The audit log: `did.create` with `source=didLog` names the caller, the context and the DID |
+| An import refused, because the DID is kept here | The audit log: `did.create`, `denied`, `code=didKept source=didLog` |
+| An import by an earlier version | No audit row. The service's own log, if you kept it, has the line `did:webvh created (final mode)` with the DID and the context, not the caller |
+| An update or a rotation, by any version | The audit log: the `did.update:` and `did.webvh.rotate_keys` rows |
+
+### Whose key a key is
+
+A private key is released, or signs for a caller, only with authority over every
+access-control entry it could act for ([`did-management`](../05-design-notes/did-management.md)
+covers the DIDs themselves). The VTA remembers each name, key and context a DID ever
+had here, and each name and context a key had, so a rename, a move or a deletion does not
+change the answer. Three limits remain:
+
+- A key released before its DID was given an entry is not taken back. Rotate the DID's
+  keys before you give it an entry, if anyone exported them.
+- An entry for a DID kept elsewhere, whose document lists a key kept here, holds that
+  key back only where the entry reaches the key's context.
+- A key stays out of another context's reach unless that context already holds its
+  private key.
+
+A service that fetches its own keys at start, and whose DID lists its former DID under
+`alsoKnownAs`, also needs authority over the former DID's entry. Remove that entry when
+the service has moved to its new DID.
+
+## Key records
+
+A key record is stored under the verification method it signs as.
+
+- A new DID's keys take the method ids its document or template gives them. Each
+  must be one of the new DID's own: `{DID}#name`, `#name`, or the DID with
+  `{SCID}` in it. Any other is refused before a key is made.
+- A new record is stored only where there is none. A change to one that is there
+  (a rotation, a revocation) is made only to the key and context it was read for.
+
+At every start the VTA compares its records with its DIDs and logs each one that
+holds another key than the DID's document gives the method, or is in another
+context than the DID. `vta keys check` lists them with the VTA stopped. Neither
+changes anything. For each one:
+
+1. Do not sign with, rotate or export the key yet.
+2. `pnm did-mgmt dids realign-keys <did> --dry-run` says whether the DID's own
+   records are only misnamed, as an old version left those of some templates. If
+   so, run it without `--dry-run`.
+3. Otherwise the record was written for another key. Look in the audit log at what
+   the context it is in did, and when. Restore a backup made before that. A
+   backup made after it holds the same record.
+
+Without such a backup, give the DID a new key:
+
+1. Create a key of the same type in the DID's context (`keys/create`).
+2. Update the DID (`pnm did-mgmt dids edit`): put that key in the document under a method id
+   the DID has not had, in place of the damaged one, and use the new id in every
+   relationship that named the old one.
+3. Run `pnm did-mgmt dids realign-keys <did>`: the new key takes the new method's
+   name.
+4. Revoke the damaged record (`keys/revoke`, by its key id). That revokes the
+   record alone; the key it was copied from has its own.
+5. For the VTA's own DID, restart it: it loads its keys at start.
+6. `vta keys check` lists the DID no more.
+
+The update in step 2 is signed as before, for the VTA's own DID too: the key that
+signs a DID's log is kept apart from its key records, and if that entry is missing
+it is derived again from the active seed. One case is not covered: the entry is
+missing and the seed was rotated since the key was made. The VTA then holds no key
+it can sign the update with, and only a backup made before the damage helps.
+
+What was encrypted to a replaced key-agreement key stays unreadable, and what a
+replaced key signed does not verify with the DID's document.
+
+### Imported and internal keys
+
+The secret of an imported key, and of one made with `--internal`, is stored under
+the key's name. The VTA uses a stored secret only for the key it is the secret of,
+which it tells by the public key, and never stores one over another.
+
+- Such a key keeps its name. Earlier versions could rename it and left the secret
+  under the old name; that key can be renamed back to it, and to no other name.
+- Revoking such a key, or deleting its context, destroys its secret, under
+  whatever name it is stored. Where the VTA does not find it or cannot tell whose
+  it is, the reply says so, `pnm` prints it, and the audit log has a
+  `key.secret_destroy` row with the outcome `failure`.
+- Deleting a DID, alone or with its context, removes the records of the DID's keys
+  and leaves a stored secret where it is. Such a key can have a DID's name where an
+  earlier version realigned the DID's records. Revoke it before you delete the DID.
+  Afterwards `vta keys check` lists the secret as no recorded key's.
+
+`vta keys check` and the log at start also name these:
+
+| It says | What to do |
+|---|---|
+| its secret is stored under another name | Others may have used the secret under that name. Replace the key where it is in use and revoke it, which destroys the secret. To use it until then, rename it back; if another key has the name now, first rename that one back to its own. |
+| the secret under its name is another key's, and its own is not stored | Replace the key and revoke it. The other key's secret stays. If the key was imported, a backup from before may hold its secret. |
+| its secret is not stored | The same. |
+| revoked, but its secret is still stored | Revoke it again. The reply is that it is revoked, and the secret is destroyed. |
+| a secret is no recorded key's, or cannot be read | Nothing uses it, and no key can be imported under that name. |
+
+A restart is not needed after a repair.
+
 ## Open follow-ups
 
 - `did.update` audit event emission.

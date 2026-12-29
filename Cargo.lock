@@ -12500,6 +12500,7 @@ dependencies = [
  "tokio",
  "vta-keyspaces",
  "vta-sdk",
+ "vta-support",
  "vti-common",
 ]
 
@@ -12536,6 +12537,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "trust-tasks-rs",
+ "unicode-normalization",
  "url",
  "uuid",
  "vta-sdk",

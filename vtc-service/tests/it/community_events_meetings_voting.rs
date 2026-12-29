@@ -67,6 +67,11 @@ impl BallotBoxChannel for InProcessBox {
             "voting/election/register" => {
                 bb.register_at(ElectionVersion::V0_4, signer, payload, SystemTime::now())
             }
+            "voting/election/show" => bb.show(
+                vti_voting::service::Caller::Did(signer),
+                payload,
+                SystemTime::now(),
+            ),
             other => panic!("the community sent {other}"),
         };
         Ok(match out {

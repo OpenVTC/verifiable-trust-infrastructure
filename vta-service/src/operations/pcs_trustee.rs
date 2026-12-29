@@ -506,7 +506,7 @@ async fn ceremony_from(
     let resolver = state.vm_resolver.clone();
     let resolver = &resolver;
     let proven = steps::ProvenRequests::prove_requests(requests, |r| async move {
-        vti_common::auth::verify_trust_task_proof_value(&r, resolver)
+        vti_common::auth::verify_trust_task_issuer(&r, resolver)
             .await
             .ok()
     })
@@ -826,7 +826,7 @@ async fn authorized(
     {
         return Err(bad("not the community's voting/trustees/authorize"));
     }
-    let signer = vti_common::auth::verify_trust_task_proof_value(authorization, &state.vm_resolver)
+    let signer = vti_common::auth::verify_trust_task_issuer(authorization, &state.vm_resolver)
         .await
         .map_err(|e| bad(&format!("its proof does not verify: {e}")))?;
     if signer != rec.community {
@@ -884,7 +884,7 @@ async fn crowd_reached(
     }
     let request = ticket_count
         .ok_or_else(|| below("the community's signed ticketCount is not given".into()))?;
-    let signer = vti_common::auth::verify_trust_task_proof_value(request, &state.vm_resolver)
+    let signer = vti_common::auth::verify_trust_task_issuer(request, &state.vm_resolver)
         .await
         .map_err(|e| below(format!("the ticketCount's proof does not verify: {e}")))?;
     let issued = read_ticket_count(request, &election_of(rec)?, &signer)

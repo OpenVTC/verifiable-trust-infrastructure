@@ -82,7 +82,7 @@ fn refuse(doc: &TrustTask<Value>, refusal: AttestRefusal) -> TrustTaskOutcome {
         AttestRefusal::NotKeyRoleIdentity => {
             reject_declared(doc, codes::NOT_KEY_ROLE_IDENTITY, message)
         }
-        AttestRefusal::PermissionDenied(reason) => {
+        AttestRefusal::PermissionDenied(reason) | AttestRefusal::KeyRefused(reason) => {
             reject_with(doc, RejectReason::PermissionDenied { reason })
         }
         AttestRefusal::NotAttestationArtefact(reason) => reject_declared_with_details(

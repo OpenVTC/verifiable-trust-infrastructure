@@ -140,10 +140,14 @@ pub(super) async fn handle_role_set(
     let entry: VtcAclEntry = match get_acl_entry(&state.acl_ks, subject).await {
         Ok(Some(e)) => e,
         Ok(None) => {
+            let note = match crate::acl::ops::moved_note(state, &actor.did, subject).await {
+                Ok(n) => n,
+                Err(e) => return app_error_to_reject(&doc, &e),
+            };
             return reject_with_code_because(
                 &doc,
                 extended_code(declared::NOT_FOUND.code),
-                format!("{subject} holds no access-control entry at this community"),
+                format!("{subject} holds no access-control entry at this community{note}"),
                 None,
                 reasons::NOT_FOUND,
             );

@@ -5,6 +5,7 @@ use vta_sdk::protocols::context_management::{
     delete::{DeleteContextPreviewResultBody, DeleteContextResultBody},
     list::ListContextsResultBody,
 };
+use vta_sdk::protocols::key_management::revoke::KeySecretLeft;
 
 use crate::auth::AuthClaims;
 use crate::contexts::{
@@ -1190,6 +1191,42 @@ pub async fn delete_context(
     #[cfg(feature = "webvh")] webvh: Option<&ContextDidCleanup<'_>>,
     #[cfg(feature = "hcp")] hcp: &HcpContextGuard<'_>,
 ) -> Result<DeleteContextResultBody, ContextError> {
+    delete_context_reporting(
+        ks,
+        auth,
+        id,
+        force,
+        channel,
+        #[cfg(feature = "webvh")]
+        webvh,
+        #[cfg(feature = "hcp")]
+        hcp,
+    )
+    .await
+    .map(|deletion| deletion.body)
+}
+
+/// What [`delete_context_reporting`] did.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ContextDeletion {
+    pub body: DeleteContextResultBody,
+    /// Keys that are gone while their stored secrets are not known to be.
+    pub secrets_left: Vec<KeySecretLeft>,
+}
+
+/// [`delete_context`], also reporting which keys' stored secrets it did not
+/// destroy: one it cannot tell from another key's is left where it is.
+#[allow(clippy::too_many_arguments)]
+pub async fn delete_context_reporting(
+    ks: &super::Keyspaces<'_>,
+    auth: &AuthClaims,
+    id: &str,
+    force: bool,
+    channel: &str,
+    #[cfg(feature = "webvh")] webvh: Option<&ContextDidCleanup<'_>>,
+    #[cfg(feature = "hcp")] hcp: &HcpContextGuard<'_>,
+) -> Result<ContextDeletion, ContextError> {
     let contexts_ks = ks.contexts;
     let keys_ks = ks.keys;
     let acl_ks = ks.acl;
@@ -1241,6 +1278,10 @@ pub async fn delete_context(
             .map(String::as_str),
     )
     .await?;
+    // An entry goes with its last context, and what it may approve elsewhere
+    // with it: that is for someone who could write it.
+    super::subject_authority::require_authority_over_removed(acl_ks, auth, &to_delete, channel)
+        .await?;
     let holds = NotEmpty {
         sub_contexts: to_delete.len() - 1,
         keys: contents.keys.len(),
@@ -1317,6 +1358,16 @@ pub async fn delete_context(
             options.with_host_copy_settled()
         };
         for did in &subtree_dids {
+            // As each deletion asks, and here for all of them before the first.
+            crate::operations::subject_authority::require_authority_over_did(
+                cleanup.deps.subjects(),
+                cleanup.deps.audit,
+                auth,
+                did,
+                "a DID deletion",
+                channel,
+            )
+            .await?;
             let plan = crate::operations::did_webvh::plan_did_deletion_with(
                 cleanup.deps,
                 auth,
@@ -1338,6 +1389,17 @@ pub async fn delete_context(
             .filter(|c| !to_delete.contains(&c.id))
             .collect();
         for did in &subtree_webs {
+            // As for a did:webvh above, and here for all of them before the
+            // first is ended.
+            crate::operations::subject_authority::require_authority_over_did(
+                cleanup.deps.subjects(),
+                cleanup.deps.audit,
+                auth,
+                did,
+                "a DID deletion",
+                channel,
+            )
+            .await?;
             if cleanup.vta_did == Some(did.as_str()) {
                 blockers.push(format!(
                     "{did}: this VTA's own DID — set the VTA up under another DID first"
@@ -1402,6 +1464,23 @@ pub async fn delete_context(
         }
     }
 
+    // What opens the stored secrets of the subtree's keys, to destroy each key's
+    // own, whatever name it is under.
+    #[cfg(feature = "webvh")]
+    let (seeded, audit) = (
+        webvh.map(|cleanup| cleanup.deps.key_engine),
+        webvh.map(|cleanup| cleanup.deps.audit.clone()),
+    );
+    #[cfg(not(feature = "webvh"))]
+    let (seeded, audit) = (None, None::<vta_audit::SharedAuditSink>);
+    let audit = audit.unwrap_or_else(|| vta_audit::shared_keyspace_sink(ks.audit.clone()));
+    let secrets = crate::operations::keys::KeySecrets {
+        imported_ks: ks.imported,
+        internal_ks: ks.internal,
+        engine: seeded,
+    };
+    let mut secrets_left = Vec::new();
+
     let (mut keys, mut acl_removed, mut acl_updated, mut templates) = (0, 0, 0, 0);
     let mut rows = PurgedRows::default();
     #[allow(unused_mut)]
@@ -1433,7 +1512,16 @@ pub async fn delete_context(
             }
         }
 
-        let purged = purge_context_resources(ks, ctx_id).await?;
+        let purged = purge_context_resources(
+            ks,
+            ctx_id,
+            secrets,
+            &audit,
+            &auth.did,
+            channel,
+            &mut secrets_left,
+        )
+        .await?;
         keys += purged.keys.len();
         acl_removed += purged.acl_entries_removed.len();
         acl_updated += purged.acl_entries_updated.len();
@@ -1489,10 +1577,13 @@ pub async fn delete_context(
         webs_dids_removed = rows.webs_dids,
         "context (and subtree) deleted"
     );
-    Ok(DeleteContextResultBody {
-        id: id.to_string(),
-        deleted: true,
-        daemon_cleanup_errors: orphans,
+    Ok(ContextDeletion {
+        body: DeleteContextResultBody {
+            id: id.to_string(),
+            deleted: true,
+            daemon_cleanup_errors: orphans,
+        },
+        secrets_left,
     })
 }
 
@@ -1612,9 +1703,17 @@ async fn list_descendants(contexts_ks: &KeyspaceHandle, id: &str) -> Result<Vec<
 /// Collect **and delete** every resource (keys and their secret material, ACL
 /// refs, DID templates) attached to a single `context_id`. Returns the
 /// collected preview (for counts). Does NOT delete the context record itself.
+///
+/// The secret of an imported or internal key is destroyed only where it is that
+/// key's; `secrets_left` gets each key it was not.
 async fn purge_context_resources(
     ks: &super::Keyspaces<'_>,
     context_id: &str,
+    secrets: crate::operations::keys::KeySecrets<'_>,
+    audit: &vta_audit::SharedAuditSink,
+    actor: &str,
+    channel: &str,
+    secrets_left: &mut Vec<KeySecretLeft>,
 ) -> Result<DeleteContextPreviewResultBody, AppError> {
     let preview = collect_context_resources(ks.keys, ks.acl, ks.did_templates, context_id).await?;
 
@@ -1627,14 +1726,25 @@ async fn purge_context_resources(
         // (record and material), every key before it fully deleted, and a
         // second purge finds the rest (#3253 review). The material went first
         // before, so a refusal left a record naming a secret already gone.
+        let record = ks
+            .keys
+            .get::<vta_sdk::keys::KeyRecord>(crate::keys::store_key(key_id))
+            .await?;
         crate::operations::key_custody::delete_key_record(ks.keys, key_id).await?;
         // Then the material the record named. An imported key's wrapped
-        // secret and an internal key's material are stored under the key id;
-        // left behind, they would outlive the only record that says what they
-        // are. `revoke_key` destroys an imported secret the same way. Both
-        // removals are no-ops for a key of the other origins.
-        vta_keys::imported::delete_secret(ks.imported, key_id).await?;
-        vta_keys::internal::delete(ks.internal, key_id).await?;
+        // secret and an internal key's material, left behind, would outlive
+        // the only record that says what they are. Found as `revoke_key` finds
+        // them: by the key, whatever name they are under.
+        if let Some(record) = record {
+            let fate = secrets.destroy(ks.keys, &record).await;
+            crate::operations::keys::audit_secret_fate(audit, actor, &record, &fate, channel).await;
+            if let Some(reason) = fate.not_destroyed() {
+                secrets_left.push(KeySecretLeft::new(
+                    vta_keys::owner::wire_name(&record),
+                    reason,
+                ));
+            }
+        }
     }
     // No DID deletion here. The subtree's `did:webvh` DIDs are deleted by
     // `delete_context` through the full webvh path *before* this runs, so by
@@ -2865,6 +2975,67 @@ mod tests {
         }
     }
 
+    /// Without the seed an imported key's secret cannot be told from another
+    /// key's of an earlier name, so it stays, and the deletion says so.
+    #[tokio::test]
+    async fn without_a_seed_an_imported_secret_is_left_and_reported() {
+        let ks = fresh_keyspaces();
+        seed(&ks.contexts, "acme", None).await;
+        let now = crate::clock::now();
+        let record = crate::keys::KeyRecord {
+            owner: None,
+            owner_handle: None,
+            key_id: "taken".into(),
+            derivation_path: String::new(),
+            key_type: vta_sdk::keys::KeyType::Ed25519,
+            status: vta_sdk::keys::KeyStatus::Active,
+            public_key: "z6Mk".into(),
+            label: None,
+            context_id: Some("acme".into()),
+            seed_id: None,
+            exportable: None,
+            origin: vta_sdk::keys::KeyOrigin::Imported,
+            purpose: None,
+            created_at: now,
+            updated_at: now,
+        };
+        ks.keys
+            .insert(crate::keys::store_key("taken"), &record)
+            .await
+            .unwrap();
+        ks.imported
+            .insert_raw("secret:taken", b"another key's".to_vec())
+            .await
+            .unwrap();
+        let deletion = delete_context_reporting(
+            &ks.as_ks(),
+            &super_admin(),
+            "acme",
+            true,
+            "t",
+            None,
+            #[cfg(feature = "hcp")]
+            &ks.hcp(),
+        )
+        .await
+        .expect("deleted");
+        assert_eq!(deletion.secrets_left[0].key_id, "taken");
+        assert!(ks.imported.get_raw("secret:taken").await.unwrap().is_some());
+        assert!(
+            ks.keys
+                .get_raw(crate::keys::store_key("taken"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let rows = ks.audit.prefix_iter_raw("log:").await.unwrap();
+        assert!(
+            rows.iter()
+                .map(|(_, row)| String::from_utf8_lossy(row).into_owned())
+                .any(|row| row.contains("key.secret_destroy") && row.contains("failure"))
+        );
+    }
+
     const COMMUNITY: &str = "did:webvh:QmCommunity:vtc.example.org";
 
     /// One record of every kind a context's deletion must take, written into
@@ -2874,8 +3045,8 @@ mod tests {
         let tag = ctx.replace('/', "-");
         let now = crate::clock::now();
 
-        // A key record, with material in both secret stores under its id —
-        // an imported key's wrapped secret, an internal key's material.
+        // An internal key, with its material. An imported key's secret has
+        // `without_a_seed_an_imported_secret_is_left_and_reported`.
         let key_id = format!("did:key:z{tag}#k");
         let record = crate::keys::KeyRecord {
             owner: None,
@@ -2884,26 +3055,27 @@ mod tests {
             derivation_path: "m/26'/0'".into(),
             key_type: vta_sdk::keys::KeyType::Ed25519,
             status: vta_sdk::keys::KeyStatus::Active,
-            public_key: "z".into(),
+            public_key: crate::keys::encode_public_multibase(
+                &vta_sdk::keys::KeyType::Ed25519,
+                &vta_keys::internal::generate(
+                    &ks.internal,
+                    &key_id,
+                    vta_sdk::keys::KeyType::Ed25519,
+                )
+                .await
+                .unwrap(),
+            ),
             label: None,
             context_id: Some(ctx.into()),
             seed_id: None,
             exportable: None,
-            origin: vta_sdk::keys::KeyOrigin::Imported,
+            origin: vta_sdk::keys::KeyOrigin::Internal,
             purpose: None,
             created_at: now,
             updated_at: now,
         };
         ks.keys
             .insert(crate::keys::store_key(&key_id), &record)
-            .await
-            .unwrap();
-        ks.imported
-            .insert_raw(format!("secret:{key_id}"), b"wrapped".to_vec())
-            .await
-            .unwrap();
-        ks.internal
-            .insert_raw(format!("internal:{key_id}"), b"material".to_vec())
             .await
             .unwrap();
 
@@ -3119,10 +3291,6 @@ mod tests {
             raw(&ks.keys, crate::keys::store_key(&key_id)).await,
         );
         check(
-            "imported secret",
-            raw(&ks.imported, format!("secret:{key_id}")).await,
-        );
-        check(
             "internal key",
             raw(&ks.internal, format!("internal:{key_id}")).await,
         );
@@ -3309,15 +3477,11 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let tombstone: serde_json::Value = ks
-            .keys
-            .get(format!(
-                "{}m/26'/2'/1'/0",
-                crate::operations::key_custody::RETIRED_PATH_PREFIX
-            ))
+        let raw = crate::operations::key_custody::path_tombstone(&ks.keys, "m/26'/2'/1'/0")
             .await
             .unwrap()
             .expect("the purged key's path is tombstoned");
+        let tombstone: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(tombstone["keyId"], "acme-key");
         assert_eq!(tombstone["publicKey"], SEEDED_PUBLIC_KEY);
     }

@@ -80,6 +80,9 @@ pub fn state_from_jsonl_pub(
     state::state_from_jsonl(did_log)
 }
 
+/// [`state::validated_from_jsonl`], for the checks of stored and imported logs.
+pub(in crate::operations::did_webvh) use state::{ValidatedLog, normalized, validated_from_jsonl};
+
 #[cfg(test)]
 mod tests {
     use super::keys::{
@@ -771,6 +774,8 @@ mod pre_rotation_e2e_tests {
         bridge: &'a Arc<DIDCommBridge>,
     ) -> crate::operations::did_webvh::WebvhDeps<'a> {
         crate::operations::did_webvh::WebvhDeps {
+            approvers: Some(&ts.approvers),
+            acl_ks: Some(&ts.acl_ks),
             // The update path publishes a log entry; it deletes nothing.
             delete_cascade: None,
             keys_ks: &ts.keys_ks,
@@ -876,6 +881,7 @@ mod pre_rotation_e2e_tests {
         let key_engine =
             crate::keys::engine::KeyEngine::new(Arc::new(PlaintextSeedStore::new(&ts.data_dir)));
         let deps = CreateDidWebvhDeps {
+            approvers: None,
             keys_ks: &ts.keys_ks,
             imported_ks: &ts.imported_ks,
             contexts_ks: &ts.contexts_ks,
@@ -5421,6 +5427,7 @@ mod pre_rotation_e2e_tests {
             None,
             "test",
             Some(on_commit),
+            super::orchestrator::KeysFrom::Caller,
         );
         tokio::select! {
             _ = update => panic!("the update cannot finish while its commit work is held"),

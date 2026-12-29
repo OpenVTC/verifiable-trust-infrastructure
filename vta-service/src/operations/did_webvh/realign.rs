@@ -46,6 +46,50 @@ use crate::keys;
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 
+/// The active record of `context_id` for `public_key` that belongs under
+/// `vm_id`, a method of `did`: the one stored there, or one this repair may
+/// move there.
+///
+/// A record named for **another** DID is not one it may move. The DID's
+/// document lists whatever its administrator put in it, and the other DID would
+/// lose its key: it is found, and answers for that DID's access-control entry,
+/// by the name it is stored under. The two forms of one `did:webvh` are the
+/// same DID here.
+async fn key_to_realign(
+    keys_ks: &KeyspaceHandle,
+    public_key: &str,
+    context_id: &str,
+    did: &str,
+    vm_id: &str,
+) -> Result<Option<KeyRecord>, AppError> {
+    use crate::operations::standing_documents::canonical;
+
+    let mut movable = None;
+    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
+            continue;
+        };
+        if record.public_key != public_key
+            || record.status != vta_sdk::keys::KeyStatus::Active
+            || record.context_id.as_deref() != Some(context_id)
+        {
+            continue;
+        }
+        if record.key_id == vm_id {
+            return Ok(Some(record));
+        }
+        let anothers =
+            record.key_id.starts_with("did:") && canonical(&record.key_id) != canonical(did);
+        // An imported or internal key's secret is stored under its name, and
+        // would be left there.
+        let stored = crate::operations::keys::has_stored_secret(&record);
+        if !anothers && !stored && movable.is_none() {
+            movable = Some(record);
+        }
+    }
+    Ok(movable)
+}
+
 /// Rewrite `did`'s key records onto the verification-method ids its current
 /// published document carries.
 ///
@@ -121,12 +165,8 @@ pub async fn realign_did_key_records(
             unmatched.push(vm_id.to_string());
             continue;
         }
-        let Some(mut held) = crate::operations::keys::find_key_by_public_multibase_in_context(
-            keys_ks,
-            public_key,
-            &record.context_id,
-        )
-        .await?
+        let Some(mut held) =
+            key_to_realign(keys_ks, public_key, &record.context_id, did, vm_id).await?
         else {
             unmatched.push(vm_id.to_string());
             continue;
@@ -201,7 +241,8 @@ pub async fn realign_did_key_records(
             })?),
         };
         if let Some(sitting) = &sitting
-            && sitting.public_key != updated.public_key
+            && (sitting.public_key != updated.public_key
+                || sitting.context_id != updated.context_id)
             && !vacating.contains(sitting.key_id.as_str())
         {
             return Err(AppError::Conflict(format!(
@@ -455,6 +496,38 @@ mod tests {
             .expect("read record")
     }
 
+    /// A key another DID of the context is recorded for stays that DID's, even
+    /// where this DID publishes it too.
+    #[tokio::test]
+    async fn a_record_named_by_another_did_is_not_moved() {
+        let ts = crate::test_support::open_test_store().await;
+        let (did, signing_pub, _) = published_room_did(&ts.keys_ks, &ts.webvh_ks).await;
+        ts.keys_ks
+            .remove(keys::store_key(&format!("{did}#key-0")))
+            .await
+            .expect("removed");
+        let others = "did:webvh:QmOther:other.example#key-0";
+        plant(&ts.keys_ks, others, KeyType::Ed25519, &signing_pub, None).await;
+
+        let result = realign_did_key_records(
+            &ts.keys_ks,
+            &ts.webvh_ks,
+            &ts.audit,
+            &admin_of("rooms"),
+            &did,
+            false,
+            "test",
+        )
+        .await
+        .expect("realign");
+        assert_eq!(result.unmatched, vec![format!("{did}#key-1")]);
+        assert_eq!(result.moved.len(), 1, "{result:?}");
+        assert_eq!(
+            held(&ts.keys_ks, others).await.expect("kept").public_key,
+            signing_pub
+        );
+    }
+
     /// The repair, end to end: after it, every method the document publishes
     /// names a record this agent holds.
     #[tokio::test]
@@ -604,6 +677,58 @@ mod tests {
             ka.purpose,
             Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod)
         );
+    }
+
+    /// A document may list a key whose record is another DID's. That record
+    /// stays under its own name, and the method is reported as unmatched.
+    #[tokio::test]
+    async fn a_key_named_for_another_did_is_left_where_it_is() {
+        let ts = crate::test_support::open_test_store().await;
+        let (did, signing_pub, _) = published_room_did(&ts.keys_ks, &ts.webvh_ks).await;
+        let other = "did:webvh:QmOther:other.example#key-0";
+        ts.keys_ks
+            .remove(keys::store_key(&format!("{did}#key-0")))
+            .await
+            .unwrap();
+        plant(&ts.keys_ks, other, KeyType::Ed25519, &signing_pub, None).await;
+
+        let result = realign_did_key_records(
+            &ts.keys_ks,
+            &ts.webvh_ks,
+            &ts.audit,
+            &admin_of("rooms"),
+            &did,
+            false,
+            "test",
+        )
+        .await
+        .expect("realign");
+        assert_eq!(result.unmatched, [format!("{did}#key-1")], "{result:?}");
+        assert!(held(&ts.keys_ks, other).await.is_some());
+
+        // The DID's own record of the same key is still found beside it.
+        plant(
+            &ts.keys_ks,
+            &format!("{did}#key-9"),
+            KeyType::Ed25519,
+            &signing_pub,
+            None,
+        )
+        .await;
+        let result = realign_did_key_records(
+            &ts.keys_ks,
+            &ts.webvh_ks,
+            &ts.audit,
+            &admin_of("rooms"),
+            &did,
+            false,
+            "test",
+        )
+        .await
+        .expect("realign");
+        assert!(result.unmatched.is_empty(), "{result:?}");
+        assert!(held(&ts.keys_ks, other).await.is_some());
+        assert!(held(&ts.keys_ks, &format!("{did}#key-1")).await.is_some());
     }
 
     /// `next_fragment_id` is repaired too. Left at 2, this DID's first rotation

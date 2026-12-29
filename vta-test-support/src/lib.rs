@@ -386,7 +386,7 @@ async fn verify_against_served(
         .await
         .map_err(|e| format!("resolver: {e}"))?;
     resolver.add_did_document(issuer, document).await;
-    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_issuer(
         doc,
         &vta_sdk::trust_task_proof::TrustTaskVmResolver::new(resolver),
     )

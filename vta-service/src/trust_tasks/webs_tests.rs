@@ -1140,6 +1140,44 @@ async fn deleting_its_context_ends_a_did_webs_and_removes_its_slot() {
     );
 }
 
+/// A context is not deleted with a did:webs that is a subject the caller could
+/// not write the entry of, and nothing of it is ended first.
+#[tokio::test]
+async fn a_context_keeps_a_did_webs_that_is_anothers_subject() {
+    use crate::operations::contexts::{ContextError, HostCopies};
+    let mut rig = Rig::new().await;
+    let created = ok(&rig
+        .run(uris::TASK_VTA_WEBS_DIDS_CREATE_0_1, create_payload())
+        .await);
+    let did = created["did"].as_str().unwrap().to_string();
+    rig.auth = AuthClaims {
+        did: "did:key:z6MkContextAdmin".into(),
+        role: vti_common::acl::Role::Admin,
+        allowed_contexts: vec![CTX.into()],
+        ..Default::default()
+    };
+    for (subject, contexts) in [(&rig.auth.did, vec![CTX.to_string()]), (&did, vec![])] {
+        crate::acl::store_acl_entry(
+            &rig.state.acl_ks,
+            &crate::acl::AclEntry::new(subject, vti_common::acl::Role::Admin, "test")
+                .with_contexts(contexts),
+        )
+        .await
+        .unwrap();
+    }
+    let published = rig.host.published.lock().unwrap().len();
+    match rig.delete_context(true, HostCopies::Abandon).await {
+        Err(ContextError::Other(AppError::Forbidden(_))) => {}
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(rig.host.published.lock().unwrap().len(), published);
+    assert!(rig.host.deleted.lock().unwrap().is_empty());
+    let record = crate::webs_store::get(&rig.state.webs_ks, &did)
+        .await
+        .unwrap();
+    assert!(!record.expect("kept").deactivated);
+}
+
 #[tokio::test]
 async fn a_host_that_refuses_holds_the_deletion_unless_its_copy_is_abandoned() {
     use crate::operations::contexts::{ContextError, HostCopies};

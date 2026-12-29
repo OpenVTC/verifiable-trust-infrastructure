@@ -73,6 +73,11 @@ struct H {
     imported_ks: KeyspaceHandle,
     acl_ks: KeyspaceHandle,
     sessions_ks: KeyspaceHandle,
+    approvers: crate::operations::approvers::Approvers,
+    #[cfg(feature = "webvh")]
+    webvh_ks: KeyspaceHandle,
+    #[cfg(feature = "webs")]
+    webs_ks: KeyspaceHandle,
     engine: KeyEngine,
     recording: Arc<Recording>,
     audit: vta_audit::SharedAuditSink,
@@ -81,6 +86,17 @@ struct H {
 }
 
 impl H {
+    fn stores(&self) -> crate::operations::persona::PersonaStores<'_> {
+        crate::operations::persona::PersonaStores {
+            approvers: Some(&self.approvers),
+            keys_ks: &self.keys_ks,
+            #[cfg(feature = "webvh")]
+            webvh_ks: &self.webvh_ks,
+            #[cfg(feature = "webs")]
+            webs_ks: &self.webs_ks,
+        }
+    }
+
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let ks = crate::keyspaces::layouts::LAYOUTS;
@@ -93,6 +109,10 @@ impl H {
                 crate::keyspaces::IMPORTED_SECRETS,
                 crate::keyspaces::ACL,
                 crate::keyspaces::SESSIONS,
+                #[cfg(feature = "webvh")]
+                crate::keyspaces::WEBVH,
+                #[cfg(feature = "webs")]
+                crate::keyspaces::WEBS,
             ],
         )
         .unwrap()
@@ -109,6 +129,11 @@ impl H {
             imported_ks: store.keyspace(crate::keyspaces::IMPORTED_SECRETS).unwrap(),
             acl_ks: store.keyspace(crate::keyspaces::ACL).unwrap(),
             sessions_ks: store.keyspace(crate::keyspaces::SESSIONS).unwrap(),
+            approvers: crate::test_support::stored_approvers(&store),
+            #[cfg(feature = "webvh")]
+            webvh_ks: store.keyspace(crate::keyspaces::WEBVH).unwrap(),
+            #[cfg(feature = "webs")]
+            webs_ks: store.keyspace(crate::keyspaces::WEBS).unwrap(),
             engine: KeyEngine::new(Arc::new(Seed(vec![0x5Au8; 32]))),
             audit: recording.clone() as vta_audit::SharedAuditSink,
             recording,
@@ -783,6 +808,7 @@ async fn conventions_5_5_attestation_and_update_keys_never_leave() {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
+            h.stores(),
             &h.engine,
             &h.audit,
             &auth,

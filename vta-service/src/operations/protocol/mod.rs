@@ -292,6 +292,8 @@ impl<'a> ServiceOpDeps<'a> {
     /// `update_did_webvh` call a `WebvhDeps` without re-listing every field.
     pub fn webvh(&self) -> crate::operations::did_webvh::WebvhDeps<'a> {
         crate::operations::did_webvh::WebvhDeps {
+            approvers: None,
+            acl_ks: None,
             keys_ks: self.keys_ks,
             imported_ks: self.imported_ks,
             contexts_ks: self.contexts_ks,

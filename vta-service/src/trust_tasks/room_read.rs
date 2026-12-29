@@ -538,6 +538,11 @@ struct ReadExt {
     room_profile: bool,
     /// The body opened at this version, not the record's own.
     sealed_at: Option<u64>,
+    /// The host served the record with no sealed body, and this agent knows of nothing that
+    /// makes the room a sealed one ([`is_known_sealed`](crate::operations::room_act::is_known_sealed)).
+    /// What a client reading straight from the host asks this agent for: an agent that
+    /// predates the check says nothing, and is not to be taken for one that made it.
+    not_known_sealed: bool,
 }
 
 impl ReadExt {
@@ -548,6 +553,9 @@ impl ReadExt {
         }
         if let Some(v) = self.sealed_at {
             ours.insert("sealedAt".into(), json!(v));
+        }
+        if self.not_known_sealed {
+            ours.insert("notKnownSealed".into(), json!(true));
         }
         (!ours.is_empty()).then(|| json!({ room_member::MEMBER_EXT: ours }))
     }
@@ -704,8 +712,37 @@ impl Reader<'_> {
             Ok(v) => v,
             Err(outcome) => return Stage::Done(Answer::Refused(outcome)),
         };
-        let fields = self.checked(&served, times).await;
         let member = &self.presenting.member;
+        // A room this agent joined or is joining by its group is sealed for good:
+        // what its host serves in the clear nobody signed, and is not passed on as an open
+        // room's record.
+        let in_the_clear = served.record.cleartext.is_some();
+        let mut not_known_sealed = false;
+        if in_the_clear || served.record.sealed.is_none() {
+            let refused = match crate::operations::room_act::is_known_sealed(
+                self.state,
+                member.room_id(),
+                Some(member.persona()),
+            )
+            .await
+            {
+                Ok(false) => {
+                    not_known_sealed = true;
+                    None
+                }
+                Ok(true) => Some(vti_common::error::AppError::Validation(format!(
+                    "room host `{}` answered in the clear for a sealed room",
+                    self.host
+                ))),
+                Err(e) => Some(e),
+            };
+            if let Some(e) = refused
+                && in_the_clear
+            {
+                return Stage::Done(Answer::Refused(app_error_to_reject(self.doc, e)));
+            }
+        }
+        let fields = self.checked(&served, times).await;
 
         // The room's own profile is how the room describes itself, not a record a member
         // wrote into it (`SealedRecordBody`, *A profile record*): it is not opened here, and
@@ -716,6 +753,7 @@ impl Reader<'_> {
                 ext: ReadExt {
                     room_profile: true,
                     sealed_at: None,
+                    not_known_sealed,
                 },
             });
         }
@@ -728,7 +766,10 @@ impl Reader<'_> {
             }
             return Stage::Done(Answer::Read {
                 fields,
-                ext: ReadExt::default(),
+                ext: ReadExt {
+                    not_known_sealed,
+                    ..Default::default()
+                },
             });
         };
         // Opened at the version the body was sealed at, which a curation moves the record
@@ -788,7 +829,7 @@ impl Reader<'_> {
                         fields,
                         ext: ReadExt {
                             room_profile: true,
-                            sealed_at: None,
+                            ..Default::default()
                         },
                     };
                 }
@@ -842,6 +883,7 @@ impl Reader<'_> {
             fields,
             ext: ReadExt {
                 room_profile: false,
+                not_known_sealed: false,
                 sealed_at: (opened_at != served.record.version).then_some(opened_at),
             },
         }
