@@ -21,8 +21,7 @@ use vta_sdk::protocols::auth::{
 use crate::acl::{get_acl_entry, resolve_auth_role};
 use crate::auth::AuthClaims;
 use crate::auth::session::{
-    Session, SessionState, delete_session, get_session, list_sessions, now_epoch,
-    store_refresh_index, store_session,
+    Session, SessionState, delete_session, get_session, list_sessions, now_epoch, start_session,
 };
 use crate::error::{AppError, TaskError};
 use crate::server::AppState;
@@ -346,9 +345,13 @@ const AUTHENTICATE_TASK_URI: &str = crate::trust_tasks::auth_tasks::AUTHENTICATE
 ///
 /// The document is byte-identical to the one the VTA accepts (built by
 /// `vta_sdk::auth_di::sign_authenticate_doc`), so one client builder logs in to
-/// both services. The holder's `eddsa-jcs-2022` proof *is* the authentication:
-/// the proven `verificationMethod` DID is the signer, and the canonical handler
-/// binds it to the session's DID.
+/// both services. The holder's proof *is* the authentication.
+///
+/// **One rule for a signed document.** The body goes through the same spine as
+/// `POST /v1/trust-tasks`, so it is held to the same checks: freshness,
+/// recipient, the proof, and that the proof is made by the document's
+/// `issuer`. Only the answer differs, which here is the bare
+/// `{ session, tokens }`.
 ///
 /// **Discrimination.** A body is claimed only when it parses as a Trust Task,
 /// carries the authenticate Type URI, *and* has a `proof`. The proof
@@ -374,31 +377,8 @@ async fn authenticate_trust_task(
     }
 
     // From here the caller's intent is unambiguous; failures are real.
-    //
-    // The proof is verified over the body as received, never over a
-    // re-serialisation of `doc` (VTI-45). It parsed as a Trust Task, so it
-    // parses as JSON.
-    let received: serde_json::Value = serde_json::from_str(body)
-        .map_err(|e| AppError::Authentication(format!("invalid authenticate document: {e}")))?;
-    let signer_did =
-        vti_common::auth::verify_trust_task_proof_value(&received, &state.trust_task_vm_resolver())
-            .await
-            .map_err(|e| AppError::Authentication(e.to_string()))?;
-    // Each version under its own bounds (0.4 admits a 4,096-character
-    // `principal`, 0.3 one of 2,048).
     let payload = crate::trust_tasks::auth_tasks::AuthenticateRequest::read(&doc)
         .map_err(|_| AppError::Authentication("invalid authenticate payload".into()))?;
-    // A proxied login (`principal` unequal to the signer) is refused: this
-    // service verifies no delegation evidence (see `trust_tasks::auth_tasks`).
-    if let Some(principal) = payload.principal.as_ref()
-        && *principal != signer_did
-    {
-        return Err(AppError::Authentication(format!(
-            "{}: this service does not verify delegation evidence; authenticate with the \
-             principal's own key",
-            crate::trust_tasks::auth_tasks::AUTHENTICATE_V0_3_ERR_DELEGATION_NOT_RECOGNIZED
-        )));
-    }
     // The session key binding lives on the signed-document door
     // (`trust_tasks::auth_tasks`); this REST shape never bound one.
     if payload.session_key.is_some() {
@@ -407,31 +387,52 @@ async fn authenticate_trust_task(
             crate::trust_tasks::auth_tasks::AUTHENTICATE_ERR_SESSION_KEY_UNSUPPORTED
         )));
     }
+    // Nothing binds the document to this service except its `recipient` (SPEC
+    // §7.2 item 5, #1638). The spine skips that check while this VTC has no
+    // DID; a sign-in is refused then.
+    vti_common::auth::AudienceBinding::Recipient {
+        recipient: doc.recipient.clone(),
+        own_did: state.config.read().await.vtc_did.clone(),
+    }
+    .check()?;
 
-    let backend = crate::auth::VtcAuthBackend::from_state(state).await?;
-    let resp = vti_common::auth::handlers::handle_authenticate(
-        &backend,
-        vti_common::auth::AuthenticateInput {
-            session_id: payload.session_id,
-            challenge: payload.challenge,
-            // Proven by the DI proof, not claimed by a header.
-            signer_did,
-            // No DIDComm `created_time`; the single-use, TTL'd challenge bound
-            // to the session is the freshness/replay anchor (the canonical
-            // handler reads `None` as a no-op freshness check, same as the SIOP
-            // path above).
-            created_time: None,
-            session_pubkey_b58btc: None,
-            // Proof-signed over plain REST: nothing binds the document to this
-            // service except its `recipient` (SPEC §7.2 item 5, #1638).
-            audience: vti_common::auth::AudienceBinding::Recipient {
-                recipient: doc.recipient.clone(),
-                own_did: state.config.read().await.vtc_did.clone(),
-            },
-        },
-    )
-    .await?;
-    Ok(Some(resp))
+    let outcome = Box::pin(crate::trust_tasks::dispatch_trust_task_core(
+        state,
+        &crate::trust_tasks::JoinAuthCtx::rest(),
+        body.as_bytes(),
+    ))
+    .await;
+    sign_in_answer(&outcome).map(Some)
+}
+
+/// The `{ session, tokens }` the spine's answer to an authenticate document
+/// carries, or its refusal as this route's error.
+fn sign_in_answer(
+    outcome: &crate::trust_tasks::TrustTaskOutcome,
+) -> Result<AuthenticateResponse, AppError> {
+    if outcome.body.is_empty() {
+        // A redelivery: the answer carried tokens, so it was not kept.
+        return Err(AppError::Authentication(
+            "this authenticate document was already used; sign a new one".into(),
+        ));
+    }
+    let mut answer: JsonValue = serde_json::from_slice(&outcome.body)
+        .map_err(|e| AppError::Internal(format!("the sign-in answer is not JSON: {e}")))?;
+    let payload = answer["payload"].take();
+    if outcome.status == StatusCode::OK {
+        return serde_json::from_value(payload)
+            .map_err(|e| AppError::Internal(format!("the sign-in answer does not parse: {e}")));
+    }
+    let text = |k: &str| payload[k].as_str().unwrap_or_default();
+    let message = format!("{}: {}", text("code"), text("message"));
+    Err(if outcome.status.is_server_error() {
+        AppError::ServiceError {
+            status: outcome.status,
+            message,
+        }
+    } else {
+        AppError::Authentication(message)
+    })
 }
 
 // ---------- vtc/auth/admin-session/0.2 ----------
@@ -1016,8 +1017,7 @@ pub(crate) async fn mint_admin_cookie_session(
         session_pubkey_b58btc,
         not_after,
     };
-    store_session(&state.sessions_ks, &session).await?;
-    store_refresh_index(&state.sessions_ks, &minted.refresh_token, &session_id).await?;
+    start_session(&state.sessions_ks, &session, &minted.refresh_token).await?;
 
     let max_age = minted.access_expires_at.saturating_sub(now_epoch()).max(1);
     let session_cookie = build_session_cookie(&minted.access_token, max_age);

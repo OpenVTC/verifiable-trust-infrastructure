@@ -2,6 +2,33 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.15.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-key-roles-v0.14.0...vta-key-roles-v0.15.0) — 2026-12-29
+
+
+### Added
+
+- **vta-service**: Hold a replaced messaging key for the delivery wait too ([#3573](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3573))
+
+* feat(vta-service): hold a replaced messaging key for the delivery wait too
+
+  A key removed from an identity's document was held for decryption for the document's cache horizon only. A sender may seal to it until the last cache expires, and the mediator may then keep the message until its own expiry, so a message sent in time could arrive after the key was gone.
+
+  The hold is now the cache horizon plus the time a mediator may keep a message: seven days while the mediator's expiry is unknown, nothing where the document names no mediator. A hold recorded before this change keeps its value.
+
+
+
+### Fixed
+
+- **vta-service**: Guard raising the posture of a DID whose keys a service holds ([#3574](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3574))
+
+`vta/dids/posture/set` refused to lower the posture of a DID whose keys are held outside the VTA, but raised one freely. A raise publishes keys the holder has never had: an ML-DSA-65 key under `authentication`, and ML-KEM keys that senders then encrypt to. The holder can't decrypt those messages, and a recipient that requires the ML-DSA proof refuses what it signs. A new key has to be delivered and acknowledged before it is published (VTI-KEY-228).
+
+  The held-key guard now covers a raise as it covers a lowering, at the preview and at the apply: refused with `vta/dids:heldElsewhere`, naming the new keys and the safe sequence, unless the holder break is acknowledged, which is audited. For the mediator the VTA connects through it is `vta/dids:wouldStrandTransport`, with no online override. The VTA's own identity, and a posture that mints no key a holder uses, are unaffected.
+
+  The comments on the operational ML-DSA-65 key said it signs TSP only, and that Trust Task requests keep one Ed25519 proof. CONVENTIONS §21.2 and §21.5 and VTI-KEY-223 say otherwise. They now quote the rule and say what is not done yet.
+
+
+
 ## [0.14.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-key-roles-v0.13.0...vta-key-roles-v0.14.0) — 2026-12-27
 
 ### Changed

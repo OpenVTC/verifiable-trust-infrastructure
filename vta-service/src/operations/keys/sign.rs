@@ -283,7 +283,7 @@ pub(super) async fn sign_payload_bytes(
 
     let signature_bytes = match record.origin {
         // The one place internal key material is used. It never leaves this
-        // call: `vta_keys::internal::sign` loads, signs, and zeroizes without
+        // call: `stored_secret::sign_internal` loads, signs, and zeroizes without
         // returning the secret to any caller.
         KeyOrigin::Internal => {
             let expected = signs_as(algorithm, &record.key_type);
@@ -293,7 +293,7 @@ pub(super) async fn sign_payload_bytes(
                     algorithm, record.key_type
                 )));
             }
-            vta_keys::internal::sign(internal_ks, key_id, payload).await?
+            vta_keys::stored_secret::sign_internal(internal_ks, &record, payload).await?
         }
         KeyOrigin::Imported => {
             if !signs_as(algorithm, &record.key_type) {
@@ -1165,6 +1165,7 @@ pub async fn sign_document(
     vocabulary: KeysVocabulary,
     suites: vta_signing::di::DocumentSuites,
     signer_did_max_chars: usize,
+    standing: &crate::operations::standing_documents::StandingGate<'_>,
     channel: &str,
 ) -> Result<SignedDocument, ProtocolSignRefusal> {
     use crate::operations::sign_formats::{
@@ -1194,6 +1195,17 @@ pub async fn sign_document(
     refuse_expired(document).map_err(FormatRefusal::InvalidArgument)?;
     // Items 3 – 4: the document alone.
     let signer = document_signer(document)?;
+    // A document that acts at this VTA as its signer is signed as another DID
+    // only for a caller with authority over that DID's entry.
+    crate::operations::standing_documents::require_authority_over_signer(
+        standing,
+        auth,
+        &signer,
+        document,
+        "keys/sign-document",
+        channel,
+    )
+    .await?;
     // Items 5 – 7: the key — in scope and active (item 5); a signer DID the
     // version's response can name (item 6, failedPrecondition, before any
     // signing: 4,096 characters at 0.5, 2,048 before); and
@@ -1308,6 +1320,7 @@ pub async fn sign_document(
     let Some(method) = keyed.iter().find(|m| m.purposes.contains(&purpose)) else {
         return Err(FormatRefusal::PurposeNotAuthorized(purpose).into());
     };
+    crate::operations::standing_documents::require_own_method(&signer, &method.id)?;
 
     // Item 10: the key's signature dates the proof, so the producer cannot
     // back- or forward-date it beyond the window.
@@ -1394,6 +1407,11 @@ pub async fn sign_document(
 /// confinement holds even for a super-admin: this oracle never signs as a key
 /// a record exists for. Every signature is audited with the path and a digest
 /// of what was signed (VTI-VTA-006).
+///
+/// The payload is bytes this VTA cannot inspect, so the signature is over
+/// `opaque_signing_input(payload)`, as `keys/sign` makes one: it answers no
+/// protocol's question. A Trust Task or a credential is signed with
+/// [`derive_and_sign_document`], which reads what it signs.
 #[allow(clippy::too_many_arguments)]
 pub async fn derive_and_sign(
     keys_ks: &KeyspaceHandle,
@@ -1409,7 +1427,7 @@ pub async fn derive_and_sign(
 ) -> Result<DeriveAndSignResultBody, AppError> {
     // The same `Sign` gate as the stored-key oracle: this signs caller-supplied
     // bytes too, and a super-admin narrowed without `sign` asked not to.
-    ensure_may_sign(acl_ks, auth, "keys/derive-and-sign").await?;
+    ensure_may_derive_and_sign(acl_ks, auth, "keys/derive-and-sign").await?;
     let signing_bytes = crate::operations::key_custody::derive_delegated_identity(
         keys_ks,
         engine,
@@ -1437,7 +1455,8 @@ pub async fn derive_and_sign(
         vta_signing::Signer::public_key(&signing_key).as_bytes(),
     );
 
-    let signature_bytes = signing_key.sign_message(payload);
+    let signature_bytes = signing_key
+        .sign_message(&vta_sdk::protocols::key_management::sign::opaque_signing_input(payload));
     let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&signature_bytes);
 
     info!(
@@ -1484,11 +1503,12 @@ pub async fn derive_and_sign_document(
     derivation_path: &str,
     mut document: serde_json::Value,
     proof_purpose: Option<&str>,
+    standing: &crate::operations::standing_documents::StandingGate<'_>,
     channel: &str,
 ) -> Result<DeriveAndSignDocumentResultBody, AppError> {
     // `Sign`, as for `derive_and_sign`: the document is the caller's, and any
     // JSON object is accepted, so this is a general signing request.
-    ensure_may_sign(acl_ks, auth, "keys/derive-and-sign-document").await?;
+    ensure_may_derive_and_sign(acl_ks, auth, "keys/derive-and-sign-document").await?;
     // Never a document the signing classification keeps to
     // `vault/sign-trust-task` or does not classify (see [`sign_document`]),
     // whatever key signs it.
@@ -1541,6 +1561,17 @@ pub async fn derive_and_sign_document(
     let mut secret = Secret::from_multibase(&priv_mb, None)
         .map_err(|e| AppError::Internal(format!("construct derived Secret: {e}")))?;
     secret.id = format!("{signer_did}#{pub_mb}");
+    // The same rule as [`sign_document`]'s, for the derived identity.
+    crate::operations::standing_documents::require_authority_over_signer(
+        standing,
+        auth,
+        &signer_did,
+        &document,
+        "keys/derive-and-sign-document",
+        channel,
+    )
+    .await?;
+    crate::operations::standing_documents::require_own_method(&signer_did, &secret.id)?;
 
     // JCS is presence-sensitive — sign the proof-less shape (verifiers strip
     // `proof` too).
@@ -1719,6 +1750,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
+            h.stores(),
             &h.engine,
             &h.audit,
             &tenant,
@@ -1878,7 +1910,13 @@ mod tests {
             .decode(&result.signature)
             .unwrap();
         let sig = Signature::from_bytes(sig_bytes.as_slice().try_into().unwrap());
-        vk.verify(payload, &sig).expect("signature must verify");
+        vk.verify(
+            &vta_sdk::protocols::key_management::sign::opaque_signing_input(payload),
+            &sig,
+        )
+        .expect("signature must verify over the framed payload");
+        // And answers for nothing else.
+        assert!(vk.verify(payload, &sig).is_err());
 
         // Ephemeral: no key record was persisted.
         let listed = list_keys(
@@ -1930,6 +1968,7 @@ mod tests {
         let auth = h.super_admin_auth();
         let doc = serde_json::json!({
             "type": "https://trusttasks.org/spec/auth/authenticate/0.3",
+            "recipient": "did:web:member.example",
             "payload": { "challenge": "abc", "sessionId": "s1" },
         });
 
@@ -1943,6 +1982,7 @@ mod tests {
             "m/26'/9'/0'",
             doc.clone(),
             None,
+            &h.standing(),
             "test",
         )
         .await
@@ -1981,6 +2021,7 @@ mod tests {
             "m/26'/9'/0'",
             doc,
             None,
+            &h.standing(),
             "test",
         )
         .await
@@ -2003,6 +2044,7 @@ mod tests {
                 "m/26'/9'/0'",
                 serde_json::json!({"x": 1}),
                 None,
+                &h.standing(),
                 "test",
             )
             .await
@@ -2891,9 +2933,11 @@ mod tests {
             "m/26'/9'/0'",
             serde_json::json!({
                 "type": "https://trusttasks.org/spec/auth/authenticate/0.3",
+                "recipient": "did:web:member.example",
                 "payload": { "challenge": "abc", "sessionId": "s1" },
             }),
             None,
+            &h.standing(),
             "test",
         )
         .await
@@ -3027,6 +3071,7 @@ mod tests {
             "m/26'/9'/0'",
             serde_json::json!({ "a": 1 }),
             None,
+            &h.standing(),
             "test",
         )
         .await
@@ -3035,6 +3080,61 @@ mod tests {
             matches!(&err, AppError::Forbidden(m) if m.contains("sign capability")),
             "{err:?}"
         );
+    }
+
+    /// A path has no key id to compare with the filter, so the filter refuses it.
+    #[tokio::test]
+    async fn derive_and_sign_is_refused_to_an_entry_with_a_key_filter() {
+        let h = TestHarness::new().await;
+        let auth = h.super_admin_auth();
+        let mut entry =
+            vti_common::acl::AclEntry::new(&auth.did, auth.role.clone(), "did:key:zRoot");
+        // Whatever it lists, the path and nothing at all included.
+        for keys in [vec![], vec!["m/26'/9'/0'".to_string()]] {
+            entry.allowed_keys = Some(keys.into_iter().collect());
+            vti_common::acl::store_acl_entry(&h.acl_ks, &entry)
+                .await
+                .unwrap();
+
+            let err = derive_and_sign(
+                &h.keys_ks,
+                &h.acl_ks,
+                &h.engine,
+                &auth,
+                &h.audit,
+                &KeyType::Ed25519,
+                "m/26'/9'/0'",
+                b"hello",
+                &SignAlgorithm::EdDSA,
+                "test",
+            )
+            .await
+            .expect_err("a key filter");
+            assert!(
+                matches!(&err, AppError::Forbidden(m) if m.contains("limited to named keys")),
+                "{err:?}"
+            );
+
+            let err = derive_and_sign_document(
+                &h.keys_ks,
+                &h.acl_ks,
+                &h.engine,
+                &auth,
+                &h.audit,
+                &KeyType::Ed25519,
+                "m/26'/9'/0'",
+                serde_json::json!({ "a": 1 }),
+                None,
+                &h.standing(),
+                "test",
+            )
+            .await
+            .expect_err("a key filter");
+            assert!(
+                matches!(&err, AppError::Forbidden(m) if m.contains("limited to named keys")),
+                "{err:?}"
+            );
+        }
     }
 
     /// The signature verifies over the SSHSIG signed data — and over nothing

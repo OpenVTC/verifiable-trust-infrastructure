@@ -317,7 +317,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::credentials::issue::v0_2::error_codes::PROFILE_VIOLATION,
         s::vta::credentials::issue::v0_2::error_codes::SCOPE_EMPTY,
         s::vta::credentials::issue::v0_2::error_codes::STEP_UP_REQUIRED,
-        s::vta::credentials::issue::v0_2::error_codes::VALIDITY_TOO_LONG,
         s::vta::credentials::list::v0_1::error_codes::CURSOR_INVALID,
         s::vta::credentials::revoke::v0_1::error_codes::ALREADY_REVOKED,
         s::vta::credentials::revoke::v0_1::error_codes::NOT_FOUND,

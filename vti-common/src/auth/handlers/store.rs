@@ -74,8 +74,25 @@ impl SessionStore for KeyspaceSessionStore {
         session::take_session_id_by_refresh(&self.inner, refresh_token).await
     }
 
-    /// Recorded by [`session::store_refresh_index`], which is why the
-    /// index write above needs no companion call.
+    /// Overrides the trait's two writes with one store batch.
+    async fn start_session(&self, s: &Session, refresh_token: &str) -> Result<(), Self::Error> {
+        session::start_session(&self.inner, s, refresh_token).await
+    }
+
+    /// Overrides the trait's check-then-write default with one conditional
+    /// store batch.
+    async fn rotate_session(
+        &self,
+        read: &Session,
+        read_current: Option<&str>,
+        rotated: &Session,
+        new_refresh_token: &str,
+    ) -> Result<bool, Self::Error> {
+        session::rotate_session(&self.inner, read, read_current, rotated, new_refresh_token).await
+    }
+
+    /// Recorded by whatever issues a token, which is why no write above needs
+    /// a companion call.
     async fn current_refresh_hash(&self, session_id: &str) -> Result<Option<String>, Self::Error> {
         session::current_refresh_hash(&self.inner, session_id).await
     }

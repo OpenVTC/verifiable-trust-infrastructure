@@ -46,7 +46,7 @@ tokio::task_local! {
 }
 
 /// The DID a received document's proof verifies as — the raw result of
-/// `verify_trust_task_proof_value` over that document as received, with the
+/// `verify_trust_task_proof_signer_only` over that document as received, with the
 /// node's own resolver. Constructible only by running that verification
 /// ([`verify_received`]), so holding one is having verified.
 #[derive(Clone, Debug)]
@@ -64,7 +64,10 @@ pub(crate) async fn verify_received(
     received: &Value,
     resolver: &TrustTaskVmResolver,
 ) -> Result<VerifiedSigner, DiProofError> {
-    vti_common::auth::verify_trust_task_proof_value(received, resolver)
+    // Signer only: the sender binding compares it with the document's `issuer`
+    // and the transport's sender, and the spine does so again, each with its
+    // own refusal (`trust_tasks::bind_received_to_sender`).
+    vti_common::auth::verify_trust_task_proof_signer_only(received, resolver)
         .await
         .map(VerifiedSigner)
 }
@@ -184,8 +187,11 @@ pub(crate) async fn verify_trust_task_proof(
     match received_form_of(doc) {
         Some(received) => match &received.proof {
             Some(signer) => Ok(signer.0.clone()),
+            // Signer only, as the stored result above is: the spine compares it
+            // with the document's `issuer` and answers `proofInvalid`.
             None => {
-                vti_common::auth::verify_trust_task_proof_value(&received.value, resolver).await
+                vti_common::auth::verify_trust_task_proof_signer_only(&received.value, resolver)
+                    .await
             }
         },
         None => vti_common::auth::verify_trust_task_proof_with(doc, resolver).await,
@@ -209,7 +215,7 @@ pub(crate) async fn pq_protected(resolver: &TrustTaskVmResolver) -> bool {
     }
     match &received.proof {
         Some(_) => true,
-        None => vti_common::auth::verify_trust_task_proof_value(&received.value, resolver)
+        None => vti_common::auth::verify_trust_task_issuer(&received.value, resolver)
             .await
             .is_ok(),
     }

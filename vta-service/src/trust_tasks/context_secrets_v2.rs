@@ -82,6 +82,10 @@ pub(super) async fn handle_secrets(
     if let Err(why) = super::external::require_post_quantum_signer(state, &doc, &auth.did).await {
         return reject_with(&doc, RejectReason::PermissionDenied { reason: why });
     }
+    // That resolved the caller's DID, and its entry may have changed since.
+    if let Err(e) = crate::auth::standing::recheck(state, auth).await {
+        return super::helpers::app_error_to_reject(&doc, e);
+    }
     let key = match vta_sdk::sealed_transfer::MlKem1024PublicKey::from_multibase(
         req.sealing_key.as_str(),
     ) {

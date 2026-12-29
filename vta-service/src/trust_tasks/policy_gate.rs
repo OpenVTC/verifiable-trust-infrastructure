@@ -635,12 +635,8 @@ pub(crate) fn never_waits_on_a_quorum(type_uri: &str) -> bool {
 pub(crate) async fn effective_approver_sets(
     state: &AppState,
 ) -> Result<std::collections::HashMap<String, Vec<String>>, AppError> {
-    let mut sets = state.config.read().await.policy.approver_sets.clone();
-    let model = crate::policy::approvals::load(&state.policy_ks).await?;
-    for (name, members) in &model.approver_sets {
-        sets.insert(name.clone(), members.clone());
-    }
-    Ok(sets)
+    let configured = state.config.read().await.policy.approver_sets.clone();
+    crate::operations::approvers::effective_sets(configured, &state.policy_ks).await
 }
 
 pub(crate) async fn approver_set_members(

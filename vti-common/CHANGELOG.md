@@ -2,6 +2,65 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.98.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.97.0...vti-common-v0.98.0) — 2026-12-29
+
+
+### Added
+
+- **vta-service**: Keep a record of who holds and who owns each DID's keys ([#3575](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3575))
+
+* feat(vta-service): keep a record of who holds and who owns each DID's keys
+
+  A key change can only wait for a service if the VTA knows which service holds the keys. The VTA recorded that a DID's keys had left it, not to whom.
+
+  - Record the credential each release went to, beside the ACL's own rows, which now also keep when keys were first released and what the holder last proved.
+  - Record which party changes a DID's keys. While that is another VTA or a service, every change here is refused with vta/dids:notOwner.
+  - Add 'vta holders list', 'clear' and 'set-owner', offline and audited, to look at the record and correct it.
+
+  A build from before this one ignores a recorded owner. did:webs identities are not covered yet.
+
+
+
+### Fixed
+
+- **vta**: An access entry moves to a new key at most twice in ten minutes
+
+- `acl/swap-key`, claiming a bootstrap entry and an administrator that
+    provisioning mints in place of another count as moves. A further one is
+    refused until the older of the last two is ten minutes old, and the refusal
+    says when that is.
+  - A request that names a DID whose entry has moved is refused. A caller who may
+    read the entry is told the DID it has now, also by `vta acl` on the host.
+  - A DID that an entry left holds no other entry while that entry exists. The
+    entry itself may move back.
+  - An administrator that provisioning mints in place of another carries over the
+    capabilities of the one it replaces only when it is the first to replace it.
+  - Disabling or wiping a device finds its entry again when it moved meanwhile.
+
+  The moves are stored in rows of their own beside the entries, `moved-at:` and
+  `moved-to:`. An entry without them has never moved.
+
+- **vtc-service**: Config.toml holds only what belongs in the file
+
+- A value from an environment variable is not written to the file, and the file
+    keeps its own.
+  - The VTC warns at start when a variable and the file both hold a secret, and
+    when others can read a file that holds one. It does not change the file's mode.
+  - `vtc keys refresh` requires a bundle it can store.
+
+- **auth**: A session answers only to its own token and subject
+
+- An access token is accepted only for the subject of its session, and only
+    while it is the token that session issued.
+  - A login, and a refresh, store the session together with its token.
+  - The assurance level is read from the session. A step-up counts only while its
+    window is open.
+  - A signed sign-in document must name its signer as the issuer.
+  - A signed Trust Task is verified as its issuer's by default. The check that
+    returns only the signer has a name that says so; the old name is deprecated.
+
+
+
 ## [0.97.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.96.0...vti-common-v0.97.0) — 2026-12-27
 
 ### Changed

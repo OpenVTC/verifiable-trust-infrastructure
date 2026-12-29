@@ -275,8 +275,44 @@ describe("one election", () => {
     });
     renderWith(<ElectionPage hostDid={HOST} member={ME} electionId="agm-2027" />);
     expect(await screen.findByText(/membership credential issued by/)).toBeTruthy();
-    expect(screen.getByText("Engineering", { exact: false })).toBeTruthy();
+    expect(screen.getByText("did:webvh:QmGroup:community.example:groups:g7")).toBeTruthy();
+    expect(screen.getByText(/this community says is called .Engineering. and is one of its groups/)).toBeTruthy();
     expect(screen.getByText(/shows this community that you are a member of/)).toBeTruthy();
+  });
+
+  it("shows what no manifest was compared with as the community's word, and no hidden characters (VTI-VOT-090)", async () => {
+    const view = shown({ title: "AGM\u202e\u200b 2027" });
+    const wallet = withWallet({ show: vi.fn(async () => view) });
+    renderWith(<ElectionPage hostDid={HOST} member={ME} electionId="agm-2027" />);
+    expect(await screen.findByRole("heading", { name: "AGM 2027" })).toBeTruthy();
+    expect(screen.getByText(/This community says it is/).textContent).toMatch(/run by Independent Ballots Ltd.*and that its board is public/);
+    expect(screen.getByText(/This community says that a later vote replaces/)).toBeTruthy();
+    // An option without wording is named by its key as a key.
+    expect(screen.getByText(/no wording given; key bo/)).toBeTruthy();
+    // The page tells the wallet which election, and never a choice: the ballot is the wallet's.
+    fireEvent.click(screen.getByRole("button", { name: "Vote, or see my vote, in my wallet" }));
+    await waitFor(() => expect(wallet.vote).toHaveBeenCalledWith({ hostDid: HOST, electionId: "agm-2027", member: ME }));
+  });
+
+  it("names this community by its own DID, never because the community says so (VTI-VOT-090)", async () => {
+    const roll = { memberOf: "did:web:party.example", memberOfKind: "thisCommunity" };
+    withWallet({ show: vi.fn(async () => shown({ disclosure: { ...shown().disclosure, rollCredential: roll } })) });
+    renderWith(<ElectionPage hostDid={HOST} member={ME} electionId="agm-2027" />);
+    const note = (await screen.findByText(/membership credential issued by/)).textContent;
+    expect(note).toMatch(/issued by did:web:party.example take\s+a ticket.*a member of that party/);
+  });
+
+  it("describes no other election than the one opened, and no digest in place of a text", async () => {
+    for (const view of [
+      shown({ electionId: "agm-2026" }),
+      { ...shown(), questions: [{ key: "chair", type: "choice", textDigest: "z", options: [], optional: false }] },
+    ]) {
+      withWallet({ show: vi.fn(async () => view) });
+      const { unmount } = renderWith(<ElectionPage hostDid={HOST} member={ME} electionId="agm-2027" />);
+      expect(await screen.findByText(/can.t be relied on/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Take my ticket" })).toBeNull();
+      unmount();
+    }
   });
 
   it("says nothing of a credential when the wallet passes none on", async () => {

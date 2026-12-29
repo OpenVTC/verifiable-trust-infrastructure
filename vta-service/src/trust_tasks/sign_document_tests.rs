@@ -457,9 +457,13 @@ async fn hold_log(state: &AppState, did: &str, public_key: &str, later: &[serde_
     for (n, p) in later.iter().enumerate() {
         lines.push(entry(n + 2, p.clone()));
     }
-    vta_webvh::webvh_store::store_did_log(&state.webvh_ks, did, &lines.join("\n"))
-        .await
-        .expect("hold the log");
+    crate::operations::did_webvh::log_check::store_as_verified(
+        &state.webvh_ks,
+        did,
+        &lines.join("\n"),
+    )
+    .await
+    .expect("hold the log");
 }
 
 #[cfg(feature = "webvh")]
@@ -585,7 +589,7 @@ async fn a_key_a_log_only_lists_as_a_method_still_signs() {
             "controller": HELD_DID, "publicKeyMultibase": key }] },
     })
     .to_string();
-    vta_webvh::webvh_store::store_did_log(&f.state.webvh_ks, HELD_DID, &log)
+    crate::operations::did_webvh::log_check::store_as_verified(&f.state.webvh_ks, HELD_DID, &log)
         .await
         .unwrap();
     let out = f.sign_document(f.credential()).await;
@@ -785,7 +789,7 @@ async fn an_ml_dsa_87_key_signs_mldsa87_jcs_2024_at_0_3_only() {
         },
     })
     .to_string();
-    vta_webvh::webvh_store::store_did_log(&f.state.webvh_ks, PQ_DID, &log)
+    crate::operations::did_webvh::log_check::store_as_verified(&f.state.webvh_ks, PQ_DID, &log)
         .await
         .unwrap();
     let mut credential = f.credential();
@@ -955,7 +959,7 @@ async fn webvh_identity(f: &Fixture, did: &str, keys: &[(&str, &str)]) {
         },
     })
     .to_string();
-    vta_webvh::webvh_store::store_did_log(&f.state.webvh_ks, did, &log)
+    crate::operations::did_webvh::log_check::store_as_verified(&f.state.webvh_ks, did, &log)
         .await
         .unwrap();
 }

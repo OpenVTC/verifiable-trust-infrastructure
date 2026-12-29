@@ -35,6 +35,8 @@ const REACH: &[(&str, &[&str])] = &[
         "acl_ks",
         &[
             "vta-service/src/auth/backend.rs",
+            // The caller as it stands when its request acts (VTI-ACL-001).
+            "vta-service/src/auth/standing.rs",
             "vta-service/src/bootstrap_cli.rs",
             "vta-service/src/messaging/auth.rs",
             // A notice is sent only while its holder still owes the answer (VTI-KEY-228).
@@ -44,6 +46,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/calendar.rs",
             "vta-service/src/operations/calendar_connectors/mod.rs",
             "vta-service/src/operations/collection.rs",
+            // A credential lasts no longer than the caller's own entry.
+            "vta-service/src/operations/credentials.rs",
             "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webs/mod.rs",
             "vta-service/src/operations/did_webvh/holder_guard.rs",
@@ -60,10 +64,11 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/room_issuance.rs",
             "vta-service/src/operations/room_member.rs",
             "vta-service/src/operations/room_oracle.rs",
+            "vta-service/src/operations/standing_documents.rs",
+            "vta-service/src/operations/subject_authority.rs",
             "vta-service/src/operations/witness.rs",
             "vta-service/src/routes/bootstrap.rs",
             "vta-service/src/trust_tasks/acl.rs",
-            "vta-service/src/trust_tasks/attestation.rs",
             "vta-service/src/trust_tasks/auth.rs",
             "vta-service/src/trust_tasks/collection.rs",
             "vta-service/src/trust_tasks/contexts.rs",
@@ -115,6 +120,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/did_webvh/holder_guard.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/mod.rs",
+            "vta-service/src/operations/subject_exposure.rs",
             "vta-service/src/trust_tasks/audit.rs",
         ],
     ),
@@ -200,7 +206,10 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_issuance.rs",
+            "vta-service/src/operations/standing_documents.rs",
             "vta-service/src/operations/witness.rs",
+            "vta-service/src/routes/did_webvh.rs",
+            "vta-service/src/routes/self_hosted_did.rs",
             "vta-service/src/server.rs",
             "vta-service/src/trust_tasks/acl.rs",
             "vta-service/src/trust_tasks/calendar.rs",
@@ -215,6 +224,7 @@ const REACH: &[(&str, &[&str])] = &[
             // Lists the node's contexts to decide an operation that reaches
             // every context in each of them (VTI-APV-001, VTI-APV-006).
             "vta-service/src/trust_tasks/policy_gate.rs",
+            "vta-service/src/trust_tasks/services.rs",
             "vta-service/src/trust_tasks/vault.rs",
             "vta-service/src/trust_tasks/webs.rs",
         ],
@@ -357,9 +367,14 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_issuance.rs",
+            "vta-service/src/operations/subject_exposure.rs",
+            // Whose key a revocation ends, for its audit row.
+            "vta-service/src/operations/subject_authority.rs",
             "vta-service/src/operations/witness.rs",
             "vta-service/src/routes/attestation.rs",
             "vta-service/src/routes/bootstrap.rs",
+            "vta-service/src/routes/did_webvh.rs",
+            "vta-service/src/routes/self_hosted_did.rs",
             "vta-service/src/server.rs",
             "vta-service/src/trust_tasks/acl.rs",
             "vta-service/src/trust_tasks/contexts.rs",
@@ -376,6 +391,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/trust_tasks/room_owner_retire.rs",
             "vta-service/src/trust_tasks/room_owner_revoke.rs",
             "vta-service/src/trust_tasks/seeds.rs",
+            "vta-service/src/trust_tasks/services.rs",
             "vta-service/src/trust_tasks/vault.rs",
             "vta-service/src/trust_tasks/webvh.rs",
         ],
@@ -441,6 +457,8 @@ const REACH: &[(&str, &[&str])] = &[
     (
         "room_groups_ks",
         &[
+            // Whether a room is sealed: no cleartext write to one is signed.
+            "vta-service/src/operations/room_act.rs",
             "vta-service/src/operations/room_member.rs",
             "vta-service/src/trust_tasks/room_act.rs",
             "vta-service/src/trust_tasks/room_catch_up.rs",
@@ -495,6 +513,8 @@ const REACH: &[(&str, &[&str])] = &[
         "sessions_ks",
         &[
             "vta-service/src/auth/backend.rs",
+            // The caller as it stands when its request acts (VTI-ACL-001).
+            "vta-service/src/auth/standing.rs",
             "vta-service/src/messaging/auth.rs",
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
@@ -572,6 +592,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
+            "vta-service/src/operations/subject_authority.rs",
             "vta-service/src/self_keys.rs",
             "vta-service/src/server.rs",
             "vta-service/src/trust_tasks/contexts.rs",
@@ -604,6 +625,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_anchor.rs",
+            "vta-service/src/operations/subject_authority.rs",
+            "vta-service/src/operations/subject_exposure.rs",
             "vta-service/src/routes/did_webvh.rs",
             "vta-service/src/routes/passkey_vms.rs",
             "vta-service/src/routes/self_hosted_did.rs",

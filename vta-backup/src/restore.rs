@@ -36,6 +36,7 @@ use tracing::{info, warn};
 use vta_keys::KeyOrigin;
 use vta_sdk::protocols::backup_management::types::{BackupEnvironment, BackupPayload};
 use vta_support::restore_stage::{self, AnchorBinding, OpenedStage, StageMeta, StageState};
+use vta_support::ties;
 use vti_common::error::AppError;
 
 use crate::BackupTarget;
@@ -233,6 +234,8 @@ impl ReadyRestore {
 
         wipe(target).await?;
         write_state(target, payload, &seed).await?;
+        // What this VTA knew of DIDs and keys is added to, never replaced.
+        ties::merge(&target.tied()?, &meta.ties).await?;
         let internal_keys_lost = reconcile_internal_keys(target).await?;
         // A copy of another identity must not republish over the source's
         // slots, so its registrations are detached. A move retired the source,

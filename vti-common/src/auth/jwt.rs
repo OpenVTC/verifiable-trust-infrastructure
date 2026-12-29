@@ -62,12 +62,12 @@ pub struct Claims {
     pub acr: String,
     /// JWT ID (RFC 7519 §4.1.7) — a per-issue nonce that pins this access
     /// token to the session's current `token_id`. The extractor rejects a
-    /// token whose `jti` does not match `Session.token_id` (when that field is
-    /// set), so minting a fresh token immediately supersedes the prior one for
-    /// the same session. Load-bearing once a session_id stops rotating on
+    /// token whose `jti` does not match `Session.token_id`, so
+    /// minting a fresh token immediately supersedes the prior one for the
+    /// same session. Load-bearing once a session_id stops rotating on
     /// refresh; harmless before then (each session already has exactly one live
     /// token). `#[serde(default)]` so pre-`jti` tokens deserialise with an empty
-    /// string and are treated as "no pin" by sessions that predate the field.
+    /// string, which matches no session.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub jti: String,
 }
@@ -284,7 +284,11 @@ impl JwtKeys {
         }
     }
 
-    /// Create claims for a new access token.
+    /// Create claims for a new access token that lasts `expiry_secs` from now.
+    ///
+    /// Where the end was already worked out, for a session row or a response,
+    /// use [`Self::new_claims_until`]: this reads the clock again, and the
+    /// token can end a second after it.
     pub fn new_claims(
         &self,
         sub: String,
@@ -294,6 +298,36 @@ impl JwtKeys {
         expiry_secs: u64,
         tee_attested: bool,
     ) -> Claims {
+        self.claims(sub, session_id, role, contexts, tee_attested, |now| {
+            now + expiry_secs
+        })
+    }
+
+    /// Create claims for a new access token that expires at `expires_at`
+    /// (epoch seconds), whatever the clock reads now.
+    pub fn new_claims_until(
+        &self,
+        sub: String,
+        session_id: String,
+        role: String,
+        contexts: Vec<String>,
+        expires_at: u64,
+        tee_attested: bool,
+    ) -> Claims {
+        self.claims(sub, session_id, role, contexts, tee_attested, |_| {
+            expires_at
+        })
+    }
+
+    fn claims(
+        &self,
+        sub: String,
+        session_id: String,
+        role: String,
+        contexts: Vec<String>,
+        tee_attested: bool,
+        exp: impl FnOnce(u64) -> u64,
+    ) -> Claims {
         // Fall back to 0 if the clock is before UNIX_EPOCH — happens on
         // recovery boots before NTP sync. Token would expire immediately
         // in that (very unusual) state, which is safer than panicking in
@@ -302,7 +336,7 @@ impl JwtKeys {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let exp = now_secs + expiry_secs;
+        let exp = exp(now_secs);
 
         Claims {
             aud: self.audience.clone(),
@@ -354,6 +388,24 @@ impl Claims {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The end the caller worked out is the token's, whatever the clock reads
+    /// by the time the token is made.
+    #[test]
+    fn claims_until_a_time_end_then() {
+        let keys = JwtKeys::from_ed25519_bytes(&[7u8; 32], "VTA").unwrap();
+        for end in [1, crate::auth::session::now_epoch() + 30] {
+            let claims = keys.new_claims_until(
+                "did:key:zS".into(),
+                "s".into(),
+                "reader".into(),
+                vec![],
+                end,
+                false,
+            );
+            assert_eq!(claims.exp, end);
+        }
+    }
     use base64::Engine;
 
     /// Pin jsonwebtoken's default `CryptoProvider` to `aws_lc_rs`

@@ -154,6 +154,7 @@ impl Env {
                 webvh_ks: &ts.webvh_ks,
                 webs_ks: &ts.webs_ks,
                 acl_ks: Some(&ts.acl_ks),
+                approvers: None,
                 audit: &ts.audit,
                 key_engine: &crate::keys::engine::KeyEngine::new(Arc::new(
                     PlaintextSeedStore::new(&ts.data_dir),

@@ -70,12 +70,12 @@ pub struct AuthClaims {
     /// cannot say when the session began describes a session only half way.
     /// The value was always in the token; it simply was not surfaced.
     pub issued_at: u64,
-    /// Authentication Methods References per [RFC 8176]. Mirrors
-    /// `Claims.amr` from the bearer JWT. Handlers gating sensitive
+    /// Authentication Methods References per [RFC 8176], from the session as
+    /// it stands now ([`Session::aal_at`]), never from the token. Handlers gating sensitive
     /// operations check this to decide whether a step-up is needed.
     pub amr: Vec<String>,
-    /// Authentication Context Class Reference per OIDC Core §2.
-    /// Typical values: `"aal1"` / `"aal2"` / `"aal3"`. Handlers gating
+    /// Authentication Context Class Reference per OIDC Core §2, from the
+    /// session like [`Self::amr`]: a lapsed step-up is not counted. Typical values: `"aal1"` / `"aal2"` / `"aal3"`. Handlers gating
     /// step-up read this directly.
     pub acr: String,
 }
@@ -293,16 +293,33 @@ async fn authenticate_token<S: AuthState>(
             return Err(AppError::Unauthorized("session not authenticated".into()));
         }
 
-        // jti pin: when the session records a `token_id`, only the token whose
-        // `jti` matches it authenticates. Minting a fresh token (login, refresh,
-        // step-up) rotates `token_id`, so every previously-issued access token
-        // for this session is superseded immediately — the mechanism that keeps
-        // a non-rotating session_id revocable. Skipped when `token_id` is unset
-        // (sessions written before this field, or intrinsic-sender sessions that
-        // carry no JWT), preserving their existing behaviour.
-        if let Some(ref pinned) = session.token_id
-            && claims.jti != *pinned
-        {
+        // A token speaks for its session's subject only. Every issuer writes
+        // both from the one DID, so an exact comparison is enough.
+        if session.did != claims.sub {
+            warn!(
+                session_id = %claims.session_id,
+                session_did = %session.did,
+                sub = %claims.sub,
+                security_alert = true,
+                "auth rejected: the token's subject is not its session's",
+            );
+            return Err(AppError::Unauthorized("session subject mismatch".into()));
+        }
+
+        // jti pin: only the token whose `jti` is the session's `token_id`
+        // authenticates. Minting a fresh token (login, refresh, step-up)
+        // rotates `token_id`, so every previously-issued access token for this
+        // session is superseded immediately — the mechanism that keeps a
+        // non-rotating session_id revocable.
+        //
+        // A session with no `token_id` issued no token, so none speaks for
+        // it: a DIDComm or TSP sender's, whose id is the DID itself, or a row
+        // stored before the field existed, which a refresh pins.
+        let Some(pinned) = &session.token_id else {
+            warn!(session_id = %claims.session_id, "auth rejected: the session issued no token");
+            return Err(AppError::Unauthorized("session issued no token".into()));
+        };
+        if claims.jti != *pinned {
             warn!(session_id = %claims.session_id, "auth rejected: token superseded (jti mismatch)");
             return Err(AppError::Unauthorized("token superseded".into()));
         }
@@ -324,6 +341,10 @@ async fn authenticate_token<S: AuthState>(
             Err(e) => return Err(e),
         };
 
+        // The level comes from the session too: a step-up raises it, and its
+        // lapse lowers it, without a new token.
+        let (amr, acr) = session.aal_at(now_epoch());
+
         Ok((
             AuthClaims {
                 did: claims.sub,
@@ -332,8 +353,8 @@ async fn authenticate_token<S: AuthState>(
                 session_id: claims.session_id,
                 access_expires_at: claims.exp,
                 issued_at: claims.iat,
-                amr: claims.amr,
-                acr: claims.acr,
+                amr,
+                acr,
             },
             session,
         ))
@@ -846,7 +867,8 @@ mod tests {
                 900,
                 false,
             )
-            .with_aal(vec!["passkey".to_string()], acr);
+            .with_aal(vec!["passkey".to_string()], acr)
+            .with_jti("test-jti");
         let token = state.keys.encode(&claims).expect("encode jwt");
 
         let session = Session {
@@ -862,7 +884,7 @@ mod tests {
             amr: vec!["passkey".to_string()],
             acr: acr.to_string(),
             acr_expires_at,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         };
@@ -940,7 +962,7 @@ mod tests {
         let auth = StepUpAuth::from_request_parts(&mut parts, &state)
             .await
             .expect("an elevated row must satisfy the gate whatever the token's acr");
-        assert_eq!(auth.0.acr, "aal1", "the token is untouched by step-up");
+        assert_eq!(auth.0.acr, "aal2", "the level is the session's");
     }
 
     #[tokio::test]
@@ -956,6 +978,44 @@ mod tests {
             matches!(err, AppError::StepUpRequired(_)),
             "expected StepUpRequired, got {err:?}"
         );
+    }
+
+    /// The caller's level and factors are the session's, whatever the token
+    /// says, and a step-up counts only while its window is open.
+    #[tokio::test]
+    async fn the_level_is_the_sessions_and_not_the_tokens() {
+        let now = now_epoch();
+        let did = ["did"].as_slice();
+        let both = ["did", "passkey"].as_slice();
+        for (token_acr, acr, amr, until, want_acr, want_amr) in [
+            ("aal2", "aal1", did, None, "aal1", did),
+            ("aal2", "aal2", both, Some(now - 1), "aal1", did),
+            ("aal1", "aal2", both, Some(now + 900), "aal2", both),
+            // Signed in at aal2, never stepped up.
+            ("aal2", "aal2", both, None, "aal2", both),
+        ] {
+            let (state, _dir) = test_state();
+            let mut parts = authed_parts(&state, token_acr, None).await;
+            crate::auth::session::update_session_with(&state.sessions, "did:key:zStepUp", |s| {
+                s.acr = acr.into();
+                s.amr = amr.iter().map(|m| m.to_string()).collect();
+                s.acr_expires_at = until;
+                true
+            })
+            .await
+            .unwrap();
+            let auth = AuthClaims::from_request_parts(&mut parts, &state)
+                .await
+                .unwrap();
+            assert_eq!(
+                auth.acr, want_acr,
+                "token {token_acr}, session {acr} {until:?}"
+            );
+            assert_eq!(
+                auth.amr, want_amr,
+                "token {token_acr}, session {acr} {until:?}"
+            );
+        }
     }
 
     /// VTI-ACL-001 / VTI-ACL-004: a token that still verifies does not carry
@@ -1219,14 +1279,17 @@ mod tests {
     /// A session for `did` whose `last_seen` is ten minutes old, and request
     /// headers carrying its token in the admin session cookie.
     async fn stale_cookie_session(state: &TestState, did: &str) -> axum::http::HeaderMap {
-        let claims = state.keys.new_claims(
-            did.to_string(),
-            did.to_string(),
-            "admin".to_string(),
-            Vec::new(),
-            900,
-            false,
-        );
+        let claims = state
+            .keys
+            .new_claims(
+                did.to_string(),
+                did.to_string(),
+                "admin".to_string(),
+                Vec::new(),
+                900,
+                false,
+            )
+            .with_jti("test-jti");
         let token = state.keys.encode(&claims).expect("encode jwt");
         let stale = now_epoch() - 600;
         let session = Session {
@@ -1242,7 +1305,7 @@ mod tests {
             amr: Vec::new(),
             acr: "aal1".to_string(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         };

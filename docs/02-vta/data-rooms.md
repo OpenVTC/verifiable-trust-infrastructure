@@ -151,6 +151,28 @@ On the sealed tiers, **record keys must be opaque**. A key reading
 `decision/acquire-northwind` defeats the encryption sitting beside it — use
 `SealedRoom::opaque_key()` and put structured naming inside the sealed body.
 
+**Your VTA keeps to a sealed tier without asking the host.** A tier never
+changes, and only a sealed room has a group, so your VTA knows a room is sealed
+once somebody holding the room's key registered it there at a sealed tier or
+founded its group. For one member it also knows once it minted a KeyPackage for
+them to join it, or held their group; that counts for them alone, since an
+invited member can ask for a KeyPackage to an open room too. It counts under
+every form of their DID: the `did:webvh`, on whatever host its log is now, and
+the `did:scid` of the same log. It still knows when
+the Welcome is late, the KeyPackage has expired, or the room is retired and its
+keys are gone. For such a room it signs no write in the clear and passes on
+nothing the host answers in the clear, whatever the host says the tier is. A
+cleartext write names the room by its DID exactly as written.
+
+A client that reads straight from the host has no such knowledge of its own.
+`pnm rooms get`, `list` and `file get` take what the host serves in the clear
+only after the VTA has read a record of the room too (`rooms/keys/read`) and
+answered `ext["org.openvtc.rooms"].notKnownSealed: true`. The VTA says so when
+the record has no sealed body and nothing it knows makes the room a sealed one.
+A VTA that refuses, cannot be reached, cannot reach the host, or does not say
+so because it predates the check has not confirmed it, and nothing is shown or
+fetched.
+
 ---
 
 ## 5. Create a room
@@ -586,7 +608,9 @@ pnm rooms owner group-create --room <room-did> --signing-key <key id from §5.1>
 ```
 
 The entitlement is the same as issuing the room's credentials: control of its
-signing key. `pnm` requires `--member`; over the Trust Task it may be omitted.
+signing key. The key named must be one the room's DID document lists under
+`assertionMethod` now, whichever context it is held in; any other key is refused
+(`noSigningKey`), and so is the one before a rotation. `pnm` requires `--member`; over the Trust Task it may be omitted.
 `member` is the DID your leaf identifies — your **persona**, the
 subject of your room credentials — and must be one you may act as. Absent, the
 VTA uses the persona its credentials from this room name (§5.3), and if it holds

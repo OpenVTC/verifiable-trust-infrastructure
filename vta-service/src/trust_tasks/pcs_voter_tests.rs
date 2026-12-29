@@ -225,7 +225,7 @@ async fn a_member_votes_through_the_vta_and_checks_the_receipt() {
     let cast_doc = voted["castDocument"].clone();
     assert_eq!(cast_doc["recipient"], box_did);
     assert_ne!(cast_doc["issuer"], json!(auth.did), "VTI-VOT-003");
-    let signer = vti_common::auth::verify_trust_task_proof_value(
+    let signer = vti_common::auth::verify_trust_task_issuer(
         &cast_doc,
         &vti_common::auth::TrustTaskVmResolver::did_key_only(),
     )
@@ -515,7 +515,7 @@ async fn the_ticket_request_is_signed_as_the_member_and_kept() {
     assert_eq!(ticket["payload"]["request"], first["request"]);
     assert_eq!(ticket["payload"]["manifestDigest"], first["manifestDigest"]);
     // Signed by the member, for authentication: what the community verifies it against.
-    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_issuer(
         ticket,
         &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
     )
@@ -1031,7 +1031,7 @@ async fn an_election_read_is_signed_as_the_member() {
     assert_eq!(d["issuer"], persona.did.as_str());
     assert_eq!(d["recipient"], COMMUNITY);
     assert_eq!(d["payload"], json!({ "electionId": "agm-2028" }));
-    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_issuer(
         d,
         &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
     )
@@ -1165,7 +1165,7 @@ async fn vti_vot_025_the_ticket_request_presents_the_membership_bound_to_it() {
     assert_eq!(vp["verifiableCredential"][0]["issuer"], GROUP);
     assert_eq!(vp["proof"]["proofPurpose"], "authentication");
     // The whole document, presentation included, is signed as the member.
-    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_issuer(
         ticket,
         &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
     )

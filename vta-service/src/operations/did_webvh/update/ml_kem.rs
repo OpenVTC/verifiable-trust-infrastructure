@@ -48,6 +48,7 @@ use super::errors::UpdateDidWebvhError;
 use super::xwing::{
     Custody, absolute, entry_id, is_xwing, key_agreement_ids, methods, remove_methods, xwing_ids,
 };
+use crate::keys::record_write::{Expected, move_key_record};
 use crate::keys::store_key;
 
 /// The fragment prefix of a method this VTA mints: `#mlkem1024-0`, or the next
@@ -360,25 +361,25 @@ pub(super) async fn retire_removed(
     };
     for vm_id in removed {
         let record: Option<KeyRecord> = keys_ks.get(store_key(vm_id)).await.map_err(persistence)?;
-        let Some(mut record) = record else {
+        let Some(record) = record else {
             continue;
         };
         if record.key_type != KeyType::MlKem1024 || record.context_id.as_deref() != Some(context_id)
         {
             continue;
         }
-        let retired_id = format!("{vm_id}@{version_id}");
-        record.key_id = retired_id.clone();
-        record.status = KeyStatus::Revoked;
-        record.updated_at = std::time::SystemTime::now();
-        keys_ks
-            .insert(store_key(&retired_id), &record)
-            .await
-            .map_err(persistence)?;
-        keys_ks
-            .remove(store_key(vm_id))
-            .await
-            .map_err(persistence)?;
+        move_key_record(
+            keys_ks,
+            vm_id,
+            &format!("{vm_id}@{version_id}"),
+            Expected::of(&record),
+            |r| {
+                r.status = KeyStatus::Revoked;
+                r.updated_at = std::time::SystemTime::now();
+            },
+        )
+        .await
+        .map_err(persistence)?;
     }
     Ok(())
 }

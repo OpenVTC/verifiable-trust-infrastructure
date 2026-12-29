@@ -14,6 +14,11 @@
 //!   4. Resolve the active VTA + (if needed) authenticate.
 //!   5. Run the post-auth dispatch.
 
+// The dispatch nests every subcommand's future, and the messaging console's
+// reaches a query depth of 130 on the oldest compiler we support (1.95): two
+// more than the default limit. Newer compilers stay below it.
+#![recursion_limit = "256"]
+
 mod auth;
 mod bootstrap;
 mod bootstrap_claim;

@@ -1620,7 +1620,7 @@ pub(crate) mod level_one_tests {
         resolver
             .add_did_document(&did, serde_json::from_value(document.clone()).unwrap())
             .await;
-        let signed_by = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+        let signed_by = vta_sdk::trust_task_proof::verify_trust_task_issuer(
             &reply,
             &vta_sdk::trust_task_proof::TrustTaskVmResolver::new(resolver),
         )

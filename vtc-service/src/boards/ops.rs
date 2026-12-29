@@ -170,6 +170,7 @@ pub async fn check_template(
             "the template names another community".into(),
         )),
         Err(CreateError::BallotBoxRefused { message, .. }) => Err(("templateInvalid", message)),
+        Err(CreateError::BallotBoxUnanswered(why)) => Err(("ballotBoxUnavailable", why)),
         Err(CreateError::App(e)) => Err(("templateInvalid", e.to_string())),
     }
 }
@@ -243,6 +244,9 @@ pub async fn open_election(
         Err(CreateError::BallotBoxRefused { code, message }) => {
             return Err(refused(&code, message));
         }
+        Err(CreateError::BallotBoxUnanswered(why)) => {
+            return Err(refused("ballotBoxUnavailable", why));
+        }
     };
     let roll_member_of = manifest["roll"]["memberOf"].as_str().map(str::to_string);
     let rec = match eops::create(state, requester, &manifest, checked, None, now).await {
@@ -250,6 +254,12 @@ pub async fn open_election(
         Err(CreateError::App(e)) => return Err(OpenError::App(e)),
         Err(CreateError::BallotBoxRefused { code, message }) => {
             return Err(refused(&code, message));
+        }
+        Err(CreateError::BallotBoxUnanswered(why)) => {
+            return Err(refused(
+                "ballotBoxUnavailable",
+                format!("the ballot box could not be asked whether it holds this vote: {why}"),
+            ));
         }
         Err(CreateError::ElectionExists) => return Err(OpenError::AlreadyOpening),
         Err(e) => return Err(refused("invalidManifest", format!("{e:?}"))),
