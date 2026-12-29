@@ -32,8 +32,9 @@
 //! approve authority there, which this VTA grants for a whole context and never
 //! for a part of its capabilities. For this VTA's own DID the approver is an
 //! administrator who could make the change, or has approve authority over all
-//! contexts. The caller itself never counts, nor does an
-//! entry it made or could write.
+//! contexts. The caller itself never counts, nor does an entry it made or could
+//! write. An approver with approve authority alone counts only where its entry
+//! and the caller's are independent (`operations::approver_independence`).
 //!
 //! `tests/it/admin_gate_census.rs` lists every operation that asks for the
 //! administrator role, with what it asks besides.
@@ -41,6 +42,7 @@
 use vti_common::acl::{AclEntry, ApproveScope, Capability, KeyScope, Role, get_acl_entry};
 use vti_common::auth::session::now_epoch;
 
+use super::approver_independence::Origin;
 use crate::auth::{AuthClaims, standing};
 use crate::error::AppError;
 use crate::server::AppState;
@@ -291,21 +293,36 @@ pub(crate) async fn may_confer(
     {
         return Ok(false);
     }
-    if match needs.own {
-        true => entry.approve_scope == ApproveScope::All,
-        false => entry.approve_scope.covers(context),
-    } {
+    let made = Origin::of(&state.acl_ks, entry).await?;
+    if made.has(&requester.did) {
+        return Ok(false);
+    }
+    let holds = |e: &AclEntry| {
+        let claims = super::acl::claims_of(e);
+        let lacking = match needs.own {
+            true => lacks_for_own(&claims, Some(e), needs.change),
+            false => lacks(&claims, Some(e), needs.change),
+        };
+        claims.role == Role::Admin && claims.has_context_access(context) && lacking.is_none()
+    };
+    if holds(entry) {
         return Ok(true);
     }
-    let claims = AuthClaims {
-        did: entry.did.clone(),
-        role: entry.role.clone(),
-        allowed_contexts: entry.allowed_contexts.clone(),
-        ..Default::default()
+    let granted = match needs.own {
+        true => entry.approve_scope == ApproveScope::All,
+        false => entry.approve_scope.covers(context),
     };
-    let lacking = match needs.own {
-        true => lacks_for_own(&claims, Some(entry), needs.change),
-        false => lacks(&claims, Some(entry), needs.change),
+    if !granted {
+        return Ok(false);
+    }
+    // It has approve authority alone, so it decides for somebody else only.
+    let Some(asking) = get_acl_entry(&state.acl_ks, &requester.did).await? else {
+        return Ok(false);
     };
-    Ok(claims.role == Role::Admin && claims.has_context_access(context) && lacking.is_none())
+    let approver = super::acl::claims_of(entry);
+    if super::acl::caller_could_write(&state.acl_ks, &approver, &asking).await? {
+        return Ok(false);
+    }
+    let asked_by = Origin::of(&state.acl_ks, &asking).await?;
+    Ok(made.is_independent_of(&asked_by, holds))
 }
