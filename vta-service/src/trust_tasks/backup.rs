@@ -94,7 +94,13 @@ impl vta_backup::RestoreCommitter for AskedAgain<'_> {
         secrets: &vta_backup::RestoredSecrets<'_>,
         prepared: vta_backup::PreparedCommit,
     ) -> Result<(), AppError> {
-        require_whole_vta(self.state, self.auth, FINALIZE_IMPORT_SLUG).await?;
+        if let Err(e) = require_whole_vta(self.state, self.auth, FINALIZE_IMPORT_SLUG).await {
+            // The stage is written already, and the running seed opens it where
+            // the backup is of this VTA: nothing is left for the next boot.
+            let bootstrap = self.state.backup_access().target().bootstrap()?;
+            vta_support::restore_stage::clear_stage(&bootstrap).await?;
+            return Err(e);
+        }
         self.inner.commit(secrets, prepared).await
     }
 
@@ -1041,6 +1047,60 @@ mod tests {
         )
         .await;
         assert!(doc["payload"]["descriptor"].is_object(), "{doc}");
+    }
+
+    /// A restore refused as its seed is about to take effect leaves nothing for
+    /// the next boot, also where the backup is this VTA's own, whose seed is the
+    /// running one.
+    #[tokio::test]
+    async fn a_refused_restore_leaves_nothing_for_the_next_boot() {
+        use vta_backup::ops;
+        use vti_common::acl::{AclEntry, Capability, Role, store_acl_entry};
+        for narrowed in [true, false] {
+            let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+            let auth = crate::test_support::super_admin_claims();
+            let access = state.backup_access();
+            let target = access.target();
+            let seeds = state.key_engine.instance_seed_store();
+            let mut config = state.config.read().await.clone();
+            let copy =
+                ops::export_backup(&target, &**seeds, &config, &auth, "a long password", false)
+                    .await
+                    .unwrap();
+            let payload = ops::decrypt_backup(&copy, "a long password").unwrap();
+            let mut entry = AclEntry::new(auth.did.clone(), Role::Admin, "test");
+            if narrowed {
+                entry.capabilities = vec![Capability::KeyMint, Capability::Sign];
+            }
+            store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+
+            let committer = AskedAgain {
+                inner: access.committer().await,
+                state: &state,
+                auth: &auth,
+            };
+            let request = ops::StageRequest {
+                target: &target,
+                config: &state.config,
+                committer: &committer,
+                auth: &auth,
+                replace_identity: false,
+                move_identity: false,
+            };
+            let staged = ops::stage_import(payload, request).await;
+            assert_eq!(staged.is_err(), narrowed, "{staged:?}");
+
+            let applied = crate::restore::apply_pending_restore(
+                &state.store,
+                None,
+                crate::restore::environment_of(None, false),
+                &seeds.get().await.unwrap().unwrap(),
+                &mut config,
+            )
+            .await
+            .unwrap();
+            assert_eq!(applied.is_none(), narrowed);
+        }
     }
 
     /// A copy is released, and a restored seed put in place, for the caller as
