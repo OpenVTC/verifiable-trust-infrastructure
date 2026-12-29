@@ -12,7 +12,7 @@
 //!   touched;
 //! - an `allow` never overrules an administrator: a member whose grant one took
 //!   back is treated as denied, under whatever DID they go by, until an
-//!   administrator grants them again ([`taken_back`]);
+//!   administrator grants them again ([`Grants::taken_back`]);
 //! - anything else — no decision, an unknown effect, an evaluation error —
 //!   counts as an error and changes nothing. A broken policy must not revoke
 //!   every automatic grant.
@@ -48,6 +48,7 @@
 //! every minute and runs a sweep when one is enabled and due.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -65,8 +66,9 @@ use vti_common::store::KeyspaceHandle;
 use super::{revocation, vetters};
 use crate::acl::get_acl_entry;
 use crate::audit_index::{MemberHistory, member_history};
-use crate::endorsements::{VETTER_GRANT_ROW_TYPE, endorsements_by_type};
+use crate::endorsements::{Endorsement, VETTER_GRANT_ROW_TYPE, endorsements_by_type};
 use crate::join::{JoinRequest, JoinStatus, get_vetting_facts, list_join_requests};
+use crate::members::Member;
 use crate::members::moves::Moves;
 use crate::members::storage::{get_member, list_members};
 use crate::policy::{CompiledPolicy, PolicyPurpose, evaluate, load_active_compiled};
@@ -242,14 +244,24 @@ pub async fn eligibility_facts(
     state: &AppState,
     now: SystemTime,
 ) -> Result<Vec<EligibilityFacts>, AppError> {
+    let history = member_history(&state.audit_ks, &state.audit_index_ks).await?;
+    let moves = Moves::read(state, &history.moves).await?;
+    facts_from(state, now, &history, &moves).await
+}
+
+async fn facts_from(
+    state: &AppState,
+    now: SystemTime,
+    history: &MemberHistory,
+    moves: &Moves,
+) -> Result<Vec<EligibilityFacts>, AppError> {
     let members: Vec<_> = list_members(&state.members_ks)
         .await?
         .into_iter()
         .filter(|m| m.removed_at.is_none())
         .collect();
+    let current: HashSet<String> = members.iter().map(|m| m.did.clone()).collect();
 
-    let history = member_history(&state.audit_ks, &state.audit_index_ks).await?;
-    let moves = Moves::read(&state.members_ks, &history.moves).await?;
     // When each DID's holder was last admitted without a join request.
     let mut direct: HashMap<String, SystemTime> = HashMap::new();
     for (did, at) in &history.admitted_directly {
@@ -319,7 +331,7 @@ pub async fn eligibility_facts(
         let mut counted_vetters: Vec<String> = counted
             .into_iter()
             .map(|(issuer, _)| match request {
-                Some(r) => moves.now(&issuer, r.submitted_at),
+                Some(r) => moves.now(&issuer, r.submitted_at, &current),
                 None => issuer,
             })
             .collect();
@@ -427,47 +439,68 @@ pub fn decide(policy: &CompiledPolicy, facts: &EligibilityFacts) -> Result<Decis
     )
 }
 
-/// Whether an administrator took back a vetter grant of the member who goes by
-/// `did` now, and none has granted them again since.
-///
-/// The sweep's own revocations are the ones the audit log records under
-/// `sweeper`; one it does not account for counts as an administrator's.
-async fn taken_back(
-    state: &AppState,
-    history: &MemberHistory,
-    sweeper: &str,
-    did: &str,
-) -> Result<bool, AppError> {
-    let Some(member) = get_member(&state.members_ks, did).await? else {
-        return Ok(false);
-    };
-    let moves = Moves::read(&state.members_ks, &history.moves).await?;
-    let grants: Vec<_> = endorsements_by_type(&state.endorsements_ks, VETTER_GRANT_ROW_TYPE)
-        .await?
-        .into_iter()
-        .filter(|g| {
-            vetters::recorded_during_membership(g, &member)
-                && moves
-                    .since(&g.subject_did, g.created_at)
-                    .iter()
-                    .any(|name| name == did)
-        })
-        .collect();
-    Ok(grants.iter().any(|g| {
-        let Some(revoked_at) = g.revoked_at else {
-            return false;
-        };
-        let id = g.id.to_string();
-        let by_sweep = history
+/// The vetter grants of every member, whatever DID each was made under, read
+/// once for a sweep.
+struct Grants {
+    /// By every DID the one granted may have gone by since.
+    of: HashMap<String, Vec<Arc<Endorsement>>>,
+    /// The ones the sweep itself revoked. One the audit log does not account for
+    /// counts as an administrator's.
+    revoked_by_sweep: HashSet<String>,
+}
+
+impl Grants {
+    async fn read(
+        state: &AppState,
+        history: &MemberHistory,
+        moves: &Moves,
+        sweeper: &str,
+    ) -> Result<Self, AppError> {
+        let mut of: HashMap<String, Vec<Arc<Endorsement>>> = HashMap::new();
+        for grant in endorsements_by_type(&state.endorsements_ks, VETTER_GRANT_ROW_TYPE).await? {
+            let grant = Arc::new(grant);
+            for name in moves.since(&grant.subject_did, grant.created_at) {
+                of.entry(name).or_default().push(grant.clone());
+            }
+        }
+        let revoked_by_sweep = history
             .grants_revoked
             .iter()
-            .any(|(grant, by)| *grant == id && by == sweeper);
-        // `created_at` is written to the second.
-        let granted_since = grants.iter().any(|o| {
-            o.id != g.id && !o.auto_granted && o.created_at + Duration::from_secs(1) > revoked_at
-        });
-        !by_sweep && !granted_since
-    }))
+            .filter(|(_, by)| by == sweeper)
+            .map(|(grant, _)| grant.clone())
+            .collect();
+        Ok(Self {
+            of,
+            revoked_by_sweep,
+        })
+    }
+
+    /// `member`'s grants of this membership.
+    fn during<'a>(&'a self, member: &'a Member) -> impl Iterator<Item = &'a Endorsement> {
+        self.of
+            .get(&member.did)
+            .into_iter()
+            .flatten()
+            .map(Arc::as_ref)
+            .filter(|g| vetters::recorded_during_membership(g, member))
+    }
+
+    /// Whether an administrator took back a grant of `member`, and none has
+    /// granted them again since.
+    fn taken_back(&self, member: &Member) -> bool {
+        self.during(member).any(|g| {
+            let Some(revoked_at) = g.revoked_at else {
+                return false;
+            };
+            // `created_at` is written to the second.
+            let granted_since = self.during(member).any(|o| {
+                o.id != g.id
+                    && !o.auto_granted
+                    && o.created_at + Duration::from_secs(1) > revoked_at
+            });
+            !self.revoked_by_sweep.contains(&g.id.to_string()) && !granted_since
+        })
+    }
 }
 
 /// Before the sweep revokes the automatic grant of a member nothing on record
@@ -518,18 +551,20 @@ pub async fn run_sweep(state: &AppState) -> Result<AutoGrantSweep, AppError> {
     let now = vti_rooms::clock::now();
     let (mut granted, mut revoked, mut errors) = (0u32, 0u32, 0u32);
     let history = member_history(&state.audit_ks, &state.audit_index_ks).await?;
-    for facts in eligibility_facts(state, now).await? {
+    let moves = Moves::read(state, &history.moves).await?;
+    let grants = Grants::read(state, &history, &moves, &actor).await?;
+    for facts in facts_from(state, now, &history, &moves).await? {
         let mut decision = decide(&policy, &facts);
         if matches!(decision, Ok(Decision::Allow)) {
-            match taken_back(state, &history, &actor, &facts.did).await {
-                Ok(false) => {}
-                Ok(true) => {
+            match get_member(&state.members_ks, &facts.did).await {
+                Ok(Some(member)) if grants.taken_back(&member) => {
                     info!(
                         member = %facts.did,
                         "not named a vetter: an administrator took their grant back"
                     );
                     decision = Ok(Decision::Deny);
                 }
+                Ok(_) => {}
                 Err(e) => decision = Err(e),
             }
         }

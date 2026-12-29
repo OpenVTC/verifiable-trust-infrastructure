@@ -5450,3 +5450,51 @@ async fn a_founder_whose_key_change_was_interrupted_stays_one() {
         "genesis"
     );
 }
+
+/// A grant taken back holds under a policy that asks nothing about how a
+/// member came in, also when another swap was audited and never made, and when
+/// the audit log is lost.
+#[tokio::test]
+async fn a_vetter_grant_taken_back_holds_under_any_policy() {
+    use vtc_service::vetting::auto_grant::run_sweep;
+    const ALLOW_ALL: &str =
+        "package vtc.vetter_eligibility\nimport rego.v1\ndecision := {\"effect\": \"allow\"}\n";
+    for swapped in [true, false] {
+        let fix = open_community().await;
+        let (first, second) = ([0x72; 32], [0x73; 32]);
+        let (old, new) = (did_key_secret(first).0, did_key_secret(second).0);
+        assert_eq!(join(&fix, first, vec![]).await, "allow");
+        assert_eq!(grant_vetter(&fix, &old).await.0, StatusCode::CREATED);
+        let id = grants_of(&fix, &old).await[0].id.to_string();
+        let (status, body) = admin_document(
+            &fix,
+            ENDORSEMENT_REVOKE_TASK,
+            json!({ "endorsementId": id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        activate_vetter_policy(&fix, ALLOW_ALL).await;
+
+        let writer = fix.state.audit_writer.as_ref().unwrap();
+        let elsewhere = did_key_secret([0x74; 32]).0;
+        let data = vtc_audit::AclKeyRotatedData {
+            old_did: old.clone(),
+            new_did: elsewhere.clone(),
+            role: "member".into(),
+            reason: None,
+        };
+        let event = vtc_audit::AuditEvent::AclKeyRotated(data);
+        writer.write(&old, Some(&elsewhere), event).await.unwrap();
+        change_key(&fix, swapped, first, second).await;
+
+        run_sweep(&fix.state).await.unwrap();
+        assert!(grants_of(&fix, &new).await.is_empty(), "swapped {swapped}");
+        for ks in [&fix.state.audit_ks, &fix.state.audit_index_ks] {
+            for key in ks.prefix_keys(Vec::new()).await.unwrap() {
+                ks.remove(key).await.unwrap();
+            }
+        }
+        run_sweep(&fix.state).await.unwrap();
+        assert!(grants_of(&fix, &new).await.is_empty(), "swapped {swapped}");
+    }
+}
