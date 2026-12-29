@@ -186,6 +186,15 @@ pub(super) async fn move_entry(
 ) -> Result<MoveOutcome, AppError> {
     let moves = moves_of(acl, old_did).await?;
     require_interval(old_did, &moves, now)?;
+    // Between a replacement's record and the removal of the entry it replaces,
+    // both are there. The one replaced moves nowhere: its successor has the
+    // times of its moves already, and the same entry would go on twice.
+    let replaced = acl.get_raw(moved_to_key(old_did)).await?;
+    if at_the_end_of(acl, old_did).await?.is_some() {
+        return Err(AppError::Conflict(format!(
+            "{old_did}'s entry is being replaced by another already. Nothing was moved"
+        )));
+    }
     let trail = acl.get_raw(moved_to_key(&successor.did)).await?;
     let left = moved_away(acl, &successor.did).await?;
     if left.is_some_and(|entry| entry.did != old_did) {
@@ -197,6 +206,10 @@ pub(super) async fn move_entry(
     match &trail {
         Some(raw) => batch.require_unchanged(moved_to_key(&successor.did), raw.clone()),
         None => batch.require_absent(moved_to_key(&successor.did)),
+    };
+    match &replaced {
+        Some(raw) => batch.require_unchanged(moved_to_key(old_did), raw.clone()),
+        None => batch.require_absent(moved_to_key(old_did)),
     };
     // Before the entry itself: a store that takes the writes one by one then
     // has the move recorded whatever interrupts them.
@@ -903,6 +916,41 @@ mod tests {
         assert!(text.contains(&did(2)), "{text}");
         assert!(f.entry(1).await.is_none(), "the DID it left has no entry");
         assert_eq!(f.entry(2).await.unwrap().role, Role::Admin);
+    }
+
+    #[tokio::test]
+    async fn an_entry_being_replaced_does_not_move() {
+        // The replacement is recorded and its entry written, the old one not
+        // removed yet: before the move begins, and while it writes.
+        for during in [false, true] {
+            let f = Fixture::new().await;
+            let acl = f.acl.clone();
+            let replacing = async move {
+                record_replacement(&acl, &did(1), &did(2), now_epoch())
+                    .await
+                    .unwrap();
+                let mut entry = get_acl_entry(&acl, &did(1)).await.unwrap().unwrap();
+                entry.did = did(2);
+                store_acl_entry(&acl, &entry).await.unwrap();
+            };
+            let moved = if during {
+                write_hook::BEFORE_WRITE
+                    .scope(f.before_write(replacing), f.swap(1, 3))
+                    .await
+            } else {
+                replacing.await;
+                f.swap(1, 3).await
+            };
+            assert!(
+                matches!(moved, Err(AppError::Conflict(_))),
+                "during {during}: {moved:?}"
+            );
+            assert!(f.entry(3).await.is_none());
+            // The successor goes on with the replacement counted.
+            delete_acl_entry(&f.acl, &did(1)).await.unwrap();
+            f.swap(2, 3).await.unwrap();
+            assert!(f.swap(3, 4).await.is_err());
+        }
     }
 
     /// Both rows are read from what an older version stored: nothing.
