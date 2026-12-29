@@ -29,6 +29,9 @@ include = [
   "/website-default/**",
   "/admin-ui/dist/**",
   "/admin-ui/dist-members/**",
+  # Source maps are for a debugger only, and were a third of the package, which
+  # crates.io limits to 10 MiB (scripts/release-verify.py).
+  "!/admin-ui/**/*.map",
 ]
 authors.workspace = true
 rust-version.workspace = true

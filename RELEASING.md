@@ -225,7 +225,7 @@ pending crate that publishing runs (`scripts/release-verify.py`, through
 `.github/actions/release-verify`), so a crate that does not compile from its
 package — a sibling requirement floor too low, as vta-sdk 0.115.1 against
 vti-specs 0.34.0 was — fails the Release PR instead of main's release after the
-merge. It is a cold build of the whole published tree, 75-108 minutes; wait for
+merge. It also fails when a package is over 95% of the 10 MiB crates.io accepts. It is a cold build of the whole published tree, 75-108 minutes; wait for
 it before merging. It runs on the PR's head tree only: if main has moved under
 the PR it fails and says so, and release-plz's next rewrite (on the next merge
 to main, or a dispatch of the Release-plz workflow) brings the PR up to date.

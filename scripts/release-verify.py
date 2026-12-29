@@ -6,6 +6,7 @@
                                                          would publish is among CRATES
     python3 scripts/release-verify.py pending            the crates a release would publish
                                                          now (`crates=` output), building nothing
+    python3 scripts/release-verify.py --self-test        the size check against fixtures
 
 Why (SEC-4254, the openvtc #651 / dtg-credentials #54 shape). `cargo publish`
 without `--no-verify` compiles the packaged crate's whole dependency tree, and
@@ -32,6 +33,8 @@ attempts those too.
 orders them and resolves an unpublished workspace dependency from the packages
 it just built, so a dependent is verified against the version about to ship, as
 the old `cargo publish` per crate did against the one it had just uploaded.
+It then refuses a package near the size crates.io accepts, which nothing else
+would report before the upload, when other crates of the release may be out.
 Index errors fail the run (unlike release-pending.py, which fails toward asking
 for approval): a verify set read from a broken index is not a verify set.
 """
@@ -41,6 +44,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -50,6 +54,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 INDEX = "https://index.crates.io"
 CRATE_NAME = "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+
+# The largest package crates.io accepts by default, in bytes: `max_upload_size`
+# in its src/config/publish_limits.rs. A release stops short of it, while there
+# is still room to publish a fix.
+CRATES_IO_LIMIT = 10 * 1024 * 1024
+SIZE_LIMIT = CRATES_IO_LIMIT * 95 // 100
 
 # What a cargo child must never see. The OIDC request pair mints a crates.io
 # token; a registry token publishes with one.
@@ -113,6 +123,22 @@ def pending():
     return [(n, v) for n, v in publishable() if v not in published_versions(n)]
 
 
+def too_large(package_dir, crates):
+    """One line per package of `crates` ([(name, version)]) in `package_dir`
+    that is over SIZE_LIMIT."""
+    found = []
+    for name, version in crates:
+        size = (package_dir / f"{name}-{version}.crate").stat().st_size
+        print(f"{name} {version}: {size:,} bytes")
+        if size > SIZE_LIMIT:
+            found.append(
+                f"{name} {version} is {size:,} bytes packaged; crates.io accepts {CRATES_IO_LIMIT:,} "
+                f"and a release at most {SIZE_LIMIT:,}. `cargo package --list -p {name}` shows "
+                "what it carries: narrow `include` in its Cargo.toml"
+            )
+    return found
+
+
 def output(**kv):
     lines = "".join(f"{k}={v}\n" for k, v in kv.items())
     path = os.environ.get("GITHUB_OUTPUT")
@@ -120,6 +146,14 @@ def output(**kv):
         with open(path, "a") as f:
             f.write(lines)
     print(lines, end="")
+
+
+def target_dir():
+    meta = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=ROOT, capture_output=True, text=True, check=True, env=child_env(),
+    ).stdout
+    return Path(json.loads(meta)["target_directory"])
 
 
 def cmd_verify(args):
@@ -158,6 +192,12 @@ def cmd_verify(args):
     rc = subprocess.run(cmd, cwd=ROOT, env=child_env()).returncode
     if rc:
         sys.exit(f"cargo package failed (exit {rc}); nothing was published")
+    versions = dict(publishable())
+    large = too_large(target_dir() / "package", [(c, versions[c]) for c in crates])
+    if large:
+        for line in large:
+            print(f"::error::{line}")
+        sys.exit("a package is too close to the size crates.io accepts; nothing was published")
     output(crates=" ".join(crates))
     return 0
 
@@ -188,8 +228,22 @@ def cmd_pending(args):
     return 0
 
 
+def self_test(args):
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        for name, size in [("small", 1), ("at", SIZE_LIMIT), ("over", SIZE_LIMIT + 1)]:
+            with open(tmp / f"{name}-1.0.0.crate", "wb") as f:
+                f.truncate(size)
+        found = too_large(tmp, [(n, "1.0.0") for n in ("small", "at", "over")])
+    assert len(found) == 1 and found[0].startswith("over 1.0.0 "), found
+    assert SIZE_LIMIT < CRATES_IO_LIMIT
+    print("release-verify self-test passed")
+    return 0
+
+
 def main():
-    cmds = {"verify": cmd_verify, "covered": cmd_covered, "pending": cmd_pending}
+    cmds = {"verify": cmd_verify, "covered": cmd_covered, "pending": cmd_pending,
+            "--self-test": self_test}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         sys.exit(__doc__)
     return cmds[sys.argv[1]](sys.argv[2:])
