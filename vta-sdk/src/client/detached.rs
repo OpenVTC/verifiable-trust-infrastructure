@@ -433,7 +433,7 @@ mod tests {
         let resolver = crate::trust_task_proof::TrustTaskVmResolver::new(
             crate::resolver::shared_did_resolver(None).await.unwrap(),
         );
-        let signer = crate::trust_task_proof::verify_trust_task_proof_value(doc, &resolver)
+        let signer = crate::trust_task_proof::verify_trust_task_issuer(doc, &resolver)
             .await
             .expect("both proofs verify");
         assert_eq!(signer, peer.did);
