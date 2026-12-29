@@ -53,7 +53,6 @@ use std::time::Duration;
 
 use rand::RngExt as _;
 use tokio::time::Instant;
-use vti_common::acl::Role;
 
 use crate::auth::AuthClaims;
 use crate::operations::room_revocation::{self, OutstandingDelivery};
@@ -646,13 +645,7 @@ pub(crate) async fn redeliver(state: &AppState, d: &OutstandingDelivery) -> Atte
 
 /// This agent's own authority: an unrestricted administrator, as [`ACTOR`].
 fn own_claims() -> AuthClaims {
-    AuthClaims {
-        did: ACTOR.to_string(),
-        role: Role::Admin,
-        allowed_contexts: Vec::new(),
-        session_id: ACTOR.to_string(),
-        ..Default::default()
-    }
+    crate::operations::internal_authority::claims_everywhere(ACTOR)
 }
 
 /// Why a redelivery cannot act as the persona a record names.

@@ -316,13 +316,7 @@ pub async fn ask(
 /// identifier's key lives in, as the calendar's own background read does.
 #[must_use]
 pub fn acting_as(ctx: &str) -> AuthClaims {
-    AuthClaims {
-        did: "internal:calendar-agenda".into(),
-        role: vti_common::acl::Role::Admin,
-        allowed_contexts: vec![ctx.to_string()],
-        session_id: "internal:calendar-agenda".into(),
-        ..Default::default()
-    }
+    crate::operations::internal_authority::claims_in("internal:calendar-agenda", ctx)
 }
 
 /// Read each agenda session of `ctx` again (VTI-CAL-084): its time, its status, its seat. A

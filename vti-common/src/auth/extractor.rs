@@ -7,7 +7,7 @@ use axum_extra::headers::Authorization;
 use axum_extra::headers::authorization::Bearer;
 use tracing::warn;
 
-use crate::acl::{ActScope, Role, act_scope_for};
+use crate::acl::{ActScope, Capability, Role, act_scope_for};
 use crate::auth::jwt::{Claims, JwtKeys};
 use crate::auth::session::{Session, SessionState, get_session, now_epoch, touch_last_seen};
 use crate::error::AppError;
@@ -434,6 +434,45 @@ impl AuthClaims {
             && self.session_id == self.did
             && self.amr.len() == 1
             && self.amr[0] == "cli"
+    }
+
+    /// Whether these claims are the node's own, made for a step it takes on
+    /// its own initiative, rather than those of a caller. The step is named in
+    /// the session id, `internal:<step>`.
+    ///
+    /// Not reachable over the wire: `amr` is written only by the node's own
+    /// authentication paths, none of which records `"internal"`, and no session
+    /// has such an id.
+    pub fn is_internal_principal(&self) -> bool {
+        self.session_id.starts_with("internal:")
+            && self.amr.first().is_some_and(|m| m == "internal")
+    }
+
+    /// Whether these claims stand with no access control entry behind them: the
+    /// offline command line's and the node's own. Every authenticated caller
+    /// has an entry, so one without has lost it since its request began.
+    pub fn stands_without_entry(&self) -> bool {
+        self.is_local_cli_principal() || self.is_internal_principal()
+    }
+
+    /// Whether this caller holds `cap`, given `entry`, its own entry as just
+    /// read. Without an entry a caller holds nothing; only the claims of
+    /// [`stands_without_entry`](Self::stands_without_entry) are judged by their
+    /// role (VTI-ACL-001).
+    pub fn holds(&self, entry: Option<&crate::acl::AclEntry>, cap: Capability) -> bool {
+        match entry {
+            Some(entry) => crate::acl::entry_has_capability(entry, cap),
+            None => self.stands_without_entry() && crate::acl::role_has_capability(&self.role, cap),
+        }
+    }
+
+    /// Whether these claims say more than their caller has now: they confer
+    /// something, and no entry is behind them any more. A claim that confers
+    /// nothing (a counterparty's, an anonymous one) has nothing to lose.
+    pub fn lost_its_entry(&self, entry: Option<&crate::acl::AclEntry>) -> bool {
+        entry.is_none()
+            && !self.stands_without_entry()
+            && (self.role == Role::Admin || !self.allowed_contexts.is_empty())
     }
 
     /// This caller's authority to **act**, decoded from `(role,
@@ -1274,6 +1313,51 @@ mod tests {
             ..Default::default()
         };
         assert!(!wrong_did.is_local_cli_principal());
+    }
+
+    #[test]
+    fn a_caller_without_an_entry_holds_no_capability() {
+        use crate::acl::AclEntry;
+        let caller = AuthClaims {
+            did: "did:key:z6MkExample".into(),
+            role: Role::Admin,
+            session_id: "sess-1".into(),
+            amr: vec!["did".into()],
+            ..Default::default()
+        };
+        let entry = AclEntry::new(caller.did.clone(), Role::Admin, "test");
+        assert!(caller.holds(Some(&entry), Capability::Sign));
+        assert!(!caller.holds(None, Capability::Sign));
+        assert!(caller.lost_its_entry(None));
+        assert!(!caller.lost_its_entry(Some(&entry)));
+
+        // A claim that confers nothing has nothing to lose.
+        let nobody = AuthClaims {
+            role: Role::Monitor,
+            ..caller.clone()
+        };
+        assert!(!nobody.lost_its_entry(None));
+        assert!(!nobody.holds(None, Capability::Sign));
+
+        // The node's own claims, and neither mark of them alone.
+        let own = AuthClaims {
+            session_id: "internal:step".into(),
+            amr: vec!["internal".into()],
+            ..caller.clone()
+        };
+        assert!(own.holds(None, Capability::Sign) && !own.lost_its_entry(None));
+        for half in [
+            AuthClaims {
+                amr: vec!["did".into()],
+                ..own.clone()
+            },
+            AuthClaims {
+                session_id: "sess-1".into(),
+                ..own.clone()
+            },
+        ] {
+            assert!(!half.stands_without_entry());
+        }
     }
 
     /// A session for `did` whose `last_seen` is ten minutes old, and request

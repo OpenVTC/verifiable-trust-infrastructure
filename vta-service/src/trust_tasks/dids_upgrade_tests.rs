@@ -48,10 +48,10 @@ fn auth_as(did: &str, role: Role, contexts: &[&str]) -> AuthClaims {
         did: did.to_string(),
         role,
         allowed_contexts: contexts.iter().map(|c| c.to_string()).collect(),
-        session_id: "sess".into(),
+        session_id: "internal:test".into(),
         access_expires_at: 0,
         issued_at: 0,
-        amr: vec![],
+        amr: vec!["internal".into()],
         acr: String::new(),
     }
 }

@@ -1271,6 +1271,13 @@ async fn vti_ctx_028_an_initiator_may_not_set_a_did_webs_primary() {
         allowed_contexts: vec![CTX.into()],
         ..Default::default()
     };
+    crate::test_support::seed_acl_entry(
+        &rig.state.acl_ks,
+        &rig.auth.did,
+        rig.auth.role.clone(),
+        rig.auth.allowed_contexts.clone(),
+    )
+    .await;
     let keys_before = rig.key_rows().await;
     let mut payload = create_payload();
     payload["setPrimary"] = json!(true);

@@ -1168,6 +1168,8 @@ mod tests {
         AuthClaims {
             role: crate::acl::Role::Admin,
             allowed_contexts: ctxs.iter().map(|s| s.to_string()).collect(),
+            session_id: "internal:test".into(),
+            amr: vec!["internal".into()],
             ..Default::default()
         }
     }

@@ -20,6 +20,8 @@ fn super_admin(did: &str) -> AuthClaims {
         did: did.into(),
         role: Role::Admin,
         allowed_contexts: vec![],
+        session_id: "internal:test".into(),
+        amr: vec!["internal".into()],
         ..Default::default()
     }
 }
@@ -30,6 +32,8 @@ fn context_admin(did: &str) -> AuthClaims {
         did: did.into(),
         role: Role::Admin,
         allowed_contexts: vec!["elsewhere".into()],
+        session_id: "internal:test".into(),
+        amr: vec!["internal".into()],
         ..Default::default()
     }
 }
@@ -978,6 +982,8 @@ async fn keys_rename_0_2_permission_denied_comes_first() {
         did: BOB.into(),
         role: Role::Reader,
         allowed_contexts: vec!["test-ctx".into()],
+        session_id: "internal:test".into(),
+        amr: vec!["internal".into()],
         ..Default::default()
     };
     for (key_id, owner, new) in [

@@ -701,9 +701,12 @@ async fn authorize(
         .await
         .map_err(|e| AttestRefusal::TaskFailed(e.to_string()))?;
     let Some(entry) = entry else {
-        // No stored entry (a configured administrator): its role, as the
-        // token states it.
-        return if auth.role == Role::Admin && (!own || auth.is_super_admin()) {
+        // No stored entry: only the offline command line and this VTA's own
+        // steps stand without one, by their role.
+        return if auth.stands_without_entry()
+            && auth.role == Role::Admin
+            && (!own || auth.is_super_admin())
+        {
             Ok(HeldBy::Role)
         } else {
             deny(denial(own))

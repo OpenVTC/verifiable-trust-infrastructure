@@ -1786,16 +1786,9 @@ pub async fn create_own_identity(
     }
 
     // The node itself, scoped to its own context: never a super-admin.
-    let auth = AuthClaims {
-        did: authority.actor().into(),
-        role: crate::acl::Role::Admin,
-        allowed_contexts: vec![OWN_IDENTITY_CONTEXT.into()],
-        session_id: authority.actor().into(),
-        access_expires_at: 0,
-        issued_at: 0,
-        amr: vec![authority.method().into()],
-        acr: String::new(),
-    };
+    let mut auth =
+        crate::operations::internal_authority::claims_in(authority.actor(), OWN_IDENTITY_CONTEXT);
+    auth.amr.push(authority.method().into());
     let level = KeyAssuranceLevel::RoleSeparated;
     let template = own_identity_template(&spec.services, spec.ml_kem, authority.actor())?;
     let applied = super::presentation::decide(

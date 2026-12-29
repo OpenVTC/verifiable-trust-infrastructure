@@ -1193,13 +1193,7 @@ impl SyncResult {
 /// The authority a background read acts under: an administrator of exactly the context the
 /// identifier's key lives in, as room list redelivery acts (`room_list_delivery::acting_as`).
 fn acting_as(ctx: &str) -> AuthClaims {
-    AuthClaims {
-        did: "internal:calendar-sync".into(),
-        role: vti_common::acl::Role::Admin,
-        allowed_contexts: vec![ctx.to_string()],
-        session_id: "internal:calendar-sync".into(),
-        ..Default::default()
-    }
+    crate::operations::internal_authority::claims_in("internal:calendar-sync", ctx)
 }
 
 /// What reading one community answered.
@@ -2181,13 +2175,7 @@ async fn keep_receipt(
         .ok_or(ReceiptError::NotAddressed)?;
     let holds = crate::operations::persona::persona_signing_key(
         crate::operations::persona::PersonaStores::from_state(state),
-        &AuthClaims {
-            did: "internal:calendar-receipt".into(),
-            role: vti_common::acl::Role::Admin,
-            allowed_contexts: vec![ctx.to_string()],
-            session_id: "internal:calendar-receipt".into(),
-            ..Default::default()
-        },
+        &crate::operations::internal_authority::claims_in("internal:calendar-receipt", ctx),
         recipient,
     )
     .await

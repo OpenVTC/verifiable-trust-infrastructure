@@ -1230,10 +1230,10 @@ mod tests {
             did: format!("did:key:z{role}"),
             role,
             allowed_contexts: vec![ctx.to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         }
     }
@@ -1246,10 +1246,10 @@ mod tests {
             did: "did:key:zCtxAdmin".into(),
             role: Role::Admin,
             allowed_contexts: vec![ctx.to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         }
     }

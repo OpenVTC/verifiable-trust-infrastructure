@@ -35,10 +35,10 @@ fn auth_for(did: &str, contexts: &[&str]) -> AuthClaims {
         did: did.to_string(),
         role: crate::acl::Role::Admin,
         allowed_contexts: contexts.iter().map(|c| c.to_string()).collect(),
-        session_id: "sess-admin".into(),
+        session_id: "internal:test".into(),
         access_expires_at: 0,
         issued_at: 0,
-        amr: vec![],
+        amr: vec!["internal".into()],
         acr: String::new(),
     }
 }

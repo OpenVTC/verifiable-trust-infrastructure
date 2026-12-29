@@ -265,10 +265,10 @@ fn super_admin() -> AuthClaims {
         did: "did:key:z6MkTestAdmin".to_string(),
         role: Role::Admin,
         allowed_contexts: vec![],
-        session_id: "s".into(),
+        session_id: "internal:test".into(),
         access_expires_at: 0,
         issued_at: 0,
-        amr: Vec::new(),
+        amr: vec!["internal".into()],
         acr: String::new(),
     }
 }
@@ -402,10 +402,10 @@ fn admin_of(context: &str) -> AuthClaims {
         did: "did:key:z6MkOtherAdmin".to_string(),
         role: Role::Admin,
         allowed_contexts: vec![context.to_string()],
-        session_id: "s".into(),
+        session_id: "internal:test".into(),
         access_expires_at: 0,
         issued_at: 0,
-        amr: Vec::new(),
+        amr: vec!["internal".into()],
         acr: String::new(),
     }
 }

@@ -41,6 +41,7 @@ mod hcp_demo;
 mod holders_cli;
 mod hosting_account_get;
 mod idempotency_trust_task;
+mod internal_claims_census;
 mod key_custody_census;
 mod key_record_names;
 mod keyring_vti_09_23_https;

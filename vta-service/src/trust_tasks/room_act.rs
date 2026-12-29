@@ -99,11 +99,12 @@ const MAX_SKEW: std::time::Duration = std::time::Duration::from_mins(2);
 /// not turn an agent into the member.
 ///
 /// The stored entry's role is preferred to the token's, so a role narrowed since sign-in
-/// counts at once; with no stored entry (a caller whose claims were made on the host) the
-/// authenticated role decides. A store error refuses: being unable to tell is not evidence
+/// counts at once; with no stored entry (claims made on the host, or that confer nothing)
+/// the claims' role decides, and a caller whose entry is gone is refused. A store error refuses: being unable to tell is not evidence
 /// of being the member.
 pub(super) async fn is_delegate(state: &AppState, auth: &AuthClaims) -> Result<bool, AppError> {
     let entry = vti_common::acl::get_acl_entry(&state.acl_ks, &auth.did).await?;
+    crate::auth::standing::require_entry(auth, entry.as_ref())?;
     Ok(match entry {
         Some(e) => delegate_by(&e.role, &e.kind),
         None => delegate_by(&auth.role, &ConsumerKind::default()),

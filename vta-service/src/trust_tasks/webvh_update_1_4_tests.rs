@@ -21,10 +21,10 @@ fn super_admin() -> AuthClaims {
         did: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into(),
         role: Role::Admin,
         allowed_contexts: vec![],
-        session_id: "sess".into(),
+        session_id: "internal:test".into(),
         access_expires_at: 0,
         issued_at: 0,
-        amr: vec![],
+        amr: vec!["internal".into()],
         acr: String::new(),
     }
 }

@@ -699,13 +699,7 @@ async fn send_revision(state: &AppState, r: &FindTime, i: &Invitee) -> Result<()
     });
     // VTI-NTF-006 / VTI-NTF-021: signed as the host. The authority is an administrator of
     // exactly the request's context, carrying on a request a party with standing there made.
-    let auth = AuthClaims {
-        did: ACTOR.to_string(),
-        role: vti_common::acl::Role::Admin,
-        allowed_contexts: vec![r.context_id.clone()],
-        session_id: ACTOR.to_string(),
-        ..Default::default()
-    };
+    let auth = crate::operations::internal_authority::claims_in(ACTOR, &r.context_id);
     let doc = super::room_act::sign_as(state, &auth, &r.host, doc).await?;
     super::send_as::send_as(state, &r.context_id, &r.host, &i.invitee, &doc).await?;
     Ok(())

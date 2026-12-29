@@ -2213,10 +2213,10 @@ mod tests {
             did: "did:key:zMonitor".into(),
             role: Role::Monitor,
             allowed_contexts: vec!["test-ctx".into()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
 
@@ -2253,10 +2253,10 @@ mod tests {
             did: "did:key:zReader".into(),
             role: Role::Reader,
             allowed_contexts: vec!["test-ctx".into()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         get_key(&h.keys_ks, &reader, &key.key_id, "test")

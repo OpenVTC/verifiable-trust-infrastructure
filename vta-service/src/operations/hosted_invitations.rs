@@ -509,13 +509,7 @@ async fn send_revision(
     // `authentication`. The authority is an administrator of exactly the event's context —
     // the host's own scope and no wider — carrying on an invitation a party with standing
     // there made (VTI-PEV-013), as a room-list redelivery carries on its caller's delivery.
-    let auth = crate::auth::AuthClaims {
-        did: ACTOR.to_string(),
-        role: vti_common::acl::Role::Admin,
-        allowed_contexts: vec![ev.context_id.clone()],
-        session_id: ACTOR.to_string(),
-        ..Default::default()
-    };
+    let auth = crate::operations::internal_authority::claims_in(ACTOR, &ev.context_id);
     let doc = super::room_act::sign_as(state, &auth, &ev.host, doc).await?;
     super::send_as::send_as(state, &ev.context_id, &ev.host, &inv.invitee, &doc).await?;
     Ok(())
