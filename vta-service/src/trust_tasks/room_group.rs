@@ -2293,8 +2293,22 @@ fn open_refused(doc: &TrustTask<Value>, e: room_groups::OpenError) -> TrustTaskO
             message,
             Some(serde_json::json!({ "reason": "beyondChain", "earliestEpoch": earliest })),
         ),
+        room_groups::OpenError::Busy => open_busy(doc),
         room_groups::OpenError::App(e) => app_error_to_reject(doc, e),
     }
+}
+
+/// [`room_groups::OpenError::Busy`], as the framework's retryable refusal.
+pub(super) fn open_busy(doc: &TrustTask<Value>) -> TrustTaskOutcome {
+    super::helpers::reject_with(
+        doc,
+        trust_tasks_rs::RejectReason::Unavailable {
+            retry_after: Some(vta_sdk::tt_time::stamp(crate::clock::add(
+                crate::clock::now(),
+                std::time::Duration::from_secs(5),
+            ))),
+        },
+    )
 }
 
 /// A declared code, as the framework's extended form.

@@ -1047,6 +1047,7 @@ impl Reader<'_> {
             OpenError::Removed { removed_at, .. } => {
                 json!({ "reason": "removed", "removedAtEpoch": removed_at })
             }
+            OpenError::Busy => return super::room_group::open_busy(self.doc),
             OpenError::App(e) => return app_error_to_reject(self.doc, e),
         };
         details["epoch"] = json!(epoch);
