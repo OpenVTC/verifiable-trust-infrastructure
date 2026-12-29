@@ -13,7 +13,10 @@
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use vta_sdk::trust_task_proof::{ProofPurpose, purpose::authorised_method};
 use vti_webauthn::{
@@ -51,6 +54,32 @@ impl VtaVmResolver {
     pub fn new(did_resolver: DIDCacheClient) -> Self {
         Self { did_resolver }
     }
+
+    /// Refuse a method that is not an enrolled passkey.
+    ///
+    /// A signature shows only that a P-256 key made it, and a DID may list one
+    /// held in software. What tells a passkey apart is its name, which every
+    /// enrolment derives from the credential.
+    pub fn require_enrolled(
+        &self,
+        vm_url: &str,
+        credential_id: &[u8],
+    ) -> Result<(), ResolverError> {
+        let (_, fragment) = vm_url.split_once('#').ok_or(ResolverError::NotFound)?;
+        if fragment == fragment_for_credential(credential_id) {
+            return Ok(());
+        }
+        Err(ResolverError::MalformedVm(
+            "not an enrolled passkey: its name is not the credential's".into(),
+        ))
+    }
+}
+
+/// The fragment an enrolment gives the verification method of `credential_id`:
+/// `passkey-<base64url(sha256(credential_id))>`.
+pub(crate) fn fragment_for_credential(credential_id: &[u8]) -> String {
+    let hash = Sha256::digest(credential_id);
+    format!("passkey-{}", URL_SAFE_NO_PAD.encode(hash))
 }
 
 #[async_trait]

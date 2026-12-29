@@ -260,6 +260,9 @@ pub async fn passkey_login_finish(
         verify_passkey_login(&assertion, session.challenge.as_bytes(), &resolver, &config)
             .await
             .map_err(|e| refuse(&format!("assertion verification failed: {e}")))?;
+    resolver
+        .require_enrolled(&req.verification_method, &assertion.credential_id)
+        .map_err(|e| refuse(&e.to_string()))?;
 
     // 6. Mint tokens through the single canonical authenticate path
     //    (`handle_authenticate_with_aal`) rather than re-deriving the
@@ -393,7 +396,7 @@ mod tests {
         let mut seen = Vec::new();
         for (seed, did, is_enrolled) in [(0x71, &enrolled, true), (0x72, &stranger, false)] {
             let authenticator = SoftAuthenticator::new(seed);
-            let vm = format!("{did}#passkey-x");
+            let vm = format!("{did}#{}", authenticator.enrolled_fragment());
             let doc = json!({
                 "@context": ["https://www.w3.org/ns/did/v1"],
                 "id": did,
@@ -463,6 +466,132 @@ mod tests {
         assert_eq!(seen[0], seen[1]);
     }
 
+    /// Only an enrolled passkey signs in: a method named after the credential
+    /// that answers, as every enrolment names it.
+    /// Any other P-256 key under `authentication` may be held in software, and
+    /// a sign-in with it is not a second factor.
+    #[tokio::test]
+    async fn passkey_login_takes_only_an_enrolled_passkey() {
+        const RP_ID: &str = "vta.test";
+        const ORIGIN: &str = "https://vta.test";
+        let authenticator = SoftAuthenticator::new(0x76);
+        let other = SoftAuthenticator::new(0x77);
+        let (did, _) = did_for_seed(46);
+        let enrolled = authenticator.enrolled_fragment();
+        // A `did:key` of the same kind of key, which resolves without a host.
+        let key = authenticator
+            .register(RP_ID, ORIGIN, "unused")
+            .public_key_multibase;
+        let did_key = format!("did:key:{key}");
+
+        let none = json!(null);
+        let mut seen = Vec::new();
+        let mut wrong = 0;
+        for (case, fragment, answers, key_roles, accepted) in [
+            (
+                "enrolled",
+                enrolled.as_str(),
+                &authenticator,
+                none.clone(),
+                true,
+            ),
+            (
+                "an ordinary key",
+                "key-3",
+                &authenticator,
+                none.clone(),
+                false,
+            ),
+            (
+                "another name",
+                "passkey-x",
+                &authenticator,
+                none.clone(),
+                false,
+            ),
+            // Its key answers, for a credential other than the one enrolled.
+            (
+                "another credential",
+                enrolled.as_str(),
+                &other,
+                none.clone(),
+                false,
+            ),
+            ("did:key", key.as_str(), &authenticator, none.clone(), false),
+        ] {
+            let subject = if case == "did:key" { &did_key } else { &did };
+            let vm = format!("{subject}#{fragment}");
+            // An app of its own: the sign-in routes are rate limited.
+            let (app, ctx) = build_test_app().await;
+            {
+                let mut cfg = ctx.state.config.write().await;
+                cfg.services.webauthn = true;
+                cfg.public_url = Some(ORIGIN.into());
+            }
+            crate::test_support::seed_acl_entry(
+                &ctx.acl_ks,
+                subject,
+                crate::acl::Role::Admin,
+                vec![],
+            )
+            .await;
+            if subject == &did {
+                let mut doc = json!({
+                    "@context": ["https://www.w3.org/ns/did/v1"],
+                    "id": did,
+                    "verificationMethod": [{
+                        "id": vm, "type": "Multikey", "controller": did,
+                        "publicKeyMultibase": key,
+                    }],
+                    "authentication": [vm],
+                });
+                if !key_roles.is_null() {
+                    doc["keyRoles"] = key_roles;
+                }
+                let mut resolver = ctx.state.did_resolver.clone().expect("resolver configured");
+                resolver
+                    .add_did_document(&did, serde_json::from_value(doc).unwrap())
+                    .await;
+            }
+
+            let (status, started) = post(
+                &app,
+                "/auth/passkey-login/start",
+                json!({ "subject": subject }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{case}: {started}");
+            let challenge = started["challenge"].as_str().unwrap();
+            let a = authenticator.assert(RP_ID, ORIGIN, &URL_SAFE_NO_PAD.encode(challenge), true);
+            let (status, body) = post(
+                &app,
+                "/auth/passkey-login/finish",
+                json!({
+                    "sessionId": started["sessionId"],
+                    "credentialId": answers.assert(RP_ID, ORIGIN, "AA", true).credential_id,
+                    "authenticatorData": a.authenticator_data,
+                    "clientDataJSON": a.client_data_json,
+                    "signature": a.signature,
+                    "verificationMethod": vm,
+                }),
+            )
+            .await;
+            let expected = if accepted {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            wrong += usize::from(status != expected);
+            seen.push(format!("{case}: {status}"));
+            assert_eq!(
+                body["tokens"].is_object(),
+                status == StatusCode::OK,
+                "{case}: {body}"
+            );
+        }
+        assert_eq!(wrong, 0, "{seen:#?}");
+    }
+
     /// Only a key the subject lists under `authentication`, and does not mark
     /// as revoked or expired, signs it in.
     #[tokio::test]
@@ -474,7 +603,7 @@ mod tests {
             .register(RP_ID, ORIGIN, "unused")
             .public_key_multibase;
         let (did, _) = did_for_seed(45);
-        let vm = format!("{did}#key-3");
+        let vm = format!("{did}#{}", authenticator.enrolled_fragment());
 
         let past = "2026-01-01T00:00:00Z";
         let later = "9999-01-01T00:00:00Z";
