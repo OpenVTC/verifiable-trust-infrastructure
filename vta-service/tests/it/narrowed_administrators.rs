@@ -645,6 +645,401 @@ async fn a_narrowed_administrator_gives_no_approve_scope() {
     );
 }
 
+const SECOND: u8 = 0x62;
+const THIRD: u8 = 0x63;
+
+fn did_of(seed: u8) -> String {
+    did_for_seed(seed).0
+}
+
+/// `did`'s document changed to `doc` as the entry of `seed`, over HTTPS or TSP.
+async fn update_as(w: &World, seed: u8, tsp: bool, did: &str, doc: &Value) -> (StatusCode, Value) {
+    let who = did_of(seed);
+    let payload = json!({ "did": did, "document": doc });
+    let mut ask =
+        serde_json::from_value(unsigned(w, t::TASK_WEBVH_DIDS_UPDATE_1_5, &who, payload)).unwrap();
+    sign_as_for(seed, "authentication", &mut ask);
+    if !tsp {
+        let token = w.ctx.mint_token(&who, "admin", vec![CTX.into()]).await;
+        return post(w, Some(&token), &serde_json::to_value(&ask).unwrap()).await;
+    }
+    let framed = vta_sdk::tsp_binding::wrap_envelope(&serde_json::to_vec(&ask).unwrap());
+    let reply =
+        vta_service::messaging::tsp_inbound::dispatch_one(&w.ctx.state, &framed, &who).await;
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    let reply = reply["document"].clone();
+    let status = match (
+        reply["payload"]["code"].as_str(),
+        reply["payload"]["details"]["reason"].as_str(),
+    ) {
+        (None, _) => StatusCode::OK,
+        (_, Some("auth:consent_required")) => StatusCode::UNPROCESSABLE_ENTITY,
+        (Some("permissionDenied"), _) => StatusCode::FORBIDDEN,
+        (Some(other), _) => panic!("{other}: {reply}"),
+    };
+    (status, reply)
+}
+
+/// An administrator's entry for `seed`, made by `by` at `at`, which the caller
+/// could not write: it may sign, and the caller may not.
+fn made_by(seed: u8, by: &str, at: u64) -> AclEntry {
+    let mut entry = with_rights(&[Capability::Sign]);
+    entry.did = did_of(seed);
+    entry.created_by = by.into();
+    entry.created_at = at;
+    entry
+}
+
+/// The caller's entry: it may approve in [`CTX`], or everywhere for an
+/// administrator of the whole VTA, and has no right to a change.
+fn approving(all: bool, by: &str) -> AclEntry {
+    let mut me = with_rights(&[]);
+    me.approve_scope = ApproveScope::Contexts(vec![CTX.into()]);
+    if all {
+        me.allowed_contexts = vec![];
+        me.approve_scope = ApproveScope::All;
+    }
+    me.created_by = by.into();
+    me.created_at = 100;
+    me
+}
+
+/// An approver with approve authority alone decides for somebody else: its
+/// entry and the requester's have no link of one making the other.
+#[tokio::test]
+async fn an_approver_without_the_rights_is_independent_of_the_requester() {
+    for own in [false, true] {
+        let mut w = world(AdminScope::Context, approving(own, "test")).await;
+        let y = match own {
+            true => own_did_of(&mut w).await,
+            false => did_of_context(&w, "https://second.example/").await,
+        };
+        approvals(&w, vec![caller()]).await;
+        let (doc, vm) = with_callers_key(&w, &y).await;
+
+        // It gives a second DID an entry, which asks.
+        let grant = json!({ "entry": {
+            "subject": did_of(SECOND), "role": "admin",
+            "act": { "scope": "contexts", "contexts": [CTX] }, "keys": { "scope": "all" },
+            "purposes": { "scope": "any" },
+            "capabilities": { "scope": "listed", "grants": [{ "capability": "room-present" }] },
+            "approve": { "scope": "none" }, "approveCapabilities": { "scope": "none" },
+        } });
+        done("grant", as_caller(&w, t::TASK_ACL_GRANT_0_3, grant).await);
+        for tsp in [false, true] {
+            nobody_may("granted", update_as(&w, SECOND, tsp, &y, &doc).await);
+        }
+
+        let me = caller();
+        let (second, third) = (did_of(SECOND), did_of(THIRD));
+        let stored = async |entries: &[AclEntry]| {
+            for did in [&second, &third] {
+                delete_acl_entry(&w.ctx.acl_ks, did).await.unwrap();
+            }
+            for entry in entries {
+                name(&w, entry).await;
+            }
+        };
+        let refused_of = async |what: &str, entries: &[AclEntry]| {
+            stored(entries).await;
+            for tsp in [false, true] {
+                nobody_may(what, update_as(&w, SECOND, tsp, &y, &doc).await);
+            }
+        };
+        let plain = approving(own, "test");
+        refused_of("made by it", &[plain.clone(), made_by(SECOND, &me, 200)]).await;
+        // One it could write, whoever made it.
+        let mut writable = with_rights(&[]);
+        writable.did = second.clone();
+        refused_of("its to write", &[plain.clone(), writable]).await;
+        // Over a third entry: in between, between and moved since, gone, made
+        // again, and above both.
+        let from_second = made_by(SECOND, &third, 300);
+        let above = made_by(THIRD, "test", 50);
+        refused_of(
+            "over another",
+            &[plain.clone(), made_by(THIRD, &me, 200), from_second.clone()],
+        )
+        .await;
+        refused_of("a maker gone", &[plain.clone(), from_second.clone()]).await;
+        refused_of(
+            "a maker made again",
+            &[
+                plain.clone(),
+                made_by(THIRD, "test", 400),
+                from_second.clone(),
+            ],
+        )
+        .await;
+        refused_of(
+            "one maker of both",
+            &[approving(own, &third), above.clone(), from_second.clone()],
+        )
+        .await;
+        refused_of(
+            "each the other's",
+            &[approving(own, &second), made_by(SECOND, &me, 100)],
+        )
+        .await;
+        w.ctx
+            .acl_ks
+            .insert("moved-to:did:key:zBefore", &json!({ "to": me, "at": 250 }))
+            .await
+            .unwrap();
+        refused_of(
+            "made by it under another DID",
+            &[plain.clone(), made_by(SECOND, "did:key:zBefore", 200)],
+        )
+        .await;
+
+        // A maker of both that holds the rights could make the change itself.
+        let mut holder = above;
+        holder.capabilities = vec![];
+        if own {
+            holder.allowed_contexts = vec![];
+        }
+        let both = [approving(own, &third), holder, from_second];
+        for (entries, tsp) in [
+            (&[plain, made_by(SECOND, "test", 200)][..], false),
+            (&both[..], true),
+        ] {
+            stored(entries).await;
+            let first = held("another's", update_as(&w, SECOND, tsp, &y, &doc).await);
+            let mut service = with_a_service(&w, &y, 1).await;
+            service["alsoKnownAs"] = json!([format!("https://{tsp}.example/")]);
+            held("another", update_as(&w, SECOND, tsp, &y, &service).await);
+            let answer = done(
+                "approval",
+                approve(&w, super::signing_as_another_subject::CALLER, &first).await,
+            );
+            assert_eq!(answer["status"], "granted", "{answer}");
+            if tsp {
+                // Asked again when it is used.
+                name(&w, &made_by(SECOND, &me, 200)).await;
+                let (status, body) = update_as(&w, SECOND, tsp, &y, &doc).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            } else {
+                assert!(!document_of(&w, &y).await.to_string().contains(&vm));
+                done("the change", update_as(&w, SECOND, tsp, &y, &doc).await);
+                assert!(document_of(&w, &y).await.to_string().contains(&vm));
+            }
+        }
+    }
+}
+
+// ─── a DID that is made ──────────────────────────────────────────────────────
+
+/// A DID made in `context` at `url`, with `more` in the request.
+async fn create(w: &World, context: &str, url: &str, more: Value) -> (StatusCode, Value) {
+    let mut payload = json!({ "contextId": context, "url": url, "setPrimary": true });
+    payload
+        .as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    as_caller(w, t::TASK_WEBVH_DIDS_CREATE_1_2, payload).await
+}
+
+/// A document for a new DID that lists the caller's key.
+fn new_document() -> Value {
+    json!({
+        "@context": ["https://www.w3.org/ns/did/v1"], "id": "{DID}",
+        "verificationMethod": [{ "id": "{DID}#mine", "type": "Multikey", "controller": "{DID}",
+            "publicKeyMultibase": caller().strip_prefix("did:key:").unwrap() }],
+        "authentication": ["{DID}#mine"], "assertionMethod": ["{DID}#mine"],
+    })
+}
+
+async fn context_did(w: &World, id: &str) -> Option<String> {
+    vta_service::contexts::get_context(&w.ctx.contexts_ks, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .did
+}
+
+/// A DID made with a key of the caller's needs what a document that takes one
+/// in needs; one made with this VTA's keys needs `key-mint`.
+#[tokio::test]
+async fn a_did_made_with_the_callers_key_needs_the_rights_for_it() {
+    let w = world(AdminScope::Context, with_rights(MINT)).await;
+    let key = done("import", import(&w).await);
+    let key = key["key"]["keyId"].as_str().unwrap().to_string();
+    let with_key = [
+        ("a document", json!({ "didDocument": new_document() })),
+        ("a log", json!({ "didLog": "{}" })),
+        ("an imported key", json!({ "signingKeyId": key })),
+        (
+            "not the context's",
+            json!({ "didDocument": new_document(), "setPrimary": false }),
+        ),
+    ];
+    let before = context_did(&w, CTX).await;
+    for (n, (what, more)) in with_key.iter().enumerate() {
+        let url = format!("https://made{n}.example/");
+        let answer = create(&w, CTX, &url, more.clone()).await;
+        refused(what, answer, "key-export");
+    }
+    assert_eq!(context_did(&w, CTX).await, before);
+    let own_keys = create(&w, CTX, "https://plain.example/", json!({})).await;
+    done("with this VTA's keys", own_keys);
+    assert_ne!(context_did(&w, CTX).await, before);
+
+    hold(&w, BOTH).await;
+    for (n, (what, more)) in with_key.iter().enumerate() {
+        let url = format!("https://made{n}.example/");
+        let answer = create(&w, CTX, &url, more.clone()).await;
+        if *what == "a log" {
+            assert_eq!(answer.0, StatusCode::BAD_REQUEST, "{}", answer.1);
+        } else {
+            done(what, answer);
+        }
+    }
+}
+
+/// The keys of an integration go to its holder, so a context that gets its DID
+/// acts under a key used outside this VTA.
+#[tokio::test]
+async fn a_context_gets_an_integrations_did_with_the_rights_for_a_key() {
+    use vta_sdk::provision_integration::{
+        BootstrapAsk, BootstrapRequest, DidTemplateRef, TemplateBootstrapAsk,
+    };
+    let w = world(AdminScope::Context, with_rights(MINT)).await;
+    let mut template =
+        serde_json::to_value(vta_sdk::did_templates::load_embedded("vta-admin").unwrap()).unwrap();
+    template["name"] = json!("headless");
+    hold(&w, BOTH).await;
+    let stored = json!({ "contextId": CTX, "template": template });
+    done(
+        "template",
+        as_caller(&w, t::TASK_DID_TEMPLATES_CREATE_3_1, stored).await,
+    );
+    let mut bare = vta_service::contexts::get_context(&w.ctx.contexts_ks, CTX)
+        .await
+        .unwrap()
+        .unwrap();
+    bare.did = None;
+    vta_service::contexts::store_context(&w.ctx.contexts_ks, &bare)
+        .await
+        .unwrap();
+    let ask = async |nonce: u8| {
+        let ask = BootstrapAsk::TemplateBootstrap(TemplateBootstrapAsk {
+            context_hint: Some(CTX.into()),
+            template: DidTemplateRef {
+                name: "headless".into(),
+                vars: Default::default(),
+            },
+            admin_template: None,
+            note: None,
+        });
+        let request = BootstrapRequest::sign(
+            &[0x64; 32],
+            &did_of(0x64),
+            [nonce; 16],
+            std::time::Duration::from_secs(600),
+            None,
+            ask,
+        )
+        .await
+        .unwrap();
+        let payload = json!({
+            "request": serde_json::to_value(&request).unwrap(), "context": CTX,
+        });
+        as_caller(&w, t::TASK_PROVISION_INTEGRATION_0_3, payload).await
+    };
+    hold(&w, &[Capability::KeyExport]).await;
+    refused("key-export alone", ask(1).await, "key-mint");
+    assert_eq!(context_did(&w, CTX).await, None);
+    name(&w, &admin()).await;
+    let answer = done("not narrowed", ask(2).await);
+    assert_eq!(
+        context_did(&w, CTX).await.as_deref(),
+        answer["summary"]["integrationDid"].as_str()
+    );
+}
+
+/// Refused, as a change of this VTA's own DID.
+fn own_refused(what: &str, (status, body): (StatusCode, Value)) {
+    assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+    let text = body.to_string();
+    assert!(text.contains("This is the VTA's own DID"), "{what}: {body}");
+}
+
+/// The DID of the context this VTA records its identity under is given by who
+/// may change this VTA's own DID, also while it has none.
+#[tokio::test]
+async fn this_vtas_own_context_gets_a_did_from_an_administrator_of_all_of_it() {
+    const OWN: &str = "vta";
+    for start in [true, false] {
+        let mut w = world(AdminScope::Context, admin()).await;
+        let store = &w.ctx.contexts_ks;
+        let now = did_of_context(&w, "https://own.example/").await;
+        if vta_service::contexts::get_context(store, OWN)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            vta_service::contexts::create_context(store, OWN, "VTA")
+                .await
+                .unwrap();
+        }
+        let mut record = vta_service::contexts::get_context(store, OWN)
+            .await
+            .unwrap()
+            .unwrap();
+        record.did = start.then_some(now);
+        vta_service::contexts::store_context(store, &record)
+            .await
+            .unwrap();
+        let before = record.did;
+
+        w.ctx.state.config.write().await.dids.webs_enabled = true;
+        let stamp = "2026-07-14T00:00:00Z";
+        let service = json!({ "t": "WebVHHosting", "s": "https://host.example" });
+        let service = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            service.to_string(),
+        );
+        let key = caller().strip_prefix("did:key:").unwrap().to_string();
+        let host = json!({ "id": "host", "did": format!("did:peer:2.V{key}.S{service}"), "createdAt": stamp,
+                           "updatedAt": stamp });
+        vta_service::webvh_store::store_server(
+            &w.ctx.state.webvh_ks,
+            &serde_json::from_value(host).unwrap(),
+        )
+        .await
+        .unwrap();
+        for rights in [Some(BOTH), None] {
+            let mut me = rights.map_or_else(admin, with_rights);
+            me.allowed_contexts = vec![OWN.into()];
+            name(&w, &me).await;
+            w.token = w.ctx.mint_token(&caller(), "admin", vec![OWN.into()]).await;
+            let made = create(&w, OWN, "https://mine.example/", json!({})).await;
+            own_refused("a new DID", made);
+            let webs = json!({ "contextId": OWN, "serverId": "host", "setPrimary": true });
+            let made = as_caller(&w, t::TASK_VTA_WEBS_DIDS_CREATE_0_1, webs).await;
+            own_refused("a did:webs", made);
+            let to = json!({ "id": OWN, "did": Value::Null });
+            let cleared = as_caller(&w, t::TASK_CONTEXTS_UPDATE_DID_1_2, to).await;
+            own_refused("none", cleared);
+            assert_eq!(context_did(&w, OWN).await, before);
+        }
+        w.token = w.ctx.mint_token(&caller(), "admin", vec![]).await;
+        name(&w, &of_all(Some(BOTH))).await;
+        let with_key = json!({ "didDocument": new_document() });
+        let made = create(&w, OWN, "https://mine.example/", with_key.clone()).await;
+        own_refused("with a key", made);
+        done(
+            "with this VTA's keys",
+            create(&w, OWN, "https://mine.example/", json!({})).await,
+        );
+        name(&w, &of_all(None)).await;
+        done(
+            "not narrowed",
+            create(&w, OWN, "https://other.example/", with_key).await,
+        );
+    }
+}
+
 // ─── this VTA's own DID ──────────────────────────────────────────────────────
 
 /// Make a `did:webvh` kept in [`CTX`] the DID this VTA is configured with.

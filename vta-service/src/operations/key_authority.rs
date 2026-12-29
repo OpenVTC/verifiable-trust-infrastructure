@@ -7,8 +7,8 @@
 //!
 //! | Change | Needs |
 //! |---|---|
-//! | a DID document takes in a key, a relationship or a controller the caller chose, a passkey included; a DID template, whose document may list one | `key-export` and `key-mint` |
-//! | any other change to a DID's document or keys, its deletion; a key imported or revoked; a context deleted or given another DID | `key-mint` |
+//! | a DID document takes in a key, a relationship or a controller the caller chose, a passkey included; a DID made with a document, a log or an imported key of the caller's; a DID template, whose document may list one | `key-export` and `key-mint` |
+//! | any other change to a DID's document or keys, its deletion; a key imported or revoked; a context deleted or given another DID; a DID made with keys of this VTA alone. A context given an integration's DID, whose keys go to its holder, takes in a key | `key-mint` |
 //!
 //! A key the caller chose stands for the DID outside this VTA, as an exported
 //! one does, and outlasts the caller's entry. An entry limited to named keys
@@ -16,7 +16,8 @@
 //!
 //! This VTA's own DID is changed by an administrator of the whole VTA only, one
 //! whose own entry is not narrowed at all where the change takes in a key, a
-//! passkey, a relationship or a controller of the caller's choosing.
+//! passkey, a relationship or a controller of the caller's choosing. The same
+//! goes for the DID of the context this VTA records its identity under.
 //!
 //! Asked in the operation, so that every transport is asked, and of the entry as
 //! it is stored now. The offline command line and the node's own steps have no
@@ -198,10 +199,47 @@ pub(crate) async fn refusal(
         Some(did) => names(&own_here(&here).await?, did),
         None => false,
     };
-    let needs = Needs { change, own };
+    refusal_of(&here, auth, Needs { change, own }, what).await
+}
+
+async fn refusal_of(
+    here: &standing::Here,
+    auth: &AuthClaims,
+    needs: Needs,
+    what: &str,
+) -> Result<Option<String>, AppError> {
     Ok(lacks_now(here.state(), auth, needs)
         .await?
         .map(|lacking| refused(auth, what, needs, &lacking)))
+}
+
+/// Refuse `what`, which gives `context` the DID `to` or a new one, to a caller
+/// whose entry lacks what it needs: a context acts as its DID. This VTA's own
+/// context acts as the VTA, also while it has no DID.
+pub(crate) async fn require_context_did(
+    auth: &AuthClaims,
+    context: &vta_sdk::contexts::ContextRecord,
+    to: Option<&str>,
+    change: Change,
+    what: &str,
+) -> Result<(), AppError> {
+    if auth.stands_without_entry() {
+        return Ok(());
+    }
+    let here = standing::here(auth)?;
+    if conferred(here.delegated(), Some(&context.id)) {
+        return Ok(());
+    }
+    let recorded = own_here(&here).await?;
+    let own = context.id == super::standing_documents::OWN_IDENTITY_CONTEXT
+        || [context.did.as_deref(), to]
+            .into_iter()
+            .flatten()
+            .any(|did| names(&recorded, did));
+    match refusal_of(&here, auth, Needs { change, own }, what).await? {
+        Some(why) => Err(AppError::Forbidden(why)),
+        None => Ok(()),
+    }
 }
 
 /// Whether `auth` holds what `needs` says on its own entry, for a plan: what an

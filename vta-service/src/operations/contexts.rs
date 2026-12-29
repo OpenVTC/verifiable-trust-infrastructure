@@ -301,12 +301,15 @@ async fn require_did_change(
     record: &ContextRecord,
     to: Option<&str>,
 ) -> Result<(), AppError> {
-    use crate::operations::key_authority::{Change, require};
-    let what = "a change of a context's DID";
-    for did in [record.did.as_deref(), to] {
-        require(auth, Some(&record.id), did, Change::Other, what).await?;
-    }
-    Ok(())
+    use crate::operations::key_authority::{Change, require_context_did};
+    require_context_did(
+        auth,
+        record,
+        to,
+        Change::Other,
+        "a change of a context's DID",
+    )
+    .await
 }
 
 pub async fn update_context(
