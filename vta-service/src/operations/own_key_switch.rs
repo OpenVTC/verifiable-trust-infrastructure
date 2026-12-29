@@ -676,7 +676,7 @@ pub(crate) async fn hold_reply_pq_key(
     live: &own_identity::LiveOwnKeys,
     channel: &str,
 ) {
-    let own_identity::ReplyPqKey::MlDsa65(id) = live.snapshot().reply_pq.clone() else {
+    let Some(id) = live.snapshot().reply_pq.ml_dsa_65().map(str::to_string) else {
         return;
     };
     #[cfg(feature = "webvh")]

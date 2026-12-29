@@ -17,7 +17,6 @@
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
 use std::time::Duration;
 
-use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use serde_json::{Value, json};
 use vti_common::error::AppError;
 
@@ -93,12 +92,16 @@ pub(super) async fn mint_signed_requests(
         .map(crate::clock::rfc3339_secs)
         .ok_or_else(|| AppError::Internal("consent expiry out of range".into()))?;
 
-    let mut signed = Vec::new();
-    for approver in members {
-        if pending.exclude_requester && approver == &pending.requester_did {
-            continue;
-        }
+    let approvers: Vec<&str> = members
+        .iter()
+        .filter(|a| !(pending.exclude_requester && *a == &pending.requester_did))
+        .map(String::as_str)
+        .collect();
+    let recipients: Vec<Option<&str>> = approvers.iter().copied().map(Some).collect();
+    let keys = super::own_prompt_keys_each(state, secret, &recipients).await?;
 
+    let mut signed = Vec::new();
+    for (approver, keys) in approvers.into_iter().zip(keys) {
         let mut payload = json!({
             "challenge": pending.challenge,
             "taskType": pending.type_uri,
@@ -127,7 +130,7 @@ pub(super) async fn mint_signed_requests(
             payload["ext"] = ext.clone();
         }
 
-        let mut unsigned = json!({
+        let mut doc = json!({
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": TASK_CONSENT_REQUEST_0_1,
             "issuer": vta_did,
@@ -136,22 +139,12 @@ pub(super) async fn mint_signed_requests(
             "payload": payload,
         });
         if let Some(parent) = parent_thread_id {
-            unsigned["parentThreadId"] = json!(parent);
+            doc["parentThreadId"] = json!(parent);
         }
 
-        let proof = DataIntegrityProof::sign(
-            &unsigned,
-            &secret,
-            SignOptions::new()
-                .with_proof_purpose("authentication")
-                .with_cryptosuite(CryptoSuite::EddsaJcs2022),
-        )
-        .await
-        .map_err(|e| AppError::Internal(format!("sign task-consent request: {e}")))?;
-
-        let mut doc = unsigned;
-        doc["proof"] = serde_json::to_value(&proof)
-            .map_err(|e| AppError::Internal(format!("serialize proof: {e}")))?;
+        if !super::sign_prompt_with(&keys, &mut doc).await {
+            return Err(AppError::Internal("sign task-consent request".into()));
+        }
         signed.push(doc);
     }
 

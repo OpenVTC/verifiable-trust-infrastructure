@@ -616,7 +616,7 @@ pub const VAULT_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     ],
 };
 
-/// [`SERVICE_STATE`]. Visible: every key (fixed names).
+/// [`SERVICE_STATE`]. Visible: every key but the identity of a `proof_set_peer:` row (fixed names).
 pub const SERVICE_STATE_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     keyspace: SERVICE_STATE,
     families: &[
@@ -639,6 +639,13 @@ pub const SERVICE_STATE_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             name: "hosting_acct",
             head: b"hosting_account",
             segments: &[],
+        },
+        // `proof_set_peer:<SCID, or a DID without one>`: an identity known to
+        // accept a proof set.
+        Family {
+            name: "proof_peer",
+            head: b"proof_set_peer:",
+            segments: &[Segment::hidden_rest()],
         },
     ],
 };
@@ -750,6 +757,22 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "restored",
             head: b"restored:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `held-changes:<log DID>`: the DID's key changes that wait for the
+        // services holding its keys, open and recently ended
+        // (VTI-KEY-228, VTI-KEY-229).
+        Family {
+            name: "held_changes",
+            head: b"held-changes:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `held-bundles:<log DID>\0<entryId>`: the last bundles of the DID's
+        // keys released to that ACL entry, by digest, with the state of each
+        // key: what a holder's answer is checked against. No key material.
+        Family {
+            name: "held_bundles",
+            head: b"held-bundles:",
             segments: &[Segment::hidden_rest()],
         },
     ],

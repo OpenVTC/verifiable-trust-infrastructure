@@ -284,14 +284,18 @@ async fn dispatch_authenticate(
              directly",
         );
     }
-    complete_authenticate(
+    let signed_in = complete_authenticate(
         state,
         &doc,
-        signer_did,
+        signer_did.clone(),
         payload.session_id,
         payload.challenge,
     )
-    .await
+    .await;
+    if signed_in.status.is_success() {
+        super::learn_from_request(state, &signer_did, received).await;
+    }
+    signed_in
 }
 
 /// The self-authentication path, once 0.3 has narrowed its payload shape: mint tokens for `signer_did` against the challenged

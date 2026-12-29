@@ -15,6 +15,8 @@
 //! own operations.
 
 #[cfg(feature = "webvh")]
+pub mod held_change;
+#[cfg(feature = "webvh")]
 pub mod holder_record;
 pub mod plans;
 pub mod primary;

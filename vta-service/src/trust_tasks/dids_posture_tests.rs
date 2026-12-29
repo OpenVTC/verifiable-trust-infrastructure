@@ -405,6 +405,118 @@ async fn pq_is_refused_while_the_own_identity_is_classical() {
     assert_eq!(code(&b), "vta/dids:ownIdentityClassical", "{b}");
 }
 
+/// A vault entry that signs as `did`.
+fn persona_entry(did: &str) -> vti_common::vault::StoredVaultEntry {
+    serde_json::from_value(json!({
+        "entry": {
+            "id": "persona-entry",
+            "contextId": CONTEXT,
+            "targets": [{ "kind": "web-origin", "origin": "https://rp.example" }],
+            "label": "persona",
+            "secretKind": "didSelfIssued",
+            "tags": [],
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "version": 1,
+            "principalDid": did,
+        },
+        "secret": { "kind": "didSelfIssued", "did": did, "signingKeyId": format!("{did}#key-1") },
+    }))
+    .unwrap()
+}
+
+/// An identity a vault entry signs as is not moved to `pq`, whose single
+/// classical proofs every recipient refuses, and may go `hybrid`; an archived
+/// entry does not count.
+#[tokio::test]
+async fn pq_is_refused_for_an_identity_that_signs_through_the_vault() {
+    use vti_common::vault::put_stored_vault_entry;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.with_didcomm(&sa).await;
+    let ask = |posture: &str| json!({ "did": did, "posture": posture, "dryRun": true });
+    let mut stored = persona_entry(&did);
+    put_stored_vault_entry(&h.state.vault_ks, &stored)
+        .await
+        .unwrap();
+
+    let b = h.call(&sa, ask("pq")).await;
+    assert_eq!(code(&b), "vta/dids:postureUnsupported", "{b}");
+    let message = b["payload"]["message"].as_str().unwrap();
+    assert!(message.contains("persona-entry"), "{b}");
+    assert!(message.contains("`hybrid`"), "{b}");
+    let b = h.call(&sa, ask("hybrid")).await;
+    assert!(b["payload"]["preview"]["previewId"].is_string(), "{b}");
+
+    stored.entry.archive("2026-01-02T00:00:00Z", None).unwrap();
+    put_stored_vault_entry(&h.state.vault_ks, &stored)
+        .await
+        .unwrap();
+    let b = h.call(&sa, ask("pq")).await;
+    assert_eq!(code(&b), "vta/dids:ownIdentityClassical", "{b}");
+}
+
+/// The vault signs nothing as an identity whose document is `pq`, for an entry
+/// added after the posture was set.
+#[cfg(feature = "tsp")]
+#[tokio::test]
+async fn the_vault_does_not_sign_as_a_pq_identity() {
+    use vti_common::vault::put_stored_vault_entry;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    // An own identity that speaks the hybrid envelope can reach a `pq` one.
+    let (own, _held) = h.own_with_tsp(&sa, true).await;
+    h.set(&sa, json!({ "did": own, "posture": "hybrid" })).await;
+    let did = h.with_didcomm(&sa).await;
+    put_stored_vault_entry(&h.state.vault_ks, &persona_entry(&did))
+        .await
+        .unwrap();
+    let sign = || async {
+        let envelope = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": "https://trusttasks.org/spec/acl/list/0.3",
+            "issuer": did,
+            "recipient": "did:web:rp.example",
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+            "payload": {},
+        });
+        body(
+            &super::super::vault::handle_sign_trust_task(
+                &h.state,
+                &sa.auth,
+                doc_with(
+                    &sa.auth.did,
+                    "https://trusttasks.org/spec/vault/sign-trust-task/0.2",
+                    json!({ "entryId": "persona-entry", "unsignedEnvelope": envelope }),
+                ),
+            )
+            .await,
+        )
+    };
+
+    h.set(&sa, json!({ "did": did, "posture": "hybrid" })).await;
+    let b = sign().await;
+    assert!(
+        b["payload"]["signedEnvelope"]["proof"].is_object(),
+        "one proof as a hybrid identity: {b}"
+    );
+
+    // The entry is not there when the posture is set.
+    vti_common::vault::delete_vault_entry(&h.state.vault_ks, "persona-entry")
+        .await
+        .unwrap();
+    h.set(&sa, json!({ "did": did, "posture": "pq" })).await;
+    put_stored_vault_entry(&h.state.vault_ks, &persona_entry(&did))
+        .await
+        .unwrap();
+    let b = sign().await;
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    let message = b["payload"]["message"].as_str().unwrap();
+    assert!(message.contains("policyDeny"), "{b}");
+    assert!(message.contains("`pq` identity"), "{b}");
+    assert!(h.audit_text().await.contains("policyDeny pq-principal"));
+}
+
 /// CONVENTIONS §21.3, §21.6; keys/_shared/0.5 §10: `hybrid` on an identity
 /// with a TSP service mints its `mlkem768x25519` `messaging` key, publishes it
 /// as a `Multikey` under `keyAgreement` and names it in the service's
