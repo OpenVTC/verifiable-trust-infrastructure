@@ -2297,6 +2297,22 @@ async fn seed_member(fix: &Fixture, did: &str) {
     )
     .await
     .expect("store acl");
+    // As an administrator's direct admission leaves on record.
+    fix.state
+        .audit_writer
+        .as_ref()
+        .expect("audit writer")
+        .write(
+            ADMIN_DID,
+            Some(did),
+            AuditEvent::MemberAdmittedDirectly(vtc_audit::MemberAdmittedDirectlyData::new(
+                "add",
+                "member",
+                "policyAllowed",
+            )),
+        )
+        .await
+        .expect("audit the admission");
 }
 
 /// Two distinct eligible vetters, video or in person, `name.legal` verified —
@@ -3539,6 +3555,282 @@ async fn admins_see_the_vetting_facts_and_the_withdrawals_that_touch_a_membershi
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let _ = dave;
+}
+
+// ---------------------------------------------------------------------------
+// Automatic vetter grants and a member who moves to a new key
+// ---------------------------------------------------------------------------
+
+/// A community that admits whoever asks.
+async fn open_community() -> Fixture {
+    let fix = build_fixture().await;
+    admit_automatically(&fix).await;
+    fix
+}
+
+/// The holder of `from` moves their own entry to the key of `to`, by
+/// `acl/swap-key` or by `vtc/members/rotate`.
+async fn change_key(fix: &Fixture, swapped: bool, from: [u8; 32], to: [u8; 32]) {
+    let (old, new) = (did_key_secret(from).0, did_key_secret(to).0);
+    let key = SigningKey::from_bytes;
+    let (typ, body) = if swapped {
+        let proof = vta_sdk::protocols::acl_management::swap::build_swap_presentation(
+            &key(&to),
+            &new,
+            vtc_service::test_support::TEST_VTC_DID,
+            vtc_service::auth::session::now_epoch(),
+            300,
+            None,
+        );
+        (
+            "https://trusttasks.org/spec/acl/swap-key/0.1",
+            json!({ "currentSubject": old, "newSubject": new, "linkProof": proof }),
+        )
+    } else {
+        let (_, doc) = signed_trust_task_seed(
+            &from,
+            "https://trusttasks.org/spec/vtc/members/rotate-challenge/0.1",
+            json!({}),
+        )
+        .await;
+        let (status, reply) = post_tt(&fix.router, doc).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let id = reply["payload"]["rotationId"].as_str().unwrap();
+        let expires_at = vtc_service::clock::unix_secs(
+            affinidi_time::parse_rfc3339(reply["payload"]["expiresAt"].as_str().unwrap()).unwrap(),
+        );
+        let mut signed = b"vtc-did-rotation/v1\0".to_vec();
+        signed.extend_from_slice(
+            format!(
+                r#"{{"rotationId":"{id}","oldDid":"{old}","newDid":"{new}","expiresAt":{expires_at}}}"#
+            )
+            .as_bytes(),
+        );
+        let sig = |seed: &[u8; 32]| hex::encode(key(seed).sign(&signed).to_bytes());
+        (
+            "https://trusttasks.org/spec/vtc/members/rotate/0.1",
+            json!({
+                "rotationId": id,
+                "oldDid": old,
+                "newDid": new,
+                "oldSignature": sig(&from),
+                "newSignature": sig(&to),
+            }),
+        )
+    };
+    let (_, doc) = signed_trust_task_seed(&from, typ, body).await;
+    let (_, reply) = post_tt(&fix.router, doc).await;
+    // Read from what is stored, not from the reply: a seeded member has no
+    // status slot, so a rotation cannot issue them new credentials.
+    assert!(
+        get_member(&fix.members_ks, &new).await.unwrap().is_some(),
+        "the member record followed: {reply}"
+    );
+}
+
+/// `seed` asks to join with `vp` and is answered with this verdict.
+async fn join(fix: &Fixture, seed: [u8; 32], statements: Vec<Value>) -> String {
+    let did = did_key_secret(seed).0;
+    let (_, doc) = signed_trust_task_seed(
+        &seed,
+        SUBMIT_TASK,
+        json!({ "vp": vetting_vp(&did, statements), "registryConsent": false, "extensions": null }),
+    )
+    .await;
+    let (status, body) = post_tt(&fix.router, doc).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    verdict_effect(&body)
+}
+
+/// What the automatic grants know about the member who holds `seed`.
+async fn eligibility_of(
+    fix: &Fixture,
+    seed: [u8; 32],
+) -> vtc_service::vetting::auto_grant::EligibilityFacts {
+    let did = did_key_secret(seed).0;
+    vtc_service::vetting::auto_grant::eligibility_facts(&fix.state, SystemTime::now())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|f| f.did == did)
+        .expect("a current member")
+}
+
+/// How a member was admitted is a fact about the member, not about the key they
+/// used that day: it is the same after every key change.
+#[tokio::test]
+async fn a_key_change_makes_no_member_a_founder() {
+    use vtc_service::vetting::auto_grant::{AdmittedVia, run_sweep};
+    for swapped in [true, false] {
+        let fix = open_community().await;
+        let (first, second, third) = ([0x61; 32], [0x62; 32], [0x63; 32]);
+        assert_eq!(join(&fix, first, vec![]).await, "allow");
+        assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 0);
+
+        for (from, to) in [(first, second), (second, third)] {
+            change_key(&fix, swapped, from, to).await;
+            let facts = eligibility_of(&fix, to).await;
+            assert_eq!(facts.admitted_via, AdmittedVia::Open, "swapped {swapped}");
+            assert_eq!(facts.depth, None);
+            let sweep = run_sweep(&fix.state).await.unwrap();
+            assert_eq!((sweep.granted, sweep.errors), (0, 0), "swapped {swapped}");
+            assert!(grants_of(&fix, &facts.did).await.is_empty());
+        }
+    }
+}
+
+/// A founder is one under every key.
+#[tokio::test]
+async fn a_founder_stays_one_after_a_key_change() {
+    use vtc_service::vetting::auto_grant::{AdmittedVia, run_sweep};
+    for swapped in [true, false] {
+        let fix = open_community().await;
+        let (first, second) = ([0x64; 32], [0x65; 32]);
+        // Someone else joined by request, and moved: it says nothing of the founder.
+        assert_eq!(join(&fix, [0x66; 32], vec![]).await, "allow");
+        change_key(&fix, swapped, [0x66; 32], [0x67; 32]).await;
+        seed_member(&fix, &did_key_secret(first).0).await;
+
+        change_key(&fix, swapped, first, second).await;
+        let facts = eligibility_of(&fix, second).await;
+        assert_eq!(facts.admitted_via, AdmittedVia::Genesis);
+        assert_eq!(facts.depth, Some(0));
+        assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 1);
+        assert_eq!(grants_of(&fix, &facts.did).await.len(), 1);
+    }
+}
+
+/// A statement withdrawn from under an admission is in question under the
+/// member's new key too.
+#[tokio::test]
+async fn a_member_under_review_stays_so_after_a_key_change() {
+    use vtc_service::vetting::auto_grant::{AdmittedVia, run_sweep};
+    for swapped in [true, false] {
+        let fix = open_community().await;
+        store_vetting_criterion(&fix).await;
+        let (applicant, _) = did_key_secret(MEMBER_SEED);
+        let (carol, carol_key) = did_key_secret([0x11; 32]);
+        let (dave, dave_key) = did_key_secret([0x22; 32]);
+        seed_vetter(&fix, &carol).await;
+        seed_vetter(&fix, &dave).await;
+        let from_carol = vetting_statement(&carol_key, &applicant, 1).await;
+        let from_dave = vetting_statement(&dave_key, &applicant, 2).await;
+        let verdict = join(&fix, MEMBER_SEED, vec![from_carol.clone(), from_dave]).await;
+        assert_eq!(verdict, "allow");
+        let doc = withdrawal_doc([0x11; 32], &from_carol).await;
+        assert_eq!(post_tt(&fix.router, doc).await.0, StatusCode::OK);
+
+        change_key(&fix, swapped, MEMBER_SEED, [0x68; 32]).await;
+        let facts = eligibility_of(&fix, [0x68; 32]).await;
+        assert_eq!(
+            facts.admitted_via,
+            AdmittedVia::Vetting,
+            "swapped {swapped}"
+        );
+        assert!(facts.under_review);
+        run_sweep(&fix.state).await.unwrap();
+        assert!(grants_of(&fix, &facts.did).await.is_empty());
+    }
+}
+
+/// Without the record of an admission nobody is taken for a founder: not one
+/// who was admitted by request and moved, and not a founder either. An
+/// administrator can still name them.
+#[tokio::test]
+async fn an_origin_that_is_not_on_record_is_unknown() {
+    use vtc_service::vetting::auto_grant::run_sweep;
+    for swapped in [true, false] {
+        let fix = open_community().await;
+        let (founder, joined, moved) = ([0x69; 32], [0x6A; 32], [0x6B; 32]);
+        seed_member(&fix, &did_key_secret(founder).0).await;
+        assert_eq!(join(&fix, joined, vec![]).await, "allow");
+        change_key(&fix, swapped, joined, moved).await;
+        assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 1);
+
+        // A restore without the audit log.
+        for ks in [&fix.state.audit_ks, &fix.state.audit_index_ks] {
+            for key in ks.prefix_keys(Vec::new()).await.unwrap() {
+                ks.remove(key).await.unwrap();
+            }
+        }
+        for seed in [founder, moved] {
+            let facts = eligibility_of(&fix, seed).await;
+            assert_eq!(
+                serde_json::to_value(&facts).unwrap()["admittedVia"],
+                "unknown"
+            );
+            assert_eq!(facts.depth, None);
+        }
+        let sweep = run_sweep(&fix.state).await.unwrap();
+        assert_eq!((sweep.granted, sweep.revoked, sweep.errors), (0, 1, 0));
+
+        let (status, body) = grant_vetter(&fix, &did_key_secret(founder).0).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(run_sweep(&fix.state).await.unwrap().revoked, 0);
+    }
+}
+
+/// What an administrator took back the sweep does not give again: not at the
+/// next sweep, not after a key change, and not to one it had named itself. Only
+/// an administrator's new grant ends that.
+#[tokio::test]
+async fn a_vetter_grant_taken_back_by_hand_stays_taken_back() {
+    use vtc_service::vetting::auto_grant::run_sweep;
+    let live = async |fix: &Fixture, seed: [u8; 32]| {
+        let grants = grants_of(fix, &did_key_secret(seed).0).await;
+        grants.into_iter().find(|g| !g.is_revoked())
+    };
+    for (swapped, by_hand) in [(true, true), (true, false), (false, true), (false, false)] {
+        let fix = open_community().await;
+        let (first, second) = ([0x6C; 32], [0x6D; 32]);
+        let did = did_key_secret(first).0;
+        seed_member(&fix, &did).await;
+        if by_hand {
+            assert_eq!(grant_vetter(&fix, &did).await.0, StatusCode::CREATED);
+        } else {
+            assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 1);
+        }
+        let id = live(&fix, first).await.expect("a vetter").id.to_string();
+        let (status, body) = admin_document(
+            &fix,
+            ENDORSEMENT_REVOKE_TASK,
+            json!({ "endorsementId": id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 0);
+        change_key(&fix, swapped, first, second).await;
+        assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 0);
+        assert!(live(&fix, second).await.is_none(), "swapped {swapped}");
+
+        // An administrator thinks again: from here the sweep decides as before.
+        let did = did_key_secret(second).0;
+        assert_eq!(grant_vetter(&fix, &did).await.0, StatusCode::CREATED);
+        let sweep = run_sweep(&fix.state).await.unwrap();
+        assert_eq!((sweep.granted, sweep.revoked), (0, 0));
+        assert!(live(&fix, second).await.is_some());
+    }
+}
+
+/// What the sweep itself revoked it may give again.
+#[tokio::test]
+async fn a_vetter_grant_the_sweep_revoked_it_may_give_again() {
+    use vtc_service::vetting::auto_grant::run_sweep;
+    let fix = open_community().await;
+    let founder = did_key_secret([0x6E; 32]).0;
+    seed_member(&fix, &founder).await;
+    assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 1);
+    activate_vetter_policy(&fix, DENY_ALL_VETTERS).await;
+    assert_eq!(run_sweep(&fix.state).await.unwrap().revoked, 1);
+    activate_vetter_policy(
+        &fix,
+        vtc_service::policy::default::default_source(
+            vtc_service::policy::PolicyPurpose::VetterEligibility,
+        ),
+    )
+    .await;
+    assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 1);
 }
 
 // ---------------------------------------------------------------------------
