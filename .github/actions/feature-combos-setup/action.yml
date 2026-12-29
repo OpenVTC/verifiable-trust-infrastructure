@@ -20,8 +20,10 @@ inputs:
       Passed to rust-cache's `shared-key`: groups that build mostly the same
       third-party crates can keep one cache between them. Empty: one per job.
     default: ""
-  cache-save:
-    description: Passed to rust-cache's `save`. "false" for the restoring side of a shared cache.
+  cache:
+    description: >
+      "true" restores the build cache (and never saves one). "false" leaves the
+      cache out: for a job that saves, which calls rust-cache itself.
     default: "true"
 
 runs:
@@ -42,9 +44,19 @@ runs:
 
     # mold + compiled third-party crates, keyed per calling job: each group
     # builds its own feature sets, so they never share one (#891). The
-    # exception is the two mediator-backed groups, which pass one
+    # exception is the mediator-backed groups, which pass one
     # `cache-shared-key` (see `features-mediator-vtc` in ci.yml).
-    - uses: ./.github/actions/rust-cache
+    #
+    # Restore only. A save asked for here never happens: the runner runs
+    # rust-cache's post step directly under THIS action, with this action's
+    # inputs, so rust-cache's own `inputs.save` is empty by then and its
+    # `save-if` false, with nothing in the log but a post step of 0.2 s. The
+    # groups stopped saving that way when the input was added (2026-12-13),
+    # and nobody saw it until 2026-12-29. One level of nesting works, so a job
+    # that saves passes `cache: "false"` and calls
+    # ./.github/actions/rust-cache as a step.
+    - if: inputs.cache == 'true'
+      uses: ./.github/actions/rust-cache
       with:
         shared-key: ${{ inputs.cache-shared-key }}
-        save: ${{ inputs.cache-save }}
+        save: "false"

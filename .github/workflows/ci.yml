@@ -1500,8 +1500,9 @@ jobs:
   # it runs in changed. (One exception: the VTA's four mediator-backed test
   # steps are one nextest invocation since 2026-12-13, because their four
   # feature sets compiled the VTA four times; see `features-mediator-vta`.)
-  # The shared preamble (system packages, toolchain, one build cache, per
-  # job) is `.github/actions/feature-combos-setup`.
+  # The shared preamble (system packages, toolchain, restoring a build cache)
+  # is `.github/actions/feature-combos-setup`. Only `features-mediator-vtc`
+  # saves a cache; the groups that share none with it build cold.
   #
   # Each group is gated on its OWN packages: `affects` derives a list from
   # the group's `-p` flags (scripts/ci-feature-combo-pkgs.sh <job-key>), so a
@@ -1807,7 +1808,6 @@ jobs:
       - uses: ./.github/actions/feature-combos-setup
         with:
           cache-shared-key: features-mediator
-          cache-save: "false"
 
       # The same pinned, checksum-verified release the Test jobs install; see
       # the comment on `Install cargo-nextest` in `test-unit` for why it is pinned.
@@ -1909,7 +1909,6 @@ jobs:
       - uses: ./.github/actions/feature-combos-setup
         with:
           cache-shared-key: features-mediator
-          cache-save: "false"
 
       # `room-host`'s mediator listener is behind a non-default feature, so
       # `cargo test --workspace` never compiles it — the same hole the transport
@@ -1944,28 +1943,31 @@ jobs:
         with:
           persist-credentials: false
 
-      # ONE build cache for the mediator-backed groups, saved from here and
-      # only restored by `features-mediator-vta` and
-      # `features-mediator-room-host`. The repository's caches sat
-      # at ~23.8 of the 25 GB allowance when this was split, with evictions
-      # already sending jobs cold, and the single job's cache was 6.45 GB.
-      # Measured on the third-party artifacts each half builds (2026-12-13):
-      # two caches would be ~7.1 GB together; this half's alone is ~4.3 GB.
-      # This half saves because its set is the larger and covers more of the
-      # other's (88% of the VTA half's units, 67% of its bytes; the other way
-      # round, 66% and 45%) and because it is the longer job, so it is the
-      # one that should start warm. The VTA half rebuilds the rest each run
-      # (~0.9 GB, mostly the mediator stack under a different `tokio`
-      # feature set) and still finishes first. The key, `features-mediator`,
-      # is the one the single job's cache had, so it carries on from it.
-      # (Those sizes are of room-host and the VTC together. As of 2026-12-29
-      # there is no entry under this key and the groups build cold, which is
-      # what the time limits here allow for.)
-      # rust-cache strips workspace members before saving, and the workflow's
-      # `CARGO_PROFILE_*_DEBUG=line-tables-only` applies here as everywhere.
+      # ONE build cache for the three mediator-backed groups, saved from here
+      # (main only) and only restored by `features-mediator-vta` and
+      # `features-mediator-room-host`.
+      #
+      # The cache action is a step of its own here, not a part of
+      # feature-combos-setup: called from in there it restores but never saves
+      # (that action says why).
+      #
+      # This job saves because it is the longest and because its crates serve
+      # the others best. Third-party units each group would find in this cache
+      # (unit graphs, 2026-12-29): the VTC all 915, the VTA 746 of 870,
+      # room-host 434 of 688. The rest are the large ones with other features
+      # (trust-tasks-rs, the messaging stack), which both still build.
+      #
+      # Size: a fresh build's third-party crates are ~0.6 GB compressed
+      # (measured on macOS), so expect about 1 GB here. rust-cache keeps the
+      # crates of earlier lockfiles in what it saves, so an entry grows with
+      # every lockfile change; `Test (VTC)`'s went from 2.8 to 4.9 GB in 13
+      # days. The repository's allowance is 25 GB, 20.1 in use on 2026-12-29.
       - uses: ./.github/actions/feature-combos-setup
         with:
-          cache-shared-key: features-mediator
+          cache: "false"
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: features-mediator
 
       # The VTC's TSP **receive** path. `transport-harness` is not a default
       # feature, so `cargo test --workspace` never builds this; and compiling
