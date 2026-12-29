@@ -208,6 +208,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_issuance.rs",
+            // What the retirement of a DID asks for: the contexts that act as it, and its log.
+            "vta-service/src/operations/room_retirement_rights.rs",
             "vta-service/src/operations/standing_documents.rs",
             "vta-service/src/operations/witness.rs",
             "vta-service/src/routes/did_webvh.rs",
@@ -635,6 +637,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_anchor.rs",
+            // What the retirement of a DID asks for: the contexts that act as it, and its log.
+            "vta-service/src/operations/room_retirement_rights.rs",
             "vta-service/src/operations/subject_authority.rs",
             "vta-service/src/operations/subject_exposure.rs",
             "vta-service/src/routes/did_webvh.rs",

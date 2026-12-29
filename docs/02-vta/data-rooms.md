@@ -2662,7 +2662,9 @@ such a change does: `key-mint`, as an administrator of the DID's trust context
 (`permissionDenied`, and the answer says so). A room made without the template, or
 from another DID you already had, is one of those. So is a room whose DID a trust
 context acts as. Your VTA's own DID asks for an administrator of the whole VTA whose
-entry is not narrowed. A retirement that stopped part way asks again when you repeat
+entry is not narrowed. If the DID has an access-control entry, you must be able to write
+that entry too, as to delete the DID. An approval does not stand in for any of this:
+whoever asks for the retirement holds it. A retirement that stopped part way asks again when you repeat
 it, and your VTA carries it on by itself only if whoever asked for it held this. Such
 a retirement recorded by an earlier version waits for a repeat by somebody who does.
 

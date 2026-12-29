@@ -236,7 +236,7 @@ impl Holding {
 
 /// Whether two DIDs name one identity (a did:scid and its log DID alike).
 pub fn same_identity(a: &str, b: &str) -> bool {
-    vta_sdk::notifications::identity(a) == vta_sdk::notifications::identity(b)
+    crate::operations::standing_documents::same_subject(a, b)
 }
 
 /// What says `did`, or its log under any of its names, is held outside this

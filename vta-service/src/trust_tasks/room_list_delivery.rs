@@ -476,6 +476,14 @@ pub(crate) struct DeactivationSchedule {
     due: HashMap<String, (u32, Instant)>,
 }
 
+impl DeactivationSchedule {
+    fn failed(&mut self, room_id: &str, now: Instant) {
+        let entry = self.due.entry(room_id.to_string()).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now + jittered(ceiling(entry.0));
+    }
+}
+
 /// `rooms/owner/retire/0.1` item 6: publish each retired room's deactivating entry to the
 /// hosting service until it is accepted. This sweeper is the one retry owner for it as for
 /// the final list's deliveries; the retire task makes one attempt and leaves the rest here.
@@ -501,13 +509,15 @@ pub(crate) async fn republish_due(
         {
             continue;
         }
-        let covered = match room_retirement_rights::uncovered(state, r).await {
-            Ok(None) => Ok(()),
-            Ok(Some(why)) => Err(vti_common::error::AppError::Forbidden(why)),
-            Err(e) => Err(e),
-        };
-        let published = match covered {
-            Ok(()) => super::room_owner_retire::publish(state, &resolver, &r.room_id).await,
+        let published = match room_retirement_rights::uncovered(state, r).await {
+            Ok(None) => super::room_owner_retire::publish(state, &resolver, &r.room_id).await,
+            Ok(Some(why)) => {
+                schedule.failed(&r.room_id, now);
+                tracing::warn!(security_alert = true, room = %r.room_id, reason = %why,
+                    "a deactivation is signed and not published: its DID still resolves; \
+                     kept, asked about again later");
+                continue;
+            }
             Err(e) => Err(e),
         };
         match published {
@@ -523,9 +533,7 @@ pub(crate) async fn republish_due(
                 accepted.push(r.room_id.clone());
             }
             Err(e) => {
-                let entry = schedule.due.entry(r.room_id.clone()).or_insert((0, now));
-                entry.0 = entry.0.saturating_add(1);
-                entry.1 = now + jittered(ceiling(entry.0));
+                schedule.failed(&r.room_id, now);
                 tracing::warn!(room = %r.room_id, error = %e,
                     "a retired room's deactivation is not yet published; retrying later");
             }

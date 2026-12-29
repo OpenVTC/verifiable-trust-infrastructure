@@ -210,15 +210,22 @@ pub(super) async fn handle_retire(
     // *Repeats*: answered from the record, signing nothing; the kept list delivered again.
     if let Some(r) = held.as_ref().filter(|r| r.complete()) {
         let mut r = r.clone();
-        // A deactivation the retry owner may not publish yet is let go by a caller who holds
-        // what the DID asks for; the answer is the same either way.
+        // A deactivation the retry owner may not publish yet is a step left to do: it is let
+        // go by a caller who holds what the DID asks for, and by no other.
         if r.deactivation
             .as_ref()
             .is_some_and(|d| !d.serverless && !d.published)
-            && let Ok(asked) = rights::require(state, auth, &room_id).await
-            && let Err(e) = keep_asked(state, &mut r, asked).await
         {
-            return app_error_to_reject(&doc, e);
+            let let_go = async {
+                if rights::uncovered(state, &r).await?.is_some() {
+                    let asked = rights::require(state, auth, &room_id).await?;
+                    keep_asked(state, &mut r, asked).await?;
+                }
+                Ok(())
+            };
+            if let Err(e) = let_go.await {
+                return app_error_to_reject(&doc, e);
+            }
         }
         let Some(list) = kept_list(&r) else {
             return app_error_to_reject(&doc, unreadable_list(&room_id));

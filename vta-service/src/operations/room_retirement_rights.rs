@@ -13,13 +13,21 @@
 //! | one that a context acts as, a data room included | an administrator of that context with `key-mint` |
 //! | this VTA's own | an administrator of the whole VTA whose entry is not narrowed |
 //!
+//! Besides, for each but the first, whoever ends the DID must be able to write
+//! the access-control entry it may have, as for its deletion
+//! (`operations::subject_authority`). An approval stands in for none of this:
+//! the task is not one that can be planned, so there is nothing an approver has
+//! seen of what it would end.
+//!
 //! # What is recognised as a data room
 //!
 //! A DID whose first log entry has the document that the `room` template
 //! renders ([`is_room_document`]). The first entry is signed and never changes,
 //! so a room whose keys or services changed later is still one, and no later
-//! change makes another DID one. Making a DID with a chosen document asks for
-//! `key-mint` itself.
+//! change makes another DID one. A DID made with the same document by another
+//! way counts as one too: from a document given by its maker, or from a stored
+//! template that has it. To give the document, or to store the template, asks
+//! for the rights over a DID's keys; to use a stored template does not.
 //!
 //! # When it is asked
 //!
@@ -35,7 +43,7 @@ use serde_json::Value;
 
 use super::key_authority::{self, Change};
 use super::room_retirement::Retirement;
-use super::standing_documents::same_identity;
+use super::standing_documents::same_subject;
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::server::AppState;
@@ -69,10 +77,11 @@ struct Asks {
 }
 
 async fn asks(state: &AppState, did: &str) -> Result<Asks, AppError> {
+    // A context may be recorded with the DID's `did:scid` form.
     let mut contexts: Vec<String> = crate::contexts::list_contexts_strict(&state.contexts_ks)
         .await?
         .into_iter()
-        .filter(|c| c.did.as_deref().is_some_and(|d| same_identity(d, did)))
+        .filter(|c| c.did.as_deref().is_some_and(|d| same_subject(d, did)))
         .map(|c| c.id)
         .collect();
     if key_authority::is_of_this_vta(state, did).await? {
@@ -137,8 +146,9 @@ async fn held(_state: &AppState, _did: &str) -> Result<(bool, Option<String>), A
 
 /// Whether `document` states what the `room` template renders: two methods,
 /// `#key-1` for signatures and `#key-2` for key agreement, and one `#didcomm`
-/// service, with or without the TSP one a DID may be made with. No other
-/// built-in template renders that, nor does a DID made without a template.
+/// service reached through a mediator's DID, with or without the TSP one a DID
+/// may be made with. No other built-in template renders that, nor did an
+/// earlier one: a mediator names the address it is served at.
 #[cfg(feature = "webvh")]
 fn is_room_document(document: &Value) -> bool {
     use super::protocol::document::{TSP_SERVICE_FRAGMENT, TSP_SERVICE_TYPE};
@@ -167,12 +177,24 @@ fn is_room_document(document: &Value) -> bool {
             found == wanted
         })
     };
+    let through_a_mediator = |s: &Value| {
+        s.get("serviceEndpoint")
+            .and_then(Value::as_array)
+            .and_then(|list| match list.as_slice() {
+                [only] => only.get("uri")?.as_str(),
+                _ => None,
+            })
+            .is_some_and(|uri| uri.starts_with("did:"))
+    };
     let services: Option<Vec<(String, &str)>> = document
         .get("service")
         .and_then(Value::as_array)
         .and_then(|list| {
             list.iter()
-                .map(|s| Some((fragment(s.get("id")?)?, s.get("type")?.as_str()?)))
+                .map(|s| {
+                    let named = (fragment(s.get("id")?)?, s.get("type")?.as_str()?);
+                    (named.1 != DIDCOMM.1 || through_a_mediator(s)).then_some(named)
+                })
                 .collect()
         });
     lists("verificationMethod", &["#key-1", "#key-2"])
@@ -212,6 +234,16 @@ pub(crate) async fn require(
     for context in &contexts {
         auth.require_context(context)?;
     }
+    #[cfg(feature = "webvh")]
+    super::subject_authority::require_authority_over_did(
+        Some(super::subject_authority::Subjects::from_state(state)),
+        &state.audit_sink,
+        auth,
+        did,
+        "the retirement of a DID",
+        "trust-task",
+    )
+    .await?;
     Ok(asked)
 }
 
@@ -235,10 +267,42 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The document of the built-in template `name`, with what it is reached at.
+    fn rendered(name: &str) -> Value {
+        let template = vta_sdk::did_templates::load_embedded(name).unwrap();
+        reached(&template.document)
+    }
+
+    fn reached(document: &Value) -> Value {
+        let text = document
+            .to_string()
+            .replace("{MEDIATOR_DID}", "did:web:mediator.example.com")
+            .replace("{URL}", "https://service.example.com");
+        serde_json::from_str(&text).unwrap()
+    }
+
     fn room() -> Value {
-        vta_sdk::did_templates::load_embedded("room")
-            .unwrap()
-            .document
+        rendered("room")
+    }
+
+    /// What the `didcomm-mediator` template rendered before it listed its other
+    /// services: the methods of a data room, at an address of its own.
+    fn earlier_mediator() -> Value {
+        let method = |id: &str| {
+            json!({ "id": format!("{{DID}}{id}"), "type": "Multikey",
+                "controller": "{DID}", "publicKeyMultibase": "z6Mk" })
+        };
+        reached(&json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": "{DID}",
+            "verificationMethod": [method("#key-1"), method("#key-2")],
+            "authentication": ["{DID}#key-1"],
+            "assertionMethod": ["{DID}#key-1"],
+            "keyAgreement": ["{DID}#key-2"],
+            "service": [{ "id": "{DID}#didcomm", "type": "DIDCommMessaging",
+                "serviceEndpoint": {
+                    "uri": "{URL}", "accept": ["didcomm/v2"], "routingKeys": [] } }],
+        }))
     }
 
     /// Of all built-in templates `room` alone renders what is recognised, and a TSP service
@@ -250,10 +314,7 @@ mod tests {
             .iter()
             .chain(KEY_ROLE_BUILTIN_NAMES)
             .copied()
-            .filter(|name| {
-                let template = vta_sdk::did_templates::load_embedded(name).unwrap();
-                is_room_document(&template.document)
-            })
+            .filter(|name| is_room_document(&rendered(name)))
             .collect();
         assert_eq!(found, ["room"]);
         let mut with_tsp = room();
@@ -265,8 +326,25 @@ mod tests {
     }
 
     #[test]
+    fn an_earlier_mediator_is_no_data_room() {
+        assert!(!is_room_document(&earlier_mediator()));
+        // Its address alone is what tells it from one.
+        let mut mediated = earlier_mediator();
+        mediated["service"] = room()["service"].clone();
+        assert!(is_room_document(&mediated), "{mediated}");
+    }
+
+    #[test]
     fn a_document_that_states_anything_else_is_no_data_room() {
-        let service = |id: &str, kind: &str| json!({ "id": id, "type": kind });
+        let via = json!([{ "uri": "did:web:mediator.example.com" }]);
+        let service =
+            |id: &str, kind: &str| json!({ "id": id, "type": kind, "serviceEndpoint": via });
+        let didcomm = |at: Value| json!([{ "id": "{DID}#didcomm", "type": "DIDCommMessaging", "serviceEndpoint": at }]);
+        assert!(is_room_document(&{
+            let mut document = room();
+            document["service"] = didcomm(via.clone());
+            document
+        }));
         for (member, value) in [
             ("verificationMethod", json!([])),
             ("authentication", json!(["{DID}#key-2"])),
@@ -286,6 +364,12 @@ mod tests {
                     service("#rest", "VTARest")
                 ]),
             ),
+            ("service", didcomm(json!("did:web:mediator.example.com"))),
+            ("service", didcomm(via[0].clone())),
+            ("service", didcomm(json!([{ "uri": "https://a.example" }]))),
+            ("service", didcomm(json!([via[0], via[0]]))),
+            ("service", didcomm(json!([]))),
+            ("service", didcomm(json!(null))),
             ("id", json!(null)),
         ] {
             let mut document = room();

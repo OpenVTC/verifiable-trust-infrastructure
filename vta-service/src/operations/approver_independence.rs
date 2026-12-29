@@ -27,7 +27,7 @@ use vti_common::acl::{AclEntry, get_acl_entry};
 use vti_common::auth::session::now_epoch;
 use vti_common::store::KeyspaceHandle;
 
-use super::standing_documents::same_identity;
+use super::standing_documents::same_subject;
 use crate::error::AppError;
 
 /// An entry and those that made it, directly or not.
@@ -94,7 +94,7 @@ impl Origin {
     }
 
     pub(super) fn has(&self, did: &str) -> bool {
-        self.entries.iter().any(|e| same_identity(&e.did, did))
+        self.entries.iter().any(|e| same_subject(&e.did, did))
     }
 
     /// Whether every entry behind both `self` and `other` is one that `holds`
