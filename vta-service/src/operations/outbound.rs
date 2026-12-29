@@ -791,11 +791,8 @@ impl<'a> Outbound<'a> {
 
     /// The seam of `state` for the Trust Task under way: whoever sent it is asked
     /// about again once the peer is looked up. Outside a Trust Task there is
-    /// nobody to ask about, and every send is refused.
-    #[deprecated(
-        note = "it cannot be told whose request it sends for, and refuses outside a \
-                         Trust Task"
-    )]
+    /// nobody to ask about, and every send is refused, so new code should not use
+    /// this.
     pub fn from_app_state(
         state: &'a crate::server::AppState,
         resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,

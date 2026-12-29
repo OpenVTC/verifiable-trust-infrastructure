@@ -122,10 +122,8 @@ pub(crate) async fn rotate_seed_of(
 /// [`rotate_seed_of`], for a caller that has the stores and not the state.
 ///
 /// Whether the caller may do it is read from the state of the Trust Task under
-/// way. Outside one it cannot be read, and the rotation is refused.
-#[deprecated(
-    note = "outside a Trust Task it cannot ask whether its caller may do this, and refuses"
-)]
+/// way. Outside one it cannot be read, and the rotation is refused, so new code
+/// should not use this.
 #[allow(clippy::too_many_arguments)]
 pub async fn rotate_seed(
     keys_ks: &KeyspaceHandle,
@@ -715,7 +713,6 @@ mod tests {
     /// The form that is given the stores reads its caller's entry from the
     /// request under way, and is refused where there is none.
     #[tokio::test]
-    #[allow(deprecated)]
     async fn a_rotation_in_given_stores_asks_the_same() {
         use crate::auth::standing::{ClaimsSource, with_dispatch};
         use vti_common::acl::{AclEntry, Capability, Role, store_acl_entry};

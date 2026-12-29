@@ -419,7 +419,6 @@ mod tests {
 
     /// The seam that is given the state alone sends for that sender only.
     #[tokio::test]
-    #[allow(deprecated)]
     async fn the_seam_of_a_state_sends_for_the_requests_sender() {
         use crate::operations::outbound::{Outbound, ReplyTrust};
         let (state, _dir) = state().await;

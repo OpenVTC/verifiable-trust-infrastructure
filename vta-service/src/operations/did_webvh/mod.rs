@@ -2404,6 +2404,11 @@ pub struct DeleteDidOptions<'a> {
 #[derive(Clone, Copy)]
 struct InternalKeys<'a>(&'a KeyspaceHandle);
 
+// A shared handle, only read from here on: a panic cannot leave it half
+// changed. `DeleteDidOptions` was unwind safe before it had this field.
+impl std::panic::UnwindSafe for InternalKeys<'_> {}
+impl std::panic::RefUnwindSafe for InternalKeys<'_> {}
+
 impl std::fmt::Debug for InternalKeys<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("InternalKeys")
