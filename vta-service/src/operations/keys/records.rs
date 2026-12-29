@@ -1314,6 +1314,10 @@ impl SecretsOf<'_> {
 /// Delete the record of `key_id`, then the stored secret it named, audited.
 /// The record goes first: it is the step that can be refused, and leaves the key
 /// whole. `None` where there was no record.
+///
+/// Nothing but the record names the secret, so where the secret cannot be looked
+/// for now (its store or the seed does not answer) nothing is deleted, and the
+/// caller's next attempt finishes both.
 pub(crate) async fn delete_key_with_secret(
     keys_ks: &KeyspaceHandle,
     secrets: KeySecrets<'_>,
@@ -1323,15 +1327,34 @@ pub(crate) async fn delete_key_with_secret(
     channel: &str,
 ) -> Result<Option<(KeyRecord, SecretFate)>, AppError> {
     // One that does not read names no secret, and is deleted all the same.
-    let record = keys_ks
-        .get_raw(keys::store_key(key_id))
-        .await?
-        .and_then(|raw| serde_json::from_slice::<KeyRecord>(&raw).ok());
+    let raw = keys_ks.get_raw(keys::store_key(key_id)).await?;
+    let record = raw
+        .as_ref()
+        .and_then(|raw| serde_json::from_slice::<KeyRecord>(raw).ok());
+    match &record {
+        Some(record) if has_stored_secret(record) => {
+            secrets.stored_as(keys_ks, record).await?;
+        }
+        None if raw.is_some() => tracing::error!(
+            security_alert = true,
+            key_id,
+            "a key record that cannot be read is deleted; a stored secret it may have had is \
+             not looked for"
+        ),
+        _ => {}
+    }
     crate::operations::key_custody::delete_key_record(keys_ks, key_id).await?;
     let Some(record) = record else {
         return Ok(None);
     };
-    let fate = secrets.destroy(keys_ks, &record).await;
+    // Again after a fault: no later attempt finds the record.
+    let mut fate = secrets.destroy(keys_ks, &record).await;
+    for _ in 0..2 {
+        if !matches!(fate, SecretFate::Failed(_)) {
+            break;
+        }
+        fate = secrets.destroy(keys_ks, &record).await;
+    }
     audit_secret_fate(audit, actor, &record, &fate, channel).await;
     Ok(Some((record, fate)))
 }

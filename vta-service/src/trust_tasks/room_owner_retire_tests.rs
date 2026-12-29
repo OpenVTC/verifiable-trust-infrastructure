@@ -1985,3 +1985,63 @@ async fn rooms_owner_retire_0_1_destroys_nothing_under_a_mark_it_cannot_read() {
     assert!(key_record(&r, &theirs).await.is_some());
     assert!(key_record(&r, &r.room_key).await.is_some());
 }
+
+/// While a stored secret cannot be told to be a key's, its record stays, and the retirement
+/// goes on when it can: the record is all that names the secret.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_key_125_destroys_a_secret_once_it_can_be_read() {
+    let r = retiring(0, true).await;
+    let (inside, brought) = (format!("{}#inside", r.room), format!("{}#brought", r.room));
+    crate::test_support::seed_stored_keys(&r.state, "rooms", &inside, &brought).await;
+    drop(deactivated(&r).await);
+    // No seed at hand, as when its store does not answer.
+    assert!(retire_keys_with(&r, None).await.is_err());
+    assert!(key_record(&r, &brought).await.is_some());
+    assert!(!record(&r).await.unwrap().keys_retired);
+
+    sweep(&r).await;
+    assert!(record(&r).await.unwrap().complete());
+    assert!(key_record(&r, &brought).await.is_none());
+    let left = crate::test_support::stored_secrets(&r.state).await;
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A key whose stored secret is missing, damaged, or perhaps another record's does not hold
+/// the retirement up: its record goes, and that its secret was not found is audited.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_completes_where_a_stored_secret_is_missing_or_damaged() {
+    let r = retiring(0, true).await;
+    let named = |n: &str| format!("{}#{n}", r.room);
+    let (missing_in, missing) = (named("missing-inside"), named("missing"));
+    let (damaged_in, damaged) = (named("damaged-inside"), named("damaged"));
+    let (renamed, brought) = (named("renamed"), named("brought"));
+    crate::test_support::seed_stored_keys(&r.state, "rooms", &missing_in, &missing).await;
+    crate::test_support::seed_stored_keys(&r.state, "rooms", &damaged_in, &damaged).await;
+    crate::test_support::seed_stored_keys(&r.state, "rooms", "old-name", &brought).await;
+    let (internal_ks, imported_ks) = (&r.state.internal_ks, &r.state.imported_ks);
+    let keys_ks = &r.state.keys_ks;
+    internal_ks.remove(format!("internal:{missing_in}")).await.unwrap();
+    imported_ks.remove(format!("secret:{missing}")).await.unwrap();
+    let garbage = || b"damaged".to_vec();
+    internal_ks.insert_raw(format!("internal:{damaged_in}"), garbage()).await.unwrap();
+    imported_ks.insert_raw(format!("secret:{damaged}"), garbage()).await.unwrap();
+    // Renamed by an earlier version, and the record that has its old name does not read.
+    let mut record = key_record(&r, "old-name").await.unwrap();
+    record.key_id = renamed.clone();
+    keys_ks.insert(crate::keys::store_key(&renamed), &record).await.unwrap();
+    keys_ks.insert_raw(crate::keys::store_key("old-name"), garbage()).await.unwrap();
+
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    let rows = r.state.audit_ks.prefix_iter_raw("").await.unwrap();
+    for key in [&missing_in, &missing, &damaged_in, &damaged, &renamed] {
+        assert!(key_record(&r, key).await.is_none(), "{key} is still there");
+        assert!(
+            rows.iter().map(|(_, row)| String::from_utf8_lossy(row)).any(|row| {
+                row.contains("key.secret_destroy") && row.contains("failure") && row.contains(key)
+            }),
+            "no alert for {key}"
+        );
+    }
+    assert!(key_record(&r, &brought).await.is_none());
+}
