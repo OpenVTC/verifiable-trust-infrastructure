@@ -7,7 +7,7 @@ use super::*;
 use crate::operations::did_webvh::key_role_append::{AppendDeps, read_head};
 use crate::operations::did_webvh::key_roles_auto_retire::auto_retire_due;
 use crate::operations::did_webvh::key_roles_held::{self, Step};
-use crate::trust_tasks::{dids_changes, dids_keys_retire, dids_keys_rotate};
+use crate::trust_tasks::{dids_changes, dids_keys, dids_keys_retire, dids_keys_rotate};
 use vta_key_roles::rotate::KeySchedule;
 
 const ROTATE_1_6: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6;
@@ -15,6 +15,7 @@ const LIST: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_1;
 const ADVANCE: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_1;
 const ABORT: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ABORT_0_1;
 const ROTATE_1_3: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3;
+const KEYS_LIST: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_2;
 const DAY: i64 = 86_400;
 const RETIRE: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5;
 
@@ -65,6 +66,7 @@ impl Service {
             LIST => dids_changes::handle_list(state, auth, doc).await,
             ADVANCE => dids_changes::handle_advance(state, auth, doc).await,
             ABORT => dids_changes::handle_abort(state, auth, doc).await,
+            KEYS_LIST => dids_keys::handle_keys_list(state, auth, doc).await,
             RETIRE => dids_keys_retire::handle_keys_retire(state, auth, doc).await,
             _ => dids_keys_rotate::handle_keys_rotate(state, auth, doc).await,
         };
@@ -206,6 +208,34 @@ fn id(change: &Value, member: &str) -> String {
     let list = change[member].as_array().unwrap();
     assert_eq!(list.len(), 1, "{change}");
     list[0].as_str().unwrap().to_string()
+}
+
+/// A key delivered to its holder has no dates before it is published. The
+/// identity's keys and history are listed all the same, without it, and with
+/// its rotation once it is.
+#[tokio::test]
+async fn an_identity_is_listed_with_its_history_while_a_key_is_delivered() {
+    let s = Service::new().await;
+    let list = json!({ "did": s.held.did, "includeHistory": true });
+    let before = s.ask(&s.admin, KEYS_LIST, list.clone()).await;
+    let (change, apply) = s.rotate("messaging").await;
+    let new = id(&change, "successors");
+
+    let b = s.ask(&s.admin, KEYS_LIST, list.clone()).await;
+    assert_eq!(code(&b), "", "{b}");
+    assert_eq!(b["payload"]["projection"], "custody", "{b}");
+    assert_eq!(b["payload"]["rotations"], before["payload"]["rotations"]);
+    assert!(!b["payload"]["roles"].to_string().contains(&new), "{b}");
+
+    let cid = change["changeId"].as_str().unwrap();
+    s.holder_answers(cid, "loaded").await;
+    step!(s, Step::Published { .. });
+    let b = s.ask(&s.admin, KEYS_LIST, list).await;
+    let rotations = b["payload"]["rotations"].to_string();
+    assert!(
+        rotations.contains(apply["previewId"].as_str().unwrap()),
+        "{b}"
+    );
 }
 
 /// The whole of §22.3 with a service that answers: nothing is published before
