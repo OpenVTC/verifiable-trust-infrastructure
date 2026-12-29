@@ -16,6 +16,9 @@
 //! own key — a facilitator's acts never take a member's portal or wallet key (VTI-BRD-051).
 //! Members propose, note and vote with `pnm boards` and `pnm elections`.
 
+// What another party wrote reaches the terminal through `tell!` and `tell_err!` alone.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -27,6 +30,9 @@ use vta_cli_common::render::{
 use vta_sdk::session::TransportChoice;
 use vtc_client::VtcError;
 use vtc_client::boards::{self as wire, task};
+use vtc_client::election_disclosure::{plain, plain_json};
+
+use vta_cli_common::{tell, tell_err};
 
 use crate::vtc::{self as vtc_target, Connected, VtcTarget};
 
@@ -239,6 +245,8 @@ pub fn run_init(command: BoardsCommands) -> CliResult {
     wire::checked(task::CREATE, board.clone())?;
     let text = serde_json::to_string_pretty(&board)? + "\n";
     match out {
+        // This program's own file, to redirect or copy: as written.
+        #[allow(clippy::print_stdout)]
         None => print!("{text}"),
         Some(path) => {
             if path.exists() && !force {
@@ -247,7 +255,7 @@ pub fn run_init(command: BoardsCommands) -> CliResult {
                 );
             }
             std::fs::write(&path, text)?;
-            eprintln!(
+            tell_err!(
                 "{GREEN}wrote{RESET} {} — edit it, then `{} boards create {}`",
                 path.display(),
                 bin_name(),
@@ -336,12 +344,13 @@ fn standing(i: &Value) -> String {
 }
 
 fn print_idea(i: &Value) {
-    println!(
+    let i = &plain_json(i);
+    tell!(
         "{BOLD}{}{RESET}  {DIM}{}{RESET}",
         i["title"].as_str().unwrap_or(""),
         i["ideaId"].as_str().unwrap_or("")
     );
-    println!("  {}", standing(i));
+    tell!("  {}", standing(i));
     let mut meta = vec![author(&i["proposer"])];
     for k in ["format", "topic"] {
         if let Some(v) = i[k].as_str() {
@@ -352,12 +361,12 @@ fn print_idea(i: &Value) {
     if let Some(slot) = i["decision"]["slotId"].as_str() {
         meta.push(format!("slot {slot}"));
     }
-    println!("  {DIM}{}{RESET}", meta.join(" · "));
+    tell!("  {DIM}{}{RESET}", meta.join(" · "));
 }
 
 /// The refusal, with the fix where the code names one.
 fn refusal(vtc: &Connected, err: VtcError, subject: &str) -> Box<dyn std::error::Error> {
-    let text = err.to_string();
+    let text = plain(&err.to_string());
     let bin = bin_name();
     let fix = if text.contains("ballotBoxNotTrusted") {
         Some(format!(
@@ -454,18 +463,19 @@ async fn set_status(
     if is_json_output() {
         return Ok(print_json(&updated)?);
     }
-    println!("{GREEN}{status}{RESET} {BOLD}{board_id}{RESET}");
-    if let Some(c) = serde_json::to_value(&updated)?.get("closing") {
-        println!(
+    tell!("{GREEN}{status}{RESET} {BOLD}{board_id}{RESET}");
+    if let Some(c) = plain_json(&serde_json::to_value(&updated)?).get("closing") {
+        tell!(
             "  voting ended: {} election(s) closed early, their counts final; {} cancelled",
-            c["closedEarly"], c["cancelled"]
+            c["closedEarly"],
+            c["cancelled"]
         );
         let running: Vec<&str> = c["runningToClose"]
             .as_array()
             .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
             .unwrap_or_default();
         if !running.is_empty() {
-            println!(
+            tell!(
                 "  {YELLOW}still running{RESET} (cannot close early, close when their manifest says): {}",
                 running.join(", ")
             );
@@ -488,8 +498,8 @@ async fn run_command(command: BoardsCommands, vtc: &Connected, keyring_key: &str
             if is_json_output() {
                 return Ok(print_json(&created)?);
             }
-            let v = serde_json::to_value(&created)?;
-            println!(
+            let v = plain_json(&serde_json::to_value(&created)?);
+            tell!(
                 "{GREEN}created{RESET} {BOLD}{}{RESET} — {}",
                 v["board"]["boardId"].as_str().unwrap_or(""),
                 v["board"]["title"].as_str().unwrap_or("")
@@ -515,16 +525,16 @@ async fn run_command(command: BoardsCommands, vtc: &Connected, keyring_key: &str
                 return Ok(print_json(&all)?);
             }
             if all.is_empty() {
-                println!("{DIM}no boards{RESET}");
+                tell!("{DIM}no boards{RESET}");
             }
-            for b in &all {
+            for b in all.iter().map(plain_json) {
                 let counts = &b["ideaCounts"];
-                println!(
+                tell!(
                     "{BOLD}{}{RESET}  {DIM}{}{RESET}",
                     b["title"].as_str().unwrap_or(""),
                     b["boardId"].as_str().unwrap_or("")
                 );
-                println!(
+                tell!(
                     "  {} · {} proposed · {} open · {} selected · votes close {}",
                     b["status"].as_str().unwrap_or(""),
                     counts["proposed"].as_u64().unwrap_or(0),
@@ -556,12 +566,13 @@ async fn run_command(command: BoardsCommands, vtc: &Connected, keyring_key: &str
             if is_json_output() {
                 return Ok(print_json(&json!({ "board": board, "ideas": ideas }))?);
             }
-            println!(
+            let board = plain_json(&board);
+            tell!(
                 "{BOLD}{}{RESET}  {}  {DIM}{board_id}{RESET}",
                 board["title"].as_str().unwrap_or(""),
                 board["status"].as_str().unwrap_or("")
             );
-            println!(
+            tell!(
                 "  proposals {} → {} · voting {} → {}",
                 board["proposals"]["opensAt"].as_str().unwrap_or(""),
                 board["proposals"]["closesAt"].as_str().unwrap_or(""),
@@ -569,19 +580,19 @@ async fn run_command(command: BoardsCommands, vtc: &Connected, keyring_key: &str
                 board["voting"]["closesAt"].as_str().unwrap_or("")
             );
             if let Some(r) = board["selectionRule"].as_str() {
-                println!("  {DIM}selection rule: {r}{RESET}");
+                tell!("  {DIM}selection rule: {r}{RESET}");
             }
             for s in board["timetable"].as_array().cloned().unwrap_or_default() {
-                println!(
+                tell!(
                     "  {DIM}slot {} — {} {}{RESET}",
                     s["slotId"].as_str().unwrap_or(""),
                     s["label"].as_str().unwrap_or(""),
                     s["startsAt"].as_str().unwrap_or("")
                 );
             }
-            println!();
+            tell!();
             if ideas.is_empty() {
-                println!("{DIM}no ideas yet{RESET}");
+                tell!("{DIM}no ideas yet{RESET}");
             }
             for i in &ideas {
                 print_idea(i);
@@ -601,7 +612,7 @@ async fn run_command(command: BoardsCommands, vtc: &Connected, keyring_key: &str
             if is_json_output() {
                 return Ok(print_json(&updated)?);
             }
-            println!("{GREEN}updated{RESET} {BOLD}{board_id}{RESET}");
+            tell!("{GREEN}updated{RESET} {BOLD}{board_id}{RESET}");
             Ok(())
         }
         BoardsCommands::Close { board_id } => set_status(vtc, &key, &board_id, "closed").await,
@@ -614,23 +625,25 @@ async fn run_command(command: BoardsCommands, vtc: &Connected, keyring_key: &str
             if is_json_output() {
                 return Ok(print_json(&out)?);
             }
-            let v = serde_json::to_value(&out)?;
-            println!(
+            let v = plain_json(&serde_json::to_value(&out)?);
+            tell!(
                 "{GREEN}deleted{RESET} {BOLD}{board_id}{RESET}: {} idea(s), {} note(s), {} election(s)",
-                v["ideasRemoved"], v["notesRemoved"], v["electionsRemoved"]
+                v["ideasRemoved"],
+                v["notesRemoved"],
+                v["electionsRemoved"]
             );
             match (
                 v["tombstones"]["kept"].as_u64(),
                 v["tombstones"]["removeAt"].as_str(),
             ) {
                 (Some(0) | None, _) => {
-                    println!("  no tombstone kept: nothing of its elections remains")
+                    tell!("  no tombstone kept: nothing of its elections remains")
                 }
-                (Some(n), Some(at)) => println!(
+                (Some(n), Some(at)) => tell!(
                     "  {n} tombstone(s) kept until {at}: each election's identifier, manifest digest \
                      and kept board heads, so receipts stay checkable until then"
                 ),
-                (Some(n), None) => println!("  {n} tombstone(s) kept for ever"),
+                (Some(n), None) => tell!("  {n} tombstone(s) kept for ever"),
             }
             Ok(())
         }
@@ -716,9 +729,9 @@ async fn run_command(command: BoardsCommands, vtc: &Connected, keyring_key: &str
                 return Ok(print_json(&all)?);
             }
             if all.is_empty() {
-                println!("{DIM}no notes{RESET}");
+                tell!("{DIM}no notes{RESET}");
             }
-            for n in &all {
+            for n in all.iter().map(plain_json) {
                 let state = n["state"].as_str().unwrap_or("");
                 let mark = match state {
                     "hidden" => format!(
@@ -728,8 +741,8 @@ async fn run_command(command: BoardsCommands, vtc: &Connected, keyring_key: &str
                     "withdrawn" => format!("{DIM}[withdrawn]{RESET} "),
                     _ => String::new(),
                 };
-                println!("  {mark}{}", n["text"].as_str().unwrap_or(""));
-                println!(
+                tell!("  {mark}{}", n["text"].as_str().unwrap_or(""));
+                tell!(
                     "    {DIM}{} · on {} · {}{RESET}",
                     author(&n["author"]),
                     n["ideaId"].as_str().unwrap_or("the board"),
@@ -746,7 +759,7 @@ async fn run_command(command: BoardsCommands, vtc: &Connected, keyring_key: &str
             if is_json_output() {
                 return Ok(print_json(&hidden)?);
             }
-            println!("{GREEN}hidden{RESET} {BOLD}{note_id}{RESET}");
+            tell!("{GREEN}hidden{RESET} {BOLD}{note_id}{RESET}");
             Ok(())
         }
         BoardsCommands::Unhide { note_id } => {
@@ -757,7 +770,7 @@ async fn run_command(command: BoardsCommands, vtc: &Connected, keyring_key: &str
             if is_json_output() {
                 return Ok(print_json(&shown)?);
             }
-            println!("{GREEN}shown again{RESET} {BOLD}{note_id}{RESET}");
+            tell!("{GREEN}shown again{RESET} {BOLD}{note_id}{RESET}");
             Ok(())
         }
         BoardsCommands::Facilitators(cmd) => facilitators(c, vtc, &key, cmd).await,
@@ -786,7 +799,7 @@ async fn facilitators(
             (
                 board_id,
                 format!("appointed {entry_id}"),
-                serde_json::to_value(&out)?,
+                plain_json(&serde_json::to_value(&out)?),
             )
         }
         FacilitatorsCommands::Remove {
@@ -804,7 +817,7 @@ async fn facilitators(
             (
                 board_id,
                 format!("removed {entry_id}"),
-                serde_json::to_value(&out)?,
+                plain_json(&serde_json::to_value(&out)?),
             )
         }
         FacilitatorsCommands::List { board_id } => {
@@ -815,10 +828,10 @@ async fn facilitators(
             if is_json_output() {
                 return Ok(print_json(&out)?);
             }
-            let v = serde_json::to_value(&out)?;
+            let v = plain_json(&serde_json::to_value(&out)?);
             let rows = v["facilitators"].as_array().cloned().unwrap_or_default();
             if rows.is_empty() {
-                println!(
+                tell!(
                     "{DIM}nobody is appointed to {board_id}; holders of vtc.boards.manage for every \
                      board facilitate it{RESET}"
                 );
@@ -828,32 +841,32 @@ async fn facilitators(
                     .as_str()
                     .map(|b| format!(" by {b}"))
                     .unwrap_or_default();
-                print!(
-                    "{BOLD}{}{RESET}  since {}{by}",
-                    r["entryId"].as_str().unwrap_or_default(),
-                    r["appointedAt"].as_str().unwrap_or_default()
-                );
-                match r["reviewEndsAt"].as_str() {
-                    Some(at) => println!(
+                let review = r["reviewEndsAt"].as_str().map(|at| {
+                    format!(
                         "  {YELLOW}under review{RESET}: withdrawn at {at} unless an administrator \
                          re-affirms it"
-                    ),
-                    None => println!(),
-                }
+                    )
+                });
+                tell!(
+                    "{BOLD}{}{RESET}  since {}{by}{}",
+                    r["entryId"].as_str().unwrap_or_default(),
+                    r["appointedAt"].as_str().unwrap_or_default(),
+                    review.unwrap_or_default()
+                );
             }
             return Ok(());
         }
     };
-    println!("{GREEN}{verb}{RESET} on {BOLD}{board_id}{RESET}");
+    tell!("{GREEN}{verb}{RESET} on {BOLD}{board_id}{RESET}");
     let list = entries["facilitators"]
         .as_array()
         .cloned()
         .unwrap_or_default();
     if list.is_empty() {
-        println!("  {DIM}no facilitator is appointed now{RESET}");
+        tell!("  {DIM}no facilitator is appointed now{RESET}");
     } else {
         let names: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
-        println!("  appointed: {}", names.join(", "));
+        tell!("  appointed: {}", names.join(", "));
     }
     Ok(())
 }

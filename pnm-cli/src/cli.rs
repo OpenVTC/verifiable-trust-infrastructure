@@ -715,6 +715,15 @@ pub(crate) enum ElectionCommands {
         /// Send the cast at once rather than after a random pause of up to 20 seconds.
         #[arg(long)]
         no_delay: bool,
+        /// Go on without asking you to confirm your answers at the terminal. Needs
+        /// `--manifest-digest`, which says the election they are for.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Vote only if the election still has this manifest digest, the one `elections show`
+        /// printed. Required where you are not asked: with `--yes` or `--json`, or without a
+        /// terminal.
+        #[arg(long, value_name = "DIGEST")]
+        manifest_digest: Option<String>,
         #[command(flatten)]
         target: ElectionTarget,
     },
@@ -4130,9 +4139,8 @@ pub(crate) enum WebvhCommands {
     ///
     /// **Non-interactive:** supply `--document <file>` (and
     /// optionally per-field flags) or `--options-file <file>` for
-    /// scripted updates. Witness changes need `--options-file`
-    /// because the multibase-id wire shape is awkward to express
-    /// on the command line.
+    /// scripted updates. Witnesses aren't supported yet: an options
+    /// file naming some is refused.
     ///
     /// The DID's top-level `id` is treated as a permanent
     /// commitment from the first LogEntry — changing it in the
@@ -4738,9 +4746,8 @@ pub(crate) enum DidMgmtDidCommands {
     ///
     /// **Non-interactive:** supply `--document <file>` (and
     /// optionally per-field flags) or `--options-file <file>` for
-    /// scripted updates. Witness changes need `--options-file`
-    /// because the multibase-id wire shape is awkward to express
-    /// on the command line.
+    /// scripted updates. Witnesses aren't supported yet: an options
+    /// file naming some is refused.
     Edit {
         /// The DID to edit.
         #[arg(long)]

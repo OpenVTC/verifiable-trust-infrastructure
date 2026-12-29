@@ -109,6 +109,10 @@ pub type RoleLayout = crate::specs::vta::did_templates::create::v3_4::RoleLayout
 /// The `schemaVersion` at which the `keys` block became expressible.
 pub const SCHEMA_VERSION_KEYS_BLOCK: u32 = 2;
 
+/// The witnesses a DID would be created with. Refused until that is supported:
+/// see [`render`].
+const WITNESSES_VAR: &str = "WITNESSES";
+
 /// Placeholder names supplied automatically by the renderer. They cannot
 /// appear in a template's `requiredVars` or `optionalVars` — callers and
 /// templates declare only the things the renderer doesn't already know.
@@ -586,6 +590,10 @@ pub enum TemplateError {
         "reserved variable name '{0}' cannot appear in requiredVars/optionalVars — it is supplied automatically by the renderer"
     )]
     ReservedVar(String),
+
+    /// A variable this build cannot act on, supplied with a value.
+    #[error("template variable '{name}' is refused: {reason}")]
+    UnsupportedVar { name: String, reason: String },
 
     #[error(
         "builtin template '{0}' not found (available: ai-agent, ai-agent-peer, ballot-box, did-host-didcomm, did-host-http, did-host-http-didcomm, did-host-http-tsp, did-host-tsp, didcomm-mediator, dtg-witness, push-gateway, room, room-host, swiyu-verifier, trust-registry, vta-admin, vtc-event, vtc-group, vtc-host, vtc-host-classical; key-role: persona-key-roles, vta-key-roles, vtc-key-roles, vtn-key-roles)"

@@ -22,6 +22,9 @@ pub mod error;
 pub mod external;
 pub mod hpke;
 pub mod nonce;
+// A proof of possession is a compact JWS, whose reader is behind `proof-verify`.
+#[cfg(feature = "proof-verify")]
+pub mod possession;
 pub mod request;
 pub mod storage;
 pub mod template_bootstrap;

@@ -537,6 +537,24 @@ async fn require_capability(
     super::helpers::require_capability(state, auth, doc, cap, &format!("vault {action}")).await
 }
 
+/// Whether the caller still stands as this dispatch found it and still carries
+/// `cap`, asked after the wait on its DID document and before a secret sealed to
+/// it leaves.
+async fn still_allowed(
+    state: &AppState,
+    auth: &AuthClaims,
+    cap: Capability,
+) -> Result<(), AppError> {
+    crate::auth::standing::recheck(state, auth).await?;
+    if crate::operations::acl::caller_has_capability(&state.acl_ks, auth, cap).await {
+        return Ok(());
+    }
+    Err(AppError::Forbidden(format!(
+        "{} no longer carries the {cap:?} capability",
+        auth.did
+    )))
+}
+
 /// Reject if the caller may not act in `context_id` (when one is supplied).
 ///
 /// Delegates to [`AuthClaims::has_context_access`] — the predicate the REST
@@ -1205,6 +1223,40 @@ pub(super) async fn handle_upsert(
         return app_error_to_reject(&doc, e);
     }
 
+    // And a key of the entry's own DID: signing with it names that key's
+    // method, which is whose signature it is.
+    if let VaultSecret::DidSelfIssued {
+        did,
+        signing_key_id,
+        ..
+    }
+    | VaultSecret::DidcommPeer {
+        peer_did: did,
+        signing_key_id,
+        ..
+    } = &secret
+    {
+        use crate::operations::persona::{PersonaStores, Relationship};
+        let mut judged = Ok(());
+        // Its key for either purpose: the DID may list it for one alone.
+        for relationship in [Relationship::Authentication, Relationship::AssertionMethod] {
+            judged = crate::operations::vault::entry_signing_key(
+                PersonaStores::from_state(state),
+                did,
+                signing_key_id,
+                relationship,
+            )
+            .await
+            .map(|_| ());
+            if judged.is_ok() {
+                break;
+            }
+        }
+        if let Err(e) = judged {
+            return app_error_to_reject(&doc, e);
+        }
+    }
+
     if !secret.matches_kind(req.secret_kind) {
         return reject_with(
             &doc,
@@ -1690,6 +1742,7 @@ pub(super) async fn handle_release(
         stored,
         req.ttl_seconds_hint,
         super::transport::audit_channel(),
+        still_allowed(state, auth, Capability::FillRelease),
     )
     .await
     {
@@ -1811,6 +1864,7 @@ pub(super) async fn handle_proxy_login(
         req.target,
         req.nonce,
         req.ttl_seconds_hint,
+        still_allowed(state, auth, Capability::ProxyLogin),
     )
     .await
     {
@@ -2013,6 +2067,49 @@ impl crate::operations::vault::oob_sign_in::RemoteApproval for StateRemoteApprov
     }
 }
 
+/// The refusal to sign as an entry's principal whose document is `pq`: every
+/// recipient refuses the one classical proof this task attaches from such a
+/// signer. `None` for any other principal, and for an entry with none, which
+/// the signer refuses. `policyDeny`, which every served version declares.
+async fn refuse_pq_principal(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    entry_id: &str,
+    stored: &StoredVaultEntry,
+) -> Option<TrustTaskOutcome> {
+    let principal = VaultEntry::principal_did_from_secret(&stored.secret)?;
+    let persona = crate::operations::persona::PersonaStores::from_state(state);
+    match crate::operations::vault::pq_principal::declares_pq(persona, &principal).await {
+        Ok(false) => return None,
+        Ok(true) => {}
+        Err(e) => return Some(app_error_to_reject(doc, e)),
+    }
+    crate::audit::record_with_detail_best_effort(
+        &state.audit_sink,
+        "vault.sign-trust-task.refused",
+        &auth.did,
+        Some(entry_id),
+        "denied",
+        Some(super::helpers::TRANSPORT_TRUST_TASK),
+        Some(&stored.entry.context_id),
+        Some("policyDeny pq-principal"),
+    )
+    .await;
+    Some(reject_with(
+        doc,
+        RejectReason::TaskFailed {
+            reason: format!(
+                "vault/sign-trust-task:policyDeny — {principal} is a `pq` identity: every \
+                 recipient requires an ML-DSA proof from it, and the vault signs with one \
+                 classical proof. Set the identity to `hybrid`, or sign with a client that holds \
+                 its keys"
+            ),
+            details: Some(serde_json::json!({ "principalDid": principal })),
+        },
+    ))
+}
+
 /// The audit action of a `vault/sign-trust-task` signature: what the dispatch
 /// spine's generic vault row names it, so the trail reads as it did when the
 /// spine wrote it.
@@ -2193,6 +2290,16 @@ async fn sign_trust_task(
     // (enumeration resistance).
     if let Some(reject) = refuse_if_not_active(&doc, "sign-trust-task", &stored.entry) {
         return reject;
+    }
+
+    if let Err(e) = crate::operations::room_act::refuse_cleartext_for_sealed_room(
+        state,
+        &req.unsigned_envelope,
+        None,
+    )
+    .await
+    {
+        return app_error_to_reject(&doc, e);
     }
 
     // A step-up applies here only where the operator's policy rules ask for
@@ -2410,6 +2517,10 @@ async fn sign_trust_task(
         }
     };
 
+    if let Some(refusal) = refuse_pq_principal(state, auth, &doc, &req.entry_id, &stored).await {
+        return refusal;
+    }
+
     // Validate the envelope against the entry's principal identity and sign
     // (operations layer; P2.4). The typed `SignTrustTaskError` maps back to the
     // canonical spec reject codes.
@@ -2428,6 +2539,8 @@ async fn sign_trust_task(
         &state.key_engine,
         crate::operations::persona::PersonaStores::from_state(state),
         &stored.entry.context_id,
+        auth,
+        &crate::operations::standing_documents::StandingGate::from_state(state).await,
         &stored.secret,
         &unsigned_envelope,
         approval_uv,

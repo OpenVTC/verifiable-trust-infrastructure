@@ -48,6 +48,22 @@ pub struct ExportDeps<'a> {
     /// document: what a bundle for one is checked against.
     pub webs_ks: &'a KeyspaceHandle,
     pub engine: &'a crate::keys::engine::KeyEngine,
+    /// See [`PersonaStores::approvers`](super::persona::PersonaStores).
+    pub approvers: Option<&'a super::approvers::Approvers>,
+}
+
+impl ExportDeps<'_> {
+    /// The stores a DID's own document is read from.
+    pub(crate) fn persona_stores(&self) -> super::persona::PersonaStores<'_> {
+        super::persona::PersonaStores {
+            approvers: self.approvers,
+            keys_ks: self.keys_ks,
+            #[cfg(feature = "webvh")]
+            webvh_ks: self.webvh_ks,
+            #[cfg(feature = "webs")]
+            webs_ks: self.webs_ks,
+        }
+    }
 }
 
 /// Every private key of `context_id`'s own DID, for the service that operates it.
@@ -236,6 +252,7 @@ pub async fn build_did_secrets_bundle(
                 deps.imported_ks,
                 deps.contexts_ks,
                 deps.acl_ks,
+                deps.persona_stores(),
                 deps.engine,
                 deps.audit,
                 auth,
@@ -285,7 +302,20 @@ pub async fn build_did_secrets_bundle(
     // audit row does: the guard is only as good as its evidence.
     #[cfg(feature = "webvh")]
     if !secrets.is_empty() {
-        crate::webvh_store::mark_secrets_exported(deps.webvh_ks, &did, channel).await?;
+        // Who took them, where the release knows: an offline one runs as the
+        // local authority and is sealed to a one-time key.
+        let credential = match export_channel {
+            ExportChannel::Local(_) => None,
+            _ => Some(auth.did.as_str()),
+        };
+        super::dids::holder_record::record_exported(
+            deps.webvh_ks,
+            deps.acl_ks,
+            &did,
+            credential,
+            channel,
+        )
+        .await?;
     }
     let mut bundle = DidSecretsBundle { did, secrets };
     restrict_to_webs_document(deps, &mut bundle).await;
@@ -377,6 +407,7 @@ pub async fn credential_from_key_offline(
         deps.imported_ks,
         deps.contexts_ks,
         deps.acl_ks,
+        deps.persona_stores(),
         deps.engine,
         deps.audit,
         auth,
@@ -556,6 +587,7 @@ mod tests {
         audit: vta_audit::SharedAuditSink,
         acl_ks: KeyspaceHandle,
         plans_ks: KeyspaceHandle,
+        approvers: crate::operations::approvers::Approvers,
         #[cfg(feature = "webvh")]
         webvh_ks: KeyspaceHandle,
         webs_ks: KeyspaceHandle,
@@ -581,6 +613,7 @@ mod tests {
             ),
             acl_ks: store.keyspace(crate::keyspaces::ACL).unwrap(),
             plans_ks: store.keyspace(crate::keyspaces::DIDS_PLANS).unwrap(),
+            approvers: crate::test_support::stored_approvers(&store),
             #[cfg(feature = "webvh")]
             webvh_ks: store.keyspace(crate::keyspaces::WEBVH).unwrap(),
             webs_ks: store.keyspace(crate::keyspaces::WEBS).unwrap(),
@@ -596,6 +629,7 @@ mod tests {
 
     fn deps_of(env: &TestEnv) -> ExportDeps<'_> {
         ExportDeps {
+            approvers: Some(&env.approvers),
             keys_ks: &env.keys_ks,
             contexts_ks: &env.contexts_ks,
             imported_ks: &env.imported_ks,

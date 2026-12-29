@@ -70,6 +70,8 @@ pub struct RegisterDidWithServerResult {
     pub log_entry_count: u32,
     /// The account the host opened, when this registered by `admission`.
     pub account: Option<crate::webvh_host::HostingAccount>,
+    /// What the operator should know of it, in sentences.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Error)]
@@ -103,6 +105,10 @@ pub enum RegisterDidWithServerError {
     /// is what made the real cause unreachable.
     #[error("publish to server failed: {0}")]
     Publish(AppError),
+    /// Another party owns the DID's key changes (VTI-KEY-226): the log held
+    /// here may be behind the one it publishes, and is not pushed.
+    #[error("{0}")]
+    NotOwner(String),
     #[error("storage error: {0}")]
     Storage(String),
     #[error("could not derive URL from DID `{did}`: {reason}")]
@@ -158,11 +164,44 @@ pub async fn register_did_with_server(
         .ok_or_else(|| RegisterDidWithServerError::DidNotFound(params.did.clone()))?;
     let snapshot = RecordSnapshot::capture(&record);
 
+    // A restore detaches every hosted DID, so this is what an operator runs
+    // next: for a DID handed over since the backup, it would put the older log
+    // over the new owner's.
+    if let Some(owner) =
+        crate::operations::dids::holder_record::other_owner(deps.webvh_ks, &record.did).await?
+    {
+        return Err(RegisterDidWithServerError::NotOwner(
+            crate::operations::dids::holder_record::not_owner(&record.did, &owner),
+        ));
+    }
+
     if record.server_id != SERVERLESS_MARKER {
         return Err(RegisterDidWithServerError::AlreadyServerManaged {
             did: params.did.clone(),
             server_id: record.server_id.clone(),
         });
+    }
+
+    // `force` takes a slot that holds another log. For a log signed elsewhere
+    // the party that signs it may still publish there.
+    let mut warnings = Vec::new();
+    if params.force
+        && crate::operations::dids::holder_record::row(deps.webvh_ks, &record.did)
+            .await?
+            .imported_at
+            .is_some()
+    {
+        tracing::warn!(
+            did = %record.did,
+            server_id = %params.server_id,
+            "registering an imported log with `force`"
+        );
+        warnings.push(format!(
+            "the log of {} was imported and is now registered with `force`: if another party \
+             still publishes this DID, its newer log may have been replaced. Record who owns \
+             it, offline, with `vta holders set-owner`",
+            record.did
+        ));
     }
 
     // 2. Look up the target server.
@@ -174,6 +213,26 @@ pub async fn register_did_with_server(
     let did_log = webvh_store::get_did_log(deps.webvh_ks, &params.did)
         .await?
         .ok_or_else(|| RegisterDidWithServerError::LogMissing(params.did.clone()))?;
+
+    // A log that a key of another context than the record's added to is not
+    // made the DID's by publishing it.
+    if super::log_check::authorized_elsewhere(
+        deps.webvh_ks,
+        deps.keys_ks,
+        deps.contexts_ks,
+        &params.did,
+        &did_log,
+    )
+    .await?
+    {
+        return Err(RegisterDidWithServerError::Publish(AppError::Conflict(
+            format!(
+                "the stored log of {} was signed with a key of another context than its record's, \
+                 so it is not published; `vta did-mgmt dids check-logs` says what to do",
+                params.did
+            ),
+        )));
+    }
 
     // 4. Atomic claim-and-publish on the host (`did/register/0.1`).
     //    Single round-trip equivalent of `request_uri` + `publish_did`,
@@ -335,6 +394,7 @@ pub async fn register_did_with_server(
         server_id: record.server_id,
         log_entry_count,
         account,
+        warnings,
     })
 }
 
@@ -447,6 +507,8 @@ mod tests {
         bridge: &'a Arc<DIDCommBridge>,
     ) -> super::super::WebvhDeps<'a> {
         super::super::WebvhDeps {
+            approvers: None,
+            acl_ks: None,
             // Registering a DID with a server never deletes one.
             delete_cascade: None,
             keys_ks: webvh_ks,

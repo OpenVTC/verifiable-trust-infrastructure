@@ -156,6 +156,9 @@ pub struct AppendDeps<'a> {
     pub acl_ks: &'a KeyspaceHandle,
     pub webvh_ks: &'a KeyspaceHandle,
     pub plans_ks: &'a KeyspaceHandle,
+    /// The entries that sign as an identity, which a `pq` posture is refused
+    /// for (`vault::pq_principal`).
+    pub vault_ks: &'a KeyspaceHandle,
     /// The `provisioned:` markers and the audit trail: what the held-key
     /// guard reads (`holder_guard`, VTI-KEY-227).
     pub collection_ks: &'a KeyspaceHandle,
@@ -202,6 +205,7 @@ impl<'a> AppendDeps<'a> {
             acl_ks: &s.acl_ks,
             webvh_ks: &s.webvh_ks,
             plans_ks: &s.dids_plans_ks,
+            vault_ks: &s.vault_ks,
             collection_ks: &s.collection_ks,
             audit_ks: &s.audit_ks,
             audit: &s.audit_sink,
@@ -688,6 +692,9 @@ async fn sign_entry(
 
     let state = state_from_jsonl_pub(&head.log)
         .map_err(|e| AppError::Internal(format!("read the log of {did}: {e}")))?;
+    // Before the update key signs anything: a head that names witnesses takes
+    // no entry this VTA can complete.
+    super::update::refuse_witnessed_log(&did, &state).map_err(AppError::from)?;
     let prior_time = state
         .log_entries()
         .last()
@@ -1256,6 +1263,7 @@ pub async fn apply_for(
                     deps.acl_ks,
                     did,
                     head.ttl,
+                    &head.document,
                 )
                 .await?;
                 crate::operations::dids::role_keys::snapshot_holders(

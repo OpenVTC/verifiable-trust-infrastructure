@@ -2,6 +2,197 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.115.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.114.0...vta-service-v0.115.0) — 2026-12-29
+
+
+### Added
+
+- **vta-service**: Tell holders of a key change and take their answers ([#3586](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3586))
+
+* feat(vta-service): keep a record of who holds and who owns each DID's keys
+
+  A key change can only wait for a service if the VTA knows which service holds the keys. The VTA recorded that a DID's keys had left it, not to whom.
+
+  - Record the credential each release went to, beside the ACL's own rows, which now also keep when keys were first released and what the holder last proved.
+  - Record which party changes a DID's keys. While that is another VTA or a service, every change here is refused with vta/dids:notOwner.
+  - Add 'vta holders list', 'clear' and 'set-owner', offline and audited, to look at the record and correct it.
+
+  A build from before this one ignores a recorded owner. did:webs identities are not covered yet.
+
+- **vta-service**: Keep a record of who holds and who owns each DID's keys ([#3575](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3575))
+
+* feat(vta-service): keep a record of who holds and who owns each DID's keys
+
+  A key change can only wait for a service if the VTA knows which service holds the keys. The VTA recorded that a DID's keys had left it, not to whom.
+
+  - Record the credential each release went to, beside the ACL's own rows, which now also keep when keys were first released and what the holder last proved.
+  - Record which party changes a DID's keys. While that is another VTA or a service, every change here is refused with vta/dids:notOwner.
+  - Add 'vta holders list', 'clear' and 'set-owner', offline and audited, to look at the record and correct it.
+
+  A build from before this one ignores a recorded owner. did:webs identities are not covered yet.
+
+- **vta-service**: Hold a replaced messaging key for the delivery wait too ([#3573](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3573))
+
+* feat(vta-service): hold a replaced messaging key for the delivery wait too
+
+  A key removed from an identity's document was held for decryption for the document's cache horizon only. A sender may seal to it until the last cache expires, and the mediator may then keep the message until its own expiry, so a message sent in time could arrive after the key was gone.
+
+  The hold is now the cache horizon plus the time a mediator may keep a message: seven days while the mediator's expiry is unknown, nothing where the document names no mediator. A hold recorded before this change keeps its value.
+
+
+
+### Fixed
+
+- **vta-service**: A passkey sign-in takes only a current authentication key
+
+The key that answers `/auth/passkey-login/finish` has to be listed under
+  `authentication` in the subject's DID document, and not be marked as revoked or
+  expired. The same holds where a passkey answers a step-up. An enrolled passkey
+  is always listed there, so signing in with one is unchanged.
+
+- **vta**: An access entry moves to a new key at most twice in ten minutes
+
+- `acl/swap-key`, claiming a bootstrap entry and an administrator that
+    provisioning mints in place of another count as moves. A further one is
+    refused until the older of the last two is ten minutes old, and the refusal
+    says when that is.
+  - A request that names a DID whose entry has moved is refused. A caller who may
+    read the entry is told the DID it has now, also by `vta acl` on the host.
+  - A DID that an entry left holds no other entry while that entry exists. The
+    entry itself may move back.
+  - An administrator that provisioning mints in place of another carries over the
+    capabilities of the one it replaces only when it is the first to replace it.
+  - Disabling or wiping a device finds its entry again when it moved meanwhile.
+
+  The moves are stored in rows of their own beside the entries, `moved-at:` and
+  `moved-to:`. An entry without them has never moved.
+
+- **vta**: Decide a request by what its caller holds when it is carried out
+
+- The caller's access-control entry and session are read again right before a
+    task runs, over REST, DIDComm and TSP, and by the passkey routes. What was
+    reduced meanwhile counts for that request. Where the entry or the session is
+    gone, a REST client gets 401 and signs in again.
+  - An access-control entry is written only by a caller whose own entry still says
+    what it did when the task began.
+  - Releasing a vault secret, a proxy login, a credential of another service and
+    provisioning ask once more before they hand anything out.
+
+  A request that is refused because its caller's access changed can be sent again.
+
+- **vta-service**: A deferred presentation presents what its approval listed
+
+- An approval presents the credentials and claims the operator's list named, or
+    nothing. It counts once, and runs to its end whatever happens to the caller's
+    connection.
+  - The approval id is made by the VTA. Read it from
+    `credential-exchange/pending/list`.
+  - The number and the size of waiting requests are limited, and one answer of the
+    list can be shortened. It then says how many more wait.
+
+  Requests that wait from before the update are listed but can only be denied. The
+  verifier asks again.
+
+- **vault**: A received credential replaces only its own holder's
+
+An id that is in use is replaced only by the context that holds it. Any other is
+  refused with a conflict. The record and its context are stored in one write. A
+  witness session's accept follows the same rule.
+
+- **rooms**: Decide whether a room is sealed from what its members hold
+
+- A VTA that holds keys for a room signs no cleartext write to it, and `pnm`
+    takes no cleartext answer for it. Open rooms are read and written as before.
+  - A room's group is founded only with the room's own key.
+  - The clients show text from a room, its host or a community as plain text.
+  - The console says whether the author signed a downloaded file's digest.
+
+  Update the VTA before `pnm` and the browser plugin: with an older VTA they
+  refuse files of open rooms.
+
+- **auth**: A session answers only to its own token and subject
+
+- An access token is accepted only for the subject of its session, and only
+    while it is the token that session issued.
+  - A login, and a refresh, store the session together with its token.
+  - The assurance level is read from the session. A step-up counts only while its
+    window is open.
+  - A signed sign-in document must name its signer as the issuer.
+  - A signed Trust Task is verified as its issuer's by default. The check that
+    returns only the signer has a name that says so; the old name is deprecated.
+
+- **vta**: Act for another DID only with authority over its entry
+
+A caller signs a document that acts at this VTA as another DID, releases that
+  DID's keys, changes its document or deletes it only if the caller could itself
+  write that DID's access-control entry. The rule covers every task and every way
+  in, and is audited.
+
+  - A DID log is imported only once it verifies, and only for a DID this VTA does
+    not keep yet. Stored logs are checked at every start.
+  - A DID's log is signed only with keys of the context its record is in.
+  - A new key record is stored only where none is, under a name of its own DID.
+  - The stored secret of an imported or internal key is used only for that key.
+    Such a key keeps its name.
+  - A backup, a restore and what reaches the whole VTA need an administrator whose
+    entry is not narrowed.
+  - `keys/derive-and-sign` signs its payload framed, as `keys/sign` does. A program
+    that checks such a signature must frame the payload too.
+
+  For operators: with the VTA stopped, run `vta keys check` and
+  `vta did-mgmt dids check-logs` after the update. docs/02-vta/did-webvh-update.md
+  says what to do with each finding.
+
+- **vta-service**: Sign requests with both proofs where the recipient needs them ([#3587](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3587))
+
+* fix(vta-service): guard raising the posture of a DID whose keys a service holds
+
+  `vta/dids/posture/set` refused to lower the posture of a DID whose keys are held outside the VTA, but raised one freely. A raise publishes keys the holder has never had: an ML-DSA-65 key under `authentication`, and ML-KEM keys that senders then encrypt to. The holder can't decrypt those messages, and a recipient that requires the ML-DSA proof refuses what it signs. A new key has to be delivered and acknowledged before it is published (VTI-KEY-228).
+
+  The held-key guard now covers a raise as it covers a lowering, at the preview and at the apply: refused with `vta/dids:heldElsewhere`, naming the new keys and the safe sequence, unless the holder break is acknowledged, which is audited. For the mediator the VTA connects through it is `vta/dids:wouldStrandTransport`, with no online override. The VTA's own identity, and a posture that mints no key a holder uses, are unaffected.
+
+  The comments on the operational ML-DSA-65 key said it signs TSP only, and that Trust Task requests keep one Ed25519 proof. CONVENTIONS §21.2 and §21.5 and VTI-KEY-223 say otherwise. They now quote the rule and say what is not done yet.
+
+- **vta-service**: Guard raising the posture of a DID whose keys a service holds ([#3574](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3574))
+
+`vta/dids/posture/set` refused to lower the posture of a DID whose keys are held outside the VTA, but raised one freely. A raise publishes keys the holder has never had: an ML-DSA-65 key under `authentication`, and ML-KEM keys that senders then encrypt to. The holder can't decrypt those messages, and a recipient that requires the ML-DSA proof refuses what it signs. A new key has to be delivered and acknowledged before it is published (VTI-KEY-228).
+
+  The held-key guard now covers a raise as it covers a lowering, at the preview and at the apply: refused with `vta/dids:heldElsewhere`, naming the new keys and the safe sequence, unless the holder break is acknowledged, which is audited. For the mediator the VTA connects through it is `vta/dids:wouldStrandTransport`, with no online override. The VTA's own identity, and a posture that mints no key a holder uses, are unaffected.
+
+  The comments on the operational ML-DSA-65 key said it signs TSP only, and that Trust Task requests keep one Ed25519 proof. CONVENTIONS §21.2 and §21.5 and VTI-KEY-223 say otherwise. They now quote the rule and say what is not done yet.
+
+- **vta**: Refuse witnesses until their proofs can be collected ([#3571](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3571))
+
+* fix(vta): refuse witnesses until their proofs can be collected
+
+  Setting `witnesses` in an update of an ordinary DID succeeded, and every
+  entry after it then failed with "Couldn't find secret for witness": the
+  VTA does not collect witness proofs yet, and the entry that removes the
+  witnesses needs them too. The DID could not be updated, rotated or
+  deactivated again.
+
+  - An update naming witnesses is refused before anything is written, with
+    the framework's malformedRequest: the task declares no code for it. An
+    update that leaves them alone is unaffected.
+  - A DID whose log already names witnesses is refused every new entry with
+    a message that says why, before any key is minted or signed with. The
+    same check covers rotation, deactivation and the key-role append.
+  - A WITNESSES value a template's document does not use is refused. The
+    room, vtc-group and vtc-event built-ins declared the variable and
+    dropped it.
+  - The room anchor's refusal no longer advises configuring witnesses.
+
+
+
+## [0.114.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.113.0...vta-service-v0.114.0) — 2026-12-27
+
+
+### Added
+
+- **vta-service**: Require a signing decision for each newly pinned type ([#3555](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3555))
+- **vta-service**: Voters and trustees take part in voting/election/register/0.5 elections ([#3554](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3554))
+
+
 ## [0.113.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.112.0...vta-service-v0.113.0) — 2026-12-27
 
 

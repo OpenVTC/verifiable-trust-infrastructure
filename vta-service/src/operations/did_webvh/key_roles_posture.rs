@@ -42,8 +42,8 @@ use vta_key_roles::plan::{
     requires_bound_step_up,
 };
 use vta_key_roles::posture::{
-    CryptoPosture, OWN_IDENTITY_CLASSICAL, POSTURE_UNSUPPORTED, PlanOptions, PostureRefusal,
-    RoleKeyChange,
+    CryptoPosture, OWN_IDENTITY_CLASSICAL, POSTURE_UNSUPPORTED, PlanOptions, PlannedKey,
+    PostureRefusal, RoleKeyChange,
 };
 use vta_key_roles::role_keys::{KeySlot, PendingKey, RoleKeyRefusal, RoleKeyRequest};
 use vta_key_roles::{RoleKey, registry};
@@ -396,6 +396,9 @@ async fn set(
         }
         .into());
     }
+    if request.posture == CryptoPosture::Pq {
+        refuse_pq_for_vault_signer(deps, did).await?;
+    }
     if request.posture == CryptoPosture::Pq && !own_identity_reaches_pq(deps).await? {
         return Err(refused(
             OWN_IDENTITY_CLASSICAL,
@@ -414,6 +417,9 @@ async fn set(
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
         return Err(not_found(did));
     };
+    // Another owner's change to make (VTI-KEY-226): at the preview and again
+    // at the apply.
+    holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri).await?;
     let opts = PlanOptions::new(
         request.attestation_key_type,
         !head.next_key_hashes.is_empty(),
@@ -438,26 +444,9 @@ async fn set(
             details: Some(json!({ "missing": ["key assurance level 2"] })),
         });
     }
-    // Lowering a posture retires the keys the higher one published —
-    // an ML-KEM or hybrid key a holder outside this VTA decrypts with — in
-    // the entry that publishes the change (VTI-KEY-233, VTI-KEY-231;
-    // `holder_guard`). At the preview and again at the apply.
-    let retired: Vec<String> = change
-        .roles
-        .iter()
-        .filter(|r| holder_guard::holder_may_hold(r.role))
-        .flat_map(|r| {
-            r.retire.iter().map(move |k| {
-                format!(
-                    "{} ({} in `{}`)",
-                    k.verification_method.as_deref().unwrap_or("a key"),
-                    k.key_type,
-                    r.role
-                )
-            })
-        })
-        .collect();
-    if !retired.is_empty() {
+    // At the preview and again at the apply. Never for the VTA's own identity,
+    // whose holder is this process: it loads the new keys itself.
+    if !own && let Some(brk) = holder_break(&change, request.posture) {
         holder_guard::check(
             deps.guard_stores(),
             Family::Dids,
@@ -466,14 +455,7 @@ async fn set(
             &log_did,
             type_uri,
             raw,
-            Break::Planned {
-                what: format!(
-                    "moving it to `{}` retires {}",
-                    request.posture,
-                    retired.join(", ")
-                ),
-                safe: redeliver_after("a posture change"),
-            },
+            brk,
         )
         .await?;
     }
@@ -505,6 +487,77 @@ async fn set(
     Ok(KeyRolePosture::Previewed {
         held: !request.dry_run && !change.is_empty() && step_up(&change),
         response,
+    })
+}
+
+/// Refuse `pq` for an identity a vault entry signs as: `vault/sign-trust-task`
+/// attaches one classical proof, and every verifier refuses that from a `pq`
+/// signer, so each document it signs would be refused. `hybrid` is allowed:
+/// only a `hybrid` or `pq` recipient asks for the second proof then.
+async fn refuse_pq_for_vault_signer(
+    deps: &AppendDeps<'_>,
+    did: &str,
+) -> Result<(), KeyRolePostureError> {
+    let Some(log_did) = webvh_store::log_did_for(deps.webvh_ks, did).await? else {
+        return Err(not_found(did));
+    };
+    let entries = crate::operations::vault::pq_principal::signing_entries(
+        deps.vault_ks,
+        deps.webvh_ks,
+        &log_did,
+    )
+    .await?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    Err(refused(
+        POSTURE_UNSUPPORTED,
+        format!(
+            "{did} signs through the vault ({}), and the vault signs with one classical proof, \
+             which every recipient refuses from a `pq` identity. Set `hybrid` instead, or remove \
+             or archive those entries first",
+            entries.join(", ")
+        ),
+    ))
+}
+
+/// What `change` does to a holder outside this VTA (`holder_guard`), or `None`
+/// when it touches no key one can hold.
+///
+/// - **Raising** a posture publishes keys the holder has never had, minted at
+///   the apply: senders encrypt to an ML-KEM or hybrid key it cannot decrypt
+///   with, and recipients that require the ML-DSA proof refuse what it signs
+///   without one. A new key is delivered and acknowledged before it is
+///   published (VTI-KEY-228); until this VTA can do that here, the change is
+///   refused as one that removes a held key is.
+/// - **Lowering** one retires a key the holder decrypts or signs with, in the
+///   entry that publishes the change (VTI-KEY-233).
+fn holder_break(change: &RoleKeyChange, posture: CryptoPosture) -> Option<Break> {
+    let name = |(role, k): (IdentityKeyRole, &PlannedKey)| {
+        holder_guard::holder_may_hold(role).then(|| match &k.verification_method {
+            Some(vm) => format!("{vm} ({} in `{role}`)", k.key_type),
+            None => format!("a new {} key in `{role}`", k.key_type),
+        })
+    };
+    let minted: Vec<String> = change.mints().filter_map(name).collect();
+    let retired: Vec<String> = change.retirements().filter_map(name).collect();
+    let mut does = Vec::new();
+    if !minted.is_empty() {
+        does.push(format!("publishes {}", minted.join(", ")));
+    }
+    if !retired.is_empty() {
+        does.push(format!("retires {}", retired.join(", ")));
+    }
+    if does.is_empty() {
+        return None;
+    }
+    Some(Break::Planned {
+        what: format!("moving it to `{posture}` {}", does.join(" and ")),
+        safe: if minted.is_empty() {
+            redeliver_after("a posture change")
+        } else {
+            holder_guard::deliver_before_raise()
+        },
     })
 }
 

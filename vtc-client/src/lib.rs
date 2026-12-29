@@ -121,6 +121,7 @@ pub mod acl;
 pub mod actions;
 pub mod boards;
 mod connect;
+pub mod election_disclosure;
 pub mod elections;
 pub mod git_ns;
 pub mod members;
@@ -353,7 +354,7 @@ pub enum VtcError {
     /// Over HTTPS, `body` is a refusal document whose proof verified as the
     /// community's (or this client's own description of a local failure);
     /// a refusal with no proof is [`HttpStatus`](Self::HttpStatus) instead.
-    #[error("VTC returned HTTP {status}: {body}")]
+    #[error("VTC returned HTTP {status}: {}", shown(body))]
     Http { status: u16, body: String },
     /// An HTTPS request was refused with a non-success status and a body that
     /// is not a document the community signed: not JSON (a proxy's `502`), or
@@ -414,7 +415,7 @@ pub enum VtcError {
     /// [`Http`](Self::Http): it does not say the resource is absent, and
     /// reading it as though it did would send an operator after a member that
     /// may well exist.
-    #[error("not found ({code}): {message}")]
+    #[error("not found ({}): {}", shown(code), shown(message))]
     NotFound {
         /// The declared error code, as the VTC sent it.
         code: String,
@@ -453,7 +454,7 @@ pub enum VtcError {
     /// `code` is the community's own (`auth/oob/request:purposeUnsupported`,
     /// …) or this client's (`wrongCommunity`, `audienceNotServed`,
     /// `linkTooLong`, `unexpectedShape`).
-    #[error("sign-in refused ({code}): {message}")]
+    #[error("sign-in refused ({}): {}", shown(code), shown(message))]
     SignIn {
         code: String,
         message: String,
@@ -467,7 +468,7 @@ pub enum VtcError {
     /// endpoint — so a caller reads the specification's `code` and the
     /// refusal's `details` (an inline step-up request, say) the same way
     /// whichever transport carried the task.
-    #[error("the VTC refused the request: {document}")]
+    #[error("the VTC refused the request: {}", shown(document))]
     Refused {
         /// The `trust-task-error` document, serialized.
         document: String,
@@ -479,7 +480,7 @@ pub enum VtcError {
     /// Not a refusal by the community. A caller must not read it as "the
     /// request did not happen": the community may have acted before the answer
     /// was lost or altered, so check state before sending it again.
-    #[error("the reply from {vtc_did} (HTTP {status}) was not believed: {reason}")]
+    #[error("the reply from {vtc_did} (HTTP {status}) was not believed: {}", shown(&reason.to_string()))]
     UnverifiedReply {
         /// The community this client is bound to.
         vtc_did: String,
@@ -493,13 +494,19 @@ pub enum VtcError {
     /// (`trust-task-next-step/0.1`, VTI-APV-017). It completes itself when
     /// enough of them approve; nothing is to be sent again. Follow it with
     /// [`VtcClient::show_action`].
-    #[error("sent for approval as action {action_id}: {message}")]
+    #[error("sent for approval as action {}: {}", shown(action_id), shown(message))]
     Parked {
         /// The action to follow.
         action_id: String,
         /// The VTC's own sentence, e.g. "Sent for approval — 1 of 2 …".
         message: String,
     },
+}
+
+/// What a VTC wrote, as an error's text carries it: characters that would drive a terminal
+/// or split a log line escaped, and bounded. The field keeps what was sent.
+fn shown(text: &str) -> String {
+    vta_sdk::untrusted_text::sanitize_display_bounded(text, 8192)
 }
 
 impl VtcError {
@@ -2379,26 +2386,66 @@ impl VtcClient {
         }
     }
 
-    /// Restore the community's state from a backup envelope. Unrestricted
+    /// Upload a backup envelope and preview or restore it, in one call:
+    /// [`upload_backup`](Self::upload_backup), then
+    /// [`finalize_backup_import`](Self::finalize_backup_import). Unrestricted
     /// administrator. **Over a DIDComm or TSP session only**, as
     /// [`export_backup`](Self::export_backup).
     ///
-    /// The envelope is uploaded with the `backup/*` chunked transfer
-    /// (`initiate-import`, `put-chunk` per chunk) and applied by
-    /// `finalize-import`, which carries the password. With `confirm` false
-    /// this is a preview: the VTC decrypts and counts the rows and changes
-    /// nothing. With `confirm` true it **replaces** the community's state, and
-    /// the reply's `status` is `committed`.
+    /// The VTC restores (`confirm` true) only after a step-up bound to the
+    /// uploaded bundle, which this call cannot answer: each call uploads
+    /// another. Use the two steps to restore.
     pub async fn import_backup(
         &self,
         backup: &serde_json::Value,
         password: &str,
         confirm: bool,
     ) -> Result<serde_json::Value, VtcError> {
-        use vti_specs::backup::{
-            finalize_import::v0_1 as finalize, initiate_import::v0_1 as initiate,
-            put_chunk::v0_1 as put_chunk,
-        };
+        let bundle_id = self.upload_backup(backup).await?;
+        self.finalize_backup_import(&bundle_id, password, confirm)
+            .await
+    }
+
+    /// Preview or restore an uploaded backup (`backup/finalize-import/0.1`).
+    ///
+    /// With `confirm` false this is a preview: the VTC decrypts and counts
+    /// the rows and changes nothing. With `confirm` true it **replaces** the
+    /// community's state, and the reply's `status` is `committed`.
+    ///
+    /// # Errors
+    /// A restore needs a passkey gesture bound to this bundle: the
+    /// [`VtcError::Refused`] that asks for it carries it
+    /// ([`git_ns::step_up_request`]). Once it is made, call this again with
+    /// the same `bundle_id`. [`VtcError::Parked`] when other administrators
+    /// have to approve: the restore runs when they have.
+    pub async fn finalize_backup_import(
+        &self,
+        bundle_id: &str,
+        password: &str,
+        confirm: bool,
+    ) -> Result<serde_json::Value, VtcError> {
+        use vti_specs::backup::finalize_import::v0_1 as finalize;
+        let type_uri = <finalize::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+        let payload = serde_json::json!({
+            "bundleId": bundle_id, "password": password, "confirm": confirm,
+        });
+        // The whole refusal is wanted, for the step-up in it.
+        #[cfg(feature = "didcomm")]
+        if self.documents.is_some() {
+            return self
+                .session_task(type_uri, payload, finalize::ERROR_CODES)
+                .await;
+        }
+        self.backup_document(type_uri, payload, finalize::ERROR_CODES)
+            .await
+    }
+
+    /// Upload a backup envelope with the `backup/*` chunked transfer
+    /// (`initiate-import`, `put-chunk` per chunk) and return its bundle id,
+    /// for [`finalize_backup_import`](Self::finalize_backup_import). The VTC
+    /// drops a bundle five minutes after its last use.
+    pub async fn upload_backup(&self, backup: &serde_json::Value) -> Result<String, VtcError> {
+        use vti_specs::backup::{initiate_import::v0_1 as initiate, put_chunk::v0_1 as put_chunk};
         let bytes = serde_json::to_vec(backup).map_err(|e| VtcError::Http {
             status: 0,
             body: format!("serialise the backup: {e}"),
@@ -2442,12 +2489,7 @@ impl VtcClient {
             )
             .await?;
         }
-        self.backup_document(
-            <finalize::Payload as trust_tasks_rs::Payload>::TYPE_URI,
-            serde_json::json!({ "bundleId": bundle_id, "password": password, "confirm": confirm }),
-            finalize::ERROR_CODES,
-        )
-        .await
+        Ok(bundle_id)
     }
 
     /// One `backup/*` document over this client's session, or a refusal when

@@ -51,7 +51,7 @@ use vta_sdk::protocols::did_management::{
     servers::{
         ListWebvhServerDomainsBody, ListWebvhServersBody, ReconcileWebvhServerDidsBody,
         RegisterDidWithServerBody, RegisterDidWithServerResultBody, RegisterWebvhServerBody,
-        RemoveWebvhServerBody,
+        RemoveWebvhServerBody, WARNINGS_EXT,
     },
     update::{RotateDidWebvhKeysBody, UpdateDidWebvhBody},
 };
@@ -201,6 +201,13 @@ async fn refuse_held_key_change(
         .is_some_and(|own| holder_guard::same_identity(own, log_did))
     {
         return None;
+    }
+    // Before what holds it: an acknowledgement must not be asked for, or
+    // audited, for a change another party's ownership refuses anyway.
+    if let Err(e) =
+        operations::dids::holder_record::refuse_other_owner(&state.webvh_ks, &record.did).await
+    {
+        return Some(app_error_to_reject(doc, e));
     }
     let log = match vta_webvh::webvh_store::get_did_log(&state.webvh_ks, &record.did).await {
         Ok(Some(log)) => log,
@@ -1079,6 +1086,8 @@ pub(super) async fn handle_dids_register_with_server(
                 did: result.did,
                 server_id: result.server_id,
                 log_entry_count: result.log_entry_count,
+                ext: (!result.warnings.is_empty())
+                    .then(|| serde_json::json!({ WARNINGS_EXT: result.warnings })),
             },
         ),
         Err(e) => app_error_to_reject(&doc, map_register_err(e)),
@@ -1098,7 +1107,9 @@ fn map_register_err(e: RegisterDidWithServerError) -> AppError {
         E::DidNotFound(msg) | E::ServerNotFound(msg) | E::LogMissing(msg) => {
             AppError::NotFound(msg)
         }
-        E::AlreadyServerManaged { .. } | E::Conflict(_) => AppError::Conflict(e.to_string()),
+        E::AlreadyServerManaged { .. } | E::Conflict(_) | E::NotOwner(_) => {
+            AppError::Conflict(e.to_string())
+        }
         E::Transport(msg) => AppError::Internal(format!("publish: {msg}")),
         // Pass the host's typed rejection through untouched — see
         // `RegisterDidWithServerError::Publish`.

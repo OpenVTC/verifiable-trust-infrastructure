@@ -445,6 +445,16 @@ async fn vti_ctx_035_holder_rows_survive_a_round_trip() {
             .await
             .unwrap()
     );
+    // As it is stored: the release itself stamps when it first happened.
+    let recorded = vti_common::acl::list_secrets_holders(&acl).await.unwrap();
+    let [row] = recorded.as_slice() else {
+        panic!("one holder of record: {recorded:?}");
+    };
+    assert_eq!(
+        (&row.entry, &row.subject, &row.did),
+        (&holder.entry, &holder.subject, &holder.did)
+    );
+    assert!(row.first_released_at.is_some());
     let config = test_app_config(source.data_dir.clone());
     let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
 
@@ -455,7 +465,7 @@ async fn vti_ctx_035_holder_rows_survive_a_round_trip() {
         vti_common::acl::list_secrets_holders(&restored)
             .await
             .unwrap(),
-        vec![holder]
+        recorded
     );
 }
 
@@ -770,11 +780,26 @@ async fn applying_a_restore_twice_is_the_same_as_once() {
         b"secret",
     )
     .await;
+    let tie = |context: &str| vta_support::ties::Tie {
+        did: "did:web:kept.example".into(),
+        context: Some(context.into()),
+        stated: vta_support::ties::Stated::default(),
+    };
+    let webvh_of = |target: &BackupTarget<'_>| target.keyspace(vta_keyspaces::WEBVH).unwrap();
+    vta_support::ties::keep(
+        &webvh_of(&target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED)),
+        &tie("of-the-backup"),
+    )
+    .await
+    .unwrap();
     let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
 
     let target = open_test_store().await;
     let seed_store = MemSeedStore::new(&TARGET_SEED);
     let before = target_for(&target, BackupEnvironment::Hardened, &TARGET_SEED);
+    vta_support::ties::keep(&webvh_of(&before), &tie("of-this-vta"))
+        .await
+        .unwrap();
     let config_lock = tokio::sync::RwLock::new(test_app_config(target.data_dir.clone()));
     stage_import(
         payload,
@@ -805,6 +830,10 @@ async fn applying_a_restore_twice_is_the_same_as_once() {
     };
     second.apply(&after, &mut config).await.unwrap();
     second.finish(&after).await.unwrap();
+    // What both knew of a DID is kept, and once.
+    let kept = vta_support::ties::all(&webvh_of(&after)).await.unwrap();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(kept.contains(&tie("of-the-backup")) && kept.contains(&tie("of-this-vta")));
 
     assert_eq!(
         get(&after.keyspace(vta_keyspaces::VAULT).unwrap(), "vault:1").await,

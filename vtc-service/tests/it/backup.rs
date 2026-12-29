@@ -135,6 +135,75 @@ async fn full_state_roundtrip_restores_rows_and_bundle() {
     );
 }
 
+/// An import copies the configuration file before it changes anything, stops when it cannot, and
+/// leaves the file alone when it already says what the backup does.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_import_keeps_the_config_file_or_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let a = TestVtc::builder().vtc_did(VTC_DID).build().await;
+    a.state.config.write().await.vtc_name = Some("From the backup".into());
+    let a_store = PlaintextSecretStore::new(a.data_dir());
+    a_store.set(b"signing-bundle-A").await.unwrap();
+    let envelope = export_backup(&a.state, &a_store, PW, false).await.unwrap();
+
+    let b = TestVtc::builder().vtc_did(VTC_DID).build().await;
+    let folder = b.data_dir().join("etc");
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("config.toml");
+    let before = format!("# The operator's own.\nvtc_did = \"{VTC_DID}\"\n");
+    std::fs::write(&path, &before).unwrap();
+    set_config_path(&b.state, path.clone()).await;
+    let b_store = PlaintextSecretStore::new(b.data_dir());
+    b.state
+        .members_ks
+        .insert_raw(b"m:here".to_vec(), b"row".to_vec())
+        .await
+        .unwrap();
+
+    let mode =
+        |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o500);
+    // Root writes anywhere.
+    if std::fs::write(folder.join("probe"), "").is_err() {
+        let err = import_backup(&b.state, &b_store, &envelope, PW, true)
+            .await
+            .expect_err("no copy could be kept");
+        let said = format!("{err:?}");
+        assert!(said.contains("Nothing was changed"), "{said}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(
+            !vtc_service::backup::import_in_progress(&b.state.config_ks)
+                .await
+                .unwrap()
+        );
+        let kept = b.state.members_ks.get_raw(b"m:here".to_vec()).await;
+        assert_eq!(kept.unwrap().as_deref(), Some(&b"row"[..]));
+    }
+    mode(0o700);
+
+    import_backup(&b.state, &b_store, &envelope, PW, true)
+        .await
+        .unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("From the backup"), "{written}");
+
+    // The same again: nothing to write, so the file is not opened, and no copy is needed.
+    let marked = format!("# Still the operator's.\n{written}");
+    std::fs::write(&path, &marked).unwrap();
+    mode(0o500);
+    let again = import_backup(&b.state, &b_store, &envelope, PW, true).await;
+    mode(0o700);
+    again.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), marked);
+    let names = std::fs::read_dir(&folder).unwrap();
+    assert!(
+        names
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .all(|name| !name.contains("before-import"))
+    );
+}
+
 /// **A restore never lowers a key assurance floor** (L-E): each restored
 /// `key_assurance_floor:` row is merged with the one already recorded, the
 /// higher winning; a floor the backup does not carry is kept; one only the

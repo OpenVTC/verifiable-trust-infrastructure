@@ -75,6 +75,7 @@ async fn signed_reply(type_uri: &str, payload: serde_json::Value) -> serde_json:
     let (vta_did, vta_priv) = did_key_from_seed(0x20);
     let mut doc: trust_tasks_rs::TrustTask<serde_json::Value> = serde_json::from_value(json!({
         "id": "urn:uuid:00000000-0000-4000-8000-000000000000",
+        "issuer": vta_did,
         "type": type_uri,
         "issuedAt": "2026-01-01T00:00:00Z",
         "payload": payload,

@@ -137,7 +137,8 @@ use vta_sdk::protocols::device_management::{
     WakeHandle,
 };
 use vta_sdk::protocols::did_management::servers::{
-    AgentOnlyDid, HostOnlyDid, ListWebvhServerDomainsBody, ListWebvhServerDomainsResultBody,
+    AgentOnlyDid, HELD_HERE_EXT, HeldHereSlot, HostOnlyDid, ListWebvhServerDomainsBody,
+    ListWebvhServerDomainsResultBody, OTHER_OWNER_EXT, OtherOwnerSlot,
     ReconcileWebvhServerDidsBody, ReconcileWebvhServerDidsResultBody, RetireOrphanSlotBody,
     RetireOrphanSlotResultBody, WebvhServerDomainEntry,
 };
@@ -1551,6 +1552,19 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         context_id: "production".into(),
                     }],
                     in_both: 14,
+                    ext: Some(serde_json::json!({
+                        OTHER_OWNER_EXT: [OtherOwnerSlot::new(
+                            "attract-case",
+                            "did:webvh:QmZ4rT9xK2mN8vB5cD1sA7wE3fH6jL0pQ:did.example.com:attract-case",
+                            "the VTA did:web:vta.example",
+                            true,
+                        )],
+                        HELD_HERE_EXT: [HeldHereSlot::new(
+                            "quiet-harbour",
+                            "did:webvh:QmZ4rT9xK2mN8vB5cD1sA7wE3fH6jL0pQ:did.example.com:quiet-harbour",
+                            None,
+                        )],
+                    })),
                 })
             ),
         ),
@@ -12487,6 +12501,32 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_CONTEXTS_SECRETS_ADOPTED_0_2,
+            (
+                json!({
+                    "changeId": "urn:uuid:5f0e7d21-6c3b-4a9e-9d10-2b3c4d5e6f70",
+                    "did": "did:webvh:QmExample:example.com:rooms:host-1",
+                    "phase": "loaded",
+                    "bundleDigest": "0".repeat(64),
+                    "proofs": [{
+                        "keyId": "did:webvh:QmExample:example.com:rooms:host-1#key-2",
+                        "value": "hR3vN8kQ1mT6wY0zA4cE7gJ2lO5qS9uX3bD6fH8iK1n",
+                    }],
+                }),
+                parses::<ctx::secrets::adopted::v0_2::Payload>,
+                validates::<ctx::secrets::adopted::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "changeId": "urn:uuid:5f0e7d21-6c3b-4a9e-9d10-2b3c4d5e6f70",
+                    "phase": "loaded",
+                    "recordedAt": "2027-01-10T09:00:21Z",
+                    "nextNoticeAfter": "2027-01-11T09:05:00Z",
+                }),
+                parses::<ctx::secrets::adopted::v0_2::Response>,
+            ),
+        ),
+        (
             uris::TASK_CONTEXTS_PREVIEW_DELETE_2_0,
             (
                 json!({ "id": "personal" }),
@@ -12769,7 +12809,8 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<wv::dids::register_with_server::v1_0::Payload>,
             ),
             (
-                json!({ "did": did, "serverId": "prod", "logEntryCount": 4 }),
+                json!({ "did": did, "serverId": "prod", "logEntryCount": 4,
+                  "ext": { vta_sdk::protocols::did_management::servers::WARNINGS_EXT: ["a sentence"] } }),
                 parses::<wv::dids::register_with_server::v1_0::Response>,
             ),
         ),

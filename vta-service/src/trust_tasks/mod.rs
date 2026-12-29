@@ -75,6 +75,7 @@ use serde_json::Value;
 use trust_tasks_rs::TrustTask;
 
 use crate::auth::AuthClaims;
+use crate::auth::standing::{self, ClaimsSource};
 use crate::clock;
 use crate::error::AppError;
 use crate::server::AppState;
@@ -87,6 +88,7 @@ mod attestation;
 mod audit;
 #[cfg(test)]
 mod audit_coverage;
+#[allow(deprecated)] // still calls the proof verifier by its former name
 pub(crate) mod auth;
 mod backup;
 /// The ceremony-task predicate + the zero-authority claim an unenrolled
@@ -143,6 +145,8 @@ mod external;
 #[cfg(feature = "hcp")]
 pub(crate) mod hcp;
 mod health;
+#[cfg(feature = "webvh")]
+pub(crate) mod held_changes;
 mod helpers;
 mod idempotency;
 mod key_names;
@@ -710,7 +714,7 @@ pub async fn dispatch_trust_task(
     // the extractor, and a bad one is refused there — never downgraded to
     // anonymous. The route sits behind the unauthenticated limiter for exactly
     // the requests this lets through anonymously (`rate_limit::apply_trust_tasks`).
-    let auth = match auth {
+    let (auth, source) = match auth {
         Some(auth) => {
             // Charged once the caller is authenticated and before any work, to
             // its own share and the appliance budget (VTI-TRN-029,
@@ -726,7 +730,7 @@ pub async fn dispatch_trust_task(
                     refused.retry_after_secs(),
                 ));
             }
-            auth
+            (auth, ClaimsSource::Bearer)
         }
         None => {
             let type_uri = ceremony::peek_type_uri(&body);
@@ -737,7 +741,7 @@ pub async fn dispatch_trust_task(
                             "an anonymous request is limited to {PUBLIC_TASK_BODY_LIMIT} bytes"
                         )));
                     }
-                    anonymous_claims()
+                    (anonymous_claims(), ClaimsSource::Unbacked)
                 }
                 _ => {
                     return Err(AppError::Unauthorized(
@@ -751,10 +755,11 @@ pub async fn dispatch_trust_task(
     // operator put in front of this process, and the plaintext exists there.
     let outcome = transport::with_binding(
         "https",
-        dispatch_trust_task_core(
+        dispatch_spine(
             &state,
             &auth,
-            &body,
+            source,
+            SpineInput::Bytes(&body),
             transport::TransportConfidentiality::HopByHop,
         ),
     )
@@ -1274,17 +1279,130 @@ pub(crate) struct ReplyKeyRefusal {
 pub(crate) async fn own_reply_keys(
     state: &AppState,
 ) -> Option<Result<Vec<affinidi_secrets_resolver::secrets::Secret>, ReplyKeyRefusal>> {
-    use crate::operations::own_identity::ReplyPqKey;
     // One snapshot: the operational id and what replies' post-quantum proof is
     // read from, switched together, never a mix of before and after.
     let ids = state.own_keys.snapshot();
-    let (Some(resolver), Some(vm_id)) = (state.secrets_resolver.as_ref(), ids.signing.clone())
-    else {
-        return None;
+    own_keys_of(state.secrets_resolver.as_deref()?, &ids).await
+}
+
+/// The keys a request this VTA sends to `recipient` is signed with: those of a
+/// reply ([`own_reply_keys`]) where one classical proof would be refused
+/// ([`need_both_proofs`]), its operational key alone otherwise. `None` and
+/// `Some(Err)` as for a reply, the second only for a request that needs what
+/// cannot be signed.
+pub(crate) async fn own_request_keys(
+    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    peers: Option<&crate::store::KeyspaceHandle>,
+    secrets: &affinidi_tdk::secrets_resolver::ThreadedSecretsResolver,
+    ids: &crate::operations::own_identity::OwnKeyIds,
+    recipient: Option<&str>,
+) -> Option<Result<Vec<affinidi_secrets_resolver::secrets::Secret>, ReplyKeyRefusal>> {
+    use crate::operations::own_identity::ReplyPqKey;
+    if need_both_proofs(did_resolver, peers, ids, &[recipient]).await == [true] {
+        return own_keys_of(secrets, ids).await;
+    }
+    own_keys_of(secrets, &ids.clone().with_reply_pq(ReplyPqKey::None)).await
+}
+
+/// Whether a request from this VTA to each of `recipients` needs its ML-DSA
+/// proof too: one answer each, in their order.
+///
+/// What this VTA's own document asks for is read with its ids, from its own
+/// store (`OwnKeyIds::reply_pq`), and decides first. Only a VTA it leaves the
+/// question to reads the recipients' documents, all at once
+/// (`operations::request_proofs`).
+async fn need_both_proofs(
+    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    peers: Option<&crate::store::KeyspaceHandle>,
+    ids: &crate::operations::own_identity::OwnKeyIds,
+    recipients: &[Option<&str>],
+) -> Vec<bool> {
+    use crate::operations::own_identity::ReplyPqKey;
+    match ids.reply_pq {
+        ReplyPqKey::None => vec![false; recipients.len()],
+        // Unreadable: it may be `pq`, so the request is refused for want of
+        // that proof (`own_keys_of`), never signed with one classical proof.
+        ReplyPqKey::MlDsa65Always(_) | ReplyPqKey::Unreadable => vec![true; recipients.len()],
+        ReplyPqKey::MlDsa65(_) | ReplyPqKey::NotSignable => {
+            let named: Vec<&str> = recipients.iter().flatten().copied().collect();
+            let mut needs =
+                crate::operations::request_proofs::need_proof_sets(did_resolver, peers, &named)
+                    .await
+                    .into_iter();
+            recipients
+                .iter()
+                .map(|r| r.is_some() && needs.next().unwrap_or(false))
+                .collect()
+        }
+    }
+}
+
+/// The keys an approval prompt this VTA signs for `recipient` is signed with:
+/// `classical`, its operational key as [`load_operational_secret`] loads it,
+/// and its ML-DSA key too where [`own_request_keys`] would add it.
+pub(crate) async fn own_prompt_keys(
+    state: &AppState,
+    classical: affinidi_secrets_resolver::secrets::Secret,
+    recipient: Option<&str>,
+) -> Result<Vec<affinidi_secrets_resolver::secrets::Secret>, crate::error::AppError> {
+    let mut keys = own_prompt_keys_each(state, classical, &[recipient]).await?;
+    Ok(keys.pop().unwrap_or_default())
+}
+
+/// [`own_prompt_keys`] for each of the `recipients` of one request, in their
+/// order. Their documents are read at the same time, under one limit.
+pub(crate) async fn own_prompt_keys_each(
+    state: &AppState,
+    classical: affinidi_secrets_resolver::secrets::Secret,
+    recipients: &[Option<&str>],
+) -> Result<Vec<Vec<affinidi_secrets_resolver::secrets::Secret>>, crate::error::AppError> {
+    let ids = state.own_keys.snapshot();
+    let one = vec![classical];
+    let needs = need_both_proofs(
+        state.did_resolver.as_ref(),
+        Some(&state.service_state_ks),
+        &ids,
+        recipients,
+    )
+    .await;
+    if !needs.contains(&true) {
+        return Ok(vec![one; recipients.len()]);
+    }
+    let both = match state.secrets_resolver.as_deref() {
+        Some(secrets) => own_keys_of(secrets, &ids).await,
+        None => None,
     };
+    let both = match both {
+        Some(Ok(keys)) => keys,
+        Some(Err(refusal)) => return Err(cannot_sign_request(refusal.why, &refusal.vm_id)),
+        None => return Err(cannot_sign_request("no signing key is configured", "none")),
+    };
+    Ok(needs
+        .into_iter()
+        .map(|set| if set { both.clone() } else { one.clone() })
+        .collect())
+}
+
+/// Why a request that needs this VTA's ML-DSA proof is not signed.
+fn cannot_sign_request(why: &str, vm_id: &str) -> crate::error::AppError {
+    crate::error::AppError::ServiceError {
+        status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        message: format!(
+            "a request that needs this VTA's ML-DSA proof cannot be signed: {why} ({vm_id})"
+        ),
+    }
+}
+
+/// [`own_reply_keys`] over the ids and holder given.
+async fn own_keys_of(
+    resolver: &affinidi_tdk::secrets_resolver::ThreadedSecretsResolver,
+    ids: &crate::operations::own_identity::OwnKeyIds,
+) -> Option<Result<Vec<affinidi_secrets_resolver::secrets::Secret>, ReplyKeyRefusal>> {
+    use crate::operations::own_identity::ReplyPqKey;
+    let vm_id = ids.signing.clone()?;
     const RETIRED: &str =
         "its key is retired: a rotation of its DID is published and not yet completed";
-    let classical = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
+    let classical = match crate::operations::own_identity::own_secret(resolver, &vm_id).await {
         Ok(Some(secret)) => secret,
         Ok(None) => {
             return Some(Err(ReplyKeyRefusal {
@@ -1302,7 +1420,7 @@ pub(crate) async fn own_reply_keys(
     };
     let pq_id = match &ids.reply_pq {
         ReplyPqKey::None => return Some(Ok(vec![classical])),
-        ReplyPqKey::MlDsa65(id) => id.clone(),
+        ReplyPqKey::MlDsa65(id) | ReplyPqKey::MlDsa65Always(id) => id.clone(),
         ReplyPqKey::NotSignable => {
             return Some(Err(ReplyKeyRefusal {
                 vm_id,
@@ -1310,8 +1428,7 @@ pub(crate) async fn own_reply_keys(
                       sign replies with, and a reply without that proof would be refused",
             }));
         }
-        // `ReplyPqKey::Unreadable`, and any reading a later build adds.
-        _ => {
+        ReplyPqKey::Unreadable => {
             return Some(Err(ReplyKeyRefusal {
                 vm_id,
                 why: "its own DID document could not be read, so whether a reply needs an \
@@ -1319,7 +1436,7 @@ pub(crate) async fn own_reply_keys(
             }));
         }
     };
-    match crate::operations::own_identity::own_secret(&**resolver, &pq_id).await {
+    match crate::operations::own_identity::own_secret(resolver, &pq_id).await {
         Ok(Some(secret)) if is_ml_dsa(&secret) => Some(Ok(vec![classical, secret])),
         Ok(Some(_)) => {
             tracing::error!(
@@ -1436,7 +1553,8 @@ pub(crate) async fn attach_proof_in_place(
 
 /// Sign a Trust Task document this VTA *originates* to a peer — a request, not
 /// a response — with its operational signing key (`signing_vm_id`) and
-/// `proofPurpose: authentication`, in place.
+/// `proofPurpose: authentication`, in place; with its ML-DSA key too where the
+/// recipient would refuse the one proof ([`own_request_keys`]).
 ///
 /// The peer must not rely on the DIDComm sender to learn who composed the
 /// document; the proof is what binds it to this VTA's `issuer`. The document
@@ -1444,25 +1562,60 @@ pub(crate) async fn attach_proof_in_place(
 /// this VTA has no resident signing key or the signature will not attach —
 /// the caller must then not send the document.
 pub(crate) async fn sign_outbound_request(state: &AppState, doc: &mut serde_json::Value) -> bool {
-    let (Some(resolver), Some(vm_id)) = (
-        state.secrets_resolver.as_ref(),
-        state.own_keys.signing_vm_id(),
-    ) else {
+    let Some(secrets) = state.secrets_resolver.as_deref() else {
         tracing::warn!("no signing key configured; an outbound request cannot be signed");
         return false;
     };
-    let secret = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
-        Ok(Some(secret)) => secret,
-        Ok(None) => {
-            tracing::error!(%vm_id, "no resident secret for the signing key");
-            return false;
+    let ids = state.own_keys.snapshot();
+    sign_request_with(
+        state.did_resolver.as_ref(),
+        Some(&state.service_state_ks),
+        secrets,
+        &ids,
+        doc,
+    )
+    .await
+}
+
+/// Learn from `document`, a request that verified as signed by `did`, that
+/// `did` accepts proof sets (`operations::proof_set_peers`). Only of a DID the
+/// ACL holds: a stranger's request writes nothing.
+async fn learn_from_request(state: &AppState, did: &str, document: &serde_json::Value) {
+    use crate::operations::proof_set_peers;
+    let ks = &state.service_state_ks;
+    if proof_set_peers::carries_hybrid_set(document)
+        && !proof_set_peers::is_known(ks, did).await
+        && matches!(
+            vti_common::acl::get_acl_entry(&state.acl_ks, did).await,
+            Ok(Some(_))
+        )
+    {
+        proof_set_peers::learn(ks, state.did_resolver.as_ref(), did, document).await;
+    }
+}
+
+/// [`sign_outbound_request`] over the ids and holders given: what the bridge
+/// signs with too, which holds no [`AppState`]. `peers` holds which recipients
+/// are known to accept a proof set (`operations::proof_set_peers`).
+pub(crate) async fn sign_request_with(
+    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    peers: Option<&crate::store::KeyspaceHandle>,
+    secrets: &affinidi_tdk::secrets_resolver::ThreadedSecretsResolver,
+    ids: &crate::operations::own_identity::OwnKeyIds,
+    doc: &mut serde_json::Value,
+) -> bool {
+    let recipient = doc.get("recipient").and_then(serde_json::Value::as_str);
+    match own_request_keys(did_resolver, peers, secrets, ids, recipient).await {
+        None => {
+            tracing::warn!("no signing key configured; an outbound request cannot be signed");
+            false
         }
-        Err(refused) => {
-            tracing::error!(%vm_id, "{refused}");
-            return false;
+        Some(Err(refusal)) => {
+            tracing::error!(vm_id = %refusal.vm_id, "an outbound request is not signed: {}", refusal.why);
+            false
         }
-    };
-    sign_as_authentication(&secret, doc, EnvelopeRole::Request).await
+        Some(Ok(keys)) => sign_as_authentication_with(&keys, doc, EnvelopeRole::Request).await,
+    }
 }
 
 /// [`sign_outbound_request`] for a **response** the VTA composes outside the
@@ -1561,7 +1714,6 @@ pub(crate) async fn sign_as_authentication_with(
     doc: &mut serde_json::Value,
     role: EnvelopeRole,
 ) -> bool {
-    use affinidi_data_integrity::signer::Signer as _;
     match keys {
         [] => return false,
         [one] => return sign_as_authentication(one, doc, role).await,
@@ -1582,6 +1734,44 @@ pub(crate) async fn sign_as_authentication_with(
         tracing::error!(error = %e, ?role, "refusing to sign a document with an incomplete envelope");
         return false;
     }
+    attach_proof_set(keys, doc, role).await
+}
+
+/// Sign an approval prompt this VTA composed complete with each of `keys`
+/// ([`own_prompt_keys`]): one `eddsa-jcs-2022` proof for one key, the proof
+/// set of all of them for more. The document is signed as it stands, not
+/// sealed: a prompt any of several approvers may answer names no `recipient`.
+pub(crate) async fn sign_prompt_with(
+    keys: &[affinidi_secrets_resolver::secrets::Secret],
+    doc: &mut serde_json::Value,
+) -> bool {
+    use affinidi_data_integrity::{SignOptions, crypto_suites::CryptoSuite};
+    if !keys
+        .iter()
+        .all(|k| may_sign_as_own(k, EnvelopeRole::Request))
+    {
+        return false;
+    }
+    match keys {
+        [] => false,
+        [one] => {
+            let options = SignOptions::new()
+                .with_proof_purpose("authentication")
+                .with_cryptosuite(CryptoSuite::EddsaJcs2022);
+            attach_proof_in_place_with(one, doc, options).await
+        }
+        _ => attach_proof_set(keys, doc, EnvelopeRole::Request).await,
+    }
+}
+
+/// Attach the proof set of an `authentication` proof by each of `keys` to
+/// `doc`, whole or not at all.
+async fn attach_proof_set(
+    keys: &[affinidi_secrets_resolver::secrets::Secret],
+    doc: &mut serde_json::Value,
+    role: EnvelopeRole,
+) -> bool {
+    use affinidi_data_integrity::signer::Signer as _;
     let Some(obj) = doc.as_object_mut() else {
         return false;
     };
@@ -1979,6 +2169,10 @@ async fn accept_proven(
                 // standing to the unauthenticated budget, so a stranger cannot
                 // spend what clients need.
                 Ok((auth, standing)) => {
+                    let source = match standing {
+                        Standing::Acl => ClaimsSource::Sender,
+                        Standing::ZeroAuthority => ClaimsSource::Unbacked,
+                    };
                     let type_uri = verified.doc().type_uri.to_string();
                     let charged = match standing {
                         Standing::Acl => state
@@ -2003,7 +2197,13 @@ async fn accept_proven(
                         // and in every transport's future above it.
                         Ok(()) => {
                             boxed_task(|| {
-                                dispatch_verified_core(state, &auth, verified, confidentiality)
+                                dispatch_verified_core(
+                                    state,
+                                    &auth,
+                                    source,
+                                    verified,
+                                    confidentiality,
+                                )
                             })
                             .await
                         }
@@ -2100,7 +2300,7 @@ pub(crate) async fn verified_issuer(
 ) -> Option<String> {
     doc.proof.as_ref()?;
     let signer =
-        vti_common::auth::verify_trust_task_proof_value(received, &state.trust_task_vm_resolver())
+        vti_common::auth::verify_trust_task_issuer(received, &state.trust_task_vm_resolver())
             .await
             .ok()?;
     issuer_if_signer(doc, &signer)
@@ -2209,13 +2409,24 @@ enum SpineInput<'a> {
     Verified(Box<received::VerifiedDocument>),
 }
 
+/// The dispatch over claims used as given, for tests that state their caller's
+/// claims without storing an entry. Every production entry point names where
+/// its claims came from ([`ClaimsSource`]).
+#[cfg(test)]
 pub(crate) async fn dispatch_trust_task_core(
     state: &AppState,
     auth: &AuthClaims,
     body: &[u8],
     confidentiality: transport::TransportConfidentiality,
 ) -> TrustTaskOutcome {
-    dispatch_spine(state, auth, SpineInput::Bytes(body), confidentiality).await
+    dispatch_spine(
+        state,
+        auth,
+        ClaimsSource::Unbacked,
+        SpineInput::Bytes(body),
+        confidentiality,
+    )
+    .await
 }
 
 /// [`dispatch_trust_task_core`] for a document [`bind_document_to_sender`]
@@ -2224,12 +2435,14 @@ pub(crate) async fn dispatch_trust_task_core(
 pub(crate) async fn dispatch_verified_core(
     state: &AppState,
     auth: &AuthClaims,
+    source: ClaimsSource,
     verified: received::VerifiedDocument,
     confidentiality: transport::TransportConfidentiality,
 ) -> TrustTaskOutcome {
     dispatch_spine(
         state,
         auth,
+        source,
         SpineInput::Verified(Box::new(verified)),
         confidentiality,
     )
@@ -2239,11 +2452,12 @@ pub(crate) async fn dispatch_verified_core(
 async fn dispatch_spine(
     state: &AppState,
     auth: &AuthClaims,
+    source: ClaimsSource,
     input: SpineInput<'_>,
     confidentiality: transport::TransportConfidentiality,
 ) -> TrustTaskOutcome {
     let outcome = transport::with_confidentiality(confidentiality, async move {
-        dispatch_trust_task_inner(state, auth, input).await
+        dispatch_trust_task_inner(state, auth, source, input).await
     })
     .await;
     // Before the conformance observation below, so what that layer sees is what
@@ -2333,6 +2547,7 @@ pub(crate) async fn dispatch_auth_family(state: &AppState, body: &[u8]) -> Trust
 async fn dispatch_trust_task_inner(
     state: &AppState,
     auth: &AuthClaims,
+    source: ClaimsSource,
     input: SpineInput<'_>,
 ) -> TrustTaskOutcome {
     // 1. Parse the envelope — once (#2624). The JSON is kept verbatim: every
@@ -2454,7 +2669,7 @@ async fn dispatch_trust_task_inner(
             received,
             Some(doc.clone()),
             proof,
-            dispatch_trust_task_validated(state, auth, doc),
+            dispatch_trust_task_validated(state, auth, source, doc),
         )
     })
     .await;
@@ -2681,6 +2896,7 @@ pub(crate) async fn admit_carried_document(
 async fn dispatch_trust_task_validated(
     state: &AppState,
     auth: &AuthClaims,
+    source: ClaimsSource,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
     // 2. Framework §7.2 items 4 + 5 — expiry + recipient
@@ -2770,7 +2986,7 @@ async fn dispatch_trust_task_validated(
             prior_response: None,
             in_flight: false,
         }) if reissued_on_redelivery(&doc.type_uri.for_routing().to_string()) => {
-            return boxed_task(move || dispatch_claimed(state, auth, doc)).await;
+            return boxed_task(move || dispatch_claimed(state, auth, source, doc)).await;
         }
         Ok(Acceptance::Duplicate {
             prior_response,
@@ -2841,7 +3057,7 @@ async fn dispatch_trust_task_validated(
     let type_uri = doc.type_uri.for_routing().to_string();
     // On the heap (VTI-08), as at the re-delivery above: the policy gate and
     // the handler's dispatch make this the largest future on the spine.
-    let outcome = boxed_task(move || dispatch_claimed(state, auth, doc)).await;
+    let outcome = boxed_task(move || dispatch_claimed(state, auth, source, doc)).await;
 
     // Close out the claim, on **every** path out of `dispatch_claimed` — the
     // reason it is a function of its own. Before it was, a document refused
@@ -2881,6 +3097,7 @@ async fn dispatch_trust_task_validated(
 async fn dispatch_claimed(
     state: &AppState,
     auth: &AuthClaims,
+    source: ClaimsSource,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
     // 3. Session-pubkey binding pre-check.
@@ -3076,6 +3293,18 @@ async fn dispatch_claimed(
         );
     }
 
+    if doc.proof.is_some() && doc.issuer.is_some() {
+        learn_from_request(state, &auth.did, &received::document_as_received(&doc)).await;
+    }
+
+    // The caller as it stands now that the request is whole and its proof
+    // verified. What follows (the recorded
+    // answer, the policy gate) is decided on it.
+    let auth = &match standing::reread(state, source, auth).await {
+        Ok(auth) => auth,
+        Err(e) => return no_longer_admitted(&doc, e),
+    };
+
     // A client's acknowledgement of an HCP revocation notice: a `#response`,
     // so not a dispatch-table entry (discovery would list it), and the answer
     // to the VTA's own notice, so not gated by policy (hcp.md §8).
@@ -3125,19 +3354,25 @@ async fn dispatch_claimed(
     .await;
     let outcome = match gate {
         Some(reject_outcome) => reject_outcome,
-        None => {
-            let delegated_auth = (!delegated_contexts.is_empty())
-                .then(|| auth.with_delegated_authority(&delegated_contexts));
-            let auth = delegated_auth.as_ref().unwrap_or(auth);
-            if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
-                let mut doc = doc;
-                wire_v0_2::downconvert_request(&mut doc.payload, spec);
-                let outcome = dispatch_typed(state, auth, doc).await;
-                wire_v0_2::upconvert_response(outcome, spec)
-            } else {
-                dispatch_typed(state, auth, doc).await
+        // Read once more: the gate may have planned the task, and the handler
+        // decides on these claims.
+        None => match standing::reread(state, source, auth).await {
+            Err(e) => no_longer_admitted(&doc, e),
+            Ok(now) => {
+                let auth = &now.with_delegated_authority(&delegated_contexts);
+                standing::with_dispatch(source, delegated_contexts, async {
+                    if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
+                        let mut doc = doc;
+                        wire_v0_2::downconvert_request(&mut doc.payload, spec);
+                        let outcome = dispatch_typed(state, auth, doc).await;
+                        wire_v0_2::upconvert_response(outcome, spec)
+                    } else {
+                        dispatch_typed(state, auth, doc).await
+                    }
+                })
+                .await
             }
-        }
+        },
     };
 
     // Record what happened, so a retry carrying the same key converges on it.
@@ -3148,6 +3383,18 @@ async fn dispatch_claimed(
         idempotency::record_outcome(&state.idempotency_ks, &auth.did, &key, safety, &outcome).await;
     }
 
+    outcome
+}
+
+/// The answer to a caller that lost its access while its request was under way.
+/// A bearer's is 401, as for a request that starts now, so that its client signs
+/// in again; the document says `permissionDenied` on every transport.
+fn no_longer_admitted(doc: &TrustTask<Value>, e: AppError) -> TrustTaskOutcome {
+    let signs_in_again = matches!(e, AppError::Unauthorized(_));
+    let mut outcome = helpers::app_error_to_reject(doc, e);
+    if signs_in_again {
+        outcome.status = axum::http::StatusCode::UNAUTHORIZED;
+    }
     outcome
 }
 
@@ -3504,6 +3751,11 @@ dispatch_table! {
     // `context-secrets-release` (VTI-CTX-030 – 038).
     vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_2_0 => context_secrets_v2::handle_secrets
         [ None Secret false ],
+    // A holder of record's answer to a key-change notice, which lets the
+    // change take its next step (VTI-KEY-228, VTI-KEY-229).
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_ADOPTED_0_2 => held_changes::handle_adopted
+        [ Mutating None false ],
     // 1.1 lets `did` be `null` (clear it).
     vta_sdk::trust_tasks::TASK_CONTEXTS_UPDATE_DID_1_2 => contexts::handle_update_did
         [ Mutating None false ],
@@ -8109,8 +8361,8 @@ mod response_coverage {
     /// hand-written row would exercise a different lookup than production does.
     #[tokio::test]
     async fn pending_approve_presents_a_held_credential() {
-        use crate::operations::credential_exchange::pending::{
-            PendingPresentation, put as put_pending,
+        use crate::operations::credential_exchange::{
+            defer_presentation, pending::PendingPresentation,
         };
 
         const VCT: &str = "https://openvtc.org/credentials/MembershipCredential";
@@ -8160,14 +8412,22 @@ mod response_coverage {
             "expires_at": "2126-06-12T00:00:00Z"
         }))
         .expect("pending record deserialises");
-        put_pending(&state.vault_ks, &record)
-            .await
-            .expect("seed the deferral");
+        let id = defer_presentation(
+            &state.vault_ks,
+            "cov-thread-1",
+            &record.verifier_did,
+            record.requested,
+            &record.query,
+            crate::clock::now(),
+        )
+        .await
+        .expect("seed the deferral")
+        .id;
 
         ok(
             &state,
             vta_sdk::protocols::credential_exchange::PENDING_APPROVE,
-            json!({ "id": "cov-pending-1" }),
+            json!({ "id": id }),
         )
         .await;
     }

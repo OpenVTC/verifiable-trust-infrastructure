@@ -197,6 +197,9 @@ pub enum AttestRefusal {
     NotKeyRoleIdentity,
     /// `permissionDenied`.
     PermissionDenied(String),
+    /// `permissionDenied`, by a gate of the key rather than of the capability:
+    /// the caller's own key filter, or the key's context policy.
+    KeyRefused(String),
     /// `vta/dids/attest:notAttestationArtefact`.
     NotAttestationArtefact(ArtefactReason),
     /// `vta/dids/attest:proofPresent`.
@@ -218,7 +221,7 @@ impl AttestRefusal {
         match self {
             Self::NotFound => "vta/dids:notFound",
             Self::NotKeyRoleIdentity => "vta/dids:notKeyRoleIdentity",
-            Self::PermissionDenied(_) => "permissionDenied",
+            Self::PermissionDenied(_) | Self::KeyRefused(_) => "permissionDenied",
             Self::NotAttestationArtefact(_) => "vta/dids/attest:notAttestationArtefact",
             Self::ProofPresent => "vta/dids/attest:proofPresent",
             Self::IssuerMismatch => "vta/dids/attest:issuerMismatch",
@@ -236,7 +239,7 @@ impl AttestRefusal {
                                          `attestation` role, and this VTA does not sign \
                                          attestation artefacts as it"
                 .into(),
-            Self::PermissionDenied(m) | Self::TaskFailed(m) => m.clone(),
+            Self::PermissionDenied(m) | Self::KeyRefused(m) | Self::TaskFailed(m) => m.clone(),
             Self::NotAttestationArtefact(r) => format!(
                 "the document does not parse as an attestation artefact of the stated kind ({})",
                 r.as_str()
@@ -268,7 +271,9 @@ impl AttestRefusal {
     pub fn into_app_error(self) -> AppError {
         let message = format!("{}: {}", self.code(), self.message());
         match self {
-            Self::NotFound | Self::PermissionDenied(_) => AppError::Forbidden(message),
+            Self::NotFound | Self::PermissionDenied(_) | Self::KeyRefused(_) => {
+                AppError::Forbidden(message)
+            }
             Self::NotAttestationArtefact(_) | Self::ProofPresent | Self::IssuerMismatch => {
                 AppError::Validation(message)
             }
@@ -536,7 +541,7 @@ async fn attest_inner(
         .map_err(|e| match e {
             // The oracle's own gates: the key's context policy, the caller's key
             // filter, an unscoped key held to super-admins.
-            AppError::Forbidden(m) => AttestRefusal::PermissionDenied(m),
+            AppError::Forbidden(m) => AttestRefusal::KeyRefused(m),
             AppError::NotFound(_) => AttestRefusal::KeyUnavailable {
                 verification_method: member.key.vm_id.clone(),
             },

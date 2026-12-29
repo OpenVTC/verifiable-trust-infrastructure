@@ -449,6 +449,38 @@ async fn admin_session_lets_only_the_subject_rebind_a_session_key() {
     );
 }
 
+/// Only the session's own subject binds a key to it: a token naming another
+/// subject is refused, binds nothing and sets nothing.
+#[tokio::test]
+async fn admin_session_binds_a_key_only_for_the_sessions_subject() {
+    let (sk, holder, kid) = holder_identity(14);
+    let fix = build_fixture(&holder).await;
+    let bearer = wallet_login_bearer(&fix, &sk, &holder, &kid).await;
+    let other = vti_rooms_dtg::test_support::Party::new();
+    let browser = vti_rooms_dtg::test_support::Party::new();
+
+    let mut claims = fix._vtc.jwt_keys.decode(&bearer).unwrap();
+    claims.sub = other.did.clone();
+    let token = fix._vtc.jwt_keys.encode(&claims).unwrap();
+    let doc = signed_to(
+        &other,
+        VTC_DID,
+        ADMIN_SESSION_TASK,
+        json!({ "accessToken": token, "ext": { "org.openvtc": { "sessionKey": browser.did } } }),
+    )
+    .await;
+    let (status, cookies, reply) = post_for_cookies(&fix._vtc, &doc).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert!(cookies.is_empty());
+    let session =
+        vti_common::auth::session::get_session(&fix._vtc.state.sessions_ks, &claims.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(session.did, holder);
+    assert_eq!(session.session_pubkey_b58btc, None);
+}
+
 /// A session key that is not an Ed25519 `did:key` is refused, and sets nothing.
 #[tokio::test]
 async fn admin_session_refuses_a_session_key_that_is_not_an_ed25519_did_key() {

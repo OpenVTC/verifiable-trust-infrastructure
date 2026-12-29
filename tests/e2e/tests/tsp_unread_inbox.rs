@@ -88,8 +88,11 @@ fn doc_id(json: &str) -> String {
         .to_string()
 }
 
-/// Send `doc`, backing off while the mediator's per-IP HTTP limit (not
-/// adjustable on the test builder) refuses a burst this size.
+/// Send `doc`, backing off while the mediator refuses a burst this size: its
+/// per-IP HTTP limit (429, not adjustable on the test builder), or its limit on
+/// messages waiting from one sender. The client's deletes meet the same HTTP
+/// limit, so the queue can fill for a moment. A client that stopped acking
+/// keeps it full, and the send then fails for good.
 async fn send_with_backoff(peer: &TspSession, to: &str, mediator: &str, doc: &[u8]) {
     for _ in 0..30 {
         // Flattened to a String at once: the SDK's boxed error is not `Send`,
@@ -100,11 +103,13 @@ async fn send_with_backoff(peer: &TspSession, to: &str, mediator: &str, doc: &[u
             .map_err(|e| e.to_string());
         match sent {
             Ok(()) => return,
-            Err(e) if e.contains("429") => tokio::time::sleep(Duration::from_secs(1)).await,
+            Err(e) if e.contains("429") || e.contains("limits.queue.") => {
+                tokio::time::sleep(Duration::from_secs(1)).await
+            }
             Err(e) => panic!("TSP send failed: {e}"),
         }
     }
-    panic!("the mediator kept refusing the send (429)");
+    panic!("the mediator kept refusing the send");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

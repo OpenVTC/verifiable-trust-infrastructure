@@ -69,7 +69,8 @@ Layer 1 (longest internal chain 1):
                                    vti-specs-vtc, vti-specs-vtn
 
 Layer 2 (longest internal chain 2):
-  vta-sdk                        → vta-signing, vti-specs, vti-specs-rooms
+  vta-sdk                        → vta-signing, vti-specs, vti-specs-rooms,
+                                   vti-specs-vta, vti-specs-vtc
 
 Layer 3 (longest internal chain 3):
   vta-hcp-client                 → vta-sdk
@@ -86,7 +87,6 @@ Layer 4 (longest internal chain 4):
   vta-persona                    → vti-common
   vta-policy                     → vta-sdk, vti-common
   vta-vault                      → vta-sdk, vti-common
-  vta-webvh                      → vta-sdk, vti-common
   vtc-audit                      → vti-common
   vti-passkey                    → vta-sdk, vti-common, vti-webauthn
   vti-rooms                      → vti-common, vti-specs-rooms
@@ -135,8 +135,7 @@ Layer 7 (longest internal chain 7):
   vta-backup                     → vta-config, vta-keys, vta-keyspaces,
                                    vta-sdk, vta-support, vti-common
   vta-external                   → vta-keys, vta-sdk, vti-common, vti-specs
-  vta-tee                        → vta-config, vta-keys, vta-keyspaces,
-                                   vta-support, vta-webvh, vti-common
+  vta-webvh                      → vta-sdk, vta-support, vti-common
   vtc-service                    → vta-sdk, vtc-audit, vti-common,
                                    vti-oob-server, vti-passkey, vti-rooms,
                                    vti-rooms-dtg, vti-rooms-host, vti-secrets,
@@ -146,6 +145,10 @@ Layer 7 (longest internal chain 7):
                                    vti-oob-server
 
 Layer 8 (longest internal chain 8):
+  vta-tee                        → vta-config, vta-keys, vta-keyspaces,
+                                   vta-support, vta-webvh, vti-common
+
+Layer 9 (longest internal chain 9):
   vta-service                    → vta-audit, vta-backup, vta-cli-common,
                                    vta-config, vta-external, vta-hcp,
                                    vta-key-roles, vta-keys, vta-keyspaces,
@@ -157,11 +160,11 @@ Layer 8 (longest internal chain 8):
                                    vti-trust-task-server, vti-vetting-pcs,
                                    vti-voting, vti-webauthn
 
-Layer 9 (longest internal chain 9):
+Layer 10 (longest internal chain 10):
   vta-enclave                    → vta-service, vta-tee
   vta-test-support               → vta-sdk, vta-service, vti-common, vti-specs
 
-Layer 10 (longest internal chain 10):
+Layer 11 (longest internal chain 11):
   vta-mcp                        → vta-hcp, vta-hcp-client, vta-sdk,
                                    vta-service, vta-test-support,
                                    vti-mcp-common

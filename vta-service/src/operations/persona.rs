@@ -70,6 +70,10 @@ pub struct PersonaKey {
 #[derive(Clone, Copy)]
 pub struct PersonaStores<'a> {
     pub keys_ks: &'a KeyspaceHandle,
+    /// Who approves here, for what asks whose authority a key is
+    /// (`operations::subject_authority`). `None` on the on-host operator's
+    /// paths; there any other caller is refused.
+    pub approvers: Option<&'a super::approvers::Approvers>,
     /// The `did:webvh` logs this agent publishes. A build without `webvh` publishes none,
     /// so a `did:webvh` is never a persona there.
     #[cfg(feature = "webvh")]
@@ -84,6 +88,7 @@ impl<'a> PersonaStores<'a> {
     pub fn from_state(state: &'a crate::server::AppState) -> Self {
         Self {
             keys_ks: &state.keys_ks,
+            approvers: Some(&state.approvers),
             #[cfg(feature = "webvh")]
             webvh_ks: &state.webvh_ks,
             #[cfg(feature = "webs")]
@@ -95,6 +100,7 @@ impl<'a> PersonaStores<'a> {
     pub fn reborrow(&self) -> Self {
         Self {
             keys_ks: self.keys_ks,
+            approvers: self.approvers,
             #[cfg(feature = "webvh")]
             webvh_ks: self.webvh_ks,
             #[cfg(feature = "webs")]
@@ -231,9 +237,7 @@ pub async fn own_document(stores: PersonaStores<'_>, did: &str) -> Result<Option
         let Some(log) = crate::webvh_store::get_did_log(stores.webvh_ks, did).await? else {
             return Ok(None);
         };
-        return crate::operations::protocol::document::current_document_from_log(&log)
-            .map(Some)
-            .map_err(|e| AppError::Internal(format!("read the current document of {did}: {e}")));
+        return super::did_webvh::log_check::document_in(stores.keys_ks, did, &log).await;
     }
     // A did:scid this agent holds the log of: the identity's own document
     // (VTI-KEY-161), derived from that log.
@@ -245,8 +249,11 @@ pub async fn own_document(stores: PersonaStores<'_>, did: &str) -> Result<Option
         let Some(log) = crate::webvh_store::get_did_log(stores.webvh_ks, &log_did).await? else {
             return Ok(None);
         };
-        let webvh = crate::operations::protocol::document::current_document_from_log(&log)
-            .map_err(|e| AppError::Internal(format!("read the current document of {did}: {e}")))?;
+        let Some(webvh) =
+            super::did_webvh::log_check::document_in(stores.keys_ks, &log_did, &log).await?
+        else {
+            return Ok(None);
+        };
         return didwebvh_rs::did_web::to_scid_did_document(&webvh)
             .map(Some)
             .map_err(|e| AppError::Internal(format!("express {did} as its did:scid: {e}")));
@@ -263,17 +270,14 @@ pub async fn own_document(stores: PersonaStores<'_>, did: &str) -> Result<Option
 /// The document of a `did:webs` this agent holds, derived from the stream it published:
 /// no resolution, since an answer from the network is one a host can shape.
 #[cfg(feature = "webs")]
-async fn webs_document(webs_ks: &KeyspaceHandle, did: &str) -> Result<Option<Value>, AppError> {
+pub(super) async fn webs_document(
+    webs_ks: &KeyspaceHandle,
+    did: &str,
+) -> Result<Option<Value>, AppError> {
     let Some(record) = crate::webs_store::get(webs_ks, did).await? else {
         return Ok(None);
     };
-    let parsed = affinidi_did_webs::DidWebs::parse(did)
-        .map_err(|e| AppError::Internal(format!("{did} is not a did:webs: {e}")))?;
-    let document = affinidi_did_webs::resolve_from_artifacts(&parsed, &record.keri_cesr, None)
-        .map_err(|e| AppError::Internal(format!("read the document of {did}: {e}")))?;
-    serde_json::to_value(&document)
-        .map(Some)
-        .map_err(|e| AppError::Internal(format!("encode the document of {did}: {e}")))
+    crate::webs_store::document_of(&record).map(Some)
 }
 
 /// Whether `document` lists the method `absolute` (`{did}#{fragment}`) under `relationship`,
@@ -463,8 +467,9 @@ async fn webvh_persona_key(
     let Some(log) = crate::webvh_store::get_did_log(webvh_ks, did).await? else {
         return Ok(None);
     };
-    let document = crate::operations::protocol::document::current_document_from_log(&log)
-        .map_err(|e| AppError::Internal(format!("read the current document of {did}: {e}")))?;
+    let Some(document) = super::did_webvh::log_check::document_in(keys_ks, did, &log).await? else {
+        return Ok(None);
+    };
     // Of the DID's own context only: a public key someone copied into their document must
     // not reach a record another context holds.
     held_method(keys_ks, did, &document, relationship, |ctx| {
@@ -902,6 +907,7 @@ mod tests {
 
         fn stores(&self) -> PersonaStores<'_> {
             PersonaStores {
+                approvers: Some(&self.ts.approvers),
                 keys_ks: &self.ts.keys_ks,
                 #[cfg(feature = "webvh")]
                 webvh_ks: &self.ts.webvh_ks,

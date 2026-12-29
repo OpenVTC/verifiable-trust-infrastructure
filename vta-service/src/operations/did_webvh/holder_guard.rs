@@ -12,6 +12,10 @@
 //! mediator did exactly that, and the VTA, reaching the world through it,
 //! could not deliver the fix.
 //!
+//! Raising a posture removes nothing, and strands the holder all the same: it
+//! publishes keys only this VTA has, which senders encrypt to and recipients
+//! expect a signature from (VTI-KEY-228).
+//!
 //! Until the phased change (deliver, acknowledge, publish beside, switch,
 //! remove) is implemented, this guard:
 //!
@@ -85,11 +89,16 @@ impl Family {
 /// holds (`vta/dids/keys/revoke`, `vta/dids/upgrade` only).
 pub const LAST_KEY_OF_ROLE: &str = "vta/dids:lastKeyOfRole";
 
+/// This VTA does not own the DID's key changes (VTI-KEY-226, `vta/dids/*`
+/// only): `details.owner` names the party that does.
+pub const NOT_OWNER: &str = "vta/dids:notOwner";
+
 /// Every code a held-key refusal can carry.
-pub const CODES: [&str; 5] = [
+pub const CODES: [&str; 6] = [
     "vta/dids:heldElsewhere",
     "vta/dids:wouldStrandTransport",
     LAST_KEY_OF_ROLE,
+    NOT_OWNER,
     "vta/webvh:heldElsewhere",
     "vta/webvh:wouldStrandTransport",
 ];
@@ -127,6 +136,25 @@ impl<'a> GuardStores<'a> {
             acl_ks: &state.acl_ks,
         }
     }
+
+    /// From the keyspaces an offline command opened.
+    pub fn offline(
+        webvh_ks: &'a KeyspaceHandle,
+        collection_ks: &'a KeyspaceHandle,
+        acl_ks: &'a KeyspaceHandle,
+        audit_ks: &'a KeyspaceHandle,
+        audit: &'a vta_audit::SharedAuditSink,
+        mediator_did: Option<&'a str>,
+    ) -> Self {
+        Self {
+            webvh_ks,
+            collection_ks,
+            audit_ks,
+            audit,
+            mediator_did,
+            acl_ks,
+        }
+    }
 }
 
 /// The configured mediator DID, when one is set.
@@ -162,7 +190,7 @@ impl Evidence {
         }
     }
 
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         match self {
             Self::Transport => "it is the mediator this VTA connects through".into(),
             Self::Provisioned => "it was provisioned for an integration".into(),
@@ -211,37 +239,24 @@ pub fn same_identity(a: &str, b: &str) -> bool {
     vta_sdk::notifications::identity(a) == vta_sdk::notifications::identity(b)
 }
 
-/// What says `did` (and its log DID, when the two differ) is held outside
-/// this VTA. The audit trail is read only when neither durable marker is set:
+/// What says `did`, or its log under any of its names, is held outside this
+/// VTA. The audit trail is read only when neither durable marker is set:
 /// it covers releases made before the markers existed.
 pub async fn holding(
     stores: GuardStores<'_>,
     did: &str,
     log_did: &str,
 ) -> Result<Holding, AppError> {
-    let forms: Vec<&str> = if did == log_did {
-        vec![did]
-    } else {
-        vec![did, log_did]
-    };
-    let mut evidence = Vec::new();
-    if let Some(mediator) = stores.mediator_did
-        && forms.iter().any(|f| same_identity(f, mediator))
-    {
-        evidence.push(Evidence::Transport);
+    use crate::operations::dids::holder_record;
+
+    let mut names = holder_record::names(stores.webvh_ks, log_did).await?;
+    if !names.iter().any(|n| n == did) {
+        names.insert(0, did.to_string());
     }
-    for f in &forms {
-        if crate::operations::collection::is_provisioned(stores.collection_ks, f).await? {
-            evidence.push(Evidence::Provisioned);
-            break;
-        }
-    }
-    for f in &forms {
-        if let Some(channel) = crate::webvh_store::secrets_exported(stores.webvh_ks, f).await? {
-            evidence.push(Evidence::SecretsExported(channel));
-            break;
-        }
-    }
+    // The operator's corrections (`holder_record::clear`): what was recorded
+    // until then no longer says the keys are held. An unreadable row refuses.
+    let record = holder_record::row(stores.webvh_ks, log_did).await?;
+    let mut evidence = holder_record::marker_evidence(stores, &names, &record).await?;
     // A holder of record a release under `context-secrets-release` recorded,
     // by its entry (VTI-CTX-035). Removed with the entry or the capability
     // (VTI-CTX-032), so a change never waits on a holder that is gone.
@@ -249,8 +264,8 @@ pub async fn holding(
         .iter()
         .any(|e| matches!(e, Evidence::SecretsExported(_)))
     {
-        for f in &forms {
-            if let Some(h) = vti_common::acl::secrets_holders(stores.acl_ks, f)
+        for n in &names {
+            if let Some(h) = vti_common::acl::secrets_holders(stores.acl_ks, n)
                 .await?
                 .into_iter()
                 .next()
@@ -264,36 +279,25 @@ pub async fn holding(
             }
         }
     }
-    if !evidence
-        .iter()
-        .any(|e| matches!(e, Evidence::Provisioned | Evidence::SecretsExported(_)))
-        && audited_export(stores.audit_ks, &forms).await?
+    let named = |evidence: &[Evidence]| {
+        evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::Provisioned | Evidence::SecretsExported(_)))
+    };
+    // A credential that took the keys since the markers were cleared.
+    if !named(&evidence)
+        && let Some(t) = record.taken.iter().max_by_key(|t| t.last_at)
+    {
+        evidence.push(Evidence::SecretsExported(t.through.clone()));
+    }
+    if !named(&evidence)
+        && holder_record::Exports::load(stores.audit_ks)
+            .await?
+            .any(&names, record.cleared_at)
     {
         evidence.push(Evidence::AuditedExport);
     }
     Ok(Holding { evidence })
-}
-
-async fn audited_export(audit_ks: &KeyspaceHandle, forms: &[&str]) -> Result<bool, AppError> {
-    Ok(
-        crate::operations::audit::successful_rows(audit_ks, "key.secret_export")
-            .await?
-            .iter()
-            // A release under `context-secrets-release` is evidenced by its
-            // holder-of-record record alone, which goes with its entry
-            // (VTI-CTX-032); its rows must not hold the DID for ever.
-            .filter(|row| {
-                !row.detail.as_deref().is_some_and(|d| {
-                    d.contains(&format!(
-                        "authority={}",
-                        crate::operations::context_secrets_release::AUTHORITY
-                    ))
-                })
-            })
-            .filter_map(|row| row.resource.as_deref())
-            .filter_map(|key_id| key_id.split_once('#').map(|(d, _)| d))
-            .any(|d| forms.iter().any(|f| same_identity(f, d))),
-    )
 }
 
 /// Whether `type_uri` is a §22 version (`vta/dids/_shared/0.6`): it declares
@@ -335,7 +339,7 @@ pub struct Refusal {
     pub code: &'static str,
     /// What is refused and why, without the code.
     pub message: String,
-    /// `holders` and `safeSequence` (§22.5).
+    /// `holders` and `safeSequence` (§22.5), or `owner` ([`NOT_OWNER`]).
     pub details: Value,
     /// Whether the request's version declares `code`.
     pub declared: bool,
@@ -486,6 +490,26 @@ pub async fn check(
     }
 }
 
+/// Refuse a change to `log_did` while another party owns its key changes
+/// (VTI-KEY-226), whatever the change: a second author would fork the log. No
+/// acknowledgement overrides it. In the form `type_uri` takes, as [`check`].
+pub async fn check_owner(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    type_uri: &str,
+) -> Result<(), CheckError> {
+    use crate::operations::dids::holder_record::{not_owner, other_owner};
+    let Some(owner) = other_owner(webvh_ks, log_did).await? else {
+        return Ok(());
+    };
+    Err(CheckError::Refused(Refusal {
+        code: NOT_OWNER,
+        message: not_owner(log_did, &owner),
+        details: json!({ "owner": owner.other() }),
+        declared: declares(type_uri, NOT_OWNER),
+    }))
+}
+
 /// Why [`check`] refused: the guard's refusal, or a store error reading
 /// what holds the DID.
 #[derive(Debug)]
@@ -564,6 +588,20 @@ pub fn redeliver_after(change: &str) -> String {
          holder at once (`vta contexts reprovision --id <context> --recipient <request.json>`, \
          installed at the holder) and restart the holder."
     )
+}
+
+/// The safe sequence for a change that publishes keys the holder has never
+/// had: the holder first (VTI-KEY-228).
+pub fn deliver_before_raise() -> String {
+    "The holder must have the new keys, and run software that uses them, before the document \
+     lists them (VTI-KEY-228), and the VTA cannot yet deliver them first for a posture change. \
+     Leave the posture as it is until it can. If you must raise it now, first confirm that the \
+     holder's software loads and uses every new key named here, stop the holder, apply the \
+     change, re-deliver the keys at once (`vta contexts reprovision --id <context> --recipient \
+     <request.json>`, installed at the holder) and start the holder again. A holder that cannot \
+     use them stays cut off until the posture is lowered again, which retires the new keys for \
+     good."
+        .to_string()
 }
 
 #[cfg(test)]

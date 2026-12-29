@@ -35,6 +35,11 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// recipient wakes the sweep early (`TspReachability::watched_seen`).
 const MIN_WOKEN_GAP: Duration = Duration::from_secs(2);
 
+/// How often key changes that ended long ago are removed
+/// (`operations::dids::held_change::prune`).
+#[cfg(feature = "webvh")]
+const HELD_CHANGES_TIDY: Duration = Duration::from_secs(3_600);
+
 /// How often a named push transport's drain loop looks for due entries.
 const DRAIN_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -84,11 +89,11 @@ pub async fn push_trust_task(
 }
 
 /// [`push_trust_task`] for a document its recipient must answer: an HCP
-/// revocation notice, repeated as a fresh document per attempt on the push
+/// revocation notice, or a key-change notice to a holder of record, repeated as a fresh document per attempt on the push
 /// engine's schedule until the client acknowledges it, refuses it for good, or
 /// `deliver_by` passes ([`trust_task_push::push_trust_task_until_answered`];
 /// hcp.md §8). The push engine stays the one retry owner.
-#[cfg_attr(not(feature = "hcp"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "hcp", feature = "webvh")), allow(dead_code))]
 pub async fn push_trust_task_until_answered(
     state: &AppState,
     recipient: &str,
@@ -118,10 +123,14 @@ pub async fn push_trust_task_until_answered(
 /// engine has stopped sending for 24 hours after its first attempt
 /// (`vta_hcp::notify::expire_due`), and deliver every grant owed to a site
 /// whose request the VTA fetched and that no push carries
-/// (`trust_tasks::hcp::fetch::deliver_due`).
+/// (`trust_tasks::hcp::fetch::deliver_due`). And queue every key-change notice
+/// a holder of record is owed and no push carries
+/// (`trust_tasks::held_changes::send_due`).
 pub async fn sweep(state: &AppState) -> Result<(), AppError> {
     let wiring = state.didcomm_bridge.push_wiring();
     let swept = trust_task_push::sweep(&context(state, &wiring)).await;
+    #[cfg(feature = "webvh")]
+    crate::trust_tasks::held_changes::send_due(state).await;
     #[cfg(feature = "hcp")]
     {
         crate::trust_tasks::hcp::requeue_notices(state).await;
@@ -144,6 +153,8 @@ pub async fn sweep_loop(state: AppState) {
     }
     let mut tick = tokio::time::interval(SWEEP_INTERVAL);
     let mut last = tokio::time::Instant::now();
+    #[cfg(feature = "webvh")]
+    let mut tidied: Option<tokio::time::Instant> = None;
     loop {
         // A TSP frame from the recipient of an unsettled TSP attempt wakes the
         // pass early, so an attempt lost with a dropped session is sent again
@@ -161,6 +172,15 @@ pub async fn sweep_loop(state: AppState) {
         last = tokio::time::Instant::now();
         if let Err(e) = sweep(&state).await {
             warn!(error = %e, "trust-task push sweep failed; retrying next tick");
+        }
+        #[cfg(feature = "webvh")]
+        if tidied.is_none_or(|at| at.elapsed() >= HELD_CHANGES_TIDY) {
+            tidied = Some(tokio::time::Instant::now());
+            if let Err(e) =
+                crate::operations::dids::held_change::prune(&state.webvh_ks, &state.acl_ks).await
+            {
+                warn!(error = %e, "ended key changes not tidied up; retrying later");
+            }
         }
     }
 }
@@ -216,6 +236,11 @@ impl PushReissuer for AppState {
         crate::trust_tasks::hcp::fetch::reissue(self, next)
             .await
             .map_err(AppError::Internal)?;
+        // A key-change notice carries fresh challenges on every attempt.
+        #[cfg(feature = "webvh")]
+        crate::trust_tasks::held_changes::reissue(self, next)
+            .await
+            .map_err(AppError::Internal)?;
         if crate::trust_tasks::sign_outbound_request(self, next).await {
             #[cfg(feature = "hcp")]
             crate::trust_tasks::hcp::notice_attempted(self, next).await;
@@ -228,6 +253,10 @@ impl PushReissuer for AppState {
     }
 
     async fn still_owed(&self, document: &Value) -> bool {
+        #[cfg(feature = "webvh")]
+        if let Some(owed) = crate::trust_tasks::held_changes::still_owed(self, document).await {
+            return owed;
+        }
         #[cfg(feature = "hcp")]
         {
             match crate::trust_tasks::hcp::fetch::still_owed(self, document).await {

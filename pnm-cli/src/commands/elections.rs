@@ -2,6 +2,7 @@
 //! every key in their VTA ([`vta_cli_common::commands::elections`]).
 
 use vta_cli_common::commands::elections::{self, VoteTarget};
+use vta_cli_common::commands::elections_confirm::VoteConfirmation;
 use vta_cli_common::commands::elections_trustee::{self as trustee, TrusteeTarget};
 use vta_sdk::client::VtaClient;
 
@@ -56,9 +57,11 @@ pub(crate) async fn run(
             ballot,
             now,
             no_delay,
+            yes,
+            manifest_digest,
             target: t,
         } => {
-            elections::cmd_vote(
+            elections::cmd_vote_confirming(
                 client,
                 target(&t),
                 &election_id,
@@ -66,6 +69,7 @@ pub(crate) async fn run(
                 ballot.as_ref(),
                 now,
                 no_delay,
+                VoteConfirmation::from_flags(yes, manifest_digest.as_deref()),
             )
             .await
         }

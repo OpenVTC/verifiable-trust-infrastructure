@@ -2,6 +2,41 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.76.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.75.0...vta-keys-v0.76.0) — 2026-12-29
+
+
+### Fixed
+
+- **vta**: Act for another DID only with authority over its entry
+
+A caller signs a document that acts at this VTA as another DID, releases that
+  DID's keys, changes its document or deletes it only if the caller could itself
+  write that DID's access-control entry. The rule covers every task and every way
+  in, and is audited.
+
+  - A DID log is imported only once it verifies, and only for a DID this VTA does
+    not keep yet. Stored logs are checked at every start.
+  - A DID's log is signed only with keys of the context its record is in.
+  - A new key record is stored only where none is, under a name of its own DID.
+  - The stored secret of an imported or internal key is used only for that key.
+    Such a key keeps its name.
+  - A backup, a restore and what reaches the whole VTA need an administrator whose
+    entry is not narrowed.
+  - `keys/derive-and-sign` signs its payload framed, as `keys/sign` does. A program
+    that checks such a signature must frame the payload too.
+
+  For operators: with the VTA stopped, run `vta keys check` and
+  `vta did-mgmt dids check-logs` after the update. docs/02-vta/did-webvh-update.md
+  says what to do with each finding.
+
+
+
+## [0.75.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.74.0...vta-keys-v0.75.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
 ## [0.74.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.73.0...vta-keys-v0.74.0) — 2026-12-27
 
 

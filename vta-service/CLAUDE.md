@@ -553,8 +553,9 @@ When adding a flow, add it here and a line to the root index.
     best-effort (a racing refresh can slip past it), so `/auth/refresh` also
     refuses any claimed token that is not the one its session *currently*
     issues — answered as `RefreshSuperseded`, same as above. Currency comes
-    from a `refresh-current:{session_id}` record written only by
-    `store_refresh_index` (i.e. login and rotation), **never** from
+    from a `refresh-current:{session_id}` record written only when a token is
+    issued (`start_session` at login, `rotate_session` at refresh, each in one
+    batch with the row), **never** from
     `session.refresh_token`: the row is read-modify-written without atomicity
     (`resolve_did_session` on every DIDComm/TSP message, `touch_last_seen`,
     step-up's `update_session`), which can write an older token back into it.
@@ -1066,8 +1067,9 @@ When adding a flow, add it here and a line to the root index.
   carry that proof set. Never require the ML-DSA proof on a task that would
   leave an operator no way back. The
   operational ML-DSA-65 key (`PLAN_OPERATIONAL_ML_DSA`, on) is minted under
-  `authentication` for **TSP signing only** (VTI-KEY-223), so `hybrid`
-  publishes the whole suite and declares `cryptoPosture`. Once the VTA's
+  `authentication` for TSP signatures and Trust Task proofs (VTI-KEY-223,
+  CONVENTIONS §21.2), so `hybrid` publishes the whole suite and declares
+  `cryptoPosture`. Once the VTA's
   **own** DID lists an ML-DSA authentication key, every reply it signs is a
   proof set — the operational key's proof and that key's
   (`trust_tasks::own_reply_keys`, `sign_as_authentication_with`;
@@ -1101,9 +1103,13 @@ When adding a flow, add it here and a line to the root index.
   document listing only an ML-DSA-44 or -87 authentication key is
   `NotSignable`. A classical own DID still signs one proof.
   A request's ML-DSA proof is required only as above
-  (`pq`), never elsewhere, and the published-algorithm rule (VTI-KEY-222,
-  attestation only) is never applied to authentication proofs
-  (`dids_posture_tests` holds this). Never change an existing attestation key's
+  (`pq`), and of a signer that declares `pq`. That is less than CONVENTIONS
+  §21.5 asks: a `hybrid` verifier requires the ML-DSA proof wherever the
+  signer publishes an ML-DSA key. This VTA's own requests carry a set where
+  the recipient needs one (`operations::request_proofs`). Applying the rule to
+  requests it receives (`verify_core`) comes after the callers send sets, or
+  it refuses callers that do nothing wrong today. A `classical` verifier keeps
+  accepting one Ed25519 proof (`dids_posture_tests` holds this). Never change an existing attestation key's
   algorithm; a new one is mldsa44 unless `attestationKeyType` names a draft.
   `[crypto] posture` absent keeps today's behaviour (`pq_hybrid_didcomm`);
   `pq`, once available, derives `min_sealed_transfer_version = 3`, which an
@@ -1126,9 +1132,30 @@ When adding a flow, add it here and a line to the root index.
   `attestation` or `update` key (never exported), never for an apply resuming
   its own signed entry.
 - **Held** = the `provisioned:` marker (collection), the
-  `secrets_exported:` marker (`webvh`, written by `build_did_secrets_bundle`
-  for every release), a `key.secret_export` audit row naming one of its keys
-  (releases before the marker), or the configured mediator DID.
+  `secrets_exported:` marker (`webvh`, written by `record_exported`
+  for every release), under any name of the log, a `key.secret_export` audit row naming one of its keys
+  (releases before the marker), or the configured mediator DID; less what an
+  operator cleared (`vta holders clear`), until the next release.
+- **Holder record** (`dids::holder_record`, `webvh ▸ holder:<log DID>`): the
+  DID's owner (VTI-KEY-226; this VTA unless handed over offline), the
+  credentials that took its keys, and the operator's corrections; joined at
+  read with the ACL's holder rows, which carry what each last proved
+  (`confirm_secrets_holder`). `check_owner` runs after every `read_head` that
+  leads to a change, and `refuse_other_owner` on the single-key and
+  deactivation paths: a new path that writes a log entry, **deletes a
+  published log or pushes one to a host** must call one (`delete_blockers` and
+  `remove_host_copy`; `register_did_with_server`), before anything that asks
+  for or audits an acknowledgement. Every key release records its marker and
+  its credential together (`record_exported`); the markers are never deleted,
+  `cleared_at` ends what they say. did:webs has no holder record yet.
+  Corrections are offline only, audited before they are made.
+- **Held changes** (`dids::held_change`, `webvh ▸ held-changes:<log DID>`; sent
+  and answered by `trust_tasks::held_changes`): the notices of a key change to
+  its holders of record (`vta/contexts/secrets/changed/0.2`) and their answers
+  (`adopted/0.2`). Only `held_change::answer` records an answer, and only
+  `next_phase` moves a change on. The push engine is the one retry owner;
+  `send_due` queues what no push carries. Every 2.0 release must call
+  `record_released`, or its holder can never answer.
 - **Invariants to preserve**: `heldElsewhere` is overridable only by an
   explicit acknowledgement — `ext["org.openvtc.holder-break"].acknowledge` on
   the versions before `vta/dids/_shared/0.6`, the typed
@@ -1148,13 +1175,18 @@ When adding a flow, add it here and a line to the root index.
   is the existing conflict with the code as its message's first word.
   `vta-cli-common::render` prints the fix for both. The SDK sends §22's
   versions and falls back to the earlier one, carrying an acknowledgement as
-  the `ext` form (`VtaClient::dispatch_held_keys`). `notOwner` and
-  `capabilityStranded`, also declared, are not emitted yet (baselined in
-  `error_code_census`). The webvh guard runs only for a
+  the `ext` form (`VtaClient::dispatch_held_keys`). `notOwner` is
+  emitted while another party owns the DID's key changes; `capabilityStranded`,
+  also declared, is not emitted yet (baselined in `error_code_census`). The
+  webvh guard runs only for a
   caller with standing over the DID, so a refusal never tells a stranger
   what holds it. The offline revoke/apply command the refusals name does not
   exist yet.
 - **Code**: `vta-service/src/operations/did_webvh/holder_guard.rs`,
+  `vta-service/src/operations/dids/holder_record.rs`,
+  `vta-service/src/operations/dids/held_change.rs`,
+  `vta-service/src/trust_tasks/held_changes.rs`,
+  `vta-service/src/holders_cli.rs`,
   `vta-sdk/src/client/dids.rs` (`dispatch_held_keys`),
   `key_roles_{upgrade,retire,revoke,posture}.rs`,
   `vta-service/src/trust_tasks/webvh.rs` (`refuse_held_key_change`),

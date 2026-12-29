@@ -169,7 +169,7 @@ impl TestContext {
             amr: Vec::new(),
             acr: String::new(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         };
@@ -177,14 +177,17 @@ impl TestContext {
             .await
             .expect("store session");
 
-        let claims = self.jwt_keys().new_claims(
-            did.to_string(),
-            session_id,
-            role.to_string(),
-            contexts,
-            900,
-            false,
-        );
+        let claims = self
+            .jwt_keys()
+            .new_claims(
+                did.to_string(),
+                session_id,
+                role.to_string(),
+                contexts,
+                900,
+                false,
+            )
+            .with_jti("test-jti");
         self.jwt_keys().encode(&claims).expect("encode jwt")
     }
 
@@ -627,6 +630,55 @@ async fn restore_status_task_answers_an_administrator_over_https() {
 }
 
 // ── Auth: missing/invalid token ────────────────────────────────────
+
+/// The gate reads the session's level, not the token's: a token that says aal2
+/// passes only while its session is stepped up.
+#[tokio::test]
+async fn the_step_up_gate_reads_the_session_and_not_the_token() {
+    let (app, ctx) = TestApp::new_signing().await;
+    ctx.enable_step_up_all().await;
+    let admin = vta_service::test_support::test_admin_did().0;
+    let token = ctx.auth_token(&admin, "admin", vec![]).await;
+    let claims = ctx
+        .jwt_keys()
+        .decode(&token)
+        .unwrap()
+        .with_aal(vec!["did".into(), "passkey".into()], "aal2");
+    let token = ctx.jwt_keys().encode(&claims).unwrap();
+
+    let now = now_epoch();
+    for (acr, until, passes) in [
+        ("aal1", None, false),
+        ("aal2", Some(now - 1), false),
+        ("aal2", Some(now + 900), true),
+    ] {
+        vti_common::auth::session::update_session_with(
+            ctx.sessions_ks(),
+            &claims.session_id,
+            |s| {
+                s.amr = vec!["did".into(), "passkey".into()];
+                s.acr = acr.into();
+                s.acr_expires_at = until;
+                true
+            },
+        )
+        .await
+        .unwrap();
+        let (status, body) = app
+            .request(post_auth(
+                "/trust-tasks",
+                &token,
+                signed_doc(
+                    &ctx,
+                    &format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                    vta_sdk::trust_tasks::TASK_DID_TEMPLATES_LIST_3_1,
+                    json!({}),
+                ),
+            ))
+            .await;
+        assert_eq!(status.is_success(), passes, "{acr} {until:?}: {body}");
+    }
+}
 
 #[tokio::test]
 async fn swap_key_is_gated_by_the_rules() {
@@ -1075,6 +1127,49 @@ async fn webvh_task(
 const TASK_UPDATE: &str = "https://trusttasks.org/spec/vta/webvh/dids/update/1.0";
 #[cfg(feature = "webvh")]
 const TASK_ROTATE: &str = "https://trusttasks.org/spec/vta/webvh/dids/rotate-keys/1.0";
+
+/// `vta/webvh/dids/update` declares no code for witnesses, so a request naming
+/// some is the framework's `malformedRequest`, with the reason, and the DID
+/// takes its next update as before.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn webvh_dids_update_refuses_witnesses_and_changes_nothing() {
+    let (app, ctx) = TestApp::new().await;
+    let (_token, _scid, did) = create_test_webvh_did(&app, &ctx, "update-witnesses").await;
+    let witness = vta_service::test_support::did_for_seed(0x51).0;
+    for uri in [
+        TASK_UPDATE,
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5,
+    ] {
+        let (status, body) = webvh_task(
+            &app,
+            &ctx,
+            uri,
+            json!({
+                "did": did,
+                "witnesses": { "threshold": 1, "witnesses": [{ "id": witness }] },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["payload"]["code"], "malformedRequest", "{uri}: {body}");
+        assert!(
+            body["payload"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("aren't supported yet")),
+            "{uri}: {body}"
+        );
+    }
+    let (status, body) =
+        webvh_task(&app, &ctx, TASK_UPDATE, json!({ "did": did, "ttl": 60 })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["payload"]["newVersionId"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("2-")),
+        "the refused updates added no entry: {body}"
+    );
+}
 
 #[cfg(feature = "webvh")]
 #[tokio::test]

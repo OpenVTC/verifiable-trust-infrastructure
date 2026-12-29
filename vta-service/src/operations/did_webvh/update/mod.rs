@@ -68,6 +68,7 @@ pub use rotate::{
     recover_staged_rotations, rotate_did_webvh_keys, set_own_rotation_pending,
 };
 pub use state::resolve_webvh_did;
+pub(in crate::operations::did_webvh) use validate::refuse_witnessed_log;
 pub(crate) use xwing::publishes_xwing as publishes_xwing_key_agreement;
 
 /// Cross-module accessor for `state_from_jsonl`. `passkey_vms` uses
@@ -79,13 +80,16 @@ pub fn state_from_jsonl_pub(
     state::state_from_jsonl(did_log)
 }
 
+/// [`state::validated_from_jsonl`], for the checks of stored and imported logs.
+pub(in crate::operations::did_webvh) use state::{ValidatedLog, normalized, validated_from_jsonl};
+
 #[cfg(test)]
 mod tests {
     use super::keys::{
         derive_webvh_keys_block, install_derived_webvh_keys, load_active_update_key,
     };
     use super::options::DerivedWebvhKey;
-    use super::validate::{validate_document_for_update, validate_watchers, validate_witnesses};
+    use super::validate::{refuse_witnesses, validate_document_for_update, validate_watchers};
     use super::*;
     use crate::error::AppError;
     use crate::keys::seed_store::SeedStore;
@@ -343,19 +347,11 @@ mod tests {
         assert!(matches!(err, UpdateDidWebvhError::InvalidDocument(_)));
     }
 
-    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
     use didwebvh_rs::multibase_type::Multibase;
     use didwebvh_rs::witness::{Witness, Witnesses};
 
-    async fn resolver() -> DIDCacheClient {
-        DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
-            .await
-            .expect("did resolver init")
-    }
-
     /// Build a real `did:key` from a deterministic Ed25519 keypair so
-    /// the resolver actually decodes the embedded pubkey. did:key is
-    /// self-resolving — no network — but the bytes have to be valid.
+    /// the embedded pubkey is a valid one.
     fn test_did_key() -> String {
         use ed25519_dalek::SigningKey;
         let sk = SigningKey::from_bytes(&[7u8; 32]);
@@ -448,7 +444,7 @@ mod tests {
     }
 
     fn test_pub_multibase() -> String {
-        // Same trick as in validate_witnesses tests: a deterministic
+        // A deterministic
         // Ed25519 keypair gives us a known-good multibase pubkey we
         // can hash and round-trip.
         use ed25519_dalek::SigningKey;
@@ -650,54 +646,23 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn validate_witnesses_accepts_empty_disable_instruction() {
-        let r = resolver().await;
-        validate_witnesses(&Witnesses::Empty {}, &r)
-            .await
-            .expect("Empty {} is the disable instruction");
-    }
-
-    #[tokio::test]
-    async fn validate_witnesses_accepts_resolvable_did_key() {
-        let r = resolver().await;
-        let did = test_did_key();
-        let mb = Multibase::from(did.trim_start_matches("did:key:").to_string());
-        let cfg = Witnesses::Value {
-            threshold: 1,
-            witnesses: vec![Witness { id: mb }],
-        };
-        validate_witnesses(&cfg, &r)
-            .await
-            .expect("did:key resolves");
-    }
-
-    #[tokio::test]
-    async fn validate_witnesses_rejects_threshold_without_witnesses() {
-        let r = resolver().await;
-        let cfg = Witnesses::Value {
-            threshold: 1,
-            witnesses: vec![],
-        };
-        let err = validate_witnesses(&cfg, &r).await.unwrap_err();
-        assert!(
-            matches!(err, UpdateDidWebvhError::InvalidWitness(ref msg) if msg.contains("no witnesses"))
-        );
-    }
-
-    #[tokio::test]
-    async fn validate_witnesses_rejects_threshold_above_count() {
-        let r = resolver().await;
-        let did = test_did_key();
-        let mb = Multibase::from(did.trim_start_matches("did:key:").to_string());
-        let cfg = Witnesses::Value {
-            threshold: 5,
-            witnesses: vec![Witness { id: mb }],
-        };
-        let err = validate_witnesses(&cfg, &r).await.unwrap_err();
-        assert!(
-            matches!(err, UpdateDidWebvhError::InvalidWitness(ref msg) if msg.contains("threshold"))
-        );
+    /// No witness is accepted while this VTA cannot collect their proofs; the
+    /// form that names none is.
+    #[test]
+    fn refuse_witnesses_accepts_only_the_form_that_names_none() {
+        refuse_witnesses(&Witnesses::Empty {}).expect("names no witness");
+        let id = Multibase::from(test_did_key().trim_start_matches("did:key:").to_string());
+        for witnesses in [vec![Witness { id }], vec![]] {
+            let err = refuse_witnesses(&Witnesses::Value {
+                threshold: 1,
+                witnesses,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, UpdateDidWebvhError::InvalidWitness(ref m) if m.contains("aren't supported yet")),
+                "{err}"
+            );
+        }
     }
 
     #[test]
@@ -754,6 +719,9 @@ mod pre_rotation_e2e_tests {
     use super::ml_kem;
     use crate::operations::did_webvh::{OwnPqHybrid, ml_kem_1024_report};
     use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    use didwebvh_rs::multibase_type::Multibase;
+    use didwebvh_rs::witness::Witnesses;
     use serde_json::json;
     use tokio::time::sleep;
 
@@ -806,6 +774,8 @@ mod pre_rotation_e2e_tests {
         bridge: &'a Arc<DIDCommBridge>,
     ) -> crate::operations::did_webvh::WebvhDeps<'a> {
         crate::operations::did_webvh::WebvhDeps {
+            approvers: Some(&ts.approvers),
+            acl_ks: Some(&ts.acl_ks),
             // The update path publishes a log entry; it deletes nothing.
             delete_cascade: None,
             keys_ks: &ts.keys_ks,
@@ -911,6 +881,7 @@ mod pre_rotation_e2e_tests {
         let key_engine =
             crate::keys::engine::KeyEngine::new(Arc::new(PlaintextSeedStore::new(&ts.data_dir)));
         let deps = CreateDidWebvhDeps {
+            approvers: None,
             keys_ks: &ts.keys_ks,
             imported_ks: &ts.imported_ks,
             contexts_ks: &ts.contexts_ks,
@@ -2522,6 +2493,16 @@ mod pre_rotation_e2e_tests {
             !plan.rotates_update_keys(),
             "a metadata-only update with no pre-rotation must not rotate the update key"
         );
+        // A replaced key is held for the ttl, so it has a ceiling.
+        let longest = crate::operations::did_webvh::MAX_DOCUMENT_TTL_SECS;
+        for (ttl, allowed) in [(longest, true), (longest + 1, false), (u32::MAX, false)] {
+            let options = UpdateDidWebvhOptions {
+                ttl: Some(ttl),
+                ..Default::default()
+            };
+            let planned = plan_did_webvh_update(&deps, &auth, &scid, options).await;
+            assert_eq!(planned.is_ok(), allowed, "{ttl}");
+        }
         assert!(
             !plan.to_effects().iter().any(|e| e.kind == "keyRotation"),
             "no rotation effect when nothing rotates"
@@ -5446,6 +5427,7 @@ mod pre_rotation_e2e_tests {
             None,
             "test",
             Some(on_commit),
+            super::orchestrator::KeysFrom::Caller,
         );
         tokio::select! {
             _ = update => panic!("the update cannot finish while its commit work is held"),
@@ -6056,5 +6038,183 @@ mod pre_rotation_e2e_tests {
             }
         }
         (keys, hashes)
+    }
+
+    /// A configuration naming one witness.
+    fn one_witness() -> Witnesses {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let did = affinidi_crypto::did_key::ed25519_pub_to_did_key(&key.verifying_key().to_bytes());
+        Witnesses::builder()
+            .witness(Multibase::from(
+                did.trim_start_matches("did:key:").to_string(),
+            ))
+            .build()
+            .expect("one witness")
+    }
+
+    async fn log_of(ts: &TestStore, did: &str) -> String {
+        crate::webvh_store::get_did_log(&ts.webvh_ks, did)
+            .await
+            .expect("get_did_log")
+            .expect("log present")
+    }
+
+    /// Setting witnesses is refused before anything is written; an update that
+    /// leaves them alone, the form that names none included, is unaffected.
+    #[tokio::test]
+    async fn setting_witnesses_is_refused_and_leaves_the_did_updatable() {
+        let (ts, seed_store) = setup("ctx-wit").await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let resolver = build_resolver().await;
+        let bridge = dummy_bridge();
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-wit", 1).await;
+        sleep(VERSION_TIME_GAP).await;
+        let before = log_of(&ts, &did).await;
+
+        let err = update_did_webvh(
+            &deps,
+            &auth,
+            &scid,
+            UpdateDidWebvhOptions {
+                ttl: Some(60),
+                witnesses: Some(one_witness()),
+                ..Default::default()
+            },
+            None,
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, UpdateDidWebvhError::InvalidWitness(ref m) if m.contains("aren't supported yet")),
+            "{err}"
+        );
+        assert_eq!(log_of(&ts, &did).await, before, "nothing was written");
+
+        for (ttl, witnesses) in [(60, None), (120, Some(Witnesses::Empty {}))] {
+            update_did_webvh(
+                &deps,
+                &auth,
+                &scid,
+                UpdateDidWebvhOptions {
+                    ttl: Some(ttl),
+                    witnesses,
+                    ..Default::default()
+                },
+                None,
+                "test",
+            )
+            .await
+            .expect("an update naming no witness");
+            sleep(VERSION_TIME_GAP).await;
+        }
+        assert_eq!(log_of(&ts, &did).await.lines().count(), 3);
+        assert_chain_validates(&ts, &did).await;
+    }
+
+    /// A DID whose log already names witnesses: every way of adding an entry
+    /// says why it cannot, and writes nothing — no log entry and no key.
+    #[tokio::test]
+    async fn a_log_that_names_witnesses_refuses_every_entry_and_says_why() {
+        let (ts, seed_store) = setup("ctx-witd").await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let resolver = build_resolver().await;
+        let bridge = dummy_bridge();
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-witd", 0).await;
+        sleep(VERSION_TIME_GAP).await;
+
+        // The entry an earlier build published: signed by the DID's own key.
+        let base_path = crate::contexts::get_context(&ts.contexts_ks, "ctx-witd")
+            .await
+            .unwrap()
+            .unwrap()
+            .base_path;
+        let state = state_from_jsonl(&log_of(&ts, &did).await).unwrap();
+        let active = state.log_entries()[0]
+            .validated_parameters
+            .active_update_keys
+            .clone();
+        let handle = super::keys::load_active_update_key(
+            &ts.keys_ks,
+            &seed_store,
+            &base_path,
+            &scid,
+            &active,
+        )
+        .await
+        .expect("active update key");
+        let key =
+            super::keys::derive_secret_for_handle(&ts.keys_ks, &seed_store, &base_path, &handle)
+                .await
+                .expect("update secret");
+        let config = didwebvh_rs::update::UpdateDIDConfig::<Secret, Secret>::builder_generic()
+            .state(state)
+            .signing_key(key)
+            .witness(one_witness())
+            .build()
+            .expect("config");
+        let updated = didwebvh_rs::update::update_did(config)
+            .await
+            .expect("entry");
+        let before = super::state::state_to_jsonl(updated.state()).unwrap();
+        crate::webvh_store::store_did_log(&ts.webvh_ks, &did, &before)
+            .await
+            .unwrap();
+        let keys = ts.keys_ks.prefix_iter_raw(Vec::new()).await.unwrap().len();
+
+        let mut refusals = Vec::new();
+        for (what, witnesses) in [("update", None), ("disable", Some(Witnesses::Empty {}))] {
+            let err = update_did_webvh(
+                &deps,
+                &auth,
+                &scid,
+                UpdateDidWebvhOptions {
+                    ttl: Some(60),
+                    witnesses,
+                    ..Default::default()
+                },
+                None,
+                "test",
+            )
+            .await
+            .unwrap_err();
+            refusals.push((what, AppError::from(err).to_string()));
+        }
+        let err = rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            None,
+            None,
+            "test",
+        )
+        .await
+        .unwrap_err();
+        refusals.push(("rotate", AppError::from(err).to_string()));
+        let err = super::check_deactivatable(&deps, &did).await.unwrap_err();
+        refusals.push(("check deactivation", err.to_string()));
+        let err = super::deactivate(&deps, &did, "did:key:z6MkActor", "test")
+            .await
+            .unwrap_err();
+        refusals.push(("deactivate", err.to_string()));
+
+        for (what, message) in refusals {
+            assert!(message.contains(&did), "{what}: {message}");
+            assert!(
+                message.contains("does not yet collect witness proofs"),
+                "{what}: {message}"
+            );
+        }
+        assert_eq!(log_of(&ts, &did).await, before, "no entry was added");
+        assert_eq!(
+            ts.keys_ks.prefix_iter_raw(Vec::new()).await.unwrap().len(),
+            keys,
+            "no key was minted or staged"
+        );
     }
 }

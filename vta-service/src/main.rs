@@ -40,10 +40,13 @@ mod did_key;
 mod did_peer;
 #[cfg(feature = "setup")]
 mod did_webvh;
+#[cfg(feature = "webvh")]
+mod holders_cli;
 mod import_did;
 #[cfg(feature = "webvh")]
 mod key_roles_cli;
 mod keys_cli;
+mod proof_sets_cli;
 mod services_cli;
 #[cfg(feature = "setup")]
 mod setup_wizard;
@@ -184,6 +187,17 @@ enum Commands {
     KeyRoles {
         #[command(subcommand)]
         command: KeyRolesCommands,
+    },
+    /// Who outside this VTA holds a DID's keys, and who owns its key changes
+    /// (offline; not for TEE deployments).
+    ///
+    /// A key change waits for, or is refused because of, the holders recorded
+    /// here. The list shows what each last proved it loaded; the other two
+    /// correct the record, audited.
+    #[cfg(feature = "webvh")]
+    Holders {
+        #[command(subcommand)]
+        command: HoldersCommands,
     },
     /// Inspect and remove stored policy modules (offline break-glass).
     ///
@@ -414,6 +428,31 @@ enum Commands {
     TspRelationships {
         #[command(subcommand)]
         command: TspRelationshipCommands,
+    },
+    /// Which identities this VTA knows accept a proof set (a classical and an
+    /// ML-DSA proof on one document), offline.
+    ///
+    /// A `hybrid` service is sent sets once it signed one itself. After it is
+    /// moved back to a release from before proof sets, it refuses what this VTA
+    /// sends: `forget` it, and it is sent one proof until it signs a set again.
+    /// Daemon must be stopped; `forget` is refused when sealed.
+    ProofSets {
+        #[command(subcommand)]
+        command: ProofSetsCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProofSetsCommands {
+    /// List the identities known to accept proof sets, with when it was learned.
+    List,
+    /// Forget that an identity accepts proof sets (audited).
+    Forget {
+        /// The identity's DID (`vta proof-sets list`).
+        did: String,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -734,6 +773,13 @@ enum KeyCliCommands {
         #[arg(long)]
         context: Option<String>,
     },
+    /// Check that the key records of this VTA's DIDs match the DIDs
+    ///
+    /// Reports each record that holds another key than its DID's document gives
+    /// the method, or is in another context than the DID. Changes nothing.
+    /// Fails when there is one.
+    #[cfg(feature = "webvh")]
+    Check,
     /// List seed generations and their status
     Seeds,
     /// Rotate to a new master seed (retires the current seed)
@@ -1030,8 +1076,10 @@ enum WebvhCommands {
         did: String,
         /// Delete only the local record of a DID whose hosting server is no
         /// longer registered, leaving its published log on that host.
-        /// Without it such a delete is refused. Refused for a DID whose
-        /// server is registered, or that is serverless.
+        /// Without it such a delete is refused. Also for a DID whose key
+        /// changes another party owns (`vta holders`): its published log is
+        /// that party's and is never deleted from here. Refused for any other
+        /// DID whose server is registered, or that is serverless.
         #[arg(long)]
         local_only: bool,
         /// Skip the confirmation prompt. Skips the *prompt* only — a DID
@@ -1039,6 +1087,31 @@ enum WebvhCommands {
         /// has no override. `--force` is accepted as a hidden alias.
         #[arg(long = "yes", short = 'y', alias = "force")]
         yes: bool,
+    },
+    /// List the stored DIDs whose log does not verify or lacks the version its
+    /// host confirmed, and, apart from them, those with something to look at.
+    ///
+    /// Reads only. The VTA daemon must be stopped (fjall lock); it makes the
+    /// same check each time it starts.
+    CheckLogs,
+    /// Put a DID's log back from a `did.jsonl`, such as the one its host
+    /// publishes, and its record into its keys' context. The log must verify,
+    /// and one that can be seen to be older than what is kept is refused.
+    /// The VTA daemon must be stopped (fjall lock).
+    RestoreLog {
+        /// The DID, as this VTA records it (did:webvh).
+        did: String,
+        /// The `did.jsonl` to put back.
+        #[arg(long)]
+        file: PathBuf,
+        /// The file is what the DID's host publishes now. Needed only where
+        /// nothing kept here can tell.
+        #[arg(long)]
+        current: bool,
+        /// The context the DID belongs to. Needed only where several keep keys
+        /// named for it.
+        #[arg(long)]
+        context: Option<String>,
     },
     /// Print the raw `did.jsonl` log for a webvh DID the VTA knows.
     ///
@@ -1277,8 +1350,10 @@ enum DidMgmtDidCommands {
         did: String,
         /// Delete only the local record of a DID whose hosting server is no
         /// longer registered, leaving its published log on that host.
-        /// Without it such a delete is refused. Refused for a DID whose
-        /// server is registered, or that is serverless.
+        /// Without it such a delete is refused. Also for a DID whose key
+        /// changes another party owns (`vta holders`): its published log is
+        /// that party's and is never deleted from here. Refused for any other
+        /// DID whose server is registered, or that is serverless.
         #[arg(long)]
         local_only: bool,
         /// Skip the confirmation prompt. Skips the *prompt* only — a DID
@@ -1286,6 +1361,31 @@ enum DidMgmtDidCommands {
         /// has no override. `--force` is accepted as a hidden alias.
         #[arg(long = "yes", short = 'y', alias = "force")]
         yes: bool,
+    },
+    /// List the stored DIDs whose log does not verify or lacks the version its
+    /// host confirmed, and, apart from them, those with something to look at.
+    ///
+    /// Reads only. The VTA daemon must be stopped (fjall lock); it makes the
+    /// same check each time it starts.
+    CheckLogs,
+    /// Put a DID's log back from a `did.jsonl`, such as the one its host
+    /// publishes, and its record into its keys' context. The log must verify,
+    /// and one that can be seen to be older than what is kept is refused.
+    /// The VTA daemon must be stopped (fjall lock).
+    RestoreLog {
+        /// The DID, as this VTA records it (did:webvh).
+        did: String,
+        /// The `did.jsonl` to put back.
+        #[arg(long)]
+        file: PathBuf,
+        /// The file is what the DID's host publishes now. Needed only where
+        /// nothing kept here can tell.
+        #[arg(long)]
+        current: bool,
+        /// The context the DID belongs to. Needed only where several keep keys
+        /// named for it.
+        #[arg(long)]
+        context: Option<String>,
     },
     /// Print the raw `did.jsonl` log for a DID the VTA knows.
     ///
@@ -1382,6 +1482,18 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     local_only,
                     yes,
                 },
+                DidMgmtDidCommands::CheckLogs => WebvhCommands::CheckLogs,
+                DidMgmtDidCommands::RestoreLog {
+                    did,
+                    file,
+                    current,
+                    context,
+                } => WebvhCommands::RestoreLog {
+                    did,
+                    file,
+                    current,
+                    context,
+                },
                 DidMgmtDidCommands::GetLog { did, out } => WebvhCommands::DidLog { did, out },
             },
         }
@@ -1408,6 +1520,49 @@ enum ConfigCommands {
         /// Print the diff and write nothing.
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[cfg(feature = "webvh")]
+#[derive(Subcommand)]
+enum HoldersCommands {
+    /// Every DID held outside this VTA, owned by another party, or imported
+    /// and not yet given an owner; or one DID.
+    List {
+        /// Only this DID, held or not.
+        did: Option<String>,
+    },
+    /// Forget who took a DID's keys: for a holder that is gone, or never kept
+    /// them. The next key change no longer allows for it, so a holder still
+    /// running is cut off by that change. Holders by ACL entry are not cleared
+    /// here: remove the entry's capability.
+    Clear {
+        did: String,
+        /// Only this credential (`vta holders list`), not everything recorded.
+        #[arg(long)]
+        credential: Option<String>,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Record who owns a DID's key changes. While another party does, this VTA
+    /// refuses to change the DID. Records the hand-over only: moving the
+    /// update key is done separately.
+    #[command(group(clap::ArgGroup::new("owner").required(true)))]
+    SetOwner {
+        did: String,
+        /// Another VTA, by its DID.
+        #[arg(long, group = "owner", value_name = "DID")]
+        vta: Option<String>,
+        /// A service that rotates its own keys, by its DID.
+        #[arg(long, group = "owner", value_name = "DID")]
+        service: Option<String>,
+        /// Take it back.
+        #[arg(long, group = "owner")]
+        this_vta: bool,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -2078,6 +2233,40 @@ async fn main() {
             }
         }
         #[cfg(feature = "webvh")]
+        Some(Commands::Holders { command }) => {
+            if !matches!(command, HoldersCommands::List { .. }) {
+                check_seal(&cli.config).await;
+            }
+            let result = match command {
+                HoldersCommands::List { did } => holders_cli::run_list(cli.config, did).await,
+                HoldersCommands::Clear {
+                    did,
+                    credential,
+                    reason,
+                } => holders_cli::run_clear(cli.config, did, credential, reason).await,
+                HoldersCommands::SetOwner {
+                    did,
+                    vta,
+                    service,
+                    this_vta: _,
+                    reason,
+                } => {
+                    use operations::dids::holder_record::Owner;
+                    // The argument group requires exactly one of the three.
+                    let owner = match (vta, service) {
+                        (Some(v), _) => Owner::Vta(v),
+                        (_, Some(s)) => Owner::Service(s),
+                        _ => Owner::ThisVta,
+                    };
+                    holders_cli::run_set_owner(cli.config, did, owner, reason).await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "webvh")]
         Some(Commands::KeyRoles {
             command: KeyRolesCommands::Plans { command },
         }) => {
@@ -2287,6 +2476,8 @@ async fn main() {
             // SEALED CHECK: secrets export and seed rotation
             match &command {
                 KeyCliCommands::List { .. } | KeyCliCommands::Seeds => {}
+                #[cfg(feature = "webvh")]
+                KeyCliCommands::Check => {}
                 KeyCliCommands::Secrets { .. }
                 | KeyCliCommands::RotateSeed { .. }
                 | KeyCliCommands::Bundle { .. } => {
@@ -2300,6 +2491,8 @@ async fn main() {
                 KeyCliCommands::Secrets { key_ids, context } => {
                     keys_cli::run_keys_secrets(cli.config, key_ids, context).await
                 }
+                #[cfg(feature = "webvh")]
+                KeyCliCommands::Check => keys_cli::run_keys_check(cli.config).await,
                 KeyCliCommands::Seeds => keys_cli::run_keys_seeds_list(cli.config).await,
                 KeyCliCommands::RotateSeed { mnemonic } => {
                     keys_cli::run_rotate_seed(cli.config, mnemonic).await
@@ -2606,6 +2799,20 @@ async fn main() {
                         out,
                     )
                     .await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::ProofSets { command }) => {
+            let result = match command {
+                ProofSetsCommands::List => proof_sets_cli::run_list(cli.config).await,
+                ProofSetsCommands::Forget { did, reason } => {
+                    // SEALED CHECK: it changes what the VTA signs.
+                    check_seal(&cli.config).await;
+                    proof_sets_cli::run_forget(cli.config, did, reason).await
                 }
             };
             if let Err(e) = result {
@@ -2948,6 +3155,7 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
     match &command {
         WebvhCommands::ListServers
         | WebvhCommands::ListDids { .. }
+        | WebvhCommands::CheckLogs
         | WebvhCommands::DidLog { .. } => {}
         _ => check_seal(&config_path).await,
     }
@@ -2997,6 +3205,13 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
             local_only,
             yes,
         } => webvh_cli::run_delete_did(config_path, did, local_only, yes).await,
+        WebvhCommands::CheckLogs => webvh_cli::run_check_logs(config_path).await,
+        WebvhCommands::RestoreLog {
+            did,
+            file,
+            current,
+            context,
+        } => webvh_cli::run_restore_log(config_path, did, file, current, context).await,
         WebvhCommands::DidLog { did, out } => webvh_cli::run_did_log(config_path, did, out).await,
         WebvhCommands::EditDid {
             did,
@@ -3581,6 +3796,20 @@ mod removal_verb_tests {
             .is_ok()
         );
         assert!(Cli::try_parse_from(["vta", "key-roles", "marks", "lift", "did:x#k"]).is_err());
+    }
+
+    #[test]
+    fn proof_sets_forget_needs_a_reason() {
+        let forget = ["vta", "proof-sets", "forget", "did:web:host.example"];
+        assert!(Cli::try_parse_from(forget).is_err());
+        let cli = Cli::try_parse_from(forget.into_iter().chain(["--reason", "rolled back"]));
+        assert!(matches!(
+            cli.unwrap().command,
+            Some(Commands::ProofSets {
+                command: ProofSetsCommands::Forget { did, reason }
+            }) if did == "did:web:host.example" && reason == "rolled back"
+        ));
+        assert!(Cli::try_parse_from(["vta", "proof-sets", "list"]).is_ok());
     }
 
     /// `delete-all` is the name; `disable` stays reachable (hidden) and

@@ -8,8 +8,6 @@
 //! [`crate::operations::did_webvh::update::keys::install_derived_webvh_keys`]
 //! once the version-id is known.
 
-use std::time::Duration;
-
 use didwebvh_rs::witness::Witnesses;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -169,14 +167,6 @@ pub(in crate::operations::did_webvh) struct DerivedWebvhKey {
     pub derivation_path: String,
     pub seed_id: u32,
 }
-
-/// Hard cap on per-witness DID resolution. Witnesses are typically
-/// `did:key` (self-resolving, instant) but the library also accepts
-/// `did:web`-style witnesses. 5s is generous for self-resolving keys
-/// and short enough that an unresponsive web resolver doesn't hang the
-/// admin's update call.
-pub(in crate::operations::did_webvh) const WITNESS_RESOLVE_TIMEOUT: Duration =
-    Duration::from_secs(5);
 
 // `RotateDidWebvhKeysOptions` is now an alias for
 // `vta_sdk::...::RotateDidWebvhKeysBody` (re-exported above). Same

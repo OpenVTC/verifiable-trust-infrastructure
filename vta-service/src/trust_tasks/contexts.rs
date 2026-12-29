@@ -222,6 +222,7 @@ pub(super) async fn handle_get(
 /// and DID-log keyspaces, the audit sink and the key engine.
 pub(super) fn export_deps(state: &AppState) -> operations::export::ExportDeps<'_> {
     operations::export::ExportDeps {
+        approvers: Some(&state.approvers),
         keys_ks: &state.keys_ks,
         contexts_ks: &state.contexts_ks,
         imported_ks: &state.imported_ks,
@@ -522,7 +523,7 @@ pub(super) async fn handle_delete(
                     #[cfg(feature = "webs")]
                     webs: Some(&webs),
                 };
-                operations::contexts::delete_context(
+                operations::contexts::delete_context_reporting(
                     &ks,
                     auth,
                     &req_id,
@@ -535,7 +536,7 @@ pub(super) async fn handle_delete(
                 .await
             }
             None => {
-                operations::contexts::delete_context(
+                operations::contexts::delete_context_reporting(
                     &ks,
                     auth,
                     &req_id,
@@ -550,7 +551,7 @@ pub(super) async fn handle_delete(
         }
     };
     #[cfg(not(feature = "webvh"))]
-    let outcome = operations::contexts::delete_context(
+    let outcome = operations::contexts::delete_context_reporting(
         &ks,
         auth,
         &req_id,
@@ -562,7 +563,15 @@ pub(super) async fn handle_delete(
     .await;
 
     match outcome {
-        Ok(body) => success_response(&doc, body),
+        Ok(deletion) => {
+            let mut reply = serde_json::json!(deletion.body);
+            if !deletion.secrets_left.is_empty() {
+                reply["ext"] = vta_sdk::protocols::key_management::revoke::secrets_left_ext(
+                    &deletion.secrets_left,
+                );
+            }
+            success_response(&doc, reply)
+        }
         Err(e) => reject_context_error(&doc, e),
     }
 }

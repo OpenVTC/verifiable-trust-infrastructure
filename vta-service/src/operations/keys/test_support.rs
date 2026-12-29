@@ -50,6 +50,11 @@ pub(super) struct TestHarness {
     pub(super) acl_ks: KeyspaceHandle,
     pub(super) sessions_ks: KeyspaceHandle,
     pub(super) engine: crate::keys::engine::KeyEngine,
+    pub(super) approvers: crate::operations::approvers::Approvers,
+    #[cfg(feature = "webvh")]
+    pub(super) webvh_ks: KeyspaceHandle,
+    #[cfg(feature = "webs")]
+    pub(super) webs_ks: KeyspaceHandle,
     pub(super) _dir: tempfile::TempDir,
 }
 
@@ -90,7 +95,35 @@ impl TestHarness {
             acl_ks,
             sessions_ks,
             engine: crate::keys::engine::KeyEngine::new(seed_store),
+            approvers: crate::test_support::stored_approvers(&store),
+            #[cfg(feature = "webvh")]
+            webvh_ks: store.keyspace(crate::keyspaces::WEBVH).unwrap(),
+            #[cfg(feature = "webs")]
+            webs_ks: store.keyspace(crate::keyspaces::WEBS).unwrap(),
             _dir: dir,
+        }
+    }
+
+    /// The standing check's gate over this harness's stores.
+    pub(super) fn standing(&self) -> crate::operations::standing_documents::StandingGate<'_> {
+        crate::operations::standing_documents::StandingGate::new(
+            Some("did:web:vta.example".into()),
+            &self.contexts_ks,
+            &self.acl_ks,
+            &self.audit,
+            self.stores(),
+        )
+    }
+
+    /// The stores a DID's own document is read from.
+    pub(super) fn stores(&self) -> crate::operations::persona::PersonaStores<'_> {
+        crate::operations::persona::PersonaStores {
+            approvers: Some(&self.approvers),
+            keys_ks: &self.keys_ks,
+            #[cfg(feature = "webvh")]
+            webvh_ks: &self.webvh_ks,
+            #[cfg(feature = "webs")]
+            webs_ks: &self.webs_ks,
         }
     }
 
@@ -258,6 +291,7 @@ pub(super) async fn export(
         &h.imported_ks,
         &h.contexts_ks,
         &h.acl_ks,
+        h.stores(),
         &h.engine,
         audit,
         auth,

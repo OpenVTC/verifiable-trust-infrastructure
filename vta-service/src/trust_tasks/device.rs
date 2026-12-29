@@ -483,7 +483,16 @@ fn provision_gateway(
             )
             .await
         {
-            Ok(_) => tracing::info!(gateway = %gateway, "push gateway allowlist provisioned"),
+            Ok(reply) => {
+                tracing::info!(gateway = %gateway, "push gateway allowlist provisioned");
+                crate::operations::proof_set_peers::learn_from_unverified_reply(
+                    &state.service_state_ks,
+                    state.did_resolver.as_ref(),
+                    &gateway,
+                    &reply.body,
+                )
+                .await;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, gateway = %gateway, "gateway provision failed (best-effort)")
             }
