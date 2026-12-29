@@ -218,9 +218,20 @@ does not carry them, for the update shown and no other. An approver confers
 where its approve scope covers the context, or where it administers the context
 and holds those rights itself. The requester confers nothing on itself, even
 where the rule lets it approve, and neither does an entry it made or could
-write. With no such approver the update is refused. In turn, an administrator
-gives another entry an approve scope only where its own approve scope covers it,
-or where it holds both rights.
+write. With no such approver the update is refused.
+
+An approver with approve scope alone decides for somebody else, so its entry
+and the requester's must be independent. It does not count where it made the
+requester's entry, directly or through others, where it could write that entry,
+or where one entry without those rights made both. Nor does it where the
+administrator that made either entry was removed: who made it is then not
+known. Where another administrator took the entry over (`pnm acl delete <did>
+--adopt <administrator>`), that one counts as its maker. Otherwise, an
+administrator who holds both rights removes the two entries and grants them
+again, or gives the approver the rights.
+
+In turn, an administrator gives another entry an approve scope only where its
+own approve scope covers it, or where it holds both rights.
 A request the node raises for one bound approver (below) is not a consent
 rule's, and is not held to approve scope.
 

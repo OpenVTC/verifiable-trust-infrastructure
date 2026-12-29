@@ -966,9 +966,13 @@ async fn consent_gate(
                          must hold approve authority over `{ctx}`, or administer it with the \
                          rights the change needs, and be neither the requester nor an entry the \
                          requester made or could write. A member with approve authority alone \
-                         must also not have made the requester's entry, be able to write it, or \
-                         share a maker without those rights with it; one whose maker is no longer \
-                         known does not count. Grant an approver approve-scope (or admin) over `{ctx}`, \
+                         also does not count where it made the requester's entry or could write \
+                         it, where one entry without those rights made both, or where the \
+                         administrator that made either entry was removed. After a removal, \
+                         an entry another administrator has adopted (`pnm acl delete <did> --adopt \
+                         <administrator>`) counts as that one's; for any other, an administrator who holds the rights \
+                         removes both entries and grants them again (`pnm acl delete <did>`, then \
+                         `pnm acl create`), or gives the approver the rights. Grant an approver approve-scope (or admin) over `{ctx}`, \
                          or run this as a principal that already holds the context — otherwise \
                          the approval would succeed but the update would still be refused.",
                     require.approver_set
