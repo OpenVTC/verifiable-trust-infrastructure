@@ -27,12 +27,14 @@
 //! G2 issuer-key resolution ([`resolve_bbs_issuer_key`]) the wire layer uses.
 
 use affinidi_bbs::PublicKey;
-use affinidi_data_integrity::bbs_2023_transform as bbs_tx;
+use affinidi_data_integrity::{DataIntegrityError, bbs_2023_transform as bbs_tx};
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use vta_sdk::trust_task_proof::purpose::{authorised_method, split_vm};
+use vta_sdk::trust_task_proof::{ProofPurpose, resolve_for_vm};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -75,6 +77,11 @@ pub fn g2_issuer_key_from_did_key(issuer_did: &str) -> Result<PublicKey, AppErro
 /// **binding the proof's `verificationMethod` to the credential `issuer`** (so a
 /// key under some other DID can't sign a credential claiming a different issuer).
 ///
+/// The issuer must have authorised the key to issue (VTI-KEY-022): it is listed
+/// under `assertionMethod` in the issuer's DID document, or it is a `did:key`'s
+/// own key. A key that is only published, as a retired or revoked one is, does
+/// not count.
+///
 /// `did:key` issuers resolve locally; `did:webvh` / `did:web` issuers resolve
 /// through `did_resolver` (the verification method's `publicKeyMultibase`, a
 /// `0xeb` Multikey). The BBS counterpart of
@@ -92,14 +99,22 @@ pub async fn resolve_bbs_issuer_key(
         .and_then(|p| p.get("verificationMethod"))
         .and_then(Value::as_str)
         .ok_or_else(|| AppError::Validation("bbs-2023 proof has no `verificationMethod`".into()))?;
-    if vm.split('#').next().unwrap_or_default() != issuer_did {
+    let refused =
+        |e: DataIntegrityError| AppError::Validation(format!("bbs-2023 issuer key refused: {e}"));
+    let (vm_did, fragment) = split_vm(vm).map_err(refused)?;
+    if vm_did != issuer_did {
         return Err(AppError::Validation(format!(
             "bbs-2023 proof verificationMethod `{vm}` is not under the credential issuer \
              `{issuer_did}`"
         )));
     }
 
-    if issuer_did.starts_with("did:key:") {
+    if let Some(id) = issuer_did.strip_prefix("did:key:") {
+        if fragment != id {
+            return Err(AppError::Validation(format!(
+                "bbs-2023 proof verificationMethod `{vm}` is not the did:key's own key"
+            )));
+        }
         return affinidi_crypto::bls12381::did_key_to_g2_pub(&issuer_did).map_err(|e| {
             AppError::Validation(format!("issuer `{issuer_did}` is not a BBS did:key: {e}"))
         });
@@ -110,35 +125,22 @@ pub async fn resolve_bbs_issuer_key(
              issuers"
         ))
     })?;
-    let resolved = resolver.resolve(&issuer_did).await.map_err(|e| {
-        AppError::Validation(format!("issuer DID `{issuer_did}` did not resolve: {e}"))
-    })?;
-    let doc: Value = serde_json::to_value(&resolved.doc)
-        .map_err(|e| AppError::Internal(format!("issuer DID document serialise failed: {e}")))?;
-    let vms = doc
-        .get("verificationMethod")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            AppError::Validation(format!(
-                "issuer DID `{issuer_did}` has no verificationMethod array"
-            ))
+    // A cached document that does not list `vm` is re-resolved once, fresh: the
+    // issuer may have rotated since it was cached (VTI-KEY-134).
+    let resolved = resolve_for_vm(resolver, &issuer_did, vm)
+        .await
+        .map_err(|e| {
+            AppError::Validation(format!("issuer DID `{issuer_did}` did not resolve: {e}"))
         })?;
-    let relative = vm
-        .split_once('#')
-        .map(|(_, f)| format!("#{f}"))
-        .unwrap_or_default();
-    let entry = vms
-        .iter()
-        .find(|e| {
-            let id = e.get("id").and_then(Value::as_str).unwrap_or("");
-            id == vm || id == relative
-        })
-        .ok_or_else(|| {
-            AppError::Validation(format!(
-                "verificationMethod `{vm}` not found in issuer DID `{issuer_did}`"
-            ))
-        })?;
-    let multibase = entry
+    let method = authorised_method(
+        &resolved.doc,
+        &issuer_did,
+        vm,
+        ProofPurpose::AssertionMethod,
+    )
+    .map_err(refused)?;
+    let multibase = method
+        .property_set
         .get("publicKeyMultibase")
         .and_then(Value::as_str)
         .ok_or_else(|| {
@@ -872,5 +874,125 @@ mod tests {
             URL_SAFE_NO_PAD.encode([1u8; 32]),
         );
         assert!(holder_pseudonym_secrets(&cred).is_err());
+    }
+
+    const WEB_ISSUER: &str = "did:web:bbs-issuer.example";
+
+    /// Receive a credential from [`WEB_ISSUER`], whose DID document is `parts`
+    /// over one BBS method `#bbs-key-0`, the way the wire layer does: resolve
+    /// the issuer's key, then verify and store.
+    async fn receive_from_web_issuer(parts: Value) -> Result<StoredCredential, AppError> {
+        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+        let (sk, pk) = issuer_keys();
+        let vm = format!("{WEB_ISSUER}#bbs-key-0");
+        let mut doc = json!({
+            "id": WEB_ISSUER,
+            "verificationMethod": [{
+                "id": vm,
+                "type": "Multikey",
+                "controller": WEB_ISSUER,
+                "publicKeyMultibase": issuer_did(&pk).trim_start_matches("did:key:"),
+            }],
+        });
+        for (name, value) in parts.as_object().unwrap() {
+            if name == "method" {
+                for (k, v) in value.as_object().unwrap() {
+                    doc["verificationMethod"][0][k] = v.clone();
+                }
+            } else {
+                doc[name] = value.clone();
+            }
+        }
+        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        resolver
+            .add_did_document(WEB_ISSUER, serde_json::from_value(doc).unwrap())
+            .await;
+
+        let vc = json!({
+            "@context": [
+                "https://www.w3.org/ns/credentials/v2",
+                "https://www.w3.org/ns/credentials/examples/v2"
+            ],
+            "type": ["VerifiableCredential", "MembershipCredential"],
+            "issuer": WEB_ISSUER,
+            "validFrom": "2020-01-01T00:00:00Z",
+            "credentialSubject": { "id": "did:key:zMember", "memberLevel": "gold" }
+        });
+        let signed =
+            sign_base_document(&vc, MANDATORY, &vm, TEST_CREATED, &sk, &pk, TEST_HMAC).unwrap();
+        let (_dir, _store, vault) = fresh_vault();
+        let key = resolve_bbs_issuer_key(Some(&resolver), &signed).await?;
+        receive_bbs(
+            &vault,
+            "bbs-web",
+            &serde_json::to_vec(&signed).unwrap(),
+            &key,
+            None,
+            Utc::now(),
+        )
+        .await
+    }
+
+    /// An issuer's document says which of its keys may issue: only one listed
+    /// under `assertionMethod` does (VTI-KEY-022).
+    #[tokio::test]
+    async fn only_a_key_listed_for_assertion_issues_a_bbs_credential() {
+        let vm = format!("{WEB_ISSUER}#bbs-key-0");
+        for (name, parts, accepted) in [
+            ("listed", json!({ "assertionMethod": [vm] }), true),
+            (
+                "listed relatively",
+                json!({ "assertionMethod": ["#bbs-key-0"] }),
+                true,
+            ),
+            ("in no relationship", json!({}), false),
+            (
+                "for authentication",
+                json!({ "authentication": [vm] }),
+                false,
+            ),
+            (
+                "revoked, kept in no relationship",
+                json!({ "method": { "revoked": "2024-01-01T00:00:00Z" } }),
+                false,
+            ),
+            (
+                "controlled by another DID",
+                json!({
+                    "assertionMethod": [vm],
+                    "method": { "controller": "did:web:other.example" },
+                }),
+                false,
+            ),
+        ] {
+            let outcome = receive_from_web_issuer(parts).await;
+            assert_eq!(outcome.is_ok(), accepted, "{name}: {:?}", outcome.err());
+        }
+    }
+
+    /// A did:key issuer has one method, its own key.
+    #[tokio::test]
+    async fn a_did_key_bbs_issuer_names_its_own_key() {
+        let (_, pk) = issuer_keys();
+        let did = issuer_did(&pk);
+        let id = did.trim_start_matches("did:key:");
+        let resolve = |vm: String| {
+            let vc = json!({ "issuer": did, "proof": { "verificationMethod": vm } });
+            async move { resolve_bbs_issuer_key(None, &vc).await }
+        };
+        assert_eq!(
+            resolve(format!("{did}#{id}")).await.expect("own key"),
+            pk.to_bytes()
+        );
+        for refused in [
+            did.clone(),
+            format!("{did}#"),
+            format!("{did}#bbs-key-0"),
+            format!("{did}#{id}#{id}"),
+        ] {
+            assert!(resolve(refused.clone()).await.is_err(), "{refused}");
+        }
     }
 }
