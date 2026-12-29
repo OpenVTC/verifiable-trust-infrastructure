@@ -19,9 +19,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::auth::session::{Session, SessionState, delete_session, list_sessions};
+use crate::auth::session::{Session, SessionState, delete_session};
 use crate::error::AppError;
-use crate::store::KeyspaceHandle;
+use crate::store::{KeyspaceHandle, ScanOpts};
 use vta_sdk::did_scid::strip_src;
 use vta_sdk::key_assurance::persona::persona_key_use;
 use vta_sdk::trust_task_proof::{ProofPurpose, purpose::authorised_method};
@@ -230,16 +230,18 @@ pub struct PasskeyVmRef {
 /// Set in the sessions keyspace once [`end_earlier_passkey_sessions`] has run.
 const EARLIER_PASSKEY_SESSIONS_ENDED: &str = "earlier_passkey_sessions_ended";
 
-/// End, once, every session a passkey sign-in opened before this version.
+/// End, once, every session raised by a passkey before this version.
 ///
 /// Earlier versions took any P-256 key the DID lists under `authentication` for
-/// a passkey. Such a session is `aal2` for as long as it is refreshed, and its
-/// row does not name the key, so all of them end and their holders sign in
-/// again. Sessions opened any other way stay, a stepped-up one included.
+/// a passkey at sign-in. Such a session is `aal2` for as long as it is
+/// refreshed, and its row names neither the key nor, in every version, whether
+/// the passkey signed in or stepped up. So all of them end, and their holders
+/// sign in again. Sessions no passkey had a part in stay.
 ///
 /// Call it before anything is served: a later sign-in must not be ended. The
 /// marker is written last, so a run cut short is taken up again at the next
-/// start. Returns the number of sessions ended.
+/// start. It also stays when an earlier version runs in between: sessions opened
+/// there are not ended by a later start. Returns the number of sessions ended.
 pub async fn end_earlier_passkey_sessions(sessions_ks: &KeyspaceHandle) -> Result<usize, AppError> {
     if sessions_ks
         .get_raw(EARLIER_PASSKEY_SESSIONS_ENDED)
@@ -249,10 +251,25 @@ pub async fn end_earlier_passkey_sessions(sessions_ks: &KeyspaceHandle) -> Resul
         return Ok(0);
     }
     let mut ended = 0;
-    for session in list_sessions(sessions_ks).await? {
-        if opened_by_passkey(&session) {
-            delete_session(sessions_ks, &session.session_id).await?;
-            ended += 1;
+    // In pages: one read of every session may exceed what a remote store
+    // returns at once.
+    let mut pages = sessions_ks.scan_pager(ScanOpts::new("session:", 512));
+    loop {
+        let page = pages.next_page().await?;
+        if page.is_empty() {
+            break;
+        }
+        for (_, row) in &page {
+            // A row that does not read as a session authenticates nobody.
+            let Ok(session) = serde_json::from_slice::<Session>(row) else {
+                continue;
+            };
+            if session.state == SessionState::Authenticated
+                && session.amr.iter().any(|method| method == "passkey")
+            {
+                delete_session(sessions_ks, &session.session_id).await?;
+                ended += 1;
+            }
         }
     }
     sessions_ks
@@ -261,20 +278,12 @@ pub async fn end_earlier_passkey_sessions(sessions_ks: &KeyspaceHandle) -> Resul
     Ok(ended)
 }
 
-/// Whether a passkey sign-in opened `session`. The first method is the one that
-/// signed in; a step-up adds its own after it, with a deadline. Older versions
-/// recorded a passkey sign-in as `did` and `passkey`, without a deadline.
-fn opened_by_passkey(session: &Session) -> bool {
-    let passkey = |method: &String| method == "passkey";
-    session.state == SessionState::Authenticated
-        && (session.amr.first().is_some_and(passkey)
-            || (session.acr_expires_at.is_none() && session.amr.iter().any(passkey)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::session::{get_session_by_refresh, store_refresh_index, store_session};
+    use crate::auth::session::{
+        get_session_by_refresh, list_sessions, store_refresh_index, store_session,
+    };
     use crate::config::StoreConfig;
     use crate::store::Store;
     use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
@@ -397,7 +406,7 @@ mod tests {
         ids
     }
 
-    /// The sessions passkey sign-ins opened end once: a run cut short is
+    /// The sessions a passkey raised end once: a run cut short is
     /// finished by the next, no other session ends, and nor does one opened
     /// afterwards.
     #[tokio::test]
@@ -414,14 +423,19 @@ mod tests {
             session("end-1", &["passkey"], "aal2", None),
             session("end-2", &["passkey"], "aal2", None),
             session(
-                "end-3-then-stepped-up",
+                "end-3-stepped-up-by-did",
                 &["passkey", "did"],
                 "aal2",
                 Some(9),
             ),
             session("end-4-older-version", &["did", "passkey"], "aal2", None),
             session("keep-did", &["did"], "aal1", None),
-            session("keep-stepped-up", &["did", "passkey"], "aal2", Some(9)),
+            session(
+                "end-5-stepped-up-by-passkey",
+                &["did", "passkey"],
+                "aal2",
+                Some(9),
+            ),
             session("keep-stepped-up-by-did", &["did"], "aal2", Some(9)),
             session("keep-no-methods", &[], "", None),
             waiting,
@@ -431,19 +445,27 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // More than one page of them.
+        for n in 0..600 {
+            store_session(
+                &ks,
+                &session(&format!("many-{n}"), &["passkey"], "aal2", None),
+            )
+            .await
+            .unwrap();
+        }
         let kept = [
             "keep-did",
             "keep-no-methods",
-            "keep-stepped-up",
             "keep-stepped-up-by-did",
             "waiting",
         ];
 
         // A run that stopped after its first session: no marker yet.
         delete_session(&ks, "end-1").await.unwrap();
-        assert_eq!(end_earlier_passkey_sessions(&ks).await.unwrap(), 3);
+        assert_eq!(end_earlier_passkey_sessions(&ks).await.unwrap(), 4 + 600);
         assert_eq!(stored(&ks).await, kept);
-        for (id, refreshes) in [("end-2", false), ("keep-stepped-up", true)] {
+        for (id, refreshes) in [("end-2", false), ("keep-stepped-up-by-did", true)] {
             let found = get_session_by_refresh(&ks, &format!("refresh-{id}")).await;
             assert_eq!(found.unwrap().is_some(), refreshes, "{id}");
         }
