@@ -2251,6 +2251,7 @@ pub(crate) async fn swap_key(
     let repointed = delegation::repoint(state, current, new).await?;
     // VTI-CLT-031: the previous key has no standing.
     let revoked = crate::routes::auth::revoke_sessions_for_did(&state.sessions_ks, current).await?;
+    crate::acl::moves::settle(&state.acl_ks, current, new).await?;
     info!(
         old = %current,
         new = %new,

@@ -520,6 +520,7 @@ pub(crate) async fn rotate_inner(
             }),
         )
         .await?;
+    crate::acl::moves::settle(&state.acl_ks, &old_did, &new_did).await?;
 
     info!(
         old_did = %old_did,

@@ -711,6 +711,7 @@ async fn depart(
     let _guard = LAST_ADMIN_LOCK.lock().await;
 
     let acl = get_acl_entry(&state.acl_ks, subject_did).await?;
+    crate::acl::move_finish::carry_before_departure(state, subject_did).await?;
     let member = get_member(&state.members_ks, subject_did).await?;
 
     // Nothing left to remove, re-read under the lock. The callers check this
