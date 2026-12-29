@@ -882,6 +882,20 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
         client_did.clone()
     };
 
+    // ── 4.8. VtaTrustBundle ────────────────────────────────────────
+    //
+    // The VTA's DID document + log. Read here because the VTA's DID may have
+    // to be looked up, and the caller is asked about again after that: the
+    // step below may replace the caller's own entry.
+    let config = state.config.read().await;
+    let vta_did = config
+        .vta_did
+        .as_ref()
+        .ok_or_else(|| AppError::Internal("VTA DID not configured".into()))?
+        .clone();
+    drop(config);
+    let vta_trust = vta_keys::load_vta_trust_bundle(state, auth, &vta_did).await?;
+
     // ── 5. Register the (possibly rolled-over) admin as admin ──────
     //
     // ACL principal is `admin_did`: equals `client_did` when no
@@ -914,14 +928,6 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     retire_ephemeral_after_rollover(state, &client_did, &admin_did, &context).await?;
 
     // ── 6. Build + sign the VTA authorization VC ────────────────────
-    let config = state.config.read().await;
-    let vta_did = config
-        .vta_did
-        .as_ref()
-        .ok_or_else(|| AppError::Internal("VTA DID not configured".into()))?
-        .clone();
-    drop(config);
-
     let template_kind =
         templates::resolve_template_kind(&state.did_templates_ks, &template_name, &context)
             .await
@@ -958,9 +964,6 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
         .map_err(|e| AppError::Internal(format!("issue VTA authorization VC: {e}")))?;
     let vc_value =
         serde_json::to_value(&vc).map_err(|e| AppError::Internal(format!("serialize VC: {e}")))?;
-
-    // ── 7. Build VtaTrustBundle — VTA DID doc + log ──────────────────
-    let vta_trust = vta_keys::load_vta_trust_bundle(state, auth, &vta_did).await?;
 
     // Template side outputs: today we always ship the webvh log for the
     // integration DID if create_did_webvh produced one. Future template
@@ -1454,6 +1457,19 @@ async fn provision_admin_rotation(
     let admin_did = minted.material.did.clone();
     let admin_template_name = admin_template_ref.name.clone();
 
+    // ── 1.5. VTA trust bundle for offline VC verification at first boot
+    //
+    // Before the caller's own entry is replaced, as on the TemplateBootstrap
+    // path (4.8).
+    let config = state.config.read().await;
+    let vta_did = config
+        .vta_did
+        .as_ref()
+        .ok_or_else(|| AppError::Internal("VTA DID not configured".into()))?
+        .clone();
+    drop(config);
+    let vta_trust = vta_keys::load_vta_trust_bundle(state, auth, &vta_did).await?;
+
     // ── 2. Register admin in ACL ────────────────────────────────────
     //
     // Re-run safety: a second AdminRotation against the same admin_did
@@ -1476,16 +1492,7 @@ async fn provision_admin_rotation(
     // TemplateBootstrap path — see the comment there for rationale.
     retire_ephemeral_after_rollover(state, client_did, &admin_did, context).await?;
 
-    // ── 3. VTA identity ─────────────────────────────────────────────
-    let config = state.config.read().await;
-    let vta_did = config
-        .vta_did
-        .as_ref()
-        .ok_or_else(|| AppError::Internal("VTA DID not configured".into()))?
-        .clone();
-    drop(config);
-
-    // ── 4. Build + sign the VTA authorization VC ────────────────────
+    // ── 3. Build + sign the VTA authorization VC ────────────────────
     //
     // No `operator_of` — there is no integration DID to operate.
     let claim = VtaAuthorizationClaim {
@@ -1509,11 +1516,9 @@ async fn provision_admin_rotation(
     let vc_value =
         serde_json::to_value(&vc).map_err(|e| AppError::Internal(format!("serialize VC: {e}")))?;
 
-    // ── 5. VTA trust bundle for offline VC verification at first boot
-    let vta_trust = vta_keys::load_vta_trust_bundle(state, auth, &vta_did).await?;
     let vta_url = state.config.read().await.public_url.clone();
 
-    // ── 6. Build payload ───────────────────────────────────────────
+    // ── 4. Build payload ───────────────────────────────────────────
     let payload = vta_sdk::sealed_transfer::AdminRotationPayload {
         authorization: vc_value,
         admin: minted.material.clone(),
@@ -1521,7 +1526,7 @@ async fn provision_admin_rotation(
         vta_trust,
     };
 
-    // ── 7. Seal ─────────────────────────────────────────────────────
+    // ── 5. Seal ─────────────────────────────────────────────────────
     let seal::SealedProvisionBundle {
         armored,
         digest,
@@ -3030,6 +3035,77 @@ mod tests {
             .unwrap()
             .expect("the admin's row");
         assert_eq!(admin.purposes, listed);
+    }
+
+    /// The bootstrap holder's own request replaces its entry: it is asked about
+    /// before that, and is given what was made for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_holder_whose_entry_its_own_request_replaces_is_given_the_bundle() {
+        use crate::acl::{AclEntry, Role, get_acl_entry, store_acl_entry};
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        const CONTEXT: &str = "ctx1";
+        let rotation = signed_admin_rotation_request("vta-admin", CONTEXT).await;
+        let holder = rotation.holder().to_string();
+        let integration = BootstrapAsk::TemplateBootstrap(TemplateBootstrapAsk {
+            context_hint: Some(CONTEXT.into()),
+            template: DidTemplateRef {
+                name: "didcomm-mediator".into(),
+                vars: mediator_template_vars(),
+            },
+            admin_template: Some(DidTemplateRef {
+                name: "vta-admin".into(),
+                vars: BTreeMap::new(),
+            }),
+            note: None,
+        });
+        let ttl = chrono::Duration::minutes(10);
+        let integration = vta_sdk::provision_integration::BootstrapRequest::sign(
+            &[7u8; 32],
+            &holder,
+            [1u8; 16],
+            ttl,
+            None,
+            integration,
+        )
+        .await
+        .unwrap()
+        .verify()
+        .unwrap();
+        let plain = AclEntry::new(&holder, Role::Admin, "test").with_contexts(vec![CONTEXT.into()]);
+        for entry in [plain] {
+            for request in [&rotation, &integration] {
+                let (_, ctx) = crate::test_support::build_provisionable_test_app().await;
+                let state = &ctx.state;
+                store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+                let auth = crate::messaging::auth::auth_from_did(
+                    &holder,
+                    &state.acl_ks,
+                    &state.sessions_ks,
+                )
+                .await
+                .unwrap();
+                let deps = ProvisionIntegrationDeps::from(state);
+                let asked = provision_integration(
+                    &deps,
+                    &auth,
+                    ProvisionIntegrationParams {
+                        request: request.clone(),
+                        context: CONTEXT.into(),
+                        admin_scope: AdminScope::Context,
+                        assertion_mode: AssertionMode::PinnedOnly,
+                        vc_validity: None,
+                    },
+                );
+                let given = with_dispatch(state, ClaimsSource::Sender, &auth, Vec::new(), asked)
+                    .await
+                    .expect("the holder is given its bundle");
+                assert!(!given.armored.is_empty());
+                let mine = get_acl_entry(&state.acl_ks, &holder).await.unwrap();
+                assert!(mine.is_none(), "its entry went to the new administrator");
+                let admin = get_acl_entry(&state.acl_ks, &given.summary.admin_did).await;
+                assert!(admin.unwrap().is_some());
+            }
+        }
     }
 
     #[tokio::test]
