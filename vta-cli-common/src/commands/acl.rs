@@ -1392,28 +1392,129 @@ pub fn vouch_payload(
     Ok(payload.into())
 }
 
+/// What the caller vouches for: who made `entry`, whether that one still has an
+/// entry (`maker_there`), and what `entry` may do.
+pub fn vouch_notice(entry: &serde_json::Value, maker_there: bool) -> String {
+    let member = |name: &str| match entry.get(name) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Null) | None => "(none)".to_string(),
+        Some(other) => other.to_string(),
+    };
+    let maker = match entry.get("createdBy").and_then(|v| v.as_str()) {
+        None => "(not stated by this VTA)".to_string(),
+        Some(by) if !by.starts_with("did:") => format!("{by} (on the VTA's host)"),
+        Some(by) if maker_there => {
+            format!("{by}\n                (still has an entry, and stays its maker)")
+        }
+        Some(by) => format!("{by}\n                (no entry any more)"),
+    };
+    let rows = [
+        ("Entry", member("subject")),
+        ("Made by", maker),
+        ("Role", member("role")),
+        ("Acts in", member("act")),
+        ("Keys", member("keys")),
+        ("Capabilities", member("capabilities")),
+        ("Approves in", member("approve")),
+        ("Purposes", member("purposes")),
+        ("Expires", member("expiresAt")),
+    ];
+    let mut out = String::from("You vouch for this entry as it stands:\n");
+    for (name, value) in rows {
+        out.push_str(&format!("  {name:<13} {value}\n"));
+    }
+    out.push_str(
+        "You answer for it as if you had made it: an approval by it, or for it, then counts \
+         where it would not now. Vouch only if you know whose it is.",
+    );
+    out
+}
+
 /// `pnm acl update --vouch`: state an entry as it stands, so that the caller
-/// counts as its maker.
+/// counts as its maker where that one is gone. Shows the entry and asks first.
 pub async fn cmd_acl_vouch(
     client: &VtaClient,
     did: &str,
     reason: Option<&str>,
+    yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use vta_sdk::trust_tasks::{TASK_ACL_SHOW_0_3, TASK_ACL_UPDATE_0_3};
-    let ask = serde_json::json!({ "subject": did });
-    let shown = client
-        .dispatch_trust_task(TASK_ACL_SHOW_0_3, ask, 30)
-        .await?;
+    let show = async |did: &str| {
+        let ask = serde_json::json!({ "subject": did });
+        client.dispatch_trust_task(TASK_ACL_SHOW_0_3, ask, 30).await
+    };
+    let shown = show(did).await?;
     let entry = shown
         .get("entry")
         .ok_or("the VTA answered without the entry")?;
     let payload = vouch_payload(entry, reason)?;
-    client
+    let maker_there = match entry.get("createdBy").and_then(|v| v.as_str()) {
+        Some(by) if by.starts_with("did:") => match show(by).await {
+            Ok(_) => true,
+            Err(e) if e.is_not_found() => false,
+            Err(e) => return Err(e.into()),
+        },
+        _ => true,
+    };
+    eprintln!("{}", vouch_notice(entry, maker_there));
+    if !crate::confirm::confirm_grant(&format!("vouch for {did}"), yes)? {
+        eprintln!("Cancelled. Nothing was sent.");
+        return Ok(());
+    }
+    let answer = client
         .dispatch_trust_task(TASK_ACL_UPDATE_0_3, payload, 30)
         .await?;
+    // An update states neither of these.
+    for name in ["role", "expiresAt"] {
+        let (was, is) = (entry.get(name), answer["entry"].get(name));
+        if was != is {
+            return Err(format!(
+                "the entry's {name} changed while you vouched for it, from {was:?} to {is:?}. \
+                 Check it with `pnm acl get {did}`"
+            )
+            .into());
+        }
+    }
     println!("{did}: stated as it stands. Nothing it may do has changed.");
-    println!("You count as its maker while your own entry carries key-mint and key-export.");
+    println!(
+        "If its maker is gone, you count as its maker while your own entry carries key-mint and \
+         key-export."
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod vouch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_notice_names_the_maker_and_what_the_entry_may_do() {
+        let mut entry = json!({
+            "subject": "did:key:zAgent", "role": "admin", "createdBy": "did:key:zMaker",
+            "act": { "scope": "contexts", "contexts": ["team"] }, "keys": { "scope": "all" },
+            "capabilities": { "scope": "ceiling" }, "purposes": { "scope": "any" },
+        });
+        let gone = vouch_notice(&entry, false);
+        for part in [
+            "zAgent",
+            "zMaker",
+            "no entry any more",
+            "admin",
+            "team",
+            "ceiling",
+        ] {
+            assert!(gone.contains(part), "{part}: {gone}");
+        }
+        assert!(vouch_notice(&entry, true).contains("stays its maker"));
+        entry["createdBy"] = json!("cli");
+        assert!(vouch_notice(&entry, true).contains("on the VTA's host"));
+        let stated = vouch_payload(&entry, None).unwrap();
+        assert_eq!(stated["approve"], json!({ "scope": "none" }));
+        assert!(stated.get("role").is_none());
+        entry.as_object_mut().unwrap().remove("purposes");
+        assert!(vouch_payload(&entry, None).is_err());
+    }
 }
 
 /// The room scope `acl rooms` sets on an entry.

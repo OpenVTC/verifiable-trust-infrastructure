@@ -230,8 +230,10 @@ change this, since the adopter need not have agreed to it. To repair it, an
 administrator who holds both rights vouches for the two entries, or gives the
 approver the rights.
 
-`pnm acl update <did> --vouch` vouches for an entry. That administrator then
-counts as its maker. It is an `acl/update/0.3` that states all of `act`, `keys`,
+`pnm acl update <did> --vouch` vouches for an entry: it shows who made it and
+what it may do, and asks first (`--yes` in a script). That administrator then
+counts as its maker where the one it had was removed; a maker that is still there
+stays one. It is an `acl/update/0.3` that states all of `act`, `keys`,
 `capabilities`, `approve` and `purposes` as they are and changes none of them, so
 nobody can do it for another. It takes the administrator role and both rights on
 the caller's own entry, and an entry the caller could write itself; nobody

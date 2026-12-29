@@ -656,13 +656,21 @@ fn did_of(seed: u8) -> String {
 async fn update_as(w: &World, seed: u8, tsp: bool, did: &str, doc: &Value) -> (StatusCode, Value) {
     let who = did_of(seed);
     let payload = json!({ "did": did, "document": doc });
+    if tsp {
+        return over_tsp_as(w, seed, t::TASK_WEBVH_DIDS_UPDATE_1_5, payload).await;
+    }
     let mut ask =
         serde_json::from_value(unsigned(w, t::TASK_WEBVH_DIDS_UPDATE_1_5, &who, payload)).unwrap();
     sign_as_for(seed, "authentication", &mut ask);
-    if !tsp {
-        let token = w.ctx.mint_token(&who, "admin", vec![CTX.into()]).await;
-        return post(w, Some(&token), &serde_json::to_value(&ask).unwrap()).await;
-    }
+    let token = w.ctx.mint_token(&who, "admin", vec![CTX.into()]).await;
+    post(w, Some(&token), &serde_json::to_value(&ask).unwrap()).await
+}
+
+/// A task as the entry of `seed`, over TSP.
+async fn over_tsp_as(w: &World, seed: u8, type_uri: &str, payload: Value) -> (StatusCode, Value) {
+    let who = did_of(seed);
+    let mut ask = serde_json::from_value(unsigned(w, type_uri, &who, payload)).unwrap();
+    sign_as_for(seed, "authentication", &mut ask);
     let framed = vta_sdk::tsp_binding::wrap_envelope(&serde_json::to_vec(&ask).unwrap());
     let reply =
         vta_service::messaging::tsp_inbound::dispatch_one(&w.ctx.state, &framed, &who).await;
@@ -843,7 +851,7 @@ async fn task_as(w: &World, seed: u8, type_uri: &str, payload: Value) -> (Status
 }
 
 /// `by` gives the agent [`SECOND`] and the phone [`APPROVER`] their entries.
-async fn agent_and_phone(w: &World, by: u8) {
+async fn agent_and_phone(w: &World, by: u8, approves: Value) {
     let entry = |subject: String, role: &str, capabilities: Value, approve: Value| {
         json!({ "entry": {
             "subject": subject, "role": role,
@@ -858,11 +866,23 @@ async fn agent_and_phone(w: &World, by: u8) {
         approver(),
         "monitor",
         json!({ "scope": "ceiling" }),
-        json!({ "scope": "contexts", "contexts": [CTX] }),
+        approves,
     );
     for grant in [agent, phone] {
         done("grant", task_as(w, by, t::TASK_ACL_GRANT_0_3, grant).await);
     }
+}
+
+fn there() -> Value {
+    json!({ "scope": "contexts", "contexts": [CTX] })
+}
+
+/// [`ROOT`] removes `seed` and takes on what it wrote.
+async fn removed(w: &World, seed: u8) {
+    let removal = json!({ "subject": did_of(seed), "revocation": {
+        "kind": "entry", "disposition": { "kind": "adopt", "adopter": did_of(ROOT) } } });
+    let answer = task_as(w, ROOT, t::TASK_ACL_REVOKE_0_4, removal).await;
+    done("removal", answer);
 }
 
 /// Two administrators of the whole VTA, [`THIRD`] and [`ROOT`], and a DID whose
@@ -880,14 +900,18 @@ async fn two_administrators() -> (World, String, Value) {
 
 /// `by`'s own update of `seed`'s entry that states all it may do, less `leave`.
 async fn vouch(w: &World, by: u8, did: &str, leave: Option<&str>) -> (StatusCode, Value) {
-    let show = json!({ "subject": did });
-    let shown = done("show", task_as(w, by, t::TASK_ACL_SHOW_0_3, show).await);
-    let mut stated =
-        vta_cli_common::commands::acl::vouch_payload(&shown["entry"], Some("still ours")).unwrap();
+    let mut stated = as_it_stands(w, by, did).await;
     if let Some(leave) = leave {
         stated.as_object_mut().unwrap().remove(leave);
     }
     task_as(w, by, t::TASK_ACL_UPDATE_0_3, stated).await
+}
+
+/// What vouches for the entry of `did`, as `by` is shown it.
+async fn as_it_stands(w: &World, by: u8, did: &str) -> Value {
+    let show = json!({ "subject": did });
+    let shown = done("show", task_as(w, by, t::TASK_ACL_SHOW_0_3, show).await);
+    vta_cli_common::commands::acl::vouch_payload(&shown["entry"], Some("still ours")).unwrap()
 }
 
 /// The agent asks, the administrator that made its entry and the phone's is
@@ -896,15 +920,10 @@ async fn vouch(w: &World, by: u8, did: &str, leave: Option<&str>) -> (StatusCode
 #[tokio::test]
 async fn an_approval_after_the_maker_was_removed_and_another_vouched() {
     let (w, y, doc) = two_administrators().await;
-    agent_and_phone(&w, THIRD).await;
+    agent_and_phone(&w, THIRD, there()).await;
     let ask = async || update_as(&w, SECOND, false, &y, &doc).await;
     held("made by one of them", ask().await);
-    let removal = json!({ "subject": did_of(THIRD), "revocation": {
-        "kind": "entry", "disposition": { "kind": "adopt", "adopter": did_of(ROOT) } } });
-    done(
-        "removal",
-        task_as(&w, ROOT, t::TASK_ACL_REVOKE_0_4, removal).await,
-    );
+    removed(&w, THIRD).await;
     let (status, body) = ask().await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(
@@ -951,7 +970,9 @@ async fn an_approval_after_the_maker_was_removed_and_another_vouched() {
     // Both entries, and not one of them.
     done("vouch", vouch(&w, ROOT, &both[0], None).await);
     assert_eq!(ask().await.0, StatusCode::FORBIDDEN, "one of the two");
-    done("vouch", vouch(&w, ROOT, &both[1], None).await);
+    let phone = as_it_stands(&w, ROOT, &both[1]).await;
+    let over = over_tsp_as(&w, ROOT, t::TASK_ACL_UPDATE_0_3, phone).await;
+    done("vouch, over TSP", over);
     held("vouched for", ask().await);
 
     // It counts while the one that vouched holds the rights.
@@ -971,7 +992,14 @@ async fn an_approval_after_the_maker_was_removed_and_another_vouched() {
 
     let again = held("as vouched for", ask().await);
     done("approval", approve(&w, APPROVER, &again).await);
-    done("the change", ask().await);
+    for tsp in [true, false] {
+        let answer = update_as(&w, SECOND, tsp, &y, &doc).await;
+        match tsp {
+            true => drop(done("the change, over TSP", answer)),
+            // It was approved once.
+            false => drop(held("another change", answer)),
+        }
+    }
     let rows = w.ctx.state.audit_ks.prefix_iter_raw("log:").await.unwrap();
     let recorded = |did: &str| {
         rows.iter()
@@ -986,11 +1014,89 @@ async fn an_approval_after_the_maker_was_removed_and_another_vouched() {
     assert!(both.iter().all(|did| recorded(did)), "in the audit log");
 }
 
+/// A maker that is still there stays one, whoever vouches for the entry.
+#[tokio::test]
+async fn nobody_vouches_a_maker_away_that_is_there() {
+    let mut me = with_rights(&[]);
+    me.approve_scope = ApproveScope::Contexts(vec![CTX.into()]);
+    let w = world(AdminScope::Context, me).await;
+    let y = did_of_context(&w, "https://second.example/").await;
+    name(&w, &AclEntry::new(did_of(ROOT), Role::Admin, "test")).await;
+    approvals(&w, vec![caller()]).await;
+    let (doc, _) = with_callers_key(&w, &y).await;
+    let me = super::signing_as_another_subject::CALLER;
+    for (seed, approve) in [(SECOND, json!({ "scope": "none" })), (THIRD, there())] {
+        let grant = json!({ "entry": {
+            "subject": did_of(seed), "role": "admin",
+            "act": { "scope": "contexts", "contexts": [CTX] }, "keys": { "scope": "all" },
+            "purposes": { "scope": "any" },
+            "capabilities": { "scope": "listed", "grants": [{ "capability": "room-present" }] },
+            "approve": approve, "approveCapabilities": { "scope": "ceiling" },
+        } });
+        done("grant", task_as(&w, me, t::TASK_ACL_GRANT_0_3, grant).await);
+    }
+    // It can then not write the requester's entry.
+    let role = json!({ "subject": caller(), "fromRole": "admin", "toRole": "application" });
+    let changed = task_as(&w, THIRD, t::TASK_ACL_CHANGE_ROLE_0_3, role).await;
+    done("role", changed);
+    for vouched in [false, true] {
+        if vouched {
+            for did in [did_of(SECOND), caller()] {
+                done("vouch", vouch(&w, ROOT, &did, None).await);
+            }
+        }
+        for tsp in [false, true] {
+            let (status, body) = update_as(&w, SECOND, tsp, &y, &doc).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "vouched {vouched}: {body}");
+        }
+    }
+}
+
+/// For this VTA's own DID it takes an administrator of the whole VTA that is not
+/// narrowed.
+#[tokio::test]
+async fn vouching_counts_for_this_vtas_own_did_from_an_administrator_of_all_of_it() {
+    const OF_CONTEXT: u8 = 0x66;
+    let mut w = world(AdminScope::Context, admin()).await;
+    let own = own_did_of(&mut w).await;
+    for seed in [THIRD, ROOT] {
+        name(&w, &AclEntry::new(did_of(seed), Role::Admin, "test")).await;
+    }
+    let mut of_context = AclEntry::new(did_of(OF_CONTEXT), Role::Admin, "test");
+    of_context.allowed_contexts = vec![CTX.into()];
+    name(&w, &of_context).await;
+    approvals(&w, vec![approver()]).await;
+    let (doc, _) = with_callers_key(&w, &own).await;
+    agent_and_phone(&w, THIRD, json!({ "scope": "all" })).await;
+    let ask = async || update_as(&w, SECOND, false, &own, &doc).await;
+    held("made by one of them", ask().await);
+    removed(&w, THIRD).await;
+    nobody_may("its maker is gone", ask().await);
+    done("the phone's", vouch(&w, ROOT, &approver(), None).await);
+    let agent = did_of(SECOND);
+    done("the agent's", vouch(&w, OF_CONTEXT, &agent, None).await);
+    nobody_may("by one of the context", ask().await);
+    // Narrowed, though it holds both rights.
+    let root = get_acl_entry(&w.ctx.acl_ks, &did_of(ROOT))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut expires = root.clone();
+    expires.expires_at = Some(vti_common::auth::session::now_epoch() + 3600);
+    done("the agent's", vouch(&w, ROOT, &agent, None).await);
+    name(&w, &expires).await;
+    nobody_may("by a narrowed one", ask().await);
+    name(&w, &root).await;
+    let asked = held("by one of all of it", ask().await);
+    done("approval", approve(&w, APPROVER, &asked).await);
+    done("the change", ask().await);
+}
+
 /// Nobody vouches for its own entry, nor for one it could not write.
 #[tokio::test]
 async fn nobody_vouches_for_itself_or_above_itself() {
     let (w, _, _) = two_administrators().await;
-    agent_and_phone(&w, THIRD).await;
+    agent_and_phone(&w, THIRD, there()).await;
     let vouched = async |did: &str| {
         let entry = get_acl_entry(&w.ctx.acl_ks, did).await.unwrap().unwrap();
         entry.vouched.is_some()
@@ -1025,7 +1131,7 @@ async fn an_adopter_stands_for_no_maker() {
             "kind": "entry", "disposition": { "kind": "adopt", "adopter": did_of(ROOT) } } })
     };
     let (w, y, doc) = two_administrators().await;
-    agent_and_phone(&w, THIRD).await;
+    agent_and_phone(&w, THIRD, there()).await;
     let ask = async || update_as(&w, SECOND, false, &y, &doc).await;
     let first = held("before", ask().await);
     let removal = task_as(&w, ROOT, t::TASK_ACL_REVOKE_0_4, adopt(THIRD)).await;

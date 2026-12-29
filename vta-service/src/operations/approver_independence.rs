@@ -15,8 +15,8 @@
 //! nothing more. A maker whose entry has moved to another DID is followed there.
 //!
 //! An administrator that vouched for an entry as it stands ([`AclEntry::vouched`])
-//! counts as its maker instead of the one it had, while it holds the rights
-//! itself: it could remove the entry and make it anew. It vouches by its own
+//! counts as its maker where the one it had is not known, while it holds the
+//! rights itself. It never replaces one that is still there. It vouches by its own
 //! update of the entry, never for its own and never by another's word.
 //!
 //! The administrator recorded as an entry's writer since is one more maker, and
@@ -63,13 +63,6 @@ impl Origin {
                 origin.entries.push(entry);
                 continue;
             }
-            if let Some(voucher) = voucher(&all, &entry)
-                && stands(voucher).await
-            {
-                next.push(voucher.clone());
-                origin.entries.push(entry);
-                continue;
-            }
             // By the id recorded, which goes with an entry to another DID.
             let recorded = entry.writer_entry.as_deref();
             if let Some(id) = recorded {
@@ -88,7 +81,10 @@ impl Origin {
                 match maker(acl_ks, by).await? {
                     // One made later is another entry than the one meant.
                     Some(maker) if maker.created_at <= entry.created_at => next.push(maker),
-                    _ => origin.known = false,
+                    _ => match voucher(&all, &entry) {
+                        Some(voucher) if stands(voucher).await => next.push(voucher.clone()),
+                        _ => origin.known = false,
+                    },
                 }
             }
             origin.entries.push(entry);
