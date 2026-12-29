@@ -2,7 +2,7 @@
 name = "vta-sdk"
 description = "SDK for Verifiable Trust Agents operating in Verifiable Trust Communities"
 readme = "README.md"
-version = "0.121.0"
+version = "0.122.0"
 edition.workspace = true
 publish.workspace = true
 authors.workspace = true
@@ -347,7 +347,7 @@ affinidi-openid4vp = { workspace = true }
 affinidi-openid4vci = { workspace = true }
 # The signing core: the framing, SSHSIG statement and header rules a producer and
 # the signer must agree on, defined once.
-vta-signing = { path = "../vta-signing", version = "0.5.0" }
+vta-signing = { path = "../vta-signing", version = "0.5.1" }
 base64 = { workspace = true }
 multibase = { workspace = true }
 dirs = { workspace = true, optional = true }
@@ -421,7 +421,7 @@ vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.17.1", optional = 
 # The same, for the `vta` family: the client calls `vta/pcs/voter/register/0.6`
 # and its siblings (#3554), new in 0.28.1, and the published `vti-specs` 0.39.0
 # only asks for `0.28`.
-vti-specs-vta = { path = "../vti-specs-vta", version = "0.28.1", optional = true }
+vti-specs-vta = { path = "../vti-specs-vta", version = "0.28.2", optional = true }
 # The same, for the `vtc` family: `vta-service` reads `vtc/elections/show/0.8`
 # (#3554) through this crate, new in 0.19.1, and `vti-specs` 0.39.0 only asks
 # for `0.19`.
