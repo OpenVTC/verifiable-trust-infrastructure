@@ -229,6 +229,12 @@ pub async fn list_contexts(
     Ok(ListContextsResultBody { contexts })
 }
 
+/// A context's DID is the identity it acts as (`operations::key_authority`).
+async fn require_did_change(auth: &AuthClaims, id: &str) -> Result<(), AppError> {
+    use crate::operations::key_authority::{Change, require};
+    require(auth, Some(id), Change::Other, "a change of a context's DID").await
+}
+
 pub async fn update_context(
     contexts_ks: &KeyspaceHandle,
     auth: &AuthClaims,
@@ -242,6 +248,9 @@ pub async fn update_context(
     // existence half — but it resolves it to the same answer the rest of the
     // family gives, which is what `update:notFound` names.
     let mut record = reach_context(contexts_ks, auth, id).await?;
+    if params.did.is_some() {
+        require_did_change(auth, id).await?;
+    }
 
     if let Some(name) = params.name {
         record.name = name;
@@ -382,6 +391,7 @@ pub async fn update_context_did(
     }
 
     let mut record = reach_context(contexts_ks, auth, id).await?;
+    require_did_change(auth, id).await?;
 
     // `None` clears (`update-did/1.1`, `did: null`). Clearing a context that
     // has no DID is not an error — the requested state already holds. The DID
@@ -1006,6 +1016,13 @@ pub async fn delete_context_reporting(
     // parent-admin may delete a sub-context and its subtree.
     auth.require_admin()?;
     reach_context(contexts_ks, auth, id).await?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(id),
+        crate::operations::key_authority::Change::Other,
+        "a context deletion",
+    )
+    .await?;
 
     // The subtree below `id`, deepest first (so children are removed before
     // parents and ACL re-classification stays correct each step).
@@ -1776,6 +1793,9 @@ mod tests {
         AuthClaims {
             role: Role::Admin,
             allowed_contexts: Vec::new(), // empty = super-admin
+            // Judged by the role: no dispatch, and no entry, is behind it.
+            session_id: "internal:test".into(),
+            amr: vec!["internal".into()],
             ..Default::default()
         }
     }
@@ -1784,6 +1804,8 @@ mod tests {
         AuthClaims {
             role: Role::Admin,
             allowed_contexts: vec![context.to_string()],
+            session_id: "internal:test".into(),
+            amr: vec!["internal".into()],
             ..Default::default()
         }
     }

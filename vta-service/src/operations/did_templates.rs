@@ -23,6 +23,7 @@ use crate::audit;
 use crate::auth::AuthClaims;
 use crate::did_templates as store;
 use crate::error::AppError;
+use crate::operations::key_authority::{Change, require};
 use crate::store::KeyspaceHandle;
 
 /// Create a new global template. Super admin only.
@@ -270,6 +271,16 @@ fn require_context_write(auth: &AuthClaims, context_id: &str) -> Result<(), AppE
     Ok(())
 }
 
+/// A template's document may list a key, which each DID made from it takes in
+/// (`operations::key_authority`).
+async fn require_template_change(
+    auth: &AuthClaims,
+    context_id: &str,
+    change: Change,
+) -> Result<(), AppError> {
+    require(auth, Some(context_id), change, "a change to a DID template").await
+}
+
 /// Read-side authz for context-scoped templates: any authenticated caller
 /// with access to the context (super admin or context in `allowed_contexts`).
 fn require_context_read(auth: &AuthClaims, context_id: &str) -> Result<(), AppError> {
@@ -290,6 +301,7 @@ pub async fn create_context(
     channel: &str,
 ) -> Result<DidTemplateRecord, AppError> {
     require_context_write(auth, context_id)?;
+    require_template_change(auth, context_id, Change::TakesIn).await?;
     validate_identifier("context id", context_id)?;
     validate_identifier("template name", &template.name)?;
 
@@ -359,6 +371,7 @@ pub async fn update_context(
     channel: &str,
 ) -> Result<DidTemplateRecord, AppError> {
     require_context_write(auth, context_id)?;
+    require_template_change(auth, context_id, Change::TakesIn).await?;
     validate_identifier("context id", context_id)?;
     validate_identifier("template name", name)?;
 
@@ -451,6 +464,7 @@ pub async fn delete_context(
     channel: &str,
 ) -> Result<(), AppError> {
     require_context_write(auth, context_id)?;
+    require_template_change(auth, context_id, Change::Other).await?;
 
     if store::get_context_template(templates_ks, context_id, name)
         .await?

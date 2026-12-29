@@ -352,6 +352,14 @@ pub async fn import_key(
         ));
     };
 
+    crate::operations::key_authority::require(
+        auth,
+        context_id.as_deref(),
+        crate::operations::key_authority::Change::Other,
+        "a key import",
+    )
+    .await?;
+
     // Validate key bytes and derive public key
     let mut private_bytes = params.private_key_bytes;
     let (public_key, key_type_str) = match params.key_type {
@@ -1012,6 +1020,13 @@ async fn revoke(
             "only super admin can revoke keys without a context".into(),
         ));
     }
+    crate::operations::key_authority::require(
+        auth,
+        record.context_id.as_deref(),
+        crate::operations::key_authority::Change::Other,
+        "a key revocation",
+    )
+    .await?;
 
     if record.status == KeyStatus::Revoked {
         // A revocation cut short before it destroyed the secret is finished.

@@ -51,6 +51,7 @@ pub mod export;
 /// outside the caller's authorised context.
 pub mod holder_keys;
 pub mod internal_authority;
+pub(crate) mod key_authority;
 pub mod key_custody;
 #[cfg(feature = "webvh")]
 pub mod key_record_check;

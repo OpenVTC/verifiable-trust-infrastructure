@@ -1,0 +1,641 @@
+//! An administrator whose entry is narrowed changes a DID, a key or a context
+//! only with the rights its list carries (`operations::key_authority`), or, for
+//! one change, with the approval of parties that may confer them.
+//!
+//! In-process harness only, as `another_subjects_keys`, whose helpers this uses.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use vta_sdk::provision_integration::http::AdminScope;
+use vta_sdk::trust_tasks as t;
+use vta_service::test_support::{
+    SoftAuthenticator, did_for_seed, sign_as_for, sign_as_test_admin, super_admin_claims,
+};
+use vti_common::acl::{
+    AclEntry, ApproveScope, Capability, Role, delete_acl_entry, get_acl_entry, store_acl_entry,
+};
+
+use super::another_subjects_keys::{
+    ORIGIN, RP_ID, delete, document_of, enrol, name_approvers, over_tsp, update_document,
+    use_passkeys, webvh_subject_at, with_callers_key,
+};
+use super::signing_as_another_subject::{
+    CTX, World, admin, as_caller, caller, post, unsigned, world,
+};
+
+/// The caller's entry, an administrator of [`CTX`], with `rights` alone.
+fn with_rights(rights: &[Capability]) -> AclEntry {
+    let mut entry = admin();
+    entry.capabilities = [&[Capability::RoomPresent], rights].concat();
+    entry
+}
+
+async fn hold(w: &World, rights: &[Capability]) {
+    store_acl_entry(&w.ctx.acl_ks, &with_rights(rights))
+        .await
+        .unwrap();
+}
+
+const MINT: &[Capability] = &[Capability::KeyMint];
+const BOTH: &[Capability] = &[Capability::KeyMint, Capability::KeyExport];
+
+/// Refused for want of `lacking`, and told what to ask for.
+fn refused(what: &str, (status, body): (StatusCode, Value), lacking: &str) {
+    assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+    let text = body.to_string();
+    assert!(text.contains("is not open to"), "{what}: {body}");
+    assert!(text.contains(lacking), "{what}: {body}");
+    assert!(text.contains("pnm acl update"), "{what}: {body}");
+}
+
+fn done(what: &str, (status, body): (StatusCode, Value)) -> Value {
+    assert!(status.is_success(), "{what}: {status} {body}");
+    body["payload"].clone()
+}
+
+/// A request over REST with the caller's token.
+async fn rest(w: &World, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .uri(path)
+        .method(method)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", w.token))
+        .header("x-forwarded-for", "192.0.2.1")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = w.router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// A key imported over TSP, sealed end to end as an import has to be.
+async fn import(w: &World) -> (StatusCode, Value) {
+    let mut raw = vec![0x80u8, 0x26];
+    raw.extend([0x42u8; 32]);
+    let secret = multibase::encode(multibase::Base::Base58Btc, raw);
+    let reply = over_tsp(
+        w,
+        t::TASK_KEYS_IMPORT_0_1,
+        json!({ "keyType": "ed25519", "privateKeyMultibase": secret, "contextId": CTX,
+                "label": "brought" }),
+    )
+    .await;
+    let status = match reply["payload"]["code"].as_str() {
+        None => StatusCode::OK,
+        Some("permissionDenied") => StatusCode::FORBIDDEN,
+        Some(other) => panic!("{other}: {reply}"),
+    };
+    (status, reply)
+}
+
+/// `did`'s document with a service, and no key, added.
+async fn with_a_service(w: &World, did: &str, n: u8) -> Value {
+    let mut doc = document_of(w, did).await;
+    doc["service"] = json!([{ "id": format!("{did}#site{n}"), "type": "LinkedDomains",
+        "serviceEndpoint": "https://site.example/" }]);
+    doc
+}
+
+/// A DID this VTA keeps in [`CTX`] that is no access-control subject.
+async fn did_of_context(w: &World, url: &str) -> String {
+    let did = webvh_subject_at(w, url, vec![CTX.into()], false).await;
+    delete_acl_entry(&w.ctx.acl_ks, &did).await.unwrap();
+    did
+}
+
+/// The first key `did`'s document lists.
+async fn first_key(w: &World, did: &str) -> String {
+    document_of(w, did).await["verificationMethod"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A template named `name` whose document lists the caller's own key.
+fn template_with_callers_key(name: &str) -> Value {
+    let mut template =
+        serde_json::to_value(vta_sdk::did_templates::load_embedded("didcomm-mediator").unwrap())
+            .unwrap();
+    template["name"] = json!(name);
+    template["document"]["verificationMethod"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": "{DID}#listed", "type": "Multikey", "controller": "{DID}",
+            "publicKeyMultibase": caller().strip_prefix("did:key:").unwrap(),
+        }));
+    template
+}
+
+/// Every change to a DID, a key or a context, by an administrator without the
+/// rights, then with them.
+#[tokio::test]
+async fn a_change_to_a_did_or_a_key_needs_the_rights_for_it() {
+    let w = world(AdminScope::Context, with_rights(&[])).await;
+    use_passkeys(&w).await;
+    // The first DID of a context is the context's own.
+    let main = did_of_context(&w, "https://first.example/").await;
+    let y = did_of_context(&w, "https://second.example/").await;
+    let service = with_a_service(&w, &y, 1).await;
+    let (listed, _) = with_callers_key(&w, &y).await;
+    let a = SoftAuthenticator::new(0x33);
+    let key = first_key(&w, &y).await;
+    let did = json!({ "did": y });
+    let move_to = json!({ "id": CTX, "did": y });
+    let end = json!({ "id": CTX, "force": true, "abandonHostCopies": true });
+    let before = document_of(&w, &y).await;
+
+    // Without either right, nothing.
+    let lack = "key-mint";
+    refused("update", update_document(&w, &y, &service).await, lack);
+    refused(
+        "update, a key",
+        update_document(&w, &y, &listed).await,
+        lack,
+    );
+    refused("enrolment", enrol(&w, &y, &a).await, lack);
+    refused(
+        "enrolment over REST",
+        rest(
+            &w,
+            "POST",
+            "/did/verification-methods/passkey/challenge",
+            did.clone(),
+        )
+        .await,
+        lack,
+    );
+    refused("import", import(&w).await, lack);
+    for (task, payload) in [
+        (t::TASK_WEBVH_DIDS_REALIGN_KEYS_1_0, &did),
+        (t::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0, &did),
+        (t::TASK_KEYS_REVOKE_0_1, &json!({ "keyId": key })),
+        (t::TASK_CONTEXTS_UPDATE_DID_1_2, &move_to),
+        (t::TASK_CONTEXTS_DELETE_1_2, &end),
+    ] {
+        refused(task, as_caller(&w, task, payload.clone()).await, lack);
+    }
+    refused("deletion", delete(&w, &y).await, lack);
+    assert_eq!(document_of(&w, &y).await, before);
+
+    // With `key-mint`, what takes in no key of the caller's.
+    hold(&w, MINT).await;
+    refused(
+        "update, a key",
+        update_document(&w, &y, &listed).await,
+        "key-export",
+    );
+    refused("enrolment", enrol(&w, &y, &a).await, "key-export");
+    done("update", update_document(&w, &y, &service).await);
+    let brought = done("import", import(&w).await);
+    let brought = brought["key"]["keyId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{brought}"));
+    for (task, payload) in [
+        (t::TASK_WEBVH_DIDS_REALIGN_KEYS_1_0, &did),
+        (t::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0, &did),
+        (t::TASK_KEYS_REVOKE_0_1, &json!({ "keyId": brought })),
+        (t::TASK_CONTEXTS_UPDATE_DID_1_2, &move_to),
+    ] {
+        done(task, as_caller(&w, task, payload.clone()).await);
+    }
+    done("deletion", delete(&w, &main).await);
+
+    // With both, a key of its own too.
+    hold(&w, BOTH).await;
+    let (listed, vm) = with_callers_key(&w, &y).await;
+    done("update, a key", update_document(&w, &y, &listed).await);
+    assert!(document_of(&w, &y).await.to_string().contains(&vm));
+
+    hold(&w, MINT).await;
+    done(
+        "context deletion",
+        as_caller(&w, t::TASK_CONTEXTS_DELETE_1_2, end).await,
+    );
+}
+
+/// Each step of an enrolment asks, and so does the passkey's removal.
+#[tokio::test]
+async fn a_passkey_comes_and_goes_with_the_rights_for_it() {
+    let w = world(AdminScope::Context, with_rights(BOTH)).await;
+    use_passkeys(&w).await;
+    let y = did_of_context(&w, "https://second.example/").await;
+    let a = SoftAuthenticator::new(0x33);
+    let started = done(
+        "start",
+        as_caller(
+            &w,
+            t::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1,
+            json!({ "did": y }),
+        )
+        .await,
+    );
+    let r = a.register(RP_ID, ORIGIN, started["challenge"].as_str().unwrap());
+    let answer = json!({
+        "did": y, "ceremonyId": started["ceremonyId"], "credentialId": r.credential_id,
+        "publicKeyMultibase": r.public_key_multibase, "coseAlgorithm": r.cose_algorithm,
+        "attestationObject": r.attestation_object, "clientDataJSON": r.client_data_json,
+        "authenticatorData": r.authenticator_data, "transports": [],
+    });
+    hold(&w, MINT).await;
+    refused(
+        "submit over REST",
+        rest(
+            &w,
+            "POST",
+            "/did/verification-methods/passkey",
+            answer.clone(),
+        )
+        .await,
+        "key-export",
+    );
+    refused(
+        "submit",
+        as_caller(&w, t::TASK_PASSKEY_VMS_ENROLL_SUBMIT_0_2, answer.clone()).await,
+        "key-export",
+    );
+    hold(&w, BOTH).await;
+    let enrolled = done(
+        "submit",
+        as_caller(&w, t::TASK_PASSKEY_VMS_ENROLL_SUBMIT_0_2, answer).await,
+    );
+    let vm = enrolled["verificationMethod"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{enrolled}"))
+        .to_string();
+    let fragment = vm.rsplit('#').next().unwrap();
+
+    hold(&w, &[]).await;
+    let removal = json!({ "did": y, "fragment": fragment });
+    refused(
+        "removal",
+        as_caller(&w, t::TASK_PASSKEY_VMS_REVOKE_0_1, removal.clone()).await,
+        "key-mint",
+    );
+    refused(
+        "removal over REST",
+        rest(
+            &w,
+            "DELETE",
+            &format!("/did/verification-methods/passkey/{fragment}?did={y}"),
+            Value::Null,
+        )
+        .await,
+        "key-mint",
+    );
+    assert!(document_of(&w, &y).await.to_string().contains(&vm));
+    hold(&w, MINT).await;
+    done(
+        "removal",
+        as_caller(&w, t::TASK_PASSKEY_VMS_REVOKE_0_1, removal).await,
+    );
+    assert!(!document_of(&w, &y).await.to_string().contains(&vm));
+}
+
+/// An entry limited to named keys changes no DID, whatever its list.
+#[tokio::test]
+async fn an_entry_limited_to_named_keys_changes_no_did() {
+    let w = world(AdminScope::Context, admin()).await;
+    let y = did_of_context(&w, "https://second.example/").await;
+    let mut me = admin();
+    me.allowed_keys = Some([first_key(&w, &y).await].into());
+    store_acl_entry(&w.ctx.acl_ks, &me).await.unwrap();
+    let doc = with_a_service(&w, &y, 1).await;
+    refused(
+        "update",
+        update_document(&w, &y, &doc).await,
+        "limited to named keys",
+    );
+    // An entry that is not narrowed, and one that adds to its role.
+    let mut me = admin();
+    me.capabilities = vec![Capability::PersonaHolder];
+    store_acl_entry(&w.ctx.acl_ks, &me).await.unwrap();
+    let (doc, _) = with_callers_key(&w, &y).await;
+    done("update", update_document(&w, &y, &doc).await);
+}
+
+/// A template's document reaches every DID made from it.
+#[tokio::test]
+async fn a_did_template_is_written_with_the_rights_of_a_key_in_a_document() {
+    let w = world(AdminScope::Context, with_rights(MINT)).await;
+    let template = template_with_callers_key("shared");
+    let create = json!({ "contextId": CTX, "template": template });
+    let update = json!({ "contextId": CTX, "name": "shared", "template": template });
+    let task = t::TASK_DID_TEMPLATES_CREATE_3_1;
+    refused(
+        "create",
+        as_caller(&w, task, create.clone()).await,
+        "key-export",
+    );
+    hold(&w, BOTH).await;
+    done("create", as_caller(&w, task, create).await);
+    hold(&w, MINT).await;
+    let task = t::TASK_DID_TEMPLATES_UPDATE_3_1;
+    refused(
+        "update",
+        as_caller(&w, task, update.clone()).await,
+        "key-export",
+    );
+    hold(&w, BOTH).await;
+    done("update", as_caller(&w, task, update).await);
+
+    // Another administrator's DID lists the key.
+    let operator = super_admin_claims();
+    let token = w.ctx.mint_token(&operator.did, "admin", vec![]).await;
+    let mut doc = serde_json::from_value(unsigned(
+        &w,
+        t::TASK_WEBVH_DIDS_CREATE_1_2,
+        &operator.did,
+        json!({ "contextId": CTX, "url": "https://made.example/", "template": "shared",
+                "templateContext": CTX, "templateVars": {
+                    "URL": "https://made.example", "WS_URL": "wss://made.example/ws" } }),
+    ))
+    .unwrap();
+    sign_as_test_admin(&mut doc);
+    let made = done(
+        "a DID from the template",
+        post(&w, Some(&token), &serde_json::to_value(&doc).unwrap()).await,
+    );
+    let doc = document_of(&w, made["did"].as_str().unwrap()).await;
+    assert!(
+        doc.to_string()
+            .contains(caller().strip_prefix("did:key:").unwrap()),
+        "{doc}"
+    );
+
+    hold(&w, &[]).await;
+    let gone = json!({ "contextId": CTX, "name": "shared" });
+    let task = t::TASK_DID_TEMPLATES_DELETE_2_0;
+    refused(
+        "deletion",
+        as_caller(&w, task, gone.clone()).await,
+        "key-mint",
+    );
+    hold(&w, MINT).await;
+    done("deletion", as_caller(&w, task, gone).await);
+}
+
+// ─── one change, approved ────────────────────────────────────────────────────
+
+const APPROVER: u8 = 0x71;
+
+fn approver() -> String {
+    did_for_seed(APPROVER).0
+}
+
+/// Every DID update needs one approval of the set `operators`, whoever asks:
+/// the rule itself lets a requester approve.
+async fn approvals(w: &World, operators: Vec<String>) {
+    use vta_service::policy::PolicyModule;
+    w.ctx.config.write().await.policy.enforcement = true;
+    name_approvers(w, operators).await;
+    let stamp = "2026-07-14T00:00:00Z".to_string();
+    vta_service::policy::storage::store_policy(
+        &w.ctx.policy_ks,
+        &PolicyModule {
+            id: "updates".into(),
+            name: "updates".into(),
+            description: None,
+            module: format!(
+                r#"package vta.policy
+import rego.v1
+updates := input.request.typeUri == "{}"
+decision := {{"decision": "requireConsent", "requireConsent": {{"approverSet": "operators", "minApprovals": 1, "excludeRequester": false}}}} if updates
+decision := {{"decision": "allow"}} if not updates
+"#,
+                t::TASK_WEBVH_DIDS_UPDATE_1_1
+            ),
+            applies_to: vec![],
+            priority: 0,
+            enabled: true,
+            version: 1,
+            created_at: stamp.clone(),
+            updated_at: stamp,
+            ext: Value::Null,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn name(w: &World, entry: &AclEntry) {
+    store_acl_entry(&w.ctx.acl_ks, entry).await.unwrap();
+}
+
+/// An entry with approve authority over `scope` and no other.
+fn approve_only(scope: ApproveScope) -> AclEntry {
+    let mut entry = AclEntry::new(approver(), Role::Monitor, "test");
+    entry.approve_scope = scope;
+    entry
+}
+
+fn administrator_with(rights: &[Capability]) -> AclEntry {
+    let mut entry = with_rights(rights);
+    entry.did = approver();
+    entry
+}
+
+/// The approval asked for in `held`, given with the key of `seed`.
+async fn approve(w: &World, seed: u8, held: &Value) -> (StatusCode, Value) {
+    let did = did_for_seed(seed).0;
+    let entry = get_acl_entry(&w.ctx.acl_ks, &did).await.unwrap().unwrap();
+    let token = w
+        .ctx
+        .mint_token(&did, &entry.role.to_string(), entry.allowed_contexts)
+        .await;
+    let details = &held["payload"]["details"];
+    let mut doc = serde_json::from_value(unsigned(
+        w,
+        t::TASK_TASK_CONSENT_DECISION_0_2,
+        &did,
+        json!({ "challenge": details["challenge"], "payloadDigest": details["payloadDigest"],
+                "decision": "approve" }),
+    ))
+    .unwrap();
+    sign_as_for(seed, "assertionMethod", &mut doc);
+    post(w, Some(&token), &serde_json::to_value(&doc).unwrap()).await
+}
+
+/// Held for an approval, which `answer` asks for.
+fn held(what: &str, (status, body): (StatusCode, Value)) -> Value {
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {body}");
+    assert_eq!(
+        body["payload"]["details"]["reason"], "auth:consent_required",
+        "{what}: {body}"
+    );
+    body
+}
+
+/// Refused at once: nobody named may confer it.
+fn nobody_may(what: &str, (status, body): (StatusCode, Value)) {
+    assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+    assert!(
+        body.to_string().contains("consent cannot confer"),
+        "{what}: {body}"
+    );
+}
+
+/// An approval carries the one change that was shown, once, for a caller
+/// without the rights.
+#[tokio::test]
+async fn an_approved_change_is_the_one_shown() {
+    for who in [
+        administrator_with(BOTH),
+        approve_only(ApproveScope::Contexts(vec![CTX.into()])),
+    ] {
+        let w = world(AdminScope::Context, with_rights(&[])).await;
+        let y = did_of_context(&w, "https://second.example/").await;
+        name(&w, &who).await;
+        approvals(&w, vec![approver()]).await;
+        let (doc, vm) = with_callers_key(&w, &y).await;
+        let first = held("update", update_document(&w, &y, &doc).await);
+        let answer = done("approval", approve(&w, APPROVER, &first).await);
+        assert_eq!(answer["status"], "granted", "{answer}");
+
+        // Another document, or another DID, is another change.
+        let mut other = doc.clone();
+        other["alsoKnownAs"] = json!(["https://other.example/"]);
+        held("another document", update_document(&w, &y, &other).await);
+        // And what no approval is asked for has none.
+        let rotation = json!({ "did": y });
+        refused(
+            "rotation",
+            as_caller(&w, t::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0, rotation).await,
+            "key-mint",
+        );
+
+        done("the change shown", update_document(&w, &y, &doc).await);
+        assert!(document_of(&w, &y).await.to_string().contains(&vm));
+        held("a second time", update_document(&w, &y, &doc).await);
+    }
+}
+
+/// Who confers what a change needs.
+#[tokio::test]
+async fn an_approver_confers_what_it_holds() {
+    let w = world(AdminScope::Context, with_rights(&[])).await;
+    let y = did_of_context(&w, "https://second.example/").await;
+    let service = with_a_service(&w, &y, 1).await;
+    let (key, _) = with_callers_key(&w, &y).await;
+
+    // No approver set up, or an empty set: refused.
+    let update = || update_document(&w, &y, &service);
+    refused("no policy", update().await, "key-mint");
+    approvals(&w, vec![]).await;
+    let (status, body) = update().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    approvals(&w, vec![approver()]).await;
+    name(&w, &administrator_with(MINT)).await;
+    nobody_may("a key", update_document(&w, &y, &key).await);
+    held("no key", update().await);
+    name(&w, &administrator_with(&[Capability::KeyExport])).await;
+    nobody_may("neither right whole", update().await);
+    let mut elsewhere = administrator_with(BOTH);
+    elsewhere.allowed_contexts = vec!["filler".into()];
+    name(&w, &elsewhere).await;
+    nobody_may("another context", update().await);
+    name(
+        &w,
+        &approve_only(ApproveScope::Contexts(vec!["filler".into()])),
+    )
+    .await;
+    nobody_may("another scope", update().await);
+
+    // The rights are asked again when the approval is used.
+    name(&w, &administrator_with(BOTH)).await;
+    let first = held("a key", update_document(&w, &y, &key).await);
+    done("approval", approve(&w, APPROVER, &first).await);
+    name(&w, &administrator_with(MINT)).await;
+    let (status, body) = update_document(&w, &y, &key).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// The caller confers nothing on itself, though the rule lets it approve, and
+/// neither does an entry it could write.
+#[tokio::test]
+async fn a_caller_confers_nothing_on_itself() {
+    let mut me = with_rights(&[]);
+    me.approve_scope = ApproveScope::All;
+    let w = world(AdminScope::Context, me).await;
+    let y = did_of_context(&w, "https://second.example/").await;
+    let service = with_a_service(&w, &y, 1).await;
+    approvals(&w, vec![caller()]).await;
+    nobody_may("itself", update_document(&w, &y, &service).await);
+
+    // Nor an entry it could write, its own approve scope covering that one's,
+    approvals(&w, vec![caller(), approver()]).await;
+    let scope = ApproveScope::Contexts(vec![CTX.into()]);
+    let mut theirs = approve_only(scope);
+    theirs.allowed_contexts = vec![CTX.into()];
+    name(&w, &theirs).await;
+    nobody_may("its to write", update_document(&w, &y, &service).await);
+    // nor one it made, which it could not write now.
+    name(&w, &with_rights(&[])).await;
+    held("not its own", update_document(&w, &y, &service).await);
+    theirs.created_by = caller();
+    name(&w, &theirs).await;
+    nobody_may("made by it", update_document(&w, &y, &service).await);
+}
+
+/// A narrowed administrator gives nobody approve authority it lacks, on a new
+/// entry or on one that exists, its own included.
+#[tokio::test]
+async fn a_narrowed_administrator_gives_no_approve_scope() {
+    let w = world(AdminScope::Context, with_rights(&[])).await;
+    let y = did_of_context(&w, "https://second.example/").await;
+    let service = with_a_service(&w, &y, 1).await;
+    approvals(&w, vec![caller(), approver()]).await;
+    let entry = |subject: &str, role: &str, capabilities: Value| {
+        json!({ "entry": {
+            "subject": subject, "role": role,
+            "act": { "scope": "contexts", "contexts": [CTX] }, "keys": { "scope": "all" },
+            "purposes": { "scope": "any" }, "capabilities": capabilities,
+            "approve": { "scope": "contexts", "contexts": [CTX] },
+            "approveCapabilities": { "scope": "ceiling" },
+        } })
+    };
+    let ceiling = json!({ "scope": "ceiling" });
+    let device = entry(&approver(), "monitor", ceiling.clone());
+    let ask = |payload: Value| as_caller(&w, t::TASK_ACL_GRANT_0_3, payload);
+    for (what, payload) in [
+        ("a new entry", device.clone()),
+        ("its own entry", entry(&caller(), "admin", ceiling)),
+    ] {
+        let (status, body) = ask(payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+    }
+    let subject = approver();
+    let stored = || get_acl_entry(&w.ctx.acl_ks, &subject);
+    assert!(stored().await.unwrap().is_none());
+    let plain = AclEntry::new(approver(), Role::Monitor, "test").with_contexts(vec![CTX.into()]);
+    name(&w, &plain).await;
+    let (status, body) = ask(device.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "wider: {body}");
+    assert!(body.to_string().contains("VTI-ACL-042"), "{body}");
+    assert_eq!(
+        stored().await.unwrap().unwrap().approve_scope,
+        ApproveScope::None
+    );
+    nobody_may("nobody", update_document(&w, &y, &service).await);
+    // One that holds the rights gives it.
+    hold(&w, BOTH).await;
+    done("a grant", ask(device).await);
+    hold(&w, &[]).await;
+    assert_eq!(
+        get_acl_entry(&w.ctx.acl_ks, &caller())
+            .await
+            .unwrap()
+            .unwrap()
+            .approve_scope,
+        ApproveScope::None
+    );
+}

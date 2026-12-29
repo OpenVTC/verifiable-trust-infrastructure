@@ -131,6 +131,14 @@ pub async fn rotate_did_webvh_keys(
             record.context_id
         ))
     })?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        crate::operations::key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await
+    .map_err(UpdateDidWebvhError::from_key_authority)?;
 
     let did_log = webvh_store::get_did_log(deps.webvh_ks, &record.did)
         .await

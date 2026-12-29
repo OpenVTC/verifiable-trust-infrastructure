@@ -86,8 +86,8 @@ pub async fn enroll_challenge_handler(
 ) -> Result<Json<EnrollPasskeyChallengeResponse>, AppError> {
     let auth = admin_now(&state, auth).await?;
     ensure_webauthn_enabled(&state).await?;
-    let config = state.config.read().await;
-    let result = operations::passkey_vms::start_enrollment_over(
+    let config = state.config.read().await.clone();
+    let start = operations::passkey_vms::start_enrollment_over(
         &state.webvh_ks,
         &state.passkey_vms_ks,
         &state.audit_sink,
@@ -96,8 +96,8 @@ pub async fn enroll_challenge_handler(
         &body.did,
         body.label,
         "rest",
-    )
-    .await?;
+    );
+    let result = standing::with_dispatch(&state, ClaimsSource::Bearer, Vec::new(), start).await?;
     Ok(Json(result))
 }
 

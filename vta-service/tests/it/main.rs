@@ -17,6 +17,7 @@
 mod accepted_ids_record;
 mod access_withdrawn_during_request;
 mod access_withdrawn_mid_session;
+mod admin_gate_census;
 mod another_subjects_keys;
 mod api_integration;
 mod app_state_single_construction;
@@ -34,6 +35,7 @@ mod key_custody_census;
 mod key_record_names;
 mod keyring_vti_09_23_https;
 mod memory_audit;
+mod narrowed_administrators;
 mod offline_cli_audit;
 mod older_release_rows;
 mod openapi_schema_names;

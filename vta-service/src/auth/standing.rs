@@ -144,6 +144,30 @@ where
     }
 }
 
+/// The dispatch under way, for a check that reads more of the store than its
+/// operation was given.
+pub(crate) struct Here(Dispatch);
+
+impl Here {
+    pub(crate) fn state(&self) -> &AppState {
+        &self.0.state
+    }
+
+    /// The contexts a consumed consent grant conferred on this dispatch.
+    pub(crate) fn delegated(&self) -> &[String] {
+        &self.0.delegated
+    }
+}
+
+/// The dispatch `auth` is judged in. Outside one, a refusal: what its claims
+/// rest on is not known.
+pub(crate) fn here(auth: &AuthClaims) -> Result<Here, AppError> {
+    DISPATCH.try_with(Clone::clone).map(Here).map_err(|_| {
+        tracing::error!(did = %auth.did, "refused: a caller's standing was asked for outside a dispatch");
+        AppError::Internal("a caller's standing was asked for outside a dispatch".into())
+    })
+}
+
 /// Refuse when `auth`, the claims this dispatch's handler was given, no longer
 /// stands. Called after a wait on another host, before what was asked for is
 /// done. The claims of the offline command line and of the node itself stand on
@@ -154,12 +178,7 @@ pub(crate) async fn recheck(auth: &AuthClaims) -> Result<(), AppError> {
     if auth.stands_without_entry() {
         return Ok(());
     }
-    let Ok(d) = DISPATCH.try_with(Clone::clone) else {
-        tracing::error!(did = %auth.did, "refused: a caller's standing was asked for outside a dispatch");
-        return Err(AppError::Internal(
-            "a caller's standing was asked for outside a dispatch".into(),
-        ));
-    };
+    let Here(d) = here(auth)?;
     // On the heap: the callers' futures are large already.
     let now = Box::pin(reread(&d.state, d.source, auth)).await?;
     if d.source == ClaimsSource::Unbacked {

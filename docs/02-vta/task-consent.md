@@ -186,7 +186,16 @@ before.
 
 You still want a real ACL entry in one case: when the approver must **confer** a
 context the requester lacks. Approve-authority for delegation is resolved from
-live ACL state at the moment the grant is minted.
+live ACL state at the moment the grant is minted. It confers in the same
+way the rights a DID update needs (`key-mint`, and `key-export` for a key the
+caller chose) on an administrator whose own entry does not carry them, for the
+update shown and no other. An approver confers where its approve scope covers
+the context, or where it administers the context and holds those rights itself,
+and that is asked again as the grant is used. The requester confers nothing on
+itself, even where the rule lets it approve, and neither does an entry it made
+or could write. With no such approver the update is refused. In turn, an
+administrator gives another entry an approve scope only where its own approve
+scope covers it, or where it holds both rights.
 
 Ceremony tasks are also exempt from PDP re-gating (`trust_tasks/ceremony.rs:48`)
 — otherwise approving would require approving, forever.

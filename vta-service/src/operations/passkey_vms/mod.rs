@@ -59,6 +59,7 @@ use vti_common::auth::passkey::{AuthenticatorName, build_webauthn, start_passkey
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::operations::did_webvh::{UpdateDidWebvhError, UpdateDidWebvhOptions, update_did_webvh};
+use crate::operations::key_authority::Change;
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 
@@ -165,6 +166,22 @@ fn fragment_for_credential(credential_id: &[u8]) -> String {
 // start_enrollment
 // ---------------------------------------------------------------------------
 
+/// Ask for the rights a passkey's change to a DID needs
+/// (`operations::key_authority`).
+async fn require_key_authority(
+    auth: &AuthClaims,
+    context: &str,
+    change: Change,
+    what: &str,
+) -> Result<(), PasskeyVmError> {
+    crate::operations::key_authority::require(auth, Some(context), change, what)
+        .await
+        .map_err(|e| match e {
+            AppError::Forbidden(message) => PasskeyVmError::SubjectAuthority(message),
+            other => PasskeyVmError::Internal(other.to_string()),
+        })
+}
+
 /// The sink of a caller that hands over none: the refusal it is given is
 /// already in the log.
 struct LogOnly;
@@ -230,7 +247,13 @@ pub(crate) async fn start_enrollment_over(
         .map_err(|e| PasskeyVmError::PermissionDenied(format!("admin required: {e}")))?;
     auth.require_context(&record.context_id)
         .map_err(|_| PasskeyVmError::DidNotFound)?;
-
+    require_key_authority(
+        auth,
+        &record.context_id,
+        Change::TakesIn,
+        "passkey enrolment",
+    )
+    .await?;
     // A passkey authenticates as the DID, so enrolling one for an
     // access-control subject takes authority over its entry. The update that
     // publishes the passkey checks again.
@@ -317,6 +340,13 @@ pub async fn finish_enrollment(
         .map_err(|e| PasskeyVmError::PermissionDenied(format!("admin required: {e}")))?;
     auth.require_context(&record.context_id)
         .map_err(|_| PasskeyVmError::DidNotFound)?;
+    require_key_authority(
+        auth,
+        &record.context_id,
+        Change::TakesIn,
+        "passkey enrolment",
+    )
+    .await?;
 
     // 1. Take ceremony state (atomic).
     let state = take_ceremony(passkey_vms_ks, &body.ceremony_id)
@@ -635,6 +665,13 @@ pub async fn revoke_passkey(
         .map_err(|e| PasskeyVmError::PermissionDenied(format!("admin required: {e}")))?;
     auth.require_context(&record.context_id)
         .map_err(|_| PasskeyVmError::DidNotFound)?;
+    require_key_authority(
+        auth,
+        &record.context_id,
+        Change::Other,
+        "a passkey's removal",
+    )
+    .await?;
 
     if !fragment.starts_with("passkey-") {
         return Err(PasskeyVmError::DidNotFound);
