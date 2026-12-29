@@ -1066,7 +1066,8 @@ async fn auto_retire_leaves_a_did_owned_elsewhere_alone() {
 /// CONVENTIONS §7, §12: the VTA retires on the initiator's authority and no
 /// other. With the initiator's ACL entry gone, narrowed below the role's cell
 /// (as a rotation applied under a consent grant's delegated authority always
-/// is) or expired, nothing is retired — fail closed: the predecessor stays
+/// is) or expired, or their device disabled or wiped, nothing is retired —
+/// fail closed: the predecessor stays
 /// published and used for nothing. A standing condition, it is withheld: each
 /// distinct state audited once, a repeat of it not again. Restored, the next
 /// pass retires it.
@@ -1109,6 +1110,24 @@ async fn auto_retire_fails_closed_without_the_initiators_authority() {
         .unwrap();
     let done = auto_retire_pass(&h).await;
     assert!(withheld(&done), "{done:?}");
+
+    // Its device disabled, or wiped: it could not send the request itself.
+    for ended in ["disabledAt", "wipedAt"] {
+        let mut device = json!({
+            "deviceId": "dev-1",
+            "displayName": "phone",
+            "registeredAt": "2026-01-01T00:00:00Z",
+        });
+        device[ended] = json!("2026-01-02T00:00:00Z");
+        let entry = vti_common::acl::AclEntry::new(&sa.auth.did, Role::Admin, "test")
+            .with_device(Some(serde_json::from_value(device).unwrap()));
+        vti_common::acl::store_acl_entry(&h.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        let done = auto_retire_pass(&h).await;
+        assert!(withheld(&done), "{ended}: {done:?}");
+        assert_eq!(h.head(&did).await.version_id, at, "nothing published");
+    }
 
     // Restored: retired.
     grant(&h, &sa, Role::Admin, &[]).await;
