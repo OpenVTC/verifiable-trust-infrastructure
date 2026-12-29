@@ -56,8 +56,9 @@
 //! | the document | charged, and when |
 //! |---|---|
 //! | any `rooms/*` document | the address's room ceiling ([`ROOM_ADDRESS_LIMITER`]), **before** anything is verified |
+//! | one whose signer no room has lately authorized from that address | first, the address's budget for strangers (same size, same name) |
 //! | one the room has authorized | its (room, presenter) budget ([`ROOM_PRESENTER_LIMITER`]), or for a file chunk the transfer budget ([`ROOM_TRANSFER_LIMITER`]), **after** the authorization and before the work |
-//! | one that never verifies, or that its room never authorizes | the address's room ceiling again, [`ROOM_FAILURE_COST`] times |
+//! | one that never verifies, or that its room never authorizes | the budget for strangers again, [`ROOM_FAILURE_COST`] times |
 //!
 //! The (room, presenter) budget is what lets two members behind one NAT work
 //! side by side: neither's burst is the other's. It is charged only once the
@@ -67,10 +68,17 @@
 //! a per-process secret, so this map holds no list of who is in which room.
 //!
 //! The address ceiling bounds the verification work one address can cause: it
-//! is charged before the proof and the chain are checked, and a document that
-//! fails either pays [`ROOM_FAILURE_COST`] more, so an address sending
-//! documents nothing authorizes is held to a few a second once its burst is
-//! spent. Room documents never touch the anonymous governor, so a room flood
+//! is charged before the proof and the chain are checked. A document that fails
+//! either pays [`ROOM_FAILURE_COST`] more, so an address sending documents
+//! nothing authorizes is held to a few a second once its burst is spent.
+//!
+//! Members behind one address share it with whoever else is there, so that cost
+//! must not fall on them. Once a room has authorized a signer from an address, its
+//! next documents from there ([`KNOWN_FOR`]) are charged to a budget of that
+//! signer at that address, and not to the strangers'. The signer a document names
+//! is not proven yet, so somebody can name a member: what fails then is charged to
+//! that member's budget **at that address** only, and a member whose budget is
+//! spent is admitted as a stranger is, no worse than before it was known. Room documents never touch the anonymous governor, so a room flood
 //! does not cost an address its join or sign-in budget, nor the reverse.
 //!
 //! A file chunk is charged to the transfer budget once the presenter is shown to
@@ -126,10 +134,11 @@
 //! long-poll keeps its own cap on polls held open per address
 //! (`vti_oob_server::PollGuard`).
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use affinidi_rate_limit::{KeyedRateLimiterState, TooManyRequests};
 use axum::extract::Request;
@@ -258,6 +267,39 @@ async fn room_limiters(state: &AppState) -> Arc<RoomLimiters> {
 /// four a second once the burst is spent — the known-signer ceiling's rate.
 pub const ROOM_FAILURE_COST: u32 = 25;
 
+/// How long a signer some room authorized is known for, from the last time.
+const KNOWN_FOR: Duration = Duration::from_secs(60 * 60);
+
+/// The most known signers kept. Past it the one not seen for longest is
+/// forgotten, and is a stranger once more until its next document is authorized.
+const MOST_KNOWN: usize = 20_000;
+
+/// The signers rooms here have lately authorized, by keyed hash.
+struct KnownSigners(Mutex<HashMap<[u8; 16], Instant>>);
+
+impl KnownSigners {
+    fn has(&self, key: &[u8; 16]) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|known| known.get(key).is_some_and(|at| at.elapsed() < KNOWN_FOR))
+    }
+
+    fn note(&self, key: [u8; 16]) {
+        let Ok(mut known) = self.0.lock() else {
+            return;
+        };
+        if known.len() >= MOST_KNOWN && !known.contains_key(&key) {
+            known.retain(|_, at| at.elapsed() < KNOWN_FOR);
+            if known.len() >= MOST_KNOWN
+                && let Some(oldest) = known.iter().min_by_key(|(_, at)| **at).map(|(k, _)| *k)
+            {
+                known.remove(&oldest);
+            }
+        }
+        known.insert(key, Instant::now());
+    }
+}
+
 /// What a room document's pre-verification ceiling is charged to.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum RoomSource {
@@ -272,6 +314,12 @@ pub(crate) enum RoomSource {
 /// The room budgets (see the module docs).
 pub(crate) struct RoomLimiters {
     address: KeyedRateLimiterState<RoomSource>,
+    /// Documents whose signer is not known at that source, and what they cost
+    /// when they fail.
+    strangers: KeyedRateLimiterState<RoomSource>,
+    /// Documents naming a known signer, by source and signer.
+    signers: KeyedRateLimiterState<[u8; 16]>,
+    known: KnownSigners,
     presenter: KeyedRateLimiterState<[u8; 16]>,
     transfer: KeyedRateLimiterState<[u8; 16]>,
     /// Keys the (room, presenter) hash, so the maps name nobody.
@@ -291,6 +339,9 @@ impl RoomLimiters {
         let sweep = LimiterSweep::new();
         Self {
             address: sweep.swept(q(address).limiter()),
+            strangers: sweep.swept(q(address).limiter()),
+            signers: sweep.swept(q(address).limiter()),
+            known: KnownSigners(Mutex::default()),
             presenter: sweep.swept(q(presenter).limiter()),
             transfer: sweep.swept(q(transfer).limiter()),
             secret,
@@ -332,12 +383,70 @@ impl RoomLimiters {
         RoomSource::Sender(key)
     }
 
+    /// The key of `signer` as sent from `address`.
+    fn signer_key(&self, address: &RoomSource, signer: &str) -> [u8; 16] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(self.secret);
+        h.update(b"room-signer\0");
+        match address {
+            RoomSource::Address(IpAddr::V4(ip)) => {
+                h.update([4u8]);
+                h.update(ip.octets());
+            }
+            RoomSource::Address(IpAddr::V6(ip)) => {
+                h.update([6u8]);
+                h.update(ip.octets());
+            }
+            RoomSource::Sender(key) => {
+                h.update([0u8]);
+                h.update(key);
+            }
+        }
+        h.update(signer.as_bytes());
+        let digest = h.finalize();
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&digest[..16]);
+        key
+    }
+
+    /// Admit a document from `address` that says it is signed by `signer`,
+    /// before anything in it is verified.
+    fn arrive(
+        self: &Arc<Self>,
+        address: RoomSource,
+        signer: Option<&str>,
+    ) -> Result<RoomAdmission, RateLimited> {
+        let signer_key = signer.map(|did| self.signer_key(&address, did));
+        let known =
+            signer_key.filter(|key| self.known.has(key) && self.signers.check(*key).is_ok());
+        if known.is_none() {
+            Self::charge_source(&self.strangers, &address)?;
+        }
+        self.charge_address(&address)?;
+        Ok(RoomAdmission {
+            limiters: self.clone(),
+            address,
+            signer_key,
+            as_known: known.is_some(),
+            authorized: AtomicBool::new(false),
+            refusal: Mutex::new(None),
+        })
+    }
+
     fn charge_address(&self, address: &RoomSource) -> Result<(), RateLimited> {
+        Self::charge_source(&self.address, address)
+    }
+
+    fn charge_source(
+        limiter: &KeyedRateLimiterState<RoomSource>,
+        address: &RoomSource,
+    ) -> Result<(), RateLimited> {
         let what = match address {
             RoomSource::Address(_) => "this address",
             RoomSource::Sender(_) => "this sender",
         };
-        charge(&self.address, address).map_err(|wait| {
+        charge(limiter, address).map_err(|wait| {
             RateLimited::new(
                 ROOM_ADDRESS_LIMITER,
                 wait,
@@ -349,10 +458,10 @@ impl RoomLimiters {
         })
     }
 
-    /// Spend up to [`ROOM_FAILURE_COST`] of the address's room ceiling.
-    fn penalize(&self, address: &RoomSource) {
+    /// Spend up to [`ROOM_FAILURE_COST`] of `key`'s budget.
+    fn penalize<K: std::hash::Hash + Eq + Clone>(limiter: &KeyedRateLimiterState<K>, key: &K) {
         for _ in 0..ROOM_FAILURE_COST {
-            if self.address.check(*address).is_err() {
+            if limiter.check(key.clone()).is_err() {
                 break;
             }
         }
@@ -395,6 +504,10 @@ pub(crate) enum RoomTraffic {
 pub(crate) struct RoomAdmission {
     limiters: Arc<RoomLimiters>,
     address: RoomSource,
+    /// The signer the document names, at this source ([`RoomLimiters::signer_key`]).
+    signer_key: Option<[u8; 16]>,
+    /// Admitted on that signer's own budget, not on the strangers'.
+    as_known: bool,
     /// The room authorized the operation, and its budget was charged.
     authorized: AtomicBool,
     refusal: Mutex<Option<RateLimited>>,
@@ -416,6 +529,10 @@ pub(crate) fn admit_room(room_id: &str, presenter: &str, traffic: RoomTraffic) -
     ROOM_ADMISSION
         .try_with(|room| {
             room.authorized.store(true, Ordering::SeqCst);
+            // The spine has verified the proof as the signer the document names.
+            if let Some(key) = room.signer_key {
+                room.limiters.known.note(key);
+            }
             match room.limiters.charge_member(room_id, presenter, traffic) {
                 Ok(()) => true,
                 Err(limited) => {
@@ -432,13 +549,18 @@ pub(crate) fn admit_room(room_id: &str, presenter: &str, traffic: RoomTraffic) -
 impl RoomAdmission {
     /// The refusal the room handlers recorded, if any; otherwise, for a
     /// document never verified or never authorized by its room, the
-    /// verification it cost paid for out of the source's ceiling.
+    /// verification it cost paid for out of the budget it arrived on.
     fn finish(&self) -> Result<(), RateLimited> {
         if let Some(limited) = self.refusal.lock().ok().and_then(|mut slot| slot.take()) {
             return Err(limited);
         }
         if !self.authorized.load(Ordering::SeqCst) {
-            self.limiters.penalize(&self.address);
+            match self.signer_key {
+                Some(key) if self.as_known => {
+                    RoomLimiters::penalize(&self.limiters.signers, &key);
+                }
+                _ => RoomLimiters::penalize(&self.limiters.strangers, &self.address),
+            }
         }
         Ok(())
     }
@@ -460,7 +582,8 @@ impl MessagingRoomAdmission {
         sender: Option<&str>,
         body: &[u8],
     ) -> Result<Option<Self>, RateLimited> {
-        let is_room = read_claim(body)
+        let claim = read_claim(body);
+        let is_room = claim
             .type_uri
             .as_deref()
             .is_some_and(crate::rooms::handlers::serves);
@@ -469,14 +592,9 @@ impl MessagingRoomAdmission {
         }
         let limiters = room_limiters(state).await;
         let address = limiters.sender_key(sender);
-        limiters.charge_address(&address)?;
+        let room = limiters.arrive(address, claim.signer().as_deref())?;
         Ok(Some(Self {
-            room: Arc::new(RoomAdmission {
-                limiters,
-                address,
-                authorized: AtomicBool::new(false),
-                refusal: Mutex::new(None),
-            }),
+            room: Arc::new(room),
         }))
     }
 
@@ -661,7 +779,7 @@ impl Admission {
             .is_some_and(crate::rooms::handlers::serves)
         {
             let limiters = room_limiters(state).await;
-            limiters.charge_address(&RoomSource::Address(address))?;
+            let room = limiters.arrive(RoomSource::Address(address), claim.signer().as_deref())?;
             return Ok(Self {
                 limits: limits.clone(),
                 address,
@@ -669,12 +787,7 @@ impl Admission {
                 verified: AtomicBool::new(false),
                 address_charged: AtomicBool::new(false),
                 refusal: Mutex::new(None),
-                room: Some(Arc::new(RoomAdmission {
-                    limiters,
-                    address: RoomSource::Address(address),
-                    authorized: AtomicBool::new(false),
-                    refusal: Mutex::new(None),
-                })),
+                room: Some(Arc::new(room)),
                 sign_in: false,
             });
         }
@@ -1118,13 +1231,90 @@ mod tests {
         ))
     }
 
+    const NAT: RoomSource = RoomSource::Address(IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 9)));
+
     fn room_admission(limiters: &Arc<RoomLimiters>) -> Arc<RoomAdmission> {
-        Arc::new(RoomAdmission {
-            limiters: limiters.clone(),
-            address: RoomSource::Address(IpAddr::from([192, 0, 2, 9])),
-            authorized: AtomicBool::new(false),
-            refusal: Mutex::new(None),
-        })
+        Arc::new(limiters.arrive(NAT, None).expect("within the burst"))
+    }
+
+    /// One document naming `signer`, and whether its room authorizes it.
+    async fn send(limiters: &Arc<RoomLimiters>, signer: &str, authorized: bool) -> bool {
+        let Ok(room) = limiters.arrive(NAT, Some(signer)) else {
+            return false;
+        };
+        let room = Arc::new(room);
+        if authorized {
+            ROOM_ADMISSION
+                .scope(room.clone(), async {
+                    assert!(admit_room("r1", signer, RoomTraffic::Operation));
+                })
+                .await;
+        }
+        room.finish().is_ok()
+    }
+
+    /// Documents nothing authorizes spend the strangers' budget at an address,
+    /// not that of a member a room has authorized from there.
+    #[tokio::test]
+    async fn failures_at_an_address_do_not_cost_a_member_there() {
+        let limiters = rooms(200, 200, 1);
+        assert!(send(&limiters, "did:key:zMember", true).await);
+        let mut failed = 0;
+        while send(&limiters, "did:key:zNobody", false).await {
+            failed += 1;
+        }
+        assert_eq!(failed, 8, "(200 - 1) at 26 each");
+        for i in 0..100 {
+            assert!(send(&limiters, "did:key:zMember", true).await, "{i}");
+        }
+        // Known at this address, and not at another.
+        let elsewhere = RoomSource::Address(IpAddr::from([198, 51, 100, 1]));
+        let at_other = limiters.arrive(elsewhere, Some("did:key:zMember")).unwrap();
+        assert!(!at_other.as_known);
+    }
+
+    /// A document may name anybody. Naming a member spends that member's budget
+    /// at the forger's address, and leaves both the strangers' and its way in
+    /// as a stranger.
+    #[tokio::test]
+    async fn naming_a_member_costs_that_member_only_at_that_address() {
+        let limiters = rooms(500, 500, 1);
+        assert!(send(&limiters, "did:key:zMember", true).await);
+        assert!(send(&limiters, "did:key:zOther", true).await);
+        for _ in 0..500_u32.div_ceil(ROOM_FAILURE_COST + 1) {
+            assert!(send(&limiters, "did:key:zMember", false).await);
+        }
+        assert!(
+            limiters
+                .signers
+                .check(limiters.signer_key(&NAT, "did:key:zMember"))
+                .is_err(),
+            "spent"
+        );
+        assert!(send(&limiters, "did:key:zOther", true).await);
+        let as_stranger = limiters.arrive(NAT, Some("did:key:zMember")).unwrap();
+        assert!(!as_stranger.as_known);
+    }
+
+    #[test]
+    fn the_known_signers_are_bounded() {
+        let known = KnownSigners(Mutex::default());
+        let key = |i: usize| {
+            let mut k = [0; 16];
+            k[..8].copy_from_slice(&i.to_be_bytes());
+            k
+        };
+        for i in 0..=MOST_KNOWN {
+            known.note(key(i));
+        }
+        assert_eq!(known.0.lock().unwrap().len(), MOST_KNOWN);
+        assert!(!known.has(&key(0)), "the oldest goes");
+        assert!(known.has(&key(MOST_KNOWN)));
+        // `None` on a machine that has not been up for as long.
+        if let Some(long_ago) = Instant::now().checked_sub(KNOWN_FOR) {
+            known.0.lock().unwrap().insert(key(1), long_ago);
+            assert!(!known.has(&key(1)));
+        }
     }
 
     /// A messaging sender's ceiling is its own: keyed by its VID, apart from
@@ -1157,14 +1347,14 @@ mod tests {
     /// and a document its room never authorized pays the failure cost.
     #[test]
     fn a_room_admission_settles_its_refusal_or_its_failure_cost() {
-        let limiters = rooms(ROOM_FAILURE_COST + 1, 1, 1);
+        let limiters = rooms(ROOM_FAILURE_COST + 2, 1, 1);
         let room = room_admission(&limiters);
         room.finish().expect("no refusal recorded");
         assert!(
-            limiters.charge_address(&room.address).is_ok(),
+            limiters.arrive(NAT, None).is_ok(),
             "one token left after the failure cost"
         );
-        assert!(limiters.charge_address(&room.address).is_err());
+        assert!(limiters.arrive(NAT, None).is_err());
 
         let room = room_admission(&rooms(10, 1, 1));
         room.authorized.store(true, Ordering::SeqCst);
@@ -1212,20 +1402,6 @@ mod tests {
             super::super::rate_limit::ROOM_TRANSFER_LIMITER
         );
         assert!(room.authorized.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn a_room_document_never_authorized_costs_the_address_extra() {
-        let limiters = rooms(ROOM_FAILURE_COST + 2, 10, 10);
-        let address = RoomSource::Address(IpAddr::from([192, 0, 2, 9]));
-        limiters.charge_address(&address).expect("first");
-        limiters.penalize(&address);
-        // One left of the burst after the arrival and the penalty.
-        limiters.charge_address(&address).expect("the last token");
-        assert_eq!(
-            limiters.charge_address(&address).unwrap_err().limiter(),
-            super::super::rate_limit::ROOM_ADDRESS_LIMITER
-        );
     }
 
     #[test]
