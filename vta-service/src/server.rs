@@ -1939,6 +1939,20 @@ pub async fn run_with(
         #[cfg(feature = "webs")]
         publish_own_webs_identity(&app_state).await;
 
+        // Sessions opened by a passkey sign-in of an earlier version end here,
+        // once, before anything is served: that version took any P-256 key for a
+        // passkey. A start that cannot end them does not go on to serve them.
+        match crate::operations::passkey_login::end_earlier_passkey_sessions(&app_state.sessions_ks)
+            .await?
+        {
+            0 => {}
+            ended => info!(
+                ended,
+                "ended the sessions passkey sign-ins opened before this version; \
+                 their holders sign in again"
+            ),
+        }
+
         // Agent memory written by `vta/memory/*/0.1` before the store was
         // versioned (#2115) moves into the versioned layout before anything is
         // served, so both versions read one store from the first request.

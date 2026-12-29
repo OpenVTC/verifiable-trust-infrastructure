@@ -292,6 +292,13 @@ pub const SESSIONS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"stepup:",
             segments: &[Segment::hidden_rest()],
         },
+        // Set once the sessions that a passkey raised before a passkey's method
+        // was asked for are ended.
+        Family {
+            name: "passkey_end",
+            head: b"earlier_passkey_sessions_ended",
+            segments: &[],
+        },
         // Legacy: swept, no longer written.
         Family {
             name: "nonce",
