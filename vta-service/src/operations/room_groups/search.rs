@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Duration;
 
 use tokio::sync::{OwnedMutexGuard, Semaphore, SemaphorePermit};
 use vti_rooms::sealed::SealedBody;
@@ -29,6 +30,19 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Searches running at once, over the whole service.
 static RUNNING: Semaphore = Semaphore::const_new(4);
+
+/// How long a search waits for its turn before it is refused as [`OpenError::Busy`]. A
+/// request that waits holds its body, and over messaging one of the few places every
+/// sender shares.
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
+
+/// The most searches one caller has, running and waiting. The next is refused at once.
+const MOST_PER_CALLER: usize = 3;
+
+/// The most searches there are at once, running and waiting, whoever asks. Below the
+/// number of messages the service takes in at once over DIDComm and TSP (32), so searches
+/// never hold all of those.
+static PLACES: Semaphore = Semaphore::const_new(16);
 
 /// Who is searching or waiting to. An entry is dead once its last holder is gone.
 static TURNS: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
@@ -78,18 +92,35 @@ impl SearchBudget {
 
 /// The right to run one search: at most one for each caller and one for each room, so
 /// neither a caller nor a room's host keeps the others out, and a few in all. Whoever waits
-/// holds no thread, and leaves the queue when its request ends.
+/// holds no thread, and leaves the queue when its request ends or after [`LONGEST_WAIT`].
 struct Turn {
     _caller: OwnedMutexGuard<()>,
     _room: OwnedMutexGuard<()>,
     _running: SemaphorePermit<'static>,
+    _place: SemaphorePermit<'static>,
 }
 
 impl Turn {
-    async fn wait(caller: &str, room_id: &str) -> Result<Self, AppError> {
+    async fn wait(caller: &str, room_id: &str) -> Result<Self, OpenError> {
+        // Its count is the searches this caller has, with this one: each holds one.
+        let (caller, has) = one(format!("caller|{caller}"));
+        if has > MOST_PER_CALLER {
+            return Err(OpenError::Busy);
+        }
+        let place = PLACES.try_acquire().map_err(|_| OpenError::Busy)?;
+        tokio::time::timeout(LONGEST_WAIT, Self::queue(place, caller, room_id))
+            .await
+            .map_err(|_| OpenError::Busy)?
+    }
+
+    async fn queue(
+        place: SemaphorePermit<'static>,
+        caller: Arc<tokio::sync::Mutex<()>>,
+        room_id: &str,
+    ) -> Result<Self, OpenError> {
         // Always the caller's first, so two searches never wait for each other.
-        let caller = one(format!("caller|{caller}")).lock_owned().await;
-        let room = one(format!("room|{room_id}")).lock_owned().await;
+        let caller = caller.lock_owned().await;
+        let room = one(format!("room|{room_id}")).0.lock_owned().await;
         let running = RUNNING
             .acquire()
             .await
@@ -98,19 +129,22 @@ impl Turn {
             _caller: caller,
             _room: room,
             _running: running,
+            _place: place,
         })
     }
 }
 
-fn one(who: String) -> Arc<tokio::sync::Mutex<()>> {
+/// The turn of `who`, and how many hold or wait for it, this one included.
+fn one(who: String) -> (Arc<tokio::sync::Mutex<()>>, usize) {
     let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(held) = turns.get(&who).and_then(Weak::upgrade) {
-        return held;
+        let holders = Arc::strong_count(&held);
+        return (held, holders);
     }
     turns.retain(|_, t| t.strong_count() > 0);
     let new = Arc::default();
     turns.insert(who, Arc::downgrade(&new));
-    new
+    (new, 1)
 }
 
 /// Raised when the request that asked for a search ends before it.
@@ -180,7 +214,7 @@ pub(super) async fn earlier(
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
@@ -343,6 +377,53 @@ mod tests {
         let by_size = SearchBudget::of(BOB, 100, 200);
         assert_eq!(by_size.take(1_000, 50), 4);
         assert_eq!(by_size.take(1_000, 50), 0);
+    }
+
+    /// A caller's requests do not pile up behind its own searches: a few wait, for a few
+    /// seconds, and the rest are told at once to come back. So do everybody's together.
+    #[tokio::test]
+    async fn searches_that_cannot_run_soon_are_told_to_come_back() {
+        let r = Sealed::room().await;
+        let s = r.alice.seal_record("k", 5, b"text").unwrap();
+        let held = Turn::wait(BOB, ROOM).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let open = async |who: &str| {
+            let refused = r.open("k", 9, &s, &SearchBudget::for_request(who)).await;
+            (refused.unwrap_err().to_string(), started.elapsed())
+        };
+        let all = async {
+            let mine = async { tokio::join!(open(BOB), open(BOB), open(BOB)) };
+            let (mine, others) = tokio::join!(
+                mine,
+                futures_util::future::join_all((0..20).map(async |n| {
+                    // After the caller's own have taken their places.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    open(&format!("did:key:zOther{n}")).await
+                }))
+            );
+            let mut all = vec![mine.0, mine.1, mine.2];
+            all.extend(others);
+            all
+        };
+        let all = tokio::time::timeout(Duration::from_secs(10), all)
+            .await
+            .expect("nobody waits for long");
+        assert!(all.iter().all(|(why, _)| why.contains("try again")));
+        let waited = |of: &[(String, Duration)]| {
+            of.iter()
+                .filter(|(_, t)| *t > Duration::from_secs(1))
+                .count()
+        };
+        assert_eq!(waited(&all[..3]), 2, "one runs, two wait");
+        assert_eq!(waited(&all), 15, "sixteen places in all");
+        drop(held);
+        assert_eq!(
+            r.open("k", 9, &s, &SearchBudget::for_request(BOB))
+                .await
+                .unwrap()
+                .1,
+            5
+        );
     }
 
     /// One caller has one search at a time, and one room has; an open that needs none waits

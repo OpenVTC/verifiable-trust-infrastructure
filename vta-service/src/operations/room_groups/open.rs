@@ -296,6 +296,9 @@ pub async fn open_record(
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum OpenError {
+    /// The record's version has to be searched for, and too many searches are running or
+    /// waiting. Nothing is wrong with the record: the same request works later.
+    Busy,
     /// The record is sealed under a later epoch than this VTA's group: a commit has not
     /// been delivered. `held` is the room epoch the group is at.
     NotDelivered { epoch: u32, held: u64 },
@@ -338,6 +341,7 @@ impl std::fmt::Display for OpenError {
                     earliest: *earliest,
                 }
             ),
+            Self::Busy => f.write_str("too many searches for a record's version; try again"),
             Self::App(e) => write!(f, "{e}"),
         }
     }
@@ -347,6 +351,7 @@ impl From<OpenError> for AppError {
     fn from(e: OpenError) -> Self {
         match e {
             OpenError::App(e) => e,
+            OpenError::Busy => AppError::ResourceExhausted(e.to_string()),
             other => AppError::Validation(other.to_string()),
         }
     }
@@ -393,7 +398,8 @@ pub enum Search {
     /// version given: a body cannot have been sealed for a version the room had not reached.
     ///
     /// A signed body names its version, so it takes one attempt more. For any other body
-    /// the versions are tried in turn, within the request's `SearchBudget`.
+    /// the versions are tried in turn, within the request's `SearchBudget`, or refused as
+    /// [`OpenError::Busy`] when others are searching.
     Earlier,
 }
 

@@ -62,8 +62,13 @@ pub(super) enum ProfileError {
     NotAMember(String),
     NoAuthority(String),
     HostUnreachable(String),
-    HostRefused { code: String, message: String },
+    HostRefused {
+        code: String,
+        message: String,
+    },
     Contended(String),
+    /// The profile's version has to be searched for, and too many searches run already.
+    Busy,
     App(AppError),
 }
 
@@ -80,6 +85,7 @@ impl std::fmt::Display for ProfileError {
                 write!(f, "{m}")
             }
             Self::Contended(m) => write!(f, "{m}"),
+            Self::Busy => write!(f, "{}", room_groups::OpenError::Busy),
             Self::HostRefused { code, message } => write!(f, "{code}: {message}"),
             Self::App(e) => write!(f, "{e}"),
         }
@@ -524,6 +530,8 @@ pub(super) async fn resolve(
         .await
         {
             Ok(opened) => opened,
+            // Not known yet, which is not the same as no profile.
+            Err(room_groups::OpenError::Busy) => return Err(ProfileError::Busy),
             // The AEAD binds room, key, version and epoch: a record that does not open here
             // was not sealed for this location — a version race lost, or a copy.
             Err(_) => {
@@ -622,6 +630,7 @@ fn refuse(doc: &TrustTask<Value>, codes: &Codes, e: ProfileError) -> TrustTaskOu
             Some(c) => reject_with_code(doc, declared(c), m, None),
             None => app_error_to_reject(doc, AppError::Conflict(m)),
         },
+        ProfileError::Busy => super::room_group::open_busy(doc),
         ProfileError::App(e) => app_error_to_reject(doc, e),
     }
 }
