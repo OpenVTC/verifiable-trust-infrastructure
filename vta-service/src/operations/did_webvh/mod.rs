@@ -113,6 +113,9 @@ pub struct DeleteCascadeDeps<'a> {
     /// copies, so removing our record would destroy the only means of revoking
     /// them. See [`vta_keyspaces::DidDeleteEffect`].
     pub issued_credentials_ks: &'a KeyspaceHandle,
+    /// The secrets of internal keys, which go with their records. Those of
+    /// imported keys are in [`WebvhDeps::imported_ks`].
+    pub internal_ks: &'a KeyspaceHandle,
 }
 
 pub struct WebvhDeps<'a> {
@@ -181,6 +184,7 @@ impl<'a> WebvhDeps<'a> {
                 acl_ks: &s.acl_ks,
                 sessions_ks: &s.sessions_ks,
                 issued_credentials_ks: &s.issued_credentials_ks,
+                internal_ks: &s.internal_ks,
             }),
             audit: &s.audit_sink,
             seed_store: &*s.seed_store,
@@ -211,6 +215,7 @@ impl<'a> WebvhDeps<'a> {
                 acl_ks: &s.acl_ks,
                 sessions_ks: &s.sessions_ks,
                 issued_credentials_ks: &s.issued_credentials_ks,
+                internal_ks: &s.internal_ks,
             }),
             audit: &s.audit_sink,
             seed_store: &*s.seed_store,
@@ -2450,12 +2455,34 @@ pub async fn delete_did_webvh(
     .await
 }
 
-/// Delete a key's record with its DID. Best effort: one that stays is still
-/// held to the DID's entry.
-async fn delete_key_of_deleted_did(keys_ks: &KeyspaceHandle, key_id: &str) {
+/// Delete a key's record with its DID, then the stored secret it named, audited.
+/// Best effort: one that stays is still held to the DID's entry.
+async fn delete_key_of_deleted_did(
+    deps: &WebvhDeps<'_>,
+    internal_ks: &KeyspaceHandle,
+    actor: &str,
+    key_id: &str,
+    channel: &str,
+) {
+    use crate::operations::keys::{KeySecrets, audit_secret_fate};
+    let keys_ks = deps.keys_ks;
+    let record = keys_ks
+        .get::<vta_sdk::keys::KeyRecord>(keys::store_key(key_id))
+        .await
+        .ok()
+        .flatten();
     if let Err(e) = crate::operations::key_custody::delete_key_record(keys_ks, key_id).await {
         tracing::warn!(key_id, error = %e, "the record of a deleted DID's key was not deleted");
+        return;
     }
+    let Some(record) = record else { return };
+    let secrets = KeySecrets {
+        imported_ks: deps.imported_ks,
+        internal_ks,
+        seeds: Some(deps.seed_store),
+    };
+    let fate = secrets.destroy(keys_ks, &record).await;
+    audit_secret_fate(deps.audit, actor, &record, &fate, channel).await;
 }
 
 /// [`delete_did_webvh`] with explicit [`DeleteDidOptions`].
@@ -2647,7 +2674,7 @@ pub async fn delete_did_webvh_with(
             );
             continue;
         }
-        delete_key_of_deleted_did(deps.keys_ks, &key_id).await;
+        delete_key_of_deleted_did(deps, cascade.internal_ks, &auth.did, &key_id, channel).await;
     }
 
     // ---- Cascade the authorization that named it --------------------------
@@ -3034,6 +3061,9 @@ const DID_DELETE_REACHES: &[(&str, vta_keyspaces::DidDeleteEffect)] = {
         // The DID's key records and its own log.
         (crate::keyspaces::KEYS, Cascade),
         (crate::keyspaces::WEBVH, Cascade),
+        // The stored secrets of its internal and imported keys.
+        (crate::keyspaces::INTERNAL_KEYS, Cascade),
+        (crate::keyspaces::IMPORTED_SECRETS, Cascade),
         // The authorization that named it, and the sessions already issued on it.
         (crate::keyspaces::ACL, Cascade),
         (crate::keyspaces::SESSIONS, Cascade),

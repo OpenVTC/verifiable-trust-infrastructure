@@ -2347,6 +2347,70 @@ pub async fn seed_holder_key(
     did
 }
 
+/// Keep an internal key as `internal` and an imported one as `imported` in
+/// `context`, each with its stored secret.
+pub async fn seed_stored_keys(
+    state: &crate::server::AppState,
+    context: &str,
+    internal: &str,
+    imported: &str,
+) {
+    use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
+    let inside = vta_keys::internal::generate(&state.internal_ks, internal, KeyType::Ed25519)
+        .await
+        .expect("an internal key");
+    let secret: [u8; 32] = *uuid::Uuid::new_v4()
+        .as_bytes()
+        .repeat(2)
+        .first_chunk()
+        .unwrap();
+    let seed = state.seed_store.get().await.unwrap();
+    vta_keys::imported::store_secret(
+        &state.imported_ks,
+        &state.keys_ks,
+        &seed.expect("an active seed"),
+        imported,
+        &KeyType::Ed25519.to_string(),
+        &secret,
+    )
+    .await
+    .expect("an imported secret");
+    let brought = ed25519_dalek::SigningKey::from_bytes(&secret).verifying_key();
+    for (key_id, origin, public) in [
+        (internal, KeyOrigin::Internal, inside),
+        (imported, KeyOrigin::Imported, brought.to_bytes().to_vec()),
+    ] {
+        let record = KeyRecord {
+            key_id: key_id.into(),
+            derivation_path: String::new(),
+            key_type: KeyType::Ed25519,
+            status: KeyStatus::Active,
+            public_key: crate::keys::encode_public_multibase(&KeyType::Ed25519, &public),
+            label: None,
+            context_id: Some(context.into()),
+            seed_id: None,
+            exportable: None,
+            origin,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let row = crate::keys::store_key(key_id);
+        state.keys_ks.insert(row, &record).await.unwrap();
+    }
+}
+
+/// The names of every stored secret of an internal or imported key, in order.
+pub async fn stored_secrets(state: &crate::server::AppState) -> Vec<String> {
+    let mut names = Vec::new();
+    for ks in [&state.internal_ks, &state.imported_ks] {
+        for (name, _) in ks.prefix_iter_raw("").await.unwrap() {
+            names.push(String::from_utf8(name).unwrap());
+        }
+    }
+    names.sort();
+    names
+}
+
 /// Make `member` (a holder key this VTA manages — [`seed_holder_key`]) a member
 /// of the room `room_did`: an authority credential conferring `actions` and a
 /// membership credential, both issued and signed by the room with

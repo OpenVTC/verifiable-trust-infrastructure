@@ -2314,3 +2314,40 @@ async fn a_stored_log_that_does_not_verify_is_not_served() {
     store::store_did_log(ks, &did, &log).await.unwrap();
     assert_eq!(get().await, StatusCode::OK);
 }
+
+/// A deleted DID's imported and internal keys take their stored secrets along;
+/// a key named for it in another context keeps its own.
+#[tokio::test]
+async fn a_deleted_did_takes_the_stored_secrets_of_its_keys() {
+    use vta_service::test_support::{seed_stored_keys, stored_secrets};
+    let (did, log) = a_log_from_elsewhere().await;
+    let w = world(AdminScope::Context, admin()).await;
+    let (status, body) = import_log(&w, &log).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let state = &w.ctx.state;
+    let named = |name: &str| format!("{did}#{name}");
+    seed_stored_keys(
+        state,
+        CTX,
+        &named("pre-rotation-30"),
+        &named("pre-rotation-31"),
+    )
+    .await;
+    let theirs = (named("pre-rotation-28"), named("pre-rotation-29"));
+    seed_stored_keys(state, NEIGHBOURS, &theirs.0, &theirs.1).await;
+    assert_eq!(stored_secrets(state).await.len(), 4);
+    // An operator: the caller administers one of the two contexts.
+    let resolver = state.did_resolver.as_ref().unwrap();
+    let deps = vta_service::operations::did_webvh::WebvhDeps::from_app_state(state, resolver);
+    let operator = super_admin_claims();
+    vta_service::operations::did_webvh::delete_did_webvh(&deps, &operator, &did, None, "test")
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_secrets(state).await,
+        [
+            format!("internal:{}", theirs.0),
+            format!("secret:{}", theirs.1)
+        ]
+    );
+}
