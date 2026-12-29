@@ -221,7 +221,7 @@ export const PINNED_TEMPLATE_DIGESTS: Readonly<Record<string, string>> = Object.
   [pinKey(KIND_VETTING_REVIEW, VETTING_REVIEW_URI)]:
     "zQmcUNShH782uKh8YFnXsQ322vCS2Hs6U9tJv8SLABeKmBV",
   [pinKey(KIND_VETTER_REVIEW, VETTER_REVIEW_URI)]:
-    "zQmSKWnQDHfeJqoPZjve8smz1WDKg7qhUkhppm1CXR1zH3x",
+    "zQmUkpqTHxwn2uZT9kkTSeBKfqt3z1JmGzCs8dornfjabMw",
   // A member's report of a community event (VTI-EVT-081).
   [pinKey(KIND_EVENT_REPORT_REVIEW, EVENT_REPORT_REVIEW_URI)]:
     "zQmVyH2yStmxBktDuF8xcNy6hLhZXBuHAYF39fivkCqryRh",

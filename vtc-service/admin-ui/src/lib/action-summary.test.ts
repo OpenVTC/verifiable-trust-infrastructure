@@ -420,7 +420,7 @@ describe("role-based administration templates", () => {
       typeUri: "urn:openvtc:vtc:vetting:vetter-review",
       title: "Name {member} a vetter again or leave the grant revoked",
       effect:
-        "{member}, a member since {joinedAt}, was named a vetter automatically. No record is left of how they were admitted, so that grant has been revoked. Approving names them a vetter again, by your own decision; declining leaves them a member who is not a vetter.",
+        "{member}, a member since {joinedAt}, was named a vetter automatically. Neither a join request nor an administrator's direct admission was found for them, so that grant has been revoked. Look through the join requests first, also for a DID they may have had before: somebody who joined by request is not a founder. Approving names them a vetter again, by your own decision; declining leaves them a member who is not a vetter.",
       fields: {
         member: f("/member", "did"),
         joinedAt: f("/joinedAt", "datetime"),

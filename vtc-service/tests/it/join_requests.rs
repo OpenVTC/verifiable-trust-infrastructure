@@ -3762,8 +3762,15 @@ async fn an_origin_that_is_not_on_record_is_unknown() {
         let sweep = run_sweep(&fix.state).await.unwrap();
         assert_eq!((sweep.granted, sweep.revoked, sweep.errors), (0, 1, 0));
 
-        // The one who was a vetter is put to the administrators, once.
-        assert_eq!(run_sweep(&fix.state).await.unwrap().revoked, 0);
+        // The one who was a vetter is put to the administrators, once: also when
+        // the question could not be stored at first.
+        let asked = fix.state.admin_actions_ks.prefix_keys(b"action:".to_vec());
+        for key in asked.await.unwrap() {
+            fix.state.admin_actions_ks.remove(key).await.unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(run_sweep(&fix.state).await.unwrap().revoked, 0);
+        }
         let review = async || {
             let items = fix
                 .state

@@ -867,3 +867,65 @@ async fn a_vetter_review_grants_by_hand_or_leaves_the_grant_revoked() {
         assert_eq!(item(state, &rec.id).await.status, expected);
     }
 }
+
+/// Granting is for who manages vetting as a whole, so only they are asked: a
+/// manager of one criterion could not answer.
+#[tokio::test]
+async fn a_manager_of_one_criterion_is_not_asked_about_a_vetter() {
+    use super::summary::KIND_VETTER_REVIEW;
+    use crate::acl::{CapRef, Capability, CapabilityScope, ResourceQualifier};
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let a = admin(state).await;
+    let lead = Party::new();
+    let mut one = AdminAuthority::for_role(AdminRole::VettingLead);
+    let criterion = ResourceQualifier::Criterion("vetted".into());
+    one.capabilities = CapabilityScope::Listed {
+        grants: vec![CapRef::new(Capability::VettingManage, Some(criterion)).into()],
+    };
+    seed(state, &lead.did, one).await;
+    let m = Party::new();
+    seed(state, &m.did, AdminAuthority::none()).await;
+    let member = get_member(&state.members_ks, &m.did)
+        .await
+        .unwrap()
+        .unwrap();
+    super::queues::raise_vetter_review(state, &member, Uuid::new_v4())
+        .await
+        .unwrap();
+    let rec = items_of_kind(state, KIND_VETTER_REVIEW).await.remove(0);
+    let deciders: Vec<&str> = rec.approvers.iter().map(|s| s.did.as_str()).collect();
+    assert_eq!(deciders, vec![a.did.as_str()]);
+}
+
+/// A decided question is not asked again.
+#[tokio::test]
+async fn a_vetter_review_is_asked_until_it_is_decided() {
+    use super::summary::KIND_VETTER_REVIEW;
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let a = admin(state).await;
+    let m = Party::new();
+    seed(state, &m.did, AdminAuthority::none()).await;
+    let member = get_member(&state.members_ks, &m.did)
+        .await
+        .unwrap()
+        .unwrap();
+    let grant = Uuid::new_v4();
+    for _ in 0..2 {
+        super::queues::raise_vetter_review(state, &member, grant)
+            .await
+            .unwrap();
+        assert_eq!(items_of_kind(state, KIND_VETTER_REVIEW).await.len(), 1);
+    }
+    let rec = items_of_kind(state, KIND_VETTER_REVIEW).await.remove(0);
+    decide_as(state, &a.did, &rec.id, false, None)
+        .await
+        .unwrap();
+    super::queues::raise_vetter_review(state, &member, grant)
+        .await
+        .unwrap();
+    let items = items_of_kind(state, KIND_VETTER_REVIEW).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].status, Status::Declined);
+}

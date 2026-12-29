@@ -55,6 +55,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use uuid::Uuid;
 use vta_sdk::protocols::vetting::{
     AutoGrantConfig, AutoGrantStatus, AutoGrantSweep, CheckShape, DEFAULT_AUTO_GRANT_SWEEP_MINUTES,
     DEFAULT_VETTER_GRANT_VALIDITY_SECONDS, GrantOrigin,
@@ -485,6 +486,16 @@ impl Grants {
             .filter(|g| vetters::recorded_during_membership(g, member))
     }
 
+    /// The automatic grant of `member` to ask an administrator about: their
+    /// last one, if it is live or the sweep revoked it.
+    fn to_ask_about(&self, member: &Member) -> Option<Uuid> {
+        self.during(member)
+            .max_by_key(|g| g.created_at)
+            .filter(|g| g.auto_granted)
+            .filter(|g| g.revoked_at.is_none() || self.revoked_by_sweep.contains(&g.id.to_string()))
+            .map(|g| g.id)
+    }
+
     /// Whether an administrator took back a grant of `member`, and none has
     /// granted them again since.
     fn taken_back(&self, member: &Member) -> bool {
@@ -503,21 +514,17 @@ impl Grants {
     }
 }
 
-/// Before the sweep revokes the automatic grant of a member nothing on record
-/// says how was admitted, put the question to an administrator.
+/// Put the automatic grant of a member nothing on record says how was admitted
+/// to an administrator.
 async fn ask_an_administrator(
     state: &AppState,
+    grants: &Grants,
     did: &str,
-    now: SystemTime,
 ) -> Result<(), AppError> {
-    let Some(grant) = vetters::live_grant(state, did, now)
-        .await?
-        .filter(|g| g.auto_granted)
-    else {
-        return Ok(());
-    };
-    if let Some(member) = get_member(&state.members_ks, did).await? {
-        crate::admin_actions::queues::raise_vetter_review(state, &member, grant.id).await?;
+    if let Some(member) = get_member(&state.members_ks, did).await?
+        && let Some(grant) = grants.to_ask_about(&member)
+    {
+        crate::admin_actions::queues::raise_vetter_review(state, &member, grant).await?;
     }
     Ok(())
 }
@@ -597,7 +604,7 @@ pub async fn run_sweep(state: &AppState) -> Result<AutoGrantSweep, AppError> {
             }
             Ok(Decision::Deny) => {
                 if facts.admitted_via == AdmittedVia::Unknown
-                    && let Err(e) = ask_an_administrator(state, &facts.did, now).await
+                    && let Err(e) = ask_an_administrator(state, &grants, &facts.did).await
                 {
                     warn!(member = %facts.did, error = %e, "the vetter review could not be raised");
                 }
@@ -607,9 +614,10 @@ pub async fn run_sweep(state: &AppState) -> Result<AutoGrantSweep, AppError> {
                         if n > 0 && facts.admitted_via == AdmittedVia::Unknown {
                             warn!(
                                 member = %facts.did,
-                                "an automatic vetter grant was revoked because no record is left \
-                                 of how this member was admitted; if they should be a vetter, an \
-                                 administrator has to grant it"
+                                "an automatic vetter grant was revoked: neither a join request nor a \
+                                 direct admission was found for this member; look through the \
+                                 join requests, also for an earlier DID of theirs, and if they \
+                                 should be a vetter, grant it"
                             );
                         }
                     }
