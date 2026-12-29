@@ -427,11 +427,11 @@ pub(super) async fn decide(
                     latest.closed_message = reason.filter(|r| !r.trim().is_empty());
                 }
                 latest.result = Some(result);
-                if latest.act == Act::VettingReview
+                if matches!(latest.act, Act::VettingReview | Act::VetterReview)
                     && let Some(key) = latest.queue_key.as_deref()
                 {
                     // Decided here: never raised again for this withdrawal and
-                    // this member.
+                    // this member, or for this vetter grant.
                     state
                         .admin_actions_ks
                         .insert_raw(done_key(key), latest.id.as_bytes().to_vec())
@@ -870,20 +870,26 @@ async fn try_raise_vetting_reviews(
 
 // ─── vetter review ───────────────────────────────────────────────────────
 
-/// The sweep is about to revoke `member`'s automatic vetter grant `grant`
-/// because no record is left of how they were admitted: ask an administrator.
-/// Called before the revocation, so a crash between the two loses nothing.
+/// The sweep revokes `member`'s automatic vetter grant `grant` because nothing
+/// on record says how they were admitted: ask an administrator. Asked at every
+/// sweep until one has decided, so a question that could not be stored is not
+/// lost; one that is open is not asked twice.
 pub(crate) async fn raise_vetter_review(
     state: &AppState,
     member: &crate::members::Member,
     grant: Uuid,
 ) -> Result<(), AppError> {
     let act = Act::VetterReview;
+    let key = format!("vetter:{grant}");
+    let done = state.admin_actions_ks.get_raw(done_key(&key)).await?;
+    if done.is_some() {
+        return Ok(());
+    }
     raise(
         state,
         QueueSpec {
             act,
-            key: format!("vetter:{grant}"),
+            key,
             requester: community_did(state).await,
             subject: member.did.clone(),
             stake: act.default_stake(),

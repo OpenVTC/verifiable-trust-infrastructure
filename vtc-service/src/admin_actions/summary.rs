@@ -394,8 +394,11 @@ const MEMBER_MAKE_MEMBERSHIP_EFFECT: &str = "{subject} keeps exactly the role an
                                              member record and membership credentials are \
                                              issued, without a join request.";
 const VETTER_REVIEW_EFFECT: &str = "{member}, a member since {joinedAt}, was named a vetter \
-                                    automatically. No record is left of how they were admitted, so \
-                                    that grant has been revoked. Approving names them a vetter \
+                                    automatically. Neither a join request nor an \
+                                    administrator's direct admission was found for them, so that \
+                                    grant has been revoked. Look through the join requests first, \
+                                    also for a DID they may have had before: somebody who joined \
+                                    by request is not a founder. Approving names them a vetter \
                                     again, by your own decision; declining leaves them a member \
                                     who is not a vetter.";
 const VETTING_REVIEW_EFFECT: &str = "{issuer} withdrew the vetting statement {statementId}, which \
@@ -1338,7 +1341,7 @@ pub const PINNED: &[(&str, &str, &str)] = &[
     (
         KIND_VETTER_REVIEW,
         VETTER_REVIEW_URI,
-        "zQmSKWnQDHfeJqoPZjve8smz1WDKg7qhUkhppm1CXR1zH3x",
+        "zQmUkpqTHxwn2uZT9kkTSeBKfqt3z1JmGzCs8dornfjabMw",
     ),
     (
         KIND_MEMBER_ADMIT,

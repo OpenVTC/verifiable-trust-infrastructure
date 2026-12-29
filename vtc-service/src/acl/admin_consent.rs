@@ -578,7 +578,7 @@ pub fn may_decide(entry: &VtcAclEntry, act: Act, stake: &[CapRef], now: u64) -> 
     match act {
         // A criterion-qualified vetting manager manages vetting too; the
         // removal this item can start applies its own rules.
-        Act::VettingReview | Act::VetterReview => entry.can_any(Capability::VettingManage),
+        Act::VettingReview => entry.can_any(Capability::VettingManage),
         _ => stake.iter().all(|c| entry.holds(c)),
     }
 }
