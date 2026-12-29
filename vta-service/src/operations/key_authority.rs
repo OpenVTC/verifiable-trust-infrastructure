@@ -132,7 +132,7 @@ pub(crate) async fn is_own(auth: &AuthClaims, did: &str) -> Result<bool, AppErro
 
 fn names(own: &[String], did: &str) -> bool {
     own.iter()
-        .any(|o| super::standing_documents::same_identity(o, did))
+        .any(|o| super::standing_documents::same_subject(o, did))
 }
 
 async fn own_here(here: &standing::Here) -> Result<Vec<String>, AppError> {
@@ -410,7 +410,7 @@ pub(crate) async fn may_confer(
     context: &str,
     needs: Needs,
 ) -> Result<bool, AppError> {
-    let of_requester = |did: &str| super::standing_documents::same_identity(did, &requester.did);
+    let of_requester = |did: &str| super::standing_documents::same_subject(did, &requester.did);
     if of_requester(&entry.did)
         || of_requester(&entry.created_by)
         || super::acl::caller_could_write(&state.acl_ks, requester, entry).await?

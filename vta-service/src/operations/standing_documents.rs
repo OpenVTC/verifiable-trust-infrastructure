@@ -292,10 +292,20 @@ fn names_one_of(reference: &str, own: &[String]) -> bool {
     })
 }
 
-/// Whether two references name one identity: a `did:webvh` and its `did:scid`
-/// form do.
+/// Whether two references name one DID: without their fragments, and a
+/// `did:scid` without its `src`. A `did:webvh` and its `did:scid` form are two
+/// DIDs here, as for whoever signs in with them (VTI-KEY-164), so this answers
+/// whether a subject is the caller itself. A check that keeps something from a
+/// DID under any of its names asks [`same_subject`].
 pub(super) fn same_identity(a: &str, b: &str) -> bool {
     vta_sdk::notifications::identity(a) == vta_sdk::notifications::identity(b)
+}
+
+/// Whether two references name one identity under any of its names: also where
+/// one is a `did:webvh` and the other its `did:scid` form, or the same log at
+/// another address.
+pub(crate) fn same_subject(a: &str, b: &str) -> bool {
+    canonical(a) == canonical(b)
 }
 
 /// A DID URL's DID, without surrounding space.
@@ -471,6 +481,18 @@ mod tests {
             );
             assert_eq!(of_the_signer, refused, "{recipient}");
         }
+    }
+
+    /// A DID and its `did:scid` form are two callers and one subject.
+    #[test]
+    fn a_dids_forms_are_one_subject_and_two_dids() {
+        let log = "did:webvh:QmScid:host.example:rooms";
+        let scid = "did:scid:vh:1:QmScid";
+        assert!(same_subject(log, scid) && !same_identity(log, scid));
+        let located = "did:scid:vh:1:QmScid?src=host.example/rooms#key-1";
+        assert!(same_subject(log, located) && same_identity(scid, located));
+        assert!(!same_subject(log, "did:webvh:QmOther:host.example:rooms"));
+        assert!(!same_subject("did:key:z6Mk1", "did:key:z6Mk2"));
     }
 
     /// The caller must cover the signer's entry on every axis, not its role
