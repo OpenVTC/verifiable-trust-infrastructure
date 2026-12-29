@@ -2142,6 +2142,16 @@ impl SoftAuthenticator {
         }
     }
 
+    /// The fragment an enrolment of this credential gives its verification
+    /// method. Computed here, not taken from the code under test.
+    pub fn enrolled_fragment(&self) -> String {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(&self.credential_id);
+        let hash = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash);
+        format!("passkey-{hash}")
+    }
+
     /// Complete a registration for `challenge` (base64url, as the challenge
     /// response carries it).
     pub fn register(&self, rp_id: &str, origin: &str, challenge: &str) -> SoftRegistration {

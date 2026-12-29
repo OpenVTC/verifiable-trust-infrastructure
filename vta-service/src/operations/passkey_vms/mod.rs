@@ -68,6 +68,7 @@ use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::operations::did_webvh::{UpdateDidWebvhError, UpdateDidWebvhOptions, update_did_webvh};
 use crate::operations::key_authority::Change;
+use crate::operations::passkey_login::fragment_for_credential;
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 
@@ -188,12 +189,6 @@ fn user_handle_for_did(did: &str) -> Vec<u8> {
     let mut hasher = Sha256::new();
     hasher.update(did.as_bytes());
     hasher.finalize().to_vec()
-}
-
-/// VM fragment derivation: `passkey-<base64url(sha256(credential_id))>`.
-fn fragment_for_credential(credential_id: &[u8]) -> String {
-    let hash = Sha256::digest(credential_id);
-    format!("passkey-{}", b64u(&hash))
 }
 
 // ---------------------------------------------------------------------------

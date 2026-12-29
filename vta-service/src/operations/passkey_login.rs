@@ -11,10 +11,15 @@
 
 #![allow(dead_code)] // wired up incrementally; remove once handlers consume the operation.
 
+use affinidi_did_common::Document;
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
+use vta_sdk::key_assurance::persona::persona_key_use;
 use vta_sdk::trust_task_proof::{ProofPurpose, purpose::authorised_method};
 use vti_webauthn::{
     ResolvedVm, ResolverError, VerifierConfig, VerifyError, VmResolver, multikey,
@@ -51,6 +56,52 @@ impl VtaVmResolver {
     pub fn new(did_resolver: DIDCacheClient) -> Self {
         Self { did_resolver }
     }
+
+    /// Refuse a method that is not an enrolled passkey.
+    ///
+    /// A signature shows only that a P-256 key made it, and a DID may list one
+    /// held in software. What tells a passkey apart is its name, which every
+    /// enrolment derives from the credential, or the `authenticator` role the
+    /// document binds it to.
+    pub async fn require_enrolled(
+        &self,
+        vm_url: &str,
+        credential_id: &[u8],
+    ) -> Result<(), ResolverError> {
+        let (did, fragment) = vm_url.split_once('#').ok_or(ResolverError::NotFound)?;
+        if fragment == fragment_for_credential(credential_id) {
+            return Ok(());
+        }
+        let resolved = self
+            .did_resolver
+            .resolve(did)
+            .await
+            .map_err(|e| ResolverError::UnresolvableDid(format!("{e}")))?;
+        if is_authenticator(&resolved.doc, vm_url) {
+            return Ok(());
+        }
+        Err(ResolverError::MalformedVm(
+            "not an enrolled passkey: its name is not the credential's and it is not bound to \
+             the authenticator role"
+                .into(),
+        ))
+    }
+}
+
+/// The fragment an enrolment gives the verification method of `credential_id`:
+/// `passkey-<base64url(sha256(credential_id))>`.
+pub(crate) fn fragment_for_credential(credential_id: &[u8]) -> String {
+    let hash = Sha256::digest(credential_id);
+    format!("passkey-{}", URL_SAFE_NO_PAD.encode(hash))
+}
+
+/// Whether `document` binds `vm_url` to the `authenticator` role and no key to
+/// any other, as a persona's document does for its passkeys (VTI-KEY-191).
+fn is_authenticator(document: &Document, vm_url: &str) -> bool {
+    serde_json::to_value(document)
+        .ok()
+        .and_then(|document| persona_key_use(&document, vm_url).ok())
+        .is_some_and(|key_use| key_use.accepts_webauthn())
 }
 
 #[async_trait]
