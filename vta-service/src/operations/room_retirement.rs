@@ -192,7 +192,7 @@ pub(crate) async fn did_marked_retiring(
 /// Prefix of a retiring mark in `keys` (see the module docs), one of
 /// `room_retiring:did:<room DID>`, `room_retiring:key:<key id>`,
 /// `room_retiring:ns:<owner handle>` and `room_retiring:scid:<SCID>`, each →
-/// `{"roomId", "contextId"}`.
+/// `{"roomId", "contexts"}`.
 pub const MARK_PREFIX: &str = "room_retiring:";
 
 fn did_mark(did: &str) -> String {
@@ -215,21 +215,30 @@ fn scid_mark(scid: &str) -> String {
 #[serde(rename_all = "camelCase")]
 struct Mark {
     room_id: String,
-    /// The room's context. `None` in a mark an earlier version wrote, and for a room in none.
+    /// The room's contexts: its signing key's and its DID's, which may differ. `None` in a
+    /// mark an earlier version wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    context_id: Option<String>,
+    contexts: Option<Vec<String>>,
 }
 
 /// Whether `record` is another context's than the room `mark` is of. Named for the room, it is
-/// neither used by the room nor the room's to end. `false` where the mark names no context.
+/// neither used by the room nor the room's to end. A record in no context is the room's, and
+/// so is every one under a mark that does not say the room's contexts.
 fn of_another_context(mark: &Mark, record: &crate::keys::KeyRecord) -> bool {
-    mark.context_id.is_some() && record.context_id != mark.context_id
+    match (&mark.contexts, &record.context_id) {
+        (Some(rooms), Some(context)) => !rooms.contains(context),
+        _ => false,
+    }
 }
 
-/// The mark at `mark_key`, if there is one and it reads.
-async fn mark_at(keys_ks: &KeyspaceHandle, mark_key: String) -> Option<Mark> {
-    let raw = keys_ks.get_raw(mark_key).await.ok()??;
-    serde_json::from_slice(&raw).ok()
+/// The mark at `mark_key`, if there is one. One that cannot be read is an error.
+async fn mark_at(keys_ks: &KeyspaceHandle, mark_key: String) -> Result<Option<Mark>, AppError> {
+    let Some(raw) = keys_ks.get_raw(mark_key.clone()).await? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&raw)
+        .map(Some)
+        .map_err(|e| AppError::Internal(format!("the retiring mark `{mark_key}`: {e}")))
 }
 
 tokio::task_local! {
@@ -285,8 +294,23 @@ async fn refusal_of(keys_ks: &KeyspaceHandle, mark_key: String, what: &str) -> O
     }
 }
 
+/// [`refusal_of`] for the key `record` is of: none where the key is another context's.
+async fn key_refusal_of(
+    keys_ks: &KeyspaceHandle,
+    mark_key: String,
+    record: Option<&crate::keys::KeyRecord>,
+    what: &str,
+) -> Option<String> {
+    let refusal = refusal_of(keys_ks, mark_key.clone(), what).await?;
+    match (record, mark_at(keys_ks, mark_key).await) {
+        (Some(record), Ok(Some(mark))) if of_another_context(&mark, record) => None,
+        _ => Some(refusal),
+    }
+}
+
 /// Why key `key_id` is refused every use because the room it belongs to is being retired, if
 /// it is: a record under a marked DID, a marked record, or one in a marked owner namespace.
+/// One of another context than the room's is not the room's, unless it is itself marked.
 /// Read by `key_custody::key_out_of_force`, which every door that loads a key passes.
 ///
 /// The owner namespace is read both from the storage id (`<handle>/<name>`) and from the
@@ -300,37 +324,31 @@ pub(crate) async fn key_refusal(keys_ks: &KeyspaceHandle, key_id: &str) -> Optio
     if let Some(r) = refusal_of(keys_ks, key_mark(key_id), &what).await {
         return Some(r);
     }
+    let row = keys_ks.get_raw(crate::keys::store_key(key_id)).await;
+    let record = match &row {
+        Ok(Some(raw)) => serde_json::from_slice::<crate::keys::KeyRecord>(raw).ok(),
+        _ => None,
+    };
     if vta_keys::owner::is_did_url(key_id) {
         let did = key_id.split('#').next().unwrap_or_default();
-        let refusal = refusal_of(keys_ks, did_mark(did), &what).await?;
-        // The signing key's own mark is read above, whatever context it is in.
-        let row = crate::keys::store_key(key_id);
-        if let Some(mark) = mark_at(keys_ks, did_mark(did)).await
-            && let Ok(Some(record)) = keys_ks.get::<crate::keys::KeyRecord>(row).await
-            && of_another_context(&mark, &record)
-        {
-            return None;
-        }
-        return Some(refusal);
+        return key_refusal_of(keys_ks, did_mark(did), record.as_ref(), &what).await;
     }
     if let Some((handle, _)) = key_id.split_once('/')
-        && let Some(r) = refusal_of(keys_ks, ns_mark(handle), &what).await
+        && let Some(r) = key_refusal_of(keys_ks, ns_mark(handle), record.as_ref(), &what).await
     {
         return Some(r);
     }
-    let record = match keys_ks.get_raw(crate::keys::store_key(key_id)).await {
-        Ok(None) => return None,
-        Ok(Some(raw)) => serde_json::from_slice::<crate::keys::KeyRecord>(&raw).ok(),
-        Err(_) => None,
-    };
+    if matches!(row, Ok(None)) {
+        return None;
+    }
     let Some(record) = record else {
         return Some(format!(
             "the record of {what} cannot be read, so whether it belongs to a room being retired \
              cannot be told; it is used for nothing while that stands"
         ));
     };
-    let handle = record.owner_handle?;
-    refusal_of(keys_ks, ns_mark(&handle), &what).await
+    let handle = record.owner_handle.as_deref()?;
+    key_refusal_of(keys_ks, ns_mark(handle), Some(&record), &what).await
 }
 
 /// Whether any retiring mark is held at all: one bounded read (at most one row under
@@ -369,21 +387,27 @@ pub(crate) async fn log_key_refusal(keys_ks: &KeyspaceHandle, scid: &str) -> Opt
 /// room to another, and one room's retirement never freezes what another's began. A mark
 /// that does not read refuses too. The check and the write run under one process-wide lock,
 /// so two retirements never both pass it.
+///
+/// The contexts a mark of the room already names stay in it: when a retirement is resumed, the
+/// signing key's record and the DID's may be gone, and nothing else tells the room's keys from
+/// another context's.
 async fn mark_retiring(
     stores: &PersonaStores<'_>,
-    room_id: &str,
-    signing_key_record: &str,
+    retirement: &Retirement,
 ) -> Result<(), AppError> {
+    let (room_id, signing_key_record) = (
+        retirement.room_id.as_str(),
+        retirement.signing_key_record.as_str(),
+    );
     static MARKS: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
     let keys_ks = stores.keys_ks;
     let _marks = MARKS.lock().await;
-    let mut mark = Mark {
-        room_id: room_id.to_string(),
-        context_id: keys_ks
-            .get::<crate::keys::KeyRecord>(crate::keys::store_key(signing_key_record))
-            .await?
-            .and_then(|key| key.context_id),
-    };
+    let mut contexts: Vec<String> = mark_at(keys_ks, did_mark(room_id))
+        .await?
+        .filter(|held| held.room_id == room_id)
+        .and_then(|held| held.contexts)
+        .unwrap_or_default();
+    contexts.extend(retirement.key_context.clone());
     let mut marks = vec![did_mark(room_id), key_mark(signing_key_record)];
     if let Some(handle) = vta_keys::owner::handle_of(keys_ks, room_id, None).await?
         && handle != vta_keys::owner::VTA_HANDLE
@@ -393,8 +417,14 @@ async fn mark_retiring(
     #[cfg(feature = "webvh")]
     if let Some(record) = crate::webvh_store::get_did(stores.webvh_ks, room_id).await? {
         marks.push(scid_mark(&record.scid));
-        mark.context_id = Some(record.context_id);
+        contexts.push(record.context_id);
     }
+    contexts.sort();
+    contexts.dedup();
+    let mark = Mark {
+        room_id: room_id.to_string(),
+        contexts: Some(contexts),
+    };
     let mut batch = Batch::new();
     for m in &marks {
         if let Some(raw) = keys_ks.get_raw(m.clone()).await? {
@@ -493,10 +523,10 @@ pub(crate) async fn stop_collection(
 async fn mark_and_stop(
     stores: &PersonaStores<'_>,
     collection: &crate::operations::collection::CollectionControl,
-    room_id: &str,
-    signing_key_record: &str,
+    retirement: &Retirement,
 ) -> Result<(), AppError> {
-    let marked = mark_retiring(stores, room_id, signing_key_record).await;
+    let room_id = retirement.room_id.as_str();
+    let marked = mark_retiring(stores, retirement).await;
     if marked.is_ok()
         || did_marked_retiring(stores.keys_ks, room_id)
             .await
@@ -537,13 +567,7 @@ pub(crate) async fn begin(
         )));
     };
     record.verification_method = Some(method);
-    mark_and_stop(
-        &stores,
-        collection,
-        &record.room_id,
-        &record.signing_key_record,
-    )
-    .await?;
+    mark_and_stop(&stores, collection, record).await?;
     keep(groups, record).await?;
     Ok(RetirementPass {
         room_id: record.room_id.clone(),
@@ -568,13 +592,7 @@ pub(crate) async fn resume(
     let Some(mut record) = get(groups, room_id).await? else {
         return Ok(None);
     };
-    mark_and_stop(
-        &stores,
-        collection,
-        &record.room_id,
-        &record.signing_key_record,
-    )
-    .await?;
+    mark_and_stop(&stores, collection, &record).await?;
     if record.list.is_none() && record.verification_method.is_none() {
         record.verification_method =
             method_of_record(stores, &record.room_id, &record.signing_key_record).await?;
@@ -731,7 +749,8 @@ fn key_type_of(public_key: &str) -> Option<vta_sdk::keys::KeyType> {
 /// under `<room DID>#`, and every record in the room DID's owner namespace. Read from the
 /// whole of `key:`, with no cap and no assumption about names. A record that does not read is
 /// taken by its storage id alone. One of another context than the room's is that context's,
-/// as when a DID is deleted: it is left out.
+/// as when a DID is deleted: it is left out. Refused where the room's mark, which names its
+/// contexts, cannot be read: what is destroyed does not come back.
 pub(crate) async fn room_key_records(
     keys_ks: &KeyspaceHandle,
     room_id: &str,
@@ -741,7 +760,9 @@ pub(crate) async fn room_key_records(
     let namespace = vta_keys::owner::handle_of(keys_ks, room_id, None)
         .await?
         .filter(|h| h != vta_keys::owner::VTA_HANDLE);
-    let mark = mark_at(keys_ks, did_mark(room_id)).await;
+    let mark = mark_at(keys_ks, did_mark(room_id))
+        .await?
+        .ok_or_else(|| AppError::Internal(format!("room `{room_id}` carries no retiring mark")))?;
     let mut out = vec![signing_key_record.to_string()];
     for (raw_key, value) in keys_ks.prefix_iter_raw("key:").await? {
         let Some(id) = std::str::from_utf8(&raw_key)
@@ -761,8 +782,8 @@ pub(crate) async fn room_key_records(
         if !(id.starts_with(&did_prefix) || in_namespace) || out.iter().any(|o| o == id) {
             continue;
         }
-        if let (Some(mark), Some(record)) = (&mark, &record)
-            && of_another_context(mark, record)
+        if let Some(record) = &record
+            && of_another_context(&mark, record)
         {
             tracing::info!(
                 room = %room_id, key_id = %id,

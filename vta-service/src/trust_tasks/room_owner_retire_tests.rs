@@ -1854,3 +1854,134 @@ async fn rooms_owner_retire_0_1_vti_key_125_destroys_the_stored_secrets_of_the_r
         [format!("internal:{theirs}"), "secret:unrelated".to_string()]
     );
 }
+
+/// A retirement stopped once the room is deactivated, its list and its entry kept.
+async fn deactivated(r: &Retiring) -> room_retirement::Retirement {
+    let (mut rec, pass) = begun(r).await;
+    let auth = crate::test_support::super_admin_claims();
+    crate::trust_tasks::room_owner_retire::sign_final_list(&r.state, Some(&auth), &mut rec, &pass)
+        .await
+        .unwrap_or_else(|_| panic!("the final list was not signed"));
+    let resolver = r.state.did_resolver.clone().unwrap();
+    crate::trust_tasks::room_owner_retire::deactivate_and_publish(
+        &r.state, &resolver, &auth.did, &mut rec, &pass,
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the room was not deactivated"));
+    rec
+}
+
+async fn retire_keys_with(
+    r: &Retiring,
+    engine: Option<&crate::keys::engine::KeyEngine>,
+) -> Result<(), vti_common::error::AppError> {
+    room_retirement::retire_keys(
+        crate::operations::persona::PersonaStores::from_state(&r.state),
+        crate::operations::keys::KeySecrets {
+            imported_ks: &r.state.imported_ks,
+            internal_ks: &r.state.internal_ks,
+            engine,
+        },
+        &r.state.audit_sink,
+        "did:key:zTest",
+        &r.room,
+        &r.room_key,
+    )
+    .await
+}
+
+/// The room's context stays known when its DID is deleted before the retirement is resumed:
+/// another context's key and its secret are kept, and stay usable.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_resumed_after_the_did_is_gone_keeps_another_contexts_keys() {
+    let r = retiring(0, true).await;
+    let (inside, brought) = (format!("{}#inside", r.room), format!("{}#brought", r.room));
+    crate::test_support::seed_stored_keys(&r.state, "elsewhere", &inside, &brought).await;
+    drop(deactivated(&r).await);
+    let resolver = r.state.did_resolver.as_ref().unwrap();
+    let deps = crate::operations::did_webvh::WebvhDeps::from_app_state(&r.state, resolver);
+    let operator = crate::test_support::super_admin_claims();
+    crate::operations::did_webvh::delete_did_webvh(&deps, &operator, &r.room, None, "test")
+        .await
+        .unwrap();
+    assert!(key_record(&r, &r.room_key).await.is_none());
+
+    sweep(&r).await;
+    assert!(record(&r).await.unwrap().keys_retired);
+    for theirs in [&inside, &brought] {
+        assert!(key_record(&r, theirs).await.is_some(), "{theirs} was destroyed");
+        let refusal =
+            crate::operations::key_custody::key_out_of_force(&r.state.keys_ks, theirs).await;
+        assert_eq!(refusal, None);
+    }
+    assert_eq!(
+        crate::test_support::stored_secrets(&r.state).await,
+        [format!("internal:{inside}"), format!("secret:{brought}")]
+    );
+}
+
+/// The room's keys are those of its DID's context and of its signing key's, and those of no
+/// context: none of them outlives the room.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_key_125_destroys_the_rooms_keys_in_every_context_of_its_own() {
+    let r = retiring(0, true).await;
+    drop(deactivated(&r).await);
+    // Its record says another context than its keys, as a repair of either may leave it.
+    let webvh_ks = &r.state.webvh_ks;
+    let mut did = crate::webvh_store::get_did(webvh_ks, &r.room).await.unwrap().unwrap();
+    did.context_id = "vault".into();
+    crate::webvh_store::store_did(webvh_ks, &did).await.unwrap();
+    let ours = ["with-the-signing-key", "with-the-did", "in-none"].map(|n| format!("{}#{n}", r.room));
+    named_for_the_room(&r, &ours[0], "rooms").await;
+    named_for_the_room(&r, &ours[1], "vault").await;
+    named_for_the_room(&r, &ours[2], "rooms").await;
+    let mut in_none = key_record(&r, &ours[2]).await.unwrap();
+    in_none.context_id = None;
+    let row = crate::keys::store_key(&ours[2]);
+    r.state.keys_ks.insert(row, &in_none).await.unwrap();
+
+    sweep(&r).await;
+    assert!(record(&r).await.unwrap().keys_retired);
+    for key in &ours {
+        assert!(key_record(&r, key).await.is_none(), "{key} outlived the room");
+    }
+}
+
+/// A key in the owner namespace of the room's DID, kept in another context, is that
+/// context's: it is kept, and it stays usable.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_keeps_a_namespace_key_of_another_context_usable() {
+    let r = retiring(0, true).await;
+    let handle = vta_keys::owner::ensure_handle(&r.state.keys_ks, &r.room, None)
+        .await
+        .unwrap();
+    let theirs = [vta_keys::owner::storage_id(&handle, "theirs"), "legacy".to_string()];
+    for id in &theirs {
+        named_for_the_room(&r, id, "elsewhere").await;
+        let mut record = key_record(&r, id).await.unwrap();
+        record.owner_handle = Some(handle.clone());
+        let row = crate::keys::store_key(id);
+        r.state.keys_ks.insert(row, &record).await.unwrap();
+    }
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    for id in &theirs {
+        assert!(key_record(&r, id).await.is_some());
+        let refusal = crate::operations::key_custody::key_out_of_force(&r.state.keys_ks, id).await;
+        assert_eq!(refusal, None, "{id}");
+    }
+}
+
+/// Where the room's mark cannot be read, no key is destroyed.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_destroys_nothing_under_a_mark_it_cannot_read() {
+    let r = retiring(0, true).await;
+    let theirs = format!("{}#theirs", r.room);
+    named_for_the_room(&r, &theirs, "elsewhere").await;
+    drop(deactivated(&r).await);
+    let mark = format!("{}did:{}", room_retirement::MARK_PREFIX, r.room);
+    r.state.keys_ks.insert_raw(mark, b"unreadable".to_vec()).await.unwrap();
+    assert!(retire_keys_with(&r, Some(&r.state.key_engine)).await.is_err());
+    assert!(key_record(&r, &theirs).await.is_some());
+    assert!(key_record(&r, &r.room_key).await.is_some());
+}
