@@ -9145,6 +9145,7 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "futures-util",
  "ipnetwork",
+ "keyring-core",
  "multibase",
  "openmls_rust_crypto",
  "reqwest",
