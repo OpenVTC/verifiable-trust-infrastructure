@@ -191,7 +191,8 @@ pub(crate) async fn did_marked_retiring(
 
 /// Prefix of a retiring mark in `keys` (see the module docs), one of
 /// `room_retiring:did:<room DID>`, `room_retiring:key:<key id>`,
-/// `room_retiring:ns:<owner handle>` and `room_retiring:scid:<SCID>`, each → `{"roomId"}`.
+/// `room_retiring:ns:<owner handle>` and `room_retiring:scid:<SCID>`, each →
+/// `{"roomId", "contextId"}`.
 pub const MARK_PREFIX: &str = "room_retiring:";
 
 fn did_mark(did: &str) -> String {
@@ -214,6 +215,21 @@ fn scid_mark(scid: &str) -> String {
 #[serde(rename_all = "camelCase")]
 struct Mark {
     room_id: String,
+    /// The room's context. `None` in a mark an earlier version wrote, and for a room in none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_id: Option<String>,
+}
+
+/// Whether `record` is another context's than the room `mark` is of. Named for the room, it is
+/// neither used by the room nor the room's to end. `false` where the mark names no context.
+fn of_another_context(mark: &Mark, record: &crate::keys::KeyRecord) -> bool {
+    mark.context_id.is_some() && record.context_id != mark.context_id
+}
+
+/// The mark at `mark_key`, if there is one and it reads.
+async fn mark_at(keys_ks: &KeyspaceHandle, mark_key: String) -> Option<Mark> {
+    let raw = keys_ks.get_raw(mark_key).await.ok()??;
+    serde_json::from_slice(&raw).ok()
 }
 
 tokio::task_local! {
@@ -286,7 +302,16 @@ pub(crate) async fn key_refusal(keys_ks: &KeyspaceHandle, key_id: &str) -> Optio
     }
     if vta_keys::owner::is_did_url(key_id) {
         let did = key_id.split('#').next().unwrap_or_default();
-        return refusal_of(keys_ks, did_mark(did), &what).await;
+        let refusal = refusal_of(keys_ks, did_mark(did), &what).await?;
+        // The signing key's own mark is read above, whatever context it is in.
+        let row = crate::keys::store_key(key_id);
+        if let Some(mark) = mark_at(keys_ks, did_mark(did)).await
+            && let Ok(Some(record)) = keys_ks.get::<crate::keys::KeyRecord>(row).await
+            && of_another_context(&mark, &record)
+        {
+            return None;
+        }
+        return Some(refusal);
     }
     if let Some((handle, _)) = key_id.split_once('/')
         && let Some(r) = refusal_of(keys_ks, ns_mark(handle), &what).await
@@ -352,8 +377,12 @@ async fn mark_retiring(
     static MARKS: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
     let keys_ks = stores.keys_ks;
     let _marks = MARKS.lock().await;
-    let mark = Mark {
+    let mut mark = Mark {
         room_id: room_id.to_string(),
+        context_id: keys_ks
+            .get::<crate::keys::KeyRecord>(crate::keys::store_key(signing_key_record))
+            .await?
+            .and_then(|key| key.context_id),
     };
     let mut marks = vec![did_mark(room_id), key_mark(signing_key_record)];
     if let Some(handle) = vta_keys::owner::handle_of(keys_ks, room_id, None).await?
@@ -364,6 +393,7 @@ async fn mark_retiring(
     #[cfg(feature = "webvh")]
     if let Some(record) = crate::webvh_store::get_did(stores.webvh_ks, room_id).await? {
         marks.push(scid_mark(&record.scid));
+        mark.context_id = Some(record.context_id);
     }
     let mut batch = Batch::new();
     for m in &marks {
@@ -641,7 +671,7 @@ fn lock_of(room_id: &str) -> Arc<AsyncMutex<()>> {
 /// Retire every key this VTA holds for the room (`rooms/owner/retire/0.1` item 8): the
 /// signing key named, every key record under the room's DID (`<room DID>#…`, whatever its
 /// name or number — verification-method, pre-rotation, ML-KEM or any other) and every key in
-/// the room DID's owner namespace, each leaving the tombstone
+/// the room DID's owner namespace, but those of another context, each leaving the tombstone
 /// [`key_custody::delete_key_record`](crate::operations::key_custody::delete_key_record)
 /// writes; and — for a `did:webvh` it holds — the derivation path of every key that ever
 /// authorized its log. Found by reading every key record, never by name pattern or count.
@@ -697,7 +727,8 @@ fn key_type_of(public_key: &str) -> Option<vta_sdk::keys::KeyType> {
 /// The storage id of every key record the room owns: the signing key's record, every record
 /// under `<room DID>#`, and every record in the room DID's owner namespace. Read from the
 /// whole of `key:`, with no cap and no assumption about names. A record that does not read is
-/// taken by its storage id alone.
+/// taken by its storage id alone. One of another context than the room's is that context's,
+/// as when a DID is deleted: it is left out.
 pub(crate) async fn room_key_records(
     keys_ks: &KeyspaceHandle,
     room_id: &str,
@@ -707,6 +738,7 @@ pub(crate) async fn room_key_records(
     let namespace = vta_keys::owner::handle_of(keys_ks, room_id, None)
         .await?
         .filter(|h| h != vta_keys::owner::VTA_HANDLE);
+    let mark = mark_at(keys_ks, did_mark(room_id)).await;
     let mut out = vec![signing_key_record.to_string()];
     for (raw_key, value) in keys_ks.prefix_iter_raw("key:").await? {
         let Some(id) = std::str::from_utf8(&raw_key)
@@ -715,15 +747,28 @@ pub(crate) async fn room_key_records(
         else {
             continue;
         };
+        let record = serde_json::from_slice::<crate::keys::KeyRecord>(&value).ok();
         let in_namespace = namespace.as_deref().is_some_and(|ns| {
             id.strip_prefix(ns)
                 .is_some_and(|rest| rest.starts_with('/'))
-                || serde_json::from_slice::<crate::keys::KeyRecord>(&value)
-                    .is_ok_and(|r| r.owner_handle.as_deref() == Some(ns))
+                || record
+                    .as_ref()
+                    .is_some_and(|r| r.owner_handle.as_deref() == Some(ns))
         });
-        if (id.starts_with(&did_prefix) || in_namespace) && !out.iter().any(|o| o == id) {
-            out.push(id.to_string());
+        if !(id.starts_with(&did_prefix) || in_namespace) || out.iter().any(|o| o == id) {
+            continue;
         }
+        if let (Some(mark), Some(record)) = (&mark, &record)
+            && of_another_context(mark, record)
+        {
+            tracing::info!(
+                room = %room_id, key_id = %id,
+                kept_in = record.context_id.as_deref().unwrap_or("-"),
+                "a key named for a retired room is another context's; it is kept"
+            );
+            continue;
+        }
+        out.push(id.to_string());
     }
     Ok(out)
 }

@@ -19,11 +19,21 @@ struct Retiring {
 /// committed, and — when `admin` — the owner persona's `admin` grant and membership in the
 /// vault.
 async fn retiring(pre_rotation: u32, admin: bool) -> Retiring {
+    retiring_with(pre_rotation, admin, false).await
+}
+
+/// [`retiring`], the owner's key in the room's context, or in none.
+async fn retiring_with(pre_rotation: u32, admin: bool, owner_in_context: bool) -> Retiring {
     let (mut state, dir) = crate::test_support::build_signing_test_app_state().await;
-    let member = crate::test_support::seed_holder_key(&state, OWNER_KEY_PATH, None).await;
-    crate::contexts::create_context(&state.contexts_ks, "rooms", "Rooms")
+    let context = crate::contexts::create_context(&state.contexts_ks, "rooms", "Rooms")
         .await
         .expect("create context");
+    let member = if owner_in_context {
+        let path = format!("{}/900'", context.base_path);
+        crate::test_support::seed_holder_key(&state, &path, Some("rooms")).await
+    } else {
+        crate::test_support::seed_holder_key(&state, OWNER_KEY_PATH, None).await
+    };
 
     let vta_did = state.config.read().await.vta_did.clone().unwrap();
     let (host, host_doc) = start_host(vta_did).await;
@@ -115,10 +125,14 @@ async fn retiring(pre_rotation: u32, admin: bool) -> Retiring {
 }
 
 async fn retire_with(r: &Retiring, key: &str) -> Value {
+    retire_as(r, &crate::test_support::super_admin_claims(), key).await
+}
+
+async fn retire_as(r: &Retiring, caller: &crate::auth::AuthClaims, key: &str) -> Value {
     body(
         crate::trust_tasks::room_owner_retire::handle_retire(
             &r.state,
-            &crate::test_support::super_admin_claims(),
+            caller,
             request(
                 vta_sdk::trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1,
                 serde_json::json!({
@@ -1748,4 +1762,46 @@ async fn rooms_owner_retire_0_1_r2_1_details_name_an_earlier_host_left_undeliver
     assert_eq!(details[1]["host"], mirror.did);
     assert!(details.iter().all(|d| d["outcome"] == "unreachable"));
     crate::operations::room_revocation::test_faults::fail_retain(&r.room, false);
+}
+
+/// A key record `key_id` in `context`, otherwise as the room's signing key's.
+async fn named_for_the_room(r: &Retiring, key_id: &str, context: &str) {
+    let mut record = key_record(r, &r.room_key).await.unwrap();
+    record.key_id = key_id.into();
+    record.context_id = Some(context.into());
+    r.state
+        .keys_ks
+        .insert(crate::keys::store_key(key_id), &record)
+        .await
+        .unwrap();
+}
+
+async fn key_record(r: &Retiring, key_id: &str) -> Option<crate::keys::KeyRecord> {
+    r.state
+        .keys_ks
+        .get(crate::keys::store_key(key_id))
+        .await
+        .unwrap()
+}
+
+/// A key named for the room and kept in another context is that context's: retiring the room
+/// neither destroys it nor stops its use. One in the room's own context goes.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_keeps_a_key_of_another_context() {
+    let r = retiring(0, true).await;
+    let (theirs, ours) = (format!("{}#theirs", r.room), format!("{}#ours", r.room));
+    named_for_the_room(&r, &theirs, "elsewhere").await;
+    named_for_the_room(&r, &ours, "rooms").await;
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    assert!(key_record(&r, &ours).await.is_none());
+    assert!(
+        key_record(&r, &theirs).await.is_some(),
+        "another context's key was destroyed"
+    );
+    assert_eq!(
+        crate::operations::key_custody::key_out_of_force(&r.state.keys_ks, &theirs).await,
+        None
+    );
+    assert!(record(&r).await.unwrap().complete());
 }

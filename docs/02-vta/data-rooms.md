@@ -2711,7 +2711,8 @@ It asks first; without a terminal it refuses unless `--yes` is given. In order:
    its identifier or in its owner namespace, found by reading them all rather than
    by name — only once the list and the deactivation are kept, and their
    derivation paths are refused from then on, so no key of the room is derived
-   again. The identifier's record and log stay on your VTA: withdrawing them is an
+   again. A key of another context is that context's and is kept, whatever its name.
+   The identifier's record and log stay on your VTA: withdrawing them is an
    administrator's act.
 
 The answer is success whatever the deliveries did; each host is reported
