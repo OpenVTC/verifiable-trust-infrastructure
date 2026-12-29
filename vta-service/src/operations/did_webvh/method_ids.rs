@@ -336,3 +336,55 @@ pub(super) async fn recorded_as(
             && r.status == keys::KeyStatus::Active
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A document names another key wherever it says anything about keys but
+    /// those the new DID gets.
+    #[test]
+    fn a_document_names_the_keys_of_the_new_did_or_another() {
+        let own = json!({
+            "id": "{DID}", "controller": "{DID}",
+            "verificationMethod": [
+                { "id": "{DID}#key-0", "controller": "{DID}", "publicKeyMultibase": PENDING_KEY },
+                { "id": "#key-1", "publicKeyJwk": { "kty": "OKP", "x": PENDING_KEY } },
+            ],
+            "authentication": ["{DID}#key-0", "#key-0"],
+            "keyAgreement": ["{DID}#key-1"],
+            "service": [{ "id": "{DID}#s", "type": "X", "serviceEndpoint": "https://a.example" }],
+        });
+        assert!(!names_another_key(&own));
+        assert!(!names_another_key(&json!({ "id": "{DID}" })));
+        let other = "did:key:zOther";
+        let method = "did:key:zOther#zOther";
+        for (at, value) in [
+            ("/controller", json!(other)),
+            ("/controller", json!(["{DID}", other])),
+            ("/verificationMethod/0/controller", json!(other)),
+            ("/verificationMethod/0/publicKeyMultibase", json!("zOther")),
+            ("/verificationMethod/1/publicKeyJwk/x", json!("other")),
+            ("/verificationMethod/1", json!(method)),
+            ("/authentication", json!(method)),
+            ("/authentication/1", json!(method)),
+            ("/authentication/1", json!("{DID}#other")),
+            (
+                "/authentication/1",
+                json!({ "id": "{DID}#a", "publicKeyMultibase": "zOther" }),
+            ),
+        ] {
+            let mut document = own.clone();
+            *document.pointer_mut(at).unwrap() = value.clone();
+            assert!(names_another_key(&document), "{at}: {value}");
+        }
+        for more in ["publicKeyJwk", "publicKeyHex", "blockchainAccountId"] {
+            let mut document = own.clone();
+            document["verificationMethod"][0][more] = json!("other");
+            assert!(names_another_key(&document), "{more}");
+        }
+        let mut document = own;
+        document["capabilityInvocation"] = json!([method]);
+        assert!(names_another_key(&document));
+    }
+}
