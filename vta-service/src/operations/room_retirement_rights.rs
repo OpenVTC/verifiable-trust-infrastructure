@@ -8,13 +8,13 @@
 //!
 //! | The DID | Asks for |
 //! |---|---|
-//! | a data room | nothing more |
+//! | a data room | authority over the access-control entry its DID may have |
 //! | one not recognised as a data room | an administrator of its context with `key-mint` |
 //! | one that a context acts as, a data room included | an administrator of that context with `key-mint` |
 //! | this VTA's own | an administrator of the whole VTA whose entry is not narrowed |
 //!
-//! Besides, for each but the first, whoever ends the DID must be able to write
-//! the access-control entry it may have, as for its deletion
+//! Besides, for each, whoever ends the DID must be able to write the
+//! access-control entry it may have, as for its deletion
 //! (`operations::subject_authority`). An approval stands in for none of this:
 //! the task is not one that can be planned, so there is nothing an approver has
 //! seen of what it would end.
