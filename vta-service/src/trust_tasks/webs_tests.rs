@@ -136,7 +136,14 @@ impl Rig {
     async fn run(&self, uri: &str, payload: Value) -> TrustTaskOutcome {
         use crate::auth::standing::{ClaimsSource, with_dispatch};
         let handled = Box::pin(self.handle(uri, payload));
-        with_dispatch(&self.state, ClaimsSource::Unbacked, Vec::new(), handled).await
+        with_dispatch(
+            &self.state,
+            ClaimsSource::Unbacked,
+            &self.auth,
+            Vec::new(),
+            handled,
+        )
+        .await
     }
 
     async fn handle(&self, uri: &str, payload: Value) -> TrustTaskOutcome {
@@ -1077,7 +1084,14 @@ impl Rig {
             Some(&cleanup),
         );
         use crate::auth::standing::{ClaimsSource, with_dispatch};
-        with_dispatch(&self.state, ClaimsSource::Unbacked, Vec::new(), deletion).await
+        with_dispatch(
+            &self.state,
+            ClaimsSource::Unbacked,
+            &self.auth,
+            Vec::new(),
+            deletion,
+        )
+        .await
     }
 }
 

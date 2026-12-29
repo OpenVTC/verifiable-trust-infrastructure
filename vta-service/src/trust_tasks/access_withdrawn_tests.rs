@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vti_common::acl::{
-    AclEntry, DeviceBinding, Role, delete_acl_entry, get_acl_entry, store_acl_entry,
+    AclEntry, Capability, DeviceBinding, Role, delete_acl_entry, get_acl_entry, store_acl_entry,
 };
 
 use super::*;
@@ -26,6 +26,10 @@ enum Change {
     Expired,
     DeviceDisabled,
     Reader,
+    /// The rest of what the entry says.
+    Capabilities,
+    NamedKeys,
+    Sooner,
 }
 
 const CHANGES: [Change; 5] = [
@@ -36,19 +40,33 @@ const CHANGES: [Change; 5] = [
     Change::Reader,
 ];
 
+/// Those a step that waited is held to besides, its claims being the same.
+const WITHIN_THE_ENTRY: [Change; 3] = [Change::Capabilities, Change::NamedKeys, Change::Sooner];
+
+fn all_changes() -> impl Iterator<Item = Change> {
+    CHANGES.into_iter().chain(WITHIN_THE_ENTRY)
+}
+
 async fn apply(ctx: &TestAppContext, change: Change) {
     apply_to(ctx, HOSTED, change).await;
 }
 
 async fn apply_to(ctx: &TestAppContext, did: &str, change: Change) {
-    let mut entry = get_acl_entry(&ctx.acl_ks, did).await.unwrap().unwrap();
+    change_entry(&ctx.acl_ks, did, change).await;
+}
+
+async fn change_entry(acl_ks: &vti_common::store::KeyspaceHandle, did: &str, change: Change) {
+    let mut entry = get_acl_entry(acl_ks, did).await.unwrap().unwrap();
     match change {
         Change::Nothing => return,
         Change::Revoked => {
-            delete_acl_entry(&ctx.acl_ks, did).await.unwrap();
+            delete_acl_entry(acl_ks, did).await.unwrap();
             return;
         }
         Change::Expired => entry.expires_at = Some(1),
+        Change::Capabilities => entry.capabilities = vec![Capability::VaultRead],
+        Change::NamedKeys => entry.allowed_keys = Some(["another".to_string()].into()),
+        Change::Sooner => entry.expires_at = Some(vti_common::auth::session::now_epoch() + 600),
         Change::Reader => entry.role = Role::Reader,
         Change::DeviceDisabled => {
             let device: DeviceBinding = serde_json::from_value(json!({
@@ -60,7 +78,7 @@ async fn apply_to(ctx: &TestAppContext, did: &str, change: Change) {
             entry.device = Some(device);
         }
     }
-    store_acl_entry(&ctx.acl_ks, &entry).await.unwrap();
+    store_acl_entry(acl_ks, &entry).await.unwrap();
 }
 
 /// An unrestricted administrator with a did:web of its own, not in the cache,
@@ -207,7 +225,7 @@ async fn a_step_that_waited_for_another_party_needs_access_afterwards() {
         Step::Register,
     ];
     for step in steps {
-        for change in CHANGES {
+        for change in all_changes() {
             let hold = ResolutionHold::new(HOSTED);
             let ctx = Arc::new(world(hold.clone()).await);
             let caller = did_for_seed(0x76).0;
@@ -222,7 +240,7 @@ async fn a_step_that_waited_for_another_party_needs_access_afterwards() {
                 let ctx = ctx.clone();
                 async move {
                     let step = take(step, &ctx.state, &auth);
-                    with_dispatch(&ctx.state, ClaimsSource::Sender, Vec::new(), step).await
+                    with_dispatch(&ctx.state, ClaimsSource::Sender, &auth, Vec::new(), step).await
                 }
             });
             hold.reached().await;
@@ -285,8 +303,268 @@ async fn a_did_is_created_only_within_its_callers_dispatch() {
     assert_eq!(count().await, before);
 
     let create = create_did_webvh(&deps, &auth, params(), "test");
-    with_dispatch(state, ClaimsSource::Sender, Vec::new(), create)
+    with_dispatch(state, ClaimsSource::Sender, &auth, Vec::new(), create)
         .await
         .unwrap();
     assert_eq!(count().await, before + 1);
+}
+
+/// A DID is registered with a host, and so published there, only for a caller who
+/// still has access once the host is looked up.
+#[cfg(feature = "webvh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_did_is_registered_with_a_host_only_for_a_caller_who_still_stands() {
+    use crate::operations::did_webvh as ops;
+    for change in all_changes() {
+        let hold = ResolutionHold::new(HOSTED);
+        let ctx = Arc::new(world(hold.clone()).await);
+        let state = &ctx.state;
+        crate::contexts::create_context(&state.contexts_ks, "made", "made")
+            .await
+            .unwrap();
+        let caller = did_for_seed(0x76).0;
+        store_acl_entry(&ctx.acl_ks, &AclEntry::new(&caller, Role::Admin, "test"))
+            .await
+            .unwrap();
+        let auth = crate::messaging::auth::auth_from_did(&caller, &ctx.acl_ks, &state.sessions_ks)
+            .await
+            .unwrap();
+        let config = state.config.read().await.clone();
+        let resolver = state.did_resolver.as_ref().unwrap();
+        let deps = ops::CreateDidWebvhDeps::from_app_state(state, &config, resolver);
+        let made: vta_sdk::protocols::did_management::create::CreateDidWebvhBody =
+            serde_json::from_value(json!({ "contextId": "made", "url": "https://made.example" }))
+                .unwrap();
+        let create = ops::create_did_webvh(&deps, &auth, made.into(), "test");
+        let did = with_dispatch(state, ClaimsSource::Sender, &auth, Vec::new(), create)
+            .await
+            .unwrap()
+            .did;
+        crate::test_support::seed_webvh_server(&state.webvh_ks, "host", HOSTED).await;
+
+        let request = tokio::spawn({
+            let (ctx, auth, did) = (ctx.clone(), auth.clone(), did.clone());
+            async move {
+                let state = &ctx.state;
+                let deps =
+                    ops::WebvhDeps::from_app_state(state, state.did_resolver.as_ref().unwrap());
+                let params = ops::RegisterDidWithServerParams {
+                    did,
+                    server_id: "host".into(),
+                    force: false,
+                    domain: None,
+                };
+                let vta = state.config.read().await.vta_did.clone();
+                let ask =
+                    ops::register_did_with_server(&deps, &auth, params, vta.as_deref(), "test");
+                with_dispatch(state, ClaimsSource::Sender, &auth, Vec::new(), ask).await
+            }
+        });
+        hold.reached().await;
+        apply_to(&ctx, &caller, change).await;
+        hold.release();
+        // With its access as it was, the host is asked, and does not answer.
+        let done = request.await.unwrap();
+        assert_eq!(
+            matches!(
+                done,
+                Err(ops::RegisterDidWithServerError::Publish(
+                    AppError::Forbidden(_)
+                ))
+            ),
+            change != Change::Nothing,
+            "{change:?}: {done:?}"
+        );
+    }
+}
+
+/// A status list whose host does not answer, and whose look-up changes the entry
+/// of the caller meanwhile.
+struct ChangesTheCaller {
+    acl_ks: vti_common::store::KeyspaceHandle,
+    caller: String,
+    change: Change,
+}
+
+#[async_trait::async_trait]
+impl crate::vault::status::StatusListResolver for ChangesTheCaller {
+    async fn resolve(
+        &self,
+        _url: &str,
+        _issuer: Option<&str>,
+    ) -> Result<crate::vault::status::ResolvedStatusList, AppError> {
+        change_entry(&self.acl_ks, &self.caller, self.change).await;
+        Err(AppError::Internal("the list's host does not answer".into()))
+    }
+}
+
+/// A presentation, one that was approved or one asked for by the credential's
+/// name, is given only if its caller still has access once the credential's status
+/// list was asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_presentation_is_given_only_for_a_caller_who_still_stands() {
+    use crate::operations::credential_exchange as cx;
+    const VERIFIER: &str = "did:web:verifier.example";
+    let asks = [false, true].into_iter();
+    for (named, change) in asks.flat_map(|n| all_changes().map(move |c| (n, c))) {
+        let mut ctx = world(ResolutionHold::new("did:web:none.example")).await;
+        let caller = did_for_seed(0x76).0;
+        store_acl_entry(&ctx.acl_ks, &AclEntry::new(&caller, Role::Admin, "test"))
+            .await
+            .unwrap();
+        ctx.state.status_list_resolver = Some(Arc::new(ChangesTheCaller {
+            acl_ks: ctx.acl_ks.clone(),
+            caller: caller.clone(),
+            change,
+        }));
+        let state = &ctx.state;
+        let holder = crate::test_support::seed_holder_key(state, "m/44'/0'/7'/0'/1'", None).await;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let issuer =
+            affinidi_crypto::did_key::ed25519_pub_to_did_key(key.verifying_key().as_bytes());
+        let vct = "https://openvtc.org/credentials/MembershipCredential";
+        let compact = crate::vault::mint::mint_sd_jwt_vc(
+            &crate::vault::mint::MintRequest {
+                vct,
+                issuer_did: &issuer,
+                subject_did: &holder,
+                claims: &json!({ "givenName": "Alice", "credentialStatus": {
+                    "type": "BitstringStatusListEntry", "statusPurpose": "revocation",
+                    "statusListIndex": "3",
+                    "statusListCredential": "https://issuer.example/status/1" } }),
+                disclosable: &["givenName"],
+                iat: 1_700_000_000,
+                exp: Some(1_900_000_000),
+            },
+            &IssuerKey(key, format!("{issuer}#key-0")),
+        )
+        .unwrap();
+        let issue =
+            serde_json::from_value(json!({ "credential_response": { "credential": compact } }))
+                .unwrap();
+        let held =
+            cx::receive_issued_credential(&state.vault_ks, &issue, None, None, chrono::Utc::now())
+                .await
+                .unwrap();
+        if named {
+            let auth =
+                crate::messaging::auth::auth_from_did(&caller, &ctx.acl_ks, &state.sessions_ks)
+                    .await
+                    .unwrap();
+            let names = ["givenName", "credentialStatus"].map(String::from);
+            let present = cx::present_to_audience(
+                state,
+                &auth,
+                &held.id,
+                VERIFIER,
+                "n-1",
+                &names,
+                None,
+                chrono::Utc::now(),
+            );
+            let done = with_dispatch(state, ClaimsSource::Sender, &auth, Vec::new(), present).await;
+            assert_eq!(
+                done.is_ok(),
+                change == Change::Nothing,
+                "{change:?}: {done:?}"
+            );
+            continue;
+        }
+        let query: vta_sdk::protocols::credential_exchange::QueryBody =
+            serde_json::from_value(json!({
+                "dcql_query": { "credentials": [{ "id": "membership", "format": "dc+sd-jwt",
+                    "meta": { "vct_values": [vct] }, "claims": [{ "path": ["givenName"] }] }] },
+                "nonce": "n-1", "purpose": "join" }))
+            .unwrap();
+        let own = crate::operations::internal_authority::claims_everywhere("internal:test");
+        let shown = cx::present_query(
+            &state.vault_ks,
+            &state.keys_ks,
+            &state.contexts_ks,
+            &state.seed_store,
+            &state.audit_sink,
+            &own,
+            &query,
+            VERIFIER,
+            &cx::ConsentPolicy::default(),
+            None,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        let cx::PresentOutcome::ConsentRequired { requested, .. } = shown else {
+            panic!("it asks for consent");
+        };
+        let waiting = cx::defer_presentation(
+            &state.vault_ks,
+            "thread-1",
+            VERIFIER,
+            requested,
+            &query,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        let vta = ctx.config.read().await.vta_did.clone().unwrap();
+        let mut doc = serde_json::from_value(json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": vta_sdk::protocols::credential_exchange::PENDING_APPROVE,
+            "issuer": caller, "recipient": vta,
+            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), "payload": { "id": waiting.id },
+        }))
+        .unwrap();
+        crate::test_support::sign_as_for(0x76, "authentication", &mut doc);
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let out = transport::with_binding(
+            "didcomm",
+            accept_from_proven_sender(
+                state,
+                &caller,
+                &bytes,
+                transport::TransportConfidentiality::EndToEnd,
+            ),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&out.body).to_string();
+        assert_eq!(
+            text.contains("vp_token"),
+            change == Change::Nothing,
+            "{change:?}: {text}"
+        );
+        if change != Change::Nothing {
+            assert!(text.contains("permissionDenied"), "{change:?}: {text}");
+            // It still waits, for somebody who may approve it.
+            let left = cx::pending::get(&state.vault_ks, &waiting.id)
+                .await
+                .unwrap();
+            assert_eq!(left.unwrap().status, cx::pending::PendingStatus::Pending);
+        }
+    }
+}
+
+struct IssuerKey(ed25519_dalek::SigningKey, String);
+
+impl affinidi_sd_jwt::signer::JwtSigner for IssuerKey {
+    fn algorithm(&self) -> &str {
+        "EdDSA"
+    }
+    fn key_id(&self) -> Option<&str> {
+        Some(&self.1)
+    }
+    fn sign_jwt(
+        &self,
+        header: &Value,
+        payload: &Value,
+    ) -> Result<String, affinidi_sd_jwt::error::SdJwtError> {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+        use ed25519_dalek::Signer;
+        let input = format!(
+            "{}.{}",
+            B64.encode(header.to_string()),
+            B64.encode(payload.to_string())
+        );
+        let signature = B64.encode(self.0.sign(input.as_bytes()).to_bytes());
+        Ok(format!("{input}.{signature}"))
+    }
 }

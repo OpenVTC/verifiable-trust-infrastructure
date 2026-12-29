@@ -239,6 +239,8 @@ pub struct WebvhHostClient<'a> {
     https_base: Option<String>,
     #[cfg(feature = "tsp")]
     tsp: Option<crate::operations::outbound::TspSender>,
+    /// Whose request its tasks are ([`asking_for`](Self::asking_for)).
+    auth: Option<&'a crate::auth::AuthClaims>,
 }
 
 impl<'a> WebvhHostClient<'a> {
@@ -273,7 +275,17 @@ impl<'a> WebvhHostClient<'a> {
             https_base: reach.https_base,
             #[cfg(feature = "tsp")]
             tsp,
+            auth: None,
         })
+    }
+
+    /// Ask about `auth` again before each task is sent, once the host is looked
+    /// up ([`crate::auth::standing::recheck`]). For a request whose effect is at
+    /// the host; without it, the caller of this client asks for itself.
+    #[must_use]
+    pub(crate) fn asking_for(mut self, auth: &'a crate::auth::AuthClaims) -> Self {
+        self.auth = Some(auth);
+        self
     }
 
     /// Send one task and return its typed response.
@@ -298,6 +310,7 @@ impl<'a> WebvhHostClient<'a> {
             self.tsp.clone(),
         )
         .with_https_base(self.https_base.clone())
+        .asking_for(self.auth)
         .send(
             &self.server_did,
             doc,

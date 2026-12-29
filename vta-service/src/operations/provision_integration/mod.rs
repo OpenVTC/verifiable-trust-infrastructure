@@ -960,7 +960,7 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
         serde_json::to_value(&vc).map_err(|e| AppError::Internal(format!("serialize VC: {e}")))?;
 
     // ── 7. Build VtaTrustBundle — VTA DID doc + log ──────────────────
-    let vta_trust = vta_keys::load_vta_trust_bundle(state, &vta_did).await?;
+    let vta_trust = vta_keys::load_vta_trust_bundle(state, auth, &vta_did).await?;
 
     // Template side outputs: today we always ship the webvh log for the
     // integration DID if create_did_webvh produced one. Future template
@@ -1510,7 +1510,7 @@ async fn provision_admin_rotation(
         serde_json::to_value(&vc).map_err(|e| AppError::Internal(format!("serialize VC: {e}")))?;
 
     // ── 5. VTA trust bundle for offline VC verification at first boot
-    let vta_trust = vta_keys::load_vta_trust_bundle(state, &vta_did).await?;
+    let vta_trust = vta_keys::load_vta_trust_bundle(state, auth, &vta_did).await?;
     let vta_url = state.config.read().await.public_url.clone();
 
     // ── 6. Build payload ───────────────────────────────────────────

@@ -444,7 +444,7 @@ mod tests {
             ExportChannel::EndToEnd("didcomm"),
         );
         use crate::auth::standing::{ClaimsSource, with_dispatch};
-        let out = with_dispatch(&state, ClaimsSource::Unbacked, Vec::new(), asked)
+        let out = with_dispatch(&state, ClaimsSource::Unbacked, &auth, Vec::new(), asked)
             .await
             .expect("an admin of the key's context holds key-export");
         assert_eq!(out.key_id, record.key_id);

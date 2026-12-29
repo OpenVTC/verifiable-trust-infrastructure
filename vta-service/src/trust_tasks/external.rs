@@ -1797,7 +1797,7 @@ mod tests {
     ) -> TrustTaskOutcome {
         use crate::auth::standing::{ClaimsSource, with_dispatch};
         let issue = super::handle_issue(state, auth, doc);
-        with_dispatch(state, ClaimsSource::Unbacked, Vec::new(), issue).await
+        with_dispatch(state, ClaimsSource::Unbacked, auth, Vec::new(), issue).await
     }
 
     fn claims(did: &str, role: Role) -> AuthClaims {

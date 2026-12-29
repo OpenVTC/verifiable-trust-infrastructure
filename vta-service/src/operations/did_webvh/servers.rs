@@ -680,6 +680,8 @@ pub async fn retire_orphan_slot(
         Ok(t) => t,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    // The host was read; what it says is acted on for a caller who still may.
+    crate::auth::standing::recheck(auth).await?;
     client
         .delete_did(&body.slot_id, domain.as_deref())
         .await

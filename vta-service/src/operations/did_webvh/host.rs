@@ -7,6 +7,7 @@
 
 use vta_sdk::webvh::WebvhServerRecord;
 
+use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::webvh_host::{
     AgentNameAvailability, AgentNameEntry, HostDomains, HostedDidEntry, RequestUriResponse,
@@ -59,9 +60,12 @@ pub async fn delete_log_on_server(
         .await
 }
 
-/// Claim a slot and publish its log in one call.
+/// Claim a slot and publish its log in one call, for `auth`, who is asked about
+/// again before it is sent.
+#[allow(clippy::too_many_arguments)]
 pub async fn register_did_atomic_on_server(
     deps: &super::WebvhDeps<'_>,
+    auth: &AuthClaims,
     vta_did: &str,
     server: &WebvhServerRecord,
     path: &str,
@@ -71,6 +75,7 @@ pub async fn register_did_atomic_on_server(
 ) -> Result<RequestUriResponse, AppError> {
     host_client(deps, vta_did, server)
         .await?
+        .asking_for(auth)
         .register_did_atomic(path, did_log, force, domain)
         .await
 }

@@ -926,6 +926,10 @@ async fn present_matched_set(
             .push(presentation);
     }
 
+    // A status list may have been fetched for each. What was signed since is
+    // dropped here if whoever approved it has lost its access meanwhile.
+    crate::auth::standing::recheck(auth).await?;
+
     let vp_token = Value::Object(
         grouped
             .into_iter()
@@ -2269,6 +2273,9 @@ async fn present_named(
         AppError::Forbidden(_) => PresentToError::NotPresentable,
         other => PresentToError::App(other),
     })?;
+    // The status list may have been fetched. What was signed since is dropped
+    // here if its caller has lost its access meanwhile.
+    crate::auth::standing::recheck(auth).await?;
 
     let mut disclosed: BTreeSet<String> = held.always;
     disclosed.extend(
@@ -2528,7 +2535,7 @@ mod tests {
         let auth = AuthClaims {
             role: Role::Admin,
             allowed_contexts: Vec::new(), // super-admin — still governed
-            ..Default::default()
+            ..crate::operations::internal_authority::claims_everywhere("internal:test")
         };
         let query = membership_query();
         let now = Utc::now();
@@ -3354,7 +3361,7 @@ mod tests {
         let auth = AuthClaims {
             role: Role::Admin,
             allowed_contexts: Vec::new(),
-            ..Default::default()
+            ..crate::operations::internal_authority::claims_everywhere("internal:test")
         };
         let query = membership_query();
 
@@ -3456,7 +3463,7 @@ mod tests {
         let auth = AuthClaims {
             role: Role::Admin,
             allowed_contexts: Vec::new(),
-            ..Default::default()
+            ..crate::operations::internal_authority::claims_everywhere("internal:test")
         };
 
         // A single query asking for BOTH credentials (the join shape: membership
@@ -3625,7 +3632,7 @@ mod tests {
         let auth = AuthClaims {
             role: Role::Admin,
             allowed_contexts: Vec::new(),
-            ..Default::default()
+            ..crate::operations::internal_authority::claims_everywhere("internal:test")
         };
         let now = Utc::now();
 
@@ -3711,7 +3718,7 @@ mod tests {
         let auth = AuthClaims {
             role: Role::Admin,
             allowed_contexts: Vec::new(),
-            ..Default::default()
+            ..crate::operations::internal_authority::claims_everywhere("internal:test")
         };
         // No `grants` → no pre-authorized code.
         let offer = affinidi_openid4vci::wallet::parse_credential_offer(
@@ -3747,7 +3754,7 @@ mod tests {
         let auth = AuthClaims {
             role: Role::Admin,
             allowed_contexts: Vec::new(),
-            ..Default::default()
+            ..crate::operations::internal_authority::claims_everywhere("internal:test")
         };
         let query = membership_query();
 
@@ -3868,7 +3875,7 @@ mod tests {
         let auth = AuthClaims {
             role: Role::Admin,
             allowed_contexts: Vec::new(),
-            ..Default::default()
+            ..crate::operations::internal_authority::claims_everywhere("internal:test")
         };
         let err = approve_pending_presentation(
             &vault,
@@ -3977,7 +3984,7 @@ mod tests {
         let auth = AuthClaims {
             role: Role::Admin,
             allowed_contexts: Vec::new(),
-            ..Default::default()
+            ..crate::operations::internal_authority::claims_everywhere("internal:test")
         };
         let err = approve_pending_presentation(
             &vault,
@@ -4037,7 +4044,7 @@ mod tests {
         fn operator() -> AuthClaims {
             AuthClaims {
                 role: crate::acl::Role::Admin,
-                ..Default::default()
+                ..crate::operations::internal_authority::claims_everywhere("internal:test")
             }
         }
 
