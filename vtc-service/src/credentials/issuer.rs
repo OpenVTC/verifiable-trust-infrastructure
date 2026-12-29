@@ -497,6 +497,7 @@ pub(crate) async fn seed_floor(
 /// seeds the floor with it ([`seed_floor`]), so the level-1 assumption for an
 /// unreadable document ([`community_observation`]) never covers a community
 /// provisioned at level 2.
+#[cfg(feature = "setup")]
 pub(crate) fn provisioned_level(
     role_keys_level: Option<u8>,
     document: &Value,

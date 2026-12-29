@@ -116,7 +116,7 @@ transport-harness = [
   "dep:affinidi-messaging-test-mediator",
   "vta-sdk/vp",
 ]
-setup = ["dep:dialoguer", "dep:url"]
+setup = ["dep:dialoguer"]
 # BBS+ (`bbs-2023`) verifier support — lets the join verifier accept
 # selectively-disclosed bbs-2023 presentations. Pulls in the BLS12-381 curve
 # (`affinidi-bbs`) + the `bbs-2023` Data-Integrity cryptosuite. Off by default.
@@ -422,7 +422,7 @@ multibase = { workspace = true }
 # presentation header + pseudonym tag in the verifier). Optional, pulled in by
 # the `bbs` feature; also a dev-dependency for non-bbs test parsing.
 ciborium = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
+url = { workspace = true }
 # Argon2id for hashing admin-invite claim secrets (the out-of-band
 # code the invitee types alongside the install URL).
 argon2 = { workspace = true }

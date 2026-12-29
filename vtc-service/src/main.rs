@@ -34,14 +34,13 @@ pub static MALLOC_CONF: &[u8; 63] =
 // Module tree is declared in lib.rs (so integration tests under
 // `tests/` can pull the same modules the binary uses). Re-import the
 // pieces this binary needs at the top level.
-use std::time::SystemTime;
-use vtc_service::clock;
-use vtc_service::store::keyspaces;
 use vtc_service::{acl_cli, config, did_key, keys, server, status, store, sync_jobs_cli};
 #[cfg(feature = "setup")]
-use vtc_service::{emergency, setup};
+use vtc_service::{clock, emergency, setup, store::keyspaces};
 
 use std::path::PathBuf;
+#[cfg(feature = "setup")]
+use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
 use config::{AppConfig, LogFormat};

@@ -8,10 +8,12 @@ side.
 
 | Feature | Default | Purpose | Pulls in |
 |---|---|---|---|
-| `setup` | ✓ | Interactive setup wizard + `did:webvh` template plumbing | `dialoguer`, `didwebvh-rs`, `url` |
+| `setup` | ✓ | Interactive setup wizard + `did:webvh` template plumbing | `dialoguer` |
 | `keyring` | ✓ | OS keyring secret backend | `keyring-core`, `vta-sdk/keyring` |
 | `website` | ✓ | Public community website handler + default landing page + bundle deploy | `mime_guess`, `unicode-normalization`, `tar`, `flate2`, `include_dir` |
 | `admin-ui` | ✓ | Embedded admin SPA (requires `website` for `include_dir`) | `website` |
+| `tsp` | ✓ | Trust Spanning Protocol transport | `vta-sdk/tsp`, `affinidi-tdk/tsp`, `vti-common/tsp` |
+| `jemalloc` | ✓ | jemalloc as the allocator of the `vtc` binary | `tikv-jemallocator` |
 | `config-secret` | – | Store the master secret inline in `config.toml` (dev only) | – |
 | `aws-secrets` | – | AWS Secrets Manager secret backend | `aws-sdk-secretsmanager`, `aws-config` |
 | `gcp-secrets` | – | GCP Secret Manager secret backend | `google-cloud-secretmanager-v1`, `google-cloud-auth`, `bytes` |
@@ -38,6 +40,10 @@ Removes the public website surface (404 on `/`) and the admin UX
 (404 on `/admin/*`). Useful when the community fronts its public
 identity through a separate static host + CDN and only exposes
 `/v1/*` from the VTC.
+
+`--no-default-features` also leaves out `tsp` and `jemalloc`. A VTC
+whose DID document lists a TSP service refuses to start without `tsp`:
+use `--features setup,keyring,tsp` for it.
 
 ### Cloud-secret-managed
 
@@ -67,7 +73,6 @@ default data key).
 ```mermaid
 graph TB
     setup --> dialoguer
-    setup --> didwebvh[didwebvh-rs]
     keyring --> keyring-core
     keyring --> sdk-keyring[vta-sdk/keyring]
     website --> mime[mime_guess]
@@ -98,14 +103,18 @@ Default-on features are green; opt-in features are amber.
   middleware stack as the public website.
 - `setup` is required for the `vtc setup` wizard; without it, the
   daemon expects a pre-populated config + secret store on first
-  boot.
+  boot. `--no-default-features` alone builds such a daemon. It has no
+  compiled-in default for its secret, so `[secrets] backend` has to
+  name one: `encrypted-file`, or `plaintext` for development. Without
+  it, the daemon refuses to start and says so.
 - Exactly **one** secret backend should be enabled at a time. The
   runtime picks by which selector field is set, in priority order:
   `aws-secrets` > `gcp-secrets` > `azure-secrets` > `vault-secrets` >
   `k8s-secrets` > `config-secret` > `keyring` (default). A selector
   set for a backend that wasn't compiled in is a hard error, not a
   silent fall-through. When in doubt, build with explicit
-  `--no-default-features --features <one-backend>,setup`.
+  `--no-default-features --features <one-backend>,setup` (and `tsp`,
+  as above).
 
 ## See also
 

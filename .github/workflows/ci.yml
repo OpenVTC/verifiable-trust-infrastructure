@@ -491,7 +491,8 @@ jobs:
     needs: [fmt, lockfile-self-pins, lockfile-resolves, deny, authz-context-types, tooling-lint, affects]
     if: needs.affects.outputs.vtc_tests != 'false'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # ~15 min for the clippy step, and the narrow builds after it.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -508,6 +509,23 @@ jobs:
           cache-directories: ~/.npm
 
       - run: cargo clippy -p vtc-service --features vetting-pcs,voting --all-targets -- -D warnings
+
+      # The narrowed builds docs/03-vtc/feature-flags.md gives commands for. Every
+      # other job builds the default features or more, so code that needs one
+      # of them without saying so fails only for whoever runs such a command.
+      # Here and not in a job of their own: the crates above are built, and
+      # Test (VTC) runs longer than this job either way.
+      #
+      # `config-secret` stands for `<one-backend>,setup`: it is the backend with
+      # no SDK to compile. Feature combos (all-features) compiles the others.
+      #
+      # No `--all-targets`: the crate's dev-dependency on itself turns its
+      # default features back on for the tests, so that would check nothing.
+      - name: vtc-service documented narrow builds
+        run: |
+          cargo check -p vtc-service --no-default-features
+          cargo check -p vtc-service --no-default-features --features setup,keyring
+          cargo check -p vtc-service --no-default-features --features setup,config-secret
 
   test-vtc-vetting:
     # Hidden-vetter admission (development branch `zkp-pcs`). The feature is

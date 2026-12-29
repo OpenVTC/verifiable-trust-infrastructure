@@ -624,16 +624,6 @@ use crate::server::AppState;
         // route had no caller once the spine dispatched it (tt-tf#689) and
         // was removed.
         vta_sdk::openapi::VetterResend02Response,
-        // The website admin verbs the console signs
-        // (`vtc/website/{files/list,files/delete,generations/list,rollback}/0.1`,
-        // `trust_tasks::website_tasks`) — every bearer REST route for these had
-        // no caller once vtc-client/cnm-cli/admin-ui moved onto the signed door.
-        crate::website::ops::files::ListResponse,
-        crate::website::ops::files::FileEntry,
-        crate::website::ops::files::DeleteResponse,
-        crate::website::ops::generations::GenerationsResponse,
-        crate::website::ops::generations::GenerationRow,
-        crate::website::ops::generations::RollbackResponse,
         // The vetting admin reads the console signs
         // (`vtc/vetting/vetters/grants/list/0.1`, `vtc/vetting/auto-grant/
         // {show,update}/0.1`, `vtc/vetting/revocations/list/0.1`,
@@ -652,6 +642,34 @@ use crate::server::AppState;
     )),
 )]
 pub struct ApiDoc;
+
+/// The schemas of the `website` feature, kept out of [`ApiDoc`] because its
+/// derive cannot leave out single schemas by feature.
+#[cfg(feature = "website")]
+#[derive(OpenApi)]
+#[openapi(components(schemas(
+    // The website admin verbs the console signs
+    // (`vtc/website/{files/list,files/delete,generations/list,rollback}/0.1`,
+    // `trust_tasks::website_tasks`) — every bearer REST route for these had
+    // no caller once vtc-client/cnm-cli/admin-ui moved onto the signed door.
+    crate::website::ops::files::ListResponse,
+    crate::website::ops::files::FileEntry,
+    crate::website::ops::files::DeleteResponse,
+    crate::website::ops::generations::GenerationsResponse,
+    crate::website::ops::generations::GenerationRow,
+    crate::website::ops::generations::RollbackResponse,
+)))]
+struct WebsiteSchemas;
+
+/// The document the routes are added to: [`ApiDoc`] and the schemas of the
+/// features in this build.
+fn api_doc() -> utoipa::openapi::OpenApi {
+    #[allow(unused_mut)]
+    let mut doc = ApiDoc::openapi();
+    #[cfg(feature = "website")]
+    doc.merge(WebsiteSchemas::openapi());
+    doc
+}
 
 /// Registers the `bearer_jwt` HTTP-bearer security scheme referenced by
 /// authenticated operations' `security(("bearer_jwt" = []))`.
@@ -689,7 +707,7 @@ async fn serve_openapi(api: utoipa::openapi::OpenApi) -> axum::Json<utoipa::open
 /// documented paths the same way. Served at `GET /openapi.json`.
 ///
 pub fn openapi_spec() -> utoipa::openapi::OpenApi {
-    OpenApiRouter::<AppState>::with_openapi(ApiDoc::openapi())
+    OpenApiRouter::<AppState>::with_openapi(api_doc())
         .nest("/v1", build_api_chain(&RoutingConfig::default(), &[]))
         .split_for_parts()
         .1

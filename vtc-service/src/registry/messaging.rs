@@ -625,6 +625,7 @@ fn classify_no_match(
 }
 
 /// Wrap a document in the `trust-tasks-tsp` binding envelope.
+#[cfg(feature = "tsp")]
 fn tsp_envelope(doc: &TrustTask<Value>) -> Result<Vec<u8>, RegistryError> {
     crate::outbound::seal_trust_task_tsp(doc).map_err(|e| RegistryError::Transient(e.to_string()))
 }
@@ -1465,6 +1466,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "tsp")]
     #[test]
     fn tsp_envelope_wraps_the_document() {
         let doc = build_document(
