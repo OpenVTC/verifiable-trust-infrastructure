@@ -727,13 +727,27 @@ mod hybrid_replies {
             }
         }
 
+        /// One asking on its own stored entry, as setup writes it for the
+        /// first administrator: nothing narrowed, nothing granted.
+        async fn first_of(state: &AppState) -> Self {
+            let mut admin = Self::new();
+            admin.auth.session_id = "a-session".into();
+            admin.auth.amr = vec!["did".into()];
+            let entry = AclEntry::new(&admin.auth.did, Role::Admin, "cli:bootstrap-admin");
+            crate::acl::store_acl_entry(&state.acl_ks, &entry)
+                .await
+                .unwrap();
+            admin
+        }
+
         async fn posture(&self, state: &AppState, payload: Value) -> Value {
-            let out = crate::trust_tasks::dids_posture::handle_posture_set(
+            use crate::auth::standing::{ClaimsSource, with_dispatch};
+            let asked = crate::trust_tasks::dids_posture::handle_posture_set(
                 state,
                 &self.auth,
                 doc_with(&self.auth.did, POSTURE, payload),
-            )
-            .await;
+            );
+            let out = with_dispatch(state, ClaimsSource::Unbacked, Vec::new(), asked).await;
             serde_json::from_slice(&out.body).unwrap()
         }
 
@@ -846,7 +860,8 @@ mod hybrid_replies {
         }
 
         /// The booted level-2 VTA moved to `hybrid` through
-        /// `vta/dids/posture/set` alone: no switch, no restart.
+        /// `vta/dids/posture/set` alone, asked by its first administrator: no
+        /// switch, no restart.
         async fn raised_in_place() -> (Self, String) {
             let mut h = Self::booted().await;
             let reply: Value = serde_json::from_slice(&signed_now(&h.state).await.body).unwrap();
@@ -857,7 +872,8 @@ mod hybrid_replies {
             assert_eq!(reply["proof"]["verificationMethod"], json!(h.operational()));
 
             h.state.config.write().await.crypto.pq_hybrid_didcomm = true;
-            Admin::new()
+            Admin::first_of(&h.state)
+                .await
                 .set_posture(&h.state, json!({ "did": h.did, "posture": "hybrid" }))
                 .await;
             let operational = h.operational();

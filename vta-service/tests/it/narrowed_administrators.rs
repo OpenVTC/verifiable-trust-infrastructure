@@ -793,3 +793,155 @@ async fn this_vtas_own_keys_are_released_to_an_administrator_not_narrowed() {
         export(&w, key).await.unwrap();
     }
 }
+
+// ─── an administrator with default rights ────────────────────────────────────
+
+/// The first administrator, with the entry setup writes and nothing narrowed or
+/// granted since, sets a VTA up, changes the keys of its DID in place, and backs
+/// it up and restores it. Over the wire throughout, on that entry.
+#[tokio::test]
+async fn an_administrator_with_default_rights_sets_up_changes_keys_and_restores() {
+    let first = AclEntry::new(caller(), Role::Admin, "cli:bootstrap-admin")
+        .with_label(Some("admin".into()));
+    let mut w = world(AdminScope::Context, first.clone()).await;
+    use_passkeys(&w).await;
+
+    // Setup.
+    let ask = async |task: &str, payload: Value| done(task, as_caller(&w, task, payload).await);
+    ask(
+        t::TASK_CONTEXTS_CREATE_1_0,
+        json!({ "id": "team", "name": "Team" }),
+    )
+    .await;
+    let made = ask(
+        t::TASK_WEBVH_DIDS_CREATE_1_2,
+        json!({ "contextId": "team", "url": "https://team.example/" }),
+    )
+    .await;
+    let team = made["did"].as_str().unwrap().to_string();
+    ask(
+        t::TASK_ACL_GRANT_0_3,
+        json!({ "entry": {
+            "subject": approver(), "role": "admin",
+            "act": { "scope": "contexts", "contexts": ["team"] }, "keys": { "scope": "all" },
+            "purposes": { "scope": "any" }, "capabilities": { "scope": "ceiling" },
+            "approve": { "scope": "contexts", "contexts": ["team"] },
+            "approveCapabilities": { "scope": "ceiling" },
+        } }),
+    )
+    .await;
+    ask(
+        t::TASK_DID_TEMPLATES_CREATE_3_1,
+        json!({ "contextId": "team", "template": template_with_callers_key("shared") }),
+    )
+    .await;
+    done("import", import(&w).await);
+    ask(
+        t::TASK_CONTEXTS_UPDATE_DID_1_2,
+        json!({ "id": "team", "did": team }),
+    )
+    .await;
+
+    // The keys of the VTA's own DID, in place, and a passkey and a service there.
+    let own = own_did_of(&mut w).await;
+    let did = json!({ "did": own });
+    let keys = |doc: &Value| doc["verificationMethod"].clone();
+    let before = keys(&document_of(&w, &own).await);
+    for task in [
+        t::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
+        t::TASK_WEBVH_DIDS_REALIGN_KEYS_1_0,
+    ] {
+        done(task, as_caller(&w, task, did.clone()).await);
+    }
+    assert_ne!(keys(&document_of(&w, &own).await), before);
+    let service = with_a_service(&w, &own, 1).await;
+    done("a service", update_document(&w, &own, &service).await);
+    let passkey = SoftAuthenticator::new(0x33);
+    done("a passkey", enrol(&w, &own, &passkey).await);
+    let kept = document_of(&w, &own).await;
+
+    // A backup, and what is lost after it.
+    let bundle = export_backup(&w).await;
+    let gone = json!({ "id": "team", "force": true, "abandonHostCopies": true });
+    let task = t::TASK_CONTEXTS_DELETE_1_2;
+    done(task, as_caller(&w, task, gone).await);
+    let context = || vta_service::contexts::get_context(&w.ctx.contexts_ks, "team");
+    assert!(context().await.unwrap().is_none());
+
+    restore_backup(&w, &bundle).await;
+    assert_eq!(context().await.unwrap().unwrap().did, Some(team));
+    assert_eq!(document_of(&w, &own).await, kept);
+
+    // The entry came back as it was, and is still enough.
+    let mine = get_acl_entry(&w.ctx.acl_ks, &caller()).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(mine.unwrap()).unwrap(),
+        serde_json::to_value(&first).unwrap()
+    );
+    w.token = w.ctx.mint_token(&caller(), "admin", vec![]).await;
+    let service = with_a_service(&w, &own, 2).await;
+    done("after it", update_document(&w, &own, &service).await);
+}
+
+const PASSWORD: &str = "a long enough password";
+
+/// A backup task the caller sends end to end, as a password needs.
+async fn backup_task(w: &World, task: &str, payload: Value) -> Value {
+    let reply = over_tsp(w, task, payload).await;
+    assert!(reply["payload"]["code"].is_null(), "{task}: {reply}");
+    reply["payload"].clone()
+}
+
+/// The descriptor of a backup of `w`, and its chunks.
+async fn export_backup(w: &World) -> (Value, Vec<Value>) {
+    let started = backup_task(
+        w,
+        t::TASK_BACKUP_INITIATE_EXPORT_1_1,
+        json!({ "algorithm": "chunkedTrustTask", "password": PASSWORD }),
+    )
+    .await;
+    let bundle = started["descriptor"].clone();
+    let mut chunks = Vec::new();
+    for index in 0..bundle["chunks"]["chunkCount"].as_u64().unwrap() {
+        let ask = json!({ "bundleId": bundle["bundleId"], "index": index });
+        chunks.push(backup_task(w, t::TASK_BACKUP_GET_CHUNK_1_0, ask).await);
+    }
+    (bundle, chunks)
+}
+
+/// Import `bundle` into `w`, and boot on it.
+async fn restore_backup(w: &World, (bundle, chunks): &(Value, Vec<Value>)) {
+    let started = backup_task(
+        w,
+        t::TASK_BACKUP_INITIATE_IMPORT_1_1,
+        json!({ "algorithm": "chunkedTrustTask", "chunks": bundle["chunks"],
+                "expectedSha256": bundle["expectedSha256"],
+                "expectedSizeBytes": bundle["expectedSizeBytes"] }),
+    )
+    .await;
+    let id = &started["descriptor"]["bundleId"];
+    for chunk in chunks {
+        let mut put = chunk.clone();
+        put["bundleId"] = id.clone();
+        put.as_object_mut().unwrap().remove("expiresAt");
+        backup_task(w, t::TASK_BACKUP_PUT_CHUNK_1_0, put).await;
+    }
+    for (confirm, status) in [(false, "preview"), (true, "committed")] {
+        let ask = json!({ "bundleId": id, "password": PASSWORD, "confirm": confirm });
+        let reply = backup_task(w, t::TASK_BACKUP_FINALIZE_IMPORT_1_1, ask).await;
+        assert_eq!(reply["status"], status, "{reply}");
+    }
+    let state = &w.ctx.state;
+    let seed = state.key_engine.instance_seed_store().get().await;
+    let mut config = state.config.read().await.clone();
+    let applied = vta_service::restore::apply_pending_restore(
+        &state.store,
+        None,
+        vta_service::restore::environment_of(None, false),
+        &seed.unwrap().unwrap(),
+        &mut config,
+    )
+    .await
+    .unwrap();
+    assert!(applied.is_some());
+}
