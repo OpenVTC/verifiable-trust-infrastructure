@@ -80,7 +80,7 @@ pub fn g2_issuer_key_from_did_key(issuer_did: &str) -> Result<PublicKey, AppErro
 /// The issuer must have authorised the key to issue (VTI-KEY-022): it is listed
 /// under `assertionMethod` in the issuer's DID document, or it is a `did:key`'s
 /// own key. A key that is only published, as a retired or revoked one is, does
-/// not count.
+/// not count. The proof must be made for `assertionMethod` too.
 ///
 /// `did:key` issuers resolve locally; `did:webvh` / `did:web` issuers resolve
 /// through `did_resolver` (the verification method's `publicKeyMultibase`, a
@@ -99,6 +99,15 @@ pub async fn resolve_bbs_issuer_key(
         .and_then(|p| p.get("verificationMethod"))
         .and_then(Value::as_str)
         .ok_or_else(|| AppError::Validation("bbs-2023 proof has no `verificationMethod`".into()))?;
+    if credential
+        .pointer("/proof/proofPurpose")
+        .and_then(Value::as_str)
+        != Some(ProofPurpose::AssertionMethod.as_str())
+    {
+        return Err(AppError::Validation(
+            "bbs-2023 proof is not made for `assertionMethod`".into(),
+        ));
+    }
     let refused =
         |e: DataIntegrityError| AppError::Validation(format!("bbs-2023 issuer key refused: {e}"));
     let (vm_did, fragment) = split_vm(vm).map_err(refused)?;
@@ -979,7 +988,9 @@ mod tests {
         let did = issuer_did(&pk);
         let id = did.trim_start_matches("did:key:");
         let resolve = |vm: String| {
-            let vc = json!({ "issuer": did, "proof": { "verificationMethod": vm } });
+            let vc = json!({ "issuer": did, "proof": {
+                "verificationMethod": vm, "proofPurpose": "assertionMethod",
+            } });
             async move { resolve_bbs_issuer_key(None, &vc).await }
         };
         assert_eq!(
@@ -993,6 +1004,48 @@ mod tests {
             format!("{did}#{id}#{id}"),
         ] {
             assert!(resolve(refused.clone()).await.is_err(), "{refused}");
+        }
+    }
+
+    /// The purpose the issuer signed under counts too: a proof made for
+    /// anything but `assertionMethod` issues nothing.
+    #[tokio::test]
+    async fn a_bbs_proof_for_another_purpose_issues_nothing() {
+        let (sk, pk) = issuer_keys();
+        let did = issuer_did(&pk);
+        for (purpose, accepted) in [("assertionMethod", true), ("authentication", false)] {
+            let mut vc = json!({
+                "@context": [
+                    "https://www.w3.org/ns/credentials/v2",
+                    "https://www.w3.org/ns/credentials/examples/v2"
+                ],
+                "type": ["VerifiableCredential", "MembershipCredential"],
+                "issuer": did,
+                "validFrom": "2020-01-01T00:00:00Z",
+                "credentialSubject": { "id": "did:key:zMember", "memberLevel": "gold" }
+            });
+            let mut proof = json!({
+                "type": "DataIntegrityProof",
+                "cryptosuite": "bbs-2023",
+                "created": TEST_CREATED,
+                "verificationMethod": format!("{did}#{}", did.trim_start_matches("did:key:")),
+                "proofPurpose": purpose,
+                "@context": vc["@context"],
+            });
+            let value =
+                bbs_tx::create_base_proof_value(&vc, &proof, MANDATORY, &sk, &pk, TEST_HMAC)
+                    .unwrap();
+            proof.as_object_mut().unwrap().remove("@context");
+            proof["proofValue"] = json!(value);
+            vc["proof"] = proof;
+
+            let (_dir, _store, vault) = fresh_vault();
+            let body = serde_json::to_vec(&vc).unwrap();
+            let outcome = match resolve_bbs_issuer_key(None, &vc).await {
+                Ok(key) => receive_bbs(&vault, "bbs-p", &body, &key, None, Utc::now()).await,
+                Err(e) => Err(e),
+            };
+            assert_eq!(outcome.is_ok(), accepted, "{purpose}: {:?}", outcome.err());
         }
     }
 }
