@@ -68,7 +68,6 @@ use vta_sdk::protocols::credential_exchange::{
     RequestedCredentialSummary,
 };
 
-use crate::acl::Role;
 use crate::audit::audit;
 use crate::auth::AuthClaims;
 use crate::error::AppError;
@@ -145,18 +144,14 @@ fn thread_of(doc: &TrustTask<Value>) -> String {
 /// authority over its own contexts, never the counterparty's. Holder-key
 /// resolution is still ACL-gated to the subject's context.
 async fn own_authority(state: &AppState) -> AuthClaims {
-    AuthClaims {
-        did: state
-            .config
-            .read()
-            .await
-            .vta_did
-            .clone()
-            .unwrap_or_else(|| "vta:self".into()),
-        role: Role::Admin,
-        allowed_contexts: Vec::new(),
-        ..Default::default()
-    }
+    let own = state
+        .config
+        .read()
+        .await
+        .vta_did
+        .clone()
+        .unwrap_or_else(|| "vta:self".into());
+    crate::operations::internal_authority::claims_everywhere(&own)
 }
 
 /// Sign `payload` as a `type_uri` step from this VTA to `recipient`, on
@@ -1000,7 +995,7 @@ mod tests {
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
         let operator = AuthClaims {
             did: "did:key:z6MkOperator".into(),
-            role: Role::Admin,
+            role: crate::acl::Role::Admin,
             ..Default::default()
         };
         let query: QueryBody =
@@ -1084,7 +1079,7 @@ mod tests {
 
         let operator = AuthClaims {
             did: "did:key:z6MkOperator".into(),
-            role: Role::Admin,
+            role: crate::acl::Role::Admin,
             ..Default::default()
         };
         {

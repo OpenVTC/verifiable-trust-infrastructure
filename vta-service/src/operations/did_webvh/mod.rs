@@ -939,13 +939,11 @@ pub(crate) async fn ensure_may_mint(
     acl_ks: Option<&KeyspaceHandle>,
     auth: &AuthClaims,
 ) -> Result<(), AppError> {
-    use vti_common::acl::{Capability, entry_has_capability, get_acl_entry, role_has_capability};
+    use vti_common::acl::{Capability, get_acl_entry};
 
     let may_mint = match acl_ks {
         Some(ks) => match get_acl_entry(ks, &auth.did).await {
-            Ok(Some(entry)) => entry_has_capability(&entry, Capability::KeyMint),
-            // No entry: the role decides, as it does at every other gate.
-            Ok(None) => role_has_capability(&auth.role, Capability::KeyMint),
+            Ok(entry) => auth.holds(entry.as_ref(), Capability::KeyMint),
             // A store error must not become a grant.
             Err(e) => {
                 tracing::error!(
@@ -955,7 +953,8 @@ pub(crate) async fn ensure_may_mint(
                 false
             }
         },
-        None => role_has_capability(&auth.role, Capability::KeyMint),
+        // No entries to read: only claims that stand without one.
+        None => auth.holds(None, Capability::KeyMint),
     };
     if may_mint {
         Ok(())
@@ -3160,10 +3159,10 @@ mod tests {
             did: "did:key:z6MkCtxAAdmin".to_string(),
             role: Role::Admin,
             allowed_contexts: vec!["ctx-a".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
 
@@ -3186,10 +3185,10 @@ mod tests {
             did: "did:key:z6MkCtxBAdmin".to_string(),
             role: Role::Admin,
             allowed_contexts: vec!["ctx-b".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         hide_unreachable(&auth_b, &record.context_id, did)
@@ -3201,10 +3200,10 @@ mod tests {
             did: did.to_string(),
             role,
             allowed_contexts: vec!["acme".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         }
     }

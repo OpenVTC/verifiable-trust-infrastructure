@@ -702,6 +702,8 @@ mod tests {
             },
             role: Role::Admin,
             allowed_contexts: contexts.iter().map(|c| c.to_string()).collect(),
+            session_id: "internal:test".into(),
+            amr: vec!["internal".into()],
             ..Default::default()
         }
     }

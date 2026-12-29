@@ -31,7 +31,6 @@ use std::time::Duration;
 
 use rand::RngExt as _;
 use tokio::time::Instant;
-use vti_common::acl::Role;
 
 use crate::auth::AuthClaims;
 use crate::operations::room_revocation::{self, OutstandingDelivery};
@@ -221,13 +220,7 @@ pub(crate) async fn redeliver(state: &AppState, d: &OutstandingDelivery) -> Atte
 /// persona's key lives in — the persona's own scope and no wider. A key in no context is one
 /// only an unrestricted administrator reaches, which is what this agent's own authority is.
 async fn acting_as(state: &AppState, persona: &str) -> Result<AuthClaims, String> {
-    let own = AuthClaims {
-        did: ACTOR.to_string(),
-        role: Role::Admin,
-        allowed_contexts: Vec::new(),
-        session_id: ACTOR.to_string(),
-        ..Default::default()
-    };
+    let own = crate::operations::internal_authority::claims_everywhere(ACTOR);
     let key = crate::operations::persona::persona_signing_key(
         crate::operations::persona::PersonaStores::from_state(state),
         &own,

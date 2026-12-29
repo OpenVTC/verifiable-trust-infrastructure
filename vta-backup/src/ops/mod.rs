@@ -120,14 +120,13 @@ async fn dump_rows(ks: &KeyspaceHandle) -> Result<Vec<(Vec<u8>, Vec<u8>)>, AppEr
 /// and `chunkedTrustTask` Trust Tasks), so no transport can skip it.
 ///
 /// Reads the caller's ACL entry, so a super-admin narrowed without
-/// `key-export` is refused; with no entry the role decides; a store error
-/// refuses.
+/// `key-export` is refused, and so is a caller whose entry is gone; the
+/// offline command line is judged by its role; a store error refuses.
 async fn require_key_export(target: &BackupTarget<'_>, auth: &AuthClaims) -> Result<(), AppError> {
-    use vti_common::acl::{Capability, entry_has_capability, get_acl_entry, role_has_capability};
+    use vti_common::acl::{Capability, get_acl_entry};
     let acl_ks = target.keyspace(vta_keyspaces::ACL)?;
     let may = match get_acl_entry(&acl_ks, &auth.did).await {
-        Ok(Some(entry)) => entry_has_capability(&entry, Capability::KeyExport),
-        Ok(None) => role_has_capability(&auth.role, Capability::KeyExport),
+        Ok(entry) => auth.holds(entry.as_ref(), Capability::KeyExport),
         Err(e) => {
             tracing::error!(error = %e, did = %auth.did, "could not read the ACL entry for the backup key-export check; refusing");
             false

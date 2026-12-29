@@ -460,10 +460,10 @@ mod tests {
             did: "did:key:zTestCli".into(),
             role: crate::acl::Role::Admin,
             allowed_contexts: Vec::new(),
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         }
     }
@@ -478,10 +478,10 @@ mod tests {
             did: "did:key:zTestCaller".into(),
             role,
             allowed_contexts: contexts.iter().map(|c| (*c).to_string()).collect(),
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         }
     }

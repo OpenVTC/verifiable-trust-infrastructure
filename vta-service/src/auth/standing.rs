@@ -141,6 +141,17 @@ pub(crate) fn require_unchanged(auth: &AuthClaims, entry: &AclEntry) -> Result<(
     Err(changed(auth))
 }
 
+/// Refuse a caller whose own entry, just read as `entry`, is gone although its
+/// claims confer something ([`AuthClaims::lost_its_entry`]). For a check that
+/// reads the entry for a limit of its own: a missing entry has no limits, and
+/// must not read as an unlimited one.
+pub(crate) fn require_entry(auth: &AuthClaims, entry: Option<&AclEntry>) -> Result<(), AppError> {
+    if auth.lost_its_entry(entry) {
+        return Err(changed(auth));
+    }
+    Ok(())
+}
+
 fn changed(auth: &AuthClaims) -> AppError {
     AppError::Forbidden(format!(
         "the access of {} changed while this request was under way; send it again",

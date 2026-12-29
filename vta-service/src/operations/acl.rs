@@ -845,8 +845,7 @@ pub async fn caller_has_capability(
     cap: Capability,
 ) -> bool {
     match get_acl_entry(acl_ks, &auth.did).await {
-        Ok(Some(entry)) => vti_common::acl::entry_has_capability(&entry, cap),
-        Ok(None) => vti_common::acl::role_has_capability(&auth.role, cap),
+        Ok(entry) => auth.holds(entry.as_ref(), cap),
         Err(e) => {
             tracing::error!(
                 error = %e, did = %auth.did, capability = ?cap,
