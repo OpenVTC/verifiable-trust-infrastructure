@@ -34,7 +34,7 @@
 //!   request is found says nothing by itself.
 //!   A member who has changed keys was admitted as they were, so the request or
 //!   the direct admission is found under every DID they have gone by, from the
-//!   moves in the audit log ([`crate::audit_index::member_history`]).
+//!   moves on record ([`crate::members::moves`]).
 //! - `underReview` is `true` when a statement that counted toward the member's
 //!   admission has since been withdrawn.
 //! - `depth` is `0` for a genesis member and one more than the shallowest
@@ -65,9 +65,10 @@ use vti_common::store::KeyspaceHandle;
 
 use super::{revocation, vetters};
 use crate::acl::get_acl_entry;
-use crate::audit_index::{DidMove, MemberHistory, member_history};
+use crate::audit_index::{MemberHistory, member_history};
 use crate::endorsements::{VETTER_GRANT_ROW_TYPE, endorsements_by_type};
 use crate::join::{JoinRequest, JoinStatus, get_vetting_facts, list_join_requests};
+use crate::members::moves::Moves;
 use crate::members::storage::{get_member, list_members};
 use crate::policy::{CompiledPolicy, PolicyPurpose, evaluate, load_active_compiled};
 use crate::server::AppState;
@@ -237,39 +238,6 @@ struct Admission {
     under_review: bool,
 }
 
-/// The moves from one DID to another, for following a member through them.
-struct Moves<'a> {
-    all: &'a [DidMove],
-    /// By the DID left: positions in `all`, which is oldest first.
-    from: HashMap<&'a str, Vec<usize>>,
-}
-
-impl<'a> Moves<'a> {
-    fn new(all: &'a [DidMove]) -> Self {
-        let mut from: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (i, m) in all.iter().enumerate() {
-            from.entry(&m.from).or_default().push(i);
-        }
-        Self { all, from }
-    }
-
-    /// Every DID that whoever went by `did` at `at` has gone by since, `did`
-    /// first. Each move is followed at most once, so moves in a circle end.
-    fn names_since(&self, did: &'a str, at: DateTime<Utc>) -> Vec<&'a str> {
-        let mut names = vec![did];
-        let mut next = 0;
-        while let Some(&i) = self
-            .from
-            .get(names[names.len() - 1])
-            .and_then(|own| own.iter().find(|&&i| i >= next && self.all[i].at >= at))
-        {
-            names.push(&self.all[i].to);
-            next = i + 1;
-        }
-        names
-    }
-}
-
 /// The eligibility facts of every active member.
 pub async fn eligibility_facts(
     state: &AppState,
@@ -282,11 +250,11 @@ pub async fn eligibility_facts(
         .collect();
 
     let history = member_history(&state.audit_ks, &state.audit_index_ks).await?;
-    let moves = Moves::new(&history.moves);
+    let moves = Moves::read(&state.members_ks, &history.moves).await?;
     // When each DID's holder was last admitted without a join request.
-    let mut direct: HashMap<&str, DateTime<Utc>> = HashMap::new();
+    let mut direct: HashMap<String, DateTime<Utc>> = HashMap::new();
     for (did, at) in &history.admitted_directly {
-        for name in moves.names_since(did, *at) {
+        for name in moves.since(did, *at) {
             direct.insert(name, *at);
         }
     }
@@ -297,12 +265,12 @@ pub async fn eligibility_facts(
             continue;
         }
         // A request names the DID its applicant had that day.
-        for name in moves.names_since(&request.applicant_did, request.submitted_at) {
+        for name in moves.since(&request.applicant_did, request.submitted_at) {
             let newer = admitting
-                .get(name)
+                .get(&name)
                 .is_none_or(|seen| seen.submitted_at < request.submitted_at);
             if newer {
-                admitting.insert(name.to_string(), request.clone());
+                admitting.insert(name, request.clone());
             }
         }
     }
@@ -348,7 +316,14 @@ pub async fn eligibility_facts(
             id.as_ref()
                 .is_some_and(|id| withdrawn.contains(&(issuer.clone(), id.clone())))
         });
-        let mut counted_vetters: Vec<String> = counted.into_iter().map(|(i, _)| i).collect();
+        // A vetter who has moved to a new key since is the same vetter.
+        let mut counted_vetters: Vec<String> = counted
+            .into_iter()
+            .map(|(issuer, _)| match request {
+                Some(r) => moves.now(&issuer, r.submitted_at),
+                None => issuer,
+            })
+            .collect();
         counted_vetters.sort();
         counted_vetters.dedup();
         admissions.insert(
@@ -464,15 +439,16 @@ async fn taken_back(
     let Some(member) = get_member(&state.members_ks, did).await? else {
         return Ok(false);
     };
-    let moves = Moves::new(&history.moves);
+    let moves = Moves::read(&state.members_ks, &history.moves).await?;
     let grants: Vec<_> = endorsements_by_type(&state.endorsements_ks, VETTER_GRANT_ROW_TYPE)
         .await?
         .into_iter()
         .filter(|g| {
             vetters::recorded_during_membership(g, &member)
                 && moves
-                    .names_since(&g.subject_did, g.created_at)
-                    .contains(&did)
+                    .since(&g.subject_did, g.created_at)
+                    .iter()
+                    .any(|name| name == did)
         })
         .collect();
     Ok(grants.iter().any(|g| {
@@ -781,31 +757,6 @@ mod tests {
             decide(&wrong_package, &facts(AdmittedVia::Genesis, false)).unwrap(),
             Decision::Undecided(_)
         ));
-    }
-
-    #[test]
-    fn a_member_is_followed_through_every_did_since() {
-        let t0 = Utc::now();
-        let at = |s| t0 + Duration::seconds(s);
-        let all: Vec<DidMove> = [
-            ("a", "b", 10),
-            ("b", "c", 20),
-            ("a", "z", 40),
-            ("c", "a", 50),
-        ]
-        .into_iter()
-        .map(|(from, to, s)| DidMove {
-            from: from.into(),
-            to: to.into(),
-            at: at(s),
-        })
-        .collect();
-        let moves = Moves::new(&all);
-        let names = |did, s| moves.names_since(did, at(s));
-        assert_eq!(names("a", 5), ["a", "b", "c", "a"], "and a circle ends");
-        assert_eq!(names("a", 30), ["a", "z"], "someone else, later");
-        assert_eq!(names("b", 30), ["b"]);
-        assert_eq!(names("nobody", 5), ["nobody"]);
     }
 
     fn admission(via: AdmittedVia, vetters: &[&str]) -> Admission {

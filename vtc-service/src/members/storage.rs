@@ -133,6 +133,7 @@ pub(crate) async fn move_member(
         .require_absent(member_key(new_did))
         .insert(member_key(new_did), &member)?
         .remove(member_key(old_did));
+    super::moves::record(ks, &mut batch, old_did, new_did).await?;
     match ks.apply_batch(batch).await? {
         BatchOutcome::Applied => {
             crate::admin_events::notify(crate::admin_events::Topic::Members);

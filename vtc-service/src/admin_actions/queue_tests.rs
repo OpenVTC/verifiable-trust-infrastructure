@@ -14,6 +14,7 @@ use vti_rooms_dtg::test_support::Party;
 use super::queues::{decide_as, item, items_of_kind, join_changed};
 use super::summary::{KIND_JOIN_REVIEW, KIND_VETTING_REVIEW};
 use super::{Category, ClosedReason, Decided, DecisionError, Status};
+use crate::acl::move_tests::move_by;
 use crate::acl::{AdminAuthority, AdminRole, VtcAclEntry, VtcRole, get_acl_entry, store_acl_entry};
 use crate::join::{JoinRequest, JoinStatus, get_join_request, store_join_request};
 use crate::members::{Member, get_member, store_member};
@@ -293,6 +294,15 @@ struct Withdrawal {
 /// A member admitted on a vetting statement, whose vetter then withdraws it
 /// (`vtc/vetting/revoke-statement`): `needsReview`.
 async fn withdrawn(state: &AppState) -> Withdrawal {
+    let w = admitted(state).await;
+    withdraw_statement(state, &w).await;
+    w
+}
+
+const STATEMENT: &str = "urn:uuid:9a7b6c5d-4e3f-4a2b-8c1d-0e9f8a7b6c5d";
+
+/// A member admitted on a vetting statement that still stands.
+async fn admitted(state: &AppState) -> Withdrawal {
     let vetter = Party::new();
     let member = Party::new();
     seed(state, &vetter.did, AdminAuthority::none()).await;
@@ -302,13 +312,12 @@ async fn withdrawn(state: &AppState) -> Withdrawal {
     store_join_request(&state.join_requests_ks, &req)
         .await
         .unwrap();
-    let statement_id = "urn:uuid:9a7b6c5d-4e3f-4a2b-8c1d-0e9f8a7b6c5d";
     let facts = crate::vetting::VettingFacts {
         criterion_id: "vetted".into(),
         requirements_digest: "z".into(),
         applicant_digest_matches: true,
         statements: vec![crate::vetting::VettingStatementFact {
-            id: Some(statement_id.into()),
+            id: Some(STATEMENT.into()),
             issuer: Some(vetter.did.clone()),
             verified: true,
             eligible: true,
@@ -329,22 +338,62 @@ async fn withdrawn(state: &AppState) -> Withdrawal {
     crate::join::store_vetting_facts(&state.join_requests_ks, req.id, &facts, Utc::now())
         .await
         .unwrap();
-    let body: vta_sdk::protocols::vetting::revoke_statement::v0_1::Payload =
-        serde_json::from_value(json!({
-            "statementId": statement_id,
-            "statementDigestMultibase":
-                dtg_credentials::digest_multibase_json(&json!({ "statement": 1 })).unwrap(),
-            "reason": "mistake",
-        }))
-        .unwrap();
-    crate::vetting::revocation::withdraw(state, &vetter.did, &body)
-        .await
-        .unwrap();
     Withdrawal {
         vetter,
         member,
         request: req.id,
     }
+}
+
+/// The vetter of `w` withdraws their statement.
+async fn withdraw_statement(state: &AppState, w: &Withdrawal) {
+    let body: vta_sdk::protocols::vetting::revoke_statement::v0_1::Payload =
+        serde_json::from_value(json!({
+            "statementId": STATEMENT,
+            "statementDigestMultibase":
+                dtg_credentials::digest_multibase_json(&json!({ "statement": 1 })).unwrap(),
+            "reason": "mistake",
+        }))
+        .unwrap();
+    crate::vetting::revocation::withdraw(state, &w.vetter.did, &body)
+        .await
+        .unwrap();
+}
+
+/// A member who has moved to a new key since they joined is found by the DID
+/// they go by now.
+#[tokio::test]
+async fn a_withdrawal_reaches_a_member_who_moved_to_a_new_key() {
+    let vtc = vtc().await;
+    admin(&vtc.state).await;
+    let w = admitted(&vtc.state).await;
+    let (second, third) = (Party::new(), Party::new());
+    move_by(true, &vtc.state, &w.member, &second).await;
+    move_by(false, &vtc.state, &second, &third).await;
+    withdraw_statement(&vtc.state, &w).await;
+    let items = items_of_kind(&vtc.state, KIND_VETTING_REVIEW).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].subject, third.did);
+}
+
+/// A review decided for good stays decided when the member moves to a new key.
+#[tokio::test]
+async fn a_decided_review_is_not_raised_again_under_a_new_key() {
+    let vtc = vtc().await;
+    let a = admin(&vtc.state).await;
+    let w = withdrawn(&vtc.state).await;
+    let rec = items_of_kind(&vtc.state, KIND_VETTING_REVIEW)
+        .await
+        .remove(0);
+    decide_as(&vtc.state, &a.did, &rec.id, true, None)
+        .await
+        .unwrap();
+    move_by(true, &vtc.state, &w.member, &Party::new()).await;
+    super::sweep_once(&vtc.state).await.unwrap();
+    assert_eq!(
+        items_of_kind(&vtc.state, KIND_VETTING_REVIEW).await.len(),
+        1
+    );
 }
 
 #[tokio::test]

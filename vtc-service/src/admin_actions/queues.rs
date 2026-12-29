@@ -814,21 +814,28 @@ async fn try_raise_vetting_reviews(
     state: &AppState,
     open: Option<&std::collections::HashSet<String>>,
 ) -> Result<(), AppError> {
-    use crate::vetting::ops::{RevocationReviewState, revocation_rows};
+    use crate::vetting::ops::{RevocationReviewState, revocation_rows_with_names};
     let community = community_did(state).await;
-    for row in revocation_rows(state).await? {
+    for (row, names) in revocation_rows_with_names(state).await? {
         if row.review_state != RevocationReviewState::NeedsReview {
             continue;
         }
         for member in &row.affected_members {
             let key = vetting_key(&row.issuer, &row.statement_id, member);
-            if open.is_some_and(|o| o.contains(&key))
-                || state
+            if open.is_some_and(|o| o.contains(&key)) {
+                continue;
+            }
+            // Decided for good, under whichever DID the member had then.
+            let mut decided = false;
+            for name in names.get(member).into_iter().flatten() {
+                let key = vetting_key(&row.issuer, &row.statement_id, name);
+                decided |= state
                     .admin_actions_ks
                     .get_raw(done_key(&key))
                     .await?
-                    .is_some()
-            {
+                    .is_some();
+            }
+            if decided {
                 continue;
             }
             let act = Act::VettingReview;

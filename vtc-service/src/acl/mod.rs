@@ -13,7 +13,7 @@ pub mod granting;
 pub mod group_grant;
 pub mod migrate;
 #[cfg(test)]
-mod move_tests;
+pub(crate) mod move_tests;
 pub(crate) mod moves;
 /// The operations its Trust Tasks run, over their generated payloads (#2574).
 pub(crate) mod ops;

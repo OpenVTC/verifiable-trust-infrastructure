@@ -3693,12 +3693,10 @@ async fn an_origin_that_is_not_on_record_is_unknown() {
                 ks.remove(key).await.unwrap();
             }
         }
-        for seed in [founder, moved] {
+        // The move itself is on record beside the member records.
+        for (seed, via) in [(founder, "unknown"), (moved, "open")] {
             let facts = eligibility_of(&fix, seed).await;
-            assert_eq!(
-                serde_json::to_value(&facts).unwrap()["admittedVia"],
-                "unknown"
-            );
+            assert_eq!(serde_json::to_value(&facts).unwrap()["admittedVia"], via);
             assert_eq!(facts.depth, None);
         }
         let sweep = run_sweep(&fix.state).await.unwrap();
