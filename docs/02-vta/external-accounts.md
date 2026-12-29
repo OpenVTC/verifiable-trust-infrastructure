@@ -70,8 +70,9 @@ so an unbound caller with a bad key learns only `sealingKeyInvalid` — decoding
 it to exactly 1568 bytes and running the FIPS 203 §7.2 modulus check; either
 failure is `external/credentials/issue:sealingKeyInvalid`. A caller whose DID
 document lists ML-DSA methods under `authentication` must sign the request with
-one of them (else `permissionDenied`); a `did:key` caller is not checked, and a
-document that cannot be resolved refuses. The answer is sealed transfer **v3**
+one of them (else `permissionDenied`); a `did:key` caller is not checked. A
+document that cannot be resolved refuses, and so does a key listed there that
+cannot be read; the refusal names it. The answer is sealed transfer **v3**
 (ML-KEM-1024, HKDF-SHA384, AES-256-GCM) to that key alone — never to a key the
 caller's DID publishes, and `0.5` has no `noKeyAgreement`. `responseTooLarge`
 is computed for the v3 answer, after the key is checked, so a malformed key

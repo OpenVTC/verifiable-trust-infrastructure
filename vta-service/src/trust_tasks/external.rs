@@ -1926,7 +1926,8 @@ fn request_sealing_key(
 /// be made by one of them, so a request for a post-quantum seal is not signed
 /// with a classical key a quantum adversary could forge. A `did:key` is one
 /// key, the one that signed, and needs no resolution. A document that cannot
-/// be resolved refuses the request: the check is not skipped.
+/// be resolved, or an `authentication` key in it that cannot be read, refuses
+/// the request: the check is not skipped.
 pub(super) async fn require_post_quantum_signer(
     state: &AppState,
     doc: &TrustTask<Value>,
@@ -1947,7 +1948,7 @@ pub(super) async fn require_post_quantum_signer(
         .map_err(|e| format!("{signer} could not be resolved to check its signing key: {e}"))?;
     let document = serde_json::to_value(&resolved.doc)
         .map_err(|e| format!("{signer}'s DID document could not be read: {e}"))?;
-    let ml_dsa = ml_dsa_authentication_methods(&document, signer);
+    let ml_dsa = ml_dsa_authentication_methods(&document, signer)?;
     if ml_dsa.is_empty() {
         return Ok(());
     }
@@ -1970,26 +1971,9 @@ pub(super) async fn require_post_quantum_signer(
 }
 
 /// The absolute ids of the ML-DSA methods `document` lists under
-/// `authentication`, embedded or referenced. A key is read as the proof
-/// verifier reads it: `publicKeyMultibase`, or without one `publicKeyJwk`.
-fn ml_dsa_authentication_methods(document: &Value, did: &str) -> Vec<String> {
-    use affinidi_crypto::KeyType as JwkKeyType;
-    use vta_sdk::keys::KeyType;
-    let is_ml_dsa = |vm: &Value| match vm.get("publicKeyMultibase").and_then(Value::as_str) {
-        Some(multibase) => matches!(
-            KeyType::from_public_multibase(multibase),
-            Some(KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87)
-        ),
-        None => vm
-            .get("publicKeyJwk")
-            .and_then(|jwk| serde_json::from_value::<affinidi_crypto::JWK>(jwk.clone()).ok())
-            .is_some_and(|jwk| {
-                matches!(
-                    jwk.key_type(),
-                    JwkKeyType::MlDsa44 | JwkKeyType::MlDsa65 | JwkKeyType::MlDsa87
-                )
-            }),
-    };
+/// `authentication`, embedded or referenced. A key that cannot be read refuses,
+/// naming its method: it may be the ML-DSA key this check looks for.
+fn ml_dsa_authentication_methods(document: &Value, did: &str) -> Result<Vec<String>, String> {
     let methods = document
         .get("verificationMethod")
         .and_then(Value::as_array)
@@ -2021,11 +2005,46 @@ fn ml_dsa_authentication_methods(document: &Value, did: &str) -> Vec<String> {
             },
             _ => continue,
         };
-        if vm.as_ref().is_some_and(is_ml_dsa) && !out.contains(&id) {
+        let Some(mut vm) = vm else { continue };
+        vm["id"] = json!(id);
+        let ml_dsa = is_ml_dsa_method(&vm).map_err(|e| {
+            format!("{id}, listed under authentication, has a key that cannot be read: {e}")
+        })?;
+        if ml_dsa && !out.contains(&id) {
             out.push(id);
         }
     }
-    out
+    Ok(out)
+}
+
+/// Whether `method` publishes an ML-DSA key, read as the proof verifier reads
+/// it. An error is a key that cannot be read, unless the method shows it is of
+/// another type: a JWK whose `kty` is `EC`, `OKP` or `RSA`, or a method of an
+/// older type, which publishes neither `publicKeyMultibase` nor `publicKeyJwk`.
+fn is_ml_dsa_method(method: &Value) -> Result<bool, String> {
+    use affinidi_crypto::ml_dsa::ParameterSet;
+    let read =
+        serde_json::from_value::<affinidi_did_common::verification_method::VerificationMethod>(
+            method.clone(),
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|m| m.decode_public_key().map_err(|e| e.to_string()));
+    let error = match read {
+        Ok((codec, _)) => {
+            return Ok(ParameterSet::from_public_codec(codec).is_some());
+        }
+        Err(e) => e,
+    };
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_owned();
+    let another_type = match (method.get("publicKeyMultibase"), method.get("publicKeyJwk")) {
+        (None, None) => !matches!(
+            text(method.get("type")).as_str(),
+            "Multikey" | "JsonWebKey" | "JsonWebKey2020"
+        ),
+        (None, Some(jwk)) => matches!(text(jwk.get("kty")).as_str(), "EC" | "OKP" | "RSA"),
+        (Some(_), _) => false,
+    };
+    if another_type { Ok(false) } else { Err(error) }
 }
 
 /// A method id made absolute against `did` (`#key-2` → `<did>#key-2`).
@@ -2585,50 +2604,85 @@ mod tests {
             "assertionMethod": ["#key-0"],
         });
         assert_eq!(
-            ml_dsa_authentication_methods(&doc, did),
+            ml_dsa_authentication_methods(&doc, did).unwrap(),
             vec![format!("{did}#key-2")]
         );
         let mut classical = doc.clone();
         classical["authentication"] = json!(["#key-0"]);
         classical["assertionMethod"] = json!([format!("{did}#key-2")]);
-        assert!(ml_dsa_authentication_methods(&classical, did).is_empty());
+        assert!(
+            ml_dsa_authentication_methods(&classical, did)
+                .unwrap()
+                .is_empty()
+        );
         let mut embedded = doc.clone();
         embedded["authentication"] = json!([vm("#pq", &ml_dsa)]);
         assert_eq!(
-            ml_dsa_authentication_methods(&embedded, did),
+            ml_dsa_authentication_methods(&embedded, did).unwrap(),
             vec![format!("{did}#pq")]
         );
     }
 
+    /// The ML-DSA methods of a document whose one `authentication` method
+    /// publishes its key as `key`.
+    fn ml_dsa_methods_of(key: Value) -> Result<Vec<String>, String> {
+        let did = "did:web:issuer.example";
+        let mut vm = json!({ "id": format!("{did}#pq"), "type": "JsonWebKey", "controller": did });
+        vm.as_object_mut()
+            .unwrap()
+            .extend(key.as_object().unwrap().clone());
+        let doc = json!({ "id": did, "verificationMethod": [vm], "authentication": ["#pq"] });
+        ml_dsa_authentication_methods(&doc, did)
+    }
+
     /// An ML-DSA key published as a `publicKeyJwk` (RFC 9964) counts as one
-    /// published as a Multikey does; a classical JWK does not.
+    /// published as a Multikey does; a key of another type does not.
     #[test]
     fn ml_dsa_authentication_methods_are_read_from_a_jwk() {
         use affinidi_crypto::ml_dsa::{ParameterSet, public_jwk};
-        let did = "did:web:issuer.example";
-        let listed = |jwk: Value| {
-            let vm = json!({
-                "id": format!("{did}#pq"), "type": "JsonWebKey", "controller": did,
-                "publicKeyJwk": jwk,
-            });
-            let doc = json!({
-                "id": did,
-                "verificationMethod": [vm],
-                "authentication": ["#pq"],
-            });
-            ml_dsa_authentication_methods(&doc, did)
-        };
-        for set in [
-            ParameterSet::MlDsa44,
-            ParameterSet::MlDsa65,
-            ParameterSet::MlDsa87,
-        ] {
+        for set in ParameterSet::ALL {
             let key = set.generate(Some(&[0x5a; 32]));
-            let jwk = serde_json::to_value(public_jwk(set, &key.public_bytes).unwrap()).unwrap();
-            assert_eq!(listed(jwk), vec![format!("{did}#pq")], "{set}");
+            let jwk = public_jwk(set, &key.public_bytes).unwrap();
+            assert_eq!(
+                ml_dsa_methods_of(json!({ "publicKeyJwk": jwk })).unwrap(),
+                ["did:web:issuer.example#pq"],
+                "{set}"
+            );
         }
         let x = "Xx4_L89E6RsyvDTzN9wuN3cDwgifPkXMgFJv_HMIxdk";
-        assert!(listed(json!({ "kty": "OKP", "crv": "Ed25519", "x": x })).is_empty());
+        for other in [
+            json!({ "publicKeyJwk": { "kty": "OKP", "crv": "Ed25519", "x": x } }),
+            json!({ "publicKeyJwk": { "kty": "RSA", "n": "AQAB", "e": "AQAB" } }),
+            json!({
+                "type": "Ed25519VerificationKey2018",
+                "publicKeyBase58": "H3C2AVvLMv6gmMNam3uVAjZpfkcJCwDwnZn6z3wXmqPV",
+            }),
+        ] {
+            assert!(
+                ml_dsa_methods_of(other.clone()).unwrap().is_empty(),
+                "{other}"
+            );
+        }
+    }
+
+    /// A key that cannot be read may be the ML-DSA key the check looks for, so
+    /// it refuses and names its method.
+    #[test]
+    fn an_authentication_key_that_cannot_be_read_refuses_and_is_named() {
+        for key in [
+            json!({ "publicKeyJwk": { "kty": "AKP", "alg": "ML-DSA-87" } }),
+            json!({ "publicKeyJwk": { "kty": "AKP", "alg": "ML-DSA-99", "pub": "AAAA" } }),
+            json!({ "publicKeyJwk": { "kty": "AKP", "alg": "ML-DSA-87", "pub": "AAAA" } }),
+            json!({ "publicKeyJwk": { "alg": "ML-DSA-87", "pub": "AAAA" } }),
+            json!({ "publicKeyJwk": { "kty": "akp", "alg": "ML-DSA-87", "pub": "AAAA" } }),
+            json!({ "type": "Multikey" }),
+            json!({ "type": "JsonWebKey" }),
+            json!({ "publicKeyMultibase": "not multibase" }),
+            json!({ "publicKeyMultibase": 7 }),
+        ] {
+            let why = ml_dsa_methods_of(key.clone()).expect_err(&key.to_string());
+            assert!(why.contains("did:web:issuer.example#pq"), "{key}: {why}");
+        }
     }
 
     /// A `did:key` caller is one key, the one that signed: item 0's signer
