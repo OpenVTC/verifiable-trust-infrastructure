@@ -721,6 +721,9 @@ vta/did-templates/update/3.2
 vta/did-templates/update/3.3
 vta/did-templates/update/3.4
 vta/dids/attest/0.1
+vta/dids/changes/abort/0.1 = an administrator asks the VTA to stop a key change; the VTA checks the caller's authority, never the signature as an approval
+vta/dids/changes/advance/0.1 = an administrator says a service did its part; the VTA counts it only after its own bound step-up, never on the signature
+vta/dids/changes/list/0.1 = asks which key changes are open and how far each has come; it changes nothing
 vta/dids/create/1.2
 vta/dids/create/1.3
 vta/dids/create/1.4
@@ -746,6 +749,7 @@ vta/dids/keys/revoke/1.5
 vta/dids/keys/rotate/1.1
 vta/dids/keys/rotate/1.2
 vta/dids/keys/rotate/1.3
+vta/dids/keys/rotate/1.6 = as 1.3: the key change is approved by its bound step-up, never by the signature on the request
 vta/dids/list/0.1
 vta/dids/methods/list/0.1
 vta/dids/posture/set/1.0

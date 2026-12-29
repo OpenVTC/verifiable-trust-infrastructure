@@ -1007,7 +1007,8 @@ pub const PENDING_KEY_DESTROYED_ACTION: &str = "did.keys.pendingDestroyed";
 /// it is refusing that the key ever gained another. That is checked here —
 /// a pending key is refused destruction, and its plan kept, if a custodian
 /// record already binds the plan's keys (the plan was applied and must not be
-/// reaped) — and each destroyed key is audited with its public key, never its
+/// reaped; keys only staged for a holder are left to the pass that destroys
+/// them, [`only_staged_by`](crate::operations::dids::role_keys::only_staged_by)) — and each destroyed key is audited with its public key, never its
 /// path. Its path is never allocated again, so nothing derives it afterwards.
 pub async fn destroy_pending_role_keys(
     keys_ks: &KeyspaceHandle,
@@ -1017,7 +1018,9 @@ pub async fn destroy_pending_role_keys(
     if plan.pending_keys.is_empty() {
         return Ok(0);
     }
-    if crate::operations::dids::role_keys::plan_has_bound_keys(keys_ks, &plan.preview_id).await? {
+    let staged =
+        crate::operations::dids::role_keys::only_staged_by(keys_ks, &plan.preview_id).await?;
+    let Some(staged) = staged else {
         error!(
             security_alert = true,
             preview_id = %plan.preview_id,
@@ -1038,8 +1041,15 @@ pub async fn destroy_pending_role_keys(
             "plan `{}` has keys bound to an identity; it is not reaped",
             plan.preview_id
         )));
-    }
+    };
     for key in &plan.pending_keys {
+        // Recorded for a holder: destroyed with its record, not with the plan.
+        if key
+            .fragment()
+            .is_ok_and(|f| staged.iter().any(|id| id.ends_with(&format!("#{f}"))))
+        {
+            continue;
+        }
         match &key.material {
             vta_key_roles::role_keys::PendingMaterial::Derived { context_id, .. } => {
                 let detail = format!(

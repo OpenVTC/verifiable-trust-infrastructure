@@ -370,7 +370,7 @@ fn deferred(why: impl Into<String>) -> Judged {
 /// The initiator's authority as it stands now: their live ACL entry's role
 /// and act scope, as a session of theirs would carry it. `None` when no entry
 /// is present, or it has expired.
-async fn initiator_claims(deps: &AppendDeps<'_>, initiator: &str) -> Option<AuthClaims> {
+pub(super) async fn initiator_claims(deps: &AppendDeps<'_>, initiator: &str) -> Option<AuthClaims> {
     let entry = vti_common::acl::check_acl_entry(deps.acl_ks, initiator)
         .await
         .ok()?;
@@ -425,7 +425,9 @@ fn read_plans(
     let type_uri = bare(vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2);
     let mut resume = None;
     for p in found {
-        if Some(p.preview_id.as_str()) == mine {
+        // This retirement's own, or the approval of a request, which changes
+        // nothing by itself (`payload_approval`).
+        if Some(p.preview_id.as_str()) == mine || p.roles.is_empty() {
             continue;
         }
         let own = p.caller == initiator && p.type_uri == type_uri && p.request_digest == digest;

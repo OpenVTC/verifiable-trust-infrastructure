@@ -144,6 +144,60 @@ impl PostureRequest {
     }
 }
 
+/// What [`VtaClient::rotate_role_key`] asks for (`vta/dids/keys/rotate/1.6`):
+/// replace the key of one role of a key-role identity.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RotateRoleRequest {
+    pub did: String,
+    /// `attestation`, `operational` or `messaging`.
+    pub role: String,
+    /// The new key's algorithm; the replaced key's when absent.
+    pub key_type: Option<String>,
+    /// The old key stays published until retired by request, rather than
+    /// being retired by the VTA at the end of the overlap.
+    pub keep_old_key: bool,
+    /// Ask for the preview only; nothing is held, sent or published.
+    pub dry_run: bool,
+    /// Apply the plan previewed under this id.
+    pub preview_id: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl RotateRoleRequest {
+    pub fn new(did: impl Into<String>, role: impl Into<String>) -> Self {
+        Self {
+            did: did.into(),
+            role: role.into(),
+            key_type: None,
+            keep_old_key: false,
+            dry_run: false,
+            preview_id: None,
+            reason: None,
+        }
+    }
+
+    fn payload(&self) -> Value {
+        let mut p = json!({ "did": self.did, "role": self.role });
+        if let Some(t) = &self.key_type {
+            p["keyType"] = json!(t);
+        }
+        if self.keep_old_key {
+            p["autoRetire"] = json!(false);
+        }
+        if self.dry_run {
+            p["dryRun"] = json!(true);
+        }
+        if let Some(id) = &self.preview_id {
+            p["previewId"] = json!(id);
+        }
+        if let Some(r) = &self.reason {
+            p["reason"] = json!(r);
+        }
+        p
+    }
+}
+
 /// Round-trip timeout (seconds) for a level raise, which mints a key for
 /// every role and may publish an entry; as [`POSTURE_TT_TIMEOUT`], long
 /// enough for the answer to a raise of the VTA's own identity.
@@ -456,6 +510,65 @@ impl VtaClient {
         checked.map_err(|e| {
             VtaError::Protocol(format!("{uri} response does not match its schema: {e}"))
         })
+    }
+
+    /// `vta/dids/keys/rotate/1.6`: preview (`dry_run`) or apply the rotation of
+    /// one role's key. Applying holds for the preview's approval and the
+    /// caller's step-up, as [`Self::upgrade_did`] does.
+    ///
+    /// Where a service holds the role's keys, the applied answer is
+    /// `waitingForHolder`: the service is given the new key first, and `change`
+    /// is what [`Self::list_key_changes`] follows.
+    pub async fn rotate_role_key(&self, request: &RotateRoleRequest) -> Result<Value, VtaError> {
+        let uri = trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6;
+        let answer = self
+            .dispatch_trust_task(uri, request.payload(), OWN_KEY_CHANGE_TT_TIMEOUT)
+            .await?;
+        serde_json::from_value::<dids::keys::rotate::v1_6::Response>(answer)
+            .and_then(serde_json::to_value)
+            .map_err(|e| {
+                VtaError::Protocol(format!("{uri} response does not match its schema: {e}"))
+            })
+    }
+
+    /// `vta/dids/changes/list/0.1`, one page: the key changes that wait for a
+    /// service, in the contexts the caller administers.
+    pub async fn list_key_changes(
+        &self,
+        request: &dids::changes::list::v0_1::Payload,
+    ) -> Result<dids::changes::list::v0_1::Response, VtaError> {
+        self.dids_call(
+            trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_1,
+            serde_json::to_value(request)?,
+        )
+        .await
+    }
+
+    /// `vta/dids/changes/advance/0.1`: the caller's word, in place of a
+    /// service's answer, that it did what the change waits for. Always held
+    /// for a step-up bound to `request` itself.
+    pub async fn advance_key_change(
+        &self,
+        request: &dids::changes::advance::v0_1::Payload,
+    ) -> Result<dids::changes::advance::v0_1::Response, VtaError> {
+        self.dids_call(
+            trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_1,
+            serde_json::to_value(request)?,
+        )
+        .await
+    }
+
+    /// `vta/dids/changes/abort/0.1`: end a change nothing of which is
+    /// published; its new keys are destroyed.
+    pub async fn abort_key_change(
+        &self,
+        request: &dids::changes::abort::v0_1::Payload,
+    ) -> Result<dids::changes::abort::v0_1::Response, VtaError> {
+        self.dids_call(
+            trust_tasks::TASK_VTA_DIDS_CHANGES_ABORT_0_1,
+            serde_json::to_value(request)?,
+        )
+        .await
     }
 
     /// Answer an inline step-up as this client's own DID: send

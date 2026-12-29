@@ -1545,6 +1545,26 @@ enum HoldersCommands {
         #[arg(long)]
         reason: String,
     },
+    /// Say that a holder did what a key change waits for, when it cannot say so
+    /// itself (`pnm did-mgmt key-changes list` shows what each waits for).
+    /// Confirm only what you know: a key published before the service has it,
+    /// or removed while the service still uses it, cuts the service off.
+    Confirm {
+        did: String,
+        /// The change (`changeId`).
+        #[arg(long, value_name = "ID")]
+        change: String,
+        /// The holder: its credential, or its ACL entry if that is gone.
+        #[arg(long, value_name = "DID")]
+        holder: String,
+        /// What it did: `loaded`, `switched`, `retired`, or `revoked`, that it
+        /// destroyed the revoked keys.
+        #[arg(long, value_parser = ["loaded", "switched", "retired", "revoked"])]
+        gate: String,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
     /// Record who owns a DID's key changes. While another party does, this VTA
     /// refuses to change the DID. Records the hand-over only: moving the
     /// update key is done separately.
@@ -2244,6 +2264,23 @@ async fn main() {
                     credential,
                     reason,
                 } => holders_cli::run_clear(cli.config, did, credential, reason).await,
+                HoldersCommands::Confirm {
+                    did,
+                    change,
+                    holder,
+                    gate,
+                    reason,
+                } => {
+                    use operations::dids::held_change::Gate;
+                    let gate = match gate.as_str() {
+                        "loaded" => Gate::Loaded,
+                        "switched" => Gate::Switched,
+                        "retired" => Gate::Retired,
+                        // The parser accepts these four alone.
+                        _ => Gate::Revoked,
+                    };
+                    holders_cli::run_confirm(cli.config, did, change, holder, gate, reason).await
+                }
                 HoldersCommands::SetOwner {
                     did,
                     vta,

@@ -697,7 +697,10 @@ pub async fn set_owner(
             .find(|c| c.state.is_open() && !c.is_revocation())
     {
         return Err(AppError::Conflict(format!(
-            "the key change {} of {did} is still open: hand the DID over once that has ended",
+            "the key change {0} of {did} is still open: let it finish, or end it before it is \
+             published (`pnm did-mgmt key-changes abort`), then hand the DID over. A holder that \
+             cannot answer is confirmed with `pnm did-mgmt key-changes advance`, or offline with \
+             `vta holders confirm`",
             open.change_id
         )));
     }

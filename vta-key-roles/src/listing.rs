@@ -902,6 +902,9 @@ pub fn planned_rotations(
 /// with neither record nor row left is not stated here: the history reads it
 /// as its addition and its retirement.
 ///
+/// A row no version published yet ([`KeySchedule::is_unpublished`]) is no
+/// change of the identity: `vta/dids/changes/list` shows what it belongs to.
+///
 /// Refused: `version_times` not one per version, or a time no date can
 /// state — never stated as some other date.
 pub fn planned_rotations_recorded(
@@ -944,7 +947,9 @@ pub fn planned_rotations_recorded(
     }
     let mut rows: Vec<&KeySchedule> = schedules
         .iter()
-        .filter(|row| !records.iter().any(|r| r.rotation_id == row.rotation_id))
+        .filter(|row| {
+            !row.is_unpublished() && !records.iter().any(|r| r.rotation_id == row.rotation_id)
+        })
         .collect();
     rows.sort_by(|a, b| a.key_id.cmp(&b.key_id));
     let mut by_rotation: BTreeMap<&str, Vec<&KeySchedule>> = BTreeMap::new();

@@ -118,6 +118,8 @@ mod dids;
 // level-2+ issuance goes through.
 mod dids_attest;
 #[cfg(feature = "webvh")]
+mod dids_changes;
+#[cfg(feature = "webvh")]
 mod dids_create;
 #[cfg(feature = "webvh")]
 mod dids_keys;
@@ -5155,6 +5157,21 @@ dispatch_table! {
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3 => dids_keys_rotate::handle_keys_rotate
+        [ Destructive None false ],
+    // 1.6 is the version that rotates a role a service holds: the new keys go
+    // to it first (VTI-KEY-228, VTI-KEY-229).
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6 => dids_keys_rotate::handle_keys_rotate
+        [ Destructive None false ],
+    // Following, advancing and ending such a rotation (CONVENTIONS §22.8).
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_1 => dids_changes::handle_list
+        [ None Metadata false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_1 => dids_changes::handle_advance
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ABORT_0_1 => dids_changes::handle_abort
         [ Destructive None false ],
     // Over `vta/dids/_shared/0.4`: an `mlkem1024` key may be retired or
     // revoked, which 1.1 and 1.2 refuse (`vta/dids:unsupportedKeyType`).
