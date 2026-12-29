@@ -189,7 +189,7 @@ vti-rooms = { path = "../vti-rooms", version = "0.41" }
 vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.43" }
 # The `rooms/*` handlers, shared with room-host behind one `RoomHost` trait (#2575).
 vti-rooms-host = { path = "../vti-rooms-host", version = "0.6" }
-vti-common = { path = "../vti-common", version = "0.70", features = [
+vti-common = { path = "../vti-common", version = "0.70.3", features = [
   "passkey",
   # `setup` gates the shared dialoguer-driven secrets-prompt helper
   # the wizard calls into.

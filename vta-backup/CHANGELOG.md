@@ -7,11 +7,9 @@ Notable changes to the published crates. Generated from conventional commits by
 
 ### Fixed
 
-- Hold keys, sessions, rooms and credentials to their owner (#3592)
+- **vta**: Act for another DID only with authority over its entry
 
-* fix(vta): act for another DID only with authority over its entry
-
-  A caller signs a document that acts at this VTA as another DID, releases that
+A caller signs a document that acts at this VTA as another DID, releases that
   DID's keys, changes its document or deletes it only if the caller could itself
   write that DID's access-control entry. The rule covers every task and every way
   in, and is audited.

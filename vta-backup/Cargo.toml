@@ -36,7 +36,7 @@ vta-sdk = { path = "../vta-sdk", version = "0.94" }
 vta-keyspaces = { path = "../vta-keyspaces", version = "0.44" }
 vta-keys = { path = "../vta-keys", version = "0.48" }
 vta-config = { path = "../vta-config", version = "0.47", features = ["tee"] }
-vta-support = { path = "../vta-support", version = "0.45" }
+vta-support = { path = "../vta-support", version = "0.45.3" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

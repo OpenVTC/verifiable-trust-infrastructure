@@ -7,11 +7,102 @@ Notable changes to the published crates. Generated from conventional commits by
 
 ### Fixed
 
-- Hold keys, sessions, rooms and credentials to their owner (#3592)
+- **vta-service**: A passkey sign-in takes only a current authentication key
 
-* fix(vta): act for another DID only with authority over its entry
+The key that answers `/auth/passkey-login/finish` has to be listed under
+  `authentication` in the subject's DID document, and not be marked as revoked or
+  expired. The same holds where a passkey answers a step-up. An enrolled passkey
+  is always listed there, so signing in with one is unchanged.
 
-  A caller signs a document that acts at this VTA as another DID, releases that
+- **vta**: An access entry moves to a new key at most twice in ten minutes
+
+- `acl/swap-key`, a hand-off and an administrator that provisioning mints in
+    place of another count as moves. A further one is refused until the older of
+    the last two is ten minutes old, and the refusal says when that is.
+  - A request that names a DID whose entry has moved is refused. A caller who may
+    read the entry is told the DID it has now, also by `vta acl` on the host.
+  - A DID that an entry left holds no other entry while that entry exists. The
+    entry itself may move back.
+  - An administrator that provisioning mints in place of another carries over the
+    capabilities of the one it replaces only when it is the first to replace it.
+  - A key swap, an update, a role change, a removal and the writes of a device's
+    binding land only on the entry as it was read. Disabling or wiping a device
+    finds its entry again when it moved meanwhile.
+
+  The moves are stored in rows of their own beside the entries, `moved-at:` and
+  `moved-to:`. An entry without them has never moved.
+
+- **vta**: Decide a request by what its caller holds when it is carried out
+
+- The caller's access-control entry and session are read again right before a
+    task runs, over REST, DIDComm and TSP, and by the passkey routes. What was
+    reduced meanwhile counts for that request. Where the entry or the session is
+    gone, a REST client gets 401 and signs in again.
+  - An access-control entry is written only by a caller whose own entry still says
+    what it did when the task began.
+  - Releasing a vault secret, a proxy login, a credential of another service and
+    provisioning ask once more before they hand anything out.
+
+  A request that is refused because its caller's access changed can be sent again.
+
+- **vta**: Decide each request from the stored access entry (#2950)
+
+Backport. A request with an access token is decided by its subject's
+  access-control entry as it stands now, not by what the token says. A changed
+  entry counts from the next request. Where the entry is gone or expired, or its
+  device is disabled or wiped, the answer is 401 and the client signs in again.
+
+- **vta**: Refuse a disabled or wiped device over DIDComm and TSP (#2989)
+
+Backport. A disabled or wiped device is refused on its next message, as it is at
+  sign-in. Other devices see no change.
+
+- **rooms**: Decide who is a delegate by the granted role (#2947, #2948, #3112)
+
+Backport. Only an entry with the role `admin` acts in a room as the person it
+  works for. An entry with a narrower role acts under its own DID, and may write a
+  room's profile as its own member identity. A room's key schedule follows its host
+  only as far as the member's own group does.
+
+- **vta-service**: A deferred presentation presents what its approval listed
+
+- An approval presents the credentials and claims the operator's list named, or
+    nothing. It counts once, and runs to its end whatever happens to the caller's
+    connection.
+  - The approval id is made by the VTA. Read it from
+    `credential-exchange/pending/list`.
+  - The number and the size of waiting requests are limited, and one answer of the
+    list can be shortened. It then says how many more wait.
+
+  Requests that wait from before the update are listed but can only be denied. The
+  verifier asks again.
+
+- **vault**: A received credential replaces only its own holder's
+
+An id that is in use is replaced only by the context that holds it. Any other is
+  refused with a conflict. The record and its context are stored in one write. A
+  witness session's accept follows the same rule.
+
+- **rooms**: Decide whether a room is sealed from what its members hold
+
+- A VTA that holds keys for a room signs no cleartext write to it, and `pnm`
+    takes no cleartext answer for it. Open rooms are read and written as before.
+  - A room's group is founded only with the room's own key.
+  - The clients show text from a room, its host or a community as plain text.
+  - The console says whether the author signed a downloaded file's digest.
+
+  Update the VTA before `pnm` and the browser plugin: with an older VTA they
+  refuse files of open rooms.
+
+- **auth**: A session answers only to its own token
+
+- An access token is accepted only while it is the one its session issued.
+  - A login, and a refresh, store the session together with its token.
+  - A signed sign-in document must name its signer as the issuer.
+
+- **vta**: Act for another DID only with authority over its entry
+
+A caller signs a document that acts at this VTA as another DID, releases that
   DID's keys, changes its document or deletes it only if the caller could itself
   write that DID's access-control entry. The rule covers every task and every way
   in, and is audited.

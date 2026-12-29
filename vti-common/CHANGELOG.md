@@ -7,11 +7,47 @@ Notable changes to the published crates. Generated from conventional commits by
 
 ### Fixed
 
-- Hold keys, sessions, rooms and credentials to their owner (#3592)
+- **vta**: An access entry moves to a new key at most twice in ten minutes
 
-* fix(vta): act for another DID only with authority over its entry
+- `acl/swap-key`, a hand-off and an administrator that provisioning mints in
+    place of another count as moves. A further one is refused until the older of
+    the last two is ten minutes old, and the refusal says when that is.
+  - A request that names a DID whose entry has moved is refused. A caller who may
+    read the entry is told the DID it has now, also by `vta acl` on the host.
+  - A DID that an entry left holds no other entry while that entry exists. The
+    entry itself may move back.
+  - An administrator that provisioning mints in place of another carries over the
+    capabilities of the one it replaces only when it is the first to replace it.
+  - A key swap, an update, a role change, a removal and the writes of a device's
+    binding land only on the entry as it was read. Disabling or wiping a device
+    finds its entry again when it moved meanwhile.
 
-  A caller signs a document that acts at this VTA as another DID, releases that
+  The moves are stored in rows of their own beside the entries, `moved-at:` and
+  `moved-to:`. An entry without them has never moved.
+
+- **vta**: Decide each request from the stored access entry (#2950)
+
+Backport. A request with an access token is decided by its subject's
+  access-control entry as it stands now, not by what the token says. A changed
+  entry counts from the next request. Where the entry is gone or expired, or its
+  device is disabled or wiped, the answer is 401 and the client signs in again.
+
+- **vtc-service**: Config.toml holds only what belongs in the file
+
+- A value from an environment variable is not written to the file, and the file
+    keeps its own.
+  - The VTC warns at start when a variable and the file both hold a secret.
+  - `vtc keys refresh` requires a bundle it can store.
+
+- **auth**: A session answers only to its own token
+
+- An access token is accepted only while it is the one its session issued.
+  - A login, and a refresh, store the session together with its token.
+  - A signed sign-in document must name its signer as the issuer.
+
+- **vta**: Act for another DID only with authority over its entry
+
+A caller signs a document that acts at this VTA as another DID, releases that
   DID's keys, changes its document or deletes it only if the caller could itself
   write that DID's access-control entry. The rule covers every task and every way
   in, and is audited.

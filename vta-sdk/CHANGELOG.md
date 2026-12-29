@@ -7,11 +7,33 @@ Notable changes to the published crates. Generated from conventional commits by
 
 ### Fixed
 
-- Hold keys, sessions, rooms and credentials to their owner (#3592)
+- **vta-service**: A deferred presentation presents what its approval listed
 
-* fix(vta): act for another DID only with authority over its entry
+- An approval presents the credentials and claims the operator's list named, or
+    nothing. It counts once, and runs to its end whatever happens to the caller's
+    connection.
+  - The approval id is made by the VTA. Read it from
+    `credential-exchange/pending/list`.
+  - The number and the size of waiting requests are limited, and one answer of the
+    list can be shortened. It then says how many more wait.
 
-  A caller signs a document that acts at this VTA as another DID, releases that
+  Requests that wait from before the update are listed but can only be denied. The
+  verifier asks again.
+
+- **rooms**: Decide whether a room is sealed from what its members hold
+
+- A VTA that holds keys for a room signs no cleartext write to it, and `pnm`
+    takes no cleartext answer for it. Open rooms are read and written as before.
+  - A room's group is founded only with the room's own key.
+  - The clients show text from a room, its host or a community as plain text.
+  - The console says whether the author signed a downloaded file's digest.
+
+  Update the VTA before `pnm` and the browser plugin: with an older VTA they
+  refuse files of open rooms.
+
+- **vta**: Act for another DID only with authority over its entry
+
+A caller signs a document that acts at this VTA as another DID, releases that
   DID's keys, changes its document or deletes it only if the caller could itself
   write that DID's access-control entry. The rule covers every task and every way
   in, and is audited.

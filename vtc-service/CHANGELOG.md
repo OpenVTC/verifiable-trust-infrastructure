@@ -7,34 +7,89 @@ Notable changes to the published crates. Generated from conventional commits by
 
 ### Fixed
 
-- Hold keys, sessions, rooms and credentials to their owner (#3592)
+- **vtc-service**: An access entry moves to a new key at most twice in ten minutes
 
-* fix(vta): act for another DID only with authority over its entry
+`acl/swap-key` and `vtc/members/rotate` count together. A further move is
+  refused, and the refusal says when the entry can move again. The times go along
+  with the entry; an entry without any has never moved.
 
-  A caller signs a document that acts at this VTA as another DID, releases that
-  DID's keys, changes its document or deletes it only if the caller could itself
-  write that DID's access-control entry. The rule covers every task and every way
-  in, and is audited.
+  An entry keeps the last 64 DIDs it had. While it exists:
 
-  - A DID log is imported only once it verifies, and only for a DID this VTA does
-    not keep yet. Stored logs are checked at every start.
-  - A DID's log is signed only with keys of the context its record is in.
-  - A new key record is stored only where none is, under a name of its own DID.
-  - The stored secret of an imported or internal key is used only for that key.
-    Such a key keeps its name.
-  - A backup, a restore and what reaches the whole VTA need an administrator whose
-    entry is not narrowed.
-  - `keys/derive-and-sign` signs its payload framed, as `keys/sign` does. A program
-    that checks such a signature must frame the payload too.
+  - a removal or a change that names one of them is refused as "not found", and
+    a caller who may read the entry is told the DID it has now;
+  - no other entry is made at one of them or moved to it. The entry itself may
+    move back.
 
-  Two published functions now always need a caller they cannot name, and are
-  deprecated: `operations::credentials::issue_credential` refuses, and
-  `operations::vault::sign_trust_task::sign_envelope` refuses a document that acts
-  at this VTA. Use the `credentials/issue` and `vault/sign-trust-task` tasks.
+  An older DID is a DID like any other. When the entry is removed, so is what was
+  kept about its moves.
 
-  For operators: with the VTA stopped, run `vta keys check` and
-  `vta did-mgmt dids check-logs` after the update. docs/02-vta/did-webvh-update.md
-  says what to do with each finding.
+  The member record follows the entry before anything else decides about either.
+
+- **vtc-service**: An access entry moves to a new key only as it stands
+
+- `acl/swap-key` and `vtc/members/rotate` move the entry as it is stored when it
+    moves, after the new DID was looked up.
+  - An entry that is suspended, or whose reduction isn't decided yet, keeps its DID
+    until the reduction takes effect or is cancelled.
+  - A change planned on an entry that has since moved or gone is refused, and can be
+    sent again.
+
+- **vta**: Decide each request from the stored access entry (#2950)
+
+Backport. A request with an access token is decided by its subject's
+  access-control entry as it stands now, not by what the token says. A changed
+  entry counts from the next request. Where the entry is gone or expired, or its
+  device is disabled or wiped, the answer is 401 and the client signs in again.
+
+- **vtc-service**: A purge needs a step-up (#3172)
+
+Backport. A purge needs the administrator's passkey each time. Another
+  administrator is removed with `vtc/members/admin-remove`. A client that sends
+  `vtc/members/purge` answers `details.stepUpRequest` and sends the same document
+  again.
+
+- **rooms**: Decide whether a room is sealed from what its members hold
+
+- A VTA that holds keys for a room signs no cleartext write to it, and `pnm`
+    takes no cleartext answer for it. Open rooms are read and written as before.
+  - A room's group is founded only with the room's own key.
+  - The clients show text from a room, its host or a community as plain text.
+  - The console says whether the author signed a downloaded file's digest.
+
+  Update the VTA before `pnm` and the browser plugin: with an older VTA they
+  refuse files of open rooms.
+
+- **vtc-service**: Issue no election ticket until a restore has completed
+
+- From the start of a backup import until one completes, the community issues no
+    ticket and creates no election (VTI-VOT-022).
+  - An interrupted import is completed on the host with
+    `vtc admin import-backup <FILE>`, with the service stopped.
+  - The import keeps a copy of config.toml until it is complete.
+
+- **elections**: Show an election by its manifest
+
+The command lines and the console show an election's questions, options, ballot
+  box and rules from the manifest a ballot is bound to, and refuse an answer that
+  contradicts it (VTI-VOT-011, VTI-VOT-090). The member portal does not have the
+  manifest, so it shows how an election is run as what the community says.
+
+  `pnm elections vote` shows the answers by their wording and asks before it sends
+  anything. With `--yes`, `--json` or without a terminal it needs
+  `--manifest-digest`.
+
+- **vtc-service**: Config.toml holds only what belongs in the file
+
+- A value from an environment variable is not written to the file, and the file
+    keeps its own.
+  - The VTC warns at start when a variable and the file both hold a secret.
+  - `vtc keys refresh` requires a bundle it can store.
+
+- **auth**: A session answers only to its own token
+
+- An access token is accepted only while it is the one its session issued.
+  - A login, and a refresh, store the session together with its token.
+  - A signed sign-in document must name its signer as the issuer.
 
 - **cnm**: Answer the step-up a backup import needs (#3578)
 
