@@ -215,6 +215,35 @@ async fn two_presenters_behind_one_address_have_their_own_budgets() {
     }
 }
 
+/// Documents nothing authorizes, sent from a member's own address, spend that
+/// address's budget for strangers and leave the member's reads alone.
+#[tokio::test]
+async fn an_unauthorized_flood_behind_one_address_does_not_stop_a_member_there() {
+    let vtc = TestVtc::builder()
+        .with_room_rate_limits(RoomRateLimitsConfig {
+            address_burst: Some(100),
+            address_interval_ms: Some(3_600_000),
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let f = hosted(&vtc).await;
+    assert_eq!(info(&vtc, &f, &f.owner, NAT).await.status, StatusCode::OK);
+    let anonymous = json!({
+        "type": "https://trusttasks.org/spec/rooms/records/get/0.4",
+        "payload": {},
+    });
+    let mut sent = 0;
+    while post_from(&vtc, NAT, &anonymous).await.limiter.is_none() {
+        sent += 1;
+        assert!(sent <= 5, "no refusal after {sent} unauthorized documents");
+    }
+    for i in 0..40 {
+        let r = info(&vtc, &f, &f.owner, NAT).await;
+        assert_eq!(r.status, StatusCode::OK, "read {i}: {}", r.body);
+    }
+}
+
 /// A presenter the room does not authorize buys nothing by signing: every
 /// such document costs the address's room ceiling extra, so a flood from one
 /// address stops there — after a handful, not after its burst.

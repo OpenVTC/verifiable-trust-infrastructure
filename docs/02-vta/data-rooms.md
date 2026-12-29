@@ -1452,10 +1452,12 @@ community's ACL or a session.
   file of a few chunks used to exhaust, for everyone behind the same address. A
   `rooms/*` document is charged on what it proves:
   1. **Before anything is verified**, to its address's room ceiling
-     (limiter `room-address`). A document that then fails to verify, or that its
-     room does not authorize, costs that ceiling 25 more, so an address sending
-     documents nothing authorizes is held to about four a second once its burst
-     is spent.
+     (limiter `room-address`). A document whose signer no room here has authorized
+     from that address in the last hour is also charged to the address's budget for
+     strangers, of the same size and with the same limiter name. If it then fails
+     to verify, or its room does not authorize it, it costs that budget 25 more. So
+     an address sending documents nothing authorizes is held to about four a second
+     once its burst is spent, and the members behind the same address go on.
   2. **Once the room has authorized it**, before the work, to the presenter's
      budget in that room (`room-presenter`) — or, for an upload or download
      chunk, once the presenter is shown to hold that transfer, to its transfer
