@@ -193,9 +193,18 @@ update shown and no other. An approver confers where its approve scope covers
 the context, or where it administers the context and holds those rights itself,
 and that is asked again as the grant is used. The requester confers nothing on
 itself, even where the rule lets it approve, and neither does an entry it made
-or could write. With no such approver the update is refused. In turn, an
-administrator gives another entry an approve scope only where its own approve
-scope covers it, or where it holds both rights.
+or could write. With no such approver the update is refused.
+
+An approver with approve scope alone decides for somebody else, so its entry
+and the requester's must be independent. It does not count where it made the
+requester's entry, directly or through others, where it could write that entry,
+or where one entry without those rights made both. Nor does it where the
+administrator that made either entry was removed: who made it is then not
+known. To repair it, an administrator who holds both rights removes the two
+entries and grants them again, or gives the approver the rights.
+
+In turn, an administrator gives another entry an approve scope only where its
+own approve scope covers it, or where it holds both rights.
 
 Ceremony tasks are also exempt from PDP re-gating (`trust_tasks/ceremony.rs:48`)
 — otherwise approving would require approving, forever.

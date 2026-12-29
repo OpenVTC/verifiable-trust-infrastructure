@@ -8,12 +8,14 @@
 //! - one of them made the other, at whatever distance, or could write it now;
 //! - an entry that lacks the rights made both, at whatever distance;
 //! - it is not known who made one of them: the entry named as its maker is no
-//!   longer stored, or was made after it, or no line of makers leads back to
-//!   the operator on the VTA's host.
+//!   longer stored, or was made after it.
 //!
-//! A maker whose entry has moved to another DID is followed there.
+//! The makers are followed up to the operator on the VTA's host, or to one that
+//! holds the rights itself: it could make the change, so who made it decides
+//! nothing more. A maker whose entry has moved to another DID is followed there.
 
 use vti_common::acl::{AclEntry, get_acl_entry};
+use vti_common::auth::session::now_epoch;
 use vti_common::store::KeyspaceHandle;
 
 use super::standing_documents::same_identity;
@@ -27,21 +29,30 @@ pub(super) struct Origin {
 }
 
 impl Origin {
-    pub(super) async fn of(acl_ks: &KeyspaceHandle, entry: &AclEntry) -> Result<Self, AppError> {
+    pub(super) async fn of(
+        acl_ks: &KeyspaceHandle,
+        entry: &AclEntry,
+        holds: impl Fn(&AclEntry) -> bool,
+    ) -> Result<Self, AppError> {
         let mut origin = Self {
             entries: Vec::new(),
             known: true,
         };
-        // Whether a line of makers ends at the host.
-        let mut from_host = false;
+        // Whether a line of makers ends where it may.
+        let mut ends = false;
         let mut next = vec![entry.clone()];
         while let Some(entry) = next.pop() {
             if origin.has(&entry.did) {
                 continue;
             }
+            if !origin.entries.is_empty() && !entry.is_expired(now_epoch()) && holds(&entry) {
+                ends = true;
+                origin.entries.push(entry);
+                continue;
+            }
             let by = entry.created_by.as_str();
             if !by.starts_with("did:") {
-                from_host = true;
+                ends = true;
             } else {
                 match maker(acl_ks, by).await? {
                     // One made later is another entry than the one meant.
@@ -51,7 +62,7 @@ impl Origin {
             }
             origin.entries.push(entry);
         }
-        origin.known &= from_host;
+        origin.known &= ends;
         Ok(origin)
     }
 

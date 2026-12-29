@@ -331,10 +331,6 @@ pub(crate) async fn may_confer(
     {
         return Ok(false);
     }
-    let made = Origin::of(&state.acl_ks, entry).await?;
-    if made.has(&requester.did) {
-        return Ok(false);
-    }
     let holds = |e: &AclEntry| {
         let claims = super::acl::claims_of(e);
         let lacking = match needs.own {
@@ -343,6 +339,10 @@ pub(crate) async fn may_confer(
         };
         claims.role == Role::Admin && claims.has_context_access(context) && lacking.is_none()
     };
+    let made = Origin::of(&state.acl_ks, entry, holds).await?;
+    if made.has(&requester.did) {
+        return Ok(false);
+    }
     if holds(entry) {
         return Ok(true);
     }
@@ -361,6 +361,6 @@ pub(crate) async fn may_confer(
     if super::acl::caller_could_write(&state.acl_ks, &approver, &asking).await? {
         return Ok(false);
     }
-    let asked_by = Origin::of(&state.acl_ks, &asking).await?;
+    let asked_by = Origin::of(&state.acl_ks, &asking, holds).await?;
     Ok(made.is_independent_of(&asked_by, holds))
 }

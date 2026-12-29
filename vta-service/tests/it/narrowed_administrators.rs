@@ -822,6 +822,87 @@ async fn an_approver_without_the_rights_is_independent_of_the_requester() {
     }
 }
 
+const ROOT: u8 = 0x65;
+
+/// A task as the entry of `seed`, over HTTPS.
+async fn task_as(w: &World, seed: u8, type_uri: &str, payload: Value) -> (StatusCode, Value) {
+    let who = did_of(seed);
+    let entry = get_acl_entry(&w.ctx.acl_ks, &who).await.unwrap().unwrap();
+    let mut ask = serde_json::from_value(unsigned(w, type_uri, &who, payload)).unwrap();
+    sign_as_for(seed, "authentication", &mut ask);
+    let token = w
+        .ctx
+        .mint_token(&who, "admin", entry.allowed_contexts)
+        .await;
+    post(w, Some(&token), &serde_json::to_value(&ask).unwrap()).await
+}
+
+/// `by` gives the agent [`SECOND`] and the phone [`APPROVER`] their entries.
+async fn agent_and_phone(w: &World, by: u8) {
+    let entry = |subject: String, role: &str, capabilities: Value, approve: Value| {
+        json!({ "entry": {
+            "subject": subject, "role": role,
+            "act": { "scope": "contexts", "contexts": [CTX] }, "keys": { "scope": "all" },
+            "purposes": { "scope": "any" }, "capabilities": capabilities, "approve": approve,
+            "approveCapabilities": { "scope": "ceiling" },
+        } })
+    };
+    let few = json!({ "scope": "listed", "grants": [{ "capability": "room-present" }] });
+    let agent = entry(did_of(SECOND), "admin", few, json!({ "scope": "none" }));
+    let phone = entry(
+        approver(),
+        "monitor",
+        json!({ "scope": "ceiling" }),
+        json!({ "scope": "contexts", "contexts": [CTX] }),
+    );
+    for grant in [agent, phone] {
+        done("grant", task_as(w, by, t::TASK_ACL_GRANT_0_3, grant).await);
+    }
+}
+
+/// Two administrators of the whole VTA, [`THIRD`] and [`ROOT`], and a DID whose
+/// changes the phone approves.
+async fn two_administrators() -> (World, String, Value) {
+    let w = world(AdminScope::Context, admin()).await;
+    let y = did_of_context(&w, "https://second.example/").await;
+    for seed in [THIRD, ROOT] {
+        name(&w, &AclEntry::new(did_of(seed), Role::Admin, "test")).await;
+    }
+    approvals(&w, vec![approver()]).await;
+    let (doc, _) = with_callers_key(&w, &y).await;
+    (w, y, doc)
+}
+
+/// Where the administrator that made both entries was removed, the phone's
+/// approval counts once somebody who holds the rights has made them again.
+#[tokio::test]
+async fn an_approval_after_the_maker_was_removed_and_the_entries_made_again() {
+    let (w, y, doc) = two_administrators().await;
+    agent_and_phone(&w, THIRD).await;
+    let ask = async || update_as(&w, SECOND, false, &y, &doc).await;
+    let first = held("made by one of them", ask().await);
+    // Its row alone, as an earlier release removed it.
+    delete_acl_entry(&w.ctx.acl_ks, &did_of(THIRD))
+        .await
+        .unwrap();
+    approve(&w, APPROVER, &first).await;
+    let (status, body) = ask().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the one approved: {body}");
+    let (status, body) = ask().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.to_string().contains("grants them again"),
+        "says how to repair it: {body}"
+    );
+    for did in [did_of(SECOND), approver()] {
+        delete_acl_entry(&w.ctx.acl_ks, &did).await.unwrap();
+    }
+    agent_and_phone(&w, ROOT).await;
+    let again = held("made again", ask().await);
+    done("approval", approve(&w, APPROVER, &again).await);
+    done("the change", ask().await);
+}
+
 // ─── a DID that is made ──────────────────────────────────────────────────────
 
 /// A DID made in `context` at `url`, with `more` in the request.
@@ -952,6 +1033,95 @@ async fn a_context_gets_an_integrations_did_with_the_rights_for_a_key() {
     );
 }
 
+/// A key or a use of one that a template's variables name is the caller's, also
+/// in a template this VTA comes with.
+#[tokio::test]
+async fn a_did_from_a_template_takes_in_a_callers_key_with_the_rights_for_it() {
+    let w = world(AdminScope::Context, with_rights(MINT)).await;
+    let key = caller().strip_prefix("did:key:").unwrap().to_string();
+    let method = format!("{}#{key}", caller());
+    let templated = |more: Value| {
+        let mut vars = json!({
+            "URL": "https://mediator.example/", "WS_URL": "wss://mediator.example/ws",
+        });
+        vars.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        json!({ "template": "didcomm-mediator", "templateVars": vars })
+    };
+    let named = [
+        json!({ "AUTH_P256": method }),
+        json!({ "ASSERTION_P256": method }),
+        json!({ "KEYAGREEMENT_P256": method }),
+    ];
+    let before = context_did(&w, CTX).await;
+    for more in &named {
+        let answer = create(
+            &w,
+            CTX,
+            "https://mediator.example/",
+            templated(more.clone()),
+        )
+        .await;
+        refused(&more.to_string(), answer, "key-export");
+    }
+    assert_eq!(context_did(&w, CTX).await, before);
+    // Of the new DID's own keys, as ever.
+    for (n, more) in [json!({}), json!({ "AUTH_P256": "{DID}#key-0" })]
+        .into_iter()
+        .enumerate()
+    {
+        let url = format!("https://mediator{n}.example/");
+        done("its own", create(&w, CTX, &url, templated(more)).await);
+    }
+    hold(&w, BOTH).await;
+    for (n, more) in named.into_iter().enumerate() {
+        let url = format!("https://named{n}.example/");
+        let made = done("both", create(&w, CTX, &url, templated(more)).await);
+        assert!(made["didDocument"].to_string().contains(&method), "{made}");
+    }
+
+    // A did:webs lists the keys of its key state and no other.
+    a_webs_host(&w).await;
+    for (more, refusal) in [
+        (json!({}), false),
+        (json!({ "AUTH_P256": method }), true),
+        (json!({ "ASSERTION_P256": method }), true),
+    ] {
+        let mut ask = templated(more);
+        ask["contextId"] = json!(CTX);
+        ask["serverId"] = json!("host");
+        ask["didClass"] = json!("service");
+        let (status, body) = as_caller(&w, t::TASK_VTA_WEBS_DIDS_CREATE_0_2, ask).await;
+        assert!(!status.is_success(), "the host does not exist: {body}");
+        let not_listed = body.to_string().contains("templateNotRepresentable");
+        assert_eq!(not_listed, refusal, "{body}");
+    }
+}
+
+/// did:webs on, with a host that is registered and never answers.
+async fn a_webs_host(w: &World) {
+    let mut config = w.ctx.state.config.write().await;
+    config.dids.webs_enabled = true;
+    config.dids.webs_service_dids = true;
+    drop(config);
+    let stamp = "2026-07-14T00:00:00Z";
+    let service = json!({ "t": "WebVHHosting", "s": "https://host.example" });
+    let service = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        service.to_string(),
+    );
+    let key = caller().strip_prefix("did:key:").unwrap().to_string();
+    let host = json!({ "id": "host", "did": format!("did:peer:2.V{key}.S{service}"), "createdAt": stamp,
+                           "updatedAt": stamp });
+    vta_service::webvh_store::store_server(
+        &w.ctx.state.webvh_ks,
+        &serde_json::from_value(host).unwrap(),
+    )
+    .await
+    .unwrap();
+}
+
 /// Refused, as a change of this VTA's own DID.
 fn own_refused(what: &str, (status, body): (StatusCode, Value)) {
     assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
@@ -987,22 +1157,7 @@ async fn this_vtas_own_context_gets_a_did_from_an_administrator_of_all_of_it() {
             .unwrap();
         let before = record.did;
 
-        w.ctx.state.config.write().await.dids.webs_enabled = true;
-        let stamp = "2026-07-14T00:00:00Z";
-        let service = json!({ "t": "WebVHHosting", "s": "https://host.example" });
-        let service = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            service.to_string(),
-        );
-        let key = caller().strip_prefix("did:key:").unwrap().to_string();
-        let host = json!({ "id": "host", "did": format!("did:peer:2.V{key}.S{service}"), "createdAt": stamp,
-                           "updatedAt": stamp });
-        vta_service::webvh_store::store_server(
-            &w.ctx.state.webvh_ks,
-            &serde_json::from_value(host).unwrap(),
-        )
-        .await
-        .unwrap();
+        a_webs_host(&w).await;
         for rights in [Some(BOTH), None] {
             let mut me = rights.map_or_else(admin, with_rights);
             me.allowed_contexts = vec![OWN.into()];
