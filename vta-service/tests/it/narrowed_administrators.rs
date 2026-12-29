@@ -20,7 +20,7 @@ use vti_common::acl::{
 };
 
 use super::another_subjects_keys::{
-    ORIGIN, RP_ID, delete, document_of, enrol, over_tsp, update_document, use_passkeys,
+    ORIGIN, RP_ID, delete, document_of, enrol, export, over_tsp, update_document, use_passkeys,
     webvh_subject_at, with_callers_key,
 };
 use super::signing_as_another_subject::{
@@ -755,4 +755,41 @@ async fn an_approver_of_this_vtas_own_did_could_make_the_change() {
     let first = held("a key", update_document(&w, &own, &listed).await);
     done("approval", approve(&w, APPROVER, &first).await);
     done("the change shown", update_document(&w, &own, &listed).await);
+}
+
+/// The private keys of this VTA's own DID are released to an administrator of
+/// the whole VTA that is not narrowed, and other keys as before.
+#[tokio::test]
+async fn this_vtas_own_keys_are_released_to_an_administrator_not_narrowed() {
+    let mut w = world(AdminScope::Context, admin()).await;
+    let other = did_of_context(&w, "https://second.example/").await;
+    let own = own_did_of(&mut w).await;
+    let keys = [
+        first_key(&w, &own).await,
+        document_of(&w, &own).await["verificationMethod"][1]["id"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    ];
+    let others = first_key(&w, &other).await;
+    let mut expires = of_all(None);
+    expires.expires_at = Some(vti_common::auth::session::now_epoch() + 3600);
+    let mut one_key = of_all(None);
+    one_key.allowed_keys = Some([keys[0].clone(), others.clone()].into());
+    for (who, me) in [
+        ("its context's", admin()),
+        ("key-export", of_all(Some(BOTH))),
+        ("an expiry", expires),
+        ("one key", one_key),
+    ] {
+        name(&w, &me).await;
+        for key in &keys {
+            assert!(export(&w, key).await.is_err(), "{who}: {key}");
+        }
+        export(&w, &others).await.unwrap();
+    }
+    name(&w, &of_all(None)).await;
+    for key in &keys {
+        export(&w, key).await.unwrap();
+    }
 }
