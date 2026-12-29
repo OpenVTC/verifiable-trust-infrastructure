@@ -112,7 +112,7 @@ conditions in §2.1 do not apply**, and the console does not offer them here.
 | `member_active` | — | `input.status == "active"` |
 | `not_under_review` | — | `input.underReview == false` |
 | `under_review` | — | `input.underReview == true` |
-| `admitted_via` | `genesis` \| `vetting` \| `invitation` \| `open` | `input.admittedVia == "<how>"` |
+| `admitted_via` | `genesis` \| `vetting` \| `invitation` \| `open` \| `unknown` | `input.admittedVia == "<how>"` |
 | `tenure_at_least` | int (days) | `input.tenureDays >= <n>` |
 | `vetting_depth_at_most` | int (hops) | `vetting_depth_within(<n>)` *(helper)* |
 | `holds_role` | role str | `member_holds_role("<role>")` *(helper)* |

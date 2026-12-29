@@ -15,15 +15,18 @@
 #   status       "active"
 #   roles        the member's community roles, e.g. ["member"]
 #   tenureDays   whole days since the member joined
-#   admittedVia  "genesis" | "vetting" | "invitation" | "open"
+#   admittedVia  "genesis" | "vetting" | "invitation" | "open" | "unknown"
+#                ("unknown": neither a join request nor an administrator's
+#                direct admission is on record)
 #   underReview  a vetting statement that counted toward their admission has
 #                since been withdrawn
 #   depth        vetting hops from a genesis member (0 for one), or null when
 #                unknown
 #
-# The shipped posture names only the community's genesis members — members the
-# community did not admit through a join request — and only while nothing about
-# their own standing is in question. Whom else to trust as a vetter, and after
+# The shipped posture names only the community's genesis members — members an
+# administrator admitted without a join request, as the audit log records — and
+# only while nothing about their own standing is in question. A policy that names
+# the values to deny should deny "unknown" too. Whom else to trust as a vetter, and after
 # how long, is the community's decision, not a default. Upload a policy that
 # says so, for example:
 #
