@@ -28,7 +28,7 @@ use vti_rooms::{Room, storage};
 use vti_rooms_host::{RegisterRefused, Registration, RoomAudit, RoomHost};
 
 use super::policy as room_policy;
-use crate::routing::trust_task_admission::{RoomTraffic, admit_room};
+use crate::routing::trust_task_admission::{RoomTraffic, admit_room, room_creation_refused};
 use crate::server::AppState;
 use crate::trust_tasks::helpers::TrustTaskOutcome;
 
@@ -131,7 +131,8 @@ impl RoomHost for VtcRoomHost {
             room.visibility,
             registration.requested_retention_days,
         )
-        .await?;
+        .await
+        .inspect_err(|_| room_creation_refused())?;
         storage::create_room(&state.rooms_ks, room).await?;
         // Pinned to today's default, so a later change of default does not move its new
         // uploads. A failure here is not the room's: the first upload assigns it instead.

@@ -1277,8 +1277,8 @@ community's ACL or a session.
   `rooms/*` document is charged on what it proves:
   1. **Before anything is verified**, to its address's room ceiling
      (limiter `room-address`). A document whose signer no room here has authorized
-     from that address in the last hour is also charged to the address's budget for
-     strangers, of the same size and with the same limiter name. If it then fails
+     from that address in the last hour is charged to the address's budget for
+     strangers instead, of the same size and with the same limiter name. If it then fails
      to verify, or its room does not authorize it, it costs that budget 25 more. So
      an address sending documents nothing authorizes is held to about four a second
      once its burst is spent, and the members behind the same address go on.
