@@ -840,6 +840,7 @@ async fn depart(
             {
                 let _edit = crate::members::storage::edit_lock().await;
                 delete_member(&state.members_ks, subject_did).await?;
+                crate::members::moves::forget(&state.members_ks, subject_did).await?;
             }
             // Free any personhood pseudonym this member held. Purge is the
             // *only* departure that does — tombstone and historical keep the

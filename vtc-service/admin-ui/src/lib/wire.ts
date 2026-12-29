@@ -3443,7 +3443,10 @@ export interface components {
         VettingRevocationRow: {
             /** @description Approved join requests that counted the statement. */
             affectedJoinRequests: string[];
-            /** @description Of their applicants, those who are current members. */
+            /**
+             * @description Of their applicants, those who are current members, by the DID each
+             *     goes by now.
+             */
             affectedMembers: string[];
             /** @description The vetter who withdrew the statement. */
             issuer: string;

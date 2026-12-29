@@ -66,7 +66,8 @@ pub struct VettingRevocationRow {
     pub review_state: RevocationReviewState,
     /// Approved join requests that counted the statement.
     pub affected_join_requests: Vec<Uuid>,
-    /// Of their applicants, those who are current members.
+    /// Of their applicants, those who are current members, by the DID each
+    /// goes by now.
     pub affected_members: Vec<String>,
 }
 
@@ -76,8 +77,28 @@ pub struct VettingRevocationRow {
 pub(crate) async fn revocation_rows(
     state: &AppState,
 ) -> Result<Vec<VettingRevocationRow>, AppError> {
+    Ok(revocation_rows_with_names(state)
+        .await?
+        .into_iter()
+        .map(|(row, _)| row)
+        .collect())
+}
+
+/// An affected member's DID, and those they went by since their join request,
+/// oldest first and the current one last.
+pub(crate) type NamesOfMembers = HashMap<String, Vec<String>>;
+
+/// [`revocation_rows`], each with the names of the members it affects. A join
+/// request names the DID its applicant had: a member who has moved to a new key
+/// since is affected all the same.
+pub(crate) async fn revocation_rows_with_names(
+    state: &AppState,
+) -> Result<Vec<(VettingRevocationRow, NamesOfMembers)>, AppError> {
+    let history =
+        crate::audit_index::member_history(&state.audit_ks, &state.audit_index_ks).await?;
+    let moves = crate::members::moves::Moves::read(&state.members_ks, &history.moves).await?;
     // (issuer, statement id) → approved requests that counted it.
-    let mut counted_by: HashMap<(String, String), Vec<(Uuid, String)>> = HashMap::new();
+    let mut counted_by: HashMap<(String, String), Vec<(Uuid, Vec<String>)>> = HashMap::new();
     for request in list_join_requests(&state.join_requests_ks).await? {
         if request.status != JoinStatus::Approved {
             continue;
@@ -85,12 +106,13 @@ pub(crate) async fn revocation_rows(
         let Some(stored) = get_vetting_facts(&state.join_requests_ks, request.id).await? else {
             continue;
         };
+        let names = moves.since(&request.applicant_did, request.submitted_at);
         for statement in stored.facts.statements.iter().filter(|s| s.counted) {
             if let (Some(issuer), Some(id)) = (&statement.issuer, &statement.id) {
                 counted_by
                     .entry((issuer.clone(), id.clone()))
                     .or_default()
-                    .push((request.id, request.applicant_did.clone()));
+                    .push((request.id, names.clone()));
             }
         }
     }
@@ -102,15 +124,20 @@ pub(crate) async fn revocation_rows(
             .cloned()
             .unwrap_or_default();
         let mut members = BTreeSet::new();
-        for (_, applicant) in &affected {
+        let mut names_of = NamesOfMembers::new();
+        for (_, names) in &affected {
+            let Some(applicant) = names.last() else {
+                continue;
+            };
             if get_member(&state.members_ks, applicant)
                 .await?
                 .is_some_and(|m| m.removed_at.is_none())
             {
                 members.insert(applicant.clone());
+                names_of.insert(applicant.clone(), names.clone());
             }
         }
-        rows.push(VettingRevocationRow {
+        let row = VettingRevocationRow {
             review_state: if members.is_empty() {
                 RevocationReviewState::NoAdmission
             } else {
@@ -123,7 +150,8 @@ pub(crate) async fn revocation_rows(
             statement_id: notice.statement_id,
             statement_digest_multibase: notice.statement_digest_multibase,
             recorded_at: notice.recorded_at,
-        });
+        };
+        rows.push((row, names_of));
     }
     Ok(rows)
 }
