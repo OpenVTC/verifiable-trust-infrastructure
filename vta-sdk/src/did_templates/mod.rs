@@ -596,7 +596,7 @@ pub enum TemplateError {
     UnsupportedVar { name: String, reason: String },
 
     #[error(
-        "builtin template '{0}' not found (available: ai-agent, ai-agent-peer, ballot-box, did-host-didcomm, did-host-http, did-host-http-didcomm, did-host-http-tsp, did-host-tsp, didcomm-mediator, dtg-witness, push-gateway, room, room-host, swiyu-verifier, trust-registry, vta-admin, vtc-event, vtc-group, vtc-host, vtc-host-classical; key-role: persona-key-roles, vta-key-roles, vtc-key-roles, vtn-key-roles)"
+        "builtin template '{0}' not found (available: ai-agent, ai-agent-peer, ballot-box, context-signer-ml-dsa-87, did-host-didcomm, did-host-http, did-host-http-didcomm, did-host-http-tsp, did-host-tsp, didcomm-mediator, dtg-witness, push-gateway, room, room-host, swiyu-verifier, trust-registry, vta-admin, vtc-event, vtc-group, vtc-host, vtc-host-classical; key-role: persona-key-roles, vta-key-roles, vtc-key-roles, vtn-key-roles)"
     )]
     BuiltinNotFound(String),
 }

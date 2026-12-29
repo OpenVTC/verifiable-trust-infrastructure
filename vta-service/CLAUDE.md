@@ -1692,7 +1692,7 @@ When adding a flow, add it here and a line to the root index.
   `contextId`).
 - **Built-ins** (`vta_sdk::did_templates::BUILTIN_NAMES`, shipped with
   the SDK, always available): `ai-agent`, `ai-agent-peer`,
-  `ballot-box`, `did-host-didcomm`, `did-host-http`, `did-host-http-didcomm`,
+  `ballot-box`, `context-signer-ml-dsa-87`, `did-host-didcomm`, `did-host-http`, `did-host-http-didcomm`,
   `did-host-http-tsp`, `did-host-tsp`, `didcomm-mediator`,
   `dtg-witness`, `push-gateway`, `room`, `room-host`, `swiyu-verifier`, `trust-registry`, `vta-admin`, `vtc-group`, `vtc-host`, `vtc-host-classical` (`vtc-host` less its post-quantum slot, derived at load: a did:webs VTC's template). The `did-host-*` names encode
   the DID-document **shape** (`http` = WebVHHosting, `didcomm` =

@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 2,
+  "name": "context-signer-ml-dsa-87",
+  "kind": "context-signer",
+  "description": "The did:webvh a service gives a trust context that only signs (credentials, presentations, tokens), at key assurance level 1. The document publishes one ML-DSA-87 key, under both authentication and assertionMethod. The did:webvh update key (the `signing` slot, Ed25519, as didwebvh 1.0 requires for log proofs) is named in the log's updateKeys and kept out of the document, so only the ML-DSA-87 key signs as the DID. No service and no keyAgreement: a DID that receives messages needs separate key roles (vta/dids/create). It takes no variables, and is the one template a service holding context-did-create may name (VTI-CTX-043).",
+  "methods": [
+    "webvh"
+  ],
+  "requiredVars": [],
+  "optionalVars": {},
+  "keys": {
+    "signing": {
+      "purpose": "signing",
+      "algorithms": [
+        "ed25519"
+      ],
+      "publish": false
+    },
+    "issuer": {
+      "purpose": "signing",
+      "algorithms": [
+        "mldsa87"
+      ]
+    }
+  },
+  "document": {
+    "@context": [
+      "https://www.w3.org/ns/did/v1",
+      "https://www.w3.org/ns/cid/v1"
+    ],
+    "id": "{DID}",
+    "verificationMethod": [
+      {
+        "id": "{DID}#mldsa87-0",
+        "type": "Multikey",
+        "controller": "{DID}",
+        "publicKeyMultibase": "{ISSUER_KEY_MB}"
+      }
+    ],
+    "authentication": [
+      "{DID}#mldsa87-0"
+    ],
+    "assertionMethod": [
+      "{DID}#mldsa87-0"
+    ]
+  }
+}

@@ -375,7 +375,11 @@ pub(super) async fn handle_dids_create(
     let deps =
         operations::did_webvh::CreateDidWebvhDeps::from_app_state(state, &config, did_resolver);
     match operations::did_webvh::create_did_webvh(&deps, auth, params, TRANSPORT_TRUST_TASK).await {
-        Ok(body) => success_response(&doc, body),
+        Ok(mut body) => {
+            // Not a member of the 1.2 response; the document names each key.
+            body.additional_key_ids.clear();
+            success_response(&doc, body)
+        }
         Err(e) if operations::did_webvh::presentation::is_scid_alias_required(&e) => {
             reject_declared(
                 &doc,

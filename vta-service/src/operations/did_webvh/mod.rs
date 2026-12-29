@@ -646,6 +646,10 @@ fn plan_key_slots(
     Ok(plan)
 }
 
+/// The built-in template a service entry holding `context-did-create` may name
+/// (VTI-CTX-043): it takes nothing from the caller, and the VTA mints its keys.
+const CONTEXT_SIGNER_TEMPLATE: &str = "context-signer-ml-dsa-87";
+
 pub(crate) async fn resolve_template_for_render(
     did_templates_ks: &KeyspaceHandle,
     name: &str,
@@ -1334,15 +1338,32 @@ pub async fn create_did_webvh(
     // anything is minted; the DID is set below only while the context still
     // has none (`set_primary_if_unset`).
     // No ACL store (an internal create) means no entry to hold the capability.
+    // The one template such an entry may name, kept so that what is rendered
+    // below is what was accepted here.
+    let mut built_in_template = None;
     let did_create_entry = if let Some(acl_ks) = acl_ks
         && params.set_primary
         && auth.require_admin().is_err()
     {
+        if params.template.as_deref() == Some(CONTEXT_SIGNER_TEMPLATE)
+            && params.template_vars.is_empty()
+        {
+            let record = resolve_template_for_render(
+                did_templates_ks,
+                CONTEXT_SIGNER_TEMPLATE,
+                params.template_context.as_deref(),
+            )
+            .await?;
+            // A stored template may shadow the built-in's name.
+            if record.scope == vta_sdk::did_templates::Scope::Builtin {
+                built_in_template = Some(record);
+            }
+        }
         let mints_every_key = params.signing_key_id.is_none()
             && params.ka_key_id.is_none()
             && params.did_document.is_none()
             && params.did_log.is_none()
-            && params.template.is_none()
+            && (params.template.is_none() || built_in_template.is_some())
             && params.pre_derived.is_none()
             && !params.is_vta_identity;
         crate::operations::dids::primary::context_did_create_entry(
@@ -1620,6 +1641,7 @@ pub async fn create_did_webvh(
     // Resolution is a pure keyspace lookup, so moving it earlier changes nothing
     // but the order.
     let template_record = match params.template {
+        Some(_) if built_in_template.is_some() => built_in_template,
         Some(ref template_name) => Some(
             resolve_template_for_render(
                 did_templates_ks,

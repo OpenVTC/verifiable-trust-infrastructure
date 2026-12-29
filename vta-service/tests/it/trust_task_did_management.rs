@@ -1393,6 +1393,104 @@ async fn vti_ctx_043_a_service_sets_a_minted_did_on_a_context_with_none() {
     assert_forbidden(status, &body);
 }
 
+/// VTI-CTX-043 item 2: the one template a service may name is the built-in for
+/// a context that only signs, with nothing from the service in it. It publishes
+/// its ML-DSA-87 key alone.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn vti_ctx_043_a_service_names_the_context_signer_template_only() {
+    use vti_common::acl::Capability;
+    const TEMPLATE: &str = "context-signer-ml-dsa-87";
+    let (app, ctx) = TestApp::new().await;
+    let admin = setup_context(&app, &ctx, "svc").await;
+    let (status, body) = app
+        .task(
+            &ctx,
+            &admin,
+            vta_sdk::trust_tasks::TASK_CONTEXTS_CREATE_1_0,
+            json!({ "id": "a", "name": "a", "parent": "svc" }),
+        )
+        .await;
+    assert!(status.is_success(), "create svc/a: {body}");
+    let owner = ctx
+        .login(SEED_SVC_OWNER, "initiator", vec!["svc".into()])
+        .await;
+    give(
+        &ctx,
+        SEED_SVC_OWNER,
+        vec![Capability::ServiceOwner, Capability::ContextDidCreate],
+        None,
+    )
+    .await;
+
+    // The same name stored globally or in a context shadows the built-in.
+    let templates = &ctx.inner.state.did_templates_ks;
+    let stored = |scope| vta_sdk::did_templates::DidTemplateRecord {
+        template: vta_sdk::did_templates::load_embedded(TEMPLATE).unwrap(),
+        scope,
+        created_at: 0,
+        updated_at: 0,
+        created_by: "test".into(),
+    };
+    use vta_sdk::did_templates::Scope;
+    let in_context = stored(Scope::Context {
+        context_id: "svc".into(),
+    });
+    vta_support::did_templates::store_context_template(templates, "svc", &in_context)
+        .await
+        .unwrap();
+
+    let url = "https://example.com/svc-a/did.jsonl";
+    let before = store_rows(&ctx).await;
+    let refused = async |request: Value| {
+        let (status, body) = webvh_create(&app, &ctx, &owner, request.clone()).await;
+        assert_forbidden(status, &body);
+        assert!(
+            body.to_string().contains("VTI-CTX-043"),
+            "{request}: {body}"
+        );
+    };
+    for request in [
+        json!({ "template": TEMPLATE, "templateContext": "svc" }),
+        json!({ "template": TEMPLATE, "templateVars": { "X": "y" } }),
+        json!({ "template": "no-such-template" }),
+        json!({ "template": "swiyu-verifier" }),
+        json!({ "template": "vta-admin" }),
+        json!({ "template": "persona-key-roles" }),
+    ] {
+        let mut request = request;
+        request["contextId"] = json!("svc/a");
+        request["url"] = json!(url);
+        refused(request).await;
+    }
+    let named = json!({ "contextId": "svc/a", "url": url, "template": TEMPLATE });
+    vta_support::did_templates::store_global_template(templates, &stored(Scope::Global))
+        .await
+        .unwrap();
+    refused(named.clone()).await;
+    vta_support::did_templates::delete_global_template(templates, TEMPLATE)
+        .await
+        .unwrap();
+    assert_eq!(denied(&ctx, DID_CREATE_DENIED).await, 7);
+    assert_eq!(store_rows(&ctx).await, before, "nothing minted");
+    assert!(context_did(&app, &ctx, &admin, "svc/a").await.is_null());
+
+    let (status, body) = webvh_create(&app, &ctx, &owner, named).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let did = body["did"].as_str().unwrap();
+    assert_eq!(context_did(&app, &ctx, &admin, "svc/a").await, json!(did));
+    let entry: Value = serde_json::from_str(body["logEntry"].as_str().unwrap()).unwrap();
+    let doc = &entry["state"];
+    let methods = doc["verificationMethod"].as_array().unwrap();
+    assert_eq!(methods.len(), 1, "{doc}");
+    let (_, key) = multibase::decode(methods[0]["publicKeyMultibase"].as_str().unwrap()).unwrap();
+    assert!(key.starts_with(vta_sdk::keys::KeyType::MlDsa87.multicodec_public()));
+    let id = json!([format!("{did}#mldsa87-0")]);
+    assert_eq!(doc["assertionMethod"], id, "{doc}");
+    assert_eq!(doc["authentication"], id, "{doc}");
+    assert!(doc.get("keyAgreement").is_none(), "{doc}");
+}
+
 /// VTI-CTX-043 item 1: on an entry that is neither a service owner nor a
 /// sub-service the capability confers nothing; and without it a service owner
 /// is held to VTI-CTX-028 as before.

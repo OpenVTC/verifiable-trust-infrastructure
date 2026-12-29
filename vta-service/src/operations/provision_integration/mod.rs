@@ -3099,8 +3099,8 @@ mod tests {
         );
     }
 
-    /// Every built-in webvh template but the verifier one is an integration a
-    /// bundle can carry.
+    /// Every built-in webvh template is an integration a bundle can carry, but
+    /// the two that keep their update key out of the document.
     #[test]
     fn every_builtin_webvh_integration_template_has_the_bundle_shape() {
         for name in vta_sdk::did_templates::BUILTIN_NAMES {
@@ -3113,7 +3113,7 @@ mod tests {
             let shaped = templates::require_bundle_shape(name, &template);
             assert_eq!(
                 shaped.is_ok(),
-                *name != "swiyu-verifier",
+                !["context-signer-ml-dsa-87", "swiyu-verifier"].contains(name),
                 "{name}: {shaped:?}"
             );
         }
