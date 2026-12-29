@@ -1407,6 +1407,10 @@ jobs:
       - name: Release verify self-test
         run: python3 scripts/release-verify.py --self-test
 
+      # The text of a point release's PR.
+      - name: Point release PR text self-test
+        run: python3 scripts/prepare-release-branch.py --self-test
+
       # deploy-common.sh's own regression tests ("exit 0 = all passed"), which
       # nothing ran.
       - name: deploy/nitro/deploy-common.test.sh
