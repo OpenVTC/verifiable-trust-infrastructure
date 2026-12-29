@@ -102,6 +102,9 @@ pub fn allow_private_did_hosts() -> bool {
 ///
 /// [`HostPolicy::PublicOnly`] — the secure default — unless
 /// [`allow_private_did_hosts`] says the operator opted in.
+///
+/// Fetching a DID document follows this policy. The endpoints of a service
+/// follow [`crate::http::EndpointPolicy`].
 pub fn webvh_host_policy() -> HostPolicy {
     if allow_private_did_hosts() {
         HostPolicy::AllowPrivate

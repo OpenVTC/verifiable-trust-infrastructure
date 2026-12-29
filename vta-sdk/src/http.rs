@@ -123,7 +123,9 @@ pub enum IpClass {
     LinkLocal,
     /// A cloud instance-metadata address outside link-local: Alibaba Cloud
     /// `100.100.100.200` and the unique-local ones AWS, Google Cloud, Oracle
-    /// Cloud, Akamai and Scaleway use. Never admitted, whatever the policy.
+    /// Cloud, Akamai and Scaleway use. No [`EndpointPolicy`] admits one. That
+    /// policy covers the endpoints of a service. Fetching a DID document
+    /// follows the resolver's own (`resolver::webvh_host_policy`).
     Metadata,
     /// `0.0.0.0/8` ("this network") and `::`.
     Unspecified,
