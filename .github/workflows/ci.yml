@@ -572,16 +572,20 @@ jobs:
       # the full suite still runs on every push to main, nightly and release/**,
       # so main keeps full coverage. Widen FEATURE_TESTS when gating spreads to
       # another module.
-      - name: hidden vetting and elections (vetting-pcs, voting)
+      #
+      # `bbs` (the bbs-2023 verifier) rides along: nothing else runs its tests,
+      # and on its own it would be one more rebuild of vtc-service. A build
+      # without it is what Test (VTC) runs. Every `bbs` test has it in its name.
+      - name: hidden vetting, elections and BBS (vetting-pcs, voting, bbs)
         env:
           FULL: ${{ github.event_name != 'pull_request' }}
-          FEATURE_TESTS: "test(/election|board|vetting|pcs|voting|join|trust_task_manifest|conformance|vm_resolver|discovery|census|error_code|retention|notification|community_event|anonymity/)"
+          FEATURE_TESTS: "test(/election|board|vetting|pcs|voting|join|trust_task_manifest|conformance|vm_resolver|discovery|census|error_code|retention|notification|community_event|anonymity|bbs/)"
         run: |
           if [ "$FULL" = true ]; then
-            cargo nextest run --profile ci -p vtc-service --features vetting-pcs,voting --no-fail-fast
-            cargo test -p vtc-service --features vetting-pcs,voting --doc --no-fail-fast
+            cargo nextest run --profile ci -p vtc-service --features vetting-pcs,voting,bbs --no-fail-fast
+            cargo test -p vtc-service --features vetting-pcs,voting,bbs --doc --no-fail-fast
           else
-            cargo nextest run --profile ci -p vtc-service --features vetting-pcs,voting --no-fail-fast \
+            cargo nextest run --profile ci -p vtc-service --features vetting-pcs,voting,bbs --no-fail-fast \
               -E "$FEATURE_TESTS"
           fi
 
