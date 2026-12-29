@@ -227,8 +227,21 @@ or where one entry without those rights made both. Nor does it where the
 administrator that made either entry was removed: who made it is then not
 known. An adoption (`pnm acl delete <did> --adopt <administrator>`) does not
 change this, since the adopter need not have agreed to it. To repair it, an
-administrator who holds both rights removes the two entries and grants them
-again, or gives the approver the rights.
+administrator who holds both rights vouches for the two entries, or gives the
+approver the rights.
+
+`pnm acl update <did> --vouch` vouches for an entry. That administrator then
+counts as its maker. It is an `acl/update/0.3` that states all of `act`, `keys`,
+`capabilities`, `approve` and `purposes` as they are and changes none of them, so
+nobody can do it for another. It takes the administrator role and both rights on
+the caller's own entry, and an entry the caller could write itself; nobody
+vouches for its own entry. The VTA records it as `acl.vouch` in the audit log. It
+ends when what the entry may do is changed, or when that administrator no longer
+holds the rights for the DID in question, and can then be done again. For the
+VTA's own DID it counts from an administrator of the whole VTA whose entry is not
+narrowed.
+
+An entry that was suspended with its maker has to be re-established first.
 
 In turn, an administrator gives another entry an approve scope only where its
 own approve scope covers it, or where it holds both rights.

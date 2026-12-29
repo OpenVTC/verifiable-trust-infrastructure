@@ -67,7 +67,14 @@ pub(crate) async fn run(
         },
         AclCommands::Update {
             did,
+            vouch: true,
+            reason,
+            ..
+        } => acl::cmd_acl_vouch(client, &did, reason.as_deref()).await,
+        AclCommands::Update {
+            did,
             role,
+            vouch: _,
             label,
             contexts,
             step_up_approver,

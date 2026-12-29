@@ -107,6 +107,17 @@ pub struct UpdateAclParams {
     /// for an identity the entry already carries keeps its stored writer, one
     /// for an identity it does not carry takes the writing party.
     pub attestation_grants: Option<Vec<vti_common::acl::AttestationGrant>>,
+    /// Whether the caller stated everything the entry may do but its role, which
+    /// no update carries: `act`, `keys`, `capabilities`, `approve` and
+    /// `purposes`. Such an update that changes none of it vouches for the entry
+    /// ([`vti_common::acl::AclEntry::vouched`]).
+    pub states_all: bool,
+}
+
+fn digest_of(entry: &AclEntry) -> Result<String, AppError> {
+    entry
+        .authority_digest()
+        .map_err(|e| AppError::Internal(format!("an ACL entry could not be digested: {e}")))
 }
 
 impl UpdateAclParams {
@@ -129,6 +140,7 @@ impl UpdateAclParams {
             presentation_lifetime_secs: None,
             purposes: None,
             attestation_grants: None,
+            states_all: false,
         }
     }
 }
@@ -1704,7 +1716,7 @@ async fn update_acl_as(
     // checked writes nothing. In-process writers of this entry take turns.
     let _lock = vti_common::acl::lock_acl_entry(did).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
-    let (entry, purposes_narrowed, landed_over) = loop {
+    let (entry, purposes_narrowed, landed_over, vouched) = loop {
         let params = params.clone();
         let Some((mut entry, expected)) =
             vti_common::acl::get_acl_entry_with_bytes(acl_ks, did).await?
@@ -1955,6 +1967,26 @@ async fn update_acl_as(
             entry.entry_id = Some(vti_common::acl::new_entry_id());
         }
 
+        // The caller states all this entry may do, and changes none of it: it
+        // vouches for the entry, where its own stored entry holds the rights.
+        let mut vouched = false;
+        if params.states_all
+            && let Some(by_entry) = me.entry_id.clone()
+        {
+            let authority = digest_of(&entry)?;
+            if authority == digest_of(&before)?
+                && could_write(&me, &entry, now_epoch())
+                && super::key_authority::may_vouch(&me)
+            {
+                entry.vouched = Some(vti_common::acl::Vouched {
+                    by_entry,
+                    authority,
+                    at: now_epoch(),
+                });
+                vouched = true;
+            }
+        }
+
         // An update is a policy change, so it moves the version (and the
         // entry's `etag`) as the other policy writers do.
         entry.version = entry.version.saturating_add(1);
@@ -1971,7 +2003,7 @@ async fn update_acl_as(
         )
         .await?
         {
-            break (entry, purposes_narrowed, before);
+            break (entry, purposes_narrowed, before, vouched);
         }
         if !retry.another() {
             return Err(retry.exhausted(did));
@@ -2017,6 +2049,20 @@ async fn update_acl_as(
         detail.as_deref(),
     )
     .await;
+    if vouched {
+        info!(channel, did = %did, by = %auth.did, "ACL entry vouched for");
+        audit::record_with_detail_best_effort(
+            audit,
+            "acl.vouch",
+            &auth.did,
+            Some(did),
+            "success",
+            Some(channel),
+            None,
+            params.reason.as_deref(),
+        )
+        .await;
+    }
     audit_context_secrets_release_change(
         acl_ks,
         audit,
@@ -4004,6 +4050,7 @@ mod tests {
         seed_caller(&acl_ks, &admin).await;
 
         let set = |caps: Option<Vec<Capability>>| UpdateAclParams {
+            states_all: false,
             attestation_grants: None,
             allowed_keys: None,
             role: None,
@@ -4095,6 +4142,7 @@ mod tests {
             &seeded(&acl_ks, super_admin("did:key:zRoot")).await,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4138,6 +4186,7 @@ mod tests {
         let admin = super_admin("did:key:zRoot");
         seed_caller(&acl_ks, &admin).await;
         let set = |scope| UpdateAclParams {
+            states_all: false,
             attestation_grants: None,
             allowed_keys: None,
             role: None,
@@ -4235,6 +4284,7 @@ mod tests {
         seed_caller(&acl_ks, &admin).await;
 
         let set = |replacement| UpdateAclParams {
+            states_all: false,
             attestation_grants: None,
             role: None,
             label: None,
@@ -4363,6 +4413,7 @@ mod tests {
             &admin,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4393,6 +4444,7 @@ mod tests {
             &admin,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4442,6 +4494,7 @@ mod tests {
             &ctx_admin_a,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4475,6 +4528,7 @@ mod tests {
             &ctx_admin_a,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4518,6 +4572,7 @@ mod tests {
             &caller,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4565,6 +4620,7 @@ mod tests {
             &caller,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4609,6 +4665,7 @@ mod tests {
             &caller,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -5267,6 +5324,7 @@ mod tests {
             &seeded(&acl_ks, ctx_admin("did:key:zScoped", &["ctx-work"])).await,
             "did:key:zPuppet",
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 capabilities: Some(vec![Capability::PersonaHolder]),
                 allowed_keys: None,
@@ -5520,6 +5578,7 @@ mod tests {
             &caller,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -5569,6 +5628,7 @@ mod tests {
 
     fn no_change() -> UpdateAclParams {
         UpdateAclParams {
+            states_all: false,
             attestation_grants: None,
             role: None,
             label: None,

@@ -3707,6 +3707,7 @@ mod tests {
             writer_subject: None,
             suspension: None,
             sub_service: false,
+            vouched: None,
         };
         vti_common::acl::store_acl_entry(acl_ks, &entry)
             .await

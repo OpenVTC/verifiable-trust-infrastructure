@@ -94,6 +94,13 @@ pub(crate) fn lacks(auth: &AuthClaims, entry: Option<&AclEntry>, change: Change)
     None
 }
 
+/// Whether `entry`, an administrator's as it is stored, may vouch for another
+/// one: it holds the rights that every change to a DID needs.
+pub(crate) fn may_vouch(entry: &AclEntry) -> bool {
+    let claims = super::acl::claims_of(entry);
+    entry.role == Role::Admin && lacks(&claims, Some(entry), Change::TakesIn).is_none()
+}
+
 /// Whether the approvers of this one dispatch conferred authority over `context`.
 fn conferred(delegated: &[String], context: Option<&str>) -> bool {
     context.is_some_and(|c| {

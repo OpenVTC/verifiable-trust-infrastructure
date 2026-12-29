@@ -1368,6 +1368,54 @@ mod tests {
     }
 }
 
+/// The `acl/update/0.3` payload that states everything `entry` (an `AclEntry`
+/// 0.2, as `acl/show/0.3` answers) may do and changes none of it.
+pub fn vouch_payload(
+    entry: &serde_json::Value,
+    reason: Option<&str>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let mut payload = serde_json::Map::new();
+    for name in ["subject", "act", "keys", "capabilities", "purposes"] {
+        let stated = entry
+            .get(name)
+            .ok_or_else(|| format!("the VTA's answer does not state the entry's `{name}`"))?;
+        payload.insert(name.into(), stated.clone());
+    }
+    // Absent confers nothing.
+    for name in ["approve", "approveCapabilities"] {
+        let none = || serde_json::json!({ "scope": "none" });
+        payload.insert(name.into(), entry.get(name).cloned().unwrap_or_else(none));
+    }
+    if let Some(reason) = reason {
+        payload.insert("reason".into(), reason.into());
+    }
+    Ok(payload.into())
+}
+
+/// `pnm acl update --vouch`: state an entry as it stands, so that the caller
+/// counts as its maker.
+pub async fn cmd_acl_vouch(
+    client: &VtaClient,
+    did: &str,
+    reason: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use vta_sdk::trust_tasks::{TASK_ACL_SHOW_0_3, TASK_ACL_UPDATE_0_3};
+    let ask = serde_json::json!({ "subject": did });
+    let shown = client
+        .dispatch_trust_task(TASK_ACL_SHOW_0_3, ask, 30)
+        .await?;
+    let entry = shown
+        .get("entry")
+        .ok_or("the VTA answered without the entry")?;
+    let payload = vouch_payload(entry, reason)?;
+    client
+        .dispatch_trust_task(TASK_ACL_UPDATE_0_3, payload, 30)
+        .await?;
+    println!("{did}: stated as it stands. Nothing it may do has changed.");
+    println!("You count as its maker while your own entry carries key-mint and key-export.");
+    Ok(())
+}
+
 /// The room scope `acl rooms` sets on an entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomScope {

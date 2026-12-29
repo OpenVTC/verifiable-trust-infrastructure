@@ -14,6 +14,11 @@
 //! holds the rights itself: it could make the change, so who made it decides
 //! nothing more. A maker whose entry has moved to another DID is followed there.
 //!
+//! An administrator that vouched for an entry as it stands ([`AclEntry::vouched`])
+//! counts as its maker instead of the one it had, while it holds the rights
+//! itself: it could remove the entry and make it anew. It vouches by its own
+//! update of the entry, never for its own and never by another's word.
+//!
 //! The administrator recorded as an entry's writer since is one more maker, and
 //! stands for none: whoever removes a maker names the adopter of its entries
 //! (VTI-ACL-076), and the adopter need not have agreed.
@@ -50,8 +55,18 @@ impl Origin {
             if origin.has(&entry.did) {
                 continue;
             }
-            if !origin.entries.is_empty() && !entry.is_expired(now_epoch()) && holds(&entry) {
+            let stands = async |e: &AclEntry| {
+                holds(e) && vti_common::acl::entry_stands(acl_ks, e, now_epoch()).await
+            };
+            if !origin.entries.is_empty() && stands(&entry).await {
                 ends = true;
+                origin.entries.push(entry);
+                continue;
+            }
+            if let Some(voucher) = voucher(&all, &entry)
+                && stands(voucher).await
+            {
+                next.push(voucher.clone());
                 origin.entries.push(entry);
                 continue;
             }
@@ -103,4 +118,17 @@ async fn maker(acl_ks: &KeyspaceHandle, did: &str) -> Result<Option<AclEntry>, A
         Some(entry) => Ok(Some(entry)),
         None => super::acl_move::moved_away(acl_ks, did).await,
     }
+}
+
+/// The entry of the administrator that vouched for `entry`, where `entry` may do
+/// now what it could then.
+fn voucher<'a>(all: &'a [AclEntry], entry: &AclEntry) -> Option<&'a AclEntry> {
+    let vouched = entry.vouched.as_ref()?;
+    if entry.authority_digest().ok()? != vouched.authority {
+        return None;
+    }
+    let mut by = all
+        .iter()
+        .filter(|e| e.entry_id.as_deref() == Some(&vouched.by_entry));
+    by.next().filter(|_| by.next().is_none())
 }

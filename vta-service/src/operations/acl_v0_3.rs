@@ -1311,6 +1311,11 @@ pub async fn update(
     }
 
     let params = UpdateAclParams {
+        states_all: body.act.is_some()
+            && body.keys.is_some()
+            && body.capabilities.is_some()
+            && body.approve.is_some()
+            && body.purposes.is_some(),
         attestation_grants,
         role: None,
         label: body.label.clone().map(|l| l.unwrap_or_default()),

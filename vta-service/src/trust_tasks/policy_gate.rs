@@ -970,8 +970,8 @@ async fn consent_gate(
                          it, where one entry without those rights made both, or where the \
                          administrator that made either entry was removed, also if another one \
                          adopted them. After a removal, an administrator who holds the rights \
-                         removes both entries and grants them again (`pnm acl delete <did>`, then \
-                         `pnm acl create`), or gives the approver the rights. Grant an approver approve-scope (or admin) over `{ctx}`, \
+                         vouches for both entries (`pnm acl update <did> --vouch`), or gives the \
+                         approver the rights. Grant an approver approve-scope (or admin) over `{ctx}`, \
                          or run this as a principal that already holds the context — otherwise \
                          the approval would succeed but the update would still be refused.",
                     require.approver_set

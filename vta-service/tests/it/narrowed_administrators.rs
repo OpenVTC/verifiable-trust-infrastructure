@@ -878,45 +878,142 @@ async fn two_administrators() -> (World, String, Value) {
     (w, y, doc)
 }
 
-/// Where the administrator that made both entries was removed, the phone's
-/// approval counts once somebody who holds the rights has made them again.
+/// `by`'s own update of `seed`'s entry that states all it may do, less `leave`.
+async fn vouch(w: &World, by: u8, did: &str, leave: Option<&str>) -> (StatusCode, Value) {
+    let show = json!({ "subject": did });
+    let shown = done("show", task_as(w, by, t::TASK_ACL_SHOW_0_3, show).await);
+    let mut stated =
+        vta_cli_common::commands::acl::vouch_payload(&shown["entry"], Some("still ours")).unwrap();
+    if let Some(leave) = leave {
+        stated.as_object_mut().unwrap().remove(leave);
+    }
+    task_as(w, by, t::TASK_ACL_UPDATE_0_3, stated).await
+}
+
+/// The agent asks, the administrator that made its entry and the phone's is
+/// removed, another one that holds the rights vouches for both, and the phone
+/// approves.
 #[tokio::test]
-async fn an_approval_after_the_maker_was_removed_and_the_entries_made_again() {
+async fn an_approval_after_the_maker_was_removed_and_another_vouched() {
     let (w, y, doc) = two_administrators().await;
     agent_and_phone(&w, THIRD).await;
     let ask = async || update_as(&w, SECOND, false, &y, &doc).await;
-    let first = held("made by one of them", ask().await);
-    // Its row alone, as an earlier release removed it.
-    delete_acl_entry(&w.ctx.acl_ks, &did_of(THIRD))
-        .await
-        .unwrap();
-    for did in [did_of(SECOND), approver()] {
-        let mut entry = get_acl_entry(&w.ctx.acl_ks, &did).await.unwrap().unwrap();
-        unrecorded(&mut entry);
-        name(&w, &entry).await;
-    }
-    approve(&w, APPROVER, &first).await;
-    let (status, body) = ask().await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "the one approved: {body}");
+    held("made by one of them", ask().await);
+    let removal = json!({ "subject": did_of(THIRD), "revocation": {
+        "kind": "entry", "disposition": { "kind": "adopt", "adopter": did_of(ROOT) } } });
+    done(
+        "removal",
+        task_as(&w, ROOT, t::TASK_ACL_REVOKE_0_4, removal).await,
+    );
     let (status, body) = ask().await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(
-        body.to_string().contains("grants them again"),
-        "says how to repair it: {body}"
+        body.to_string().contains("--vouch"),
+        "how to repair: {body}"
     );
-    for did in [did_of(SECOND), approver()] {
-        delete_acl_entry(&w.ctx.acl_ks, &did).await.unwrap();
+    let both = [did_of(SECOND), approver()];
+
+    // An update that states a part of what the entry may do vouches for nothing.
+    for leave in ["act", "keys", "capabilities", "approve", "purposes"] {
+        for did in &both {
+            done(leave, vouch(&w, ROOT, did, Some(leave)).await);
+        }
+        assert_eq!(ask().await.0, StatusCode::FORBIDDEN, "without {leave}");
     }
-    agent_and_phone(&w, ROOT).await;
-    let again = held("made again", ask().await);
+    // Nor does one by an administrator without both rights, also once it has them.
+    let root = |rights: &[Capability]| {
+        AclEntry::new(did_of(ROOT), Role::Admin, "test").with_capabilities(rights.to_vec())
+    };
+    let set_rights = async |rights: &[Capability]| {
+        let mut entry = root(rights);
+        let stored = get_acl_entry(&w.ctx.acl_ks, &entry.did)
+            .await
+            .unwrap()
+            .unwrap();
+        entry.entry_id = stored.entry_id;
+        name(&w, &entry).await;
+    };
+    // Every right but one: what it vouches for is within its own.
+    let but = |left: Capability| -> Vec<Capability> {
+        vti_common::acl::derived_capabilities_for_role(&Role::Admin)
+            .into_iter()
+            .filter(|c| *c != left)
+            .collect()
+    };
+    for left in [Capability::KeyExport, Capability::KeyMint] {
+        set_rights(&but(left)).await;
+        for did in &both {
+            vouch(&w, ROOT, did, None).await;
+        }
+        set_rights(&[]).await;
+        assert_eq!(ask().await.0, StatusCode::FORBIDDEN, "without {left:?}");
+    }
+    // Both entries, and not one of them.
+    done("vouch", vouch(&w, ROOT, &both[0], None).await);
+    assert_eq!(ask().await.0, StatusCode::FORBIDDEN, "one of the two");
+    done("vouch", vouch(&w, ROOT, &both[1], None).await);
+    held("vouched for", ask().await);
+
+    // It counts while the one that vouched holds the rights.
+    set_rights(&but(Capability::KeyExport)).await;
+    assert_eq!(ask().await.0, StatusCode::FORBIDDEN, "it lost a right");
+    set_rights(&[]).await;
+    // And while what the entry may do is what was vouched for.
+    let agent = get_acl_entry(&w.ctx.acl_ks, &both[0])
+        .await
+        .unwrap()
+        .unwrap();
+    let mut wider = agent.clone();
+    wider.approve_scope = ApproveScope::Contexts(vec![CTX.into()]);
+    name(&w, &wider).await;
+    assert_eq!(ask().await.0, StatusCode::FORBIDDEN, "it may do more");
+    name(&w, &agent).await;
+
+    let again = held("as vouched for", ask().await);
     done("approval", approve(&w, APPROVER, &again).await);
     done("the change", ask().await);
+    let rows = w.ctx.state.audit_ks.prefix_iter_raw("log:").await.unwrap();
+    let recorded = |did: &str| {
+        rows.iter()
+            .filter_map(|(_, row)| serde_json::from_slice::<Value>(row).ok())
+            .filter(|r| r["action"] == "acl.vouch" && r["resource"] == did)
+            .all(|r| r["actor"] == did_of(ROOT).as_str())
+            && rows.iter().any(|(_, row)| {
+                let row = String::from_utf8_lossy(row);
+                row.contains("acl.vouch") && row.contains(did)
+            })
+    };
+    assert!(both.iter().all(|did| recorded(did)), "in the audit log");
 }
 
-/// `entry` as a release wrote it that did not record the writer.
-fn unrecorded(entry: &mut AclEntry) {
-    entry.writer_entry = None;
-    entry.writer_subject = None;
+/// Nobody vouches for its own entry, nor for one it could not write.
+#[tokio::test]
+async fn nobody_vouches_for_itself_or_above_itself() {
+    let (w, _, _) = two_administrators().await;
+    agent_and_phone(&w, THIRD).await;
+    let vouched = async |did: &str| {
+        let entry = get_acl_entry(&w.ctx.acl_ks, did).await.unwrap().unwrap();
+        entry.vouched.is_some()
+    };
+    let own = did_of(ROOT);
+    let (status, body) = vouch(&w, ROOT, &own, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(!vouched(&own).await);
+    // Of the context alone, with both rights.
+    let mut second = AclEntry::new(did_of(SECOND), Role::Admin, "test");
+    second.allowed_contexts = vec![CTX.into()];
+    name(&w, &second).await;
+    let above = did_of(THIRD);
+    let whole = json!({
+        "subject": above, "act": { "scope": "all" }, "keys": { "scope": "all" },
+        "capabilities": { "scope": "ceiling" }, "approve": { "scope": "none" },
+        "purposes": { "scope": "any" },
+    });
+    let (status, body) = task_as(&w, SECOND, t::TASK_ACL_UPDATE_0_3, whole).await;
+    assert!(!status.is_success(), "{body}");
+    assert!(!vouched(&above).await);
+    done("vouch", vouch(&w, SECOND, &approver(), None).await);
+    assert!(vouched(&approver()).await);
 }
 
 /// The administrator named as the adopter of what a removed one made stands for
@@ -938,7 +1035,7 @@ async fn an_adopter_stands_for_no_maker() {
     assert_eq!(status, StatusCode::FORBIDDEN, "the one approved: {body}");
     let (status, body) = ask().await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert!(body.to_string().contains("grants them again"), "{body}");
+    assert!(body.to_string().contains("--vouch"), "{body}");
 
     // The caller may approve and has no right to a change, and neither has the
     // one it makes, which makes the requester and goes.
