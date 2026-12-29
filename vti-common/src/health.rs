@@ -58,7 +58,7 @@ pub const PROBE_CACHE: Duration = Duration::from_secs(1);
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// `/livez` body: `ok`, or `storePoisoned` with `503`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LiveResponse {
     status: &'static str,
 }
