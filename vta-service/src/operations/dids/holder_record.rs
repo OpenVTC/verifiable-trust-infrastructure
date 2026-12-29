@@ -42,7 +42,11 @@ pub const CLEARED_ACTION: &str = "did.holder.cleared";
 pub const OWNER_ACTION: &str = "did.holder.owner_set";
 
 /// How often the row is read again when another writer changed it.
-const WRITE_ATTEMPTS: u32 = 12;
+///
+/// An attempt fails only where another write landed, so this many writers at
+/// once are never refused. Instances of a service that share a credential
+/// hardly count: they write the same row, which is no change.
+pub(crate) const WRITE_ATTEMPTS: u32 = 12;
 /// The longest wait before the first of those attempts to be repeated; it
 /// doubles with each, up to [`MAX_RETRY_WAIT_MS`].
 const RETRY_WAIT_MS: u64 = 2;

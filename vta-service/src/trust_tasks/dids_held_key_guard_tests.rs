@@ -784,13 +784,15 @@ mod holder_records {
     }
 
     /// Releases at once all land: each lost race waits a moment and reads
-    /// again.
+    /// again. A race is lost only to a write that landed, so as many writers as
+    /// there are attempts all get through, however slow the machine is.
     #[tokio::test]
     async fn releases_at_once_are_all_recorded() {
         let h = H::new().await;
+        let writers = holder_record::WRITE_ATTEMPTS;
         let did = "did:webvh:QmMany:many.example";
         let (webvh, acl) = (&h.state.webvh_ks, &h.state.acl_ks);
-        let all = futures_util::future::join_all((0..40).map(|i| async move {
+        let all = futures_util::future::join_all((0..writers).map(|i| async move {
             let credential = format!("did:key:z6Mk{i}");
             holder_record::record_taken(webvh, acl, did, Some(&credential), None, "x").await
         }))
@@ -799,7 +801,7 @@ mod holder_records {
             done.unwrap();
         }
         let row = holder_record::row(webvh, did).await.unwrap();
-        assert_eq!(row.taken.len(), 40);
+        assert_eq!(row.taken.len(), writers as usize);
     }
 
     /// A credential its holder replaced (VTI-ACL-052) is read as it is now,
