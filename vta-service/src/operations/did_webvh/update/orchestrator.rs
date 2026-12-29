@@ -28,7 +28,7 @@ use crate::auth::AuthClaims;
 use crate::keys::paths::peek_path_counter;
 use crate::operations::did_webvh::concurrency::{DID_UPDATE_LOCKS, RecordSnapshot};
 use crate::operations::did_webvh::webvh_keys::{self, WebvhKeyHandle, WebvhKeyRole};
-use crate::operations::key_authority::{Change, Needs};
+use crate::operations::key_authority::{self, Change, Needs};
 use crate::webvh_store;
 
 /// Plan an update without performing it: run the real path up to — and not
@@ -543,22 +543,27 @@ fn is_agent_name(v: &serde_json::Value, domain: &str, name: &str) -> bool {
     host.eq_ignore_ascii_case(domain) && local == name
 }
 
-/// Ask `auth` for the rights `change` needs in `context`: a plan records in
+/// Ask `auth` for what a change to the DID of `record` `needs`: a plan records in
 /// `authorized` that they are missing, an update is refused.
 async fn judge_key_authority(
     auth: &AuthClaims,
-    context: &str,
+    record: &vta_sdk::webvh::WebvhDidRecord,
     mode: Mode,
-    change: Change,
+    needs: Needs,
     authorized: &mut bool,
 ) -> Result<(), UpdateDidWebvhError> {
-    use crate::operations::key_authority;
     if mode == Mode::Execute {
-        return key_authority::require(auth, Some(context), change, "a change to a DID")
-            .await
-            .map_err(UpdateDidWebvhError::from_key_authority);
+        return key_authority::require(
+            auth,
+            Some(&record.context_id),
+            Some(&record.did),
+            needs.change,
+            "a change to a DID",
+        )
+        .await
+        .map_err(UpdateDidWebvhError::from_key_authority);
     }
-    *authorized &= key_authority::holds(auth, change)
+    *authorized &= key_authority::holds(auth, needs)
         .await
         .map_err(UpdateDidWebvhError::from_key_authority)?;
     Ok(())
@@ -927,15 +932,11 @@ async fn run_update(
     }
     let mut needs = Needs {
         change: Change::Other,
+        own: key_authority::is_own(auth, &record.did)
+            .await
+            .map_err(UpdateDidWebvhError::from_key_authority)?,
     };
-    judge_key_authority(
-        auth,
-        &record.context_id,
-        mode,
-        needs.change,
-        &mut requester_authorized,
-    )
-    .await?;
+    judge_key_authority(auth, &record, mode, needs, &mut requester_authorized).await?;
 
     // 2a. Only a single-key (level-1) identity is this path's to change. A
     //     key-role identity's history is written by the key-role log append
@@ -1236,14 +1237,7 @@ async fn run_update(
             })
         })?;
         needs.change = Change::TakesIn;
-        judge_key_authority(
-            auth,
-            &record.context_id,
-            mode,
-            needs.change,
-            &mut requester_authorized,
-        )
-        .await?;
+        judge_key_authority(auth, &record, mode, needs, &mut requester_authorized).await?;
     }
 
     // A document that takes a key, or a use of one, from the DID gives nobody

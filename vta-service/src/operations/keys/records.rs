@@ -386,6 +386,7 @@ pub async fn import_key(
     crate::operations::key_authority::require(
         auth,
         context_id.as_deref(),
+        None,
         crate::operations::key_authority::Change::Other,
         "a key import",
     )
@@ -1420,6 +1421,7 @@ async fn revoke(
     crate::operations::key_authority::require(
         auth,
         record.context_id.as_deref(),
+        Some(crate::operations::standing_documents::bare(key_id)),
         crate::operations::key_authority::Change::Other,
         "a key revocation",
     )

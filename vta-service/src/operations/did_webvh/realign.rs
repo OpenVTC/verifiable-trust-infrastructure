@@ -121,6 +121,7 @@ pub async fn realign_did_key_records(
     crate::operations::key_authority::require(
         auth,
         Some(&record.context_id),
+        Some(&record.did),
         crate::operations::key_authority::Change::Other,
         "a change to a DID's keys",
     )

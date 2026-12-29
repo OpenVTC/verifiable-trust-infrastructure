@@ -2866,6 +2866,7 @@ pub async fn delete_did_webvh_with(
     crate::operations::key_authority::require(
         auth,
         Some(&record.context_id),
+        Some(&record.did),
         crate::operations::key_authority::Change::Other,
         "a DID deletion",
     )

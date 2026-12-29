@@ -196,6 +196,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/dids/mod.rs",
             "vta-service/src/operations/findtime.rs",
             "vta-service/src/operations/hosted_invitations.rs",
+            "vta-service/src/operations/key_authority.rs",
             "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/pcs.rs",
             "vta-service/src/operations/pcs_member.rs",
@@ -612,6 +613,7 @@ const REACH: &[(&str, &[&str])] = &[
         &[
             "vta-service/src/bootstrap_cli.rs",
             "vta-service/src/hosting_account.rs",
+            "vta-service/src/operations/key_authority.rs",
             // A notice is sent only while its holder still owes the answer (VTI-KEY-228).
             "vta-service/src/messaging/push.rs",
             "vta-service/src/messaging/router.rs",

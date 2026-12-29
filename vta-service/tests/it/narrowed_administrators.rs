@@ -141,8 +141,8 @@ fn template_with_callers_key(name: &str) -> Value {
 async fn a_change_to_a_did_or_a_key_needs_the_rights_for_it() {
     let w = world(AdminScope::Context, with_rights(&[])).await;
     use_passkeys(&w).await;
-    // The first DID of a context is the context's own.
-    let main = did_of_context(&w, "https://first.example/").await;
+    // The context acts as the DID created last, and `spare` can be deleted.
+    let spare = did_of_context(&w, "https://first.example/").await;
     let y = did_of_context(&w, "https://second.example/").await;
     let service = with_a_service(&w, &y, 1).await;
     let (listed, _) = with_callers_key(&w, &y).await;
@@ -207,7 +207,7 @@ async fn a_change_to_a_did_or_a_key_needs_the_rights_for_it() {
     ] {
         done(task, as_caller(&w, task, payload.clone()).await);
     }
-    done("deletion", delete(&w, &main).await);
+    done("deletion", delete(&w, &spare).await);
 
     // With both, a key of its own too.
     hold(&w, BOTH).await;
@@ -643,4 +643,116 @@ async fn a_narrowed_administrator_gives_no_approve_scope() {
             .approve_scope,
         ApproveScope::None
     );
+}
+
+// ─── this VTA's own DID ──────────────────────────────────────────────────────
+
+/// Make a `did:webvh` kept in [`CTX`] the DID this VTA is configured with.
+async fn own_did_of(w: &mut World) -> String {
+    let own = did_of_context(w, "https://own.example/").await;
+    w.ctx.state.config.write().await.vta_did = Some(own.clone());
+    w.vta = own.clone();
+    own
+}
+
+/// An administrator of the whole VTA with `rights`, or not narrowed.
+fn of_all(rights: Option<&[Capability]>) -> AclEntry {
+    let mut entry = rights.map_or_else(admin, with_rights);
+    entry.allowed_contexts = Vec::new();
+    entry
+}
+
+/// This VTA's own DID is changed by an administrator of the whole VTA, and
+/// takes in a key of its own only from one that is not narrowed.
+#[tokio::test]
+async fn this_vtas_own_did_needs_an_administrator_of_all_of_it() {
+    let mut w = world(AdminScope::Context, admin()).await;
+    use_passkeys(&w).await;
+    let other = did_of_context(&w, "https://second.example/").await;
+    let own = own_did_of(&mut w).await;
+    let did = json!({ "did": own });
+    let a = SoftAuthenticator::new(0x33);
+    let whole = json!({ "id": CTX, "force": true });
+    let elsewhere = json!({ "id": CTX, "did": other });
+    let before = document_of(&w, &own).await;
+    let of_context = |what: &str, (status, body): (StatusCode, Value)| {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+        assert!(
+            body.to_string()
+                .contains("only an administrator of the whole VTA"),
+            "{what}: {body}"
+        );
+    };
+    let service = with_a_service(&w, &own, 1).await;
+    let (listed, _) = with_callers_key(&w, &own).await;
+    of_context("update", update_document(&w, &own, &service).await);
+    of_context("update, a key", update_document(&w, &own, &listed).await);
+    of_context("enrolment", enrol(&w, &own, &a).await);
+    for (task, payload) in [
+        (t::TASK_WEBVH_DIDS_REALIGN_KEYS_1_0, &did),
+        (t::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0, &did),
+        (t::TASK_CONTEXTS_UPDATE_DID_1_2, &elsewhere),
+        (t::TASK_CONTEXTS_DELETE_1_2, &whole),
+    ] {
+        of_context(task, as_caller(&w, task, payload.clone()).await);
+    }
+    assert_eq!(document_of(&w, &own).await, before);
+
+    let mut expires = of_all(None);
+    expires.expires_at = Some(vti_common::auth::session::now_epoch() + 3600);
+    for (who, me) in [
+        ("key-mint", of_all(Some(MINT))),
+        ("both rights", of_all(Some(BOTH))),
+        ("an expiry", expires),
+    ] {
+        name(&w, &me).await;
+        let (listed, _) = with_callers_key(&w, &own).await;
+        of_context(who, update_document(&w, &own, &listed).await);
+        of_context(who, enrol(&w, &own, &a).await);
+    }
+    name(&w, &of_all(Some(&[]))).await;
+    of_context("no right", update_document(&w, &own, &service).await);
+    name(&w, &of_all(Some(MINT))).await;
+    done("update", update_document(&w, &own, &service).await);
+    name(&w, &of_all(None)).await;
+    let (listed, vm) = with_callers_key(&w, &own).await;
+    done("update, a key", update_document(&w, &own, &listed).await);
+    assert!(document_of(&w, &own).await.to_string().contains(&vm));
+}
+
+/// Who confers a change to this VTA's own DID.
+#[tokio::test]
+async fn an_approver_of_this_vtas_own_did_could_make_the_change() {
+    let mut w = world(AdminScope::Context, admin()).await;
+    let own = own_did_of(&mut w).await;
+    let service = with_a_service(&w, &own, 1).await;
+    let (listed, _) = with_callers_key(&w, &own).await;
+    approvals(&w, vec![approver()]).await;
+    let mut unnarrowed = of_all(None);
+    unnarrowed.did = approver();
+    let mut minting = of_all(Some(MINT));
+    minting.did = approver();
+    for (who, service_too, key_too) in [
+        (administrator_with(BOTH), false, false),
+        (
+            approve_only(ApproveScope::Contexts(vec![CTX.into()])),
+            false,
+            false,
+        ),
+        (minting, true, false),
+        (unnarrowed, true, true),
+        (approve_only(ApproveScope::All), true, true),
+    ] {
+        name(&w, &who).await;
+        for (doc, may) in [(&service, service_too), (&listed, key_too)] {
+            let answer = update_document(&w, &own, doc).await;
+            match may {
+                true => drop(held("may", answer)),
+                false => nobody_may("may not", answer),
+            }
+        }
+    }
+    let first = held("a key", update_document(&w, &own, &listed).await);
+    done("approval", approve(&w, APPROVER, &first).await);
+    done("the change shown", update_document(&w, &own, &listed).await);
 }

@@ -277,7 +277,14 @@ async fn require_template_change(
     context_id: &str,
     change: Change,
 ) -> Result<(), AppError> {
-    require(auth, Some(context_id), change, "a change to a DID template").await
+    require(
+        auth,
+        Some(context_id),
+        None,
+        change,
+        "a change to a DID template",
+    )
+    .await
 }
 
 /// Read-side authz for context-scoped templates: any authenticated caller

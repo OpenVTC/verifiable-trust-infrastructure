@@ -564,6 +564,7 @@ async fn rotate(
     if let Some(why) = key_authority::refusal(
         auth,
         Some(&context_id),
+        Some(did),
         key_authority::Change::Other,
         "a change to a DID's keys",
     )
