@@ -3032,7 +3032,7 @@ mod tests {
         let signed = sign_base_document(
             &vc,
             &mandatory,
-            &format!("{issuer_did}#bbs-key-0"),
+            &format!("{issuer_did}#{}", issuer_did.trim_start_matches("did:key:")),
             "2020-01-01T00:00:00Z",
             &sk,
             &pk,
