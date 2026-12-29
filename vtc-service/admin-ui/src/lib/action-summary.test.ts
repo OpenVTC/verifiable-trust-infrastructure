@@ -168,8 +168,8 @@ describe("refusal", () => {
     expect((out as SummaryRefusal).reason).toBe("badFormat");
   });
 
-  it("pins exactly sixty-one (kind, typeUri) pairs, one per server template", () => {
-    expect(Object.keys(PINNED_TEMPLATE_DIGESTS)).toHaveLength(61);
+  it("pins exactly sixty-two (kind, typeUri) pairs, one per server template", () => {
+    expect(Object.keys(PINNED_TEMPLATE_DIGESTS)).toHaveLength(62);
   });
 });
 
@@ -413,6 +413,17 @@ describe("role-based administration templates", () => {
         statementId: f("/statementId", "text"),
         reason: f("/reason", "text"),
         recordedAt: f("/recordedAt", "datetime"),
+      },
+    },
+    {
+      kind: "vetting.vetter.review",
+      typeUri: "urn:openvtc:vtc:vetting:vetter-review",
+      title: "Name {member} a vetter again or leave the grant revoked",
+      effect:
+        "{member}, a member since {joinedAt}, was named a vetter automatically. No record is left of how they were admitted, so that grant has been revoked. Approving names them a vetter again, by your own decision; declining leaves them a member who is not a vetter.",
+      fields: {
+        member: f("/member", "did"),
+        joinedAt: f("/joinedAt", "datetime"),
       },
     },
   ];

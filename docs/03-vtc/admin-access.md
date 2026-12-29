@@ -673,6 +673,7 @@ record, with all of that operation's own checks, audit and notices.
 | Break-glass ratification (`gitNs.breakGlass.review`) | a git-ns break-glass is recorded, unratified | holders of `git.ns.admin` at its namespace: the namespace's administrators and community administrators, never the one who broke it | **Ratify** — `git-ns/right/ratify` | **Revoke** — `git-ns/right/revoke` |
 | Join review (`member.join.review`) | a join request is referred for review (`admission: review`) | holders of `vtc.join.decide`, never the applicant | **Approve** — `vtc/join-requests/decide`, `approved` | **Reject** — the same, `rejected` |
 | Vetting withdrawal review (`vetting.withdrawal.review`) | a vetter withdraws a statement a current member's admission counted (`needsReview`); one item per member | holders of `vtc.vetting.manage`, never the member | **Keep member** — recorded, nothing else changes | **Start removal** — `vtc/members/admin-remove` as the decider, which needs `vtc.members.manage` and applies the removal policy and any consent it takes |
+| Vetter review (`vetting.vetter.review`) | the automatic-grant sweep revokes a grant because no record is left of how its member was admitted, as after a restore without the audit log | holders of `vtc.vetting.manage`, never the member | **Name a vetter** — `vtc/vetting/vetters/grant` as the decider | **Leave revoked** — recorded, nothing else changes |
 
 How a queue item differs from an approval:
 
@@ -1080,7 +1081,8 @@ requester is never the approver of their own request.
   departed-granter review (`urn:openvtc:vtc:acl:grants-review`), the boot
   migration's acknowledge item (`urn:openvtc:vtc:operator:acl-migration`) and
   the three queues of §3.2a (`urn:openvtc:vtc:git-ns:break-glass-review`,
-  `urn:openvtc:vtc:join:review`, `urn:openvtc:vtc:vetting:withdrawal-review`)
+  `urn:openvtc:vtc:join:review`, `urn:openvtc:vtc:vetting:withdrawal-review`,
+  `urn:openvtc:vtc:vetting:vetter-review`)
   name their payload with a placeholder `urn:openvtc:` URI; no record type is
   specified for them yet, as `vtc/operator/offline-write/0.2` is for offline
   writes.

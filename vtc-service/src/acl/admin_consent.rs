@@ -223,6 +223,11 @@ pub enum Act {
     /// of `vtc.vetting.manage` to keep the member or start their removal. The
     /// subject is the member.
     VettingReview,
+    /// A **queue** item: the sweep revoked a member's automatic vetter grant
+    /// because no record is left of how they were admitted, for a holder of
+    /// `vtc.vetting.manage` to name them a vetter by hand or not. The subject
+    /// is the member.
+    VetterReview,
     /// A **direct admission** the community's `admission` policy referred for
     /// approval: adding a member without a join request
     /// (`vtc/members/admit/0.1`), or making an existing ACL entry a
@@ -317,6 +322,7 @@ impl Act {
             Self::BreakGlassReview => "git-ns/right/ratify",
             Self::JoinReview => "vtc/join-requests/decide",
             Self::VettingReview => "vtc/vetting/revocations",
+            Self::VetterReview => "vtc/vetting/vetters/grant",
             // The community's own rule, not a fixed requirement: the
             // `admission` policy referred it.
             Self::DirectAdmission => "the admission policy",
@@ -337,7 +343,7 @@ impl Act {
             Self::OperatorWrite => "administrators",
             Self::BreakGlassReview => "namespace-administrators-except-subject",
             Self::JoinReview => "join-deciders",
-            Self::VettingReview => "vetting-managers-except-subject",
+            Self::VettingReview | Self::VetterReview => "vetting-managers-except-subject",
             Self::DirectAdmission => "member-managers-except-subject",
             // The member a change names, or every member of a group a
             // group-wide change reaches.
@@ -361,6 +367,7 @@ impl Act {
                 | Self::BreakGlassReview
                 | Self::JoinReview
                 | Self::VettingReview
+                | Self::VetterReview
                 | Self::DirectAdmission
         )
     }
@@ -372,7 +379,7 @@ impl Act {
     pub(crate) fn is_queue(self) -> bool {
         matches!(
             self,
-            Self::BreakGlassReview | Self::JoinReview | Self::VettingReview
+            Self::BreakGlassReview | Self::JoinReview | Self::VettingReview | Self::VetterReview
         )
     }
 
@@ -403,7 +410,9 @@ impl Act {
             // as its stake; unqualified is the community-wide holder.
             Self::BreakGlassReview => vec![CapRef::all(Capability::GitNsAdmin)],
             Self::JoinReview => vec![CapRef::all(Capability::JoinDecide)],
-            Self::VettingReview => vec![CapRef::all(Capability::VettingManage)],
+            Self::VettingReview | Self::VetterReview => {
+                vec![CapRef::all(Capability::VettingManage)]
+            }
             Self::DirectAdmission => vec![CapRef::all(Capability::MembersManage)],
             Self::ChangeStorage => vec![CapRef::all(Capability::RoomsAdmin)],
             Self::ChangeTrustedWitnesses => vec![CapRef::all(Capability::ConfigAdmin)],
@@ -451,6 +460,7 @@ impl Act {
             Self::BreakGlassReview => s::KIND_BREAK_GLASS_REVIEW,
             Self::JoinReview => s::KIND_JOIN_REVIEW,
             Self::VettingReview => s::KIND_VETTING_REVIEW,
+            Self::VetterReview => s::KIND_VETTER_REVIEW,
             Self::DirectAdmission
                 if type_uri == crate::trust_tasks::admission_tasks::MAKE_MEMBERSHIP_TYPE =>
             {
@@ -568,7 +578,7 @@ pub fn may_decide(entry: &VtcAclEntry, act: Act, stake: &[CapRef], now: u64) -> 
     match act {
         // A criterion-qualified vetting manager manages vetting too; the
         // removal this item can start applies its own rules.
-        Act::VettingReview => entry.can_any(Capability::VettingManage),
+        Act::VettingReview | Act::VetterReview => entry.can_any(Capability::VettingManage),
         _ => stake.iter().all(|c| entry.holds(c)),
     }
 }
@@ -1668,7 +1678,7 @@ pub(crate) fn requester_still_authorized(
         Act::GrantsReview => true,
         // Queue items are raised by the community about a record; their
         // requester is the party the record is about, and is never asked this.
-        Act::BreakGlassReview | Act::JoinReview | Act::VettingReview => true,
+        Act::BreakGlassReview | Act::JoinReview | Act::VettingReview | Act::VetterReview => true,
         // Admitting is `vtc.members.manage`'s; a role beyond `member` is
         // re-bounded by the handler when the action executes.
         Act::DirectAdmission => entry.admin.can(Capability::MembersManage, None),
@@ -1738,7 +1748,9 @@ pub(crate) async fn pin_for(
         Act::GrantsReview => json!(subject),
         // A queue item is settled against its record, never a pin
         // (`crate::admin_actions::queues::resolution`).
-        Act::BreakGlassReview | Act::JoinReview | Act::VettingReview => json!(subject),
+        Act::BreakGlassReview | Act::JoinReview | Act::VettingReview | Act::VetterReview => {
+            json!(subject)
+        }
         // What the approvers were shown is a DID with this ACL entry (none, for
         // an add) and no live membership. Either moving — the entry granted,
         // changed or revoked, a member record written — means the admission

@@ -3704,6 +3704,27 @@ async fn an_origin_that_is_not_on_record_is_unknown() {
         let sweep = run_sweep(&fix.state).await.unwrap();
         assert_eq!((sweep.granted, sweep.revoked, sweep.errors), (0, 1, 0));
 
+        // The one who was a vetter is put to the administrators, once.
+        assert_eq!(run_sweep(&fix.state).await.unwrap().revoked, 0);
+        let review = async || {
+            let items = fix
+                .state
+                .admin_actions_ks
+                .prefix_iter_raw(b"action:".to_vec());
+            let mut reviews: Vec<Value> = items
+                .await
+                .unwrap()
+                .iter()
+                .map(|(_, v)| serde_json::from_slice(v).unwrap())
+                .filter(|r: &Value| r["kind"] == "vetting.vetter.review")
+                .collect();
+            assert_eq!(reviews.len(), 1, "{reviews:?}");
+            reviews.remove(0)
+        };
+        let item = review().await;
+        assert_eq!(item["subject"], did_key_secret(founder).0);
+        assert_eq!(item["status"], "open");
+
         let (status, body) = grant_vetter(&fix, &did_key_secret(founder).0).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         assert_eq!(run_sweep(&fix.state).await.unwrap().revoked, 0);

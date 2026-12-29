@@ -4355,6 +4355,11 @@ pub(crate) async fn sign_requests(
             "Approving keeps the member; declining starts their removal, which applies its own \
              rules.",
         ),
+        Act::VetterReview => (
+            "vetterReview",
+            json!({ "member": rec.subject }),
+            "Approving names the member a vetter; declining leaves their automatic grant revoked.",
+        ),
         Act::DirectAdmission => (
             "memberAdmission",
             json!({ "subject": rec.subject }),

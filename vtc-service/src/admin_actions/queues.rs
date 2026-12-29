@@ -7,6 +7,7 @@
 //! | `gitNs.breakGlass.review` | a break-glass is recorded unratified | `git-ns/right/ratify` | `git-ns/right/revoke` |
 //! | `member.join.review` | a join request is referred for review (`admission: review`) | `vtc/join-requests/decide` `approved` | `… rejected` |
 //! | `vetting.withdrawal.review` | a withdrawn vetting statement leaves a current membership resting on it (`needsReview`) | keep the member | `vtc/members/admin-remove` |
+//! | `vetting.vetter.review` | the sweep revokes an automatic vetter grant because no record is left of how its member was admitted | `vtc/vetting/vetters/grant` | nothing: the grant stays revoked |
 //!
 //! No wire task changes. Each item's `typeUri` names a **record type** — never
 //! sent, never dispatched, like a grants review's — and its payload is that
@@ -80,6 +81,7 @@ pub(crate) fn type_uri(act: Act) -> &'static str {
         Act::BreakGlassReview => summary::BREAK_GLASS_REVIEW_URI,
         Act::JoinReview => summary::JOIN_REVIEW_URI,
         Act::VettingReview => summary::VETTING_REVIEW_URI,
+        Act::VetterReview => summary::VETTER_REVIEW_URI,
         _ => "",
     }
 }
@@ -310,6 +312,21 @@ async fn resolution(state: &AppState, rec: &ActionRecord) -> Result<Resolution, 
         Act::VettingReview => {
             let member = s("member");
             match crate::members::storage::get_member(&state.members_ks, &member).await? {
+                Some(m) if m.removed_at.is_none() => Resolution::Pending,
+                _ => Resolution::Gone(format!("{member} is no longer a member")),
+            }
+        }
+        Act::VetterReview => {
+            use crate::vetting::vetters;
+            let member = s("member");
+            let by_hand = vetters::live_grant(state, &member, chrono::Utc::now())
+                .await?
+                .is_some_and(|g| !g.auto_granted);
+            match crate::members::storage::get_member(&state.members_ks, &member).await? {
+                Some(m) if m.removed_at.is_none() && by_hand => Resolution::Decided {
+                    approved: true,
+                    by: None,
+                },
                 Some(m) if m.removed_at.is_none() => Resolution::Pending,
                 _ => Resolution::Gone(format!("{member} is no longer a member")),
             }
@@ -580,6 +597,19 @@ async fn execute(
             serde_json::to_value(crate::members::ops::remove::RemoveResponse::from(outcome))
                 .map_err(|e| e.to_string())
         }
+        Act::VetterReview => {
+            let member = p["member"].as_str().unwrap_or_default().to_string();
+            if !approve {
+                return Ok(json!({ "member": member, "granted": false }));
+            }
+            // `vtc/vetting/vetters/grant`, as the decider, with every check it makes.
+            let body = serde_json::from_value(json!({ "memberDid": member }))
+                .map_err(|e| format!("the grant could not be formed: {e}"))?;
+            let grant = crate::vetting::vetters::grant(state, decider, &body)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(grant.response).map_err(|e| e.to_string())
+        }
         _ => Err("not a queue item".into()),
     }
 }
@@ -829,6 +859,39 @@ async fn try_raise_vetting_reviews(
         }
     }
     Ok(())
+}
+
+// ─── vetter review ───────────────────────────────────────────────────────
+
+/// The sweep is about to revoke `member`'s automatic vetter grant `grant`
+/// because no record is left of how they were admitted: ask an administrator.
+/// Called before the revocation, so a crash between the two loses nothing.
+pub(crate) async fn raise_vetter_review(
+    state: &AppState,
+    member: &crate::members::Member,
+    grant: Uuid,
+) -> Result<(), AppError> {
+    let act = Act::VetterReview;
+    raise(
+        state,
+        QueueSpec {
+            act,
+            key: format!("vetter:{grant}"),
+            requester: community_did(state).await,
+            subject: member.did.clone(),
+            stake: act.default_stake(),
+            payload: json!({
+                "member": member.did,
+                "joinedAt": rfc3339(member.joined_at.timestamp().max(0) as u64),
+            }),
+            summary: format!(
+                "Name {} a vetter again or leave the grant revoked",
+                member.did
+            ),
+        },
+    )
+    .await
+    .map(|_| ())
 }
 
 // ─── the sweeper's share ─────────────────────────────────────────────────

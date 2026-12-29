@@ -66,6 +66,10 @@ export const JOIN_REVIEW_URI = "urn:openvtc:vtc:join:review";
  *  member, decline starts their removal. */
 export const KIND_VETTING_REVIEW = "vetting.withdrawal.review";
 export const VETTING_REVIEW_URI = "urn:openvtc:vtc:vetting:withdrawal-review";
+/** An automatic vetter grant revoked for want of any record of the member's
+ *  admission: approve grants it by hand, decline leaves it revoked. */
+export const KIND_VETTER_REVIEW = "vetting.vetter.review";
+export const VETTER_REVIEW_URI = "urn:openvtc:vtc:vetting:vetter-review";
 
 /** A direct admission the community's `admission` policy referred for
  *  approval: adding a member without a join request. */
@@ -188,6 +192,8 @@ export const PINNED_TEMPLATE_DIGESTS: Readonly<Record<string, string>> = Object.
     "zQmaxhUVhRYpEsMxfAzJWuoHvzVKmcbKSmZ2JjG8kQaHzW1",
   [pinKey(KIND_VETTING_REVIEW, VETTING_REVIEW_URI)]:
     "zQmcUNShH782uKh8YFnXsQ322vCS2Hs6U9tJv8SLABeKmBV",
+  [pinKey(KIND_VETTER_REVIEW, VETTER_REVIEW_URI)]:
+    "zQmSKWnQDHfeJqoPZjve8smz1WDKg7qhUkhppm1CXR1zH3x",
   // Direct admission, when the `admission` policy refers it for approval.
   [pinKey(KIND_MEMBER_ADMIT, MEMBERS_ADMIT_URI)]:
     "zQmbYVQV8iyGc9pCgXB3mD1s7dYXRYEBmHNyHcQnEkeaH6C",

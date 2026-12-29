@@ -319,7 +319,9 @@ a periodic sweep, with this input:
   join request, else `genesis` for a member an administrator admitted without
   one, as the audit log records, else `unknown`. It is the same after a member
   changes keys. A community restored from a backup without its audit log knows
-  no `genesis` members: name those vetters by hand. The sweep never names a
+  no `genesis` members: name those vetters by
+  hand — an action-list item asks about each one whose automatic grant the sweep
+  revokes for that. The sweep never names a
   member whose grant an administrator took back, until an administrator grants
   them again.
 - `underReview` — a statement that counted toward the member's admission has
