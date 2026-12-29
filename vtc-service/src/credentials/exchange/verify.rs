@@ -909,6 +909,14 @@ async fn verify_bbs_presentation(
         .and_then(|p| p.get("verificationMethod"))
         .and_then(Value::as_str)
         .ok_or_else(|| AppError::Validation("bbs-2023 proof has no `verificationMethod`".into()))?;
+    // The proof must be made for issuing, not only its key authorised for it.
+    if vc.pointer("/proof/proofPurpose").and_then(Value::as_str)
+        != Some(vti_common::auth::ProofPurpose::AssertionMethod.as_str())
+    {
+        return Err(AppError::Validation(
+            "bbs-2023 proof is not made for `assertionMethod`".into(),
+        ));
+    }
     check_issuer_binding(vm, &issuer_did)?;
     let g2 = DidVmResolver::new(did_resolver.cloned())
         .resolve_bbs_g2(vm, vti_common::auth::ProofPurpose::AssertionMethod)
