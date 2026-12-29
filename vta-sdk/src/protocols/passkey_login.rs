@@ -47,10 +47,11 @@ pub struct PasskeyLoginStartResponse {
     /// Opaque session id; client returns it in
     /// [`PasskeyLoginFinishRequest`].
     pub session_id: String,
-    /// Hex-encoded 32-byte challenge. The browser passes this (after
-    /// base64url-encoding) to `navigator.credentials.get(...)` as the
-    /// `challenge` field. Server stores it on the session and
-    /// verifies against `clientData.challenge` at finish time.
+    /// Random challenge, as text. The browser passes the UTF-8 bytes of this
+    /// text, **not** the bytes its hex digits stand for, to
+    /// `navigator.credentials.get(...)` as the `challenge` field. The server
+    /// stores it on the session and verifies it against
+    /// `clientData.challenge` at finish time.
     pub challenge: String,
     /// Base64url-encoded credential IDs the server expects to see.
     /// May be empty in v0.1 (browser uses discoverable credentials);
