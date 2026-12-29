@@ -26,6 +26,9 @@ inputs:
       Save the cache from main ("true") or only restore it ("false"). With a
       `shared-key`, exactly one of the jobs sharing it saves: an Actions cache
       entry is immutable, so a second saver could only race the first.
+      Only takes effect when a job calls this action as a step of its own:
+      inside another composite action it reads as empty by the time the post
+      step runs, and nothing is saved (see feature-combos-setup).
     default: "true"
 runs:
   using: composite
