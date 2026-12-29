@@ -513,8 +513,8 @@ pub(crate) struct RoomAdmission {
     as_known: bool,
     /// The room authorized the operation, and its budget was charged.
     authorized: AtomicBool,
-    /// This community had no budget left for the document: its room was never
-    /// asked, so nothing says it would have failed.
+    /// The signer had no share of its own left for the document: its room was
+    /// never asked, so nothing says it would have failed.
     turned_away: AtomicBool,
     refusal: Mutex<Option<RateLimited>>,
 }
@@ -569,8 +569,8 @@ pub(crate) fn is_known_room_signer(signer: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The room document in scope, if one is, is refused because this community has no
-/// budget left for it: it does not pay what one that failed does.
+/// The room document in scope, if one is, is refused because its signer's own
+/// share, or the node's, is spent: it does not pay what one that failed does.
 pub(crate) fn room_document_turned_away() {
     let _ = ROOM_ADMISSION.try_with(|room| room.turned_away.store(true, Ordering::SeqCst));
 }
@@ -1308,7 +1308,7 @@ mod tests {
         assert!(!at_other.as_known);
     }
 
-    /// A document this community had no budget for never reached its room: it
+    /// A document whose signer's share is spent never reached its room: it
     /// costs what it paid on arrival.
     #[tokio::test]
     async fn a_document_turned_away_does_not_pay_for_a_failure() {

@@ -34,7 +34,7 @@
 use std::sync::Arc;
 
 use vti_trust_task_server::budget::{
-    BudgetCharge, BudgetClock, BudgetConfig, BudgetSpec, Caller, OperationBudget, Refused,
+    BudgetCharge, BudgetClock, BudgetConfig, BudgetSpec, Caller, OperationBudget, Refused, Scope,
 };
 
 use crate::config::ServerConfig;
@@ -109,7 +109,13 @@ impl BudgetCharge for VtcBudget<'_> {
         } else {
             budget.charge(Caller::Unauthenticated, type_uri)
         };
-        if charged.is_err() {
+        // A signer refused for its own share, or the node's, has not failed. A
+        // stranger may have: it pays as if it had, or an address could ask for as
+        // many proof checks as it likes once the strangers' budget is spent.
+        if charged
+            .as_ref()
+            .is_err_and(|refused| refused.scope != Scope::Unauthenticated)
+        {
             room_document_turned_away();
         }
         charged

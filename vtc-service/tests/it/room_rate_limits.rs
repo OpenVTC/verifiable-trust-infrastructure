@@ -290,8 +290,7 @@ async fn a_refused_room_creation_does_not_make_a_signer_known() {
 
 /// Room members hold no entry at the community, so their first document is
 /// charged to the budget all such signers share. After it each has a share of
-/// its own: the busiest does not refuse the others, nor do strangers. A refusal
-/// for want of budget is not a failure the address pays for.
+/// its own: the busiest does not refuse the others, nor do strangers.
 #[tokio::test]
 async fn a_room_member_does_not_spend_what_the_others_need() {
     use vti_trust_task_server::budget::BudgetClock;
@@ -338,10 +337,19 @@ async fn a_room_member_does_not_spend_what_the_others_need() {
         from += 1;
         assert!(from < 30, "the shared budget has no end");
     }
-    // Ten refusals: with a cost for failures, three would have spent the 60.
-    for _ in 0..10 {
-        assert_eq!(refused_from([198, 51, 100, 9]).await, "unavailable");
+    // It has no document left, and still pays for a failure: three spend an
+    // address's 60, and the member there goes on.
+    for _ in 0..3 {
+        assert_eq!(refused_from(quiet).await, "unavailable");
     }
+    let doc = signed(
+        &stranger,
+        INFO,
+        json!({ "roomId": f.room.room_id, "presentation": f.as_owner() }),
+    )
+    .await;
+    let r = post_from(&vtc, quiet, &doc).await;
+    assert_eq!(r.limiter.as_deref(), Some("room-address"), "{}", r.body);
     let r = info(&vtc, &f, &f.successor, quiet).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 }
