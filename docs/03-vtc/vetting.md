@@ -316,7 +316,12 @@ a periodic sweep, with this input:
 
 - `admittedVia` — `vetting` when the join request that admitted the member was
   satisfied by counted statements, else `invitation`, else `open` for any other
-  join request, else `genesis` for a member not admitted through a join request.
+  join request, else `genesis` for a member an administrator admitted without
+  one, as the audit log records, else `unknown`. It is the same after a member
+  changes keys. A community restored from a backup without its audit log knows
+  no `genesis` members: name those vetters by hand. The sweep never names a
+  member whose grant an administrator took back, until an administrator grants
+  them again.
 - `underReview` — a statement that counted toward the member's admission has
   since been withdrawn.
 - `depth` — `0` for a genesis member, one more than the shallowest counted

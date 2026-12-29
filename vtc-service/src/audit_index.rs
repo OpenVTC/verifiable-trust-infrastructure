@@ -2,7 +2,9 @@
 //!
 //! The audit log is the one keyspace that only grows (retention is
 //! indefinite), and a few reads want a sliver of it — the git-namespace
-//! operations (`git-ns/activity/list`, a namespace's administrator history).
+//! operations (`git-ns/activity/list`, a namespace's administrator history) and
+//! where the members came from and who took back their vetter grants
+//! ([`member_history`]).
 //! Each used to read and decode every envelope ever written. This index names
 //! those rows, so a read decodes only the rows it shows.
 //!
@@ -29,14 +31,22 @@
 //! write the same rows and the one that loses the cursor race resumes from
 //! the winner's cursor.
 
+use chrono::{DateTime, Utc};
 use vtc_audit::{AuditEnvelope, AuditEvent};
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle, ScanOpts};
 
-/// The last audit key indexed.
-const CURSOR_KEY: &[u8] = b"cursor";
+use crate::endorsements::VETTER_GRANT_ROW_TYPE;
+
+/// The last audit key indexed. Its name changes whenever [`catch_up`] indexes
+/// a kind of row it did not before, so that the log is read again from its
+/// start for them: `cursor` was the one before member history was indexed.
+const CURSOR_KEY: &[u8] = b"cursor:2";
 /// `gitns:<audit-key>` → the namespace the operation names (empty for none).
 const GITNS_PREFIX: &[u8] = b"gitns:";
+/// `member:<audit-key>`: the event is a direct admission, a move from one DID to
+/// another, or the revocation of a vetter grant.
+const MEMBER_PREFIX: &[u8] = b"member:";
 /// Audit rows read per step of a catch-up.
 const CATCH_UP_PAGE: usize = 512;
 
@@ -72,11 +82,22 @@ pub async fn catch_up(
                 let Ok(env) = serde_json::from_slice::<AuditEnvelope>(value) else {
                     continue;
                 };
-                if let AuditEvent::GitNsOperation(d) = &env.event {
-                    let mut k = GITNS_PREFIX.to_vec();
-                    k.extend_from_slice(key);
-                    batch.insert_raw(k, d.namespace.clone().unwrap_or_default().into_bytes());
-                }
+                let (prefix, value) = match &env.event {
+                    AuditEvent::GitNsOperation(d) => (
+                        GITNS_PREFIX,
+                        d.namespace.clone().unwrap_or_default().into_bytes(),
+                    ),
+                    AuditEvent::MemberAdmittedDirectly(_)
+                    | AuditEvent::DidRotated(_)
+                    | AuditEvent::AclKeyRotated(_) => (MEMBER_PREFIX, Vec::new()),
+                    AuditEvent::CustomEndorsementRevoked(d)
+                        if d.endorsement_type == VETTER_GRANT_ROW_TYPE =>
+                    {
+                        (MEMBER_PREFIX, Vec::new())
+                    }
+                    _ => continue,
+                };
+                batch.insert_raw([prefix, key.as_slice()].concat(), value);
             }
             batch.insert_raw(CURSOR_KEY.to_vec(), last.clone());
             if !index_ks.apply_batch(batch).await?.is_applied() {
@@ -122,6 +143,70 @@ pub async fn git_ns_operations(
         if let Ok(env) = serde_json::from_slice::<AuditEnvelope>(&raw) {
             out.push(env);
         }
+    }
+    Ok(out)
+}
+
+/// What the audit log says of where members came from and of the vetter grants
+/// revoked, oldest first.
+#[derive(Debug, Default)]
+pub(crate) struct MemberHistory {
+    /// Each DID an administrator admitted without a join request, and when.
+    pub admitted_directly: Vec<(String, DateTime<Utc>)>,
+    /// Each move from one DID to another (`acl/swap-key`,
+    /// `vtc/members/rotate`). A key swap is audited before it is carried out,
+    /// so one that then failed is here too.
+    pub moves: Vec<DidMove>,
+    /// The `endorsementId` of each vetter grant revoked, and who revoked it.
+    pub grants_revoked: Vec<(String, String)>,
+}
+
+/// A move from one DID to another.
+#[derive(Debug)]
+pub(crate) struct DidMove {
+    pub from: String,
+    pub to: String,
+    pub at: DateTime<Utc>,
+}
+
+/// Read [`MemberHistory`] — caught up first, so nothing written before the
+/// call is missing. What the log no longer holds (a restore without it, an
+/// erased name) is not here: an absent row says nothing.
+pub(crate) async fn member_history(
+    audit_ks: &KeyspaceHandle,
+    index_ks: &KeyspaceHandle,
+) -> Result<MemberHistory, AppError> {
+    catch_up(audit_ks, index_ks).await?;
+    let mut keys = index_ks.prefix_keys(MEMBER_PREFIX.to_vec()).await?;
+    keys.sort();
+    let mut out = MemberHistory::default();
+    for key in keys {
+        let Some(raw) = audit_ks
+            .get_raw(key[MEMBER_PREFIX.len()..].to_vec())
+            .await?
+        else {
+            continue;
+        };
+        let env: AuditEnvelope = serde_json::from_slice(&raw)?;
+        let at = env.timestamp;
+        let (from, to) = match env.event {
+            AuditEvent::MemberAdmittedDirectly(_) => {
+                if let Some(did) = env.target_did_plain {
+                    out.admitted_directly.push((did, at));
+                }
+                continue;
+            }
+            AuditEvent::CustomEndorsementRevoked(d) => {
+                if let Some(actor) = env.actor_did_plain {
+                    out.grants_revoked.push((d.endorsement_id, actor));
+                }
+                continue;
+            }
+            AuditEvent::DidRotated(d) => (d.old_did, d.new_did),
+            AuditEvent::AclKeyRotated(d) => (d.old_did, d.new_did),
+            _ => continue,
+        };
+        out.moves.push(DidMove { from, to, at });
     }
     Ok(out)
 }
@@ -199,6 +284,48 @@ mod tests {
         assert_eq!(all.len(), 3, "a row written after the backfill is indexed");
         // A second catch-up with nothing new reads nothing.
         assert_eq!(catch_up(&audit, &index).await.unwrap(), 0);
+    }
+
+    /// A log that was indexed before member history was is read again for it.
+    #[tokio::test]
+    async fn member_history_is_found_in_a_log_indexed_without_it() {
+        let (_dir, audit, index, writer) = fixture().await;
+        let direct = vtc_audit::MemberAdmittedDirectlyData::new("add", "member", "policyAllowed");
+        writer
+            .write(
+                "did:key:zAdmin",
+                Some("did:key:zA"),
+                AuditEvent::MemberAdmittedDirectly(direct),
+            )
+            .await
+            .unwrap();
+        for (from, to) in [("did:key:zA", "did:key:zB"), ("did:key:zB", "did:key:zC")] {
+            let moved = vtc_audit::AclKeyRotatedData {
+                old_did: from.into(),
+                new_did: to.into(),
+                role: "member".into(),
+                reason: None,
+            };
+            writer
+                .write(from, Some(to), AuditEvent::AclKeyRotated(moved))
+                .await
+                .unwrap();
+        }
+        let last = audit.prefix_keys(Vec::new()).await.unwrap().pop().unwrap();
+        index.insert_raw(b"cursor".to_vec(), last).await.unwrap();
+
+        let history = member_history(&audit, &index).await.unwrap();
+        assert_eq!(history.admitted_directly.len(), 1);
+        assert_eq!(history.admitted_directly[0].0, "did:key:zA");
+        let moves: Vec<_> = history
+            .moves
+            .iter()
+            .map(|m| (m.from.as_str(), m.to.as_str()))
+            .collect();
+        assert_eq!(
+            moves,
+            [("did:key:zA", "did:key:zB"), ("did:key:zB", "did:key:zC")]
+        );
     }
 
     #[tokio::test]
