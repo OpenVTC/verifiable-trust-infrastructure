@@ -1331,7 +1331,7 @@ async fn every_change_to_a_key_role_identity_needs_key_mint() {
                     _ => tt::dids_posture::handle_posture_set(state, auth, doc).await,
                 }
             };
-            body(&with_dispatch(state, ClaimsSource::Unbacked, Vec::new(), handled).await)
+            body(&with_dispatch(state, ClaimsSource::Unbacked, auth, Vec::new(), handled).await)
         }
     };
     let asks = [

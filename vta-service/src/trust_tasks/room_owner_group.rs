@@ -123,6 +123,10 @@ pub(super) async fn handle_create(
         }
         Err(e) => return app_error_to_reject(&doc, e),
     }
+    // The room's DID may have been looked up; the group is kept as its state.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
 
     // Item 3: the leaf identifies the owner's **persona** — the subject of their membership
     // and authority credentials — and never the interface client that sent this.
@@ -1667,6 +1671,10 @@ pub(super) async fn handle_remove_v0_4(
             );
         }
     };
+    // The host was read; what follows is kept, and settled later whoever asks.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
     let signing_key_id = match (private, signing_key_id) {
         (true, _) => None,
         (false, Some(key)) => Some(key),

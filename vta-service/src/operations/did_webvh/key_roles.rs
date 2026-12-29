@@ -2396,6 +2396,12 @@ pub(crate) async fn create_provisioned_identity(
         }
     };
 
+    // The preview may have waited for the host.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        plans.release(claimed).await?;
+        return Err(e.into());
+    }
+
     // R2.1: the remote effect first. A failed publish leaves nothing
     // committed; the plan goes back, for a resubmission to claim. If it
     // lapses, its pending keys go only once its host is read serving nothing

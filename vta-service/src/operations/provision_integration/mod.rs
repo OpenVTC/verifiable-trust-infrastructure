@@ -1368,7 +1368,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
         vta_keys::issue_authorization_credential(state, auth, &vta_did, vc_params, origin).await?;
 
     // ── 7. Build VtaTrustBundle — VTA DID doc + log ──────────────────
-    let vta_trust = vta_keys::load_vta_trust_bundle(state, &vta_did).await?;
+    let vta_trust = vta_keys::load_vta_trust_bundle(state, auth, &vta_did).await?;
 
     // Template side outputs: today we always ship the webvh log for the
     // integration DID if create_did_webvh produced one. Future template
@@ -2300,7 +2300,7 @@ async fn provision_admin_rotation(
         vta_keys::issue_authorization_credential(state, auth, &vta_did, vc_params, origin).await?;
 
     // ── 5. VTA trust bundle for offline VC verification at first boot
-    let vta_trust = vta_keys::load_vta_trust_bundle(state, &vta_did).await?;
+    let vta_trust = vta_keys::load_vta_trust_bundle(state, auth, &vta_did).await?;
     let vta_url = state.config.read().await.public_url.clone();
 
     // ── 6. Build payload ───────────────────────────────────────────

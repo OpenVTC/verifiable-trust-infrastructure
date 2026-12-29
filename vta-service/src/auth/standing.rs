@@ -19,7 +19,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use vti_common::acl::AclEntry;
+use vti_common::acl::{AclEntry, get_acl_entry};
 use vti_common::auth::session::{SessionState, get_session};
 
 use crate::auth::AuthClaims;
@@ -112,6 +112,9 @@ struct Dispatch {
     /// The DID this VTA is configured with. Read as the dispatch starts: a
     /// handler may hold the configuration while its operation asks.
     vta_did: Option<String>,
+    /// What the caller's entry gave it as the dispatch started ([`given_by`]);
+    /// `None` where no entry stands behind the claims, or none could be read.
+    given: Option<String>,
 }
 
 tokio::task_local! {
@@ -119,28 +122,53 @@ tokio::task_local! {
 }
 
 /// Run a handler, `f`, with what its claims rest on recorded for
-/// [`require_unchanged`] and [`recheck`].
+/// [`require_unchanged`] and [`recheck`]. `auth` is the caller it runs for.
 ///
 /// `f` goes on the heap before anything here is `async`: a handler's future is
 /// large, and an `async fn` would hold it twice more on the stack (VTI-08).
 pub(crate) fn with_dispatch<F: Future>(
     state: &AppState,
     source: ClaimsSource,
+    auth: &AuthClaims,
     delegated: Vec<String>,
     f: F,
 ) -> impl Future<Output = F::Output> + use<F> {
     let f = Box::pin(f);
     let state = shared(state);
+    let caller = (source != ClaimsSource::Unbacked).then(|| auth.did.clone());
     async move {
         let vta_did = state.config.read().await.vta_did.clone();
+        let given = match caller {
+            Some(did) => given_to(&state, &did).await.unwrap_or_else(|error| {
+                tracing::warn!(%did, %error, "what a caller's entry gives it could not be read");
+                None
+            }),
+            None => None,
+        };
         let dispatch = Dispatch {
             state,
             source,
             delegated,
             vta_did,
+            given,
         };
         DISPATCH.scope(dispatch, f).await
     }
+}
+
+/// [`given_by`] of the entry stored for `did`.
+async fn given_to(state: &AppState, did: &str) -> Result<Option<String>, AppError> {
+    let entry = get_acl_entry(&state.acl_ks, did).await?;
+    entry.as_ref().map(given_by).transpose()
+}
+
+/// What `entry` gives its caller, for [`recheck`] to compare: what it may do
+/// ([`AclEntry::authority_digest`]) and the step-up it asks for.
+fn given_by(entry: &AclEntry) -> Result<String, AppError> {
+    let authority = entry
+        .authority_digest()
+        .map_err(|e| AppError::Internal(format!("an entry's authority is not readable: {e}")))?;
+    Ok(format!("{authority} {:?}", entry.step_up_require))
 }
 
 /// The copy of the state is made in this function's frame, not its caller's.
@@ -155,9 +183,10 @@ fn shared(state: &AppState) -> Arc<AppState> {
 #[inline(never)]
 pub(crate) fn on_entry<F: Future, M: FnOnce() -> F>(
     state: &AppState,
+    auth: &AuthClaims,
     make: M,
 ) -> impl Future<Output = F::Output> + use<F, M> {
-    with_dispatch(state, ClaimsSource::Entry, Vec::new(), make())
+    with_dispatch(state, ClaimsSource::Entry, auth, Vec::new(), make())
 }
 
 /// `f`, to be spawned by a handler that hands it its caller's claims, with this
@@ -206,7 +235,9 @@ pub(crate) fn here(auth: &AuthClaims) -> Result<Here, AppError> {
 }
 
 /// Refuse when `auth`, the claims this dispatch's handler was given, no longer
-/// stands. Called after a wait on another host, before what was asked for is
+/// stands, or its entry no longer gives what it did as the dispatch started: a
+/// capability, a named key, the approve scope or the expiry counts as its role
+/// and contexts do, more as well as less. Called after a wait on another host, before what was asked for is
 /// done. The claims of the offline command line and of the node itself stand on
 /// their own. For any other, outside a dispatch and on a task spawned from one
 /// (but see [`carry`]), it is not known what they rest on, and the answer is a
@@ -222,7 +253,12 @@ pub(crate) async fn recheck(auth: &AuthClaims) -> Result<(), AppError> {
         return Ok(());
     }
     let now = now.with_delegated_authority(&d.delegated);
-    if now.role == auth.role && now.allowed_contexts == auth.allowed_contexts && now.acr == auth.acr
+    let given = given_to(&d.state, &auth.did).await?;
+    if now.role == auth.role
+        && now.allowed_contexts == auth.allowed_contexts
+        && now.acr == auth.acr
+        && given.is_some()
+        && given == d.given
     {
         return Ok(());
     }
@@ -402,6 +438,7 @@ mod tests {
         with_dispatch(
             &state,
             ClaimsSource::Bearer,
+            &widened,
             vec!["c".into()],
             ask(&widened),
         )
@@ -413,7 +450,7 @@ mod tests {
     async fn a_handler_that_waited_asks_whether_its_caller_still_stands() {
         let (state, _dir) = state().await;
         let auth = claims();
-        let ask = |source| with_dispatch(&state, source, Vec::new(), recheck(&auth));
+        let ask = |source| with_dispatch(&state, source, &auth, Vec::new(), recheck(&auth));
         ask(ClaimsSource::Bearer).await.unwrap();
 
         store_acl_entry(&state.acl_ks, &entry().with_contexts(vec!["a".into()]))
@@ -439,7 +476,7 @@ mod tests {
         assert!(matches!(refused, Err(AppError::Internal(_))), "{refused:?}");
 
         // Nor on a task spawned from one, unless it was given the dispatch.
-        let plain = with_dispatch(&state, ClaimsSource::Bearer, Vec::new(), async {
+        let plain = with_dispatch(&state, ClaimsSource::Bearer, &auth, Vec::new(), async {
             recheck(&auth).await.unwrap();
             let auth = auth.clone();
             tokio::spawn(async move { recheck(&auth).await })
@@ -449,7 +486,7 @@ mod tests {
         .await;
         assert!(matches!(plain, Err(AppError::Internal(_))), "{plain:?}");
         let ask_carried = async || {
-            with_dispatch(&state, ClaimsSource::Bearer, Vec::new(), async {
+            with_dispatch(&state, ClaimsSource::Bearer, &auth, Vec::new(), async {
                 let auth = auth.clone();
                 tokio::spawn(carry(async move { recheck(&auth).await }))
                     .await
@@ -475,11 +512,11 @@ mod tests {
             acr: String::new(),
             ..claims()
         };
-        on_entry(&state, || recheck(&auth)).await.unwrap();
+        on_entry(&state, &auth, || recheck(&auth)).await.unwrap();
         store_acl_entry(&state.acl_ks, &disabled()).await.unwrap();
-        assert!(on_entry(&state, || recheck(&auth)).await.is_err());
+        assert!(on_entry(&state, &auth, || recheck(&auth)).await.is_err());
         delete_acl_entry(&state.acl_ks, DID).await.unwrap();
-        assert!(on_entry(&state, || recheck(&auth)).await.is_err());
+        assert!(on_entry(&state, &auth, || recheck(&auth)).await.is_err());
     }
 
     /// The node's own claims stand wherever they are used.

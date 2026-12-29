@@ -119,6 +119,7 @@ async fn plan_webvh_update(
     let plan = crate::auth::standing::with_dispatch(
         state,
         crate::auth::standing::ClaimsSource::Unbacked,
+        auth,
         Vec::new(),
         did_webvh::plan_did_webvh_update(&deps, auth, &req.did, options),
     )

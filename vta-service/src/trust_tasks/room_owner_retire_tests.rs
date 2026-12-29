@@ -2144,7 +2144,7 @@ async fn retire_holding(
         }),
     );
     let ask = crate::trust_tasks::room_owner_retire::handle_retire(&r.state, &caller, doc);
-    body(with_dispatch(&r.state, ClaimsSource::Entry, Vec::new(), ask).await)
+    body(with_dispatch(&r.state, ClaimsSource::Entry, &caller, Vec::new(), ask).await)
 }
 
 /// The claims of that administrator, whose entry is stored.
@@ -2443,7 +2443,7 @@ async fn rooms_owner_retire_0_1_an_owners_grant_is_not_the_right_over_the_did() 
                 ask["actions"] = serde_json::json!(["read", "write", "admin"]);
             }
             let doc = request(task, ask);
-            let issued = with_dispatch(&r.state, ClaimsSource::Entry, Vec::new(), async {
+            let issued = with_dispatch(&r.state, ClaimsSource::Entry, &caller, Vec::new(), async {
                 use crate::trust_tasks::room_owner;
                 match authority {
                     true => room_owner::handle_issue_authority(&r.state, &caller, doc).await,
@@ -2464,7 +2464,7 @@ async fn rooms_owner_retire_0_1_an_owners_grant_is_not_the_right_over_the_did() 
                 ),
             );
             let signed =
-                body(with_dispatch(&r.state, ClaimsSource::Entry, Vec::new(), sign).await);
+                body(with_dispatch(&r.state, ClaimsSource::Entry, &caller, Vec::new(), sign).await);
             assert!(answered(&signed), "{kind:?}: {signed}");
             let keep = crate::trust_tasks::cred_vault::handle_receive(
                 &r.state,
@@ -2475,7 +2475,7 @@ async fn rooms_owner_retire_0_1_an_owners_grant_is_not_the_right_over_the_did() 
                         "credential": signed["payload"]["document"] }),
                 ),
             );
-            let kept = body(with_dispatch(&r.state, ClaimsSource::Entry, Vec::new(), keep).await);
+            let kept = body(with_dispatch(&r.state, ClaimsSource::Entry, &caller, Vec::new(), keep).await);
             assert!(answered(&kept), "{kind:?}: {kept}");
         }
         let out = retire_holding(&r, Some("rooms"), NO_MINT).await;

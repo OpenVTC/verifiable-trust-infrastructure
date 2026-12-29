@@ -959,6 +959,8 @@ pub async fn retire_orphan_slot(
             return Ok(Err(RetireOrphanRefusal::AfterBackup(newer)));
         }
     }
+    // The host was read; what it says is acted on for a caller who still may.
+    crate::auth::standing::recheck(auth).await?;
     client
         .delete_did(&body.slot_id, domain.as_deref())
         .await

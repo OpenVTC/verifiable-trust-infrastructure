@@ -747,7 +747,8 @@ mod hybrid_replies {
                 &self.auth,
                 doc_with(&self.auth.did, POSTURE, payload),
             );
-            let out = with_dispatch(state, ClaimsSource::Unbacked, Vec::new(), asked).await;
+            let out =
+                with_dispatch(state, ClaimsSource::Unbacked, &self.auth, Vec::new(), asked).await;
             serde_json::from_slice(&out.body).unwrap()
         }
 

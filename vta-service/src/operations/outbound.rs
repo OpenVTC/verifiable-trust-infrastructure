@@ -698,7 +698,7 @@ pub struct Outbound<'a> {
     proof_set_peers: Option<crate::store::KeyspaceHandle>,
     /// Whose request this is, asked about again once the peer is looked up
     /// ([`crate::auth::standing::recheck`]). `None` where the caller of the
-    /// seam asks for itself ([`Outbound::from_parts`]).
+    /// seam asks for itself ([`Outbound::asking_for`]).
     auth: Option<&'a crate::auth::AuthClaims>,
     /// The ML-DSA key this VTA can sign its own requests with too.
     own_ml_dsa_65: Option<String>,
@@ -734,6 +734,15 @@ impl<'a> Outbound<'a> {
     #[must_use]
     pub fn rest_only(mut self) -> Self {
         self.rest_only = true;
+        self
+    }
+
+    /// Whose request this is, for a seam made of parts ([`Self::from_parts`]):
+    /// asked about again once the peer is looked up. `None` where the caller of
+    /// the seam asks for itself.
+    #[must_use]
+    pub(crate) fn asking_for(mut self, auth: Option<&'a crate::auth::AuthClaims>) -> Self {
+        self.auth = auth;
         self
     }
 

@@ -551,8 +551,14 @@ async fn a_template_with_another_controller_needs_the_rights_for_a_key() {
         p["dryRun"] = json!(true);
         p["template"] = json!(template);
         let ask = h.send_as(&auth, p);
-        let (status, b) =
-            standing::with_dispatch(&h.state, standing::ClaimsSource::Entry, Vec::new(), ask).await;
+        let (status, b) = standing::with_dispatch(
+            &h.state,
+            standing::ClaimsSource::Entry,
+            &auth,
+            Vec::new(),
+            ask,
+        )
+        .await;
         let text = b.to_string();
         assert_eq!(text.contains("key-export"), refused, "{template}: {b}");
         assert_eq!(!status.is_success(), refused, "{template}: {b}");

@@ -7,6 +7,7 @@
 
 use vta_sdk::webvh::WebvhServerRecord;
 
+use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::webvh_host::{
     AccountAdmission, AccountReferral, AgentNameAvailability, AgentNameEntry, HostDomains,
@@ -75,10 +76,12 @@ pub async fn delete_log_on_server(
 }
 
 /// Register with a host this VTA is a stranger to and publish `did_log` as
-/// its first DID, in one commit (`account/register/0.2`, or 0.1 at an older host).
+/// its first DID, in one commit (`account/register/0.2`, or 0.1 at an older host),
+/// for `auth`, who is asked about again before it is sent.
 #[allow(clippy::too_many_arguments)]
 pub async fn register_account_on_server(
     deps: &super::WebvhDeps<'_>,
+    auth: &AuthClaims,
     vta_did: &str,
     server: &WebvhServerRecord,
     domain: &str,
@@ -89,13 +92,17 @@ pub async fn register_account_on_server(
 ) -> Result<(RequestUriResponse, HostingAccount), AppError> {
     host_client(deps, vta_did, server)
         .await?
+        .asking_for(auth)
         .register_account(domain, path, did_log, admission, referral)
         .await
 }
 
-/// Claim a slot and publish its log in one call.
+/// Claim a slot and publish its log in one call, for `auth`, who is asked about
+/// again before it is sent.
+#[allow(clippy::too_many_arguments)]
 pub async fn register_did_atomic_on_server(
     deps: &super::WebvhDeps<'_>,
+    auth: &AuthClaims,
     vta_did: &str,
     server: &WebvhServerRecord,
     path: &str,
@@ -105,6 +112,7 @@ pub async fn register_did_atomic_on_server(
 ) -> Result<RequestUriResponse, AppError> {
     host_client(deps, vta_did, server)
         .await?
+        .asking_for(auth)
         .register_did_atomic(path, did_log, force, domain)
         .await
 }

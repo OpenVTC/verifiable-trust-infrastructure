@@ -555,7 +555,7 @@ async fn attempt(
         Some(id) => id,
         None => {
             let step = || key_roles_retire::retire_scheduled(deps, stores, &auth, &raw);
-            let (outcome, _) = crate::auth::standing::on_entry(state, step).await;
+            let (outcome, _) = crate::auth::standing::on_entry(state, &auth, step).await;
             match outcome {
                 Ok(KeyRoleRetire::Previewed { response, .. }) => {
                     match response["preview"]["previewId"].as_str() {
@@ -618,7 +618,7 @@ async fn attempt(
         return r;
     }
     let step = || key_roles_retire::retire_scheduled(deps, stores, &auth, &raw);
-    let (outcome, _) = crate::auth::standing::on_entry(state, step).await;
+    let (outcome, _) = crate::auth::standing::on_entry(state, &auth, step).await;
     match outcome {
         Ok(KeyRoleRetire::Applied(response)) => Judged {
             outcome: AutoRetired::Applied {

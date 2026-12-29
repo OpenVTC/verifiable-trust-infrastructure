@@ -3023,6 +3023,8 @@ pub async fn swap_acl_to(
         .resolve(&claimed)
         .await
         .map_err(|e| AppError::Validation(format!("resolve new DID {claimed}: {e}")))?;
+    // The look-up may take a while; the caller may have lost its access since.
+    crate::auth::standing::recheck(auth).await?;
     let doc = serde_json::to_value(&resolved.doc)?;
 
     let now = now_epoch();
@@ -6491,7 +6493,7 @@ mod tests {
                     &hcp,
                 );
                 use crate::auth::standing::{ClaimsSource, with_dispatch};
-                with_dispatch(&state, ClaimsSource::Unbacked, Vec::new(), deletion).await
+                with_dispatch(&state, ClaimsSource::Unbacked, &auth, Vec::new(), deletion).await
             }
         };
         let err = delete(super_admin(writer)).await.expect_err("refused");

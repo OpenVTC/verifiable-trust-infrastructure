@@ -22,6 +22,7 @@
 //! the operations layer. Both keys stay in custody: each signs through an
 //! [`crate::operations::keys::InternalKeySigner`] and is never read out.
 
+use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::operations::internal_authority::InternalAuthority;
 use vta_sdk::sealed_transfer::{
@@ -315,6 +316,7 @@ async fn sealed_transfer_signer<'a>(
 /// local anyway, so this stays offline-safe.
 pub(super) async fn load_vta_trust_bundle(
     state: &ProvisionIntegrationDeps,
+    auth: &AuthClaims,
     vta_did: &str,
 ) -> Result<VtaTrustBundle, AppError> {
     #[cfg(feature = "webvh")]
@@ -360,6 +362,8 @@ pub(super) async fn load_vta_trust_bundle(
                 .resolve(vta_did)
                 .await
                 .map_err(|e| AppError::Internal(format!("resolve VTA DID '{vta_did}': {e}")))?;
+            // What was made is given to a caller who still may.
+            crate::auth::standing::recheck(auth).await?;
             serde_json::to_value(&resolved.doc)
                 .map_err(|e| AppError::Internal(format!("serialize VTA DID doc: {e}")))?
         }
@@ -475,7 +479,13 @@ mod tests {
         // No network: the resolver must not be what answers.
         deps.did_resolver = None;
 
-        let bundle = load_vta_trust_bundle(&deps, &did).await.expect("bundle");
+        let bundle = load_vta_trust_bundle(
+            &deps,
+            &crate::operations::internal_authority::claims_everywhere("internal:test"),
+            &did,
+        )
+        .await
+        .expect("bundle");
         assert_eq!(bundle.vta_did, did);
         assert!(bundle.vta_did_log.is_none());
         assert!(

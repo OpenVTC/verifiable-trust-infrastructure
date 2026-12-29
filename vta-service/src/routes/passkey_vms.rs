@@ -101,7 +101,8 @@ pub async fn enroll_challenge_handler(
         body.label,
         "rest",
     );
-    let result = standing::with_dispatch(&state, ClaimsSource::Bearer, Vec::new(), start).await?;
+    let result =
+        standing::with_dispatch(&state, ClaimsSource::Bearer, &auth, Vec::new(), start).await?;
     Ok(Json(result))
 }
 
@@ -142,7 +143,8 @@ pub async fn enroll_submit_handler(
         Some(state.attestation_trust.clone()),
         "rest",
     );
-    let result = standing::with_dispatch(&state, ClaimsSource::Bearer, Vec::new(), enrol).await?;
+    let result =
+        standing::with_dispatch(&state, ClaimsSource::Bearer, &auth, Vec::new(), enrol).await?;
     Ok(Json(result))
 }
 
@@ -212,6 +214,6 @@ pub async fn revoke_passkey_handler(
         vta_did.as_deref(),
         "rest",
     );
-    standing::with_dispatch(&state, ClaimsSource::Bearer, Vec::new(), revoke).await?;
+    standing::with_dispatch(&state, ClaimsSource::Bearer, &auth, Vec::new(), revoke).await?;
     Ok(StatusCode::NO_CONTENT)
 }

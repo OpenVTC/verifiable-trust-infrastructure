@@ -1079,11 +1079,7 @@ mod tests {
             .id
             .clone();
 
-        let operator = AuthClaims {
-            did: "did:key:z6MkOperator".into(),
-            role: crate::acl::Role::Admin,
-            ..Default::default()
-        };
+        let operator = crate::operations::internal_authority::claims_everywhere("internal:test");
         {
             let approval = handle_pending_approve(
                 &state,
