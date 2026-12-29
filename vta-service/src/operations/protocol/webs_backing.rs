@@ -313,6 +313,7 @@ pub(crate) async fn publish(
         webs_ks: deps.webs_ks,
         // No key is minted: only the designation changes.
         acl_ks: None,
+        approvers: None,
         audit: deps.audit,
         key_engine: deps.key_engine,
         config: &config,
@@ -367,6 +368,7 @@ pub(crate) async fn publish(
         vta_did,
         Some(deps.webvh_ks),
         Some(deps.webs_ks),
+        Some((deps.keys_ks, deps.contexts_ks)),
     )
     .await;
 

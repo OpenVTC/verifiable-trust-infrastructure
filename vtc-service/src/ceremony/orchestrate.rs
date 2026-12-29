@@ -810,9 +810,12 @@ pub async fn purge_member(
     let prior_acl = get_acl_entry(&state.acl_ks, target_did).await?;
     let has_acl = prior_acl.is_some();
     if !has_member && !has_acl {
+        let note = crate::acl::ops::moved_note(state, actor_did, target_did).await?;
         return Err(TaskError::declared(
             PURGE_ERR_NOT_FOUND,
-            AppError::NotFound(format!("no member or tombstone to purge: {target_did}")),
+            AppError::NotFound(format!(
+                "no member or tombstone to purge: {target_did}{note}"
+            )),
         ));
     }
 
@@ -999,9 +1002,10 @@ pub async fn remove_inner(
         } else {
             ADMIN_REMOVE_ERR_NOT_FOUND
         };
+        let note = crate::acl::ops::moved_note(state, actor_did, target_did).await?;
         return Err(TaskError::declared(
             code,
-            AppError::NotFound(format!("member not found: {target_did}")),
+            AppError::NotFound(format!("member not found: {target_did}{note}")),
         ));
     }
 

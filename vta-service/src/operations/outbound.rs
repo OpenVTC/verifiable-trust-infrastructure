@@ -1397,9 +1397,18 @@ pub(crate) async fn verify_reply(
 
     // Over the reply as received, never a re-serialisation of `_doc` (VTI-45).
     let vm_resolver = vti_common::auth::TrustTaskVmResolver::from_optional(Some(resolver.clone()));
-    let signer = vti_common::auth::verify_trust_task_proof_value(reply, &vm_resolver)
+    let signer = vti_common::auth::verify_trust_task_reply(reply, &vm_resolver)
         .await
         .map_err(|e| match e {
+            vti_common::auth::DiProofError::NotIssuer { signer } if signer == recipient => {
+                AppError::Forbidden(format!(
+                    "the reply signed by `{recipient}` names another issuer, or none, so it is \
+                     not that party's answer"
+                ))
+            }
+            vti_common::auth::DiProofError::NotIssuer { signer } => {
+                AppError::Forbidden(foreign_signer_message(recipient, &signer))
+            }
             // Still a refusal, and deliberately not a 5xx: the SDK retries a
             // 5xx under the caller's idempotency key, which would re-send a
             // request the peer may already have applied. The reply is not
@@ -1431,13 +1440,18 @@ pub(crate) async fn verify_reply(
         })?;
 
     if signer != recipient {
-        return Err(AppError::Forbidden(format!(
-            "the reply claiming to come from `{recipient}` is signed by `{signer}`. The \
-             proof verifies, which means somebody really signed it — just not the party this \
-             agent asked"
+        return Err(AppError::Forbidden(foreign_signer_message(
+            recipient, &signer,
         )));
     }
     Ok(())
+}
+
+fn foreign_signer_message(recipient: &str, signer: &str) -> String {
+    format!(
+        "the reply claiming to come from `{recipient}` is signed by `{signer}`. The proof \
+         verifies, which means somebody really signed it — just not the party this agent asked"
+    )
 }
 
 /// Why an unsigned refusal from `recipient` was not believed.

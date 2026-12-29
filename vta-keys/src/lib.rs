@@ -6,8 +6,10 @@ pub mod internal;
 pub mod owner;
 pub mod paths;
 pub mod purpose;
+pub mod record_write;
 pub mod seed_store;
 pub mod seeds;
+pub mod stored_secret;
 pub mod wrapping;
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
@@ -88,7 +90,13 @@ pub fn store_key(key_id: &str) -> String {
 
 pub use vta_sdk::did_key::ed25519_multibase_pubkey;
 
-/// Persist a key as a [`KeyRecord`] in the `"keys"` keyspace.
+/// Persist a new key as a [`KeyRecord`] in the `"keys"` keyspace.
+///
+/// Only where none is stored as `key_id`: a record already there is never
+/// replaced, and the error is an [`AppError::Conflict`]. What changes a stored
+/// record is in [`record_write`].
+///
+/// [`AppError::Conflict`]: vti_common::error::AppError::Conflict
 ///
 /// `purpose` is what the calling path minted the key for (VTI-KEY-021): the
 /// VTA states it here, at creation, and never takes it from a caller.
@@ -125,7 +133,7 @@ pub async fn save_key_record(
         created_at: now,
         updated_at: now,
     };
-    keys_ks.insert(store_key(key_id), &record).await?;
+    record_write::insert_new_key_record(keys_ks, &record).await?;
     Ok(())
 }
 

@@ -247,7 +247,36 @@ impl EntrySigningKey {
 /// holds the answer to the entry's context (custody rule 7), to general
 /// signing (an `attestation` key listed under `assertionMethod` is refused
 /// there, VTI-VTA-009) and to being in force.
+///
+/// The method it answers with is always `did`'s own: an entry naming a key of
+/// another DID is refused, here at each use and where it is written.
 pub async fn entry_signing_key(
+    persona: crate::operations::persona::PersonaStores<'_>,
+    did: &str,
+    entry_key: &str,
+    relationship: crate::operations::persona::Relationship,
+) -> Result<EntrySigningKey, AppError> {
+    let mut chosen = choose_entry_key(persona, did, entry_key, relationship).await?;
+    // A free-standing key has a name, not a method: a `did:key` made of it
+    // states its own.
+    if !vta_keys::owner::is_did_url(&chosen.verification_method)
+        && let Some(method) =
+            crate::operations::sign_formats::did_key_methods(did).and_then(|m| m.into_iter().next())
+        && let Some(record) = persona
+            .keys_ks
+            .get::<vta_sdk::keys::KeyRecord>(crate::keys::store_key(&chosen.key_id))
+            .await?
+        && did.strip_prefix("did:key:") == Some(record.public_key.as_str())
+    {
+        chosen.verification_method = method.id;
+    }
+    crate::operations::standing_documents::require_own_method(did, &chosen.verification_method)?;
+    Ok(chosen)
+}
+
+/// The key and method of [`entry_signing_key`], before the method is held to
+/// be `did`'s own.
+async fn choose_entry_key(
     persona: crate::operations::persona::PersonaStores<'_>,
     did: &str,
     entry_key: &str,

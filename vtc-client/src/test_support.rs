@@ -185,6 +185,7 @@ impl FakeVtc {
             return body.to_string();
         };
         object.remove("proof");
+        object.entry("issuer").or_insert_with(|| json!(self.did));
         if let Some(id) = serde_json::from_slice::<Value>(request)
             .ok()
             .and_then(|r| r.get("id").and_then(Value::as_str).map(str::to_string))

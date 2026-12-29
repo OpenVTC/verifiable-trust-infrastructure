@@ -90,16 +90,9 @@ pub(crate) async fn ensure_may_export(
 /// adds is that an operator who narrowed `sign` away from an entry gets the
 /// refusal they asked for — before, the role floor was the only check, and the
 /// narrowing was silently ignored on every transport.
-pub(crate) async fn ensure_may_sign(
-    acl_ks: &KeyspaceHandle,
-    auth: &AuthClaims,
-    what: &str,
-) -> Result<(), AppError> {
-    ensure_may_sign_caller(acl_ks, auth, what).await.map(drop)
-}
-
-/// [`ensure_may_sign`], returning the caller's row it read so the rest of a
-/// signature (gate 4) uses the same one instead of reading it again.
+///
+/// Returns the caller's row it read, so the rest of a signature (gate 4) uses
+/// the same one instead of reading it again.
 pub(super) async fn ensure_may_sign_caller(
     acl_ks: &KeyspaceHandle,
     auth: &AuthClaims,
@@ -115,8 +108,47 @@ pub(super) async fn ensure_may_sign_caller(
     )))
 }
 
+/// [`ensure_may_sign_caller`] for a key named by its derivation path. It has no key id,
+/// so whether an entry's key filter allows it cannot be told: a caller whose
+/// entry has a filter is refused, whatever the filter lists.
+pub(super) async fn ensure_may_derive_and_sign(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    what: &str,
+) -> Result<(), AppError> {
+    let caller = ensure_may_sign_caller(acl_ks, auth, what).await?;
+    match caller.0.map(|entry| entry.key_scope()) {
+        None | Some(vti_common::acl::KeyScope::AllInScope) => Ok(()),
+        Some(vti_common::acl::KeyScope::Keys(_)) => Err(AppError::Forbidden(format!(
+            "{what} denied: the entry of {} is limited to named keys, and a key derived for \
+             this request has no name to compare with them",
+            auth.did
+        ))),
+    }
+}
+
+/// Whether the key filter of `entry`, the caller's own, covers the stored key
+/// `key_id`, for a task that signs with a key the caller does not name.
+pub(crate) async fn require_key_of_entry(
+    keys_ks: &KeyspaceHandle,
+    entry: &vti_common::acl::AclEntry,
+    key_id: &str,
+) -> Result<(), AppError> {
+    let scope = entry.key_scope();
+    if matches!(scope, vti_common::acl::KeyScope::AllInScope) {
+        return Ok(());
+    }
+    let record: Option<KeyRecord> = keys_ks.get(keys::store_key(key_id)).await?;
+    if record.is_some_and(|record| scope.allows(vta_keys::owner::wire_name(&record))) {
+        return Ok(());
+    }
+    Err(AppError::Forbidden(format!(
+        "signing key {key_id} is not in the caller's allowed keys"
+    )))
+}
+
 /// The caller's own ACL row, read once per signature and shared by gate 0
-/// ([`ensure_may_sign`]) and gate 4 ([`require_key_in_caller_scope`]).
+/// ([`ensure_may_sign_caller`]) and gate 4 ([`require_key_in_caller_scope`]).
 ///
 /// Holding one means the read happened. There is no "not loaded yet" state for
 /// a gate to mistake for "no row", which is the trap an

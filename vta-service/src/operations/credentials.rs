@@ -88,7 +88,30 @@ pub struct IssueParams<'a> {
     pub validity_seconds: u64,
 }
 
+/// Why a credential was not issued.
+#[non_exhaustive]
+pub enum IssueRefusal {
+    /// It would be valid past the end of the caller's own access-control entry.
+    ValidityTooLong {
+        requested_seconds: u64,
+        max_seconds: u64,
+        /// The entry's end, the latest `validUntil` this caller may ask for.
+        latest: String,
+    },
+    App(AppError),
+}
+
+impl From<AppError> for IssueRefusal {
+    fn from(e: AppError) -> Self {
+        Self::App(e)
+    }
+}
+
 /// Mint, sign, and store a scoped, time-boxed VC for `params.holder`.
+///
+/// The credential goes no further than the caller's own access-control entry:
+/// it ends no later than the entry does, and an entry with a key filter covers
+/// the key that signs.
 ///
 /// Returns the stored record (its `id`, the signed `credential`, and
 /// `expires_at`). The caller (the trust-task handler) is responsible for the
@@ -98,7 +121,7 @@ pub async fn issue_credential(
     auth: &crate::auth::AuthClaims,
     params: IssueParams<'_>,
     origin_id: Option<&str>,
-) -> Result<IssuedCredentialRecord, AppError> {
+) -> Result<IssuedCredentialRecord, IssueRefusal> {
     // Validate claims up front: a VC with no subject claims is almost certainly
     // an operator error, and `deny_unknown_fields` already rejected typos.
     let claims_obj = params
@@ -106,14 +129,12 @@ pub async fn issue_credential(
         .as_object()
         .ok_or_else(|| AppError::Validation("claims must be a JSON object".to_string()))?;
     if claims_obj.is_empty() {
-        return Err(AppError::Validation(
-            "claims must be a non-empty object".to_string(),
-        ));
+        return Err(AppError::Validation("claims must be a non-empty object".to_string()).into());
     }
     if params.validity_seconds == 0 {
-        return Err(AppError::Validation(
-            "validitySeconds must be greater than zero".to_string(),
-        ));
+        return Err(
+            AppError::Validation("validitySeconds must be greater than zero".to_string()).into(),
+        );
     }
 
     let vta_did =
@@ -122,6 +143,11 @@ pub async fn issue_credential(
         })?;
 
     let now = crate::clock::now();
+    let entry = vti_common::acl::get_acl_entry(&state.acl_ks, &auth.did).await?;
+    let now_secs = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    require_within_entry(entry.as_ref(), now_secs, params.validity_seconds)?;
     let expires = crate::clock::add(now, std::time::Duration::from_secs(params.validity_seconds));
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
 
@@ -187,9 +213,19 @@ pub async fn issue_credential(
             }
             other => other.into_app_error(),
         })?;
-        return store_issued(state, id, params.holder, attested.document, now, expires).await;
+        return Ok(store_issued(state, id, params.holder, attested.document, now, expires).await?);
     }
 
+    // The attestation door above judges the filter itself, for each key it uses.
+    if let Some(entry) = &entry {
+        let self_keys = crate::self_keys::self_keys_from_state(state, &vta_did).await;
+        crate::operations::keys::require_key_of_entry(
+            &state.keys_ks,
+            entry,
+            &self_keys.signing.record_id,
+        )
+        .await?;
+    }
     let issuer = load_vta_issuer_signer(state, &vta_did, "credentials-issue").await?;
     // Sign with the VTA issuer key (eddsa-jcs-2022, assertionMethod) — same
     // suite/purpose as `vault::consent` and the provision-integration issuer.
@@ -208,7 +244,30 @@ pub async fn issue_credential(
             .map_err(|e| AppError::Internal(format!("serialize issued-credential proof: {e}")))?,
     );
 
-    store_issued(state, id, params.holder, vc, now, expires).await
+    Ok(store_issued(state, id, params.holder, vc, now, expires).await?)
+}
+
+/// Refuse a validity that ends after `entry`, the caller's own, does.
+fn require_within_entry(
+    entry: Option<&vti_common::acl::AclEntry>,
+    now_secs: u64,
+    requested_seconds: u64,
+) -> Result<(), IssueRefusal> {
+    let Some(end) = entry.and_then(|e| e.expires_at) else {
+        return Ok(());
+    };
+    let max_seconds = end.saturating_sub(now_secs);
+    if requested_seconds <= max_seconds {
+        return Ok(());
+    }
+    Err(IssueRefusal::ValidityTooLong {
+        requested_seconds,
+        max_seconds,
+        latest: rfc3339(crate::clock::add(
+            SystemTime::UNIX_EPOCH,
+            std::time::Duration::from_secs(end),
+        )),
+    })
 }
 
 /// Store a signed credential as issued.

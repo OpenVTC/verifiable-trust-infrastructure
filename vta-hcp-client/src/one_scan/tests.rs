@@ -241,7 +241,7 @@ async fn a_stale_future_misaddressed_or_unsigned_fetch_is_ignored() {
 
 async fn verified_by(doc: &Value, did: &str) {
     let resolver = TrustTaskVmResolver::did_key_only();
-    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(doc, &resolver)
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_issuer(doc, &resolver)
         .await
         .unwrap_or_else(|e| panic!("{e}: {doc}"));
     assert_eq!(signer, did);

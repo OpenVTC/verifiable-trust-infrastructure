@@ -60,6 +60,7 @@ fn did_key_from_seed(seed_byte: u8) -> (String, String) {
 async fn signed_config_reply(vta_did: &str, vta_priv: &str) -> serde_json::Value {
     let mut doc: trust_tasks_rs::TrustTask<serde_json::Value> = serde_json::from_value(json!({
         "id": "urn:uuid:00000000-0000-4000-8000-000000000000",
+        "issuer": vta_did,
         "type": "https://trusttasks.org/spec/config/show/0.1#response",
         "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {"fields": []}

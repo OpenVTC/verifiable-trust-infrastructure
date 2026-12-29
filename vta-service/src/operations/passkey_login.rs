@@ -15,6 +15,7 @@ use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use async_trait::async_trait;
 use serde_json::Value;
 
+use vta_sdk::trust_task_proof::{ProofPurpose, purpose::authorised_method};
 use vti_webauthn::{
     ResolvedVm, ResolverError, VerifierConfig, VerifyError, VmResolver, multikey,
     payload::AssertionPayload, payload::VerifiedAssertion, verify_assertion,
@@ -26,12 +27,12 @@ use vti_webauthn::{
 /// Resolution path:
 /// 1. Split `vm_url` into `did` + `#fragment`.
 /// 2. Resolve the DID via the cache client.
-/// 3. Serialise the DID document to JSON.
-/// 4. Locate the VM in `verificationMethod` whose `id` matches the
-///    requested URL (accepts either absolute or `#fragment` form).
-/// 5. Decode `publicKeyMultibase` via
+/// 3. Take the VM listed under `authentication` whose `id` matches the
+///    requested URL (absolute or `#fragment` form), unless it is marked as
+///    revoked or expired.
+/// 4. Decode `publicKeyMultibase` via
 ///    [`vti_webauthn::multikey::decode_multikey`].
-/// 6. Return [`ResolvedVm`].
+/// 5. Return [`ResolvedVm`].
 ///
 /// Only `publicKeyMultibase`-encoded VMs are supported in v0.1.
 /// `publicKeyJwk`-only VMs are rejected as malformed — operators can
@@ -67,39 +68,22 @@ impl VmResolver for VtaVmResolver {
             .await
             .map_err(|e| ResolverError::UnresolvableDid(format!("{e}")))?;
 
-        // 3. Serialise to JSON for shape-agnostic navigation. Avoids
-        //    coupling this crate to a specific ssi-dids-core type
-        //    version — the DID Core JSON shape is the stable contract.
-        let doc_value: Value = serde_json::to_value(&resolved.doc).map_err(|e| {
-            ResolverError::MalformedVm(format!("DID document serialise failed: {e}"))
-        })?;
+        // 3. The VM must be one the DID lists under `authentication`, and not
+        //    be marked as revoked or expired.
+        let vm = authorised_method(&resolved.doc, did, vm_url, ProofPurpose::Authentication)
+            .map_err(|_| ResolverError::NotFound)?;
+        let expired = vm.expires.as_deref().is_some_and(|at| {
+            affinidi_time::parse_rfc3339(at).map_or(true, |at| at <= affinidi_time::now())
+        });
+        if vm.revoked.is_some() || expired {
+            return Err(ResolverError::NotFound);
+        }
 
-        // 4. Locate the matching VM. VM ids can be absolute
-        //    (`did:webvh:...:alice#passkey-abc`) or relative
-        //    (`#passkey-abc`); accept either to keep this code
-        //    insensitive to DID-method serialisation choices.
-        let vms = doc_value
-            .get("verificationMethod")
-            .and_then(|v| v.as_array())
-            .ok_or(ResolverError::NotFound)?;
-
-        let relative = match vm_url.split_once('#') {
-            Some((_, frag)) => format!("#{frag}"),
-            None => String::new(),
-        };
-
-        let vm = vms
-            .iter()
-            .find(|vm| {
-                let id = vm.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                id == vm_url || id == relative
-            })
-            .ok_or(ResolverError::NotFound)?;
-
-        // 5. Extract publicKeyMultibase and decode.
+        // 4. Extract publicKeyMultibase and decode.
         let multibase_str = vm
+            .property_set
             .get("publicKeyMultibase")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .ok_or_else(|| {
                 ResolverError::MalformedVm(
                     "verification method has no publicKeyMultibase \
@@ -110,18 +94,10 @@ impl VmResolver for VtaVmResolver {
 
         let (algorithm, public_key_bytes) = multikey::decode_multikey(multibase_str)?;
 
-        // 6. Controller — defaults to the DID itself if not declared
-        //    (W3C DID Core §5.1.2 default).
-        let controller = vm
-            .get("controller")
-            .and_then(|v| v.as_str())
-            .unwrap_or(did)
-            .to_string();
-
         Ok(ResolvedVm {
             algorithm,
             public_key_bytes,
-            controller,
+            controller: vm.controller.to_string(),
         })
     }
 }

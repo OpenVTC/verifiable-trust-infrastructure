@@ -484,6 +484,24 @@ enum AdminCommands {
         #[arg(long, default_value_t = 900)]
         ttl: u64,
     },
+    /// Import a community backup on this host (offline, irreversible).
+    ///
+    /// Run on a **stopped** daemon. It replaces all community state with the
+    /// backup's, with the same checks, markings and audit entry as an import
+    /// by the running service, and is how to complete one that was
+    /// interrupted. Run it as the user the service runs as, with the service's
+    /// `--config`. It shows what the backup holds and asks before it writes.
+    /// The backup password is asked for, or read from `--password-file`.
+    ImportBackup {
+        /// The backup file `cnm backup export` wrote.
+        file: std::path::PathBuf,
+        /// Read the backup password from this file (`-` for standard input).
+        #[arg(long)]
+        password_file: Option<std::path::PathBuf>,
+        /// Skip the "are you sure?" confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Recover from a backup import interrupted mid-flight (offline,
     /// irreversible).
     ///
@@ -491,12 +509,10 @@ enum AdminCommands {
     /// sentinel is set — a crash, a client disconnect, or a
     /// `finalize-import` that never landed can leave the backed-up
     /// keyspaces partially cleared and partially replayed, and that
-    /// refusal has no expiry (its boot-refusal message names this
-    /// command). This does NOT restore anything: it wipes every
+    /// refusal has no expiry. With the backup at hand, run `import-backup`
+    /// instead. This does NOT restore anything: it wipes every
     /// backed-up keyspace back to empty and clears the sentinel so the
-    /// daemon can boot again. If the original backup bundle is still at
-    /// hand, prefer re-running `cnm backup import` with it instead — that
-    /// finishes the restore rather than discarding it.
+    /// daemon can boot again.
     DiscardInterruptedImport {
         /// Skip the "are you sure?" confirmation prompt.
         #[arg(long)]
@@ -624,6 +640,18 @@ async fn main() {
                     AdminCommands::EnrolApprover { did, ttl } => {
                         if let Err(e) = run_enrol_approver_cli(cli.config, did, ttl).await {
                             eprintln!("Approver invite failed: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                    AdminCommands::ImportBackup {
+                        file,
+                        password_file,
+                        yes,
+                    } => {
+                        let done =
+                            run_import_backup_cli(cli.config, &file, password_file.as_deref(), yes);
+                        if let Err(e) = done.await {
+                            eprintln!("Import failed: {e}");
                             std::process::exit(1);
                         }
                     }
@@ -852,6 +880,7 @@ async fn main() {
 
             init_tracing(&config);
             config.warn_unknown_keys(&unknown_keys);
+            config.warn_secrets_also_in_file();
 
             let store = store::Store::open_with(&config.store, &config.fjall)
                 .expect("failed to open store");
@@ -1243,17 +1272,95 @@ async fn run_enrol_approver_cli(
     Ok(())
 }
 
+/// The largest backup file `vtc admin import-backup` reads: twice the largest bundle the running
+/// service takes.
+#[cfg(feature = "setup")]
+const MAX_BACKUP_FILE: u64 = 256 * 1024 * 1024;
+
+/// `vtc admin import-backup` — import a backup with the service stopped
+/// ([`server::import_backup_offline`]).
+#[cfg(feature = "setup")]
+async fn run_import_backup_cli(
+    config_path: Option<std::path::PathBuf>,
+    file: &std::path::Path,
+    password_file: Option<&std::path::Path>,
+    skip_confirm: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use vtc_service::backup::{BackupEnvelope, preview_backup};
+
+    let config = AppConfig::load(config_path)?;
+    init_tracing(&config);
+    // Held from here on, so nothing can start over the community meanwhile.
+    let store = vtc_service::store::offline::open_offline(&config.store)?;
+
+    let size = std::fs::metadata(file)
+        .map_err(|e| format!("could not read {}: {e}", file.display()))?
+        .len();
+    if size > MAX_BACKUP_FILE {
+        return Err(format!("{} is too large to be a backup", file.display()).into());
+    }
+    let envelope: BackupEnvelope = serde_json::from_slice(&std::fs::read(file)?)
+        .map_err(|e| format!("{} is not a valid backup file: {e}", file.display()))?;
+    let password = read_backup_password(password_file)?;
+
+    let preview = preview_backup(config.vtc_did.as_deref(), &envelope, &password)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "Community: {}",
+        preview.source_did.as_deref().unwrap_or("(none named)")
+    );
+    println!("Taken:     {}", clock::rfc3339_offset(envelope.created_at));
+    println!("Rows:      {}", preview.counts.values().sum::<usize>());
+    if !skip_confirm
+        && !dialoguer::Confirm::new()
+            .with_prompt("Replace ALL state of this community with this backup? (irreversible)")
+            .default(false)
+            .interact()?
+    {
+        println!("Nothing was changed.");
+        return Ok(());
+    }
+
+    let secret_store = create_secret_store(&config)?;
+    let done =
+        server::import_backup_offline(config, store, secret_store, &envelope, &password).await?;
+    println!("{}", done.message);
+    Ok(())
+}
+
+/// The backup password: from `file` (`-` for standard input), else asked for. Never an argument,
+/// which every process on the host could read.
+#[cfg(feature = "setup")]
+fn read_backup_password(
+    file: Option<&std::path::Path>,
+) -> Result<zeroize::Zeroizing<String>, Box<dyn std::error::Error>> {
+    use zeroize::Zeroizing;
+    let Some(file) = file else {
+        return Ok(Zeroizing::new(
+            dialoguer::Password::new()
+                .with_prompt("Backup password")
+                .interact()?,
+        ));
+    };
+    let text = Zeroizing::new(if file == std::path::Path::new("-") {
+        std::io::read_to_string(std::io::stdin())?
+    } else {
+        std::fs::read_to_string(file)
+            .map_err(|e| format!("could not read {}: {e}", file.display()))?
+    });
+    Ok(Zeroizing::new(
+        text.trim_end_matches(['\r', '\n']).to_string(),
+    ))
+}
+
 /// `vtc admin discard-interrupted-import` — the irreversible "start over
 /// from empty" recovery for a backup import a crash, a client disconnect,
 /// or a `finalize-import` that never landed left interrupted. The
 /// daemon's boot-refusal message (`server::run`, P3.9) names this command.
 ///
 /// Runs offline (fjall lock) like the other `admin` recovery commands.
-/// Does NOT restore the interrupted import's data — it has no decryption
-/// password and no access to the original bundle. An operator who still
-/// has the bundle should answer "no" at the prompt and run `cnm backup
-/// import` with it instead; that finishes the restore rather than
-/// discarding it.
+/// Does NOT restore the interrupted import's data: `vtc admin import-backup`
+/// does, from the backup file.
 #[cfg(feature = "setup")]
 async fn run_discard_interrupted_import_cli(
     config_path: Option<std::path::PathBuf>,
@@ -1282,8 +1389,9 @@ async fn run_discard_interrupted_import_cli(
          that's true.\n\
          \n\
          This command WIPES all of that back to completely empty. It does NOT restore \n\
-         the interrupted import. If you still have the original backup bundle, answer no \n\
-         below and run `cnm backup import` with it instead — that finishes the restore.\n"
+         the interrupted import, and it does not touch the backup file. If you have that \n\
+         file, stop here and run `vtc admin import-backup <FILE>` instead, as the user the \n\
+         service runs as and with the service's `--config`.\n"
     );
 
     if !skip_confirm {
@@ -1302,8 +1410,10 @@ async fn run_discard_interrupted_import_cli(
     eprintln!();
     eprintln!("✅ wiped to empty and cleared the interrupted-import marker.");
     eprintln!(
-        "   The daemon will boot now, with no community state. Run `cnm backup import` \
-         (a different backup) or re-provision to repopulate it."
+        "   The daemon will boot now, with no community state and no administrator. Run `vtc \
+         admin invite` before you start it: it prints the link a first administrator starts \
+         from. To restore a backup instead, run `vtc admin import-backup <FILE>`. Run either as \
+         the user the service runs as, with the service's `--config`."
     );
     Ok(())
 }

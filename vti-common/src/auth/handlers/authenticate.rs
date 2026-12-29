@@ -249,7 +249,7 @@ pub async fn handle_authenticate_with_aal<B: AuthBackend>(
     // second, fully live chain on the same account — a token stolen before a
     // re-login kept working, in its own chain, and since the two chains never
     // shared a token no replay ever occurred and reuse detection never fired.
-    // Read the outgoing token *before* `store_session` overwrites the row —
+    // Read the outgoing token *before* `start_session` overwrites the row —
     // afterwards there is nothing left to say which token this login is
     // replacing. `None` on a first login, or on a prior session that carried
     // no refresh token (an intrinsic DIDComm/TSP session).
@@ -282,14 +282,9 @@ pub async fn handle_authenticate_with_aal<B: AuthBackend>(
 
     backend
         .sessions()
-        .store_session(&auth_session)
+        .start_session(&auth_session, &minted.refresh_token)
         .await
-        .map_err(|e| AuthError::Internal(format!("store_session failed: {e:?}")))?;
-    backend
-        .sessions()
-        .store_refresh_index(&minted.refresh_token, &did)
-        .await
-        .map_err(|e| AuthError::Internal(format!("store_refresh_index failed: {e:?}")))?;
+        .map_err(|e| AuthError::Internal(format!("start_session failed: {e:?}")))?;
 
     // ---- Retire the token this login replaces ----
     //
@@ -309,7 +304,7 @@ pub async fn handle_authenticate_with_aal<B: AuthBackend>(
     // above can be stale under a racing refresh, so it may name a token that
     // is already spent while its successor lives on. `/auth/refresh` closes
     // that by refusing any token that is not the session's current one
-    // (`SessionStore::current_refresh_hash`), which `store_refresh_index`
+    // (`SessionStore::current_refresh_hash`), which `start_session`
     // just moved to this login's token. Retiring here is what lets a replay
     // of the old token be *attributed* rather than merely refused.
     //
@@ -417,6 +412,8 @@ mod claim_tests {
         sessions: Mutex<HashMap<String, Session>>,
         refresh_index: Mutex<HashMap<String, String>>,
         tombstones: Mutex<HashMap<String, RefreshTombstone>>,
+        /// The tokens whose session was stored in one call.
+        started: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -442,6 +439,12 @@ mod claim_tests {
 
         async fn take_session(&self, session_id: &str) -> Result<Option<Session>, AppError> {
             Ok(self.sessions.lock().unwrap().remove(session_id))
+        }
+
+        async fn start_session(&self, s: &Session, token: &str) -> Result<(), AppError> {
+            self.started.lock().unwrap().push(token.to_string());
+            self.store_refresh_index(token, &s.session_id).await?;
+            self.store_session(s).await
         }
 
         async fn store_refresh_index(&self, token: &str, id: &str) -> Result<(), AppError> {
@@ -602,6 +605,21 @@ mod claim_tests {
         let tomb = backend.store.tombstones.lock().unwrap()["spent"].clone();
         assert_eq!(tomb.cause, TombstoneCause::Rotated);
         assert_eq!(tomb.successor_hash, refresh_token_hash("successor"));
+    }
+
+    /// A login hands the store its session and the token it issues together,
+    /// in one call. A security limit: a session belongs only to its token.
+    #[tokio::test]
+    async fn a_login_stores_its_session_with_its_token() {
+        let backend = MockBackend {
+            store: MemStore::default(),
+        };
+        backend.store.store_session(&challenge_row()).await.unwrap();
+
+        let answer = handle_authenticate(&backend, input()).await.unwrap();
+
+        let token = answer.tokens.refresh_token.unwrap();
+        assert_eq!(*backend.store.started.lock().unwrap(), [token]);
     }
 
     /// #1656: two presentations of the *same* challenge, interleaved, mint

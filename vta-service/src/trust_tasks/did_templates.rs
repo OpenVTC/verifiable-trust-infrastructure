@@ -268,6 +268,24 @@ fn check_record_algorithms<'a>(
     ))
 }
 
+/// Whether the caller may change what every context makes its DIDs from. A
+/// global template stands in for the built-in one of its name, and its document
+/// may list a key, so it reaches the DIDs of all contexts from then on.
+async fn require_whole_vta(
+    state: &AppState,
+    auth: &AuthClaims,
+    door: &str,
+) -> Result<(), crate::error::AppError> {
+    auth.require_super_admin()?;
+    operations::subject_authority::require_authority_over_all(
+        state,
+        auth,
+        door,
+        TRANSPORT_TRUST_TASK,
+    )
+    .await
+}
+
 /// `did-templates/create/3.1` — create a template in one scope.
 pub(super) async fn handle_create(
     state: &AppState,
@@ -295,6 +313,9 @@ pub(super) async fn handle_create(
             .await
         }
         None => {
+            if let Err(e) = require_whole_vta(state, auth, "did-templates/create").await {
+                return app_error_to_reject(&doc, e);
+            }
             operations::did_templates::create_global(
                 &state.did_templates_ks,
                 &state.audit_sink,
@@ -385,6 +406,9 @@ pub(super) async fn handle_update(
             .await
         }
         None => {
+            if let Err(e) = require_whole_vta(state, auth, "did-templates/update").await {
+                return app_error_to_reject(&doc, e);
+            }
             operations::did_templates::update_global(
                 &state.did_templates_ks,
                 &state.audit_sink,
@@ -425,6 +449,9 @@ pub(super) async fn handle_delete(
             .await
         }
         None => {
+            if let Err(e) = require_whole_vta(state, auth, "did-templates/delete").await {
+                return app_error_to_reject(&doc, e);
+            }
             operations::did_templates::delete_global(
                 &state.did_templates_ks,
                 &state.audit_sink,

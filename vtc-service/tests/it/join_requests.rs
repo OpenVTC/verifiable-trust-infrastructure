@@ -162,7 +162,7 @@ async fn build_fixture() -> Fixture {
             amr: Vec::new(),
             acr: String::new(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         },
@@ -170,14 +170,17 @@ async fn build_fixture() -> Fixture {
     .await
     .unwrap();
 
-    let admin_claims = vtc.jwt_keys.new_claims(
-        ADMIN_DID.into(),
-        session_id.into(),
-        "admin".into(),
-        vec![],
-        3600,
-        true,
-    );
+    let admin_claims = vtc
+        .jwt_keys
+        .new_claims(
+            ADMIN_DID.into(),
+            session_id.into(),
+            "admin".into(),
+            vec![],
+            3600,
+            true,
+        )
+        .with_jti("test-jti");
     let admin_token = vtc.jwt_keys.encode(&admin_claims).unwrap();
 
     let state = vtc.state.clone();

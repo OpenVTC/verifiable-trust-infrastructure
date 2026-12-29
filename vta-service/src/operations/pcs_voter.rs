@@ -1156,7 +1156,7 @@ pub async fn vote_encrypted(
     let resolver = state.trust_task_vm_resolver();
     let resolver = &resolver;
     let proven = vti_voting::steps::ProvenRequests::prove_requests(requests, |r| async move {
-        vti_common::auth::verify_trust_task_proof_value(&r, resolver)
+        vti_common::auth::verify_trust_task_issuer(&r, resolver)
             .await
             .ok()
     })
@@ -1239,10 +1239,9 @@ async fn sign_as_one_time_key(
 
 /// The issuer a received document's proof verifies as, over the document as received.
 async fn proven_issuer(state: &AppState, doc: &Value) -> std::result::Result<String, String> {
-    let signer =
-        vti_common::auth::verify_trust_task_proof_value(doc, &state.trust_task_vm_resolver())
-            .await
-            .map_err(|e| e.to_string())?;
+    let signer = vti_common::auth::verify_trust_task_issuer(doc, &state.trust_task_vm_resolver())
+        .await
+        .map_err(|e| e.to_string())?;
     if doc["issuer"].as_str() != Some(signer.as_str()) {
         return Err("the proof is not the issuer's".into());
     }

@@ -15,7 +15,7 @@ use trust_tasks_rs::TrustTask;
 use trust_tasks_rs::validate::ValidatedPayload;
 use vta_sdk::provision_client::EphemeralSetupKey;
 use vta_sdk::trust_task_proof::{
-    ProofPurpose, TrustTaskVmResolver, verify_proof_set, verify_trust_task_proof_value,
+    ProofPurpose, TrustTaskVmResolver, verify_proof_set, verify_trust_task_issuer,
 };
 use vta_sdk::trust_task_sign::{
     HolderKey, did_key_to_vm, sign_in_place_with, sign_object_for_assertion,
@@ -119,10 +119,9 @@ impl Harness {
         .await
         {
             Outcome::Reply(reply) => {
-                let signer =
-                    verify_trust_task_proof_value(&reply, &TrustTaskVmResolver::did_key_only())
-                        .await
-                        .unwrap_or_else(|e| panic!("every reply is signed: {e}\n{reply:#}"));
+                let signer = verify_trust_task_issuer(&reply, &TrustTaskVmResolver::did_key_only())
+                    .await
+                    .unwrap_or_else(|e| panic!("every reply is signed: {e}\n{reply:#}"));
                 assert_eq!(signer, self.witness.did, "signed by the witness identity");
                 assert_eq!(reply["issuer"], self.witness.did);
                 assert_eq!(reply["recipient"], sender);

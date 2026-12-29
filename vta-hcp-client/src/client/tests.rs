@@ -1687,7 +1687,7 @@ fn acks(vta: &FakeVta) -> Vec<Value> {
 
 async fn verifies_as(doc: &Value, did: &str) {
     let resolver = TrustTaskVmResolver::did_key_only();
-    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(doc, &resolver)
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_issuer(doc, &resolver)
         .await
         .unwrap_or_else(|e| panic!("{e}: {doc}"));
     assert_eq!(signer, did);

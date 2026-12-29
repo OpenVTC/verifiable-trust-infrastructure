@@ -40,6 +40,10 @@ pub enum PasskeyVmError {
     /// bucket so it renders as a 403 `permissionDenied`, not a 500.
     #[error("admin role required")]
     PermissionDenied(String),
+    /// The DID is an access-control subject whose entry the caller could not
+    /// write (`operations::subject_authority`).
+    #[error("{0}")]
+    SubjectAuthority(String),
     /// Revoke target fragment is not present on the DID document. The
     /// spec distinguishes this from `didNotFound` so a client can tell
     /// "wrong DID" from "already gone".
@@ -82,7 +86,9 @@ impl From<PasskeyVmError> for AppError {
             }
             PasskeyVmError::Multikey(e) => AppError::Validation(format!("multikey: {e}")),
             PasskeyVmError::DidNotFound => AppError::NotFound("DID not managed by this VTA".into()),
-            PasskeyVmError::PermissionDenied(msg) => AppError::Forbidden(msg),
+            PasskeyVmError::PermissionDenied(msg) | PasskeyVmError::SubjectAuthority(msg) => {
+                AppError::Forbidden(msg)
+            }
             PasskeyVmError::FragmentNotFound => {
                 AppError::NotFound("passkey verification-method fragment not found".into())
             }
