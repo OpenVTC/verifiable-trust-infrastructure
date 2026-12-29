@@ -552,7 +552,8 @@ async fn attempt(
     let preview_id = match resume {
         Some(id) => id,
         None => {
-            let (outcome, _) = key_roles_retire::retire_scheduled(deps, stores, &auth, &raw).await;
+            let step = || key_roles_retire::retire_scheduled(deps, stores, &auth, &raw);
+            let (outcome, _) = crate::auth::standing::on_entry(state, step).await;
             match outcome {
                 Ok(KeyRoleRetire::Previewed { response, .. }) => {
                     match response["preview"]["previewId"].as_str() {
@@ -614,7 +615,8 @@ async fn attempt(
     if let Some(r) = policy(state, &auth, &raw).await {
         return r;
     }
-    let (outcome, _) = key_roles_retire::retire_scheduled(deps, stores, &auth, &raw).await;
+    let step = || key_roles_retire::retire_scheduled(deps, stores, &auth, &raw);
+    let (outcome, _) = crate::auth::standing::on_entry(state, step).await;
     match outcome {
         Ok(KeyRoleRetire::Applied(response)) => Judged {
             outcome: AutoRetired::Applied {

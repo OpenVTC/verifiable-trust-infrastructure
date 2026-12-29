@@ -1295,6 +1295,7 @@ pub async fn sign_document(
                     "the document of {signer} could not be resolved: {e}"
                 ))
             })?;
+            crate::auth::standing::recheck(auth).await?;
             let doc = serde_json::to_value(&resolved.doc)
                 .map_err(|e| AppError::Internal(format!("resolved document: {e}")))?;
             signer_methods(&signer, &doc)

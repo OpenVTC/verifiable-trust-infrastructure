@@ -251,7 +251,11 @@ impl<'a> Speaker<'a> {
         crate::operations::room_host::send_signed_room_task_typed(
             &self.state.room_groups_ks,
             &self.member,
-            &crate::operations::outbound::Outbound::from_app_state(self.state, self.resolver),
+            &crate::operations::outbound::Outbound::from_app_state(
+                self.state,
+                self.resolver,
+                self.auth,
+            ),
             self.host,
             document,
             &format!("{task}#response"),

@@ -836,6 +836,7 @@ pub async fn update_did_webs<H: WebsHost>(
     drop(signer);
 
     // ── Publish, then commit (R2.1) ────────────────────────────────────
+    crate::auth::standing::recheck(auth).await?;
     publish(host, &record, &stream).await?;
     if let Some((key, seed_id, cesr, x)) = new_ka {
         let id = format!("{}#{cesr}", record.did);
@@ -1119,6 +1120,8 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
         .collect();
     // The staged event's SAID: how a served stream is read for it.
     let staged_said = state.last_said.clone();
+    // Asked once, here: a staged rotation is completed whatever its caller loses.
+    crate::auth::standing::recheck(auth).await?;
     record.staged_roles = Some(StagedRoleRotation {
         preview_id: preview_id.clone(),
         keri_cesr: artifacts.keri_cesr.clone(),

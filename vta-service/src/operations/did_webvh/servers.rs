@@ -81,6 +81,7 @@ pub async fn register_webvh_server(
     let did_resolver =
         did_resolver.ok_or_else(|| AppError::Internal("DID resolver not available".into()))?;
     validate_server_did(did_resolver, server_did).await?;
+    crate::auth::standing::recheck(auth).await?;
 
     let now = crate::clock::now();
     let record = WebvhServerRecord {

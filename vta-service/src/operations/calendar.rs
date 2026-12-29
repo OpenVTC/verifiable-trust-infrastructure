@@ -1239,7 +1239,7 @@ async fn read_community(
             "this VTA has no DID resolver".into(),
         ));
     };
-    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver);
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver, auth);
     let mut items = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..50 {
@@ -1322,7 +1322,7 @@ async fn read_actions(
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Ok(());
     };
-    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver);
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver, auth);
     let mut items = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..20 {
@@ -1442,6 +1442,7 @@ async fn read_hosts(state: &AppState, ctx: &str, now: SystemTime) -> Result<(), 
             };
         let reply = match crate::operations::send_as::send_as_and_wait(
             state,
+            &auth,
             ctx,
             &identifier,
             &host,
@@ -2459,7 +2460,7 @@ async fn send_busy(
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Ok(false);
     };
-    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver);
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver, auth);
     let payload = json!({
         "pageId": page_id,
         "intervals": intervals

@@ -115,7 +115,7 @@ pub(in crate::trust_tasks) async fn handle_grants_fetch_request(
         return refuse(state, &ctx, &doc, e).await;
     }
     let request_id = payload.request_id.to_string();
-    match fetch_and_hold(state, &origin, base_did(&site), &request_id).await {
+    match fetch_and_hold(state, auth, &origin, base_did(&site), &request_id).await {
         Ok(thread) => success_response(&doc, json!({ "requestThreadId": thread })),
         // The provider recorded its own refusal of the held request.
         Err(Refused::Recorded(e)) => to_wire(&doc, &e),
@@ -173,6 +173,7 @@ impl From<HcpError> for Refused {
 /// Leg B, then the hold: the held request's `threadId`.
 async fn fetch_and_hold(
     state: &AppState,
+    auth: &AuthClaims,
     asked: &RequestOrigin,
     site: &str,
     request_id: &str,
@@ -197,7 +198,7 @@ async fn fetch_and_hold(
     if !super::super::sign_outbound_request(state, &mut leg_b).await {
         return Err(HcpError::Internal("leg B could not be signed".into()).into());
     }
-    let answer = match ask_site(state, site, leg_b).await {
+    let answer = match ask_site(state, auth, site, leg_b).await {
         Ok(a) => a,
         Err(why) => {
             // One answer for every cause (the code's meaning); the cause is
@@ -208,6 +209,10 @@ async fn fetch_and_hold(
         }
     };
     let fetched = verify_answer(state, site, &vta_did, &answer).await?;
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        tracing::info!(site, error = %e, "a fetched grant request was not held");
+        return Err(HcpError::NotPermitted(NotPermittedCause::NotManagementClient).into());
+    }
     hold_fetched(state, asked, site, fetched).await
 }
 
@@ -223,7 +228,12 @@ struct Fetched {
 /// VTA's endpoint policy, every transport with a finite timeout), within
 /// [`FETCH_BOUND`] overall. The answer's proof is checked by the caller,
 /// over the document as received.
-async fn ask_site(state: &AppState, site: &str, leg_b: Value) -> Result<Value, String> {
+async fn ask_site(
+    state: &AppState,
+    auth: &AuthClaims,
+    site: &str,
+    leg_b: Value,
+) -> Result<Value, String> {
     #[cfg(test)]
     if let Some(answer) = test_seam::answer(site, &leg_b) {
         return answer;
@@ -231,7 +241,7 @@ async fn ask_site(state: &AppState, site: &str, leg_b: Value) -> Result<Value, S
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Err("this VTA has no DID resolver".into());
     };
-    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver);
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver, auth);
     match tokio::time::timeout(
         FETCH_BOUND,
         out.send(

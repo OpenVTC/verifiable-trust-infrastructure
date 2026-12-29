@@ -133,7 +133,14 @@ impl Rig {
         }
     }
 
+    /// The handler as a dispatch runs it, on claims used as given.
     async fn run(&self, uri: &str, payload: Value) -> TrustTaskOutcome {
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        let handled = self.handle(uri, payload);
+        with_dispatch(&self.state, ClaimsSource::Unbacked, Vec::new(), handled).await
+    }
+
+    async fn handle(&self, uri: &str, payload: Value) -> TrustTaskOutcome {
         let type_uri: TypeUri = uri.parse().expect("uri");
         let doc = TrustTask::new(
             format!("urn:uuid:{}", uuid::Uuid::new_v4()),

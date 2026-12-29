@@ -803,6 +803,9 @@ async fn mint<H: WebsHost>(
     // Deferred, nothing exists outside this VTA until first boot publishes
     // it, so the commit below is the whole of the effect.
     if !params.defer_publish {
+        if let Minter::Caller(auth) = &minter {
+            crate::auth::standing::recheck(auth).await?;
+        }
         let published = host
             .publish(&mnemonic, &keri_cesr, Some(&domain))
             .await

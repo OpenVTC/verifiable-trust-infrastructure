@@ -70,6 +70,7 @@ mod sessions_list_trust_task;
 mod signing_as_another_subject;
 mod source_scan;
 mod source_scan_tests;
+mod standing_census;
 mod step_up_approve_response;
 mod storage_key_census;
 mod stored_key_secrets;

@@ -511,7 +511,7 @@ async fn send_revision(
     // there made (VTI-PEV-013), as a room-list redelivery carries on its caller's delivery.
     let auth = crate::operations::internal_authority::claims_in(ACTOR, &ev.context_id);
     let doc = super::room_act::sign_as(state, &auth, &ev.host, doc).await?;
-    super::send_as::send_as(state, &ev.context_id, &ev.host, &inv.invitee, &doc).await?;
+    super::send_as::send_as(state, &auth, &ev.context_id, &ev.host, &inv.invitee, &doc).await?;
     Ok(())
 }
 

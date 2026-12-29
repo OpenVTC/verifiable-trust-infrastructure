@@ -1150,11 +1150,12 @@ async fn vti_cal_083_an_anonymous_events_seat_is_returned_for_the_client_to_send
     let label = format!("member/{period}");
 
     // The principal's events engine holds this period's membership class (VTI-EVT-212).
+    let auth = admin_claims_for_context(CTX);
     let caller = Caller {
+        auth: &auth,
         did: "did:key:z6MkAgendaTest",
         channel: "test",
     };
-    let auth = admin_claims_for_context(CTX);
     let params = json!({
         "suite": vti_vetting_pcs::events::SUITE,
         "verificationKey": issuer.verification_key(std::slice::from_ref(&label)).unwrap(),

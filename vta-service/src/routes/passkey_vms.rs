@@ -131,7 +131,7 @@ pub async fn enroll_submit_handler(
     let vta_did = state.config.read().await.vta_did.clone();
     let config = state.config.read().await.clone();
     let deps = operations::did_webvh::WebvhDeps::from_app_state(&state, did_resolver);
-    let result = operations::passkey_vms::finish_enrollment(
+    let enrol = operations::passkey_vms::finish_enrollment(
         &deps,
         &state.passkey_vms_ks,
         &state.sessions_ks,
@@ -141,8 +141,8 @@ pub async fn enroll_submit_handler(
         &config,
         Some(state.attestation_trust.clone()),
         "rest",
-    )
-    .await?;
+    );
+    let result = standing::with_dispatch(&state, ClaimsSource::Bearer, Vec::new(), enrol).await?;
     Ok(Json(result))
 }
 
@@ -203,7 +203,7 @@ pub async fn revoke_passkey_handler(
         .ok_or_else(|| AppError::Internal("DID resolver not available".into()))?;
     let vta_did = state.config.read().await.vta_did.clone();
     let deps = operations::did_webvh::WebvhDeps::from_app_state(&state, did_resolver);
-    operations::passkey_vms::revoke_passkey(
+    let revoke = operations::passkey_vms::revoke_passkey(
         &deps,
         &state.passkey_vms_ks,
         &auth,
@@ -211,7 +211,7 @@ pub async fn revoke_passkey_handler(
         &fragment,
         vta_did.as_deref(),
         "rest",
-    )
-    .await?;
+    );
+    standing::with_dispatch(&state, ClaimsSource::Bearer, Vec::new(), revoke).await?;
     Ok(StatusCode::NO_CONTENT)
 }

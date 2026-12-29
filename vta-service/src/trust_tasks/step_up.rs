@@ -645,7 +645,7 @@ pub(super) async fn handle_approve_response(
         .await;
     }
     if let Some(preview_id) = pending.bound_to.as_deref() {
-        let store = super::persona::store(state);
+        let store = super::persona::store(state, auth);
         match store.approve_preview(preview_id).await {
             Ok(marked) => {
                 audit!(

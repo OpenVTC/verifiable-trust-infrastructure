@@ -643,7 +643,9 @@ pub(super) async fn handle_pending_approve(
     // was approved is presented, sent and recorded all the same.
     let task = {
         let (state, auth, id) = (state.clone(), auth.clone(), body.id);
-        tokio::spawn(async move { approve_and_send(&state, &auth, &id).await })
+        tokio::spawn(crate::auth::standing::carry(async move {
+            approve_and_send(&state, &auth, &id).await
+        }))
     };
     match task.await {
         Ok(Ok(present)) => success_response(&doc, present),

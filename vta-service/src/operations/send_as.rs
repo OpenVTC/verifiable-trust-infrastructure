@@ -33,6 +33,7 @@ use serde_json::Value;
 use vta_sdk::protocol::matching::{Protocol, ServiceCapabilities};
 use vti_common::error::{AppError, bad_gateway_error};
 
+use crate::auth::AuthClaims;
 use crate::server::AppState;
 
 /// Which transport carried a document sent as an identifier, as far as its first hop.
@@ -69,16 +70,21 @@ pub fn initiable_as(own: Option<&ServiceCapabilities>) -> Vec<Protocol> {
 ///
 /// `identifier` must be one this VTA holds for its principal in `context_id`; its document's
 /// `issuer` must be that identifier, or the recipient would rightly refuse the mismatch.
+/// `auth` is whose request it is, asked about again once the recipient is looked up
+/// ([`crate::auth::standing::recheck`]).
 pub async fn send_as(
     state: &AppState,
+    auth: &AuthClaims,
     context_id: &str,
     identifier: &str,
     recipient: &str,
     document: &Value,
 ) -> Result<SentAs, AppError> {
-    send_inner(state, context_id, identifier, recipient, document, None)
-        .await
-        .map(|(sent, _)| sent)
+    send_inner(
+        state, auth, context_id, identifier, recipient, document, None,
+    )
+    .await
+    .map(|(sent, _)| sent)
 }
 
 /// How long [`send_as_and_wait`] waits for a reply over a messaging transport — the window the
@@ -95,6 +101,7 @@ pub const REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// the caller is told why.
 pub async fn send_as_and_wait(
     state: &AppState,
+    auth: &AuthClaims,
     context_id: &str,
     identifier: &str,
     recipient: &str,
@@ -102,6 +109,7 @@ pub async fn send_as_and_wait(
 ) -> Result<Value, AppError> {
     let (_, reply) = send_inner(
         state,
+        auth,
         context_id,
         identifier,
         recipient,
@@ -126,6 +134,7 @@ pub async fn send_as_and_wait(
 
 async fn send_inner(
     state: &AppState,
+    auth: &AuthClaims,
     context_id: &str,
     identifier: &str,
     recipient: &str,
@@ -149,6 +158,7 @@ async fn send_inner(
             "`{recipient}` does not resolve, so there is nothing to send to: {e}"
         ))
     })?;
+    crate::auth::standing::recheck(auth).await?;
     let peer_doc = serde_json::to_value(&resolved.doc)
         .map_err(|e| AppError::Internal(format!("serialise the peer's DID document: {e}")))?;
     let theirs = ServiceCapabilities::from_did_document(&peer_doc);
@@ -399,8 +409,10 @@ mod tests {
     async fn vti_trn_023_a_document_travels_only_as_its_issuer() {
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
         let doc = serde_json::json!({ "issuer": "did:key:z6MkSomeoneElse", "payload": {} });
+        let auth = crate::operations::internal_authority::claims_everywhere("internal:test");
         let err = send_as(
             &state,
+            &auth,
             "friends",
             "did:key:z6MkTheHost",
             "did:key:z6MkPeer",

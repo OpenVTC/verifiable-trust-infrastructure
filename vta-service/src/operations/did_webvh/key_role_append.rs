@@ -1300,6 +1300,9 @@ pub async fn apply_for(
             // publication, never an entry that became one later, whoever
             // activates the plan (VTI-KEY-236 item 1).
             let held_then = async {
+                // The last step at which its caller is asked about: a change
+                // held for publication is completed whatever its caller loses.
+                crate::auth::standing::recheck(auth).await?;
                 let holds = crate::operations::dids::role_keys::RemovalHolds::read(
                     deps.acl_ks,
                     did,

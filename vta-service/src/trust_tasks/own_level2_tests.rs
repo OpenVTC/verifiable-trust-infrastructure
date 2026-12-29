@@ -1393,8 +1393,9 @@ mod hybrid_replies {
                 .await;
             server
         };
+        let own = crate::operations::internal_authority::claims_everywhere("internal:test");
         let send = async |server: &MockServer, doc: Value| {
-            Outbound::from_app_state(&h.state, h.state.did_resolver.as_ref().unwrap())
+            Outbound::from_app_state(&h.state, h.state.did_resolver.as_ref().unwrap(), &own)
                 .with_https_base(Some(server.uri()))
                 .rest_only()
                 .send(&h.did, doc, ReplyTrust::SignedByRecipient)

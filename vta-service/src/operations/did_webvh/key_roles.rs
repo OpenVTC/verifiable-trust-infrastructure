@@ -1274,6 +1274,11 @@ async fn apply(
         }
     };
 
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        plans.release(claimed).await?;
+        return Err(e.into());
+    }
+
     // R2.1: the remote effect first. A failure commits nothing, so the plan
     // goes back, approval and all, for the same request to try again; the
     // attempt is counted, so a lapse never destroys its keys before its host

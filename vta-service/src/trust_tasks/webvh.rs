@@ -961,7 +961,7 @@ pub(super) async fn handle_dids_rotate_keys(
     let rotation = {
         let state = state.clone();
         let auth = auth.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::auth::standing::carry(async move {
             let Some(resolver) = state.did_resolver.as_ref() else {
                 return Err(AppError::Internal("DID resolver not available".into()));
             };
@@ -983,7 +983,7 @@ pub(super) async fn handle_dids_rotate_keys(
             )
             .await
             .map_err(AppError::from)
-        })
+        }))
     };
     match rotation.await {
         Ok(Ok(body)) => success_response(&doc, body),

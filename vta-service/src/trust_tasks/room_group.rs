@@ -970,7 +970,7 @@ pub(super) async fn send_as_member_typed(
     crate::operations::room_host::send_signed_room_task_typed(
         &state.room_groups_ks,
         &member.member,
-        &crate::operations::outbound::Outbound::from_app_state(state, resolver),
+        &crate::operations::outbound::Outbound::from_app_state(state, resolver, auth),
         host,
         document,
         &format!("{task}#response"),
@@ -2379,6 +2379,8 @@ async fn verify_invitation(
         &keys,
     )
     .await?;
+    // Its issuers were looked up meanwhile.
+    crate::auth::standing::recheck(auth).await?;
     Ok(invitation)
 }
 

@@ -265,7 +265,7 @@ async fn ask(
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Err("this VTA has no DID resolver".into());
     };
-    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver);
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver, auth);
     let doc =
         crate::operations::room_host::build_room_task(ty, &m.community, &m.identifier, payload);
     let signed = crate::operations::room_act::sign_as(state, auth, &m.identifier, doc)

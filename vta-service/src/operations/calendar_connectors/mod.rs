@@ -983,6 +983,7 @@ fn device_client(
 /// time: a new one replaces the old (VTI-CAL-121). The caller writes the record.
 async fn begin_device(
     state: &AppState,
+    auth: &AuthClaims,
     c: &mut Connector,
     client: &vta_config::OAuthClientConfig,
     now: SystemTime,
@@ -993,6 +994,7 @@ async fn begin_device(
             provider::DeviceStartError::Unreachable => Refusal::ProviderUnreachable,
             _ => Refusal::FlowUnavailable,
         })?;
+    crate::auth::standing::recheck(auth).await?;
     let seed_id = wrap(
         state,
         &device_key(&c.connector_id),
@@ -1702,7 +1704,7 @@ pub async fn create(
         (Some(Flow::DeviceCode), Some(client), _) => {
             // The provider is asked first: nothing is recorded for a device authorization it
             // will not open.
-            let d = begin_device(state, &mut c, &client, now).await?;
+            let d = begin_device(state, auth, &mut c, &client, now).await?;
             let _g = WRITE_LOCK.lock().await;
             put(&state.calendar_ks, &c).await?;
             drop(_g);
@@ -1721,6 +1723,7 @@ pub async fn create(
             .unwrap_or_default();
         let address = open_ics_address(state, sealed).await?;
         check_ics(&address).await?;
+        crate::auth::standing::recheck(auth).await?;
         keep_credential(state, &mut c, &address).await?;
         c.state = ConnectorState::Active;
         {
@@ -1752,6 +1755,7 @@ pub async fn create(
     };
     // Reading the account's calendar home changes nothing at the server.
     let home = dav.home().await.map_err(caldav_fault)?;
+    crate::auth::standing::recheck(auth).await?;
     // A calendar per written context (VTI-CAL-127), each at an address fixed by the connector
     // and the context.
     let mut calendars = Vec::new();
@@ -2142,6 +2146,12 @@ pub async fn complete(
     // Item 5: the refresh token kept sealed; each context's calendar is made by the pass this
     // starts, before anything is written into it (VTI-CAL-127, 128).
     let renewal = c.seed_id.is_some();
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        if c.provider == Provider::Google {
+            provider::google_revoke(refresh).await;
+        }
+        return Err(e.into());
+    }
     keep_credential(state, &mut c, refresh).await?;
     // The credential was issued to this client: every refresh uses it from now on.
     c.client_id = Some(client.client_id.clone());
@@ -2272,7 +2282,7 @@ pub async fn update(
         // One request at a time: a pending authorization code is dropped.
         erase(state, &auth_key(&c.connector_id)).await?;
         grant = Some(Grant::Device(
-            begin_device(state, &mut c, &client, now).await?,
+            begin_device(state, auth, &mut c, &client, now).await?,
         ));
         opened_device = true;
         changed.push("reauthorize");
@@ -2321,6 +2331,7 @@ pub async fn update(
             password: &password,
         };
         dav.home().await.map_err(caldav_fault)?;
+        crate::auth::standing::recheck(auth).await?;
         keep_credential(state, &mut c, &password).await?;
         if c.state == ConnectorState::ReauthorizationRequired {
             c.state = ConnectorState::Active;
@@ -2334,6 +2345,7 @@ pub async fn update(
         // Checked to answer with a calendar before the old one is erased (VTI-CAL-124).
         let address = open_ics_address(state, sealed).await?;
         check_ics(&address).await?;
+        crate::auth::standing::recheck(auth).await?;
         keep_credential(state, &mut c, &address).await?;
         if matches!(
             c.state,

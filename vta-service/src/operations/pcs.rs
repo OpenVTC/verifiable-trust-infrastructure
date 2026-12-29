@@ -489,6 +489,7 @@ fn app_key(application_id: &str) -> String {
 
 /// Who asked, and over which channel: what a custody refusal is audited against.
 pub struct Caller<'a> {
+    pub auth: &'a crate::auth::AuthClaims,
     pub did: &'a str,
     pub channel: &'a str,
 }

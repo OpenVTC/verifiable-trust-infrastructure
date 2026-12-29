@@ -1621,7 +1621,7 @@ pub(super) async fn handle_issue(
     };
     // Finding that key resolved the caller's DID, and its entry may have changed
     // since.
-    if let Err(e) = crate::auth::standing::recheck(state, auth).await {
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
         return app_error_to_reject(&doc, e);
     }
 
@@ -2126,7 +2126,7 @@ mod tests {
     ) -> TrustTaskOutcome {
         use crate::auth::standing::{ClaimsSource, with_dispatch};
         let issue = super::handle_issue(state, auth, doc);
-        with_dispatch(ClaimsSource::Unbacked, Vec::new(), issue).await
+        with_dispatch(state, ClaimsSource::Unbacked, Vec::new(), issue).await
     }
 
     fn claims(did: &str, role: Role) -> AuthClaims {

@@ -313,13 +313,14 @@ pub(crate) fn invitee_doc(ty: &str, host: &str, invitee: &str, id: &str, payload
 /// `ty`: the payload of its `#response`, or the refusal it gave.
 pub(crate) async fn exchange(
     state: &AppState,
+    auth: &AuthClaims,
     ctx: &str,
     invitee: &str,
     host: &str,
     doc: &Value,
     ty: &str,
 ) -> Result<Value, InvitedError> {
-    let reply = match super::send_as::send_as_and_wait(state, ctx, invitee, host, doc).await {
+    let reply = match super::send_as::send_as_and_wait(state, auth, ctx, invitee, host, doc).await {
         Ok(r) => r,
         Err(AppError::NoMatchingProtocol(refusal)) => {
             return Err(InvitedError::NoMatchingProtocol(format!("{refusal:?}")));
@@ -408,7 +409,7 @@ async fn show_as(
         json!({ "eventId": event_id }),
     );
     let signed = super::room_act::sign_as(state, auth, invitee, doc).await?;
-    let reply = exchange(state, ctx, invitee, host, &signed, INVITEE_SHOW_TYPE).await?;
+    let reply = exchange(state, auth, ctx, invitee, host, &signed, INVITEE_SHOW_TYPE).await?;
     let p = reply.get("payload").cloned().unwrap_or(Value::Null);
     let typed: vti_specs::vta::events::invitee::show::v0_1::Response =
         serde_json::from_value(p.clone()).map_err(|e| {
@@ -577,7 +578,7 @@ pub async fn respond(
             signed
         }
     };
-    let reply = exchange(state, ctx, &invitee, host, &signed, ty).await?;
+    let reply = exchange(state, auth, ctx, &invitee, host, &signed, ty).await?;
     let mut kept = state
         .calendar_ks
         .get::<Outgoing>(key.clone())
