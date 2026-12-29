@@ -136,7 +136,8 @@ pub enum IpClass {
     /// `198.18.0.0/15`, `2001:2::/48`.
     Benchmarking,
     /// Other special-purpose space that is not globally routable:
-    /// `192.0.0.0/24`, `240.0.0.0/4`, deprecated site-local `fec0::/10`,
+    /// `192.0.0.0/24`, `240.0.0.0/4`, Azure's platform endpoint
+    /// `168.63.129.16` (every Azure host answers it itself), deprecated site-local `fec0::/10`,
     /// discard-only `100::/64`, Teredo `2001::/32`, local-use NAT64
     /// `64:ff9b:1::/48`, and all other IPv6 space outside global unicast
     /// `2000::/3`, IPv4-translated `::ffff:0:0:0/96` included.
@@ -203,7 +204,7 @@ fn classify_ipv4(a: Ipv4Addr) -> IpClass {
         IpClass::Documentation
     } else if o[0] == 198 && (o[1] & 0xfe) == 18 {
         IpClass::Benchmarking
-    } else if (o[0] == 192 && o[1] == 0 && o[2] == 0) || o[0] >= 240 {
+    } else if o == [168, 63, 129, 16] || (o[0] == 192 && o[1] == 0 && o[2] == 0) || o[0] >= 240 {
         IpClass::Reserved
     } else {
         IpClass::Public
@@ -1067,6 +1068,8 @@ mod tests {
         "2606:4700:4700::1111",
         "2001:4860:4860::8888",
         "64:ff9b::808:808",
+        "168.63.129.15",
+        "168.63.129.17",
     ];
 
     #[test]
@@ -1099,6 +1102,8 @@ mod tests {
         assert_eq!(c("100.64.0.1"), IpClass::SharedAddressSpace);
         assert_eq!(c("fd00::1"), IpClass::Private);
         assert_eq!(c("198.18.0.1"), IpClass::Benchmarking);
+        assert_eq!(c("168.63.129.16"), IpClass::Reserved);
+        assert_eq!(c("::ffff:168.63.129.16"), IpClass::Reserved);
     }
 
     /// Metadata addresses that sit in private space, where the opt-in for
