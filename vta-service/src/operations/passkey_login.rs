@@ -55,12 +55,14 @@ impl VtaVmResolver {
         Self { did_resolver }
     }
 
-    /// Refuse a method that is not an enrolled passkey.
+    /// Refuse a method that the DID's document does not name as a passkey.
     ///
     /// A signature shows only that a P-256 key made it, and a DID may list one
-    /// held in software. What tells a passkey apart is its name, which every
-    /// enrolment derives from the credential.
-    pub fn require_enrolled(
+    /// held in software. A passkey's method carries the name every enrolment
+    /// derives from its credential.
+    ///
+    /// The name is what the document says of the key.
+    pub fn require_passkey_method(
         &self,
         vm_url: &str,
         credential_id: &[u8],
@@ -70,7 +72,7 @@ impl VtaVmResolver {
             return Ok(());
         }
         Err(ResolverError::MalformedVm(
-            "not an enrolled passkey: its name is not the credential's".into(),
+            "the method is not named after its credential".into(),
         ))
     }
 }
