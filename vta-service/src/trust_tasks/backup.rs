@@ -32,6 +32,7 @@ use super::helpers::{
 /// Slugs whose specifications declare `transportUnavailable`.
 const INITIATE_EXPORT_SLUG: &str = "vta/backup/initiate-export";
 const INITIATE_IMPORT_SLUG: &str = "vta/backup/initiate-import";
+const FINALIZE_IMPORT_SLUG: &str = "vta/backup/finalize-import";
 
 /// Refuse an `initiate-*` with the specification's own
 /// `<slug>:transportUnavailable` code.
@@ -68,6 +69,38 @@ async fn require_whole_vta(
         TRANSPORT_TRUST_TASK,
     )
     .await
+}
+
+/// The committer of an import by `auth`, asked about again as the restored seed
+/// takes the running one's place: opening the backup and preparing the target
+/// take their time.
+struct AskedAgain<'a> {
+    inner: crate::restore::ServiceCommitter<'a>,
+    state: &'a AppState,
+    auth: &'a AuthClaims,
+}
+
+#[async_trait::async_trait]
+impl vta_backup::RestoreCommitter for AskedAgain<'_> {
+    async fn prepare(
+        &self,
+        secrets: &vta_backup::RestoredSecrets<'_>,
+    ) -> Result<vta_backup::PreparedCommit, AppError> {
+        self.inner.prepare(secrets).await
+    }
+
+    async fn commit(
+        &self,
+        secrets: &vta_backup::RestoredSecrets<'_>,
+        prepared: vta_backup::PreparedCommit,
+    ) -> Result<(), AppError> {
+        require_whole_vta(self.state, self.auth, FINALIZE_IMPORT_SLUG).await?;
+        self.inner.commit(secrets, prepared).await
+    }
+
+    async fn abort(&self) {
+        self.inner.abort().await
+    }
 }
 
 /// The `initiate-*` preconditions the handler must answer itself, in the order
@@ -139,11 +172,25 @@ async fn record_bundle_event(
     }
 }
 
+/// End a bundle that was built and is not released.
+async fn abort_unreleased(
+    auth: &AuthClaims,
+    bundles_ks: &crate::store::KeyspaceHandle,
+    bundle_id: &str,
+) {
+    if let Ok(id) = uuid::Uuid::parse_str(bundle_id) {
+        let _ = vti_common::backup_transfer::abort(bundles_ks, &auth.did, &id).await;
+    }
+}
+
 /// Record an export's `backup.initiate-export` row **durably**, before the
 /// descriptor that makes the bundle fetchable is returned. A failed write
 /// aborts the bundle and refuses: the bundle carries the seed, and an
 /// unrecorded copy of it is not permitted (VTI-VTA-003). The other bundle
 /// events stay best-effort — by then the decision to release was recorded.
+///
+/// Building the bundle takes its time, so the caller is asked about once more
+/// first; a bundle that is not released is aborted.
 async fn record_export_or_abort(
     state: &AppState,
     auth: &AuthClaims,
@@ -152,6 +199,10 @@ async fn record_export_or_abort(
     bundle_id: &str,
     detail: String,
 ) -> Result<(), TrustTaskOutcome> {
+    if let Err(e) = require_whole_vta(state, auth, INITIATE_EXPORT_SLUG).await {
+        abort_unreleased(auth, bundles_ks, bundle_id).await;
+        return Err(app_error_to_reject(doc, e));
+    }
     let Err(e) = crate::audit::record_with_detail(
         &state.audit_sink,
         "backup.initiate-export",
@@ -167,9 +218,7 @@ async fn record_export_or_abort(
         return Ok(());
     };
     tracing::error!(target: vta_audit::AUDIT_WRITE_FAILURE_TARGET, error = %e, actor = %auth.did, bundle_id, "backup export refused: its audit row could not be written");
-    if let Ok(id) = uuid::Uuid::parse_str(bundle_id) {
-        let _ = vti_common::backup_transfer::abort(bundles_ks, &auth.did, &id).await;
-    }
+    abort_unreleased(auth, bundles_ks, bundle_id).await;
     Err(app_error_to_reject(
         doc,
         AppError::Internal(
@@ -343,7 +392,11 @@ async fn finalize_import_apply(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let committer = state.backup_access().committer().await;
+    let committer = AskedAgain {
+        inner: state.backup_access().committer().await,
+        state,
+        auth,
+    };
     let deps = crate::operations::descriptor_deps_from_app_state(state, &committer);
     match descriptors::finalize_import(&deps, auth, req).await {
         Ok(body) => {
@@ -695,7 +748,7 @@ pub(super) async fn handle_finalize_import_1_1(
         Err(resp) => return resp,
     };
     // This carries the password: entitlement first, then the channel.
-    if let Err(e) = require_whole_vta(state, auth, "vta/backup/finalize-import").await {
+    if let Err(e) = require_whole_vta(state, auth, FINALIZE_IMPORT_SLUG).await {
         return app_error_to_reject(&doc, e);
     }
     if let Err(resp) = refuse_hop_by_hop(&doc, "import") {
@@ -725,6 +778,10 @@ pub(super) async fn handle_get_chunk(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    // A chunk is part of a copy of the whole VTA, as the bundle was.
+    if let Err(e) = require_whole_vta(state, auth, "vta/backup/get-chunk").await {
+        return app_error_to_reject(&doc, e);
+    }
     let served = match chunked::get_chunk(
         &state.backup_bundles_ks,
         chunked::ChunkRateLimiter::global(),
@@ -984,5 +1041,60 @@ mod tests {
         )
         .await;
         assert!(doc["payload"]["descriptor"].is_object(), "{doc}");
+    }
+
+    /// A copy is released, and a restored seed put in place, for the caller as
+    /// its entry stands once the bundle is built or opened.
+    #[tokio::test]
+    async fn a_backup_is_released_and_restored_by_the_entry_as_it_stands() {
+        use vta_backup::{PreparedCommit, RestoreCommitter, RestoredSecrets};
+        use vti_common::acl::{AclEntry, Capability, Role, store_acl_entry};
+        for narrowed in [true, false] {
+            let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+            let auth = crate::test_support::super_admin_claims();
+            let committer = state.backup_access().committer().await;
+            let deps = crate::operations::descriptor_deps_from_app_state(&state, &committer);
+            let bundle = chunked::initiate_export(&deps, &auth, "a long password", false, None)
+                .await
+                .unwrap();
+            let mut entry = AclEntry::new(auth.did.clone(), Role::Admin, "test");
+            if narrowed {
+                entry.capabilities = vec![Capability::KeyMint, Capability::Sign];
+            }
+            store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+
+            let id = bundle.bundle_id;
+            let asked = doc(vta_sdk::trust_tasks::TASK_BACKUP_INITIATE_EXPORT_1_1);
+            let released = record_export_or_abort(
+                &state,
+                &auth,
+                &asked,
+                &state.backup_bundles_ks,
+                &id.to_string(),
+                "test".into(),
+            )
+            .await;
+            assert_eq!(released.is_err(), narrowed);
+            let limiter = chunked::ChunkRateLimiter::global();
+            let id = id.to_string();
+            let chunk = chunked::get_chunk(&state.backup_bundles_ks, limiter, &auth, &id, 0).await;
+            assert_eq!(chunk.is_err(), narrowed);
+
+            let seeds = state.key_engine.instance_seed_store();
+            let before = seeds.get().await.unwrap();
+            let secrets = RestoredSecrets {
+                seed: &[0x5A; 32],
+                jwt_key: None,
+                vta_did: None,
+            };
+            let committer = AskedAgain {
+                inner: state.backup_access().committer().await,
+                state: &state,
+                auth: &auth,
+            };
+            let put = committer.commit(&secrets, PreparedCommit::default()).await;
+            assert_eq!(put.is_err(), narrowed, "{put:?}");
+            assert_eq!(seeds.get().await.unwrap() == before, narrowed);
+        }
     }
 }

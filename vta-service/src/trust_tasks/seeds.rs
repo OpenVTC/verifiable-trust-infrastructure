@@ -46,7 +46,8 @@ pub(super) async fn handle_list(
     }
 }
 
-/// Handler for `spec/vta/seeds/rotate/1.0`. Super-admin only (gated in the operation).
+/// Handler for `spec/vta/seeds/rotate/1.0`. Super-admin whose own entry is not
+/// narrowed (gated in the operation).
 pub(super) async fn handle_rotate(
     state: &AppState,
     auth: &AuthClaims,
@@ -56,16 +57,8 @@ pub(super) async fn handle_rotate(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match operations::seeds::rotate_seed(
-        &state.keys_ks,
-        &state.imported_ks,
-        state.key_engine.instance_seed_store(),
-        &state.audit_sink,
-        auth,
-        req.mnemonic.as_deref(),
-        TRANSPORT_TRUST_TASK,
-    )
-    .await
+    match operations::seeds::rotate_seed(state, auth, req.mnemonic.as_deref(), TRANSPORT_TRUST_TASK)
+        .await
     {
         Ok(body) => success_response(&doc, body),
         Err(e) => app_error_to_reject(&doc, e),
