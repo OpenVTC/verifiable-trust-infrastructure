@@ -137,8 +137,8 @@ use vta_sdk::protocols::device_management::{
     WakeHandle,
 };
 use vta_sdk::protocols::did_management::servers::{
-    AgentOnlyDid, HELD_HERE_EXT, HeldHereSlot, HostOnlyDid, ListWebvhServerDomainsBody,
-    ListWebvhServerDomainsResultBody, OTHER_OWNER_EXT, OtherOwnerSlot,
+    AFTER_BACKUP_EXT, AfterBackupSlot, AgentOnlyDid, HELD_HERE_EXT, HeldHereSlot, HostOnlyDid,
+    ListWebvhServerDomainsBody, ListWebvhServerDomainsResultBody, OTHER_OWNER_EXT, OtherOwnerSlot,
     ReconcileWebvhServerDidsBody, ReconcileWebvhServerDidsResultBody, RetireOrphanSlotBody,
     RetireOrphanSlotResultBody, WebvhServerDomainEntry,
 };
@@ -1558,6 +1558,11 @@ fn table() -> Vec<(&'static str, Conformance)> {
                             "did:webvh:QmZ4rT9xK2mN8vB5cD1sA7wE3fH6jL0pQ:did.example.com:attract-case",
                             "the VTA did:web:vta.example",
                             true,
+                        )],
+                        AFTER_BACKUP_EXT: [AfterBackupSlot::new(
+                            "quiet-harbour",
+                            "2026-01-02T00:00:00Z",
+                            Some("2026-01-01T00:00:00Z".into()),
                         )],
                         HELD_HERE_EXT: [HeldHereSlot::new(
                             "quiet-harbour",

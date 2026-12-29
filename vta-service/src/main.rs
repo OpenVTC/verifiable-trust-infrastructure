@@ -1018,6 +1018,19 @@ enum WebvhCommands {
         /// Server identifier to delete
         id: String,
     },
+    /// End the protection of slots created after the backup this VTA was
+    /// restored from.
+    ///
+    /// Until then `servers/retire-orphan` refuses them: the restored VTA has no
+    /// record of a DID created since, which may well be in use. First run
+    /// `pnm did-mgmt servers reconcile` and account for each slot it lists as
+    /// newer than the backup; for one another party uses, record that with
+    /// `vta holders set-owner`, which protects it for good. Audited.
+    EndRestoreProtection {
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
     /// Create a did:webvh DID and publish to a WebVH server
     CreateDid {
         /// Target context ID
@@ -1242,6 +1255,19 @@ enum DidMgmtServerCommands {
         /// Server identifier to delete.
         id: String,
     },
+    /// End the protection of slots created after the backup this VTA was
+    /// restored from.
+    ///
+    /// Until then `servers/retire-orphan` refuses them: the restored VTA has no
+    /// record of a DID created since, which may well be in use. First run
+    /// `pnm did-mgmt servers reconcile` and account for each slot it lists as
+    /// newer than the backup; for one another party uses, record that with
+    /// `vta holders set-owner`, which protects it for good. Audited.
+    EndRestoreProtection {
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 /// `vta did-mgmt dids {…}` — DID lifecycle (offline).
@@ -1419,6 +1445,9 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     WebvhCommands::UpdateServer { id, label }
                 }
                 DidMgmtServerCommands::Delete { id } => WebvhCommands::DeleteServer { id },
+                DidMgmtServerCommands::EndRestoreProtection { reason } => {
+                    WebvhCommands::EndRestoreProtection { reason }
+                }
             },
             DidMgmtCommands::Dids { command } => match command {
                 DidMgmtDidCommands::Create {
@@ -3205,6 +3234,9 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
             webvh_cli::run_update_server(config_path, id, label).await
         }
         WebvhCommands::DeleteServer { id } => webvh_cli::run_remove_server(config_path, id).await,
+        WebvhCommands::EndRestoreProtection { reason } => {
+            webvh_cli::run_end_restore_protection(config_path, reason).await
+        }
         WebvhCommands::CreateDid {
             context,
             server,

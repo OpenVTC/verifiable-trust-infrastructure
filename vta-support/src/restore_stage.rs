@@ -363,6 +363,7 @@ mod tests {
 
     fn payload(rows: usize) -> BackupPayload {
         BackupPayload {
+            created_at: None,
             active_seed_hex: hex::encode([7u8; 32]),
             active_seed_id: 0,
             seed_records: vec![],

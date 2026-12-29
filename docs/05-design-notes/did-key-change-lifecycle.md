@@ -443,6 +443,13 @@ restore of another identity's backup detaches every record from its server.
 `servers/reconcile` names such slots in `ext["org.openvtc.held-here"]`, and
 `servers/retire-orphan` refuses them (`notOrphaned`).
 
+Nor is a slot known to be one that was reserved after the backup this VTA was
+restored from: the restore forgot any DID created since, and a hand-over of it.
+A restore records when its backup was made (`webvh ▸ restored:gap`), the report
+names such slots in `ext["org.openvtc.after-backup"]`, and `retire-orphan`
+refuses them until an operator ends that. See
+[Backup and restore](../02-vta/backup-restore.md#dids-created-after-the-backup).
+
 ### Notices and answers
 
 What the VTA asked each holder, and what each answered, is kept in one row per

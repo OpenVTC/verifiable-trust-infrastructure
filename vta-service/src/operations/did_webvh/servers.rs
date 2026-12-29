@@ -15,10 +15,12 @@ use crate::operations::dids::holder_record::{self, Owner};
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 use vta_sdk::protocols::did_management::servers::{
-    HELD_HERE_EXT, HeldHereSlot, HostOnlyDid, ListWebvhServersResultBody, OTHER_OWNER_EXT,
-    OtherOwnerSlot, RegisterWebvhServerResultBody, RemoveWebvhServerResultBody,
+    AFTER_BACKUP_EXT, AfterBackupSlot, HELD_HERE_EXT, HeldHereSlot, HostOnlyDid,
+    ListWebvhServersResultBody, OTHER_OWNER_EXT, OtherOwnerSlot, RegisterWebvhServerResultBody,
+    RemoveWebvhServerResultBody,
 };
 use vta_sdk::webvh::{WebvhDidRecord, WebvhServerRecord};
+use vta_support::restore_gap::{self, RestoreGap};
 
 /// Register a webvh host, or update the label of one already
 /// registered — `spec/vta/webvh/servers/register/1.0`.
@@ -223,12 +225,27 @@ pub async fn reconcile_webvh_server_dids(
         .filter(|slot| !theirs.iter().any(|t| t.slot_id == slot.slot_id))
         .filter_map(|slot| held_here(slot, &all_local))
         .collect();
+    let newer: Vec<AfterBackupSlot> = match restore_gap::read(deps.webvh_ks).await? {
+        None => Vec::new(),
+        Some(gap) => report
+            .host_only
+            .iter()
+            .filter(|slot| {
+                !theirs.iter().any(|t| t.slot_id == slot.slot_id)
+                    && !ours.iter().any(|o| o.slot_id == slot.slot_id)
+            })
+            .filter_map(|slot| after_backup(&hosted, slot, &gap))
+            .collect(),
+    };
     let mut ext = serde_json::Map::new();
     if !theirs.is_empty() {
         ext.insert(OTHER_OWNER_EXT.into(), serde_json::json!(theirs));
     }
     if !ours.is_empty() {
         ext.insert(HELD_HERE_EXT.into(), serde_json::json!(ours));
+    }
+    if !newer.is_empty() {
+        ext.insert(AFTER_BACKUP_EXT.into(), serde_json::json!(newer));
     }
     if !ext.is_empty() {
         report.ext = Some(ext.into());
@@ -382,6 +399,66 @@ fn held_here(slot: &HostOnlyDid, all_local: &[WebvhDidRecord]) -> Option<HeldHer
     ))
 }
 
+/// `slot`, where it may be one this VTA created after the backup it was
+/// restored from, by when the host says it was reserved.
+fn after_backup(
+    hosted: &[crate::webvh_host::HostedDidEntry],
+    slot: &HostOnlyDid,
+    gap: &RestoreGap,
+) -> Option<AfterBackupSlot> {
+    // Every entry of that name, where several domains use it.
+    let created_at = hosted
+        .iter()
+        .filter(|e| e.mnemonic == slot.slot_id)
+        .map(|e| e.created_at)
+        .max()?;
+    gap.may_hide(created_at).then(|| {
+        AfterBackupSlot::new(
+            &slot.slot_id,
+            crate::clock::rfc3339(created_at),
+            gap.since.map(crate::clock::rfc3339),
+        )
+    })
+}
+
+/// End the protection of slots newer than the backup this VTA was restored
+/// from: each then counts as an orphan again, for an operator who has made sure
+/// that none is in use, or recorded who owns it
+/// (`holder_record::set_owner`). Offline only, audited before it is done.
+pub async fn end_restore_protection(
+    webvh_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    by: &holder_record::Correction<'_>,
+) -> Result<(), AppError> {
+    if !restore_gap::is_open(webvh_ks).await? {
+        return Err(AppError::NotFound(
+            "no protection is in force: this VTA was not restored from a backup, or it was \
+             ended already"
+                .into(),
+        ));
+    }
+    vta_audit::record_with_detail(
+        audit,
+        RESTORE_PROTECTION_ENDED_ACTION,
+        by.actor,
+        None,
+        "success",
+        Some(by.channel),
+        None,
+        Some(&format!("reason={}", by.reason)),
+    )
+    .await?;
+    tracing::warn!(
+        security_alert = true,
+        actor = by.actor,
+        "slots newer than the restored backup may be retired as orphans again"
+    );
+    restore_gap::end(webvh_ks).await
+}
+
+/// The audit action of [`end_restore_protection`].
+pub const RESTORE_PROTECTION_ENDED_ACTION: &str = "webvh.restore_protection.ended";
+
 /// Whether `did` can be hosted on `domain`: not where both name a host and the
 /// hosts differ, ports aside.
 fn on_domain(did: &str, domain: Option<&str>) -> bool {
@@ -454,6 +531,7 @@ mod reconcile_tests {
             did_id: did.map(str::to_string),
             domain: Some("webvh.example".into()),
             disabled: false,
+            created_at: crate::clock::now(),
         }
     }
 
@@ -648,6 +726,9 @@ pub enum RetireOrphanRefusal {
     /// The slot serves a DID this VTA holds, though not as one of this
     /// server's.
     HeldHere(HeldHereSlot),
+    /// The slot may be of a DID this VTA created after the backup it was
+    /// restored from, so having no record of it says nothing.
+    AfterBackup(AfterBackupSlot),
     /// Orphanhood could not be confirmed, so the VTA will not act on the
     /// caller's word for it.
     ListingUnavailable { server_id: String, detail: String },
@@ -657,9 +738,10 @@ impl RetireOrphanRefusal {
     /// The specification's extended code, for `details.reason`.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::NotOrphaned { .. } | Self::OtherOwner(_) | Self::HeldHere(_) => {
-                "vta/webvh/servers/retire-orphan:notOrphaned"
-            }
+            Self::NotOrphaned { .. }
+            | Self::OtherOwner(_)
+            | Self::HeldHere(_)
+            | Self::AfterBackup(_) => "vta/webvh/servers/retire-orphan:notOrphaned",
             Self::DidMismatch { .. } => "vta/webvh/servers/retire-orphan:didMismatch",
             Self::ListingUnavailable { .. } => "vta/webvh/servers/retire-orphan:listingUnavailable",
         }
@@ -701,6 +783,17 @@ impl RetireOrphanRefusal {
                  belong to {} (VTI-KEY-226): the slot may be its. Check at the server, and \
                  remove the slot there if it is empty.",
                 s.slot_id, s.did, s.owner
+            ),
+            Self::AfterBackup(s) => format!(
+                "slot `{}` was reserved at {}, and this VTA was restored from a backup made at \
+                 {}: it would have no record of a DID created since, so the slot is not known \
+                 to be an orphan. Find out who uses it. If another party does, record that \
+                 offline with `vta holders set-owner`; when every such slot is accounted for, \
+                 end this protection with `vta did-mgmt servers end-restore-protection`. In an \
+                 enclave neither command runs: remove a slot nobody uses at the server.",
+                s.slot_id,
+                s.created_at,
+                s.backup_at.as_deref().unwrap_or("a time it does not say")
             ),
             Self::HeldHere(s) => match &s.server_id {
                 Some(server) => format!(
@@ -859,6 +952,11 @@ pub async fn retire_orphan_slot(
         if let Some(ours) = held_here(slot, &all_local) {
             return Ok(Err(RetireOrphanRefusal::HeldHere(ours)));
         }
+        if let Some(gap) = restore_gap::read(deps.webvh_ks).await?
+            && let Some(newer) = after_backup(&hosted, slot, &gap)
+        {
+            return Ok(Err(RetireOrphanRefusal::AfterBackup(newer)));
+        }
     }
     client
         .delete_did(&body.slot_id, domain.as_deref())
@@ -919,6 +1017,7 @@ mod retire_orphan_tests {
             did_id: did.map(str::to_string),
             domain: Some("webvh.example".into()),
             disabled: false,
+            created_at: crate::clock::now(),
         }
     }
 
@@ -1100,6 +1199,10 @@ mod retire_orphan_tests {
             ),
             (
                 RetireOrphanRefusal::HeldHere(HeldHereSlot::new("s", "did:webvh:a", None)),
+                "vta/webvh/servers/retire-orphan:notOrphaned",
+            ),
+            (
+                RetireOrphanRefusal::AfterBackup(AfterBackupSlot::new("s", "a time", None)),
                 "vta/webvh/servers/retire-orphan:notOrphaned",
             ),
             (

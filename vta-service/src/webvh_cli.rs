@@ -98,6 +98,32 @@ pub async fn run_add_server(
     Ok(())
 }
 
+/// `vta did-mgmt servers end-restore-protection --reason <text>`.
+pub async fn run_end_restore_protection(
+    config_path: Option<PathBuf>,
+    reason: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let result = operations::did_webvh::end_restore_protection(
+        &cs.keyspace(crate::keyspaces::WEBVH)?,
+        &cs.audit_sink()?,
+        &operations::dids::holder_record::Correction {
+            actor: crate::cli_store::BREAK_GLASS_ACTOR,
+            channel: crate::cli_store::BREAK_GLASS_CHANNEL,
+            reason: &reason,
+        },
+    )
+    .await;
+    cs.persist().await?;
+    result?;
+    println!(
+        "Ended. A slot this VTA has no record of now counts as an orphan again, whenever it was \
+         created, and can be removed for good. DIDs with another owner on record stay protected."
+    );
+    Ok(())
+}
+
 pub async fn run_list_servers(
     config_path: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
