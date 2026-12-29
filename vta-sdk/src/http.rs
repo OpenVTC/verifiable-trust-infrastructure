@@ -121,8 +121,9 @@ pub enum IpClass {
     /// `169.254.0.0/16` and `fe80::/10`. Includes the cloud instance-metadata
     /// address `169.254.169.254`.
     LinkLocal,
-    /// A cloud instance-metadata address outside link-local: AWS IMDSv6
-    /// `fd00:ec2::254` and Alibaba Cloud `100.100.100.200`.
+    /// A cloud instance-metadata address outside link-local: Alibaba Cloud
+    /// `100.100.100.200` and the unique-local ones AWS, Google Cloud, Oracle
+    /// Cloud, Akamai and Scaleway use. Never admitted, whatever the policy.
     Metadata,
     /// `0.0.0.0/8` ("this network") and `::`.
     Unspecified,
@@ -137,7 +138,8 @@ pub enum IpClass {
     /// Other special-purpose space that is not globally routable:
     /// `192.0.0.0/24`, `240.0.0.0/4`, deprecated site-local `fec0::/10`,
     /// discard-only `100::/64`, Teredo `2001::/32`, local-use NAT64
-    /// `64:ff9b:1::/48`.
+    /// `64:ff9b:1::/48`, and all other IPv6 space outside global unicast
+    /// `2000::/3`, IPv4-translated `::ffff:0:0:0/96` included.
     Reserved,
 }
 
@@ -208,6 +210,21 @@ fn classify_ipv4(a: Ipv4Addr) -> IpClass {
     }
 }
 
+/// Cloud instance-metadata addresses in unique-local space.
+const METADATA_IPV6: [Ipv6Addr; 6] = [
+    // AWS: instance metadata, EKS Pod Identity.
+    Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
+    Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023),
+    // Google Cloud.
+    Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254),
+    // Oracle Cloud.
+    Ipv6Addr::new(0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe),
+    // Akamai (Linode).
+    Ipv6Addr::new(0xfd00, 0xa9fe, 0xa9fe, 0, 0, 0, 0, 0x0001),
+    // Scaleway.
+    Ipv6Addr::new(0xfd00, 0x0042, 0, 0, 0, 0, 0, 0x0042),
+];
+
 fn classify_ipv6(a: Ipv6Addr) -> IpClass {
     if a.is_unspecified() {
         return IpClass::Unspecified;
@@ -219,7 +236,7 @@ fn classify_ipv6(a: Ipv6Addr) -> IpClass {
         return classify_ipv4(v4);
     }
     let s = a.segments();
-    if a == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+    if METADATA_IPV6.contains(&a) {
         IpClass::Metadata
     } else if a.is_multicast() {
         IpClass::Multicast
@@ -231,11 +248,7 @@ fn classify_ipv6(a: Ipv6Addr) -> IpClass {
         IpClass::Documentation
     } else if s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0 {
         IpClass::Benchmarking
-    } else if (s[0] & 0xffc0) == 0xfec0
-        || (s[0] == 0x2001 && s[1] == 0)
-        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
-        || (s[0] == 0x0100 && s[1..4] == [0, 0, 0])
-    {
+    } else if (s[0] & 0xe000) != 0x2000 || (s[0] == 0x2001 && s[1] == 0) {
         IpClass::Reserved
     } else {
         IpClass::Public
@@ -1086,6 +1099,57 @@ mod tests {
         assert_eq!(c("100.64.0.1"), IpClass::SharedAddressSpace);
         assert_eq!(c("fd00::1"), IpClass::Private);
         assert_eq!(c("198.18.0.1"), IpClass::Benchmarking);
+    }
+
+    /// Metadata addresses that sit in private space, where the opt-in for
+    /// private endpoints would otherwise reach them.
+    const PRIVATE_SPACE_METADATA: &[&str] = &[
+        "100.100.100.200",
+        "fd00:ec2::254",
+        "fd00:ec2::23",
+        "fd20:ce::254",
+        "fd00:c1::a9fe:a9fe",
+        "fd00:a9fe:a9fe::1",
+        "fd00:42::42",
+    ];
+
+    /// No opt-in reaches a metadata address: not as a literal in either URL
+    /// guard, and not as an answer to a name lookup.
+    #[test]
+    fn no_policy_admits_a_metadata_address() {
+        for v in PRIVATE_SPACE_METADATA {
+            let ip: IpAddr = v.parse().unwrap();
+            assert_eq!(classify_ip(ip), IpClass::Metadata, "{v}");
+            let url = match ip {
+                IpAddr::V4(a) => format!("https://{a}/"),
+                IpAddr::V6(a) => format!("https://[{a}]/"),
+            };
+            for policy in [PUBLIC, PRIVATE] {
+                assert!(guard_vta_endpoint(&url, policy).is_err(), "{url}");
+                assert!(guard_foreign_url(&url, policy).is_err(), "{url}");
+                assert!(guard_peer_endpoint(&url, policy).is_err(), "{url}");
+                let answer = vec![SocketAddr::new(ip, 443)];
+                assert!(vet_resolved("a.example", answer, policy).is_err(), "{v}");
+            }
+        }
+        // Their neighbours are ordinary private addresses.
+        for v in ["fd00:ec2::253", "fd20:ce::1", "fd00:42::43"] {
+            assert_eq!(classify_ip(v.parse().unwrap()), IpClass::Private, "{v}");
+        }
+    }
+
+    /// IPv6 outside global unicast (`2000::/3`) is not public. That includes
+    /// the IPv4-translated form, which carries an IPv4 destination.
+    #[test]
+    fn ipv6_outside_global_unicast_is_not_public() {
+        for v in [
+            "::ffff:0:a9fe:a9fe",
+            "::ffff:0:7f00:1",
+            "5f00::1",
+            "4000::1",
+        ] {
+            assert_eq!(classify_ip(v.parse().unwrap()), IpClass::Reserved, "{v}");
+        }
     }
 
     /// Alternative IPv4 spellings, IPv6-embedded loopback, and userinfo tricks.
