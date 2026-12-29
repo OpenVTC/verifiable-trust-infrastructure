@@ -1451,7 +1451,7 @@ pub async fn run(
         #[cfg(feature = "webs")]
         publish_own_webs_identity(&app_state).await;
 
-        // Sessions opened by a passkey sign-in of an earlier version end here,
+        // Sessions a passkey raised under an earlier version end here,
         // once, before anything is served: that version took any P-256 key for a
         // passkey. A start that cannot end them does not go on to serve them.
         match crate::operations::passkey_login::end_earlier_passkey_sessions(&app_state.sessions_ks)
@@ -1460,7 +1460,7 @@ pub async fn run(
             0 => {}
             ended => info!(
                 ended,
-                "ended the sessions passkey sign-ins opened before this version; \
+                "ended the sessions raised by a passkey before this version; \
                  their holders sign in again"
             ),
         }
