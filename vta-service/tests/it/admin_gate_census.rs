@@ -69,8 +69,8 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
     (
         "operations/did_webvh/mod.rs",
         1,
-        1,
-        "a creation or an import of a log asks for `key-mint` in its own way; the deletion here",
+        2,
+        "a creation asks for `key-mint` in its own way, and for `key-export` with a key of the caller's; the deletion",
     ),
     (
         "operations/did_webvh/realign.rs",

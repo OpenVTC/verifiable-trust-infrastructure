@@ -418,6 +418,18 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
             ))
         })?;
     let set_primary = ctx_before_mint.did.is_none();
+    if set_primary {
+        // The integration's keys go to its holder, so the context acts under
+        // keys used outside this VTA (`operations::key_authority`).
+        super::key_authority::require_context_did(
+            auth,
+            &ctx_before_mint,
+            None,
+            super::key_authority::Change::TakesIn,
+            "an integration's DID as a context's",
+        )
+        .await?;
+    }
 
     // Peek at the template's `methods` field. Templates declaring only
     // `["key"]` want a did:key integration (ephemeral / headless /

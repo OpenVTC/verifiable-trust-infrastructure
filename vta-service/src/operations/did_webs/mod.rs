@@ -513,6 +513,16 @@ async fn mint<H: WebsHost>(
             None => refuse_service_context(deps.config, &ctx)?,
             Some(class) => check_primary_class(deps, &ctx, class).await?,
         }
+        if let Minter::Caller(auth) = &minter {
+            crate::operations::key_authority::require_context_did(
+                auth,
+                &ctx,
+                None,
+                crate::operations::key_authority::Change::Other,
+                "a new DID for a context",
+            )
+            .await?;
+        }
     }
 
     // ── The template, checked before anything is derived (§9.1, §9.2) ──

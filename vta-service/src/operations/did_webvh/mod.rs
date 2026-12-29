@@ -76,6 +76,7 @@ use crate::error::AppError;
 use crate::keys::seed_store::SeedStore;
 use crate::keys::seeds::{get_active_seed_id, load_seed_bytes};
 use crate::keys::{self, KeyType as SdkKeyType, encode_private_multibase};
+use crate::operations::key_authority::Change;
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
@@ -1053,6 +1054,29 @@ async fn require_importable(
     )))
 }
 
+/// Whether a DID made with `params` takes in a key the caller chose: a document
+/// or a log of the caller's lists what it likes, and whoever imported a key has
+/// it outside this VTA. Keys derived by the caller of this function are this
+/// VTA's own.
+async fn change_of_create(
+    keys_ks: &KeyspaceHandle,
+    params: &CreateDidWebvhParams,
+) -> Result<Change, AppError> {
+    if params.did_document.is_some() || params.did_log.is_some() {
+        return Ok(Change::TakesIn);
+    }
+    for id in [&params.signing_key_id, &params.ka_key_id]
+        .into_iter()
+        .flatten()
+    {
+        let record: Option<KeyRecord> = keys_ks.get(crate::keys::store_key(id)).await?;
+        if record.is_some_and(|k| k.origin == KeyOrigin::Imported) {
+            return Ok(Change::TakesIn);
+        }
+    }
+    Ok(Change::Other)
+}
+
 pub async fn create_did_webvh(
     deps: &CreateDidWebvhDeps<'_>,
     auth: &AuthClaims,
@@ -1110,6 +1134,32 @@ pub async fn create_did_webvh(
              (`vta setup`)",
             params.context_id
         )));
+    }
+
+    // A key the caller chose stands for the new DID outside this VTA, as one put
+    // into a document later does (`operations::key_authority`).
+    let change = change_of_create(keys_ks, &params).await?;
+    if change == Change::TakesIn {
+        crate::operations::key_authority::require(
+            auth,
+            Some(&params.context_id),
+            None,
+            change,
+            "a DID made with a key of the caller's",
+        )
+        .await?;
+    }
+    if params.set_primary
+        && let Some(ctx) = crate::contexts::get_context(contexts_ks, &params.context_id).await?
+    {
+        crate::operations::key_authority::require_context_did(
+            auth,
+            &ctx,
+            None,
+            change,
+            "a new DID for a context",
+        )
+        .await?;
     }
 
     // Template is mutually exclusive with raw did_document / did_log — it
