@@ -476,6 +476,8 @@ async fn rotate_to<H: WebsHost>(
     channel: &str,
     deactivate: bool,
 ) -> Result<(WebsDidRecord, Option<String>), WebsError> {
+    // The host was looked up, and may have been sent an earlier entry.
+    crate::auth::standing::recheck(auth).await?;
     let ctx = crate::contexts::get_context(deps.contexts_ks, &record.context_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("context not found: {}", record.context_id)))?;
@@ -1605,11 +1607,15 @@ pub async fn delete_did_webs<H: WebsHost>(
     .await?;
     let newly_deactivated = !record.deactivated;
     let mut record = if record.deactivated {
+        // What is left is its slot, on the host that was looked up.
+        crate::auth::standing::recheck(auth).await?;
         record
     } else {
         let (record, _) = complete_staged(deps, host, record).await?;
         if record.deactivated {
-            // The staged rotation completed was itself the deactivation.
+            // The staged rotation completed was itself the deactivation. The host
+            // was sent it; its slot is left.
+            crate::auth::standing::recheck(auth).await?;
             record
         } else {
             check_expected(&record, expected_version_id)?;
