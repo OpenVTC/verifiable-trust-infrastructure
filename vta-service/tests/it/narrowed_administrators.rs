@@ -919,39 +919,67 @@ fn unrecorded(entry: &mut AclEntry) {
     entry.writer_subject = None;
 }
 
-/// The administrator that adopts what a removed one made counts as its
-/// maker: the agent asks, its maker is removed, and the phone approves.
+/// The administrator named as the adopter of what a removed one made stands for
+/// no maker: whoever removes that one names it.
 #[tokio::test]
-async fn an_approval_after_another_administrator_took_the_entries_over() {
-    // One that holds the rights, and one that does not: it is then the maker of
-    // both without them.
-    for (rights, counts) in [(None, true), (Some(MINT), false)] {
-        let (w, y, doc) = two_administrators().await;
-        agent_and_phone(&w, THIRD).await;
-        let ask = async || update_as(&w, SECOND, false, &y, &doc).await;
-        let first = held("before", ask().await);
-        let removal = json!({ "subject": did_of(THIRD), "revocation": {
-            "kind": "entry", "disposition": { "kind": "adopt", "adopter": did_of(ROOT) } } });
-        done(
-            "removal",
-            task_as(&w, ROOT, t::TASK_ACL_REVOKE_0_4, removal).await,
-        );
-        if let Some(rights) = rights {
-            let mut root = get_acl_entry(&w.ctx.acl_ks, &did_of(ROOT))
-                .await
-                .unwrap()
-                .unwrap();
-            root.capabilities = rights.to_vec();
-            name(&w, &root).await;
-        }
-        let answer = approve(&w, APPROVER, &first).await;
-        let change = ask().await;
-        if counts {
-            done("approval", answer);
-            done("the change", change);
+async fn an_adopter_stands_for_no_maker() {
+    let adopt = |seed: u8| {
+        json!({ "subject": did_of(seed), "revocation": {
+            "kind": "entry", "disposition": { "kind": "adopt", "adopter": did_of(ROOT) } } })
+    };
+    let (w, y, doc) = two_administrators().await;
+    agent_and_phone(&w, THIRD).await;
+    let ask = async || update_as(&w, SECOND, false, &y, &doc).await;
+    let first = held("before", ask().await);
+    let removal = task_as(&w, ROOT, t::TASK_ACL_REVOKE_0_4, adopt(THIRD)).await;
+    done("removal", removal);
+    approve(&w, APPROVER, &first).await;
+    let (status, body) = ask().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the one approved: {body}");
+    let (status, body) = ask().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("grants them again"), "{body}");
+
+    // The caller may approve and has no right to a change, and neither has the
+    // one it makes, which makes the requester and goes.
+    let mut me = with_rights(&[]);
+    me.approve_scope = ApproveScope::Contexts(vec![CTX.into()]);
+    let w = world(AdminScope::Context, me).await;
+    let y = did_of_context(&w, "https://second.example/").await;
+    name(&w, &AclEntry::new(did_of(ROOT), Role::Admin, "test")).await;
+    approvals(&w, vec![caller()]).await;
+    let (doc, _) = with_callers_key(&w, &y).await;
+    let there = json!({ "scope": "contexts", "contexts": [CTX] });
+    let grant = async |by: u8, seed: u8, approve: Value| {
+        let ceiling = if approve["scope"] == "none" {
+            "none"
         } else {
-            assert_eq!(change.0, StatusCode::FORBIDDEN, "{}", change.1);
+            "ceiling"
+        };
+        let entry = json!({ "entry": {
+            "subject": did_of(seed), "role": "admin",
+            "act": { "scope": "contexts", "contexts": [CTX] }, "keys": { "scope": "all" },
+            "purposes": { "scope": "any" },
+            "capabilities": { "scope": "listed", "grants": [{ "capability": "room-present" }] },
+            "approve": approve, "approveCapabilities": { "scope": ceiling },
+        } });
+        done("grant", task_as(&w, by, t::TASK_ACL_GRANT_0_3, entry).await);
+    };
+    let me = super::signing_as_another_subject::CALLER;
+    grant(me, THIRD, there.clone()).await;
+    // The caller can then not write the requester's entry.
+    let role = json!({ "subject": caller(), "fromRole": "admin", "toRole": "application" });
+    let changed = task_as(&w, THIRD, t::TASK_ACL_CHANGE_ROLE_0_3, role).await;
+    done("role", changed);
+    grant(THIRD, SECOND, json!({ "scope": "none" })).await;
+    grant(THIRD, APPROVER, there).await;
+    for gone in [false, true] {
+        if gone {
+            let removal = task_as(&w, APPROVER, t::TASK_ACL_REVOKE_0_4, adopt(THIRD)).await;
+            done("removal", removal);
         }
+        let (status, body) = update_as(&w, SECOND, false, &y, &doc).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "gone: {gone}: {body}");
     }
 }
 

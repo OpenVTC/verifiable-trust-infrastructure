@@ -14,8 +14,9 @@
 //! holds the rights itself: it could make the change, so who made it decides
 //! nothing more. A maker whose entry has moved to another DID is followed there.
 //!
-//! Where the maker was removed, the administrator recorded as the entry's writer
-//! since, who took it over (VTI-ACL-075) or wrote it again, counts as its maker.
+//! The administrator recorded as an entry's writer since is one more maker, and
+//! stands for none: whoever removes a maker names the adopter of its entries
+//! (VTI-ACL-076), and the adopter need not have agreed.
 
 use vti_common::acl::{AclEntry, get_acl_entry};
 use vti_common::auth::session::now_epoch;
@@ -56,13 +57,11 @@ impl Origin {
             }
             // By the id recorded, which goes with an entry to another DID.
             let recorded = entry.writer_entry.as_deref();
-            let mut writer = None;
             if let Some(id) = recorded {
                 let mut writers = all.iter().filter(|e| e.entry_id.as_deref() == Some(id));
-                writer = writers.next().filter(|_| writers.next().is_none());
-                match writer {
-                    Some(writer) => next.push(writer.clone()),
-                    None => origin.known = false,
+                match (writers.next(), writers.next()) {
+                    (Some(writer), None) => next.push(writer.clone()),
+                    _ => origin.known = false,
                 }
             }
             let by = entry.created_by.as_str();
@@ -74,8 +73,6 @@ impl Origin {
                 match maker(acl_ks, by).await? {
                     // One made later is another entry than the one meant.
                     Some(maker) if maker.created_at <= entry.created_at => next.push(maker),
-                    // Removed, and its writer since is known.
-                    None if writer.is_some() => {}
                     _ => origin.known = false,
                 }
             }

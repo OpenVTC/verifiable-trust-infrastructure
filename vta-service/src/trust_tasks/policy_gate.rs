@@ -968,9 +968,8 @@ async fn consent_gate(
                          requester made or could write. A member with approve authority alone \
                          also does not count where it made the requester's entry or could write \
                          it, where one entry without those rights made both, or where the \
-                         administrator that made either entry was removed. After a removal, \
-                         an entry another administrator has adopted (`pnm acl delete <did> --adopt \
-                         <administrator>`) counts as that one's; for any other, an administrator who holds the rights \
+                         administrator that made either entry was removed, also if another one \
+                         adopted them. After a removal, an administrator who holds the rights \
                          removes both entries and grants them again (`pnm acl delete <did>`, then \
                          `pnm acl create`), or gives the approver the rights. Grant an approver approve-scope (or admin) over `{ctx}`, \
                          or run this as a principal that already holds the context — otherwise \

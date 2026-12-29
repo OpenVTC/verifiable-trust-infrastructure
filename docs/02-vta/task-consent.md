@@ -225,8 +225,8 @@ and the requester's must be independent. It does not count where it made the
 requester's entry, directly or through others, where it could write that entry,
 or where one entry without those rights made both. Nor does it where the
 administrator that made either entry was removed: who made it is then not
-known. Where another administrator took the entry over (`pnm acl delete <did>
---adopt <administrator>`), that one counts as its maker. Otherwise, an
+known. An adoption (`pnm acl delete <did> --adopt <administrator>`) does not
+change this, since the adopter need not have agreed to it. To repair it, an
 administrator who holds both rights removes the two entries and grants them
 again, or gives the approver the rights.
 
