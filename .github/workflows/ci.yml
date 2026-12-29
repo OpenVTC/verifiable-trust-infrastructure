@@ -1494,7 +1494,7 @@ jobs:
   # `cancelled`, which reads as though a human cancelled the run. #1575 spent
   # three attempts getting one verdict out of it. Budget the tail, not the mean.
   #
-  # It is now six parallel `Feature combos (<group>)` jobs of ~6-16 minutes
+  # It is now seven parallel `Feature combos (<group>)` jobs of ~6-16 minutes
   # each, grouped so the steps of a group share their dependency builds. Every
   # step, command and comment is the same as in the single job; only which job
   # it runs in changed. (One exception: the VTA's four mediator-backed test
@@ -1522,7 +1522,8 @@ jobs:
   # at 40 from the same rule on its own estimate. `Feature combos
   # (mediator-backed)` was at 60 from 2026-12-02 after a cold build plus the
   # HCP harness was cancelled at 45, and still overran it once; it is now
-  # `features-mediator-vta` and `features-mediator-vtc`.)
+  # `features-mediator-vta`, `features-mediator-room-host` at 35 and
+  # `features-mediator-vtc` at 50.)
 
   features-vta-service-builds:
     # The narrowed vta-service builds: one `cargo check` or `clippy` per feature
@@ -1775,10 +1776,11 @@ jobs:
     # `vta-service`, `vta-mcp` and `vta-test-support`, all of which build
     # `vta-service` with its mediator-backed transports.
     #
-    # Half of what was `Feature combos (mediator-backed)` until 2026-12-13
-    # (the other half is `features-mediator-vtc`). That job ran these as four
-    # `cargo test` steps, each with its own feature set, so the VTA stack was
-    # compiled four times over, one after another: transport harness 10-13.6
+    # Part of what was `Feature combos (mediator-backed)` until 2026-12-13
+    # (the rest is `features-mediator-room-host` and `features-mediator-vtc`).
+    # That job ran these as four `cargo test` steps, each with its own feature
+    # set, so the VTA stack was compiled four times over, one after another:
+    # transport harness 10-13.6
     # min, hcp 6.2-6.5, vta-mcp HCP client 3.4-10.6, vta-test-support 3.3-6,
     # on three runs where the whole job took ~44 minutes and one was cancelled
     # at its 60. The time was compiles, not tests. Here they are ONE nextest
@@ -1877,34 +1879,74 @@ jobs:
             --features vta-service/transport-harness,vta-service/hcp,vta-test-support/transport-harness,vta-mcp/hcp-e2e \
             -E "$FEATURE_TESTS"
 
-  features-mediator-vtc:
-    # room-host's and the VTC's behaviour tests that stand up a real embedded
-    # mediator. The other half of what was `Feature combos (mediator-backed)`
-    # until 2026-12-13 (see `features-mediator-vta`). ~16-21 min of steps on
-    # the pre-split timings (room-host 6.6-8.3, VTC TSP receive 9.5-12.9; the
-    # registry round trip and the soak-target check ~0, reusing the TSP
-    # receive step's build).
+  features-mediator-room-host:
+    # room-host's behaviour tests that stand up a real embedded mediator. One
+    # job with the VTC's (`features-mediator-vtc`) until 2026-12-29.
     #
-    # Two builds, not one invocation as in the VTA half: one cargo command over
-    # both packages would also build vtc-service's lib and bin unit-test
-    # binaries, which `--test it` skips (cargo's target flags apply to every
-    # `-p`), and would move the shared crates' features away from the soak
-    # workflow's exact command, which the last step must reproduce. Each
-    # package's own steps already share one build.
+    # That job was two builds, one after the other, and by the end of December
+    # they took 27-45 minutes of its 45: room-host 11-23, the VTC 15-25, every
+    # other step under half a minute. Two runs on main were cancelled at the
+    # limit with every test that had run passed. The two builds share little:
+    # the unit graphs of the two commands have 446 units in common (of 723 and
+    # 972), nearly all small, while trust-tasks-rs, the messaging stack and
+    # every workspace library differ in features and are built in both. So the
+    # halves run side by side and each still runs its own exact command.
     #
-    # 45 minutes, ~1.5x a ~30-minute cold run.
-    name: Feature combos (mediator-backed room-host, VTC)
+    # 35 minutes, ~1.5x the longest cold run (the rule in the Feature combos
+    # header).
+    name: Feature combos (mediator-backed room-host)
     needs: [clippy, affects]
-    if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_mediator_vtc != 'false' }}
+    if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_mediator_room_host != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # ONE build cache for both mediator-backed groups, saved from here and
-      # only restored by `features-mediator-vta`. The repository's caches sat
+      # Restores the cache `features-mediator-vtc` keeps, and saves none of its
+      # own; see that job for the sizing.
+      - uses: ./.github/actions/feature-combos-setup
+        with:
+          cache-shared-key: features-mediator
+          cache-save: "false"
+
+      # `room-host`'s mediator listener is behind a non-default feature, so
+      # `cargo test --workspace` never compiles it — the same hole the transport
+      # harness sat in (CHANGELOG, "CI now runs the harness"). Tested rather than
+      # only checked: the bug it has already had was a reply threaded on the
+      # wrong id, which compiles perfectly.
+      - name: room-host didcomm + tsp
+        run: cargo test -p room-host --features didcomm --no-fail-fast
+
+  features-mediator-vtc:
+    # The VTC's behaviour tests that stand up a real embedded mediator. The
+    # other parts of what was `Feature combos (mediator-backed)` until
+    # 2026-12-13 are `features-mediator-vta` and `features-mediator-room-host`.
+    #
+    # One build: the registry round trip and the soak-target check reuse the
+    # TSP receive step's. Not one invocation with room-host: one cargo command
+    # over both packages would also build vtc-service's lib and bin unit-test
+    # binaries, which `--test it` skips (cargo's target flags apply to every
+    # `-p`), and would move the shared crates' features away from the soak
+    # workflow's exact command, which the last step must reproduce.
+    #
+    # 15-25 minutes as the second half of the joint job, and a few more here
+    # for the small crates room-host's build used to leave behind. 50 minutes
+    # is ~1.5x that.
+    name: Feature combos (mediator-backed VTC)
+    needs: [clippy, affects]
+    if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_mediator_vtc != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # ONE build cache for the mediator-backed groups, saved from here and
+      # only restored by `features-mediator-vta` and
+      # `features-mediator-room-host`. The repository's caches sat
       # at ~23.8 of the 25 GB allowance when this was split, with evictions
       # already sending jobs cold, and the single job's cache was 6.45 GB.
       # Measured on the third-party artifacts each half builds (2026-12-13):
@@ -1916,19 +1958,14 @@ jobs:
       # (~0.9 GB, mostly the mediator stack under a different `tokio`
       # feature set) and still finishes first. The key, `features-mediator`,
       # is the one the single job's cache had, so it carries on from it.
+      # (Those sizes are of room-host and the VTC together. As of 2026-12-29
+      # there is no entry under this key and the groups build cold, which is
+      # what the time limits here allow for.)
       # rust-cache strips workspace members before saving, and the workflow's
       # `CARGO_PROFILE_*_DEBUG=line-tables-only` applies here as everywhere.
       - uses: ./.github/actions/feature-combos-setup
         with:
           cache-shared-key: features-mediator
-
-      # `room-host`'s mediator listener is behind a non-default feature, so
-      # `cargo test --workspace` never compiles it — the same hole the transport
-      # harness sat in (CHANGELOG, "CI now runs the harness"). Tested rather than
-      # only checked: the bug it has already had was a reply threaded on the
-      # wrong id, which compiles perfectly.
-      - name: room-host didcomm + tsp
-        run: cargo test -p room-host --features didcomm --no-fail-fast
 
       # The VTC's TSP **receive** path. `transport-harness` is not a default
       # feature, so `cargo test --workspace` never builds this; and compiling
@@ -2092,6 +2129,7 @@ jobs:
       features_sdk_tee: ${{ steps.features_sdk_tee.outputs.run }}
       features_rooms: ${{ steps.features_rooms.outputs.run }}
       features_mediator_vta: ${{ steps.features_mediator_vta.outputs.run }}
+      features_mediator_room_host: ${{ steps.features_mediator_room_host.outputs.run }}
       features_mediator_vtc: ${{ steps.features_mediator_vtc.outputs.run }}
       msrv: ${{ steps.msrv.outputs.run }}
       rust: ${{ steps.rust.outputs.run }}
@@ -2138,8 +2176,8 @@ jobs:
       # if a `--workspace` step ever makes those flags an incomplete account of
       # what the job builds.
       #
-      # Now that it is six `Feature combos (<group>)` jobs, each group gets its
-      # own answer from its own `-p` flags, so a group runs only when its own
+      # Now that it is seven `Feature combos (<group>)` jobs, each group gets
+      # its own answer from its own `-p` flags, so a group runs only when its own
       # packages' closure is touched. The argument is the group's JOB KEY. The
       # list is captured in an assignment first so a refusal from the pkgs
       # script fails this step, instead of being swallowed by `$(...)` inside
@@ -2170,6 +2208,10 @@ jobs:
       - id: features_mediator_vta
         run: |
           pkgs=$(bash scripts/ci-feature-combo-pkgs.sh features-mediator-vta)
+          bash scripts/ci-affects.sh "$pkgs"
+      - id: features_mediator_room_host
+        run: |
+          pkgs=$(bash scripts/ci-feature-combo-pkgs.sh features-mediator-room-host)
           bash scripts/ci-affects.sh "$pkgs"
       - id: features_mediator_vtc
         run: |
