@@ -2,6 +2,165 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.87.6](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.87.5...vta-service-v0.87.6) — 2026-12-29
+
+
+### Fixed
+
+- **vta-service**: A passkey sign-in takes only a current authentication key
+
+The key that answers `/auth/passkey-login/finish` has to be listed under
+  `authentication` in the subject's DID document, and not be marked as revoked or
+  expired. The same holds where a passkey answers a step-up. An enrolled passkey
+  is always listed there, so signing in with one is unchanged.
+
+- **vta**: An access entry moves to a new key at most twice in ten minutes
+
+- `acl/swap-key`, a hand-off and an administrator that provisioning mints in
+    place of another count as moves. A further one is refused until the older of
+    the last two is ten minutes old, and the refusal says when that is.
+  - A request that names a DID whose entry has moved is refused. A caller who may
+    read the entry is told the DID it has now, also by `vta acl` on the host.
+  - A DID that an entry left holds no other entry while that entry exists. The
+    entry itself may move back.
+  - An administrator that provisioning mints in place of another carries over the
+    capabilities of the one it replaces only when it is the first to replace it.
+  - A key swap, an update, a role change, a removal and the writes of a device's
+    binding land only on the entry as it was read. Disabling or wiping a device
+    finds its entry again when it moved meanwhile.
+
+  The moves are stored in rows of their own beside the entries, `moved-at:` and
+  `moved-to:`. An entry without them has never moved.
+
+- **vta**: Decide a request by what its caller holds when it is carried out
+
+- The caller's access-control entry and session are read again right before a
+    task runs, over REST, DIDComm and TSP, and by the passkey routes. What was
+    reduced meanwhile counts for that request. Where the entry or the session is
+    gone, a REST client gets 401 and signs in again.
+  - An access-control entry is written only by a caller whose own entry still says
+    what it did when the task began.
+  - Releasing a vault secret, a proxy login, a credential of another service and
+    provisioning ask once more before they hand anything out.
+
+  A request that is refused because its caller's access changed can be sent again.
+
+- **vta**: Decide each request from the stored access entry (#2950)
+
+Backport. A request with an access token is decided by its subject's
+  access-control entry as it stands now, not by what the token says. A changed
+  entry counts from the next request. Where the entry is gone or expired, or its
+  device is disabled or wiped, the answer is 401 and the client signs in again.
+
+- **vta**: Refuse a disabled or wiped device over DIDComm and TSP (#2989)
+
+Backport. A disabled or wiped device is refused on its next message, as it is at
+  sign-in. Other devices see no change.
+
+- **rooms**: Decide who is a delegate by the granted role (#2947, #2948, #3112)
+
+Backport. Only an entry with the role `admin` acts in a room as the person it
+  works for. An entry with a narrower role acts under its own DID, and may write a
+  room's profile as its own member identity. A room's key schedule follows its host
+  only as far as the member's own group does.
+
+- **vta-service**: A deferred presentation presents what its approval listed
+
+- An approval presents the credentials and claims the operator's list named, or
+    nothing. It counts once, and runs to its end whatever happens to the caller's
+    connection.
+  - The approval id is made by the VTA. Read it from
+    `credential-exchange/pending/list`.
+  - The number and the size of waiting requests are limited, and one answer of the
+    list can be shortened. It then says how many more wait.
+
+  Requests that wait from before the update are listed but can only be denied. The
+  verifier asks again.
+
+- **vault**: A received credential replaces only its own holder's
+
+An id that is in use is replaced only by the context that holds it. Any other is
+  refused with a conflict. The record and its context are stored in one write. A
+  witness session's accept follows the same rule.
+
+- **rooms**: Decide whether a room is sealed from what its members hold
+
+- A VTA that holds keys for a room signs no cleartext write to it, and `pnm`
+    takes no cleartext answer for it. Open rooms are read and written as before.
+  - A room's group is founded only with the room's own key.
+  - The clients show text from a room, its host or a community as plain text.
+  - The console says whether the author signed a downloaded file's digest.
+
+  Update the VTA before `pnm` and the browser plugin: with an older VTA they
+  refuse files of open rooms.
+
+- **auth**: A session answers only to its own token
+
+- An access token is accepted only while it is the one its session issued.
+  - A login, and a refresh, store the session together with its token.
+  - A signed sign-in document must name its signer as the issuer.
+
+- **vta**: Act for another DID only with authority over its entry
+
+A caller signs a document that acts at this VTA as another DID, releases that
+  DID's keys, changes its document or deletes it only if the caller could itself
+  write that DID's access-control entry. The rule covers every task and every way
+  in, and is audited.
+
+  - A DID log is imported only once it verifies, and only for a DID this VTA does
+    not keep yet. Stored logs are checked at every start.
+  - A DID's log is signed only with keys of the context its record is in.
+  - A new key record is stored only where none is, under a name of its own DID.
+  - The stored secret of an imported or internal key is used only for that key.
+    Such a key keeps its name.
+  - A backup, a restore and what reaches the whole VTA need an administrator whose
+    entry is not narrowed.
+  - `keys/derive-and-sign` signs its payload framed, as `keys/sign` does. A program
+    that checks such a signature must frame the payload too.
+
+  Two published functions now always need a caller they cannot name, and are
+  deprecated: `operations::credentials::issue_credential` refuses, and
+  `operations::vault::sign_trust_task::sign_envelope` refuses a document that acts
+  at this VTA. Use the `credentials/issue` and `vault/sign-trust-task` tasks.
+
+  For operators: with the VTA stopped, run `vta keys check` and
+  `vta did-mgmt dids check-logs` after the update. docs/02-vta/did-webvh-update.md
+  says what to do with each finding.
+
+- **vta**: Refuse witnesses until their proofs can be collected (#3577)
+
+* fix(vta): refuse witnesses until their proofs can be collected
+
+  Setting `witnesses` in an update of an ordinary DID succeeded, and every
+  entry after it then failed with "Couldn't find secret for witness": the
+  VTA does not collect witness proofs yet, and the entry that removes the
+  witnesses needs them too. The DID could not be updated or rotated again.
+
+  - An update naming witnesses is refused before anything is written, with
+    the framework's malformedRequest: the task declares no code for it. An
+    update that leaves them alone is unaffected.
+  - A DID whose log already names witnesses is refused every new entry with
+    a message that says why, before any key is minted or signed with. The
+    same check covers rotation.
+  - A WITNESSES value a template's document does not use is refused. The
+    room and vtc-group built-ins declared the variable and dropped it.
+  - The room anchor's refusal no longer advises configuring witnesses.
+
+  Backport of #3571. This branch has no key-role append, no did:webvh
+  deactivation and no vtc-event built-in, so those parts are left out, and
+  the template refusal uses an existing error variant.
+
+  (cherry picked from commit bd42b4656ffc94059b8b176fa39ded9a9e8aacfc)
+  Signed-off-by: Glenn Gore <glenn.g@affinidi.com>
+
+  * docs(vta): say that witnesses and room anchoring aren't supported yet
+
+  The data-rooms guide said witnessed anchoring works. No DID can be given
+  witnesses that its VTA can then update, so no room can be anchored.
+  Correct it there, in the update and template guides, the anchoring design
+  note, and the command help.
+
+
 ## [0.87.5](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.87.4...vta-service-v0.87.5) — 2026-12-26
 
 

@@ -2,6 +2,56 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.66.4](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.66.3...pnm-cli-v0.66.4) — 2026-12-29
+
+
+### Fixed
+
+- **elections**: Show an election by its manifest
+
+The command lines and the console show an election's questions, options, ballot
+  box and rules from the manifest a ballot is bound to, and refuse an answer that
+  contradicts it (VTI-VOT-011, VTI-VOT-090). The member portal does not have the
+  manifest, so it shows how an election is run as what the community says.
+
+  `pnm elections vote` shows the answers by their wording and asks before it sends
+  anything. With `--yes`, `--json` or without a terminal it needs
+  `--manifest-digest`.
+
+- **vta**: Refuse witnesses until their proofs can be collected (#3577)
+
+* fix(vta): refuse witnesses until their proofs can be collected
+
+  Setting `witnesses` in an update of an ordinary DID succeeded, and every
+  entry after it then failed with "Couldn't find secret for witness": the
+  VTA does not collect witness proofs yet, and the entry that removes the
+  witnesses needs them too. The DID could not be updated or rotated again.
+
+  - An update naming witnesses is refused before anything is written, with
+    the framework's malformedRequest: the task declares no code for it. An
+    update that leaves them alone is unaffected.
+  - A DID whose log already names witnesses is refused every new entry with
+    a message that says why, before any key is minted or signed with. The
+    same check covers rotation.
+  - A WITNESSES value a template's document does not use is refused. The
+    room and vtc-group built-ins declared the variable and dropped it.
+  - The room anchor's refusal no longer advises configuring witnesses.
+
+  Backport of #3571. This branch has no key-role append, no did:webvh
+  deactivation and no vtc-event built-in, so those parts are left out, and
+  the template refusal uses an existing error variant.
+
+  (cherry picked from commit bd42b4656ffc94059b8b176fa39ded9a9e8aacfc)
+  Signed-off-by: Glenn Gore <glenn.g@affinidi.com>
+
+  * docs(vta): say that witnesses and room anchoring aren't supported yet
+
+  The data-rooms guide said witnessed anchoring works. No DID can be given
+  witnesses that its VTA can then update, so no room can be anchored.
+  Correct it there, in the update and template guides, the anchoring design
+  note, and the command help.
+
+
 ## [0.66.3](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.66.2...pnm-cli-v0.66.3) — 2026-11-30
 
 

@@ -2,6 +2,53 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.60.4](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.60.3...cnm-cli-v0.60.4) — 2026-12-29
+
+
+### Fixed
+
+- **rooms**: Decide whether a room is sealed from what its members hold
+
+- A VTA that holds keys for a room signs no cleartext write to it, and `pnm`
+    takes no cleartext answer for it. Open rooms are read and written as before.
+  - A room's group is founded only with the room's own key.
+  - The clients show text from a room, its host or a community as plain text.
+  - The console says whether the author signed a downloaded file's digest.
+
+  Update the VTA before `pnm` and the browser plugin: with an older VTA they
+  refuse files of open rooms.
+
+- **elections**: Show an election by its manifest
+
+The command lines and the console show an election's questions, options, ballot
+  box and rules from the manifest a ballot is bound to, and refuse an answer that
+  contradicts it (VTI-VOT-011, VTI-VOT-090). The member portal does not have the
+  manifest, so it shows how an election is run as what the community says.
+
+  `pnm elections vote` shows the answers by their wording and asks before it sends
+  anything. With `--yes`, `--json` or without a terminal it needs
+  `--manifest-digest`.
+
+- **cnm**: Answer the step-up a backup import needs (#3578)
+
+A restore needs a passkey step-up bound to the uploaded backup. The VTC
+  refused without passing that request on, cnm could not have answered it, and
+  each run uploaded another backup, so `cnm backup import` never completed.
+
+  The refusal now carries the request. cnm uploads once, previews, asks for the
+  step-up and restores the same upload; where other administrators have to
+  approve, it names the action that waits for them. vtc-client gains
+  `upload_backup` and `finalize_backup_import`.
+
+  Backport of #3572. This branch has no `sanitize_display`, so cnm makes the
+  VTC's text safe to print with its own `terminal_safe`. The test
+  helper that records a step-up gesture is also built for integration tests, in
+  test-support builds only, as on main.
+
+  (cherry picked from commit 2a40bbaee94fe7df85fa089ba010cb1106f0f3ef)
+  Signed-off-by: Glenn Gore <glenn.g@affinidi.com>
+
+
 ## [0.60.3](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.60.2...cnm-cli-v0.60.3) — 2026-11-30
 
 

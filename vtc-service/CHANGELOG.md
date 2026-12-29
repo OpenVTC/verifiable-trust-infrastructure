@@ -2,6 +2,115 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.35.5](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.35.4...vtc-service-v0.35.5) — 2026-12-29
+
+
+### Fixed
+
+- **vtc-service**: An access entry moves to a new key at most twice in ten minutes
+
+`acl/swap-key` and `vtc/members/rotate` count together. A further move is
+  refused, and the refusal says when the entry can move again. The times go along
+  with the entry; an entry without any has never moved.
+
+  An entry keeps the last 64 DIDs it had. While it exists:
+
+  - a removal or a change that names one of them is refused as "not found", and
+    a caller who may read the entry is told the DID it has now;
+  - no other entry is made at one of them or moved to it. The entry itself may
+    move back.
+
+  An older DID is a DID like any other. When the entry is removed, so is what was
+  kept about its moves.
+
+  The member record follows the entry before anything else decides about either.
+
+- **vtc-service**: An access entry moves to a new key only as it stands
+
+- `acl/swap-key` and `vtc/members/rotate` move the entry as it is stored when it
+    moves, after the new DID was looked up.
+  - An entry that is suspended, or whose reduction isn't decided yet, keeps its DID
+    until the reduction takes effect or is cancelled.
+  - A change planned on an entry that has since moved or gone is refused, and can be
+    sent again.
+
+- **vta**: Decide each request from the stored access entry (#2950)
+
+Backport. A request with an access token is decided by its subject's
+  access-control entry as it stands now, not by what the token says. A changed
+  entry counts from the next request. Where the entry is gone or expired, or its
+  device is disabled or wiped, the answer is 401 and the client signs in again.
+
+- **vtc-service**: A purge needs a step-up (#3172)
+
+Backport. A purge needs the administrator's passkey each time. Another
+  administrator is removed with `vtc/members/admin-remove`. A client that sends
+  `vtc/members/purge` answers `details.stepUpRequest` and sends the same document
+  again.
+
+- **rooms**: Decide whether a room is sealed from what its members hold
+
+- A VTA that holds keys for a room signs no cleartext write to it, and `pnm`
+    takes no cleartext answer for it. Open rooms are read and written as before.
+  - A room's group is founded only with the room's own key.
+  - The clients show text from a room, its host or a community as plain text.
+  - The console says whether the author signed a downloaded file's digest.
+
+  Update the VTA before `pnm` and the browser plugin: with an older VTA they
+  refuse files of open rooms.
+
+- **vtc-service**: Issue no election ticket until a restore has completed
+
+- From the start of a backup import until one completes, the community issues no
+    ticket and creates no election (VTI-VOT-022).
+  - An interrupted import is completed on the host with
+    `vtc admin import-backup <FILE>`, with the service stopped.
+  - The import keeps a copy of config.toml until it is complete.
+
+- **elections**: Show an election by its manifest
+
+The command lines and the console show an election's questions, options, ballot
+  box and rules from the manifest a ballot is bound to, and refuse an answer that
+  contradicts it (VTI-VOT-011, VTI-VOT-090). The member portal does not have the
+  manifest, so it shows how an election is run as what the community says.
+
+  `pnm elections vote` shows the answers by their wording and asks before it sends
+  anything. With `--yes`, `--json` or without a terminal it needs
+  `--manifest-digest`.
+
+- **vtc-service**: Config.toml holds only what belongs in the file
+
+- A value from an environment variable is not written to the file, and the file
+    keeps its own.
+  - The VTC warns at start when a variable and the file both hold a secret.
+  - `vtc keys refresh` requires a bundle it can store.
+
+- **auth**: A session answers only to its own token
+
+- An access token is accepted only while it is the one its session issued.
+  - A login, and a refresh, store the session together with its token.
+  - A signed sign-in document must name its signer as the issuer.
+
+- **cnm**: Answer the step-up a backup import needs (#3578)
+
+A restore needs a passkey step-up bound to the uploaded backup. The VTC
+  refused without passing that request on, cnm could not have answered it, and
+  each run uploaded another backup, so `cnm backup import` never completed.
+
+  The refusal now carries the request. cnm uploads once, previews, asks for the
+  step-up and restores the same upload; where other administrators have to
+  approve, it names the action that waits for them. vtc-client gains
+  `upload_backup` and `finalize_backup_import`.
+
+  Backport of #3572. This branch has no `sanitize_display`, so cnm makes the
+  VTC's text safe to print with its own `terminal_safe`. The test
+  helper that records a step-up gesture is also built for integration tests, in
+  test-support builds only, as on main.
+
+  (cherry picked from commit 2a40bbaee94fe7df85fa089ba010cb1106f0f3ef)
+  Signed-off-by: Glenn Gore <glenn.g@affinidi.com>
+
+
 ## [0.35.4](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.35.3...vtc-service-v0.35.4) — 2026-12-14
 
 
