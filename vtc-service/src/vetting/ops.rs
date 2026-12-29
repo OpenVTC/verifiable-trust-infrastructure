@@ -82,8 +82,7 @@ pub(crate) async fn revocation_rows(
         .collect())
 }
 
-/// An affected member's DID, and those they went by since their join request,
-/// oldest first and the current one last.
+/// An affected member's DID, and those they went by since their join request.
 pub(crate) type NamesOfMembers = HashMap<String, Vec<String>>;
 
 /// [`revocation_rows`], each with the names of the members it affects. A join
@@ -94,7 +93,7 @@ pub(crate) async fn revocation_rows_with_names(
 ) -> Result<Vec<(VettingRevocationRow, NamesOfMembers)>, AppError> {
     let history =
         crate::audit_index::member_history(&state.audit_ks, &state.audit_index_ks).await?;
-    let moves = crate::members::moves::Moves::read(&state.members_ks, &history.moves).await?;
+    let moves = crate::members::moves::Moves::read(state, &history.moves).await?;
     // (issuer, statement id) → approved requests that counted it.
     let mut counted_by: HashMap<(String, String), Vec<(Uuid, Vec<String>)>> = HashMap::new();
     for request in list_join_requests(&state.join_requests_ks).await? {
@@ -124,15 +123,15 @@ pub(crate) async fn revocation_rows_with_names(
         let mut members = BTreeSet::new();
         let mut names_of = NamesOfMembers::new();
         for (_, names) in &affected {
-            let Some(applicant) = names.last() else {
-                continue;
-            };
-            if get_member(&state.members_ks, applicant)
-                .await?
-                .is_some_and(|m| m.removed_at.is_none())
-            {
-                members.insert(applicant.clone());
-                names_of.insert(applicant.clone(), names.clone());
+            // One of them is a member's now, if they still are one.
+            for name in names {
+                if get_member(&state.members_ks, name)
+                    .await?
+                    .is_some_and(|m| m.removed_at.is_none())
+                {
+                    members.insert(name.clone());
+                    names_of.insert(name.clone(), names.clone());
+                }
             }
         }
         let row = VettingRevocationRow {

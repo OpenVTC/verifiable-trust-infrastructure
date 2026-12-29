@@ -18,6 +18,7 @@ use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
 
 use crate::audit_index::DidMove;
+use crate::server::AppState;
 
 /// `member-moved:<old did>` in the `members` keyspace, apart from the
 /// `members:` rows.
@@ -65,19 +66,32 @@ pub(super) async fn record(
 const SAME_MOVE: Duration = Duration::seconds(60);
 
 /// Every move on record.
-pub(crate) struct Moves(HashMap<String, Vec<Move>>);
+#[derive(Default)]
+pub(crate) struct Moves {
+    made: HashMap<String, Vec<Move>>,
+    /// Each DID an entry had before → the one that entry has now
+    /// (`crate::acl::moves`): moves without a time, those of an entry without a
+    /// member record among them.
+    now: HashMap<String, String>,
+}
 
 impl Moves {
-    /// What is recorded here, and what the audit log alone has (`audited`, from
-    /// [`crate::audit_index::member_history`]): the moves made before they were
-    /// recorded here, and those of an entry without a member record.
-    pub(crate) async fn read(ks: &KeyspaceHandle, audited: &[DidMove]) -> Result<Self, AppError> {
-        let mut out = Self::recorded(ks).await?;
+    /// What is recorded here and beside the entries, and what the audit log
+    /// alone has (`audited`, from [`crate::audit_index::member_history`]): the
+    /// moves made before they were recorded elsewhere.
+    pub(crate) async fn read(state: &AppState, audited: &[DidMove]) -> Result<Self, AppError> {
+        let mut out = Self {
+            made: Self::recorded(&state.members_ks).await?,
+            now: crate::acl::moves::earlier_and_now(&state.acl_ks)
+                .await?
+                .into_iter()
+                .collect(),
+        };
         out.add(audited);
         Ok(out)
     }
 
-    async fn recorded(ks: &KeyspaceHandle) -> Result<Self, AppError> {
+    async fn recorded(ks: &KeyspaceHandle) -> Result<HashMap<String, Vec<Move>>, AppError> {
         let mut out = HashMap::new();
         for (k, raw) in ks.prefix_iter_raw(PREFIX.as_bytes().to_vec()).await? {
             let did = String::from_utf8_lossy(&k[PREFIX.len()..]).into_owned();
@@ -88,21 +102,21 @@ impl Moves {
                 Err(e) => tracing::warn!(error = %e, "unreadable record of a member's move"),
             }
         }
-        Ok(Self(out))
+        Ok(out)
     }
 
     fn add(&mut self, audited: &[DidMove]) {
         let missing: Vec<&DidMove> = audited
             .iter()
             .filter(|m| {
-                let recorded = self.0.get(&m.from).into_iter().flatten();
+                let recorded = self.made.get(&m.from).into_iter().flatten();
                 !recorded
                     .into_iter()
                     .any(|r| (r.at - m.at).abs() <= SAME_MOVE)
             })
             .collect();
         for m in missing {
-            let moves = self.0.entry(m.from.clone()).or_default();
+            let moves = self.made.entry(m.from.clone()).or_default();
             moves.push(Move {
                 to: m.to.clone(),
                 at: m.at,
@@ -111,39 +125,48 @@ impl Moves {
         }
     }
 
-    /// Every DID the member who went by `did` at `at` has gone by since, `did`
-    /// first and the one they go by now last.
+    /// Every DID the member who went by `did` at `at` may have gone by since,
+    /// `did` first and the others in the order they are reached.
     ///
-    /// Only a move made after `at` is followed: whoever goes by the DID after
-    /// its member left it is somebody else.
+    /// Every move from a DID after its member took it is followed, not one of
+    /// them alone: a key swap is in the audit log before it is carried out, so
+    /// one that then failed is there beside the one that was made.
     pub(crate) fn since(&self, did: &str, at: DateTime<Utc>) -> Vec<String> {
-        let mut names = vec![did.to_string()];
-        let (mut now, mut at) = (did, at);
-        // Each move is followed at most once, so moves in a circle end too.
-        let mut followed = HashSet::new();
-        while let Some((i, m)) = self.0.get(now).and_then(|moves| {
-            moves
-                .iter()
-                .enumerate()
-                .find(|(i, m)| m.at >= at && !followed.contains(&(now, *i)))
-        }) {
-            followed.insert((now, i));
-            (now, at) = (&m.to, m.at);
-            names.push(now.to_string());
+        let mut names = vec![(did, at)];
+        let mut next = 0;
+        while let Some(&(name, at)) = names.get(next) {
+            next += 1;
+            let made = self.made.get(name).into_iter().flatten();
+            let made = made.filter(|m| m.at >= at).map(|m| (m.to.as_str(), m.at));
+            let now = self.now.get(name).map(|n| (n.as_str(), at));
+            for (to, at) in made.chain(now) {
+                if !names.iter().any(|(n, _)| *n == to) {
+                    names.push((to, at));
+                }
+            }
         }
-        names
+        names.into_iter().map(|(n, _)| n.to_string()).collect()
     }
 
-    /// The DID the member who went by `did` at `at` goes by now.
-    pub(crate) fn now(&self, did: &str, at: DateTime<Utc>) -> String {
-        self.since(did, at).pop().unwrap_or_else(|| did.to_string())
+    /// The DID the member who went by `did` at `at` goes by now: of
+    /// [`Self::since`], the one that is a member's (`members`); `did` itself
+    /// when none is.
+    pub(crate) fn now(&self, did: &str, at: DateTime<Utc>, members: &HashSet<String>) -> String {
+        if let Some(now) = self.now.get(did).filter(|n| members.contains(*n)) {
+            return now.clone();
+        }
+        self.since(did, at)
+            .into_iter()
+            .rev()
+            .find(|n| members.contains(n))
+            .unwrap_or_else(|| did.to_string())
     }
 }
 
 /// Erase every move that leads to `did`: a purge keeps no trace of the member.
 pub(crate) async fn forget(ks: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
     let mut names = HashSet::from([did.to_string()]);
-    let mut rows = Moves::recorded(ks).await?.0;
+    let mut rows = Moves::recorded(ks).await?;
     loop {
         let earlier: Vec<String> = rows
             .iter()
@@ -186,24 +209,47 @@ mod tests {
                 at: t(*at),
             });
         }
-        Moves(out)
+        Moves {
+            made: out,
+            now: HashMap::new(),
+        }
+    }
+
+    fn members(dids: &[&str]) -> HashSet<String> {
+        dids.iter().map(|d| d.to_string()).collect()
     }
 
     #[test]
     fn a_member_is_followed_from_the_moment_they_went_by_the_did() {
-        let m = moves(&[("a", "b", 10), ("b", "c", 20), ("a", "z", 40)]);
+        let m = moves(&[("a", "b", 10), ("b", "c", 20), ("d", "z", 40)]);
         assert_eq!(m.since("a", t(5)), ["a", "b", "c"]);
-        // Someone else, who went by `a` after the first had left it.
-        assert_eq!(m.now("a", t(30)), "z");
-        assert_eq!(m.now("a", t(50)), "a");
-        assert_eq!(m.now("b", t(15)), "c");
-        assert_eq!(m.now("nobody", t(1)), "nobody");
+        assert_eq!(m.since("a", t(15)), ["a"], "not a move made before");
+        assert_eq!(m.now("a", t(5), &members(&["c", "z"])), "c");
+        assert_eq!(m.now("b", t(15), &members(&["c", "z"])), "c");
+        assert_eq!(m.now("nobody", t(1), &members(&["c"])), "nobody");
+    }
+
+    /// A swap that failed after it was audited hides the one that was made.
+    #[test]
+    fn every_move_on_record_is_followed() {
+        let m = moves(&[("a", "failed", 10), ("a", "b", 11), ("b", "c", 20)]);
+        assert_eq!(m.since("a", t(5)), ["a", "failed", "b", "c"]);
+        assert_eq!(m.now("a", t(5), &members(&["c"])), "c");
+        assert_eq!(m.now("a", t(5), &members(&["a"])), "a", "none was made");
+    }
+
+    #[test]
+    fn a_move_recorded_only_beside_the_entry_is_followed() {
+        let mut m = moves(&[("a", "b", 10)]);
+        m.now.insert("b".into(), "c".into());
+        assert_eq!(m.since("a", t(5)), ["a", "b", "c"]);
+        assert_eq!(m.now("b", t(50), &members(&["c"])), "c");
     }
 
     #[test]
     fn moves_in_a_circle_end() {
         let m = moves(&[("a", "b", 10), ("b", "a", 10)]);
-        assert_eq!(m.now("a", t(10)), "a");
+        assert_eq!(m.now("a", t(10), &members(&["a"])), "a");
     }
 
     #[test]
@@ -221,6 +267,6 @@ mod tests {
             audited("b", "c", 1000),
         ]);
         assert_eq!(m.since("a", t(50)), ["a", "b", "c"]);
-        assert_eq!(m.now("x", t(50)), "x");
+        assert_eq!(m.since("x", t(50)), ["x"]);
     }
 }
