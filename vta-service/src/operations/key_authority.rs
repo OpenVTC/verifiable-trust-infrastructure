@@ -583,7 +583,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            !contexts_of(&state, &[own.clone()])
+            !contexts_of(&state, std::slice::from_ref(&own))
                 .await
                 .unwrap()
                 .contains(&OWN.into())
