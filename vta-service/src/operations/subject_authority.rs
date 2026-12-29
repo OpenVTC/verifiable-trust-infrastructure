@@ -168,7 +168,10 @@ pub(crate) async fn require_authority_over_did(
     door: &str,
     channel: &str,
 ) -> Result<(), AppError> {
-    if auth.is_local_cli_principal() || same_identity(did, &auth.did) {
+    if auth.is_local_cli_principal()
+        || same_identity(did, &auth.did)
+        || crate::auth::standing::under_way(Some(did))
+    {
         return Ok(());
     }
     let judged = match subjects {

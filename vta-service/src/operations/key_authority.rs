@@ -187,7 +187,7 @@ pub(crate) async fn refusal(
     change: Change,
     what: &str,
 ) -> Result<Option<String>, AppError> {
-    if auth.stands_without_entry() {
+    if auth.stands_without_entry() || standing::under_way(did) {
         return Ok(None);
     }
     let here = standing::here(auth)?;

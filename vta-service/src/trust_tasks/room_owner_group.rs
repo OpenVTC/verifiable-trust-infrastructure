@@ -291,6 +291,10 @@ pub(super) async fn handle_add_v0_3(
     // (`rooms/keys/profile/write/0.1`, *Keeping the profile readable across epochs*).
     let profile = host_call.profile_speaker(&host);
     let carried = super::room_profile::carry_before_advance(&profile).await;
+    // The host was read; what follows is kept, and settled later whoever asks.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
 
     // Items 2 and 3: built on a copy and retained durably before the host is contacted.
     let pending = match room_groups::prepare_add(
@@ -446,6 +450,10 @@ pub(super) async fn handle_renew_v0_2(
     // The profile, read before the advance, to write again after it.
     let profile = host_call.profile_speaker(&host);
     let carried = super::room_profile::carry_before_advance(&profile).await;
+    // The host was read; what follows is kept, and settled later whoever asks.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
 
     // Items 2, 3 and 7: a commit that adds and removes nobody, and its link, built on a
     // copy and retained durably before the host is contacted.
@@ -1547,10 +1555,6 @@ pub(super) async fn handle_remove_v0_4(
             );
         }
     };
-    // The host was read; what follows is kept, and settled later whoever asks.
-    if let Err(e) = crate::auth::standing::recheck(auth).await {
-        return app_error_to_reject(&doc, e);
-    }
     let signing_key_id = match (private, signing_key_id) {
         (true, _) => None,
         (false, Some(key)) => Some(key),
@@ -1573,6 +1577,10 @@ pub(super) async fn handle_remove_v0_4(
     // epochs*).
     let profile = host_call.profile_speaker(&host);
     let carried = super::room_profile::carry_before_advance(&profile).await;
+    // The host was read; what follows is kept, and settled later whoever asks.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
 
     // Item 3, and item 5's first half: the commit and link, built on a copy and retained
     // before anything is sent.

@@ -105,6 +105,8 @@ struct Dispatch {
 }
 
 tokio::task_local! {
+    /// Set for a step that runs [`to_its_end`].
+    static UNDER_WAY: Vec<String>;
     static DISPATCH: Dispatch;
 }
 
@@ -240,7 +242,7 @@ pub(crate) fn here(auth: &AuthClaims) -> Result<Here, AppError> {
 /// (but see [`carry`]), it is not known what they rest on, and the answer is a
 /// refusal.
 pub(crate) async fn recheck(auth: &AuthClaims) -> Result<(), AppError> {
-    if auth.stands_without_entry() {
+    if auth.stands_without_entry() || under_way(None) {
         return Ok(());
     }
     let Here(d) = here(auth)?;
@@ -260,6 +262,24 @@ pub(crate) async fn recheck(auth: &AuthClaims) -> Result<(), AppError> {
         return Ok(());
     }
     Err(changed(auth))
+}
+
+/// Run `f`, the part of a request that must not stop half-way, for a caller who
+/// was asked about for all of it: for each of `dids`, and by [`recheck`] directly
+/// before it. Inside it the checks a step of `f` makes again are answered by
+/// that. For a DID that is not among `dids` they are made.
+pub(crate) fn to_its_end<F: Future>(
+    dids: Vec<String>,
+    f: F,
+) -> impl Future<Output = F::Output> + use<F> {
+    UNDER_WAY.scope(dids, Box::pin(f))
+}
+
+/// Whether this runs [`to_its_end`], and with `did`, where one is meant.
+pub(crate) fn under_way(did: Option<&str>) -> bool {
+    UNDER_WAY
+        .try_with(|dids| did.is_none_or(|did| dids.iter().any(|d| d == did)))
+        .unwrap_or(false)
 }
 
 /// Refuse a caller whose role or contexts are no longer those of `entry`, its

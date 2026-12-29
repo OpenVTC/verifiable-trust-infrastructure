@@ -51,7 +51,7 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
     (
         "operations/contexts.rs",
         9,
-        4,
+        6,
         "another DID for a context, and a deletion, ask for `key-mint`; a name, a new context and a preview are the role's",
     ),
     (

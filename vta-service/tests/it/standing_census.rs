@@ -43,8 +43,8 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     (
         ASKS,
         "operations/did_webs/lifecycle.rs",
-        2,
-        "a staged entry was settled with the host; the next is published",
+        5,
+        "the host was looked up, or a staged entry settled with it; the next is published",
     ),
     (ASKS, "operations/did_webs/mod.rs", 1, "a DID is published"),
     (
@@ -133,6 +133,12 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         ASKS,
+        "operations/contexts.rs",
+        1,
+        "the hosts of its DIDs were looked up; the deletion begins, and runs to its end",
+    ),
+    (
+        ASKS,
         "operations/credential_exchange.rs",
         2,
         "a status list was fetched; the presentation is given",
@@ -146,7 +152,7 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     (
         ASKS,
         "trust_tasks/room_owner_group.rs",
-        2,
+        4,
         "the room's DID, or its host's profile, was read; its group is made or changed",
     ),
     (
@@ -180,6 +186,12 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         "routes/passkey_vms.rs",
         3,
         "a passkey added to or taken from a DID over REST",
+    ),
+    (
+        "standing::to_its_end(",
+        "operations/contexts.rs",
+        1,
+        "a context's deletion, once its caller is asked about",
     ),
     (
         "standing::carry(",
@@ -263,7 +275,15 @@ const WAITS: &[&str] = &[
     ".send_and_wait(",
     ".send_rest(",
     "status_list_resolver",
+    // A did:webs' host.
+    "hosts.host(",
+    // Who signed a document that asks for more than its caller's word.
+    "verify_trust_task_proof(",
+    "verify_approval_proof(",
+    // Who a secret is sealed to.
+    "authcrypt_to_holder(",
     // A room's host.
+    "carry_before_advance(",
     ".fetch_list(",
     ".tier(",
 ];
@@ -285,6 +305,12 @@ const NO_CALLER: &[(&str, &str)] = &[
 /// `(file, function, what then, why)`: the functions that wait and do not ask
 /// after it.
 const LISTED: &[(&str, &str, Then, &str)] = &[
+    (
+        "operations/contexts.rs",
+        "look_up_hosts",
+        CallerAsks,
+        "the hosts of a context's DIDs",
+    ),
     (
         "operations/did_webs/mod.rs",
         "explicit_designations",
@@ -319,7 +345,7 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
         "operations/did_webvh/host.rs",
         "delete_log_on_server",
         Nothing,
-        "a deletion already begun here",
+        "asked before the deletion of the DID, or of its context, began",
     ),
     (
         "operations/did_webvh/host.rs",
@@ -484,6 +510,12 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
         "a wake handle that is stored already",
     ),
     (
+        "trust_tasks/mod.rs",
+        "dispatch_claimed",
+        Nothing,
+        "reads what its caller holds after it",
+    ),
+    (
         "trust_tasks/room_group.rs",
         "compare_anchor",
         Nothing,
@@ -503,9 +535,75 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
     ),
     (
         "trust_tasks/webs.rs",
-        "host_for",
+        "create",
         Nothing,
-        "the mint or update it hands the host to asks",
+        "the mint it hands the host to asks before it publishes",
+    ),
+    (
+        "trust_tasks/webs.rs",
+        "delete",
+        Nothing,
+        "the deletion it hands the host to asks before it changes anything",
+    ),
+    (
+        "trust_tasks/webs.rs",
+        "host",
+        Nothing,
+        "the operation that looks a host up by it asks",
+    ),
+    (
+        "trust_tasks/webs.rs",
+        "host_for",
+        CallerAsks,
+        "the host's document",
+    ),
+    (
+        "trust_tasks/webs.rs",
+        "rotate_keys",
+        Nothing,
+        "the rotation it hands the host to asks",
+    ),
+    (
+        "trust_tasks/webs.rs",
+        "settle",
+        Nothing,
+        "part of a context's deletion, asked before it began",
+    ),
+    (
+        "trust_tasks/webs.rs",
+        "update",
+        Nothing,
+        "the update it hands the host to asks",
+    ),
+    (
+        "operations/provision_integration/webs.rs",
+        "mint",
+        Nothing,
+        "the mint it hands the host to asks",
+    ),
+    (
+        "operations/vault/release.rs",
+        "release_secret",
+        Nothing,
+        "awaits the check its caller hands it before it answers",
+    ),
+    (
+        "trust_tasks/attestation.rs",
+        "signed_by_the_caller",
+        Nothing,
+        "the export reads the caller's entry after it",
+    ),
+    (
+        "trust_tasks/step_up.rs",
+        "verify_did_signed_gate",
+        Nothing,
+        "the approver's did:key, read from the identifier itself",
+    ),
+    (
+        "trust_tasks/task_consent.rs",
+        "handle_decision",
+        Nothing,
+        "the approver is judged after it, by what is stored then",
     ),
     (
         "webvh_host.rs",
