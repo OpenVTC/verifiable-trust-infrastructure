@@ -94,6 +94,7 @@ use crate::operations::dids::role_keys::{
     MintError, bindings_for, mint_pending, removal_scope, schedule,
 };
 use crate::operations::dids::{self, DidStores};
+use crate::operations::key_authority;
 use crate::operations::key_custody::key_out_of_force;
 use crate::webvh_store;
 
@@ -775,6 +776,16 @@ async fn retire(
             return Err(denied(IdentityKeyRole::Operational, did, &context_id));
         }
         None => {}
+    }
+    if let Some(why) = key_authority::refusal(
+        auth,
+        Some(&context_id),
+        key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?
+    {
+        return Err(KeyRoleRetireError::Denied(why));
     }
     vta_key_roles::require_eligible(summary.method)?;
     if !matches!(summary.method, "webvh" | "scid:vh") {

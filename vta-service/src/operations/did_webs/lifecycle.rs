@@ -581,6 +581,13 @@ pub async fn rotate_did_webs_keys<H: WebsHost>(
     // As `webvh/dids/rotate-keys`: an admin of the DID's context.
     auth.require_admin()?;
     let record = held(deps, auth, did).await?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        crate::operations::key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?;
     if record.deactivated {
         return Err(deactivated_error(did));
     }
@@ -719,6 +726,13 @@ pub async fn update_did_webs<H: WebsHost>(
     // As `webvh/dids/update`: an admin of the DID's context.
     auth.require_admin()?;
     let record = held(deps, auth, &params.did).await?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        crate::operations::key_authority::Change::Other,
+        "a change to a DID",
+    )
+    .await?;
     if record.deactivated {
         return Err(deactivated_error(&params.did));
     }
@@ -944,6 +958,13 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
         return Err(AppError::Validation("name at least one key role to rotate".into()).into());
     }
     let record = held(deps, auth, did).await?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        crate::operations::key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?;
     if record.deactivated {
         return Err(deactivated_error(did));
     }
@@ -1559,6 +1580,13 @@ pub async fn delete_did_webs<H: WebsHost>(
         ))));
     }
     let record = held(deps, auth, did).await?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        crate::operations::key_authority::Change::Other,
+        "a DID deletion",
+    )
+    .await?;
     // As `webvh/dids/delete`: a DID that is an access-control subject is ended
     // only by one who could write its entry. After the scope check above, so a
     // refusal says nothing of a DID the caller cannot reach.

@@ -24,11 +24,11 @@ use super::signing_as_another_subject::{
     world_in, x_key,
 };
 
-const RP_ID: &str = "vta.test";
-const ORIGIN: &str = "https://vta.test";
+pub(super) const RP_ID: &str = "vta.test";
+pub(super) const ORIGIN: &str = "https://vta.test";
 
 /// A request the caller makes over TSP, as itself.
-async fn over_tsp(w: &World, type_uri: &str, payload: Value) -> Value {
+pub(super) async fn over_tsp(w: &World, type_uri: &str, payload: Value) -> Value {
     let mut doc = serde_json::from_value(unsigned(w, type_uri, &caller(), payload)).unwrap();
     sign_as_for(CALLER, "authentication", &mut doc);
     let framed = vta_sdk::tsp_binding::wrap_envelope(&serde_json::to_vec(&doc).unwrap());
@@ -39,7 +39,7 @@ async fn over_tsp(w: &World, type_uri: &str, payload: Value) -> Value {
 }
 
 /// A did:webvh this VTA holds in [`CTX`], with an entry of `contexts`.
-async fn webvh_subject(w: &World, contexts: Vec<String>) -> String {
+pub(super) async fn webvh_subject(w: &World, contexts: Vec<String>) -> String {
     webvh_subject_with(w, contexts, false).await
 }
 
@@ -50,7 +50,12 @@ async fn webvh_subject_with(w: &World, contexts: Vec<String>, scid_alias: bool) 
 
 /// [`webvh_subject_with`], hosted at `url`. Two worlds derive the same keys, so
 /// their DIDs at one URL are the same DID when made in the same second.
-async fn webvh_subject_at(w: &World, url: &str, contexts: Vec<String>, scid_alias: bool) -> String {
+pub(super) async fn webvh_subject_at(
+    w: &World,
+    url: &str,
+    contexts: Vec<String>,
+    scid_alias: bool,
+) -> String {
     let operator = super_admin_claims();
     let token = w.ctx.mint_token(&operator.did, "admin", vec![]).await;
     let mut doc = serde_json::from_value(unsigned(
@@ -74,7 +79,7 @@ async fn webvh_subject_at(w: &World, url: &str, contexts: Vec<String>, scid_alia
 }
 
 /// The published document of `did`.
-async fn document_of(w: &World, did: &str) -> Value {
+pub(super) async fn document_of(w: &World, did: &str) -> Value {
     let log = vta_service::webvh_store::get_did_log(&w.ctx.state.webvh_ks, did)
         .await
         .unwrap()
@@ -93,7 +98,7 @@ async fn resolves_to_head(w: &World, did: &str) {
 }
 
 /// `did`'s document with the caller's own key among those that authenticate it.
-async fn with_callers_key(w: &World, did: &str) -> (Value, String) {
+pub(super) async fn with_callers_key(w: &World, did: &str) -> (Value, String) {
     let mut doc = document_of(w, did).await;
     let vm = format!("{did}#another");
     doc["verificationMethod"]
@@ -110,7 +115,7 @@ async fn with_callers_key(w: &World, did: &str) -> (Value, String) {
     (doc, vm)
 }
 
-async fn update_document(w: &World, did: &str, doc: &Value) -> (StatusCode, Value) {
+pub(super) async fn update_document(w: &World, did: &str, doc: &Value) -> (StatusCode, Value) {
     as_caller(
         w,
         t::TASK_WEBVH_DIDS_UPDATE_1_5,
@@ -119,14 +124,14 @@ async fn update_document(w: &World, did: &str, doc: &Value) -> (StatusCode, Valu
     .await
 }
 
-async fn use_passkeys(w: &World) {
+pub(super) async fn use_passkeys(w: &World) {
     let mut cfg = w.ctx.state.config.write().await;
     cfg.services.webauthn = true;
     cfg.public_url = Some(ORIGIN.into());
 }
 
 /// Enrol the software authenticator on `did`, asked by the caller.
-async fn enrol(w: &World, did: &str, a: &SoftAuthenticator) -> (StatusCode, Value) {
+pub(super) async fn enrol(w: &World, did: &str, a: &SoftAuthenticator) -> (StatusCode, Value) {
     let (status, body) = as_caller(
         w,
         t::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2,
@@ -1203,7 +1208,7 @@ async fn an_unread_document_holds_the_keys_of_its_own_context() {
     export(&w, &key).await.unwrap_err();
 }
 
-async fn delete(w: &World, did: &str) -> (StatusCode, Value) {
+pub(super) async fn delete(w: &World, did: &str) -> (StatusCode, Value) {
     as_caller(w, t::TASK_WEBVH_DIDS_DELETE_1_0, json!({ "did": did })).await
 }
 

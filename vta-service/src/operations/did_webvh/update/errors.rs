@@ -155,6 +155,9 @@ pub enum UpdateDidWebvhError {
     /// whose entry the caller could not write (`operations::subject_authority`).
     /// Answered as a refusal, unlike [`Self::Forbidden`]: the caller already
     /// administers the DID's context, so the DID is no secret to it.
+    ///
+    /// Also the answer to a caller whose entry lacks the rights a change to a
+    /// DID needs (`operations::key_authority`).
     #[error("{0}")]
     SubjectAuthority(String),
 
@@ -183,6 +186,15 @@ pub enum UpdateDidWebvhError {
 }
 
 impl UpdateDidWebvhError {
+    /// A refusal of `operations::key_authority`: said to the caller, which
+    /// reaches the DID's context.
+    pub(super) fn from_key_authority(e: AppError) -> Self {
+        match e {
+            AppError::Forbidden(why) => Self::SubjectAuthority(why),
+            e => Self::Persistence(format!("ask about the caller's rights: {e}")),
+        }
+    }
+
     /// The error for a failed call to the hosting server at `step`: the typed
     /// no-common-transport refusal stays typed, anything else becomes
     /// [`Self::Publish`] as before.

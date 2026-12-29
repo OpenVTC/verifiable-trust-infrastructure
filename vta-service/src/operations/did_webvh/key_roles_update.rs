@@ -57,6 +57,7 @@ use crate::error::AppError;
 use crate::operations::dids::plans::{PlanStore, PreviewError};
 use crate::operations::dids::role_keys::MintError;
 use crate::operations::dids::{self, DidStores};
+use crate::operations::key_authority;
 use crate::webvh_store;
 
 /// The audit action of an update (CONVENTIONS §12).
@@ -218,6 +219,16 @@ async fn update(
         return Err(KeyRoleUpdateError::Denied(format!(
             "updating {did} needs the admin role in context `{context_id}`"
         )));
+    }
+    if let Some(why) = key_authority::refusal(
+        auth,
+        Some(&context_id),
+        key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?
+    {
+        return Err(KeyRoleUpdateError::Denied(why));
     }
     // CONVENTIONS §3.2: no profile, or an ineligible one, carries no key
     // roles to change.

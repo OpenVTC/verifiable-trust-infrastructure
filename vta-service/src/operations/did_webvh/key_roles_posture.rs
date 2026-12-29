@@ -61,6 +61,7 @@ use crate::error::AppError;
 use crate::operations::dids::plans::{PlanStore, PreviewError};
 use crate::operations::dids::role_keys::{MintError, bindings_for, mint_pending};
 use crate::operations::dids::{self, DidStores};
+use crate::operations::key_authority;
 use crate::webvh_store;
 
 /// The audit action of every posture change and its refusals (conformance
@@ -370,6 +371,16 @@ async fn set(
         return Err(KeyRolePostureError::Denied(format!(
             "setting the cryptographic posture of {did} needs the super-admin role"
         )));
+    }
+    if let Some(why) = key_authority::refusal(
+        auth,
+        Some(&context_id),
+        key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?
+    {
+        return Err(KeyRolePostureError::Denied(why));
     }
     let request = read_request(raw, type_uri, did)?;
     refuse_unless_pq_protected(

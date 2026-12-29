@@ -2863,6 +2863,13 @@ pub async fn delete_did_webvh_with(
     // local key cleanup of DIDs owned by other contexts on the same
     // VTA. Answered as NotFound, as `vta/webvh/dids/delete/1.0` declares.
     hide_unreachable(auth, &record.context_id, did)?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        crate::operations::key_authority::Change::Other,
+        "a DID deletion",
+    )
+    .await?;
 
     // The entry of an access-control subject goes with its DID, so whoever
     // deletes the DID must be able to write the entry.

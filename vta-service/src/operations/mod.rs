@@ -91,6 +91,7 @@ pub mod internal_authority;
 /// Answering a person's invitation: the invitee's side (`vta/events/invited/*`,
 /// VTI-PEV-032 – 036).
 pub mod invited_events;
+pub(crate) mod key_authority;
 pub mod key_custody;
 #[cfg(feature = "webvh")]
 pub mod key_record_check;

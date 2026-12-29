@@ -71,6 +71,9 @@ pub struct UpdatePlan {
     /// means the update is a cross-context proposal — executable only via a
     /// consented delegation from an approver who holds that context.
     pub requester_authorized: bool,
+    /// What the update needs of whoever approves it for a requester without it.
+    #[serde(skip)]
+    pub(crate) needs: crate::operations::key_authority::Needs,
 }
 
 impl UpdatePlan {
@@ -208,6 +211,9 @@ mod tests {
             path_counter_pin: 7,
             subject_context: "ctx-test".into(),
             requester_authorized: true,
+            needs: crate::operations::key_authority::Needs {
+                change: crate::operations::key_authority::Change::Other,
+            },
         }
     }
 

@@ -81,6 +81,7 @@ use crate::error::AppError;
 use crate::operations::dids::plans::{PlanStore, PreviewError};
 use crate::operations::dids::role_keys::mint_pending;
 use crate::operations::dids::{self, DidStores};
+use crate::operations::key_authority;
 use crate::webvh_store;
 
 /// The audit action of a raise (CONVENTIONS §12).
@@ -482,6 +483,16 @@ async fn upgrade(
         return Err(KeyRoleUpgradeError::Denied(format!(
             "raising the key assurance level of {did} needs the super-admin role"
         )));
+    }
+    if let Some(why) = key_authority::refusal(
+        auth,
+        Some(&context_id),
+        key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?
+    {
+        return Err(KeyRoleUpgradeError::Denied(why));
     }
     let profile = vta_key_roles::require_eligible(summary.method)?;
     if !matches!(summary.method, "webvh" | "scid:vh") {

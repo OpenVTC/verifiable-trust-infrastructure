@@ -1069,7 +1069,9 @@ impl Rig {
             host_copies,
             webs: Some(&settler),
         };
-        crate::operations::contexts::delete_context(
+        #[cfg(feature = "hcp")]
+        let hcp = crate::operations::contexts::hcp_guard_for_tests(&self.state);
+        let deletion = crate::operations::contexts::delete_context(
             &ks,
             &self.auth,
             CTX,
@@ -1077,9 +1079,10 @@ impl Rig {
             "test",
             Some(&cleanup),
             #[cfg(feature = "hcp")]
-            &crate::operations::contexts::hcp_guard_for_tests(&self.state),
-        )
-        .await
+            &hcp,
+        );
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        with_dispatch(&self.state, ClaimsSource::Unbacked, Vec::new(), deletion).await
     }
 }
 
@@ -1323,4 +1326,52 @@ async fn vti_ctx_028_an_initiator_may_not_set_a_did_webs_primary() {
         .run(uris::TASK_VTA_WEBS_DIDS_CREATE_0_1, create_payload())
         .await);
     assert!(created["did"].as_str().unwrap().starts_with("did:webs:"));
+}
+
+/// A narrowed administrator changes and deletes a did:webs with `key-mint` only
+/// (`operations::key_authority`).
+#[tokio::test]
+async fn a_change_to_a_did_webs_needs_key_mint() {
+    use vti_common::acl::{AclEntry, Capability, Role, store_acl_entry};
+    let mut rig = Rig::new().await;
+    let created = ok(&rig
+        .run(uris::TASK_VTA_WEBS_DIDS_CREATE_0_1, create_payload())
+        .await);
+    let did = created["did"].as_str().unwrap().to_string();
+    let before = serde_json::to_value(rig.record(&did).await).unwrap();
+    // From here on, on its entry rather than on claims of the node's own.
+    rig.auth.session_id = "session-1".into();
+    let hold = |rights: &[Capability]| {
+        let mut entry =
+            AclEntry::new(&rig.auth.did, Role::Admin, "test").with_contexts(vec![CTX.into()]);
+        entry.capabilities = [&[Capability::RoomPresent], rights].concat();
+        let acl = rig.state.acl_ks.clone();
+        async move { store_acl_entry(&acl, &entry).await.unwrap() }
+    };
+    let asks = [
+        (
+            uris::TASK_VTA_WEBS_DIDS_UPDATE_0_1,
+            json!({ "did": did, "services": { "mediator": false, "tsp": true } }),
+        ),
+        (
+            uris::TASK_VTA_WEBS_DIDS_ROTATE_KEYS_0_1,
+            json!({ "did": did }),
+        ),
+        (uris::TASK_VTA_WEBS_DIDS_DELETE_0_1, json!({ "did": did })),
+    ];
+    hold(&[Capability::KeyExport]).await;
+    for (uri, payload) in &asks {
+        let b = body(&rig.run(uri, payload.clone()).await).to_string();
+        assert!(b.contains("is not open to"), "{uri}: {b}");
+        assert!(b.contains("key-mint"), "{uri}: {b}");
+    }
+    assert_eq!(
+        serde_json::to_value(rig.record(&did).await).unwrap(),
+        before
+    );
+    assert!(rig.host.deleted.lock().unwrap().is_empty());
+    hold(&[Capability::KeyMint]).await;
+    for (uri, payload) in &asks {
+        ok(&rig.run(uri, payload.clone()).await);
+    }
 }

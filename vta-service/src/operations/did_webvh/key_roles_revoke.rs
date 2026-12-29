@@ -104,6 +104,7 @@ use crate::operations::dids::role_keys::{
     MintError, bindings_for, mint_pending, removal_scope, schedule,
 };
 use crate::operations::dids::{self, DidStores};
+use crate::operations::key_authority;
 use crate::operations::key_custody::key_out_of_force;
 use crate::webvh_store;
 
@@ -522,6 +523,16 @@ async fn revoke(
     // key is read (#3271 review).
     if !may_revoke(auth, role, &context_id) {
         return Err(denied(role, did, &context_id));
+    }
+    if let Some(why) = key_authority::refusal(
+        auth,
+        Some(&context_id),
+        key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?
+    {
+        return Err(KeyRoleRevokeError::Denied(why));
     }
     check_members(
         role,

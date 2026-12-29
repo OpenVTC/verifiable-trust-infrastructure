@@ -1280,3 +1280,93 @@ async fn the_vta_opens_a_hybrid_ml_kem_1024_envelope_addressed_to_its_own_did() 
     sender_atm.graceful_shutdown().await;
     vta_atm.graceful_shutdown().await;
 }
+
+/// A narrowed administrator changes the keys, the document, the level and the
+/// posture of a key-role identity with `key-mint` only
+/// (`operations::key_authority`).
+#[tokio::test]
+async fn every_change_to_a_key_role_identity_needs_key_mint() {
+    use crate::auth::standing::{ClaimsSource, with_dispatch};
+    use crate::trust_tasks as tt;
+    use vti_common::acl::{AclEntry, Capability, store_acl_entry};
+
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let head = h.document(&did).await;
+    let update_key_free = with_site(head.clone());
+    let operational = head["keyRoles"]["operational"][0]
+        .as_str()
+        .or(head["authentication"][0].as_str())
+        .unwrap()
+        .to_string();
+
+    // The same caller, on its entry rather than on claims of the node's own.
+    let mut me = Caller::super_admin();
+    me.auth.session_id = "session-1".into();
+    let hold = |rights: Vec<Capability>| {
+        let mut entry = AclEntry::new(&me.auth.did, Role::Admin, "test");
+        entry.capabilities = [vec![Capability::RoomPresent], rights].concat();
+        let acl = h.state.acl_ks.clone();
+        async move { store_acl_entry(&acl, &entry).await.unwrap() }
+    };
+
+    const UPGRADE: &str = "https://trusttasks.org/spec/vta/dids/upgrade/1.2";
+    const POSTURE: &str = "https://trusttasks.org/spec/vta/dids/posture/set/1.0";
+    const RETIRE: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.2";
+    const REVOKE: &str = "https://trusttasks.org/spec/vta/dids/keys/revoke/1.2";
+    const ROTATE: &str = "https://trusttasks.org/spec/vta/dids/keys/rotate/1.2";
+    let asked = |uri: &'static str, payload: Value| {
+        let (state, auth) = (&h.state, &me.auth);
+        async move {
+            let doc = doc_with(&auth.did, uri, payload);
+            let handled = async {
+                match uri {
+                    ADD => handle_keys_add(state, auth, doc).await,
+                    RETIRE => tt::dids_keys_retire::handle_keys_retire(state, auth, doc).await,
+                    REVOKE => tt::dids_keys_revoke::handle_keys_revoke(state, auth, doc).await,
+                    ROTATE => tt::dids_keys_rotate::handle_keys_rotate(state, auth, doc).await,
+                    UPDATE => tt::dids_update::handle_update(state, auth, doc).await,
+                    UPGRADE => tt::dids_upgrade::handle_upgrade(state, auth, doc).await,
+                    _ => tt::dids_posture::handle_posture_set(state, auth, doc).await,
+                }
+            };
+            body(&with_dispatch(state, ClaimsSource::Unbacked, Vec::new(), handled).await)
+        }
+    };
+    let asks = [
+        (
+            ADD,
+            json!({ "did": did, "role": "operational", "keyType": "ed25519" }),
+        ),
+        (
+            RETIRE,
+            json!({ "did": did, "verificationMethod": operational }),
+        ),
+        (
+            REVOKE,
+            json!({ "did": did, "role": "operational", "verificationMethod": operational,
+                    "compromisedSince": "2026-01-01T00:00:00Z" }),
+        ),
+        (ROTATE, json!({ "did": did, "role": "operational" })),
+        (UPDATE, json!({ "did": did, "document": update_key_free })),
+        (
+            UPGRADE,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+        ),
+        (POSTURE, json!({ "did": did, "posture": "hybrid" })),
+    ];
+    for (rights, open) in [
+        (vec![], false),
+        (vec![Capability::KeyExport], false),
+        (vec![Capability::KeyMint], true),
+    ] {
+        hold(rights).await;
+        for (uri, payload) in &asks {
+            let b = asked(uri, payload.clone()).await.to_string();
+            assert_eq!(!b.contains("is not open to"), open, "{uri}: {b}");
+            assert_eq!(!b.contains("key-mint"), open, "{uri}: {b}");
+        }
+    }
+    assert_eq!(h.document(&did).await, head);
+}

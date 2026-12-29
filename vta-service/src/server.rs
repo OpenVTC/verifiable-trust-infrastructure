@@ -2334,6 +2334,7 @@ pub async fn run_with(
             if !enforcement {
                 warn_if_policies_unenforced(&app_state.policy_ks).await;
             }
+            crate::operations::key_authority::note_limited_administrators(&app_state.acl_ks).await;
         }
 
         // Fail-closed on missing identity (P0.9b). `init_auth` (inside

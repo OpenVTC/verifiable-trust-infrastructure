@@ -118,6 +118,13 @@ pub async fn realign_did_key_records(
     // the specification's answer "whether or not the VTA holds it", so a
     // refusal does not confirm that it does.
     super::hide_unreachable(auth, &record.context_id, did)?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        crate::operations::key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?;
 
     // The DID's own log, not a resolution: this agent published it, and a
     // repair that depends on the network is a repair that cannot run when the
@@ -481,10 +488,10 @@ mod tests {
             did: "did:key:z6MkRoomsAdmin".into(),
             role: Role::Admin,
             allowed_contexts: vec![context.into()],
-            session_id: "test".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         }
     }

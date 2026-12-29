@@ -14,7 +14,12 @@ managed by a VTA. Two operations sit on top of `didwebvh_rs::update_did`:
   Auth keys + pre-rotation rotate as a consequence.
 
 Both are exposed via three surfaces: REST, DIDComm, and `vta-sdk`'s
-`VtaClient`. ACL is `require_admin` scoped to the DID's context.
+`VtaClient`. The caller is an administrator of the DID's context whose own
+entry carries `key-mint`; an update whose document takes in a key, a
+relationship or a controller the document did not have needs `key-export` too.
+An entry limited to named keys (`allowed_keys`) changes no DID. A caller without
+the rights can still have one update approved
+([task consent](task-consent.md#who-may-approve)).
 
 ## Coupling rules
 

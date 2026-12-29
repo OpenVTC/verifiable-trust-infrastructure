@@ -571,7 +571,7 @@ pub fn validate_claim_by(
 ///   it, nor one that never expires;
 /// - **approve scope** — every context granted must be one the caller could
 ///   itself confer in: by its own approve scope, or by administrative standing
-///   there (the predicate the consent gate uses, [`acl_entry_can_confer`]).
+///   there with the rights an approval carries (`operations::key_authority`).
 ///
 /// Without this a narrowed administrator widens itself in one step: it cannot
 /// edit its own entry, but it can create one for another DID it controls,
@@ -820,24 +820,40 @@ fn validate_within_caller(
         )));
     }
 
-    if let ApproveScope::Contexts(cs) = &target.approve_scope {
-        // The caller as it acts now: the token's role and contexts, with the
-        // row's approve scope.
-        let acting = AclEntry {
-            role: auth.role.clone(),
-            allowed_contexts: auth.allowed_contexts.clone(),
-            ..caller.clone()
-        };
-        let cannot: Vec<&String> = cs
-            .iter()
-            .filter(|c| !acl_entry_can_confer(&acting, c))
-            .collect();
-        if !cannot.is_empty() {
-            return Err(AppError::Forbidden(format!(
-                "you cannot confer approve authority in {cannot:?}: you neither approve nor \
-                 administer there yourself (VTI-ACL-042)"
-            )));
+    // Approve authority carries any change to a context's DIDs and keys, so an
+    // administrator gives it only with the rights to make one; `all` is asked
+    // for an unrestricted role already ([`validate_approve_scope_grant`]).
+    let administers = || {
+        use super::key_authority::{Change, lacks};
+        lacks(auth, Some(caller), Change::TakesIn).is_none()
+    };
+    // The caller as it acts now: the token's role and contexts, with the
+    // row's approve scope.
+    let acting = AclEntry {
+        role: auth.role.clone(),
+        allowed_contexts: auth.allowed_contexts.clone(),
+        ..caller.clone()
+    };
+    let cannot = match &target.approve_scope {
+        ApproveScope::None => Vec::new(),
+        ApproveScope::All if caller.approve_scope == ApproveScope::All || administers() => {
+            Vec::new()
         }
+        ApproveScope::All => vec!["all contexts"],
+        ApproveScope::Contexts(cs) => cs
+            .iter()
+            .filter(|c| {
+                !(caller.approve_scope.covers(c)
+                    || acl_entry_can_confer(&acting, c) && administers())
+            })
+            .map(String::as_str)
+            .collect(),
+    };
+    if !cannot.is_empty() {
+        return Err(AppError::Forbidden(format!(
+            "you cannot confer approve authority in {cannot:?}: you neither approve there \
+             yourself nor administer it with key-export and key-mint (VTI-ACL-042)"
+        )));
     }
     Ok(())
 }
@@ -6400,8 +6416,11 @@ mod tests {
         let delete = |auth: AuthClaims| {
             let state = state.clone();
             async move {
-                crate::operations::contexts::delete_context(
-                    &crate::operations::keyspaces_from_app_state(&state),
+                let ks = crate::operations::keyspaces_from_app_state(&state);
+                #[cfg(feature = "hcp")]
+                let hcp = crate::operations::contexts::hcp_guard_for_tests(&state);
+                let deletion = crate::operations::contexts::delete_context(
+                    &ks,
                     &auth,
                     "ctx-x",
                     true,
@@ -6409,9 +6428,10 @@ mod tests {
                     #[cfg(feature = "webvh")]
                     None,
                     #[cfg(feature = "hcp")]
-                    &crate::operations::contexts::hcp_guard_for_tests(&state),
-                )
-                .await
+                    &hcp,
+                );
+                use crate::auth::standing::{ClaimsSource, with_dispatch};
+                with_dispatch(&state, ClaimsSource::Unbacked, Vec::new(), deletion).await
             }
         };
         let err = delete(super_admin(writer)).await.expect_err("refused");

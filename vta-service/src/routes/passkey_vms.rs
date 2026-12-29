@@ -89,8 +89,8 @@ pub async fn enroll_challenge_handler(
     let auth = admin_now(&state, auth).await?;
     crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth).await?;
     ensure_webauthn_enabled(&state).await?;
-    let config = state.config.read().await;
-    let result = operations::passkey_vms::start_enrollment(
+    let config = state.config.read().await.clone();
+    let start = operations::passkey_vms::start_enrollment(
         &state.webvh_ks,
         &state.passkey_vms_ks,
         operations::subject_authority::Subjects::from_state(&state),
@@ -100,8 +100,8 @@ pub async fn enroll_challenge_handler(
         &body.did,
         body.label,
         "rest",
-    )
-    .await?;
+    );
+    let result = standing::with_dispatch(&state, ClaimsSource::Bearer, Vec::new(), start).await?;
     Ok(Json(result))
 }
 

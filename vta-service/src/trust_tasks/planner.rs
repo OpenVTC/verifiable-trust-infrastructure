@@ -48,6 +48,10 @@ pub struct TaskPlan {
     /// signal — always extract via the `Option<TaskPlan>`-aware path in the gate.
     #[serde(default = "default_true")]
     pub requester_authorized: bool,
+    /// What the task needs of an approver who confers it. `None`: not known, and
+    /// the most is asked for.
+    #[serde(skip)]
+    pub(crate) needs: Option<crate::operations::key_authority::Needs>,
 }
 
 fn default_true() -> bool {
@@ -110,9 +114,16 @@ async fn plan_webvh_update(
         .ok_or_else(|| AppError::Internal("DID resolver not available".into()))?;
     let deps = did_webvh::WebvhDeps::from_app_state(state, did_resolver);
 
-    let plan = did_webvh::plan_did_webvh_update(&deps, auth, &req.did, options)
-        .await
-        .map_err(dry_run_error)?;
+    // The gate runs before the handler's own dispatch. A plan reads the
+    // caller's entry and changes nothing, so it asks about no session.
+    let plan = crate::auth::standing::with_dispatch(
+        state,
+        crate::auth::standing::ClaimsSource::Unbacked,
+        Vec::new(),
+        did_webvh::plan_did_webvh_update(&deps, auth, &req.did, options),
+    )
+    .await
+    .map_err(dry_run_error)?;
 
     Ok(TaskPlan {
         effects: plan.to_effects(),
@@ -125,6 +136,7 @@ async fn plan_webvh_update(
         },
         subject_context: Some(plan.subject_context.clone()),
         requester_authorized: plan.requester_authorized,
+        needs: Some(plan.needs),
     })
 }
 
@@ -166,8 +178,8 @@ fn dry_run_error(err: crate::operations::did_webvh::UpdateDidWebvhError) -> AppE
 /// in the same context may have advanced the derivation counter so that the run
 /// would now install a key nobody approved.
 ///
-/// Returns `Err` describing what moved. A handler with no planner has nothing to
-/// re-check and passes.
+/// Returns the plan as it is now, or `Err` describing what moved. A handler with
+/// no planner has nothing to re-check and passes, with no plan.
 pub(super) async fn assert_plan_still_holds(
     state: &AppState,
     auth: &AuthClaims,
@@ -175,14 +187,15 @@ pub(super) async fn assert_plan_still_holds(
     payload: &Value,
     approved_pin: Option<&StatePin>,
     approved_guards: &Guards,
-) -> Result<(), String> {
+) -> Result<Option<TaskPlan>, String> {
     let current = match plan_task(state, auth, type_uri, payload).await {
         Ok(Some(p)) => p,
         // Nothing to re-check.
-        Ok(None) => return Ok(()),
+        Ok(None) => return Ok(None),
         Err(e) => return Err(format!("could not re-plan the task at execution: {e}")),
     };
-    check_unchanged(approved_pin, approved_guards, &current)
+    check_unchanged(approved_pin, approved_guards, &current)?;
+    Ok(Some(current))
 }
 
 /// Compare what the approver was shown against what would happen now.
@@ -242,6 +255,7 @@ mod tests {
             guards: guards(counter),
             subject_context: None,
             requester_authorized: true,
+            needs: None,
         }
     }
 

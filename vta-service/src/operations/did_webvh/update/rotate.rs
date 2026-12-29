@@ -146,6 +146,14 @@ pub async fn rotate_did_webvh_keys(
             record.context_id
         ))
     })?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        crate::operations::key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await
+    .map_err(UpdateDidWebvhError::from_key_authority)?;
     // A key-role identity is refused here, before any key is minted, as well
     // as in the update it would end in: its keys change only through the
     // key-role tasks (VTI-KEY-113, VTI-KEY-180).

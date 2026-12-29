@@ -170,8 +170,14 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "standing::with_dispatch(",
+        "trust_tasks/planner.rs",
+        1,
+        "a plan, which changes nothing",
+    ),
+    (
+        "standing::with_dispatch(",
         "routes/passkey_vms.rs",
-        2,
+        3,
         "a passkey added to or taken from a DID over REST",
     ),
     (

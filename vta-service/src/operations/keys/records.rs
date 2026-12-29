@@ -383,6 +383,14 @@ pub async fn import_key(
         ));
     };
 
+    crate::operations::key_authority::require(
+        auth,
+        context_id.as_deref(),
+        crate::operations::key_authority::Change::Other,
+        "a key import",
+    )
+    .await?;
+
     // Validate key bytes and derive public key
     let mut private_bytes = params.private_key_bytes;
     let (public_key, key_type_str) = match params.key_type {
@@ -1409,6 +1417,13 @@ async fn revoke(
     // in its own namespace (VTI-B084).
     let stored_id = record.key_id.clone();
     let key_id = stored_id.as_str();
+    crate::operations::key_authority::require(
+        auth,
+        record.context_id.as_deref(),
+        crate::operations::key_authority::Change::Other,
+        "a key revocation",
+    )
+    .await?;
     let store_key = keys::store_key(key_id);
 
     // A key published in a role of an identity is withdrawn with the document,

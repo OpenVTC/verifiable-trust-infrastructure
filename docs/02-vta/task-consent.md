@@ -212,6 +212,15 @@ then refuses it for want of approve authority.
 
 The same authority lets an approval **confer** a context the requester lacks
 (delegation), resolved from live ACL state at the moment the grant is minted.
+It confers in the same way the rights a DID update needs (`key-mint`, and
+`key-export` for a key the caller chose) on an administrator whose own entry
+does not carry them, for the update shown and no other. An approver confers
+where its approve scope covers the context, or where it administers the context
+and holds those rights itself. The requester confers nothing on itself, even
+where the rule lets it approve, and neither does an entry it made or could
+write. With no such approver the update is refused. In turn, an administrator
+gives another entry an approve scope only where its own approve scope covers it,
+or where it holds both rights.
 A request the node raises for one bound approver (below) is not a consent
 rule's, and is not held to approve scope.
 

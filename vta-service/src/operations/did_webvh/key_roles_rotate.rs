@@ -82,6 +82,7 @@ use crate::operations::dids::role_keys::{
     MintError, bindings_for, mint_pending, schedule, schedules_for,
 };
 use crate::operations::dids::{self, DidStores};
+use crate::operations::key_authority;
 use crate::webvh_store;
 
 /// The audit action of a rotation (CONVENTIONS §12).
@@ -559,6 +560,16 @@ async fn rotate(
                 format!("the admin role in context `{context_id}`")
             }
         )));
+    }
+    if let Some(why) = key_authority::refusal(
+        auth,
+        Some(&context_id),
+        key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?
+    {
+        return Err(KeyRoleRotateError::Denied(why));
     }
     vta_key_roles::require_eligible(summary.method)?;
     if !matches!(summary.method, "webvh" | "scid:vh") {
