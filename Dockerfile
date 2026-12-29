@@ -127,8 +127,10 @@ USER vta
 EXPOSE 8100
 VOLUME ["/var/lib/vta"]
 
+# `/livez`, not `/health`: only it fails once the store is poisoned, which a
+# restart cures (docs/04-reference/health-probes.md).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD wget -qO- http://localhost:8100/health || exit 1
+    CMD wget -qO- http://localhost:8100/livez || exit 1
 
 ENTRYPOINT ["/usr/local/bin/vta"]
 CMD ["--config", "/etc/vta/config.toml"]
