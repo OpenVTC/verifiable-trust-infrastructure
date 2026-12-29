@@ -362,7 +362,8 @@ pub(super) async fn load_vta_trust_bundle(
                 .resolve(vta_did)
                 .await
                 .map_err(|e| AppError::Internal(format!("resolve VTA DID '{vta_did}': {e}")))?;
-            // What was made is given to a caller who still may.
+            // Asked before the caller's entry may be replaced; what is sealed
+            // afterwards is given to it.
             crate::auth::standing::recheck(auth).await?;
             serde_json::to_value(&resolved.doc)
                 .map_err(|e| AppError::Internal(format!("serialize VTA DID doc: {e}")))?
