@@ -19,6 +19,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use vta_sdk::did_scid::strip_src;
 use vta_sdk::key_assurance::persona::persona_key_use;
 use vta_sdk::trust_task_proof::{ProofPurpose, purpose::authorised_method};
 use vti_webauthn::{
@@ -57,13 +58,16 @@ impl VtaVmResolver {
         Self { did_resolver }
     }
 
-    /// Refuse a method that is not an enrolled passkey.
+    /// Refuse a method that the DID's document does not name as a passkey.
     ///
     /// A signature shows only that a P-256 key made it, and a DID may list one
-    /// held in software. What tells a passkey apart is its name, which every
-    /// enrolment derives from the credential, or the `authenticator` role the
-    /// document binds it to.
-    pub async fn require_enrolled(
+    /// held in software. A passkey's method carries the name every enrolment
+    /// derives from its credential, or the document binds it to the
+    /// `authenticator` role.
+    ///
+    /// Both are what the document says of the key. `[webauthn.require]` asks
+    /// for more.
+    pub async fn require_passkey_method(
         &self,
         vm_url: &str,
         credential_id: &[u8],
@@ -77,12 +81,13 @@ impl VtaVmResolver {
             .resolve(did)
             .await
             .map_err(|e| ResolverError::UnresolvableDid(format!("{e}")))?;
-        if is_authenticator(&resolved.doc, vm_url) {
+        // The document names its methods without a `did:scid` locator.
+        if is_authenticator(&resolved.doc, &strip_src(vm_url)) {
             return Ok(());
         }
         Err(ResolverError::MalformedVm(
-            "not an enrolled passkey: its name is not the credential's and it is not bound to \
-             the authenticator role"
+            "the method is not named after its credential and is not bound to the authenticator \
+             role"
                 .into(),
         ))
     }

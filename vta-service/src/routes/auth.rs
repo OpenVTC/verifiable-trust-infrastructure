@@ -261,7 +261,7 @@ pub async fn passkey_login_finish(
             .await
             .map_err(|e| refuse(&format!("assertion verification failed: {e}")))?;
     resolver
-        .require_enrolled(&req.verification_method, &assertion.credential_id)
+        .require_passkey_method(&req.verification_method, &assertion.credential_id)
         .await
         .map_err(|e| refuse(&e.to_string()))?;
 
@@ -776,13 +776,13 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN, "certified: {body}");
     }
 
-    /// Only an enrolled passkey signs in: a method named after the credential
-    /// that answers, as every enrolment names it, or one the document binds to
+    /// What signs in is a method named after the credential that answers, as
+    /// every enrolment names it, or one the document binds to
     /// the `authenticator` role.
     /// Any other P-256 key under `authentication` may be held in software, and
     /// a sign-in with it is not a second factor.
     #[tokio::test]
-    async fn passkey_login_takes_only_an_enrolled_passkey() {
+    async fn passkey_login_takes_only_a_method_named_as_a_passkey() {
         const RP_ID: &str = "vta.test";
         const ORIGIN: &str = "https://vta.test";
         let authenticator = SoftAuthenticator::new(0x76);
