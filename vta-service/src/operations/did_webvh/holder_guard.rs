@@ -234,7 +234,9 @@ impl Holding {
     }
 }
 
-/// Whether two DIDs name one identity (a did:scid and its log DID alike).
+/// Whether two DIDs name one identity (a did:scid and its log DID alike). For a
+/// check that asks for more on a match; one that a match skips compares the DID
+/// itself.
 pub fn same_identity(a: &str, b: &str) -> bool {
     crate::operations::standing_documents::same_subject(a, b)
 }

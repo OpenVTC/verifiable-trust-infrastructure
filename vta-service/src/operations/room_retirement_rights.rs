@@ -31,6 +31,10 @@
 //!
 //! # When it is asked
 //!
+//! The access-control entry is asked about as the retirement is requested or repeated. One
+//! given to the DID between the request and its publication is not: the
+//! deactivation is signed by then.
+//!
 //! On every request that has a step left to do, a repeat that resumes one
 //! included. What the DID asked for then is kept in the retirement's record
 //! (`Retirement::asked`), and the retry owner, which has no caller, carries on

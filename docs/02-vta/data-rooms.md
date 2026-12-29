@@ -2663,7 +2663,8 @@ such a change does: `key-mint`, as an administrator of the DID's trust context
 from another DID you already had, is one of those. So is a room whose DID a trust
 context acts as. Your VTA's own DID asks for an administrator of the whole VTA whose
 entry is not narrowed. If the DID has an access-control entry, you must be able to write
-that entry too, as to delete the DID. An approval does not stand in for any of this:
+that entry too, as to delete the DID. That is asked when you request the retirement: an
+entry the DID is given after that does not stop it. An approval does not stand in for any of this:
 whoever asks for the retirement holds it. A retirement that stopped part way asks again when you repeat
 it, and your VTA carries it on by itself only if whoever asked for it held this. Such
 a retirement recorded by an earlier version waits for a repeat by somebody who does.
