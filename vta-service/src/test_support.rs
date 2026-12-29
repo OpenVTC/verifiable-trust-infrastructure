@@ -1894,7 +1894,6 @@ async fn build_test_app_sealed_with(
         // loopback endpoints. Stated here rather than through the process-wide
         // switch, so it is this state's and nothing else's.
         endpoint_policy: vta_sdk::http::EndpointPolicy::private_allowed(),
-        #[cfg(feature = "rest")]
         metrics_handle: None,
     };
     // As `server::build_app_state` does: the bridge signs what this VTA sends a

@@ -25,6 +25,7 @@ use tokio::sync::{RwLock, watch};
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "rest")]
 use tower_http::trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer};
+#[cfg(feature = "rest")]
 use tracing::Level;
 use tracing::{debug, error, info, warn};
 
@@ -474,7 +475,6 @@ pub struct AppState {
     /// listen on loopback states its own.
     pub endpoint_policy: vta_sdk::http::EndpointPolicy,
     /// Prometheus metrics handle for rendering `/metrics` endpoint.
-    #[cfg(feature = "rest")]
     pub metrics_handle: Option<crate::metrics::PrometheusHandle>,
 }
 
@@ -595,7 +595,6 @@ pub struct AppStateParts {
     /// [`vta_sdk::http::EndpointPolicy::process_default`].
     pub endpoint_policy: Option<vta_sdk::http::EndpointPolicy>,
     /// Prometheus handle for `/metrics`. `None` → no metrics rendering.
-    #[cfg(feature = "rest")]
     pub metrics_handle: Option<crate::metrics::PrometheusHandle>,
 }
 
@@ -1317,7 +1316,6 @@ pub async fn build_app_state(
         endpoint_policy: parts
             .endpoint_policy
             .unwrap_or_else(vta_sdk::http::EndpointPolicy::process_default),
-        #[cfg(feature = "rest")]
         metrics_handle: parts.metrics_handle,
     };
     // The bridge signs under the live ids, so a switch to changed ids
@@ -1439,7 +1437,8 @@ pub async fn run_with(
         #[cfg_attr(not(feature = "didcomm"), allow(unused_variables))]
         flush_queues,
         shutdown: external_shutdown,
-        rest_listener: supplied_rest_listener,
+        #[cfg_attr(not(feature = "rest"), allow(unused_variables))]
+            rest_listener: supplied_rest_listener,
     } = options;
     // Fail fast on a broken config rather than booting a half-started
     // service that passes a port-liveness check but can't function (P0.9).
@@ -1685,7 +1684,6 @@ pub async fn run_with(
     // can only be set once — installing it inside the restart loop panics
     // the REST thread on the second iteration with FailedToSetGlobalRecorder.
     // The handle is cloned into each iteration's AppState below.
-    #[cfg(feature = "rest")]
     let metrics_handle = if rest_enabled {
         Some(crate::metrics::install())
     } else {
@@ -1874,7 +1872,6 @@ pub async fn run_with(
                 #[cfg(any(feature = "didcomm", feature = "tsp"))]
                 didcomm_bridge: Some(didcomm_bridge.clone()),
                 endpoint_policy: None,
-                #[cfg(feature = "rest")]
                 metrics_handle: metrics_handle.clone(), // installed once, before the loop
             };
             build_app_state(

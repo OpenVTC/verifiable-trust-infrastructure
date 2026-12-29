@@ -426,6 +426,8 @@ you need. For example, a DIDComm-only deployment:
 vta-service = { path = "../vta-service", default-features = false, features = ["didcomm"] }
 ```
 
+CI builds this combination (`Feature combos (vta-service builds)`).
+
 ### 5. Examples
 
 - **`vta-service/src/main.rs`** — Simplest front-end. Opens local

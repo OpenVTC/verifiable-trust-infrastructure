@@ -1561,6 +1561,17 @@ jobs:
       - name: vta-service rest only
         run: cargo clippy -p vta-service --no-default-features --features rest --all-targets -- -D warnings
 
+      # Mediator transports only, no REST: the DIDComm-only build that
+      # docs/01-concepts/architecture.md shows, then the `vta` binary with both
+      # transports. No `--all-targets`: the test targets' dev-dependencies turn
+      # `rest` on again, which is how both sat broken unnoticed. The first is a
+      # `check` because without `webvh` some helpers have no caller.
+      - name: vta-service didcomm only
+        run: cargo check -p vta-service --no-default-features --features didcomm
+
+      - name: vta-service without rest
+        run: cargo clippy -p vta-service --no-default-features --features setup,keyring,didcomm,tsp,cli-synthesis -- -D warnings
+
       # TSP *without* DIDComm — the combination the `tsp = ["didcomm"]` feature
       # edge used to make unbuildable. `-D warnings` for the same reason as the
       # REST-only step above: the dead code this build exposes (DIDComm-only
