@@ -733,6 +733,48 @@ async fn a_manager_of_one_criterion_is_not_asked_about_a_vetter() {
     let rec = items_of_kind(state, KIND_VETTER_REVIEW).await.remove(0);
     let deciders: Vec<&str> = rec.approvers.iter().map(|s| s.did.as_str()).collect();
     assert_eq!(deciders, vec![a.did.as_str()]);
+    // Not at a later sweep either.
+    super::queues::refresh_slots(state).await.unwrap();
+    assert!(item(state, &rec.id).await.slot(&lead.did).is_none());
+}
+
+/// Nor may one decide who was asked while they managed all of it.
+#[tokio::test]
+async fn one_who_manages_a_criterion_now_no_longer_decides_about_a_vetter() {
+    use super::summary::KIND_VETTER_REVIEW;
+    use crate::acl::{CapRef, Capability, CapabilityScope, ResourceQualifier};
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    admin(state).await;
+    let lead = Party::new();
+    let whole = AdminAuthority::for_role(AdminRole::VettingLead);
+    seed(state, &lead.did, whole.clone()).await;
+    let m = Party::new();
+    seed(state, &m.did, AdminAuthority::none()).await;
+    let member = get_member(&state.members_ks, &m.did)
+        .await
+        .unwrap()
+        .unwrap();
+    super::queues::raise_vetter_review(state, &member, Uuid::new_v4())
+        .await
+        .unwrap();
+    let rec = items_of_kind(state, KIND_VETTER_REVIEW).await.remove(0);
+    assert!(rec.slot(&lead.did).is_some());
+
+    let mut one = whole;
+    let criterion = ResourceQualifier::Criterion("vetted".into());
+    one.capabilities = CapabilityScope::Listed {
+        grants: vec![CapRef::new(Capability::VettingManage, Some(criterion)).into()],
+    };
+    seed(state, &lead.did, one).await;
+    for approve in [true, false] {
+        let refused = decide_as(state, &lead.did, &rec.id, approve, None).await;
+        assert!(
+            matches!(refused, Err(super::DecisionError::NotAnApprover)),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(item(state, &rec.id).await.status, Status::Open);
 }
 
 /// A decided question is not asked again.
@@ -756,6 +798,10 @@ async fn a_vetter_review_is_asked_until_it_is_decided() {
         assert_eq!(items_of_kind(state, KIND_VETTER_REVIEW).await.len(), 1);
     }
     let rec = items_of_kind(state, KIND_VETTER_REVIEW).await.remove(0);
+    // Stored as an act of its own.
+    let stored = state.admin_actions_ks.get(super::action_key(&rec.id));
+    let stored: serde_json::Value = stored.await.unwrap().unwrap();
+    assert_eq!(stored["act"], "vetterReview");
     decide_as(state, &a.did, &rec.id, false, None)
         .await
         .unwrap();

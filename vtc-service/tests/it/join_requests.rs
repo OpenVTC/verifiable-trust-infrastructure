@@ -3694,11 +3694,12 @@ async fn an_origin_that_is_not_on_record_is_unknown() {
             }
         }
         // The move itself is on record beside the member records.
-        for (seed, via) in [(founder, "unknown"), (moved, "open")] {
-            let facts = eligibility_of(&fix, seed).await;
-            assert_eq!(serde_json::to_value(&facts).unwrap()["admittedVia"], via);
-            assert_eq!(facts.depth, None);
-        }
+        let facts =
+            vtc_service::vetting::auto_grant::eligibility_facts(&fix.state, chrono::Utc::now())
+                .await;
+        let refused = facts.expect_err("an unknown origin").to_string();
+        assert!(refused.contains(&did_key_secret(founder).0), "{refused}");
+        assert!(!refused.contains(&did_key_secret(moved).0), "{refused}");
         let sweep = run_sweep(&fix.state).await.unwrap();
         assert_eq!((sweep.granted, sweep.revoked, sweep.errors), (0, 1, 0));
 

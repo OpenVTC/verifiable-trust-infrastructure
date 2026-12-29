@@ -461,7 +461,28 @@ fn wire_key(wire: &str) -> String {
 }
 
 async fn load(state: &AppState, id: &str) -> Result<Option<ActionRecord>, AppError> {
-    state.admin_actions_ks.get(action_key(id)).await
+    let stored = state.admin_actions_ks.get(action_key(id)).await?;
+    Ok(stored.map(from_stored).transpose()?)
+}
+
+/// How the act of a vetter review is stored: as an act of its own, which
+/// [`Act`] has from the next minor version on. A record then reads the same in
+/// both, and an earlier version passes over it.
+const STORED_VETTER_REVIEW: &str = "vetterReview";
+
+fn to_stored(rec: &ActionRecord) -> serde_json::Result<Value> {
+    let mut stored = serde_json::to_value(rec)?;
+    if queues::is_vetter_review(rec) {
+        stored["act"] = STORED_VETTER_REVIEW.into();
+    }
+    Ok(stored)
+}
+
+fn from_stored(mut stored: Value) -> serde_json::Result<ActionRecord> {
+    if stored["act"] == STORED_VETTER_REVIEW {
+        stored["act"] = serde_json::to_value(Act::VettingReview)?;
+    }
+    serde_json::from_value(stored)
 }
 
 /// Write `rec`, and keep its subject's suspension marker in step with it
@@ -517,7 +538,7 @@ async fn save(state: &AppState, rec: &ActionRecord) -> Result<(), AppError> {
     }
     state
         .admin_actions_ks
-        .insert(action_key(&rec.id), rec)
+        .insert(action_key(&rec.id), &to_stored(rec)?)
         .await?;
     if !suspends {
         lift_suspension(state, rec).await?;
@@ -678,7 +699,7 @@ pub(crate) async fn all(state: &AppState) -> Result<Vec<ActionRecord>, AppError>
         .prefix_iter_raw(ACTION_PREFIX.as_bytes().to_vec())
         .await?
     {
-        match serde_json::from_slice::<ActionRecord>(&value) {
+        match serde_json::from_slice(&value).and_then(from_stored) {
             Ok(r) => out.push(r),
             Err(e) => debug!(error = %e, "action list: unreadable record"),
         }
@@ -1768,9 +1789,10 @@ pub(crate) struct Tally {
 }
 
 pub(crate) async fn tally(state: &AppState, rec: &ActionRecord) -> Result<Tally, AppError> {
-    let now_eligible = admin_consent::approvers_for(
+    let now_eligible = admin_consent::approvers_for_record(
         state,
         rec.act,
+        &rec.type_uri,
         &rec.stake,
         &rec.requester,
         &rec.subject,
@@ -1890,9 +1912,17 @@ pub(crate) async fn recheck_cooling_off(
     }
     let now = now_epoch();
     if !admin_consent::single_admin_mode(state).await
-        && !admin_consent::approvers_for(state, rec.act, &rec.stake, requester, subject, now)
-            .await?
-            .is_empty()
+        && !admin_consent::approvers_for_record(
+            state,
+            rec.act,
+            &rec.type_uri,
+            &rec.stake,
+            requester,
+            subject,
+            now,
+        )
+        .await?
+        .is_empty()
     {
         return Err(AppError::Conflict(
             "another holder of what is at stake can now consent to this, so it no longer lands \
@@ -1982,9 +2012,10 @@ async fn settle_with(
         if admin_consent::single_admin_mode(state).await {
             return Ok(false);
         }
-        let others = admin_consent::approvers_for(
+        let others = admin_consent::approvers_for_record(
             state,
             rec.act,
+            &rec.type_uri,
             &rec.stake,
             &rec.requester,
             &rec.subject,
@@ -2451,9 +2482,10 @@ pub(crate) async fn decide(
         if slot.did != approver {
             return Err(DecisionError::NotAnApprover);
         }
-        let eligible = admin_consent::approvers_for(
+        let eligible = admin_consent::approvers_for_record(
             state,
             rec.act,
+            &rec.type_uri,
             &rec.stake,
             &rec.requester,
             &rec.subject,
@@ -3261,9 +3293,10 @@ impl<'a> ViewCtx<'a> {
             .filter(|s| {
                 self.entries.iter().any(|e| {
                     e.did == s.did
-                        && admin_consent::may_decide(
+                        && admin_consent::may_decide_record(
                             e,
                             rec.act,
+                            &rec.type_uri,
                             &rec.act.stake_or_default(&rec.stake),
                             self.now,
                         )
@@ -4353,16 +4386,16 @@ pub(crate) async fn sign_requests(
             json!({ "applicant": rec.subject }),
             "Approving admits the applicant as a member; declining rejects the application.",
         ),
+        Act::VettingReview if queues::is_vetter_review(rec) => (
+            "vetterReview",
+            json!({ "member": rec.subject }),
+            "Approving names the member a vetter; declining leaves their automatic grant revoked.",
+        ),
         Act::VettingReview => (
             "vettingReview",
             json!({ "member": rec.subject }),
             "Approving keeps the member; declining starts their removal, which applies its own \
              rules.",
-        ),
-        Act::VetterReview => (
-            "vetterReview",
-            json!({ "member": rec.subject }),
-            "Approving names the member a vetter; declining leaves their automatic grant revoked.",
         ),
         Act::DirectAdmission => (
             "memberAdmission",

@@ -535,7 +535,7 @@ async fn wallet_invitation(fix: &Fixture, admin_did: &str, ttl: i64) -> (String,
         .await
         .unwrap()
         .map(|(_, bytes)| bytes);
-    vtc_service::install::write_invite_entry(
+    vtc_service::install::write_invite_entry_replacing(
         &fix.vtc.state.acl_ks,
         &fix.vtc.state.install_store,
         &minted.jti,

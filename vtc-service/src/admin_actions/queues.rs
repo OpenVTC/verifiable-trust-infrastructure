@@ -81,9 +81,14 @@ pub(crate) fn type_uri(act: Act) -> &'static str {
         Act::BreakGlassReview => summary::BREAK_GLASS_REVIEW_URI,
         Act::JoinReview => summary::JOIN_REVIEW_URI,
         Act::VettingReview => summary::VETTING_REVIEW_URI,
-        Act::VetterReview => summary::VETTER_REVIEW_URI,
         _ => "",
     }
+}
+
+/// Whether `rec` asks about a member's vetter grant, not about a withdrawal:
+/// both are reviews for who manages vetting.
+pub(super) fn is_vetter_review(rec: &ActionRecord) -> bool {
+    rec.type_uri == summary::VETTER_REVIEW_URI
 }
 
 fn join_key(id: Uuid) -> String {
@@ -111,11 +116,11 @@ fn new_challenge() -> String {
     )
 }
 
-fn slot_for(act: Act, payload: &Value, did: &str) -> Result<ApproverSlot, AppError> {
+fn slot_for(type_uri: &str, payload: &Value, did: &str) -> Result<ApproverSlot, AppError> {
     let challenge = new_challenge();
     Ok(ApproverSlot {
         did: did.to_string(),
-        wire_digest: task_consent::wire_digest(type_uri(act), payload, &challenge)?,
+        wire_digest: task_consent::wire_digest(type_uri, payload, &challenge)?,
         challenge,
     })
 }
@@ -134,6 +139,7 @@ async fn community_did(state: &AppState) -> String {
 /// What raising an item needs.
 struct QueueSpec {
     act: Act,
+    type_uri: &'static str,
     key: String,
     requester: String,
     subject: String,
@@ -149,11 +155,12 @@ struct QueueSpec {
 /// stop an administrator acting, and nobody asked for these.
 async fn raise(state: &AppState, spec: QueueSpec) -> Result<Option<String>, AppError> {
     let now = now_epoch();
-    let type_uri = type_uri(spec.act);
+    let type_uri = spec.type_uri;
     let digest = task_consent::payload_digest(type_uri, &spec.payload)?;
-    let deciders = admin_consent::approvers_for(
+    let deciders = admin_consent::approvers_for_record(
         state,
         spec.act,
+        type_uri,
         &spec.stake,
         &spec.requester,
         &spec.subject,
@@ -162,7 +169,7 @@ async fn raise(state: &AppState, spec: QueueSpec) -> Result<Option<String>, AppE
     .await?;
     let mut slots = Vec::with_capacity(deciders.len());
     for did in &deciders {
-        slots.push(slot_for(spec.act, &spec.payload, did)?);
+        slots.push(slot_for(type_uri, &spec.payload, did)?);
     }
     let rec = ActionRecord {
         id: format!("act-{}", uuid::Uuid::new_v4().simple()),
@@ -309,14 +316,7 @@ async fn resolution(state: &AppState, rec: &ActionRecord) -> Result<Resolution, 
                 ),
             }
         }
-        Act::VettingReview => {
-            let member = s("member");
-            match crate::members::storage::get_member(&state.members_ks, &member).await? {
-                Some(m) if m.removed_at.is_none() => Resolution::Pending,
-                _ => Resolution::Gone(format!("{member} is no longer a member")),
-            }
-        }
-        Act::VetterReview => {
+        Act::VettingReview if is_vetter_review(rec) => {
             use crate::vetting::vetters;
             let member = s("member");
             let by_hand = vetters::live_grant(state, &member, chrono::Utc::now())
@@ -327,6 +327,13 @@ async fn resolution(state: &AppState, rec: &ActionRecord) -> Result<Resolution, 
                     approved: true,
                     by: None,
                 },
+                Some(m) if m.removed_at.is_none() => Resolution::Pending,
+                _ => Resolution::Gone(format!("{member} is no longer a member")),
+            }
+        }
+        Act::VettingReview => {
+            let member = s("member");
+            match crate::members::storage::get_member(&state.members_ks, &member).await? {
                 Some(m) if m.removed_at.is_none() => Resolution::Pending,
                 _ => Resolution::Gone(format!("{member} is no longer a member")),
             }
@@ -427,7 +434,7 @@ pub(super) async fn decide(
                     latest.closed_message = reason.filter(|r| !r.trim().is_empty());
                 }
                 latest.result = Some(result);
-                if matches!(latest.act, Act::VettingReview | Act::VetterReview)
+                if latest.act == Act::VettingReview
                     && let Some(key) = latest.queue_key.as_deref()
                 {
                     // Decided here: never raised again for this withdrawal and
@@ -552,6 +559,19 @@ async fn execute(
             // The credentials went to the applicant; the item keeps the outcome.
             Ok(json!({ "requestId": response.request_id, "status": response.status }))
         }
+        Act::VettingReview if is_vetter_review(rec) => {
+            let member = p["member"].as_str().unwrap_or_default().to_string();
+            if !approve {
+                return Ok(json!({ "member": member, "granted": false }));
+            }
+            // `vtc/vetting/vetters/grant`, as the decider, with every check it makes.
+            let body = serde_json::from_value(json!({ "memberDid": member }))
+                .map_err(|e| format!("the grant could not be formed: {e}"))?;
+            let grant = crate::vetting::vetters::grant(state, decider, &body)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(grant.response).map_err(|e| e.to_string())
+        }
         Act::VettingReview => {
             let member = p["member"].as_str().unwrap_or_default().to_string();
             if approve {
@@ -596,19 +616,6 @@ async fn execute(
             .map_err(|e| e.to_string())?;
             serde_json::to_value(crate::members::ops::remove::RemoveResponse::from(outcome))
                 .map_err(|e| e.to_string())
-        }
-        Act::VetterReview => {
-            let member = p["member"].as_str().unwrap_or_default().to_string();
-            if !approve {
-                return Ok(json!({ "member": member, "granted": false }));
-            }
-            // `vtc/vetting/vetters/grant`, as the decider, with every check it makes.
-            let body = serde_json::from_value(json!({ "memberDid": member }))
-                .map_err(|e| format!("the grant could not be formed: {e}"))?;
-            let grant = crate::vetting::vetters::grant(state, decider, &body)
-                .await
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(grant.response).map_err(|e| e.to_string())
         }
         _ => Err("not a queue item".into()),
     }
@@ -657,6 +664,7 @@ fn join_spec(req: &crate::join::JoinRequest) -> QueueSpec {
     let act = Act::JoinReview;
     QueueSpec {
         act,
+        type_uri: type_uri(act),
         key: join_key(req.id),
         requester: req.applicant_did.clone(),
         subject: req.applicant_did.clone(),
@@ -743,6 +751,7 @@ fn break_glass_spec(u: &crate::git_ns::break_glass::Unratified) -> Option<QueueS
     );
     Some(QueueSpec {
         act: Act::BreakGlassReview,
+        type_uri: type_uri(Act::BreakGlassReview),
         key,
         // The administrator who broke the glass: shown it, never deciding it.
         requester: u.row.subject.clone(),
@@ -854,6 +863,7 @@ async fn try_raise_vetting_reviews(
                 state,
                 QueueSpec {
                     act,
+                    type_uri: type_uri(act),
                     key,
                     requester: community.clone(),
                     subject: member.clone(),
@@ -879,7 +889,7 @@ pub(crate) async fn raise_vetter_review(
     member: &crate::members::Member,
     grant: Uuid,
 ) -> Result<(), AppError> {
-    let act = Act::VetterReview;
+    let act = Act::VettingReview;
     let key = format!("vetter:{grant}");
     let done = state.admin_actions_ks.get_raw(done_key(&key)).await?;
     if done.is_some() {
@@ -889,6 +899,7 @@ pub(crate) async fn raise_vetter_review(
         state,
         QueueSpec {
             act,
+            type_uri: summary::VETTER_REVIEW_URI,
             key,
             requester: community_did(state).await,
             subject: member.did.clone(),
@@ -956,9 +967,10 @@ pub(crate) async fn refresh_slots(state: &AppState) -> Result<(), AppError> {
         if rec.category != Category::Queue || rec.status != Status::Open {
             continue;
         }
-        let deciders = admin_consent::approvers_for(
+        let deciders = admin_consent::approvers_for_record(
             state,
             rec.act,
+            &rec.type_uri,
             &rec.stake,
             &rec.requester,
             &rec.subject,
@@ -968,7 +980,7 @@ pub(crate) async fn refresh_slots(state: &AppState) -> Result<(), AppError> {
         let mut changed = false;
         for did in deciders {
             if rec.slot(&did).is_none() {
-                let slot = slot_for(rec.act, &rec.payload, &did)?;
+                let slot = slot_for(&rec.type_uri, &rec.payload, &did)?;
                 state
                     .admin_actions_ks
                     .insert_raw(wire_key(&slot.wire_digest), rec.id.as_bytes().to_vec())

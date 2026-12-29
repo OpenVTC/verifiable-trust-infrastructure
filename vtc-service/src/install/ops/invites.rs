@@ -554,7 +554,7 @@ pub(crate) async fn write_provisional_entry(
     floor: Option<u64>,
     replacing: Option<Vec<u8>>,
 ) -> Result<(), AppError> {
-    crate::install::write_invite_entry(
+    crate::install::write_invite_entry_replacing(
         &state.acl_ks,
         &state.install_store,
         jti,

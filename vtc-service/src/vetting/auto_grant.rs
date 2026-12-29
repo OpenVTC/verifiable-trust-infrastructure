@@ -209,9 +209,6 @@ pub enum AdmittedVia {
     Invitation,
     /// Admitted through a join request with neither.
     Open,
-    /// Nothing on record says how: neither a join request nor a direct
-    /// admission is found, as after a restore without the audit log.
-    Unknown,
 }
 
 /// The `input` the `vetter_eligibility` policy decides on, for one member.
@@ -234,21 +231,84 @@ pub struct EligibilityFacts {
     pub depth: Option<u32>,
 }
 
+/// [`EligibilityFacts`] as the sweep has them: also for a member of whom
+/// nothing on record says how they were admitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MemberFacts {
+    did: String,
+    status: String,
+    roles: Vec<String>,
+    tenure_days: i64,
+    #[serde(serialize_with = "or_unknown")]
+    admitted_via: Origin,
+    under_review: bool,
+    depth: Option<u32>,
+}
+
+/// How a member was admitted; `None` when nothing on record says so: neither a
+/// join request nor a direct admission is found, as after a restore without
+/// the audit log. A policy reads that as `unknown`.
+type Origin = Option<AdmittedVia>;
+
+fn or_unknown<S: serde::Serializer>(via: &Origin, s: S) -> Result<S::Ok, S::Error> {
+    match via {
+        Some(via) => via.serialize(s),
+        None => s.serialize_str("unknown"),
+    }
+}
+
+impl From<&EligibilityFacts> for MemberFacts {
+    fn from(f: &EligibilityFacts) -> Self {
+        Self {
+            did: f.did.clone(),
+            status: f.status.clone(),
+            roles: f.roles.clone(),
+            tenure_days: f.tenure_days,
+            admitted_via: Some(f.admitted_via),
+            under_review: f.under_review,
+            depth: f.depth,
+        }
+    }
+}
+
 /// What the admitting join request says about one member.
 struct Admission {
-    via: AdmittedVia,
+    via: Origin,
     counted_vetters: Vec<String>,
     under_review: bool,
 }
 
 /// The eligibility facts of every active member.
+///
+/// Refused when nothing on record says how one of them was admitted, which
+/// [`AdmittedVia`] cannot tell. The sweep itself puts such a member to the
+/// policy as `unknown`.
 pub async fn eligibility_facts(
     state: &AppState,
     now: DateTime<Utc>,
 ) -> Result<Vec<EligibilityFacts>, AppError> {
     let history = member_history(&state.audit_ks, &state.audit_index_ks).await?;
     let moves = Moves::read(state, &history.moves).await?;
-    facts_from(state, now, &history, &moves).await
+    facts_from(state, now, &history, &moves)
+        .await?
+        .into_iter()
+        .map(|f| match f.admitted_via {
+            Some(admitted_via) => Ok(EligibilityFacts {
+                did: f.did,
+                status: f.status,
+                roles: f.roles,
+                tenure_days: f.tenure_days,
+                admitted_via,
+                under_review: f.under_review,
+                depth: f.depth,
+            }),
+            None => Err(AppError::Conflict(format!(
+                "nothing on record says how {} was admitted",
+                f.did
+            ))),
+        })
+        .collect()
 }
 
 async fn facts_from(
@@ -256,7 +316,7 @@ async fn facts_from(
     now: DateTime<Utc>,
     history: &MemberHistory,
     moves: &Moves,
-) -> Result<Vec<EligibilityFacts>, AppError> {
+) -> Result<Vec<MemberFacts>, AppError> {
     let members: Vec<_> = list_members(&state.members_ks)
         .await?
         .into_iter()
@@ -312,18 +372,18 @@ async fn facts_from(
             .collect();
         let vetted = facts.as_ref().is_some_and(|f| f.satisfied) && !counted.is_empty();
         let via = if vetted {
-            AdmittedVia::Vetting
+            Some(AdmittedVia::Vetting)
         } else if member.joined_via_invitation {
-            AdmittedVia::Invitation
+            Some(AdmittedVia::Invitation)
         } else if request.is_some() {
-            AdmittedVia::Open
+            Some(AdmittedVia::Open)
         } else if direct
             .get(member.did.as_str())
             .is_some_and(|at| *at >= member.joined_at)
         {
-            AdmittedVia::Genesis
+            Some(AdmittedVia::Genesis)
         } else {
-            AdmittedVia::Unknown
+            None
         };
         let under_review = counted.iter().any(|(issuer, id)| {
             id.as_ref()
@@ -360,7 +420,7 @@ async fn facts_from(
         let admission = admissions
             .get(&member.did)
             .expect("every active member has an admission record");
-        out.push(EligibilityFacts {
+        out.push(MemberFacts {
             did: member.did.clone(),
             status: "active".into(),
             roles,
@@ -386,8 +446,8 @@ fn depth_of(
     }
     let admission = admissions.get(did)?;
     let depth = match admission.via {
-        AdmittedVia::Genesis => Some(0),
-        AdmittedVia::Vetting => {
+        Some(AdmittedVia::Genesis) => Some(0),
+        Some(AdmittedVia::Vetting) => {
             if !visiting.insert(did.to_string()) {
                 return None;
             }
@@ -399,7 +459,7 @@ fn depth_of(
             visiting.remove(did);
             shallowest.and_then(|d| d.checked_add(1))
         }
-        AdmittedVia::Invitation | AdmittedVia::Open | AdmittedVia::Unknown => None,
+        Some(AdmittedVia::Invitation | AdmittedVia::Open) | None => None,
     };
     memo.insert(did.to_string(), depth);
     depth
@@ -418,6 +478,10 @@ pub enum Decision {
 
 /// Evaluate the policy for one member.
 pub fn decide(policy: &CompiledPolicy, facts: &EligibilityFacts) -> Result<Decision, AppError> {
+    decide_on(policy, &facts.into())
+}
+
+fn decide_on(policy: &CompiledPolicy, facts: &MemberFacts) -> Result<Decision, AppError> {
     let input = serde_json::to_value(facts)?;
     let results = evaluate(policy, DECISION_QUERY, input)?;
     let value = results
@@ -557,7 +621,7 @@ pub async fn run_sweep(state: &AppState) -> Result<AutoGrantSweep, AppError> {
     let moves = Moves::read(state, &history.moves).await?;
     let grants = Grants::read(state, &history, &moves, &actor).await?;
     for facts in facts_from(state, now, &history, &moves).await? {
-        let mut decision = decide(&policy, &facts);
+        let mut decision = decide_on(&policy, &facts);
         if matches!(decision, Ok(Decision::Allow)) {
             match get_member(&state.members_ks, &facts.did).await {
                 Ok(Some(member)) if grants.taken_back(&member) => {
@@ -599,7 +663,7 @@ pub async fn run_sweep(state: &AppState) -> Result<AutoGrantSweep, AppError> {
                 }
             }
             Ok(Decision::Deny) => {
-                if facts.admitted_via == AdmittedVia::Unknown
+                if facts.admitted_via.is_none()
                     && let Err(e) = ask_an_administrator(state, &grants, &facts.did).await
                 {
                     warn!(member = %facts.did, error = %e, "the vetter review could not be raised");
@@ -607,7 +671,7 @@ pub async fn run_sweep(state: &AppState) -> Result<AutoGrantSweep, AppError> {
                 match vetters::revoke_auto_grants(state, &actor, &facts.did).await {
                     Ok(n) => {
                         revoked += n;
-                        if n > 0 && facts.admitted_via == AdmittedVia::Unknown {
+                        if n > 0 && facts.admitted_via.is_none() {
                             warn!(
                                 member = %facts.did,
                                 "an automatic vetter grant was revoked: neither a join request nor a \
@@ -749,10 +813,14 @@ mod tests {
             AdmittedVia::Vetting,
             AdmittedVia::Invitation,
             AdmittedVia::Open,
-            AdmittedVia::Unknown,
         ] {
             assert_eq!(decide(&policy, &facts(via, false)).unwrap(), Decision::Deny);
         }
+        let mut unknown = MemberFacts::from(&facts(AdmittedVia::Genesis, false));
+        unknown.admitted_via = None;
+        assert_eq!(decide_on(&policy, &unknown).unwrap(), Decision::Deny);
+        let input = serde_json::to_value(&unknown).unwrap();
+        assert_eq!(input["admittedVia"], "unknown");
     }
 
     #[test]
@@ -760,6 +828,7 @@ mod tests {
         let mut f = facts(AdmittedVia::Vetting, false);
         f.depth = None;
         let v = serde_json::to_value(&f).unwrap();
+        assert_eq!(v, serde_json::to_value(MemberFacts::from(&f)).unwrap());
         assert_eq!(v["admittedVia"], "vetting");
         assert_eq!(v["tenureDays"], 400);
         assert_eq!(v["underReview"], false);
@@ -802,7 +871,7 @@ mod tests {
 
     fn admission(via: AdmittedVia, vetters: &[&str]) -> Admission {
         Admission {
-            via,
+            via: Some(via),
             counted_vetters: vetters.iter().map(|s| s.to_string()).collect(),
             under_review: false,
         }

@@ -64,6 +64,32 @@ pub use INSTALL_TOKEN_LOCK as INSTALL_CARVEOUT_LOCK;
 /// revocation removes it (#2660). Used by `vtc/admin/invites/create/0.2` and
 /// the offline `vtc admin invite --did`.
 ///
+/// Refused with [`AppError::Conflict`] when the DID has an entry already: use
+/// [`write_invite_entry_replacing`] and say which one was judged replaceable.
+///
+/// [`AppError::Conflict`]: vti_common::error::AppError::Conflict
+pub async fn write_invite_entry(
+    acl_ks: &vti_common::store::KeyspaceHandle,
+    install_store: &InstallTokenStore,
+    jti: &uuid::Uuid,
+    entry: crate::acl::VtcAclEntry,
+    invite_expires: chrono::DateTime<chrono::Utc>,
+    floor: Option<u64>,
+) -> Result<(), vti_common::error::AppError> {
+    write_invite_entry_replacing(
+        acl_ks,
+        install_store,
+        jti,
+        entry,
+        invite_expires,
+        floor,
+        None,
+    )
+    .await
+}
+
+/// [`write_invite_entry`] for a DID that may have an entry already.
+///
 /// `replacing` is the bytes of the entry the caller read and judged
 /// replaceable (a lapsed or another invitation's provisional entry), `None`
 /// when the DID had none. The entry is written only while the row is still
@@ -72,7 +98,7 @@ pub use INSTALL_TOKEN_LOCK as INSTALL_CARVEOUT_LOCK;
 /// written and the invitation's record is taken back.
 ///
 /// [`AppError::Conflict`]: vti_common::error::AppError::Conflict
-pub async fn write_invite_entry(
+pub async fn write_invite_entry_replacing(
     acl_ks: &vti_common::store::KeyspaceHandle,
     install_store: &InstallTokenStore,
     jti: &uuid::Uuid,
