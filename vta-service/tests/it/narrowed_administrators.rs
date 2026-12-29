@@ -394,6 +394,11 @@ fn approver() -> String {
 /// Every DID update needs one approval of the set `operators`, whoever asks:
 /// the rule itself lets a requester approve.
 async fn approvals(w: &World, operators: Vec<String>) {
+    approvals_of(w, t::TASK_WEBVH_DIDS_UPDATE_1_1, operators).await;
+}
+
+/// As [`approvals`], for `task`.
+async fn approvals_of(w: &World, task: &str, operators: Vec<String>) {
     use vta_service::policy::PolicyModule;
     w.ctx.config.write().await.policy.enforcement = true;
     name_approvers(w, operators).await;
@@ -407,11 +412,10 @@ async fn approvals(w: &World, operators: Vec<String>) {
             module: format!(
                 r#"package vta.policy
 import rego.v1
-updates := input.request.typeUri == "{}"
-decision := {{"decision": "requireConsent", "requireConsent": {{"approverSet": "operators", "minApprovals": 1, "excludeRequester": false}}}} if updates
-decision := {{"decision": "allow"}} if not updates
-"#,
-                t::TASK_WEBVH_DIDS_UPDATE_1_1
+asked := input.request.typeUri == "{task}"
+decision := {{"decision": "requireConsent", "requireConsent": {{"approverSet": "operators", "minApprovals": 1, "excludeRequester": false}}}} if asked
+decision := {{"decision": "allow"}} if not asked
+"#
             ),
             applies_to: vec![],
             priority: 0,
@@ -1337,6 +1341,88 @@ async fn this_vtas_own_keys_are_released_to_an_administrator_not_narrowed() {
     for key in &keys {
         export(&w, key).await.unwrap();
     }
+}
+
+// ─── the root seed ───────────────────────────────────────────────────────────
+
+/// Refused as [`backup_task`]s are: the caller's own entry is narrowed.
+fn not_open(what: &str, reply: &Value) {
+    assert!(
+        reply.to_string().contains("not open to this caller"),
+        "{what}: {reply}"
+    );
+}
+
+/// The root seed makes the keys of the whole VTA, its own among them. It is
+/// replaced by an administrator of all of it whose own entry is not narrowed,
+/// with recovery words and without, over every transport.
+#[tokio::test]
+async fn the_root_seed_is_replaced_by_an_administrator_not_narrowed() {
+    const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                         abandon abandon abandon about";
+    let w = world(AdminScope::Context, of_all(None)).await;
+    let active = || vta_service::keys::seeds::get_active_seed_id(&w.ctx.state.keys_ks);
+    let task = t::TASK_SEEDS_ROTATE_1_0;
+    let first = active().await.unwrap();
+    let mut expires = of_all(None);
+    expires.expires_at = Some(vti_common::auth::session::now_epoch() + 3600);
+    let mut named_keys = of_all(None);
+    named_keys.allowed_keys = Some(["k".to_string()].into());
+    for (who, me) in [
+        ("the rights for a DID", of_all(Some(BOTH))),
+        ("an expiry", expires),
+        ("named keys", named_keys),
+    ] {
+        name(&w, &me).await;
+        for ask in [json!({}), json!({ "mnemonic": WORDS })] {
+            let (status, body) = as_caller(&w, task, ask.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{who}: {body}");
+            not_open(who, &body);
+            not_open(who, &over_tsp(&w, task, ask).await);
+        }
+        assert_eq!(active().await.unwrap(), first, "{who}");
+    }
+
+    name(&w, &of_all(None)).await;
+    done("without words", as_caller(&w, task, json!({})).await);
+    let ask = json!({ "mnemonic": WORDS });
+    done("with words", as_caller(&w, task, ask).await);
+    assert_eq!(active().await.unwrap(), first + 2);
+}
+
+/// No approval stands in for the caller's own entry.
+#[tokio::test]
+async fn an_approval_does_not_open_the_root_seed() {
+    let w = world(AdminScope::Context, of_all(Some(BOTH))).await;
+    let mut one_who_may = of_all(None).with_approve_scope(ApproveScope::All);
+    one_who_may.did = approver();
+    name(&w, &one_who_may).await;
+    let task = t::TASK_SEEDS_ROTATE_1_0;
+    approvals_of(&w, task, vec![approver()]).await;
+    let active = || vta_service::keys::seeds::get_active_seed_id(&w.ctx.state.keys_ks);
+    let first = active().await.unwrap();
+
+    let waiting = held("asked", as_caller(&w, task, json!({})).await);
+    done("approval", approve(&w, APPROVER, &waiting).await);
+    let (status, body) = as_caller(&w, task, json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    not_open("approved", &body);
+    assert_eq!(active().await.unwrap(), first);
+}
+
+/// A copy of the whole VTA is handed out for as long as its caller is one that
+/// may have it.
+#[tokio::test]
+async fn a_backup_is_handed_out_to_an_administrator_not_narrowed() {
+    let w = world(AdminScope::Context, of_all(None)).await;
+    let (bundle, chunks) = export_backup(&w).await;
+    let ask = json!({ "bundleId": bundle["bundleId"], "index": 0 });
+    name(&w, &of_all(Some(BOTH))).await;
+    let reply = over_tsp(&w, t::TASK_BACKUP_GET_CHUNK_1_0, ask.clone()).await;
+    not_open("a chunk", &reply);
+    name(&w, &of_all(None)).await;
+    let again = backup_task(&w, t::TASK_BACKUP_GET_CHUNK_1_0, ask).await;
+    assert_eq!(again["data"], chunks[0]["data"]);
 }
 
 // ─── an administrator with default rights ────────────────────────────────────

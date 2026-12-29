@@ -64,7 +64,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "vta-service/src/operations/seeds.rs",
         2,
-        "seed rotation: old and new seed to re-encrypt imported keys; gated by require_instance_authority",
+        "seed rotation: old and new seed to re-encrypt imported keys; gated by require_authority_over_all",
     ),
     // ── Network-reachable, but no caller-chosen path or key id ───────────
     (

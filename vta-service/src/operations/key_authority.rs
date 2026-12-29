@@ -371,6 +371,9 @@ fn refused_now(entry: &AclEntry, has_own: bool, own_contexts: &[String]) -> Opti
             refused.push("export of this VTA's own private keys");
         }
     }
+    if all_of_it && !super::subject_authority::is_not_narrowed(entry) {
+        refused.push("a new root seed");
+    }
     (!refused.is_empty()).then(|| refused.join("; "))
 }
 
@@ -512,6 +515,7 @@ mod tests {
         let own_every = "every change to this VTA's own DID";
         let own_key = "a key or passkey of its own in this VTA's own DID";
         let own_export = "export of this VTA's own private keys";
+        let seed = "a new root seed";
         let mut wanted = std::collections::BTreeMap::new();
         for (n, (mut entry, refused)) in [
             (admin(None, &[]), vec![]),
@@ -531,9 +535,9 @@ mod tests {
             (approving(admin(Some(CTX), MINT), of_team()), vec![key]),
             (admin(Some(OWN), &[]), vec![own_every, own_export]),
             (admin(Some(OWN), MINT), vec![key, approve, own_every]),
-            (admin(None, MINT), vec![key, approve]),
-            (admin(None, BOTH), vec![own_key, own_export]),
-            (expiring, vec![own_key, own_export]),
+            (admin(None, MINT), vec![key, approve, seed]),
+            (admin(None, BOTH), vec![own_key, own_export, seed]),
+            (expiring, vec![own_key, own_export, seed]),
         ]
         .into_iter()
         .enumerate()

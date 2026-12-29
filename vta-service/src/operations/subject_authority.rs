@@ -24,7 +24,7 @@
 //! What reaches every subject at once, or gives authority over all of this VTA
 //! that outlasts the caller's own entry, asks for the authority to write the
 //! widest entry ([`require_authority_over_all`]): a backup, a restore, the root
-//! seed's mnemonic, the policies with their approver sets, a consent that
+//! seed's mnemonic, a new root seed, the policies with their approver sets, a consent that
 //! belongs to no context, and the global DID templates, whose document may list
 //! a key.
 //!
