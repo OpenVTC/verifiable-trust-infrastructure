@@ -1559,9 +1559,7 @@ fn recipient_enrol_error(
         vta_sdk::error::VtaError::Conflict(_) => format!(
             "the recipient's request key {did} already has an ACL entry, so it was not enrolled \
              again and nothing was written. A bootstrap request key is single-use: ask the \
-             recipient for a fresh bootstrap request, or, to reuse this one, remove its \
-             entry first:\n\n  {bin} acl delete {did}\n  \
-             {bin} contexts reprovision --id {context_id} --recipient <request.json>"
+             recipient for a fresh bootstrap request, then:\n\n  {bin} contexts reprovision --id {context_id} --recipient <request.json>"
         )
         .into(),
         other => other.into(),

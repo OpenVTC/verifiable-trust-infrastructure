@@ -132,9 +132,10 @@ fn provisioning_refusal(
                  hold sign-attestation for it (vta/dids/attest/0.1, VTI-VTA-009): an administrator \
                  with unrestricted act scope whose capabilities include sign-attestation. {} does \
                  not. Run the provisioning from a super-admin's session; for a setup DID \
-                 scoped to one context, replace its grant with the super-admin form (no \
-                 --contexts): `pnm acl delete {did}` then `pnm acl create --did {did} --role \
-                 admin --claim-by 1h`; or have a super-admin restore the capability \
+                 scoped to one context, remove its grant (`pnm acl delete {did}`), start the \
+                 setup again with a new setup key, since a DID whose grant was removed cannot be \
+                 granted again, and give the new DID the super-admin form (no --contexts): `pnm \
+                 acl create --did <new setup DID> --role admin --claim-by 1h`; or have a super-admin restore the capability \
                  to an entry it narrowed: `pnm acl update {did} --capabilities-all`. \
                  {SUPER_ADMIN_GRANT_RISK}",
                 auth.did,

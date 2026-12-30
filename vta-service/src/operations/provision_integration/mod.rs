@@ -2014,8 +2014,9 @@ async fn refuse_unmarked_expiring_rollover(
         "{client_did}'s entry expires at {expires_at} and carries no claim window \
          (claimBy), so it cannot be rotated onto the permanent long-term admin \
          (VTI-ACL-053, VTI-CLT-014). The claim window is set only when the entry is created \
-         — re-grant it, then retry: `pnm acl delete {client_did}` then `pnm acl create \
-         --did {client_did} --role admin{contexts} --claim-by 1h{capabilities}`"
+         — remove the grant (`pnm acl delete {client_did}`), start again with a new \
+         setup key, since a DID whose grant was removed cannot be granted again, and grant that \
+         one: `pnm acl create --did <new setup DID> --role admin{contexts} --claim-by 1h{capabilities}`"
     )))
 }
 
@@ -4466,9 +4467,10 @@ mod tests {
             "{msg}"
         );
         assert!(
-            msg.contains(&format!(
-                "pnm acl create --did {client_did} --role admin --contexts ctx-eph --claim-by 1h`"
-            )),
+            msg.contains(
+                "pnm acl create --did <new setup DID> --role admin --contexts ctx-eph \
+                 --claim-by 1h`"
+            ),
             "an entry with no capabilities is not told to take any: {msg}"
         );
 
@@ -4530,10 +4532,10 @@ mod tests {
             panic!("{err:?}")
         };
         assert!(
-            msg.contains(&format!(
-                "pnm acl create --did {client_did} --role admin --contexts ctx-eph --claim-by 1h \
-                 --capabilities persona-holder`"
-            )),
+            msg.contains(
+                "pnm acl create --did <new setup DID> --role admin --contexts ctx-eph \
+                 --claim-by 1h --capabilities persona-holder`"
+            ),
             "{msg}"
         );
     }
