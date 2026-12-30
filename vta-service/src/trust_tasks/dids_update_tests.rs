@@ -616,6 +616,45 @@ async fn a_claim_within_its_lease_is_not_resumed() {
     assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
 }
 
+/// VTI-KEY-228, VTI-KEY-231: a document that newly advertises the hybrid profile has senders use
+/// a key the holder of the DID may not have.
+#[tokio::test]
+async fn vti_key_228_advertising_the_hybrid_profile_of_a_held_identity_is_acknowledged() {
+    let h = H::new().await;
+    let (did, _) = h.create().await;
+    let mut document = h.document(&did).await;
+    document["service"] = json!([{
+        "id": format!("{did}#didcomm"), "type": "DIDCommMessaging",
+        "serviceEndpoint": [{ "uri": "https://m.example", "accept": ["didcomm/v2"] }],
+    }]);
+    let plain = json!({ "did": did, "document": document });
+    crate::operations::collection::mark_provisioned(&h.state.collection_ks, &did)
+        .await
+        .unwrap();
+    // A service alone touches no key.
+    h.update(UPDATE, plain).await;
+
+    let mut document = h.document(&did).await;
+    assert!(vta_sdk::did_templates::set_pq_hybrid_accept(
+        &mut document,
+        true
+    ));
+    let hybrid = json!({ "did": did, "document": document });
+    let b = h.call(hybrid.clone()).await;
+    assert!(b.to_string().contains("vta/dids:heldElsewhere:"), "{b}");
+    let mut acknowledged = hybrid;
+    acknowledged["ext"] = json!({ "org.openvtc.holder-break": { "acknowledge": true } });
+    let messaging = serde_json::from_value(json!({ "mediator_did": did })).unwrap();
+    h.state.config.write().await.messaging = Some(messaging);
+    let b = h.call(acknowledged.clone()).await;
+    assert!(
+        b.to_string().contains("vta/dids:wouldStrandTransport:"),
+        "{b}"
+    );
+    h.state.config.write().await.messaging = None;
+    h.update(UPDATE, acknowledged).await;
+}
+
 // ---- The in-flight rule: a plan holding a signed entry (review of #3227) ----
 
 /// Count the history entries signed through the chokepoint.

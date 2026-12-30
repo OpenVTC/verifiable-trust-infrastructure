@@ -15,7 +15,10 @@
 //! Raising a posture removes nothing, and strands the holder all the same: it
 //! publishes keys only this VTA has, which senders encrypt to and recipients
 //! expect a signature from (VTI-KEY-228). So does adding a key, by
-//! `vta/dids/keys/add` or `vta/webvh/dids/update`.
+//! `vta/dids/keys/add` or `vta/webvh/dids/update`, and advertising the hybrid
+//! post-quantum DIDComm profile, by which senders start to use an ML-KEM-1024
+//! key the document lists. An update is read by key **and** relationship
+//! ([`KeyChange`]).
 //!
 //! Until the phased change (deliver, acknowledge, publish beside, switch,
 //! remove) is implemented, this guard:
@@ -24,7 +27,11 @@
 //!   request carries an explicit acknowledgement, audited with the evidence it
 //!   overrode (VTI-KEY-233);
 //! - refuses any of them, with no online override, on the DID of the mediator
-//!   this VTA connects through (`wouldStrandTransport`, VTI-KEY-231);
+//!   this VTA connects through (`wouldStrandTransport`, VTI-KEY-231), save for
+//!   one that only lists a key nobody uses yet ([`Break::Listed`]). VTI-KEY-231
+//!   lets a holder's proof allow more; none can be recorded for that mediator
+//!   (`dids::held_change` opens no change for it), so advertising the profile on
+//!   it is offline;
 //! - refuses, with no online override, a revocation that would leave a held
 //!   DID's role with no other key of the revoked key's type
 //!   (`vta/dids:lastKeyOfRole`, VTI-KEY-230). A revocation that leaves one is
@@ -360,6 +367,13 @@ pub enum Break {
     /// A planned change that removes or replaces held keys. `what` says
     /// which; `safe` is the sequence that avoids the break.
     Planned { what: String, safe: String },
+    /// A planned change that takes nothing from the holder and has nobody use
+    /// what it lacks: listing an ML-KEM-1024 key the document does not
+    /// advertise the hybrid profile for, or a key of the caller's own. It asks
+    /// for the acknowledgement as [`Self::Planned`] does, and takes it on the
+    /// transport DID too, where VTI-KEY-231 forbids only removing, revoking or
+    /// replacing a key.
+    Listed { what: String, safe: String },
     /// A revocation leaving a role with no other key of the revoked key's
     /// type.
     LastKey { what: String },
@@ -387,10 +401,12 @@ const OFFLINE: &str = "There is no online path: stop the VTA and make the change
      for this change is not yet available";
 
 /// [`OFFLINE`] for `vta/webvh/dids/update`, which has its offline command.
-const OFFLINE_UPDATE: &str = "There is no online path: stop the VTA, make the change with \
-     `vta did-mgmt dids edit --did <did> --options-file <update.json>`, re-deliver the keys to \
-     the holder (`vta contexts reprovision --id <context> --recipient <request.json>`, \
-     installed at the holder), then restart both";
+const OFFLINE_UPDATE: &str = "There is no online path: stop the VTA and make the change with \
+     `vta did-mgmt dids edit --did <did> --options-file <update.json>`. Go on only when that \
+     ended without an error. Where the change is to keys, re-deliver them to the holder (`vta \
+     contexts reprovision --id <context> --recipient <request.json>`, installed at the holder), \
+     then restart both. docs/02-vta/did-webvh-update.md has the steps for a host the offline \
+     command cannot reach and for a DID nobody hosts";
 
 /// Check `brk` against what holds `did`. `Ok` when nothing is held, when the
 /// change is a revocation leaving held keys, or when a planned change carries
@@ -425,15 +441,16 @@ pub async fn check(
             declared: declares(type_uri, code),
         })
     };
-    if held.is_transport() {
+    if held.is_transport() && !matches!(brk, Break::Listed { .. }) {
         let offline = match type_uri.contains("/vta/webvh/dids/update/") {
             true => OFFLINE_UPDATE,
             false => OFFLINE,
         };
         let what = match &brk {
-            Break::Planned { what, .. } | Break::LastKey { what } | Break::Revocation { what } => {
-                what
-            }
+            Break::Planned { what, .. }
+            | Break::Listed { what, .. }
+            | Break::LastKey { what }
+            | Break::Revocation { what } => what,
         };
         return Err(refused(
             family.would_strand_transport(),
@@ -468,7 +485,9 @@ pub async fn check(
                 safe,
             ))
         }
-        Break::Planned { what, safe } if !acknowledged(raw, typed) => {
+        Break::Planned { what, safe } | Break::Listed { what, safe }
+            if !acknowledged(raw, typed) =>
+        {
             let how = if typed {
                 format!("`{OVERRIDE_MEMBER}: true`")
             } else {
@@ -484,13 +503,13 @@ pub async fn check(
                 family.held_elsewhere(),
                 format!(
                     "{did}'s keys are held outside this VTA ({evidence}), and {what}; the holder \
-                     cannot use the new keys until it reloads them. {safe} To proceed anyway, \
+                     cannot use a key it does not have. {safe} To proceed anyway, \
                      {again} (VTI-KEY-233)"
                 ),
                 &safe,
             ))
         }
-        Break::Planned { what, .. } => {
+        Break::Planned { what, .. } | Break::Listed { what, .. } => {
             tracing::warn!(security_alert = true, actor, did, evidence = %evidence,
                 "a key change that strands the DID's holder was acknowledged and allowed");
             vta_audit::record_with_detail_best_effort(
@@ -565,57 +584,238 @@ pub fn holder_may_hold(role: vta_sdk::specs::vta::dids::create::v1_5::IdentityKe
     .never_exportable
 }
 
-/// The verification methods of `document` as `(absolute id, key material)`,
-/// those written inside a relationship included.
+/// The verification relationships of a DID document.
+const RELATIONSHIPS: [&str; 5] = [
+    "authentication",
+    "assertionMethod",
+    "keyAgreement",
+    "capabilityInvocation",
+    "capabilityDelegation",
+];
+
+fn absolute(id: &str, did: &str) -> String {
+    match id.starts_with('#') {
+        true => format!("{did}{id}"),
+        false => id.to_string(),
+    }
+}
+
+/// A verification method's absolute id and its key material, as written.
+fn method(vm: &Value, did: &str) -> Option<(String, String)> {
+    let id = absolute(vm.get("id")?.as_str()?, did);
+    let material = vm
+        .get("publicKeyMultibase")
+        .or_else(|| vm.get("publicKeyJwk"))
+        .map(Value::to_string)
+        .unwrap_or_default();
+    Some((id, material))
+}
+
+fn entries<'a>(document: &'a Value, member: &str) -> impl Iterator<Item = &'a Value> {
+    document
+        .get(member)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// The verification methods of `document`, those written inside a relationship
+/// included.
 fn methods(document: &Value, did: &str) -> Vec<(String, String)> {
-    [
-        "verificationMethod",
-        "authentication",
-        "assertionMethod",
-        "keyAgreement",
-        "capabilityInvocation",
-        "capabilityDelegation",
-    ]
-    .into_iter()
-    .filter_map(|member| document.get(member)?.as_array())
-    .flatten()
-    .filter_map(|vm| {
-        let id = vm.get("id")?.as_str()?;
-        let id = if id.starts_with('#') {
-            format!("{did}{id}")
-        } else {
-            id.to_string()
+    std::iter::once("verificationMethod")
+        .chain(RELATIONSHIPS)
+        .flat_map(|member| entries(document, member))
+        .filter_map(|vm| method(vm, did))
+        .collect()
+}
+
+/// What each relationship of `document` lists, as `(relationship, absolute id,
+/// key material)`: a reference is resolved, and one to a method the document
+/// does not have carries no material.
+fn uses(document: &Value, did: &str) -> Vec<(&'static str, String, String)> {
+    let methods = methods(document, did);
+    let mut out = Vec::new();
+    for relationship in RELATIONSHIPS {
+        for entry in entries(document, relationship) {
+            if let Some((id, material)) = method(entry, did) {
+                out.push((relationship, id, material));
+            } else if let Some(id) = entry.as_str().map(|id| absolute(id, did)) {
+                let before = out.len();
+                for (_, material) in methods.iter().filter(|(i, _)| *i == id) {
+                    out.push((relationship, id.clone(), material.clone()));
+                }
+                if out.len() == before {
+                    out.push((relationship, id, String::new()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a `DIDCommMessaging` service of `document` advertises the hybrid
+/// post-quantum profile: from then on senders use an ML-KEM-1024 key it lists
+/// (`did_webvh::pq_accept`).
+pub fn advertises_pq_hybrid(document: &Value) -> bool {
+    vta_sdk::did_templates::set_pq_hybrid_accept(&mut document.clone(), false)
+}
+
+/// What an update does to the keys a holder uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyChange {
+    /// Keys removed or replaced, and keys taken out of a relationship.
+    pub dropped: Vec<String>,
+    /// Keys listed for the first time: the method's id and its material, as
+    /// written in the document (JSON).
+    pub added: Vec<(String, String)>,
+    /// Keys listed before that a relationship now lists as well.
+    pub used: Vec<String>,
+    /// An ML-KEM-1024 key the VTA mints and lists.
+    pub lists_ml_kem: bool,
+    /// The hybrid post-quantum profile appears.
+    pub advertises: bool,
+    /// The document has that profile afterwards.
+    pub advertised: bool,
+}
+
+impl KeyChange {
+    /// From `before` to `after`, compared by key and relationship: a method
+    /// that stays while a relationship no longer lists it is as lost to its
+    /// holder as one that is gone. The order of a list, and whether an id is
+    /// written relative or absolute, change nothing.
+    pub fn between(before: &Value, after: &Value, did: &str) -> Self {
+        let (had, has) = (methods(before, did), methods(after, did));
+        let (had_uses, has_uses) = (uses(before, did), uses(after, did));
+        let mut out = Self {
+            advertised: advertises_pq_hybrid(after),
+            ..Self::default()
         };
-        let material = vm
-            .get("publicKeyMultibase")
-            .or_else(|| vm.get("publicKeyJwk"))
-            .map(Value::to_string)
-            .unwrap_or_default();
-        Some((id, material))
+        out.advertises = out.advertised && !advertises_pq_hybrid(before);
+        for m in had.iter().filter(|m| !has.contains(m)) {
+            if !out.dropped.contains(&m.0) {
+                out.dropped.push(m.0.clone());
+            }
+        }
+        for u in had_uses.iter().filter(|u| !has_uses.contains(u)) {
+            if !out.dropped.contains(&u.1) {
+                out.dropped.push(format!("{} from `{}`", u.1, u.0));
+            }
+        }
+        // By the key, whatever its id: a holder has it under another id too.
+        // One replaced under its id is told as that.
+        for m in &has {
+            if !had.iter().any(|(_, key)| *key == m.1)
+                && !out.dropped.contains(&m.0)
+                && !out.added.contains(m)
+            {
+                out.added.push(m.clone());
+            }
+        }
+        for (relationship, id, key) in &has_uses {
+            let known = key.is_empty() || had.iter().any(|(_, k)| k == key);
+            let listed = had_uses
+                .iter()
+                .any(|(r, i, k)| r == relationship && k == key && (!key.is_empty() || i == id));
+            if known && !listed {
+                out.used.push(format!("{id} in `{relationship}`"));
+            }
+        }
+        out
+    }
+
+    /// The change as the guard judges it, `None` when it touches no key.
+    /// `own` are the ids of added keys this VTA does not hold: the caller's.
+    pub fn into_break(self, own: &[String]) -> Option<Break> {
+        let is_own = |id: &String| own.contains(id);
+        let mut does = Vec::new();
+        if !self.dropped.is_empty() {
+            does.push(format!("removes or replaces {}", self.dropped.join(", ")));
+        }
+        let mut added: Vec<String> = self
+            .added
+            .iter()
+            .map(|(id, _)| match is_own(id) {
+                true => format!("{id}, which this VTA does not hold and so cannot deliver"),
+                false => id.clone(),
+            })
+            .collect();
+        if self.lists_ml_kem {
+            added.push("a new ML-KEM-1024 key-agreement key".into());
+        }
+        if !added.is_empty() {
+            does.push(format!("publishes {}", added.join(", ")));
+        }
+        if !self.used.is_empty() {
+            does.push(format!("lists {} as well", self.used.join(", ")));
+        }
+        if self.advertises {
+            does.push(
+                "advertises the hybrid post-quantum DIDComm profile, from which on senders use \
+                 its ML-KEM-1024 key"
+                    .into(),
+            );
+        }
+        if does.is_empty() {
+            return None;
+        }
+        let what = format!("the update {}", does.join(" and "));
+        let only_own = !self.added.is_empty() && self.added.iter().all(|(id, _)| is_own(id));
+        let safe = if !self.dropped.is_empty() {
+            redeliver_after("an update that drops a key")
+        } else if only_own && !self.lists_ml_kem && !self.advertises && self.used.is_empty() {
+            "A key this VTA does not hold is the caller's own: list it once the service that \
+             holds the DID's other keys has it and uses it."
+                .into()
+        } else if self.advertises && added.is_empty() {
+            advertise_when_held()
+        } else {
+            deliver_before_adding()
+        };
+        let unused_ml_kem = !self.advertised
+            && self
+                .added
+                .iter()
+                .all(|(id, key)| is_own(id) || is_ml_kem_1024(key));
+        let takes_nothing = self.dropped.is_empty() && self.used.is_empty() && !self.advertises;
+        Some(
+            match takes_nothing && (unused_ml_kem || (only_own && !self.lists_ml_kem)) {
+                true => Break::Listed { what, safe },
+                false => Break::Planned { what, safe },
+            },
+        )
+    }
+}
+
+/// Whether `material`, a method's key as written, is an ML-KEM-1024 one.
+fn is_ml_kem_1024(material: &str) -> bool {
+    serde_json::from_str::<String>(material).is_ok_and(|key| {
+        vta_sdk::keys::KeyType::from_public_multibase(&key)
+            == Some(vta_sdk::keys::KeyType::MlKem1024)
     })
-    .collect()
 }
 
-/// The verification methods of `before` that `after` drops or replaces: an
-/// id gone, or the same id over other key material (a same-id rotation).
-pub fn dropped_methods(before: &Value, after: &Value, did: &str) -> Vec<String> {
-    let after = methods(after, did);
-    methods(before, did)
-        .into_iter()
-        .filter(|(id, material)| !after.iter().any(|(i, m)| i == id && m == material))
-        .map(|(id, _)| id)
-        .collect()
-}
-
-/// The verification methods of `after` that `before` does not have under any
-/// id: keys the document would list for the first time.
-pub fn added_methods(before: &Value, after: &Value, did: &str) -> Vec<String> {
-    let before = methods(before, did);
-    methods(after, did)
-        .into_iter()
-        .filter(|(_, material)| !before.iter().any(|(_, m)| m == material))
-        .map(|(id, _)| id)
-        .collect()
+/// The ids of the keys in `added` this VTA holds in no key record, so the
+/// caller's own. Fail closed: one that is not written as the records write it,
+/// or any record that cannot be read, is not said to be.
+pub async fn not_held_here(
+    keys_ks: &KeyspaceHandle,
+    added: &[(String, String)],
+) -> Result<Vec<String>, AppError> {
+    let mut own: Vec<(&String, String)> = added
+        .iter()
+        .filter_map(|(id, key)| Some((id, serde_json::from_str::<String>(key).ok()?)))
+        .filter(|(_, key)| key.starts_with('z'))
+        .collect();
+    if own.is_empty() {
+        return Ok(Vec::new());
+    }
+    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Ok(record) = serde_json::from_slice::<crate::keys::KeyRecord>(&value) else {
+            return Ok(Vec::new());
+        };
+        own.retain(|(_, key)| *key != record.public_key);
+    }
+    Ok(own.into_iter().map(|(id, _)| id.clone()).collect())
 }
 
 /// The safe sequence for a key published before its holder has it
@@ -625,6 +825,15 @@ pub fn deliver_before_adding() -> String {
      holder's software loads and uses a key of this type, then add it, re-deliver the keys at \
      once (`vta contexts reprovision --id <context> --recipient <request.json>`, installed at \
      the holder) and restart the holder."
+        .to_string()
+}
+
+/// The safe sequence for advertising the hybrid post-quantum profile: the key
+/// is listed already, and used from then on.
+pub fn advertise_when_held() -> String {
+    "First confirm that the holder has loaded every ML-KEM-1024 key the document lists and \
+     accepts the hybrid envelope: it fetches the key at its next secrets refresh or restart, or \
+     gets it with `vta contexts reprovision --id <context> --recipient <request.json>`."
         .to_string()
 }
 
@@ -742,30 +951,131 @@ mod tests {
             { "id": format!("{did}#key-0"), "publicKeyMultibase": "z6MkA" },
             { "id": "#key-1", "publicKeyMultibase": "z6LSNew" },
         ]});
-        assert_eq!(
-            dropped_methods(&before, &after, did),
-            [format!("{did}#key-1"), format!("{did}#key-2")]
-        );
-        assert!(dropped_methods(&before, &before, did).is_empty());
-        assert_eq!(
-            added_methods(&before, &after, did),
-            [format!("{did}#key-1")]
-        );
-        assert!(added_methods(&before, &before, did).is_empty());
+        let change = |b: &Value, a: &Value| KeyChange::between(b, a, did);
+        let ids = |c: &KeyChange| c.added.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        let c = change(&before, &after);
+        assert_eq!(c.dropped, [format!("{did}#key-1"), format!("{did}#key-2")]);
+        assert!(c.added.is_empty(), "replaced under its id: told as that");
+        assert_eq!(change(&before, &before), KeyChange::default());
         // A method written inside a relationship is one all the same.
         let mut inside = before.clone();
         inside["keyAgreement"] = json!([
-            "#key-1",
             { "id": "#key-3", "publicKeyMultibase": "z6LSD" },
         ]);
         let key_3 = [format!("{did}#key-3")];
-        assert_eq!(added_methods(&before, &inside, did), key_3);
-        assert_eq!(dropped_methods(&inside, &before, did), key_3);
+        assert_eq!(ids(&change(&before, &inside)), key_3);
+        assert_eq!(change(&inside, &before).dropped, key_3);
         // The same key under another id is not new to its holder.
         let renamed = json!({ "verificationMethod": [
             { "id": "#other", "publicKeyMultibase": "z6MkA" },
         ]});
-        assert!(added_methods(&before, &renamed, did).is_empty());
+        assert!(change(&before, &renamed).added.is_empty());
+    }
+
+    /// A key taken out of a relationship is lost to it although its method
+    /// stays, and one put into another is a change too; the order of a list and
+    /// the way an id is written are not.
+    #[test]
+    fn a_change_is_read_by_key_and_relationship() {
+        let did = "did:webvh:Qm:x.example";
+        let document = |relationship: &str, listed: Value| {
+            json!({
+                "verificationMethod": [
+                    { "id": "#key-0", "publicKeyMultibase": "z6MkA" },
+                    { "id": "#key-1", "publicKeyMultibase": "z6LSB" },
+                ],
+                relationship: listed,
+            })
+        };
+        let change = |b: &Value, a: &Value| KeyChange::between(b, a, did);
+        for relationship in RELATIONSHIPS {
+            let both = document(relationship, json!(["#key-0", "#key-1"]));
+            let one = document(relationship, json!(["#key-0"]));
+            let named = [format!("{did}#key-1 from `{relationship}`")];
+            assert_eq!(change(&both, &one).dropped, named);
+            let emptied = change(&both, &document(relationship, json!([])));
+            assert_eq!(emptied.dropped.len(), 2, "{relationship}");
+            let absent = change(&both, &document("service", json!([])));
+            assert_eq!(absent.dropped.len(), 2, "{relationship}");
+            assert!(matches!(
+                emptied.into_break(&[]),
+                Some(Break::Planned { what, .. }) if what.contains(relationship)
+            ));
+
+            let c = change(&one, &both);
+            assert_eq!(c.used, [format!("{did}#key-1 in `{relationship}`")]);
+            assert!(c.dropped.is_empty() && c.added.is_empty());
+            assert!(matches!(c.into_break(&[]), Some(Break::Planned { .. })));
+
+            for same in [
+                json!(["#key-1", "#key-0"]),
+                json!([format!("{did}#key-0"), format!("{did}#key-1")]),
+                json!(["#key-0", { "id": "#key-1", "publicKeyMultibase": "z6LSB" }]),
+            ] {
+                let same = document(relationship, same);
+                assert_eq!(change(&both, &same), KeyChange::default(), "{same}");
+                assert!(change(&both, &same).into_break(&[]).is_none());
+            }
+        }
+    }
+
+    /// Senders use an ML-KEM-1024 key only once the profile is advertised, so
+    /// listing one is told from advertising it.
+    #[test]
+    fn advertising_the_profile_is_a_change_and_listing_a_key_is_told_from_it() {
+        let did = "did:webvh:Qm:x.example";
+        let plain = json!({ "service": [{
+            "id": "#didcomm", "type": "DIDCommMessaging",
+            "serviceEndpoint": [{ "uri": "https://m.example", "accept": ["didcomm/v2"] }],
+        }]});
+        let mut hybrid = plain.clone();
+        assert!(vta_sdk::did_templates::set_pq_hybrid_accept(
+            &mut hybrid,
+            true
+        ));
+        assert!(advertises_pq_hybrid(&hybrid) && !advertises_pq_hybrid(&plain));
+        let advertised = KeyChange::between(&plain, &hybrid, did);
+        assert!(matches!(
+            advertised.into_break(&[]),
+            Some(Break::Planned { .. })
+        ));
+        assert!(
+            KeyChange::between(&hybrid, &plain, did)
+                .into_break(&[])
+                .is_none()
+        );
+        assert!(
+            KeyChange::between(&hybrid, &hybrid, did)
+                .into_break(&[])
+                .is_none()
+        );
+
+        let lists = |advertised| KeyChange {
+            lists_ml_kem: true,
+            advertised,
+            ..KeyChange::default()
+        };
+        assert!(matches!(
+            lists(false).into_break(&[]),
+            Some(Break::Listed { .. })
+        ));
+        assert!(matches!(
+            lists(true).into_break(&[]),
+            Some(Break::Planned { .. })
+        ));
+
+        let added = KeyChange {
+            added: vec![(format!("{did}#key-9"), "\"z6MkNew\"".into())],
+            ..KeyChange::default()
+        };
+        assert!(matches!(
+            added.clone().into_break(&[]),
+            Some(Break::Planned { .. })
+        ));
+        assert!(matches!(
+            added.into_break(&[format!("{did}#key-9")]),
+            Some(Break::Listed { what, .. }) if what.contains("does not hold")
+        ));
     }
 
     /// SPEC §8.5: each family's codes sit in its own namespace, and every

@@ -64,7 +64,6 @@ pub use servers::{
     list_webvh_servers, reconcile_webvh_server_dids, register_webvh_server, remove_webvh_server,
     retire_orphan_slot,
 };
-pub(crate) use update::own_head_unconfirmed;
 pub use update::{
     AgentNameVerb, Commit, DID_NOT_REACHABLE, OwnPqHybrid, RotateDidWebvhKeysOptions,
     StagedRotationRecovery, UpdateDidWebvhError, UpdateDidWebvhOptions, UpdateDidWebvhResult,
@@ -73,6 +72,7 @@ pub use update::{
     resolve_webvh_did, rotate_did_webvh_keys, set_own_rotation_pending, state_from_jsonl_pub,
     update_did_webvh, update_did_webvh_reporting_commit,
 };
+pub(crate) use update::{held_rotation_of, is_own_log, own_head_unconfirmed};
 pub(crate) use update::{ml_kem_1024_report, publishes_xwing_key_agreement};
 /// Deactivating a single-key identity (VTI-KEY-064), for `rooms/owner/retire`.
 pub mod deactivation {

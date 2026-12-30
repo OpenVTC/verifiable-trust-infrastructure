@@ -867,7 +867,12 @@ operation that is break-before-make today: `upgrade`, `posture/set` lowering
 and raising (which publishes keys the holder has never had, VTI-KEY-228),
 `keys/add` of an `operational` or `messaging` key (for the same reason),
 `webvh/dids/rotate-keys`, `keys/retire`, `keys/revoke`, and
-`webvh/dids/update` dropping a key or listing a new one.
+`webvh/dids/update` dropping a key or listing a new one. An update is read by
+key and relationship, so a key taken out of `keyAgreement` counts although its
+method stays. A document that newly advertises the hybrid post-quantum DIDComm
+profile counts too, there and in `vta/dids/update`: senders use a listed ML-KEM-1024
+key only from then on. did:webs identities are outside the guard, having no holder
+record yet.
 
 - **Held DID, planned change** (`upgrade`, `posture/set` in either direction,
   `keys/add`, `rotate-keys`, `keys/retire`, an `update` that drops or adds a key): refused with
@@ -916,7 +921,11 @@ overlap.
   to confirm that the holder's software uses them, stop it, apply, re-deliver
   and start it again. Lowering the posture is the way back, and retires the new
   keys for good.
-- **`webvh/dids/update`:** names the dropped and the added keys.
+- **`webvh/dids/update`:** names the dropped and the added keys, with the
+  relationship where the method stays.
+- **A key nobody uses yet**, an ML-KEM-1024 key before the profile is advertised or
+  a key the VTA does not hold: the acknowledgement counts on the VTA's own mediator
+  too. VTI-KEY-231 forbids removing, revoking and replacing there, not listing.
 - **`keys/revoke`, last key:** "this leaves the holder no key in <role>. Stop
   the VTA and revoke offline, then re-deliver its keys."
 - **Mediator:** "this DID is the mediator this VTA connects through; applying

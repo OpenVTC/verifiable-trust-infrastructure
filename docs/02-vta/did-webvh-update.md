@@ -240,23 +240,44 @@ picks the key up at its next secrets refresh (at most an hour) or restart;
 send hybrid traffic after that. Resolvers that cached the previous document
 keep packing classical DIDComm until their cache expires.
 
-Until then the document lists a key the mediator does not have. The VTA
-therefore refuses to list one on a DID whose keys a service holds
-(`vta/webvh:heldElsewhere`, VTI-KEY-228), and pnm prints the command again with
-`--acknowledge-holder-break`: confirm that the service loads and uses the key,
-run it, and give the service its keys again at once.
-
-For **the mediator this VTA connects through** there is no such option
-(`vta/webvh:wouldStrandTransport`). List the key while the VTA is stopped, and
-advertise the profile when the mediator has the key:
+**When a service holds the DID's keys, do it in two steps.** Listing the key
+changes nothing for senders; advertising the profile is what has them use it. The
+VTA asks for an acknowledgement before either (`vta/webvh:heldElsewhere`,
+VTI-KEY-228), and pnm prints the command again with `--acknowledge-holder-break`:
 
 ```sh
-# VTA stopped; update.json: { "mlKem1024KeyAgreement": true }
-vta did-mgmt dids edit --did <mediator-did> --options-file update.json
-vta contexts reprovision --id <context> --recipient <request.json>  # install at the mediator
-# mediator and VTA started again
-pnm did-mgmt dids ml-kem-key --did <mediator-did> --pq-hybrid
+pnm did-mgmt dids ml-kem-key --did <did> --list --acknowledge-holder-break
+# the service has loaded the key: after its next refresh, a restart, or
+#   pnm contexts reprovision --id <context> <recipient flags>, installed there
+pnm did-mgmt dids ml-kem-key --did <did> --pq-hybrid --acknowledge-holder-break
 ```
+
+**The mediator this VTA connects through** takes the first command as well. The
+second one is refused there (`vta/webvh:wouldStrandTransport`, VTI-KEY-231): once
+the mediator has the key, stop the VTA and advertise the profile offline.
+
+```sh
+# VTA stopped; update.json: { "pqHybridDidcomm": true }
+vta did-mgmt dids edit --did <mediator-did> --options-file update.json
+```
+
+- *It ended without an error:* start the VTA again.
+- *It says that the hosting server has not received the entry.* The offline command
+  reaches a host over HTTPS only. The entry is written and waits. Start the VTA and
+  make any update that changes no key, for example `pnm did-mgmt dids edit --did
+  <mediator-did> --ttl 3600 --no-confirm`: it publishes the waiting entry first. A
+  key such an entry adds is not in force before that; `vta contexts reprovision`
+  leaves it out and names it.
+- *The DID is not on a hosting server you registered:* put the new `did.jsonl` on
+  your web server yourself (`vta did-mgmt dids get-log`).
+- *The mediator's DID is a key-role identity* (level 2): the offline command does
+  not take one, and `vta/dids/update` refuses the profile there. An ML-KEM-1024 key
+  can be added with `vta/dids/keys/add` and the acknowledgement; there is no way to
+  advertise the profile yet.
+
+A key change of any other kind to that mediator, a removed or replaced key or one
+taken out of a relationship, is offline in the same way, with the keys delivered
+again (`vta contexts reprovision`) before both are started.
 
 CLI: `pnm did-mgmt dids ml-kem-key --did <did> [--list|--remove]
 [--pq-hybrid|--no-pq-hybrid] [--acknowledge-holder-break] [--yes]` (also `pnm webvh ml-kem-key-did`). `--pq-hybrid` without

@@ -4388,12 +4388,12 @@ pub(crate) enum WebvhCommands {
         /// Audit label for this update.
         #[arg(long)]
         label: Option<String>,
-        /// List or remove the key although a service outside this VTA holds the
-        /// DID's keys: it does not have the new one, or loses one it uses, until
-        /// it is given the keys again. See `--help`.
+        /// List or remove the key, or advertise the profile, although a service
+        /// outside this VTA holds the DID's keys: it does not have the new one,
+        /// or loses one it uses, until it is given the keys again. See `--help`.
         #[arg(
             long,
-            long_help = vta_cli_common::commands::did_raise::POSTURE_HOLDER_BREAK_HELP
+            long_help = vta_cli_common::commands::did_raise::ML_KEM_HOLDER_BREAK_HELP
         )]
         acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt. `--yes`, as on every
@@ -5101,12 +5101,12 @@ pub(crate) enum DidMgmtDidCommands {
         /// Audit label for this update.
         #[arg(long)]
         label: Option<String>,
-        /// List or remove the key although a service outside this VTA holds the
-        /// DID's keys: it does not have the new one, or loses one it uses, until
-        /// it is given the keys again. See `--help`.
+        /// List or remove the key, or advertise the profile, although a service
+        /// outside this VTA holds the DID's keys: it does not have the new one,
+        /// or loses one it uses, until it is given the keys again. See `--help`.
         #[arg(
             long,
-            long_help = vta_cli_common::commands::did_raise::POSTURE_HOLDER_BREAK_HELP
+            long_help = vta_cli_common::commands::did_raise::ML_KEM_HOLDER_BREAK_HELP
         )]
         acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt. `--yes`, as on every

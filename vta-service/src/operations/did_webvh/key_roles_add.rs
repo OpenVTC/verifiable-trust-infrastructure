@@ -237,33 +237,35 @@ async fn resumes_signed_entry(
     let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) else {
         return Ok(false);
     };
-    let wanted = digest(request)?;
     Ok(PlanStore::new(deps.plans_ks)
-        .get(preview_id)
-        .await?
-        .is_some_and(|p| {
-            p.holds_signed_entry()
-                && p.type_uri == request.type_uri
-                && p.caller == auth.did
-                && p.request_digest == wanted
-        }))
+        .holds_signed_entry_of(preview_id, request.type_uri, &auth.did, &digest(request)?)
+        .await?)
 }
 
 /// Refuse a key a service that holds the DID's keys would not have: it is
 /// published before the holder can use it (VTI-KEY-228). The request's
-/// acknowledgement overrides it, except on this VTA's own mediator. Never for
-/// the VTA's own identity, whose holder is this process.
+/// acknowledgement overrides it. On this VTA's own mediator it does so only for
+/// an ML-KEM-1024 key no sender uses yet, `document` not advertising the hybrid
+/// profile. Never for the VTA's own identity, whose holder is this process.
 async fn refuse_held_elsewhere(
     deps: &AppendDeps<'_>,
     auth: &AuthClaims,
     request: &Request<'_>,
     log_did: &str,
+    document: &Value,
 ) -> Result<(), KeyRoleAddError> {
     if !holder_guard::holder_may_hold(request.role)
         || super::key_roles_rotate::is_own_identity(deps, request.did, log_did).await?
     {
         return Ok(());
     }
+    let what = format!(
+        "adding to it publishes a new {} key in `{}`",
+        request.key_type, request.role
+    );
+    let safe = holder_guard::deliver_before_adding();
+    let unused =
+        request.key_type == KeyType::Mlkem1024 && !holder_guard::advertises_pq_hybrid(document);
     holder_guard::check(
         deps.guard_stores(),
         Family::Dids,
@@ -272,12 +274,9 @@ async fn refuse_held_elsewhere(
         log_did,
         request.type_uri,
         request.raw,
-        Break::Planned {
-            what: format!(
-                "adding to it publishes a new {} key in `{}`",
-                request.key_type, request.role
-            ),
-            safe: holder_guard::deliver_before_adding(),
+        match unused {
+            true => Break::Listed { what, safe },
+            false => Break::Planned { what, safe },
         },
     )
     .await?;
@@ -527,7 +526,7 @@ async fn add(
     // At the preview and again at the apply. An apply resuming its own signed
     // entry finishes what was checked: that entry may be published already.
     if !resumes_signed_entry(deps, auth, &request).await? {
-        refuse_held_elsewhere(deps, auth, &request, &log_did).await?;
+        refuse_held_elsewhere(deps, auth, &request, &log_did, &head.document).await?;
     }
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {

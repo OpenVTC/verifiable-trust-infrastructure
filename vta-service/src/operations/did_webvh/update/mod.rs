@@ -59,7 +59,6 @@ pub use orchestrator::{
     plan_did_webvh_update, update_did_webvh, update_did_webvh_reporting_commit,
 };
 pub use plan::UpdatePlan;
-pub(crate) use rotate::own_head_unconfirmed;
 pub(crate) use rotate::{
     HeldKeys, OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
 };
@@ -67,6 +66,7 @@ pub use rotate::{
     StagedRotationRecovery, any_own_rotation_pending, own_recovery_failed, own_rotation_pending,
     recover_staged_rotations, rotate_did_webvh_keys, set_own_rotation_pending,
 };
+pub(crate) use rotate::{held_rotation_of, is_own_log, own_head_unconfirmed};
 pub use state::resolve_webvh_did;
 pub(in crate::operations::did_webvh) use validate::refuse_witnessed_log;
 pub(crate) use xwing::publishes_xwing as publishes_xwing_key_agreement;

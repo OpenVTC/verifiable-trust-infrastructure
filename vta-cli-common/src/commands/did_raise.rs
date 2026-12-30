@@ -34,7 +34,14 @@ pub const UPGRADE_HOLDER_BREAK_HELP: &str = concat!(
      (VTI-KEY-230): that change is offline only."
 );
 
-/// `dids ml-kem-key --acknowledge-holder-break`'s and `dids posture`'s long help.
+/// `dids ml-kem-key --acknowledge-holder-break`'s long help.
+pub const ML_KEM_HOLDER_BREAK_HELP: &str = concat!(
+    holder_break_what!(),
+    " On the mediator this VTA connects through it counts for `--list` alone, and \
+     only while the hybrid profile is not advertised (VTI-KEY-231)."
+);
+
+/// `dids posture --acknowledge-holder-break`'s long help.
 pub const POSTURE_HOLDER_BREAK_HELP: &str = concat!(
     holder_break_what!(),
     " Never honoured for the mediator this VTA connects through (VTI-KEY-231)."

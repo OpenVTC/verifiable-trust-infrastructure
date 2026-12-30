@@ -46,6 +46,7 @@ use vta_key_roles::update::check_non_key_change;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
 
+use super::holder_guard::{self, Break, Family};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
     commitment_of, committed_update_key, mint_successor, read_head, refuse_in_flight,
@@ -116,6 +117,21 @@ impl From<KeyRoleRefusal> for KeyRoleUpdateError {
             code: r.code(),
             message: r.to_string(),
             details: r.details(),
+        }
+    }
+}
+
+/// A held-key refusal as the request's version takes it (`holder_guard`): the
+/// conflict, while no version of this task declares the codes.
+impl From<holder_guard::CheckError> for KeyRoleUpdateError {
+    fn from(e: holder_guard::CheckError) -> Self {
+        match e {
+            holder_guard::CheckError::Refused(r) if r.declared => Self::Refused {
+                code: r.code,
+                message: r.message,
+                details: Some(r.details),
+            },
+            e => Self::App(e.into()),
         }
     }
 }
@@ -249,7 +265,7 @@ async fn update(
     };
     // Another owner's change to make (VTI-KEY-226): at the preview and again
     // at the apply.
-    super::holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri)
+    holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri)
         .await
         .map_err(AppError::from)?;
     // CONVENTIONS §3.1: never guessed, never repaired.
@@ -274,6 +290,7 @@ async fn update(
 
     let request = read_request(raw, type_uri, did, profile)?;
     let applying = request.preview_id.filter(|_| !request.dry_run);
+    refuse_profile_of_held(deps, auth, &request, &log_did, &head.document).await?;
     if let Some(preview_id) = applying {
         // The checks below were made against the base version when the plan
         // was previewed, and the plan binds this request to that version
@@ -325,6 +342,55 @@ async fn update(
         held: !request.dry_run && requires_bound_step_up(KeyChange::Update, level),
         response,
     })
+}
+
+/// Refuse a document that newly advertises the hybrid post-quantum DIDComm
+/// profile for an identity whose keys a holder outside this VTA has: senders
+/// use its ML-KEM-1024 key from then on, which that holder may not have
+/// (VTI-KEY-228). The acknowledgement overrides it, except on this VTA's own
+/// mediator. At the preview and again at the apply, but not for one resuming
+/// its own signed entry; never for the VTA's own identity.
+async fn refuse_profile_of_held(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    request: &Request<'_>,
+    log_did: &str,
+    current: &Value,
+) -> Result<(), KeyRoleUpdateError> {
+    let Some(next) = &request.change.document else {
+        return Ok(());
+    };
+    if !holder_guard::advertises_pq_hybrid(next)
+        || holder_guard::advertises_pq_hybrid(current)
+        || super::key_roles_rotate::is_own_identity(deps, request.did, log_did).await?
+    {
+        return Ok(());
+    }
+    if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run)
+        && PlanStore::new(deps.plans_ks)
+            .holds_signed_entry_of(preview_id, request.type_uri, &auth.did, &digest(request)?)
+            .await?
+    {
+        return Ok(());
+    }
+    let what = "the update advertises the hybrid post-quantum DIDComm profile, from which on \
+                senders use its ML-KEM-1024 key"
+        .into();
+    holder_guard::check(
+        deps.guard_stores(),
+        Family::Dids,
+        &auth.did,
+        request.did,
+        log_did,
+        request.type_uri,
+        request.raw,
+        Break::Planned {
+            what,
+            safe: holder_guard::advertise_when_held(),
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 /// Read the payload's members, and the change they ask for.

@@ -2225,7 +2225,7 @@ async fn own_staged(
 /// Whether a rotation of `vm_id` is staged with the key `public_key`: one
 /// committed (the local head publishes it) and waiting for its publish to be
 /// confirmed.
-pub(super) async fn held_rotation_of(
+pub(crate) async fn held_rotation_of(
     keys_ks: &KeyspaceHandle,
     vm_id: &str,
     public_key: &str,

@@ -944,9 +944,10 @@ async fn a_key_is_added_to_the_vtas_own_identity_without_an_acknowledgement() {
 }
 
 /// VTI-KEY-231: on the mediator this VTA connects through, no acknowledgement
-/// lets a key be added online.
+/// lets a key senders use at once be added online; an ML-KEM-1024 key is not
+/// used before the hybrid profile is advertised.
 #[tokio::test]
-async fn vti_key_231_no_key_is_added_online_to_the_connected_mediator() {
+async fn vti_key_231_only_an_unused_key_is_added_online_to_the_connected_mediator() {
     let h = H::new().await;
     let sa = Caller::super_admin();
     let (did, at) = h.create(&sa).await;
@@ -968,6 +969,13 @@ async fn vti_key_231_no_key_is_added_online_to_the_connected_mediator() {
         "{b}"
     );
     assert_eq!(head_version(&h, &did).await, at);
+
+    let mut add = json!({ "did": did, "role": "messaging", "keyType": "mlkem1024" });
+    let b = h.call(&sa, ADD_1_4, add.clone()).await;
+    assert!(message(&b).contains("vta/dids:heldElsewhere:"), "{b}");
+    add["ext"] = json!({ "org.openvtc.holder-break": { "acknowledge": true } });
+    h.add(&sa, ADD_1_4, add).await;
+    assert_ne!(head_version(&h, &did).await, at);
 }
 
 const ADD_1_4: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.4";

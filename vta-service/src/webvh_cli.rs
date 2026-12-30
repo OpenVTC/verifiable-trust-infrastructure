@@ -748,7 +748,11 @@ pub async fn run_edit_did(
     )
     .await;
 
-    // Look up the DID record for scid (update_did_webvh keys off it).
+    // Look up the DID record for scid (update_did_webvh keys off it), by any
+    // name of the DID, its did:scid included.
+    let did = crate::webvh_store::log_did_for(&webvh_ks, &did)
+        .await?
+        .unwrap_or(did);
     let record = crate::webvh_store::get_did(&webvh_ks, &did)
         .await?
         .ok_or_else(|| format!("DID `{did}` not found on this VTA"))?;
@@ -827,6 +831,22 @@ pub async fn run_edit_did(
         ),
         None => None,
     };
+    // On the VTA's own DID the hybrid post-quantum profile stays the running
+    // VTA's to decide, which knows the keys it has loaded: an explicit
+    // `pqHybridDidcomm: true` is refused here. On another DID it is the
+    // operator's word, as online, and this is the only way to give it for the
+    // mediator the VTA connects through (`holder_guard`).
+    let own_pq_hybrid = match &config.vta_did {
+        Some(own)
+            if !crate::operations::did_webvh::is_own_log(&webvh_ks, own, &record.did).await? =>
+        {
+            Some(crate::operations::did_webvh::OwnPqHybrid {
+                vta_did: own.clone(),
+                enabled: config.crypto.own_pq_hybrid_didcomm(),
+            })
+        }
+        _ => None,
+    };
     let opts = crate::operations::did_webvh::UpdateDidWebvhOptions {
         document: body.document,
         pre_rotation_count: body.pre_rotation_count,
@@ -839,9 +859,7 @@ pub async fn run_edit_did(
         xwing_key_agreement: body.xwing_key_agreement,
         ml_kem_1024_key_agreement: body.ml_kem_1024_key_agreement,
         pq_hybrid_didcomm: body.pq_hybrid_didcomm,
-        // Offline: the daemon's configuration is not this command's to read;
-        // an explicit `pqHybridDidcomm: true` is refused.
-        own_pq_hybrid: None,
+        own_pq_hybrid,
         refuse_unasked_xwing: false,
     };
 
@@ -959,7 +977,8 @@ fn offline_publish_failure(
         operations::did_webvh::Commit::Committed => {
             "The new log entry is written to this VTA's store, but the hosting server has not \
              received it. The running VTA publishes a pending entry before its next update of \
-             this DID."
+             this DID. A key this entry adds is not in force until then: `vta contexts \
+             reprovision` leaves it out and says so."
         }
         operations::did_webvh::Commit::NotCommitted => {
             "Nothing new is written. This DID already has a log entry the hosting server has \
@@ -978,6 +997,14 @@ fn offline_publish_failure(
              advertises TSP or DIDComm alone is reached by the running VTA, which holds the \
              mediator session.",
         );
+    }
+    if matches!(commit, operations::did_webvh::Commit::Committed) {
+        text.push_str(&format!(
+            "\n\nTo publish the entry just written, start the VTA and make any update that \
+             changes no key, for example:\n  pnm did-mgmt dids edit --did {did} --ttl 3600 \
+             --no-confirm"
+        ));
+        return text;
     }
     text.push_str(&format!(
         "\n\nStart the VTA and make the change there instead; the pending entry goes first, \
@@ -1104,9 +1131,12 @@ mod tests {
         assert!(text.starts_with("publish error: publish_did: no transport in common"));
         assert!(text.contains("holds no mediator session"));
         assert!(text.contains("`TrustTaskHTTPS`, or `WebVHHosting` at an https:// origin"));
+        // The entry is written: making the change again would find nothing to change.
+        assert!(!text.contains("--document"));
         assert!(text.contains(
-            "pnm did-mgmt dids edit --did did:webvh:QmVtc:dids.example:vtc --document <file> --no-confirm"
+            "pnm did-mgmt dids edit --did did:webvh:QmVtc:dids.example:vtc --ttl 3600 --no-confirm"
         ));
+        assert!(text.contains("not in force"));
     }
 
     /// The hint follows the type, not the words: a string publish error that
