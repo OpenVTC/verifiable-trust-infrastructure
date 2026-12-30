@@ -367,16 +367,28 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     webs_hosts: &W,
 ) -> Result<ProvisionIntegrationOutput, AppError> {
     let context = params.context.clone();
+    let request = params.request.clone();
     let mut committed: Option<String> = None;
     let result = provision_integration_inner(state, auth, params, webs_hosts, &mut committed).await;
     if let (Err(e), Some(did)) = (&result, &committed) {
+        // The same request seals it, unless the holder can no longer hand over.
+        let next = if require_claim_window(state, auth, &request, &context)
+            .await
+            .is_ok()
+        {
+            "resubmit the same provisioning request to seal it, or deactivate the DID"
+        } else {
+            "the same request is refused now, since the holder's entry carries no claim window: \
+             remove the DID from its context, delete it, and set up again with a new setup key \
+             granted with a claim window"
+        };
         warn!(
             did = %did,
             context = %context,
             caller = %auth.did,
             error = %e,
-            "a key-role integration DID was created and committed, and no bundle was sealed for \
-             it; resubmit the same provisioning request to seal it, or deactivate the DID"
+            next,
+            "a key-role integration DID was created and committed, and no bundle was sealed for it"
         );
         vta_audit::record_with_detail_best_effort(
             &state.audit,
@@ -387,8 +399,7 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
             Some("provision-integration"),
             Some(&context),
             Some(&format!(
-                "integration DID committed, no bundle sealed (resubmit the same request to \
-                 resume): {e}"
+                "integration DID committed, no bundle sealed ({next}): {e}"
             )),
         )
         .await;
@@ -435,9 +446,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
     // like any other; without one the holder is given an entry itself. Asked
     // before anything is minted.
     if preconditions::extract_admin_template(request.ask()).is_some() {
-        if auth.did == client_did {
-            refuse_rollover_without_claim_window(state, &client_did, &context).await?;
-        }
+        require_claim_window(state, auth, &request, &context).await?;
         super::acl_move::require_may_move(
             &state.acl_ks,
             &client_did,
@@ -1966,6 +1975,23 @@ async fn register_admin(
     }
 }
 
+/// [`refuse_rollover_without_claim_window`] where `request` asks for a new
+/// administrator and its holder is the caller, whose entry then gives way.
+/// Asked before anything is created for the request, its context included.
+pub(crate) async fn require_claim_window(
+    state: &ProvisionIntegrationDeps,
+    auth: &AuthClaims,
+    request: &VerifiedBootstrapRequest,
+    context: &str,
+) -> Result<(), AppError> {
+    if preconditions::extract_admin_template(request.ask()).is_none()
+        || auth.did != request.holder()
+    {
+        return Ok(());
+    }
+    refuse_rollover_without_claim_window(state, &auth.did, context).await
+}
+
 /// Refuse a holder that hands over to a new administrator with an entry that
 /// carries no claim window, with an error that names the fix.
 ///
@@ -1976,7 +2002,7 @@ async fn register_admin(
 /// permanent successor either (VTI-ACL-053). `claimBy` is set only at
 /// creation, so the fix is a new grant, and the message prints it.
 ///
-/// Asked before anything is minted, and again at the hand-over.
+/// Asked by [`require_claim_window`] first, and again at the hand-over.
 async fn refuse_rollover_without_claim_window(
     state: &ProvisionIntegrationDeps,
     client_did: &str,

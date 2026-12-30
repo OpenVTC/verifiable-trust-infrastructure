@@ -520,6 +520,10 @@ pub struct SuspendedAclEntry {
     #[serde(default)]
     pub version: Option<u64>,
     pub suspension: AclSuspension,
+    /// Every other member of the entry, as it came: what the entry confers
+    /// beside its role and contexts, a member this SDK does not know included.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Why an entry confers nothing for now: the entry that wrote it departed

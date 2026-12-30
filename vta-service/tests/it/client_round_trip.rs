@@ -1134,3 +1134,53 @@ async fn a_suspended_entry_is_told_apart_and_lifted_through_the_real_client() {
     let nobody = admin.suspended_acl_entry("did:key:z6MkNobody").await;
     assert_eq!(nobody.unwrap(), None);
 }
+
+/// A setup key without a claim window, asking for a new administrator and for
+/// its context to be created, is refused with nothing left behind; the same
+/// request from one that has the window creates both.
+#[tokio::test]
+async fn a_setup_key_without_a_claim_window_leaves_no_context_behind() {
+    use vta_sdk::provision_integration::http::{AdminScope, ProvisionIntegrationRequest};
+    use vta_sdk::provision_integration::{
+        AdminRotationAsk, BootstrapAsk, BootstrapRequest, DidTemplateRef,
+    };
+    const SEED: u8 = 0x32;
+
+    let mock = MockVta::start_provisionable().await;
+    let admin = admin_client(&mock).await;
+    for (context, window) in [("without", false), ("with", true)] {
+        let setup = mock.signing_client(SEED, "admin", vec![]).await;
+        let did = setup.signer_did().expect("signs as itself").to_string();
+        if window {
+            mock.authorize_setup_key(&did, Vec::new()).await;
+        }
+        let ask = BootstrapAsk::AdminRotation(AdminRotationAsk {
+            context_hint: Some(context.into()),
+            admin_template: DidTemplateRef {
+                name: "vta-admin".into(),
+                vars: Default::default(),
+            },
+            note: None,
+        });
+        let ttl = std::time::Duration::from_secs(600);
+        let request = BootstrapRequest::sign(&[SEED; 32], &did, [1; 16], ttl, None, ask)
+            .await
+            .expect("sign");
+        let answer = setup
+            .provision_integration(ProvisionIntegrationRequest {
+                request: request.to_signed_wire_value().unwrap(),
+                context: Some(context.into()),
+                assertion: None,
+                vc_validity_seconds: None,
+                create_context: true,
+                admin_scope: AdminScope::default(),
+            })
+            .await;
+        match &answer {
+            Ok(_) => assert!(window),
+            Err(e) => assert!(!window && e.to_string().contains("--claim-by 1h"), "{e}"),
+        }
+        let created = admin.get_context(context).await;
+        assert_eq!(created.is_ok(), window, "{created:?}");
+    }
+}

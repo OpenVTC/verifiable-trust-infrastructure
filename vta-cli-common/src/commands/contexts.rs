@@ -362,11 +362,8 @@ pub async fn cmd_context_create(
         let acl = client.create_acl(acl_req).await?;
 
         println!();
-        let suspended = super::acl::suspended_after_grant(client, &acl.did).await;
-        println!(
-            "{}",
-            super::acl::grant_heading("Admin ACL entry", suspended.is_some())
-        );
+        let granted = super::acl::Granted::read(client, &acl.did).await;
+        println!("{}", granted.heading("Admin ACL entry"));
         println!("  DID:        {}", acl.did);
         println!("  Role:       {}", acl.role);
         println!("  Contexts:   {}", acl.allowed_contexts.join(", "));
@@ -398,9 +395,7 @@ pub async fn cmd_context_create(
             }
             None => println!("  Expires at: (permanent)"),
         }
-        if let Some(suspended) = suspended {
-            return Err(super::acl::suspended_grant_error(&suspended).into());
-        }
+        granted.into_result()?;
     }
 
     Ok(())
