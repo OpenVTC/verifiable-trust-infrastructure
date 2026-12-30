@@ -23,8 +23,9 @@
 //!    once their hold ends.
 //!
 //! **Whose authority.** The rotation's initiator's, read again before the
-//! entry, as for a scheduled retirement. Without it nothing is published: the
-//! change waits, and is ended or started again by an administrator.
+//! entry, as for a scheduled retirement, with the rights a change to a DID's
+//! keys needs (`operations::key_authority`). Without it nothing is published:
+//! the change waits, and is ended or started again by an administrator.
 //!
 //! **Crash safety.** Each step reads what is stored and may be taken again:
 //!
@@ -67,6 +68,8 @@ use crate::operations::dids::held_change::{
 use crate::operations::dids::holder_record;
 use crate::operations::dids::plans::PlanStore;
 use crate::operations::dids::role_keys::{self, bindings_for, decryption_hold, schedule};
+use crate::operations::key_authority;
+use crate::server::AppState;
 
 /// The audit action of a rotation delivered to its holders.
 pub const DELIVERED_ACTION: &str = "did.changes.deliver";
@@ -604,7 +607,7 @@ pub enum Step {
 /// One pass over every open rotation delivered to a holder, and over the keys
 /// of those that ended unpublished. One change that fails is logged and tried
 /// again; it holds up no other.
-pub async fn run(deps: &AppendDeps<'_>) -> Result<Vec<(String, Step)>, AppError> {
+pub async fn run(state: &AppState, deps: &AppendDeps<'_>) -> Result<Vec<(String, Step)>, AppError> {
     let mut out = Vec::new();
     let plans = PlanStore::new(deps.plans_ks);
     for (log_did, changes) in held_change::all(deps.webvh_ks).await? {
@@ -637,11 +640,11 @@ pub async fn run(deps: &AppendDeps<'_>) -> Result<Vec<(String, Step)>, AppError>
                 // Read as the revocation left it.
                 let now = held_change::changes(deps.webvh_ks, &log_did).await?;
                 match now.into_iter().find(|c| c.change_id == id) {
-                    Some(c) if c.state.is_open() => advance(deps, &log_did, c).await,
+                    Some(c) if c.state.is_open() => advance(state, deps, &log_did, c).await,
                     _ => Ok(Step::Superseded("a key it adds was revoked".into())),
                 }
             } else {
-                advance(deps, &log_did, change).await
+                advance(state, deps, &log_did, change).await
             };
             match next {
                 Ok(step) => {
@@ -725,6 +728,7 @@ async fn forget_revoked(
 }
 
 async fn advance(
+    state: &AppState,
     deps: &AppendDeps<'_>,
     log_did: &str,
     change: HeldChange,
@@ -750,7 +754,7 @@ async fn advance(
             if waits_for_holder(deps, log_did, id).await? {
                 return Ok(Step::Waits("a holder has not loaded the new keys".into()));
             }
-            publish(deps, log_did, change).await
+            publish(state, deps, log_did, change).await
         }
         Phase::Switch => {
             if waits_for_holder(deps, log_did, id).await? {
@@ -855,6 +859,7 @@ async fn supersede(
 
 /// Publish the successors every holder has loaded, beside the old keys.
 async fn publish(
+    state: &AppState,
     deps: &AppendDeps<'_>,
     log_did: &str,
     change: HeldChange,
@@ -945,64 +950,85 @@ async fn publish(
         )));
     };
 
-    let preview_id = match resume {
-        Some(id) => id,
-        None => match preview(deps, &auth, &plans, &change, &head, role, level, &digest).await? {
-            Ok(id) => id,
-            Err(why) => return Ok(Step::Waits(why)),
-        },
-    };
-    // From here the change counts as published. Refused where it was ended
-    // meanwhile; its plan then lapses, unapplied.
-    held_change::begin_publish(deps.webvh_ks, log_did, id).await?;
-    // The keys' own records again, last before the entry is signed: a key
-    // revoked since they were read above is not published. What the change row
-    // knows of revocations is pruned in time (`held_change::prune`); a record
-    // is not.
-    if let Some(key) = destroyed(deps, log_did, &change).await? {
-        let why = format!("{key} is no longer one this VTA may publish");
-        return supersede(deps, log_did, &change, why).await;
-    }
-    let outcome = key_role_append::claim_and_append(
-        deps,
-        &auth,
-        ApplyArgs {
-            type_uri: TASK,
-            did: log_did,
-            preview_id: &preview_id,
-            request_digest: &digest,
-            head_version_id: &head.version_id,
-            // Given to the rotation, before its keys were delivered.
-            step_up: false,
-            authority: key_role_append::EntryAuthority::RoleKey,
-        },
-        |plan| {
-            Ok(EntryChange {
-                document: Some(plan.preview["document"].clone()),
-            })
-        },
-        CHANNEL,
-    )
-    .await;
-    match outcome {
-        Ok(ApplyOutcome::Applied { .. }) => {
-            let row = published_row(deps, log_did, &change)
-                .await?
-                .ok_or_else(|| {
-                    AppError::Internal("a published successor has no schedule".into())
-                })?;
-            record_publication(deps, log_did, &change, &row).await
+    // On that entry: what the entry needs is asked of it, and it is read once
+    // more where the change is held for publication.
+    let on_it = || async {
+        if let Some(why) = key_authority::refusal(
+            &auth,
+            Some(&head.record.context_id),
+            Some(log_did),
+            key_authority::Change::Other,
+            "a change to a DID's keys",
+        )
+        .await?
+        {
+            return Ok(Step::Withheld(format!(
+                "{}, who started it, may not make it now: {why}. Give them that right again, or end it \
+             (vta/dids/changes/abort) and rotate the role again",
+                change.started_by
+            )));
         }
-        Ok(ApplyOutcome::AwaitingStepUp(_)) => Err(AppError::Internal(
-            "a delivered rotation was held for a second approval".into(),
-        )),
-        Err(ApplyError::App(e)) => Err(e),
-        // The reconciler finishes an entry that was signed; anything else is
-        // planned again.
-        Err(e) => Ok(Step::Waits(format!(
-            "its entry was not published yet: {e:?}"
-        ))),
-    }
+        let preview_id = match resume {
+            Some(id) => id,
+            None => match preview(deps, &auth, &plans, &change, &head, role, level, &digest).await?
+            {
+                Ok(id) => id,
+                Err(why) => return Ok(Step::Waits(why)),
+            },
+        };
+        // From here the change counts as published. Refused where it was ended
+        // meanwhile; its plan then lapses, unapplied.
+        held_change::begin_publish(deps.webvh_ks, log_did, id).await?;
+        // The keys' own records again, last before the entry is signed: a key
+        // revoked since they were read above is not published. What the change row
+        // knows of revocations is pruned in time (`held_change::prune`); a record
+        // is not.
+        if let Some(key) = destroyed(deps, log_did, &change).await? {
+            let why = format!("{key} is no longer one this VTA may publish");
+            return supersede(deps, log_did, &change, why).await;
+        }
+        let outcome = key_role_append::claim_and_append(
+            deps,
+            &auth,
+            ApplyArgs {
+                type_uri: TASK,
+                did: log_did,
+                preview_id: &preview_id,
+                request_digest: &digest,
+                head_version_id: &head.version_id,
+                // Given to the rotation, before its keys were delivered.
+                step_up: false,
+                authority: key_role_append::EntryAuthority::RoleKey,
+            },
+            |plan| {
+                Ok(EntryChange {
+                    document: Some(plan.preview["document"].clone()),
+                })
+            },
+            CHANNEL,
+        )
+        .await;
+        match outcome {
+            Ok(ApplyOutcome::Applied { .. }) => {
+                let row = published_row(deps, log_did, &change)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::Internal("a published successor has no schedule".into())
+                    })?;
+                record_publication(deps, log_did, &change, &row).await
+            }
+            Ok(ApplyOutcome::AwaitingStepUp(_)) => Err(AppError::Internal(
+                "a delivered rotation was held for a second approval".into(),
+            )),
+            Err(ApplyError::App(e)) => Err(e),
+            // The reconciler finishes an entry that was signed; anything else is
+            // planned again.
+            Err(e) => Ok(Step::Waits(format!(
+                "its entry was not published yet: {e:?}"
+            ))),
+        }
+    };
+    crate::auth::standing::on_entry(state, &auth, on_it).await
 }
 
 /// Hold the plan of the entry that publishes the change's successors. `Err`:

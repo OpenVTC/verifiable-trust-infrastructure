@@ -39,10 +39,10 @@ fn admin() -> AuthClaims {
         did: "did:key:z6MkCharacterizationAdmin".to_string(),
         role: Role::Admin,
         allowed_contexts: Vec::new(),
-        session_id: "s".into(),
+        session_id: "internal:test".into(),
         access_expires_at: 0,
         issued_at: 0,
-        amr: Vec::new(),
+        amr: vec!["internal".into()],
         acr: String::new(),
     }
 }

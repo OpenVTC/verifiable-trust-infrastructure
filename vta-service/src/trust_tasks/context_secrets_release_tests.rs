@@ -1788,7 +1788,9 @@ async fn serve_v2_from(
         crate::trust_tasks::transport::with_binding(
             binding,
             crate::auth::standing::with_dispatch(
+                &h.state,
                 source,
+                auth,
                 Vec::new(),
                 Box::pin(crate::trust_tasks::context_secrets_v2::handle_secrets(
                     &h.state, auth, doc,
@@ -2437,6 +2439,63 @@ async fn through_spine(h: &H, auth: &AuthClaims, body: &[u8]) -> Value {
     serde_json::from_slice::<Value>(&out.body).expect("a response document")
 }
 
+/// 2.0 Conformance item 1 through the spine: a caller with an ML-DSA
+/// authentication key is answered when that key made the proof, alone or as
+/// one proof of a set (what `vta-sdk` sends), and refused when it made none or
+/// its proof does not verify.
+#[tokio::test]
+async fn vti_ctx_035_v2_through_the_spine_an_ml_dsa_proof_may_be_one_of_a_set() {
+    use vta_sdk::did_peer::{PqSignatureLevel, mint_pq_client_peer_with, pq_client_holder_key};
+    for level in [PqSignatureLevel::MlDsa65, PqSignatureLevel::MlDsa87] {
+        let h = H::new().await;
+        let did = level1(&h, 1).await;
+        set_context_did(&h, &did).await;
+        let peer = mint_pq_client_peer_with(None, level, false).unwrap();
+        entry(
+            &h,
+            &peer.did,
+            &[CONTEXT],
+            vec![Capability::ContextSecretsRelease],
+        )
+        .await
+        .unwrap();
+        let auth = auth_as(&peer.did, Role::Initiator, &[CONTEXT]);
+        let holder = pq_client_holder_key(&peer).unwrap();
+        let vta_did = h.state.config.read().await.vta_did.clone().unwrap();
+        // The answer to a fresh request whose proof set `edit` changed.
+        let ask = async |edit: fn(&mut Vec<Value>)| {
+            let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+            let mut doc = v2_doc(&peer.did, CONTEXT, &pk.to_multibase());
+            doc.recipient = Some(vta_did.clone());
+            vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &holder)
+                .await
+                .unwrap();
+            let mut doc = serde_json::to_value(&doc).unwrap();
+            let proofs = doc["proof"].as_array_mut().expect("a proof set");
+            assert_eq!(proofs.len(), 2);
+            assert_eq!(proofs[0]["cryptosuite"], "eddsa-jcs-2022");
+            edit(proofs);
+            through_spine(&h, &auth, &serde_json::to_vec(&doc).unwrap()).await
+        };
+
+        let set = ask(|_| {}).await;
+        assert_eq!(code(&set), "", "{level:?}: {set}");
+        assert!(set["payload"]["sealedSecrets"].is_string(), "{set}");
+
+        let ml_dsa_alone = ask(|p| drop(p.remove(0))).await;
+        assert_eq!(code(&ml_dsa_alone), "", "{level:?}: {ml_dsa_alone}");
+
+        let classical_alone = ask(|p| p.truncate(1)).await;
+        assert_eq!(code(&classical_alone), "permissionDenied");
+        assert!(classical_alone.to_string().contains("ML-DSA"));
+
+        // The Ed25519 proof still verifies; the ML-DSA one is over other bytes.
+        let forged = ask(|p| p[1]["created"] = json!("2020-01-01T00:00:00Z")).await;
+        assert_eq!(code(&forged), "proofInvalid", "{level:?}: {forged}");
+        assert!(forged["payload"].get("sealedSecrets").is_none());
+    }
+}
+
 /// 2.0 *Retries* through the spine: a duplicate is dispatched again
 /// ([`reissued_on_redelivery`]) and answered from the DID's current keys, and
 /// no response — no sealed bundle — is kept in the accepted-document record.
@@ -2466,6 +2525,88 @@ async fn vti_ctx_035_v2_through_the_spine_a_duplicate_is_evaluated_again() {
             "a response kept under {}",
             String::from_utf8_lossy(&key)
         );
+    }
+}
+
+/// 2.0 Conformance item 1 through the spine, for a caller that signs with
+/// Ed25519 alone: refused when its document also lists an ML-DSA JWK, or an
+/// `AKP` JWK that cannot be read, under `authentication`, and the refusal
+/// names that method. The same caller without that method is answered.
+#[tokio::test]
+async fn vti_ctx_035_v2_through_the_spine_a_jwk_authentication_key_is_read() {
+    use affinidi_crypto::ml_dsa::{ParameterSet, public_jwk};
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    set_context_did(&h, &did).await;
+    let vta_did = h.state.config.read().await.vta_did.clone().unwrap();
+    let key = ParameterSet::MlDsa87.generate(Some(&[0x5a; 32]));
+    let ml_dsa = json!(public_jwk(ParameterSet::MlDsa87, &key.public_bytes).unwrap());
+    let mut without_pub = ml_dsa.clone();
+    without_pub.as_object_mut().unwrap().remove("pub");
+    let mut unknown_alg = ml_dsa.clone();
+    unknown_alg["alg"] = json!("ML-DSA-99");
+
+    for (host, jwk) in [
+        ("classical", None),
+        ("ml-dsa", Some(ml_dsa)),
+        ("without-pub", Some(without_pub)),
+        ("unknown-alg", Some(unknown_alg)),
+    ] {
+        let caller = format!("did:web:{host}.example");
+        let (seed_did, seed, _) = vta_sdk::did_key::generate_did_key().unwrap();
+        let mut document = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": caller,
+            "verificationMethod": [{
+                "id": format!("{caller}#key-0"), "type": "Multikey", "controller": caller,
+                "publicKeyMultibase": seed_did.strip_prefix("did:key:").unwrap(),
+            }],
+            "authentication": [format!("{caller}#key-0")],
+        });
+        if let Some(jwk) = &jwk {
+            let pq = json!({
+                "id": format!("{caller}#pq"), "type": "JsonWebKey", "controller": caller,
+                "publicKeyJwk": jwk,
+            });
+            document["verificationMethod"]
+                .as_array_mut()
+                .unwrap()
+                .push(pq);
+            document["authentication"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(format!("{caller}#pq")));
+        }
+        let mut resolver = h.state.did_resolver.clone().unwrap();
+        resolver
+            .add_did_document(&caller, serde_json::from_value(document).unwrap())
+            .await;
+        entry(
+            &h,
+            &caller,
+            &[CONTEXT],
+            vec![Capability::ContextSecretsRelease],
+        )
+        .await
+        .unwrap();
+
+        let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+        let mut doc = v2_doc(&caller, CONTEXT, &pk.to_multibase());
+        doc.recipient = Some(vta_did.clone());
+        let holder =
+            vta_sdk::trust_task_sign::HolderKey::new(format!("{caller}#key-0"), seed).unwrap();
+        vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &holder)
+            .await
+            .unwrap();
+        let auth = auth_as(&caller, Role::Initiator, &[CONTEXT]);
+        let answer = through_spine(&h, &auth, &serde_json::to_vec(&doc).unwrap()).await;
+        if jwk.is_none() {
+            assert_eq!(code(&answer), "", "{host}: {answer}");
+            assert!(answer["payload"]["sealedSecrets"].is_string(), "{answer}");
+        } else {
+            assert_eq!(code(&answer), "permissionDenied", "{host}: {answer}");
+            assert!(answer.to_string().contains(&format!("{caller}#pq")));
+        }
     }
 }
 

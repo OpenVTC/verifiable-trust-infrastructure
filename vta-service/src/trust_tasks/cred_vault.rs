@@ -318,6 +318,10 @@ pub(super) async fn handle_receive(
             );
         }
     };
+    // The issuer was looked up meanwhile.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
     let stored = match storage::put_received(
         &state.vault_ks,
         verified,
@@ -1168,6 +1172,8 @@ mod tests {
         AuthClaims {
             role: crate::acl::Role::Admin,
             allowed_contexts: ctxs.iter().map(|s| s.to_string()).collect(),
+            session_id: "internal:test".into(),
+            amr: vec!["internal".into()],
             ..Default::default()
         }
     }

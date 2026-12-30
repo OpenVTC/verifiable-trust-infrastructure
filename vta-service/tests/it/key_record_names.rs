@@ -284,6 +284,12 @@ fn not_the_new_dids(did: &str) -> Vec<String> {
 #[tokio::test]
 async fn a_new_did_takes_no_method_id_of_another() {
     for role in [Role::Admin, Role::Initiator] {
+        // A document of its own takes the right to give a key out, which an
+        // initiator does not have (`operations::key_authority`).
+        let a_document = match role {
+            Role::Admin => StatusCode::BAD_REQUEST,
+            _ => StatusCode::FORBIDDEN,
+        };
         let w = World::new(role.clone()).await;
         let role = role.to_string();
         let did = w.others_did().await;
@@ -303,12 +309,15 @@ async fn a_new_did_takes_no_method_id_of_another() {
             })
         };
         for id in not_the_new_dids(&did) {
-            for request in [
-                json!({ "didDocument": document(&id, &public_key), "signingKeyId": own_key }),
-                templated(&id),
+            for (request, refusal) in [
+                (
+                    json!({ "didDocument": document(&id, &public_key), "signingKeyId": own_key }),
+                    a_document,
+                ),
+                (templated(&id), StatusCode::BAD_REQUEST),
             ] {
                 let (status, body) = w.create(&role, request).await;
-                assert_eq!(status, StatusCode::BAD_REQUEST, "{id:?}: {body}");
+                assert_eq!(status, refusal, "{id:?}: {body}");
                 assert_eq!(w.rows().await, before, "{id:?}");
             }
         }
@@ -337,7 +346,7 @@ async fn a_new_did_takes_no_method_id_of_another() {
                     json!({ "didDocument": document, "signingKeyId": own_key }),
                 )
                 .await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{document}: {body}");
+            assert_eq!(status, a_document, "{document}: {body}");
             assert_eq!(w.rows().await, before);
         }
         assert!(w.findings(None).await.is_empty());

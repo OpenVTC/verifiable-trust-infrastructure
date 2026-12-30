@@ -476,6 +476,8 @@ async fn rotate_to<H: WebsHost>(
     channel: &str,
     deactivate: bool,
 ) -> Result<(WebsDidRecord, Option<String>), WebsError> {
+    // The host was looked up, and may have been sent an earlier entry.
+    crate::auth::standing::recheck(auth).await?;
     let ctx = crate::contexts::get_context(deps.contexts_ks, &record.context_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("context not found: {}", record.context_id)))?;
@@ -581,6 +583,14 @@ pub async fn rotate_did_webs_keys<H: WebsHost>(
     // As `webvh/dids/rotate-keys`: an admin of the DID's context.
     auth.require_admin()?;
     let record = held(deps, auth, did).await?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        Some(&record.did),
+        crate::operations::key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?;
     if record.deactivated {
         return Err(deactivated_error(did));
     }
@@ -719,6 +729,14 @@ pub async fn update_did_webs<H: WebsHost>(
     // As `webvh/dids/update`: an admin of the DID's context.
     auth.require_admin()?;
     let record = held(deps, auth, &params.did).await?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        Some(&record.did),
+        crate::operations::key_authority::Change::Other,
+        "a change to a DID",
+    )
+    .await?;
     if record.deactivated {
         return Err(deactivated_error(&params.did));
     }
@@ -836,6 +854,7 @@ pub async fn update_did_webs<H: WebsHost>(
     drop(signer);
 
     // ── Publish, then commit (R2.1) ────────────────────────────────────
+    crate::auth::standing::recheck(auth).await?;
     publish(host, &record, &stream).await?;
     if let Some((key, seed_id, cesr, x)) = new_ka {
         let id = format!("{}#{cesr}", record.did);
@@ -943,6 +962,14 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
         return Err(AppError::Validation("name at least one key role to rotate".into()).into());
     }
     let record = held(deps, auth, did).await?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        Some(&record.did),
+        crate::operations::key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?;
     if record.deactivated {
         return Err(deactivated_error(did));
     }
@@ -1119,6 +1146,8 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
         .collect();
     // The staged event's SAID: how a served stream is read for it.
     let staged_said = state.last_said.clone();
+    // Asked once, here: a staged rotation is completed whatever its caller loses.
+    crate::auth::standing::recheck(auth).await?;
     record.staged_roles = Some(StagedRoleRotation {
         preview_id: preview_id.clone(),
         keri_cesr: artifacts.keri_cesr.clone(),
@@ -1556,6 +1585,14 @@ pub async fn delete_did_webs<H: WebsHost>(
         ))));
     }
     let record = held(deps, auth, did).await?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        Some(&record.did),
+        crate::operations::key_authority::Change::Other,
+        "a DID deletion",
+    )
+    .await?;
     // As `webvh/dids/delete`: a DID that is an access-control subject is ended
     // only by one who could write its entry. After the scope check above, so a
     // refusal says nothing of a DID the caller cannot reach.
@@ -1570,11 +1607,15 @@ pub async fn delete_did_webs<H: WebsHost>(
     .await?;
     let newly_deactivated = !record.deactivated;
     let mut record = if record.deactivated {
+        // What is left is its slot, on the host that was looked up.
+        crate::auth::standing::recheck(auth).await?;
         record
     } else {
         let (record, _) = complete_staged(deps, host, record).await?;
         if record.deactivated {
-            // The staged rotation completed was itself the deactivation.
+            // The staged rotation completed was itself the deactivation. The host
+            // was sent it; its slot is left.
+            crate::auth::standing::recheck(auth).await?;
             record
         } else {
             check_expected(&record, expected_version_id)?;

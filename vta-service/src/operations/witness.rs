@@ -710,6 +710,7 @@ pub async fn open(
 
     // 4. The witness resolves.
     require_resolvable(state, req.witness).await?;
+    crate::auth::standing::recheck(auth).await?;
 
     // 5. The session document, signed as the relationship DID.
     let session_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());

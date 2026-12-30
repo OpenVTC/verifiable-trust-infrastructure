@@ -133,7 +133,8 @@ pub const CONTEXT_DID_CREATE_DENIED_ACTION: &str = "context.did_create_denied";
 ///
 /// `mints_every_key`: the create derives every key of the identity itself,
 /// from the context's own base, and builds the document from those keys alone
-/// — no caller-named key, document, log or template, no pre-derived keys
+/// — no caller-named key, document or log, no pre-derived keys, and no template
+/// but the built-in `context-signer-ml-dsa-87` without variables
 /// (items 2 and 3: the node's key derivation gives `messaging` its own path,
 /// never the X25519 form of a signing key). Anything else could name a key the
 /// service chose or another context's.
@@ -219,8 +220,9 @@ pub async fn context_did_create_entry(
     if !mints_every_key {
         return Err(refuse(
             "under context-did-create the VTA derives every key and builds the document \
-             itself: send no signing or key-agreement key id, document, log or template \
-             (VTI-CTX-043 items 2 and 3)",
+             itself: send no signing or key-agreement key id, document or log, and no template \
+             but the built-in `context-signer-ml-dsa-87` without variables (VTI-CTX-043 items 2 \
+             and 3)",
         )
         .await);
     }

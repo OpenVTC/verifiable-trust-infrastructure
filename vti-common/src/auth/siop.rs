@@ -233,6 +233,14 @@ async fn resolve_verifying_key(
         .get_verification_method(kid)
         .ok_or_else(|| SiopError::VmNotFound(kid.to_string()))?;
 
+    // A key its document marks as revoked or expired logs nobody in, although
+    // it is still listed (VTI-KEY-127).
+    if vta_sdk::trust_task_proof::purpose::has_ended(vm) {
+        return Err(SiopError::BadPublicKey(format!(
+            "verification method {kid} is revoked or expired"
+        )));
+    }
+
     // X25519 key-agreement keys have narrow, unambiguous *type* names —
     // refuse them early for a clear error.
     if matches!(
@@ -385,6 +393,47 @@ mod tests {
             .await
             .expect("verifies");
         assert_eq!(verified.issuer, did);
+    }
+
+    /// A key the issuer's document still lists, but marks as ended, logs
+    /// nobody in.
+    #[tokio::test]
+    async fn a_revoked_or_expired_key_is_refused() {
+        let sk = SigningKey::from_bytes(&[23u8; 32]);
+        let did = "did:web:members.example.com";
+        let kid = format!("{did}#key-0");
+        for (member, at, ended) in [
+            ("revoked", "2026-01-01T00:00:00Z", true),
+            ("revoked", "9999-01-01T00:00:00Z", true),
+            ("expires", "2026-01-01T00:00:00Z", true),
+            ("expires", "not a time", true),
+            ("expires", "9999-01-01T00:00:00Z", false),
+        ] {
+            let mut doc = serde_json::json!({
+                "id": did,
+                "verificationMethod": [{
+                    "id": kid, "type": "JsonWebKey", "controller": did,
+                    "publicKeyJwk": {
+                        "kty": "OKP", "crv": "Ed25519",
+                        "x": URL_SAFE_NO_PAD.encode(sk.verifying_key().to_bytes()),
+                    },
+                }],
+                "authentication": [kid],
+            });
+            doc["verificationMethod"][0][member] = at.into();
+            let mut resolver = test_resolver().await;
+            resolver
+                .add_did_document(did, serde_json::from_value(doc).expect("a DID document"))
+                .await;
+            let token = make_did_key_id_token(&sk, did, did, "rp", "n", 1, 2, &kid);
+            match verify_siop_id_token(&token, &resolver).await {
+                Ok(_) => assert!(!ended, "{member} {at}: accepted"),
+                Err(e) => {
+                    assert!(ended, "{member} {at}: {e}");
+                    assert!(e.to_string().contains("revoked or expired"), "{e}");
+                }
+            }
+        }
     }
 
     /// An X25519 key published as a JWK is no signing key.

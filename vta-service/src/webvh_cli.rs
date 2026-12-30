@@ -488,6 +488,7 @@ pub async fn run_delete_did(
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
     let sessions_ks = cs.keyspace(crate::keyspaces::SESSIONS)?;
     let issued_credentials_ks = cs.keyspace(crate::keyspaces::ISSUED_CREDENTIALS)?;
+    let internal_ks = cs.keyspace(crate::keyspaces::INTERNAL_KEYS)?;
     let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
         Arc::from(create_seed_store(&config)?);
 
@@ -512,6 +513,7 @@ pub async fn run_delete_did(
             acl_ks: &acl_ks,
             sessions_ks: &sessions_ks,
             issued_credentials_ks: &issued_credentials_ks,
+            internal_ks: &internal_ks,
         }),
         keys_ks: &keys_ks,
         imported_ks: &imported_ks,

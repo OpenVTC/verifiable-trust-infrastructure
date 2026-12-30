@@ -564,3 +564,112 @@ async fn a_resolver_that_cannot_refresh_is_refused_unless_the_identity_is_self_c
         .expect("a did:key identity needs no refresh");
     assert_eq!(verified.did(), key_did);
 }
+
+/// An identity `did`, whose document is resolved through a real cache over a
+/// host the test controls. The cache holds the document that still lists the
+/// Ed25519 key as an attestation key; the answer returned is made by that key,
+/// whose `verificationMethod` names the identity as `named`. The host now
+/// serves the document that has retired it.
+#[cfg(feature = "client")]
+async fn an_answer_by_a_retired_key(
+    did: &str,
+    named: &str,
+) -> (
+    Payload,
+    Value,
+    crate::trust_task_proof::TrustTaskVmResolver,
+    crate::did_refresh::scripted_host::ScriptedHost,
+) {
+    let under = |as_: &str, seed: u8, name: &str| {
+        Secret::generate_ed25519(Some(&format!("{as_}#{name}")), Some(&[seed; 32]))
+    };
+    let document = |attestation: &str| -> Document {
+        let method = |s: &Secret| {
+            json!({
+                "id": s.id,
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": s.get_public_keymultibase().expect("multibase"),
+            })
+        };
+        serde_json::from_value(json!({
+            "id": did,
+            "verificationMethod": [
+                method(&under(did, 0x61, "attestation-0")),
+                method(&under(did, 0x62, "attestation-1")),
+            ],
+            "assertionMethod": [format!("{did}#{attestation}")],
+        }))
+        .expect("a DID document")
+    };
+
+    let host = crate::did_refresh::scripted_host::ScriptedHost::default();
+    let cache = host.client().await;
+    host.serve(Some(document("attestation-0")));
+    cache
+        .scid_sources()
+        .add_source(&format!("{did}?src=home.example/vtc"));
+    cache.resolve(did).await.expect("cached");
+    host.serve(Some(document("attestation-1")));
+
+    let mut credential = credential();
+    credential.insert("issuer".into(), json!(did));
+    let submitted =
+        attest_payload(did, ArtefactKind::Credential, credential).expect("payload builds");
+    let retired = under(named, 0x61, "attestation-0");
+    let reply = answer_as(did, &submitted, &[&retired], "assertionMethod").await;
+    let resolver = crate::trust_task_proof::TrustTaskVmResolver::new(cache);
+    (submitted, reply, resolver, host)
+}
+
+/// The identity's current document is asked for however a proof names it:
+/// a `did:scid` with its `?src=` is the same identity (VTI-KEY-160).
+#[cfg(feature = "client")]
+#[tokio::test]
+async fn a_retired_key_is_refused_however_the_proof_names_the_identity() {
+    let _policy = crate::data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+    for (i, src) in ["", "?src=home.example/vtc"].into_iter().enumerate() {
+        let did = format!("did:scid:vh:1:QmRetired{i}");
+        let (submitted, reply, resolver, _host) =
+            an_answer_by_a_retired_key(&did, &format!("{did}{src}")).await;
+        let refused = verify_attest_reply(&submitted, &reply, &resolver).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(AttestError::NotAttestationMethod { index: 0, .. })
+            ),
+            "{did}{src}: {refused:?}"
+        );
+    }
+}
+
+/// While the current document cannot be fetched, the answer is refused: the
+/// cached copy, kept for everybody else, is not one this check may rest on.
+/// Nor may a failed refresh that somebody else caused moments before make it
+/// pass for a fresh one.
+#[cfg(feature = "client")]
+#[tokio::test]
+async fn an_answer_is_refused_while_the_current_document_cannot_be_fetched() {
+    let _policy = crate::data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+    for (did, provoked) in [
+        ("did:web:attest-down.example", false),
+        ("did:web:attest-down-provoked.example", true),
+        ("did:scid:vh:1:QmAttestDown", false),
+        ("did:scid:vh:1:QmAttestDownProvoked", true),
+    ] {
+        let (submitted, reply, resolver, host) = an_answer_by_a_retired_key(did, did).await;
+        host.serve(None);
+        if provoked {
+            resolver
+                .resolve_vm_for_purpose(&format!("{did}#made-up"), ProofPurpose::AssertionMethod)
+                .await
+                .expect_err("the host is down");
+        }
+        let refused = verify_attest_reply(&submitted, &reply, &resolver).await;
+        assert!(
+            matches!(&refused, Err(AttestError::NotAttestationMethod { index: 0, reason })
+                if reason.contains("could not be retrieved")),
+            "{did}: {refused:?}"
+        );
+    }
+}

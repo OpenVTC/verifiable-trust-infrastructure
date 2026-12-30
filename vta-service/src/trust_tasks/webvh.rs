@@ -196,11 +196,14 @@ async fn refuse_held_key_change(
             holder_guard::mediator_did(&config).map(str::to_owned),
         )
     };
-    if vta_did
-        .as_deref()
-        .is_some_and(|own| holder_guard::same_identity(own, log_did))
-    {
-        return None;
+    // Its own log alone, which its did:scid names too: a match skips the guard,
+    // so another log of the same identity is no match.
+    if let Some(own) = &vta_did {
+        match vta_webvh::webvh_store::log_did_for(&state.webvh_ks, own).await {
+            Ok(own_log) if own_log.as_deref() == Some(log_did) => return None,
+            Ok(_) => {}
+            Err(e) => return Some(app_error_to_reject(doc, e)),
+        }
     }
     // Before what holds it: an acknowledgement must not be asked for, or
     // audited, for a change another party's ownership refuses anyway.
@@ -375,7 +378,11 @@ pub(super) async fn handle_dids_create(
     let deps =
         operations::did_webvh::CreateDidWebvhDeps::from_app_state(state, &config, did_resolver);
     match operations::did_webvh::create_did_webvh(&deps, auth, params, TRANSPORT_TRUST_TASK).await {
-        Ok(body) => success_response(&doc, body),
+        Ok(mut body) => {
+            // Not a member of the 1.2 response; the document names each key.
+            body.additional_key_ids.clear();
+            success_response(&doc, body)
+        }
         Err(e) if operations::did_webvh::presentation::is_scid_alias_required(&e) => {
             reject_declared(
                 &doc,
@@ -961,7 +968,7 @@ pub(super) async fn handle_dids_rotate_keys(
     let rotation = {
         let state = state.clone();
         let auth = auth.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::auth::standing::carry(async move {
             let Some(resolver) = state.did_resolver.as_ref() else {
                 return Err(AppError::Internal("DID resolver not available".into()));
             };
@@ -983,7 +990,7 @@ pub(super) async fn handle_dids_rotate_keys(
             )
             .await
             .map_err(AppError::from)
-        })
+        }))
     };
     match rotation.await {
         Ok(Ok(body)) => success_response(&doc, body),

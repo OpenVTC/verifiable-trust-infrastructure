@@ -53,6 +53,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/did_webvh/holder_guard.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
+            "vta-service/src/operations/key_authority.rs",
             "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/notifications.rs",
             "vta-service/src/operations/passkey_requirement.rs",
@@ -195,6 +196,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/dids/mod.rs",
             "vta-service/src/operations/findtime.rs",
             "vta-service/src/operations/hosted_invitations.rs",
+            "vta-service/src/operations/key_authority.rs",
             "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/pcs.rs",
             "vta-service/src/operations/pcs_member.rs",
@@ -206,6 +208,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_issuance.rs",
+            // What the retirement of a DID asks for: the contexts that act as it, and its log.
+            "vta-service/src/operations/room_retirement_rights.rs",
             "vta-service/src/operations/standing_documents.rs",
             "vta-service/src/operations/witness.rs",
             "vta-service/src/routes/did_webvh.rs",
@@ -308,10 +312,12 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/room_issuance.rs",
+            "vta-service/src/operations/seeds.rs",
             "vta-service/src/operations/witness.rs",
             "vta-service/src/trust_tasks/contexts.rs",
             "vta-service/src/trust_tasks/keys.rs",
-            "vta-service/src/trust_tasks/seeds.rs",
+            // A retired room's keys take their stored secrets along.
+            "vta-service/src/trust_tasks/room_owner_retire.rs",
             "vta-service/src/trust_tasks/vault.rs",
         ],
     ),
@@ -321,12 +327,16 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
+            // A deleted DID's keys take their stored secrets along.
+            "vta-service/src/operations/did_webvh/mod.rs",
             "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/room_issuance.rs",
             "vta-service/src/operations/witness.rs",
             "vta-service/src/trust_tasks/keys.rs",
+            // A retired room's keys take their stored secrets along.
+            "vta-service/src/trust_tasks/room_owner_retire.rs",
         ],
     ),
     (
@@ -355,6 +365,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
             "vta-service/src/operations/dids/mod.rs",
+            "vta-service/src/operations/key_authority.rs",
             "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/notifications.rs",
             "vta-service/src/operations/pcs.rs",
@@ -367,6 +378,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_issuance.rs",
+            "vta-service/src/operations/seeds.rs",
             "vta-service/src/operations/subject_exposure.rs",
             // Whose key a revocation ends, for its audit row.
             "vta-service/src/operations/subject_authority.rs",
@@ -605,6 +617,7 @@ const REACH: &[(&str, &[&str])] = &[
         &[
             "vta-service/src/bootstrap_cli.rs",
             "vta-service/src/hosting_account.rs",
+            "vta-service/src/operations/key_authority.rs",
             // A notice is sent only while its holder still owes the answer (VTI-KEY-228).
             "vta-service/src/messaging/push.rs",
             "vta-service/src/messaging/router.rs",
@@ -625,6 +638,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_anchor.rs",
+            // What the retirement of a DID asks for: the contexts that act as it, and its log.
+            "vta-service/src/operations/room_retirement_rights.rs",
             "vta-service/src/operations/subject_authority.rs",
             "vta-service/src/operations/subject_exposure.rs",
             "vta-service/src/routes/did_webvh.rs",

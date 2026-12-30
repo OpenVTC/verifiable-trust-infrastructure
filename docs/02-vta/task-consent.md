@@ -212,6 +212,41 @@ then refuses it for want of approve authority.
 
 The same authority lets an approval **confer** a context the requester lacks
 (delegation), resolved from live ACL state at the moment the grant is minted.
+It confers in the same way the rights a DID update needs (`key-mint`, and
+`key-export` for a key the caller chose) on an administrator whose own entry
+does not carry them, for the update shown and no other. An approver confers
+where its approve scope covers the context, or where it administers the context
+and holds those rights itself. The requester confers nothing on itself, even
+where the rule lets it approve, and neither does an entry it made or could
+write. With no such approver the update is refused.
+
+An approver with approve scope alone decides for somebody else, so its entry
+and the requester's must be independent. It does not count where it made the
+requester's entry, directly or through others, where it could write that entry,
+or where one entry without those rights made both. Nor does it where the
+administrator that made either entry was removed: who made it is then not
+known. An adoption (`pnm acl delete <did> --adopt <administrator>`) does not
+change this, since the adopter need not have agreed to it. To repair it, an
+administrator who holds both rights vouches for the two entries, or gives the
+approver the rights.
+
+`pnm acl update <did> --vouch` vouches for an entry: it shows who made it and
+what it may do, and asks first (`--yes` in a script). That administrator then
+counts as its maker where the one it had was removed; a maker that is still there
+stays one. It is an `acl/update/0.3` that states all of `act`, `keys`,
+`capabilities`, `approve` and `purposes` as they are and changes none of them, so
+nobody can do it for another. It takes the administrator role and both rights on
+the caller's own entry, and an entry the caller could write itself; nobody
+vouches for its own entry. The VTA records it as `acl.vouch` in the audit log. It
+ends when what the entry may do is changed, or when that administrator no longer
+holds the rights for the DID in question, and can then be done again. For the
+VTA's own DID it counts from an administrator of the whole VTA whose entry is not
+narrowed.
+
+An entry that was suspended with its maker has to be re-established first.
+
+In turn, an administrator gives another entry an approve scope only where its
+own approve scope covers it, or where it holds both rights.
 A request the node raises for one bound approver (below) is not a consent
 rule's, and is not held to approve scope.
 

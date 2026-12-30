@@ -6189,6 +6189,19 @@ pub(crate) enum AclCommands {
         /// replacement command rather than reading as an unknown flag.
         #[arg(long)]
         role: Option<String>,
+        /// Vouch for the entry as it stands: you then count as the one that made
+        /// it, where that one was removed and an approval depends on it. Shows who
+        /// made it and what it may do, and asks first. Changes nothing it may do.
+        ///
+        /// Takes `key-mint` and `key-export` on your own entry. For an entry
+        /// whose administrator was removed.
+        #[arg(long, conflicts_with_all = [
+            "role", "label", "contexts", "step_up_approver", "step_up_require", "approve_all",
+            "approve_contexts", "approve_none", "allowed_keys", "allowed_keys_unrestricted",
+            "capabilities", "capabilities_all", "purposes", "purposes_any", "attestation_grants",
+            "clear_attestation_grants", "remove_attestation_grants",
+        ])]
+        vouch: bool,
         /// New label
         #[arg(long)]
         label: Option<String>,
@@ -6295,9 +6308,9 @@ pub(crate) enum AclCommands {
         /// `reason`).
         #[arg(long)]
         reason: Option<String>,
-        /// Grant `service-owner` without asking (scripts). The notice of what
-        /// it reaches is still printed. Without a terminal, needed for such a
-        /// grant.
+        /// Grant `service-owner`, or vouch, without asking (scripts). The notice
+        /// of what it reaches is still printed. Without a terminal, needed for
+        /// either.
         #[arg(long, short = 'y')]
         yes: bool,
     },

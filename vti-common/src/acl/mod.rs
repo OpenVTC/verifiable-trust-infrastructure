@@ -1520,6 +1520,23 @@ pub struct AclEntry {
     /// item 2). Set only by a service owner's write; not on the wire.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sub_service: bool,
+    /// The administrator that vouched for this entry as it stands. Not on the
+    /// wire. It changes neither [`Self::writer_entry`] nor what the entry may do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vouched: Option<Vouched>,
+}
+
+/// An administrator's own statement that it stands behind an entry it did not
+/// make ([`AclEntry::vouched`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vouched {
+    /// The [`AclEntry::entry_id`] of the administrator's entry.
+    pub by_entry: String,
+    /// The [`AclEntry::authority_digest`] it vouched for: the statement is about
+    /// that authority and no other.
+    pub authority: String,
+    /// When, in Unix-epoch seconds.
+    pub at: u64,
 }
 
 /// A fresh, never-reused [`AclEntry::entry_id`].
@@ -1564,6 +1581,7 @@ impl AclEntry {
             writer_subject: None,
             suspension: None,
             sub_service: false,
+            vouched: None,
         }
     }
 
@@ -1764,6 +1782,39 @@ impl AclEntry {
     /// alone.
     pub fn confers_authority(&self, now_unix: u64) -> bool {
         !self.is_expired(now_unix) && !self.is_suspended()
+    }
+
+    /// A digest of what this entry may do: its role, its scopes, what narrows
+    /// them, and its expiry. Two entries that differ in none of these have the
+    /// same one, whatever the order of their lists.
+    pub fn authority_digest(&self) -> Result<String, serde_json::Error> {
+        use sha2::{Digest, Sha256};
+        fn sorted<T: Serialize>(items: &[T]) -> Result<Vec<String>, serde_json::Error> {
+            let mut out: Vec<String> = items
+                .iter()
+                .map(serde_json::to_string)
+                .collect::<Result<_, _>>()?;
+            out.sort();
+            Ok(out)
+        }
+        let mut approve = self.approve_scope.clone();
+        if let ApproveScope::Contexts(contexts) = &mut approve {
+            contexts.sort();
+        }
+        let stated = serde_json::to_vec(&(
+            &self.role,
+            sorted(&self.allowed_contexts)?,
+            sorted(&self.capabilities)?,
+            sorted(&self.attestation_grants)?,
+            &self.allowed_keys,
+            &self.purposes,
+            approve,
+            self.expires_at,
+        ))?;
+        Ok(Sha256::digest(stated)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
     }
 
     /// Record `writer` as the entry that wrote this one (VTI-ACL-074).

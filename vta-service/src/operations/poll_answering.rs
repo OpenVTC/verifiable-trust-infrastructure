@@ -250,13 +250,7 @@ pub fn answers_for(
 /// The authority a background answer acts under: an administrator of exactly the context the
 /// membership identifier's key lives in, as the calendar's background read does.
 pub(crate) fn acting_as(ctx: &str) -> AuthClaims {
-    AuthClaims {
-        did: "internal:calendar-polls".into(),
-        role: vti_common::acl::Role::Admin,
-        allowed_contexts: vec![ctx.to_string()],
-        session_id: "internal:calendar-polls".into(),
-        ..Default::default()
-    }
+    crate::operations::internal_authority::claims_in("internal:calendar-polls", ctx)
 }
 
 /// One Trust Task to `m.community`, signed as `m.identifier`. `Ok(Err(code))`: the community
@@ -271,7 +265,7 @@ async fn ask(
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Err("this VTA has no DID resolver".into());
     };
-    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver);
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver, auth);
     let doc =
         crate::operations::room_host::build_room_task(ty, &m.community, &m.identifier, payload);
     let signed = crate::operations::room_act::sign_as(state, auth, &m.identifier, doc)

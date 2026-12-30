@@ -117,7 +117,8 @@ pub async fn member_as(
 /// stored entry on every call, never from the caller's token, so a narrowing binds the next
 /// request. An entry naming rooms admits only those; one naming none admits no room; one
 /// with no list admits every room, as before. A caller with no entry (a counterparty on a
-/// zero-authority claim) has no list. A store error refuses.
+/// zero-authority claim) has no list; one whose entry is gone is refused. A store error
+/// refuses.
 pub async fn require_room_in_scope(
     state: &AppState,
     auth: &AuthClaims,
@@ -140,9 +141,9 @@ pub async fn in_room_scope(
     auth: &AuthClaims,
     room_id: &str,
 ) -> Result<bool, AppError> {
-    Ok(crate::acl::get_acl_entry(&state.acl_ks, &auth.did)
-        .await?
-        .is_none_or(|entry| entry.may_present_in(room_id)))
+    let entry = crate::acl::get_acl_entry(&state.acl_ks, &auth.did).await?;
+    Ok(!auth.lost_its_entry(entry.as_ref())
+        && entry.is_none_or(|entry| entry.may_present_in(room_id)))
 }
 
 /// The one member the caller acts as with group state for `room_id`, `None` if there is
@@ -263,6 +264,7 @@ pub async fn held_by_caller(state: &AppState, auth: &AuthClaims) -> Result<Vec<M
         migrate_for(state, auth, &room_id).await?;
     }
     let entry = crate::acl::get_acl_entry(&state.acl_ks, &auth.did).await?;
+    crate::auth::standing::require_entry(auth, entry.as_ref())?;
     let mut mine = Vec::new();
     for m in room_groups::held_members(groups).await? {
         // A room outside the entry's room scope is not listed, as it is not acted in.

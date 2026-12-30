@@ -13,6 +13,7 @@ pub mod acl_v0_3;
 /// [`memory`] — clearing an agent's memory must stay safe, which it cannot be
 /// if account state lives there.
 pub mod app_state;
+mod approver_independence;
 pub mod approvers;
 #[cfg(feature = "tee")]
 pub mod attestation;
@@ -91,6 +92,7 @@ pub mod internal_authority;
 /// Answering a person's invitation: the invitee's side (`vta/events/invited/*`,
 /// VTI-PEV-032 – 036).
 pub mod invited_events;
+pub(crate) mod key_authority;
 pub mod key_custody;
 #[cfg(feature = "webvh")]
 pub mod key_record_check;
@@ -155,6 +157,7 @@ pub mod room_oracle;
 /// `curate` or `admin` signs, and every check a reader applies before showing one.
 pub mod room_profile;
 pub(crate) mod room_retirement;
+pub(crate) mod room_retirement_rights;
 pub mod room_revocation;
 pub mod seeds;
 /// Sending a document as one of the principal's identifiers (VTI-TRN-023, 024).

@@ -46,8 +46,8 @@ use vtc_audit::{AclChangeData, AuditEvent};
 use vti_common::error::AppError;
 
 use super::{
-    AclWriteRetry, AdminAuthority, VtcAclEntry, get_acl_entry, list_acl_entries, modify_acl_entry,
-    modify_acl_entry_with,
+    AclWriteRetry, AdminAuthority, VtcAclEntry, get_acl_entry, get_acl_entry_with_bytes,
+    list_acl_entries, modify_acl_entry, replace_acl_entry_if_unchanged,
 };
 use crate::auth::session::now_epoch;
 use crate::server::AppState;
@@ -223,34 +223,73 @@ pub async fn repoint(state: &AppState, old: &str, new: &str) -> Result<u32, AppE
     drop(_git);
     crate::groups::bindings::repoint(state.directory.ks(), old, new).await?;
     super::departure::repoint_binders(&state.acl_ks, old, new).await?;
-    for mut review in list(state).await? {
-        let moved = review.subject == old;
+    for (_, row) in state
+        .admin_actions_ks
+        .prefix_iter_raw(REVIEW_PREFIX.as_bytes().to_vec())
+        .await?
+    {
+        repoint_review(state, row, old, new).await?;
+    }
+    Ok(repointed)
+}
+
+/// One review of [`repoint`], as listed: written back under the new name only
+/// while it is still stored as read. One closed meanwhile stays closed.
+async fn repoint_review(
+    state: &AppState,
+    mut row: Vec<u8>,
+    old: &str,
+    new: &str,
+) -> Result<(), AppError> {
+    let mut retry = AclWriteRetry::attempts();
+    loop {
+        let Ok(mut review) = serde_json::from_slice::<DelegationReview>(&row) else {
+            // Reported by `list`.
+            return Ok(());
+        };
+        if review.subject != old && review.granter != old {
+            return Ok(());
+        }
+        let from = key(&review.subject);
         if review.granter == old {
             review.granter = new.to_string();
         }
-        if moved {
-            // The review moves to its subject's new key as one store batch: a
-            // crash between the removal and the insert lost the review.
+        if review.subject == old {
             review.subject = new.to_string();
-            let mut batch = vti_common::store::Batch::new();
-            batch
-                .remove(key(old))
-                .insert(key(&review.subject), &review)?;
-            state.admin_actions_ks.apply_batch(batch).await?;
-        } else if review.granter == new {
-            state
-                .admin_actions_ks
-                .insert(key(&review.subject), &review)
-                .await?;
+        }
+        let to = key(&review.subject);
+        let mut batch = vti_common::store::Batch::new();
+        batch.require_unchanged(from.clone(), row);
+        if to != from {
+            batch.remove(from.clone());
+        }
+        batch.insert(to, &review)?;
+        if state
+            .admin_actions_ks
+            .apply_batch(batch)
+            .await?
+            .is_applied()
+        {
+            return Ok(());
+        }
+        match state.admin_actions_ks.get_raw(from).await? {
+            Some(now) => row = now,
+            None => return Ok(()),
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(old));
         }
     }
-    Ok(repointed)
 }
 
 /// Re-affirm the grants `granter` made that are still under its review,
 /// under the authority of the first of `approvers` who covers each — what an
 /// approved `acl.grants.review` item does. Returns what was re-affirmed and
 /// what nobody among them covered (left for the sweeper).
+///
+/// Each is one conditional write: the entry and the approver's own entry are
+/// read together, and nothing is written unless both are still as read. An
+/// approver whose authority was withdrawn meanwhile re-affirms nothing.
 pub async fn reaffirm(
     state: &AppState,
     granter: &str,
@@ -258,43 +297,16 @@ pub async fn reaffirm(
     approvers: &[String],
 ) -> Result<serde_json::Value, AppError> {
     let now = now_epoch();
-    let mut deciders = Vec::new();
-    for d in approvers {
-        if let Some(e) = get_acl_entry(&state.acl_ks, d).await? {
-            deciders.push(e);
-        }
-    }
     let (mut reaffirmed, mut uncovered) = (Vec::new(), Vec::new());
     for subject in subjects {
-        if review_for(state, subject).await?.is_none() {
-            continue;
-        }
-        // Decided on the entry as stored when the write lands — re-affirmed or
-        // rewritten since, nothing is left of this review; widened since, it
-        // is re-affirmed only by a decider covering what it holds now.
-        let decided = modify_acl_entry(&state.acl_ks, subject, |entry| {
-            if entry.delegated_by.as_deref() != Some(granter) {
-                return Ok(None);
-            }
-            let Some(by) = deciders
-                .iter()
-                .find(|d| super::granting::covers_entry(d, entry, now))
-            else {
-                return Ok(Some(None));
-            };
-            entry.delegated_by = Some(by.did.clone());
-            entry.updated_at = Some(now);
-            entry.updated_by = Some(by.did.clone());
-            Ok(Some(Some(by)))
-        })
-        .await?;
-        let (entry, by) = match decided {
-            Some((entry, Some(Some(by)))) => (entry, by),
-            Some((_, Some(None))) => {
+        let _admin_set = crate::ceremony::lock_admin_set().await;
+        let (entry, by) = match reaffirm_one(state, granter, subject, approvers, now).await? {
+            Reaffirmation::By(both) => *both,
+            Reaffirmation::NotCovered => {
                 uncovered.push(subject.clone());
                 continue;
             }
-            _ => continue,
+            Reaffirmation::NotUnderReview => continue,
         };
         clear(state, subject).await?;
         if let Some(writer) = state.audit_writer.as_ref() {
@@ -322,6 +334,66 @@ pub async fn reaffirm(
     Ok(serde_json::json!({ "reaffirmed": reaffirmed, "notCovered": uncovered }))
 }
 
+enum Reaffirmation {
+    /// The entry as stored now, and the approver it names.
+    By(Box<(VtcAclEntry, VtcAclEntry)>),
+    NotCovered,
+    /// Re-affirmed, rewritten or removed since: nothing is left of the review.
+    NotUnderReview,
+}
+
+/// One subject of [`reaffirm`]. The caller holds the admin set.
+async fn reaffirm_one(
+    state: &AppState,
+    granter: &str,
+    subject: &str,
+    approvers: &[String],
+    now: u64,
+) -> Result<Reaffirmation, AppError> {
+    let _entry = super::storage::lock_acl_entry(subject).await;
+    let mut retry = AclWriteRetry::attempts();
+    loop {
+        if review_for(state, subject).await?.is_none() {
+            return Ok(Reaffirmation::NotUnderReview);
+        }
+        let Some((mut entry, expected)) = get_acl_entry_with_bytes(&state.acl_ks, subject).await?
+        else {
+            return Ok(Reaffirmation::NotUnderReview);
+        };
+        if entry.delegated_by.as_deref() != Some(granter) {
+            return Ok(Reaffirmation::NotUnderReview);
+        }
+        let mut decider = None;
+        for did in approvers {
+            if let Some((d, bytes)) = get_acl_entry_with_bytes(&state.acl_ks, did).await?
+                && super::granting::covers_entry(&d, &entry, now)
+            {
+                decider = Some((d, bytes));
+                break;
+            }
+        }
+        let Some((by, by_bytes)) = decider else {
+            return Ok(Reaffirmation::NotCovered);
+        };
+        entry.delegated_by = Some(by.did.clone());
+        entry.updated_at = Some(now);
+        entry.updated_by = Some(by.did.clone());
+        if replace_acl_entry_if_unchanged(
+            &state.acl_ks,
+            expected,
+            &entry,
+            Some((by.did.as_str(), by_bytes)),
+        )
+        .await?
+        {
+            return Ok(Reaffirmation::By(Box::new((entry, by))));
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(subject));
+        }
+    }
+}
+
 /// Withdraw, now, the grants `granter` made that are still under its review —
 /// a declined `acl.grants.review` item. Returns how many were withdrawn.
 pub async fn withdraw_reviewed(
@@ -335,35 +407,9 @@ pub async fn withdraw_reviewed(
         let Some(review) = review_for(state, subject).await? else {
             continue;
         };
-        if review.granter != granter {
-            continue;
+        if review.granter == granter && withdraw(state, &review, now).await? {
+            withdrawn += 1;
         }
-        let Some(mut entry) = get_acl_entry(&state.acl_ks, subject).await? else {
-            clear(state, subject).await?;
-            continue;
-        };
-        if entry.delegated_by.as_deref() != Some(granter) {
-            clear(state, subject).await?;
-            continue;
-        }
-        if super::admin_consent::is_live_role_assigner(&entry, now) {
-            let _guard = crate::ceremony::lock_admin_set().await;
-            if super::admin_consent::check_attrition(state, &entry.did)
-                .await
-                .is_err()
-            {
-                warn!(
-                    subject,
-                    "a declined review's grant is the last holder of vtc.roles.assign: kept"
-                );
-                continue;
-            }
-            withdraw(state, &mut entry, now).await?;
-        } else {
-            withdraw(state, &mut entry, now).await?;
-        }
-        clear(state, subject).await?;
-        withdrawn += 1;
     }
     Ok(withdrawn)
 }
@@ -401,67 +447,67 @@ pub async fn sweep(state: &AppState) -> Result<usize, AppError> {
         if review.deadline > now {
             continue;
         }
-        let Some(mut entry) = get_acl_entry(&state.acl_ks, &review.subject).await? else {
-            clear(state, &review.subject).await?;
-            continue;
-        };
-        // Re-affirmed since (a newer granter recorded): nothing to withdraw.
-        if entry.delegated_by.as_deref() != Some(review.granter.as_str()) {
-            clear(state, &review.subject).await?;
-            continue;
+        if withdraw(state, &review, now).await? {
+            withdrawn += 1;
         }
-        // Never strand the community: the last holder of vtc.roles.assign is
-        // kept, and the review stays open for a human to resolve.
-        if super::admin_consent::is_live_role_assigner(&entry, now) {
-            let _guard = crate::ceremony::lock_admin_set().await;
-            if super::admin_consent::check_attrition(state, &entry.did)
-                .await
-                .is_err()
-            {
-                warn!(
-                    subject = %entry.did,
-                    "a delegated entry under review is the last holder of vtc.roles.assign: \
-                     not withdrawn"
-                );
-                continue;
-            }
-            withdraw(state, &mut entry, now).await?;
-        } else {
-            withdraw(state, &mut entry, now).await?;
-        }
-        clear(state, &review.subject).await?;
-        withdrawn += 1;
     }
     Ok(withdrawn)
 }
 
-async fn withdraw(state: &AppState, entry: &mut VtcAclEntry, now: u64) -> Result<(), AppError> {
-    let granter = entry.delegated_by.clone().unwrap_or_default();
-    // Withdrawn on the entry as stored when the write lands, and only while it
-    // is still the delegation under review: re-affirmed meanwhile (a newer
-    // granter recorded), it is left as it is.
-    let under_review = entry.delegated_by.clone();
-    let did = entry.did.clone();
-    let written = modify_acl_entry_with(
-        &state.acl_ks,
-        &did,
-        AclWriteRetry::privilege_reducing(),
-        |e| {
-            if e.delegated_by != under_review {
-                return Ok(false);
-            }
-            e.admin = AdminAuthority::none();
-            e.delegated_by = None;
-            e.updated_at = Some(now);
-            e.updated_by = Some("vtc:delegation-review".into());
-            Ok(true)
-        },
-    )
-    .await?;
-    let Some((stored, true)) = written else {
-        return Ok(());
+/// Withdraw the entry `review` is about and close the review: `true` when it was
+/// withdrawn. `false` when nothing is left to withdraw (the entry is gone, or
+/// was re-affirmed since), or when it is the community's last holder of
+/// `vtc.roles.assign`, which is kept with its review open.
+///
+/// Decided under the admin set lock on the entry as stored, and written only
+/// while it still is: changed meanwhile, it is read and decided again.
+async fn withdraw(state: &AppState, review: &DelegationReview, now: u64) -> Result<bool, AppError> {
+    let subject = review.subject.as_str();
+    let granter = review.granter.as_str();
+    let _admin_set = crate::ceremony::lock_admin_set().await;
+    let entry_lock = super::storage::lock_acl_entry(subject).await;
+    let mut retry = AclWriteRetry::privilege_reducing();
+    let entry = loop {
+        // Closed, or raised anew under another granter, since it was listed.
+        if review_for(state, subject).await?.as_ref() != Some(review) {
+            return Ok(false);
+        }
+        let Some((mut entry, expected)) = get_acl_entry_with_bytes(&state.acl_ks, subject).await?
+        else {
+            clear(state, subject).await?;
+            return Ok(false);
+        };
+        // Re-affirmed since (a newer granter recorded): nothing to withdraw.
+        if entry.delegated_by.as_deref() != Some(granter) {
+            clear(state, subject).await?;
+            return Ok(false);
+        }
+        // Never strand the community: the last holder of vtc.roles.assign is
+        // kept, and the review stays open for a human to resolve.
+        if super::admin_consent::is_live_role_assigner(&entry, now)
+            && super::admin_consent::check_attrition(state, subject)
+                .await
+                .is_err()
+        {
+            warn!(
+                subject,
+                "a delegated entry under review is the last holder of vtc.roles.assign: \
+                 not withdrawn"
+            );
+            return Ok(false);
+        }
+        entry.admin = AdminAuthority::none();
+        entry.delegated_by = None;
+        entry.updated_at = Some(now);
+        entry.updated_by = Some("vtc:delegation-review".into());
+        if replace_acl_entry_if_unchanged(&state.acl_ks, expected, &entry, None).await? {
+            break entry;
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(subject));
+        }
     };
-    *entry = stored;
+    drop(entry_lock);
     let _ = crate::routes::auth::revoke_sessions_for_did(&state.sessions_ks, &entry.did).await;
     if let Some(writer) = state.audit_writer.as_ref() {
         writer
@@ -483,7 +529,7 @@ async fn withdraw(state: &AppState, entry: &mut VtcAclEntry, now: u64) -> Result
         "delegated ACL entry withdrawn: its granter left and nobody re-affirmed it"
     );
     // Its own grants are now uncovered too.
-    let did = entry.did.clone();
-    on_granter_changed(state, &did, Some(&*entry)).await?;
-    Ok(())
+    on_granter_changed(state, subject, Some(&entry)).await?;
+    clear(state, subject).await?;
+    Ok(true)
 }
