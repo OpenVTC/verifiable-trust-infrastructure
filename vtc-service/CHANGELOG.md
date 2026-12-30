@@ -2,6 +2,35 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.62.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.62.0...vtc-service-v0.62.1) — 2026-12-30
+
+
+### Fixed
+
+- Hold DID and key changes, passkeys and rooms to the rights of the entry ([#3606](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3606))
+
+* fix(vta-sdk): refuse a key its DID document marks as revoked or expired
+
+  A key that a DID document marks as `revoked`, or gives an `expires` that has
+  passed, verifies no proof (VTI-KEY-127), whatever `created` the proof states
+  (VTI-KEY-135). `authorised_method` refuses it although the document lists it
+  under the proof's purpose. This is a security fix.
+
+  Any `revoked` counts, one still to come or not a time included, and so does
+  an `expires` that is not a time. Such a key does not count among
+  the algorithms an identity publishes either (VTI-KEY-222).
+
+- **vtc-service**: Accept a BBS issuer's did:key again ([#3595](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3595))
+
+The bbs-2023 verifier checked the issuer's did:key method with the shared
+  check, which decodes only the keys Data Integrity signs with, so every
+  presentation from a did:key issuer was refused. The BBS path checks the
+  method itself: the did:key's own key, and a BLS12-381 G2 key.
+
+  CI builds the vetting-pcs and voting tests with bbs too, so its tests run.
+
+
+
 ## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.61.0...vtc-service-v0.62.0) — 2026-12-29
 
 

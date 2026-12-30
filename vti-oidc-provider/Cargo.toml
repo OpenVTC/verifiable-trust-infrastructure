@@ -40,7 +40,7 @@ vti-secrets = { path = "../vti-secrets", version = "0.71" }
 # `provision-client`: the two-phase, VTA-provisioned setup. `sealed_transfer`
 # (always on): the bootstrap request and the sealed bundle of `keys request` /
 # `keys import`. `did_secrets::DidSecretsBundle` holds the keys.
-vta-sdk = { path = "../vta-sdk", version = "0.122", features = [
+vta-sdk = { path = "../vta-sdk", version = "0.123", features = [
   "didcomm",
   "provision-client",
   "tsp",
