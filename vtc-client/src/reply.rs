@@ -20,7 +20,7 @@
 //! # What is checked, in order
 //!
 //! Nothing here is new cryptography. The proof, or proof set, is verified by
-//! [`vta_sdk::trust_task_proof::verify_trust_task_proof_value`], the same call
+//! [`vta_sdk::trust_task_proof::verify_trust_task_reply`], the same call
 //! `VtaClient` makes for a VTA's replies: every proof of a set must verify, every
 //! one must name one signer and one purpose, each key is resolved under the
 //! relationship the proof names (VTI-KEY-022), and a signer whose DID declares
@@ -56,7 +56,7 @@
 use serde_json::Value;
 use vta_sdk::key_assurance::approver::{ApproverMethodError, require_approver_method};
 use vta_sdk::key_assurance::{RoleSeparationError, separates_keys_by_role};
-use vta_sdk::trust_task_proof::{DiProofError, TrustTaskVmResolver, verify_trust_task_proof_value};
+use vta_sdk::trust_task_proof::{DiProofError, TrustTaskVmResolver, verify_trust_task_reply};
 
 use crate::VtcClient;
 use crate::VtcError;
@@ -71,7 +71,7 @@ use crate::VtcError;
 /// A proof under any other suite refuses the reply before any DID is resolved.
 /// This list is only that pre-check: which of these a given signer must use,
 /// and whether a set is complete for the posture its DID declares, is decided
-/// by [`verify_trust_task_proof_value`].
+/// by [`verify_trust_task_reply`].
 pub const ACCEPTED_SUITES: &[&str] = &[
     "eddsa-jcs-2022",
     "mldsa44-jcs-2024",
@@ -220,6 +220,9 @@ fn refusal(e: DiProofError) -> ReplyRefusal {
         DiProofError::UnsupportedDidMethod { method } => ReplyRefusal::KeyUnavailable(format!(
             "did:{method} is not a method this client resolves"
         )),
+        DiProofError::NotIssuer { signer } => ReplyRefusal::WrongSigner {
+            signer: bounded(&signer),
+        },
         DiProofError::VerifyFailed(detail) => ReplyRefusal::BadProof(bounded(&detail)),
         DiProofError::WrongPurpose { expected } => ReplyRefusal::WrongPurpose(expected.to_string()),
         other => ReplyRefusal::BadProof(bounded(&other.to_string())),
@@ -274,9 +277,14 @@ pub(crate) async fn check_reply(
         });
     }
 
-    let signer = verify_trust_task_proof_value(received, resolver)
+    let signer = verify_trust_task_reply(received, resolver)
         .await
-        .map_err(refusal)?;
+        .map_err(|e| match e {
+            DiProofError::NotIssuer { signer } if base_did(&signer) == community => {
+                ReplyRefusal::BadProof("the reply names another issuer, or none".into())
+            }
+            e => refusal(e),
+        })?;
     // Every member already named the community's DID; the verifier's own answer
     // is the one that is believed.
     if base_did(&signer) != community {

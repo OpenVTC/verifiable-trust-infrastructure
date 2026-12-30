@@ -118,6 +118,135 @@ pub(crate) async fn hold_for_step_up(
     plan: &Plan,
     reason: &str,
 ) -> TrustTaskOutcome {
+    hold(state, doc, plan, reason, false).await
+}
+
+/// What the step-up of `plan` is bound to: its `previewId`, or, for a task
+/// that has no preview, the request itself ([`payload_approval`]).
+fn bound_subject(plan: &Plan) -> &str {
+    if approves_payload(plan) {
+        &plan.request_digest
+    } else {
+        &plan.preview_id
+    }
+}
+
+const APPROVES_PAYLOAD: &str = "approvesPayload";
+const PERSON_PRESENT: &str = "personPresent";
+
+fn approves_payload(plan: &Plan) -> bool {
+    plan.preview[APPROVES_PAYLOAD] == true
+}
+
+/// The approval of a request whose task has no preview
+/// (`vta/dids/changes/advance/0.1` and `abort/0.1`, *A step-up hold is a next
+/// step*): bound to the task and the payload, and spent on that payload alone.
+/// The plan that carries it changes nothing by itself.
+///
+/// `Ok` is the approved plan, claimed: complete it with the act it approved, or
+/// release it if nothing was done. `Err` is the hold, or the refusal, to answer
+/// with. `person` asks for evidence that a person was there (CONVENTIONS
+/// §22.8): a passkey, never a signature a program can make.
+#[cfg(feature = "webvh")]
+pub(super) async fn payload_approval(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    caller: &str,
+    did: &str,
+    reason: &str,
+    person: bool,
+) -> Result<crate::operations::dids::plans::ClaimedPlan, TrustTaskOutcome> {
+    use vta_key_roles::plan::{
+        ApplyRequest, DEFAULT_PLAN_TTL_SECS, PlanDraft, PlanState, PlanSubject, bare,
+        new_preview_id, request_digest,
+    };
+    let failed = |e: String| {
+        reject_with(
+            doc,
+            RejectReason::InternalError {
+                reason: format!("step-up: {e}"),
+            },
+        )
+    };
+    let type_uri = doc.type_uri.to_string();
+    let digest = request_digest(&type_uri, &doc.payload).map_err(|e| failed(e.to_string()))?;
+    let subject = PlanSubject::Identity {
+        did: did.to_string(),
+    };
+    let plans = PlanStore::new(&state.dids_plans_ks);
+    let now = crate::clock::now_secs();
+    let found = plans
+        .for_subject(&subject)
+        .await
+        .map_err(|e| failed(e.to_string()))?
+        .into_iter()
+        .find(|p| {
+            p.caller == caller
+                && p.type_uri == bare(&type_uri)
+                && p.request_digest == digest
+                && approves_payload(p)
+                && p.preview[PERSON_PRESENT] == person
+                && now < p.expires_at
+        });
+    let plan = match found {
+        Some(p) if matches!(p.state, PlanState::Declined { .. }) => {
+            return Err(reject_with(
+                doc,
+                RejectReason::PermissionDenied {
+                    reason: "the step-up for this request was declined".into(),
+                },
+            ));
+        }
+        Some(p) if p.approval.is_some() => {
+            let request = ApplyRequest {
+                type_uri: &type_uri,
+                caller,
+                request_digest: &digest,
+                current_version_id: None,
+            };
+            return plans
+                .claim(&p.preview_id, &request, now)
+                .await
+                .map_err(|_| {
+                    crate::trust_tasks::helpers::app_error_to_reject(
+                        doc,
+                        crate::error::AppError::Conflict(
+                            "this request is being applied; send it again".into(),
+                        ),
+                    )
+                });
+        }
+        Some(p) => p,
+        None => {
+            let draft = PlanDraft {
+                type_uri: type_uri.clone(),
+                subject,
+                caller: caller.to_string(),
+                // It holds no role: it stands in no other change's way.
+                roles: Vec::new(),
+                assurance_level: vta_sdk::key_assurance::KeyAssuranceLevel::RoleSeparated,
+                request_digest: digest,
+                base_version_id: None,
+                identity_keys: Vec::new(),
+                preview: json!({ (APPROVES_PAYLOAD): true, (PERSON_PRESENT): person }),
+                pending_keys: Vec::new(),
+            };
+            plans
+                .preview_with_id(draft, new_preview_id(), None, now, DEFAULT_PLAN_TTL_SECS)
+                .await
+                .map_err(|e| failed(format!("{e:?}")))?
+        }
+    };
+    Err(hold(state, doc, &plan, reason, person).await)
+}
+
+async fn hold(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    plan: &Plan,
+    reason: &str,
+    person: bool,
+) -> TrustTaskOutcome {
     let vta_did = node_did(state).await;
     if plan.check_approver(&plan.caller, &[&vta_did]).is_err() {
         return reject_with(
@@ -131,6 +260,17 @@ pub(crate) async fn hold_for_step_up(
     }
 
     let approver_has_passkey = subject_has_passkey(state, &plan.caller).await;
+    if person && !approver_has_passkey {
+        return reject_with(
+            doc,
+            RejectReason::PermissionDenied {
+                reason: "your credential was given this identity's private keys, so it needs an \
+                         approval that shows a person was there, and it has no passkey here. \
+                         Register one, or let another administrator do this"
+                    .to_string(),
+            },
+        );
+    }
     let (acceptable, accepts): (Vec<String>, Vec<&str>) = if approver_has_passkey {
         (vec!["webauthn".into()], vec!["webauthn"])
     } else {
@@ -140,7 +280,7 @@ pub(crate) async fn hold_for_step_up(
         )
     };
     let challenge = fresh_challenge();
-    let bound_to = match step_up_binding(&plan.type_uri, &plan.preview_id, &challenge) {
+    let bound_to = match step_up_binding(&plan.type_uri, bound_subject(plan), &challenge) {
         Ok(b) => b,
         Err(e) => {
             return reject_with(
@@ -291,7 +431,7 @@ pub(super) async fn answer(
                 resource = preview_id,
                 outcome = "success"
             );
-            match step_up_binding(&plan.type_uri, preview_id, challenge) {
+            match step_up_binding(&plan.type_uri, bound_subject(&plan), challenge) {
                 Ok(bound_to) => {
                     success_response(doc, json!({ "status": "recorded", "boundTo": bound_to }))
                 }

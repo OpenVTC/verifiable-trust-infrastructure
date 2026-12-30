@@ -1012,3 +1012,507 @@ async fn a_suspension_records_the_removals_owed_from_community_rooms() {
     assert_eq!(owed[0].member, b.did);
     assert_eq!(owed[0].cause, DepartureCause::Suspended);
 }
+
+// ─── moving an entry to a new key (§8.2, VTI-CLT-029) ─────────────────────
+
+const SWAP_KEY: &str = "https://trusttasks.org/spec/acl/swap-key/0.1";
+const ROTATE_CHALLENGE: &str = "https://trusttasks.org/spec/vtc/members/rotate-challenge/0.1";
+const ROTATE: &str = "https://trusttasks.org/spec/vtc/members/rotate/0.1";
+
+fn signing_key(p: &Party) -> ed25519_dalek::SigningKey {
+    let (_, bytes) = multibase::decode(&p.secret_multibase).unwrap();
+    ed25519_dalek::SigningKey::from_bytes(&bytes[..32].try_into().unwrap())
+}
+
+/// `from` moves its own entry to `to` with `acl/swap-key`: the reply.
+async fn swap_key(fix: &Fixture, from: &Party, to: &Party) -> Value {
+    let proof = vta_sdk::protocols::acl_management::swap::build_swap_presentation(
+        &signing_key(to),
+        &to.did,
+        vtc_service::test_support::TEST_VTC_DID,
+        vtc_service::auth::session::now_epoch(),
+        300,
+        None,
+    );
+    let body = json!({ "currentSubject": from.did, "newSubject": to.did, "linkProof": proof });
+    post(&fix.vtc, &signed(from, SWAP_KEY, body).await).await.1
+}
+
+/// `from` moves its own entry to `to` with `vtc/members/rotate`: the reply.
+/// This fixture issues no credentials, so what a rotation did is read from the
+/// stored entries, never from the reply alone.
+async fn rotate(fix: &Fixture, from: &Party, to: &Party) -> Value {
+    use ed25519_dalek::Signer as _;
+    let (status, reply) = post(&fix.vtc, &signed(from, ROTATE_CHALLENGE, json!({})).await).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let id = reply["payload"]["rotationId"].as_str().unwrap();
+    let expires_at = vtc_service::clock::unix_secs(
+        affinidi_time::parse_rfc3339(reply["payload"]["expiresAt"].as_str().unwrap()).unwrap(),
+    );
+    let mut payload = b"vtc-did-rotation/v1\0".to_vec();
+    payload.extend_from_slice(
+        format!(
+            r#"{{"rotationId":"{id}","oldDid":"{}","newDid":"{}","expiresAt":{expires_at}}}"#,
+            from.did, to.did
+        )
+        .as_bytes(),
+    );
+    let sig = |p: &Party| hex::encode(signing_key(p).sign(&payload).to_bytes());
+    let body = json!({
+        "rotationId": id,
+        "oldDid": from.did,
+        "newDid": to.did,
+        "oldSignature": sig(from),
+        "newSignature": sig(to),
+    });
+    post(&fix.vtc, &signed(from, ROTATE, body).await).await.1
+}
+
+/// `requester` withdraws its action `id`.
+async fn cancel(fix: &Fixture, requester: &Party, id: &str) {
+    let doc = signed(requester, CANCEL_V0_2, json!({ "actionId": id })).await;
+    let (status, reply) = post(&fix.vtc, &doc).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+/// A suspended entry keeps its DID: neither `acl/swap-key` nor
+/// `vtc/members/rotate` moves it, and the reduction lands on it.
+#[tokio::test]
+async fn a_suspended_entry_does_not_move_to_a_new_key() {
+    let mut fix = fixture(false).await;
+    let a = requester(&mut fix).await;
+    let b = admin(&fix).await;
+    let id = cool_off(&mut fix, &a, &b).await;
+    let new = Party::new();
+
+    assert_suspended_refusal(&swap_key(&fix, &b, &new).await, &id);
+    assert!(entry(&fix, &new.did).await.is_none());
+    assert_suspended_refusal(&rotate(&fix, &b, &new).await, &id);
+    assert!(entry(&fix, &new.did).await.is_none());
+    assert!(entry(&fix, &b.did).await.unwrap().is_suspended());
+
+    // Its cooling-off ends: the removal lands on the entry it names.
+    let mut rec = record(&fix, &id).await;
+    rec.cooling_off_until = Some(1);
+    put_record(&fix, &rec).await;
+    vtc_service::admin_actions::sweep_once(&fix.vtc.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        record(&fix, &id).await.status,
+        vtc_service::admin_actions::Status::Completed
+    );
+    assert!(entry(&fix, &b.did).await.is_none(), "the removal landed");
+    assert!(entry(&fix, &new.did).await.is_none());
+}
+
+/// Once the reduction is cancelled the entry moves again, by either task.
+#[tokio::test]
+async fn an_entry_moves_again_once_its_reduction_is_cancelled() {
+    let mut fix = fixture(false).await;
+    let a = requester(&mut fix).await;
+    let b = admin(&fix).await;
+    let id = cool_off(&mut fix, &a, &b).await;
+    cancel(&fix, &a, &id).await;
+
+    let (second, third) = (Party::new(), Party::new());
+    let reply = swap_key(&fix, &b, &second).await;
+    assert!(entry(&fix, &b.did).await.is_none(), "{reply}");
+    assert!(entry(&fix, &second.did).await.unwrap().is_administrator());
+    let reply = rotate(&fix, &second, &third).await;
+    assert!(entry(&fix, &second.did).await.is_none(), "{reply}");
+    assert!(entry(&fix, &third.did).await.unwrap().is_administrator());
+}
+
+/// A reduction waiting for another administrator's consent suspends nobody, but
+/// it names its subject: the entry keeps its DID until it is decided, and the
+/// refusal does not name an action its subject may not see.
+#[tokio::test]
+async fn an_entry_with_an_undecided_reduction_does_not_move() {
+    let mut fix = fixture(false).await;
+    let a = requester(&mut fix).await;
+    let b = admin(&fix).await;
+    let _c = admin(&fix).await;
+    let revoke = signed(
+        &a,
+        REVOKE,
+        json!({ "subject": b.did, "revocation": { "kind": "entry" } }),
+    )
+    .await;
+    let (status, reply) = submit(&mut fix, &a, &revoke).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let id = parked_action(&reply).expect("parked for consent");
+    assert!(!entry(&fix, &b.did).await.unwrap().is_suspended());
+
+    let new = Party::new();
+    for reply in [swap_key(&fix, &b, &new).await, rotate(&fix, &b, &new).await] {
+        let text = reply.to_string();
+        assert!(text.contains("waiting for a decision"), "{reply}");
+        assert!(!text.contains(&id), "{reply}");
+        assert!(entry(&fix, &new.did).await.is_none());
+    }
+    assert_eq!(
+        record(&fix, &id).await.status,
+        vtc_service::admin_actions::Status::Open,
+        "the reduction still waits for its decision"
+    );
+
+    cancel(&fix, &a, &id).await;
+    let reply = swap_key(&fix, &b, &new).await;
+    assert!(entry(&fix, &b.did).await.is_none(), "{reply}");
+    assert!(entry(&fix, &new.did).await.is_some());
+}
+
+/// A move refused after its first checks leaves the member's election tickets
+/// where they are: none is copied to the DID the entry did not move to.
+#[tokio::test]
+async fn a_move_refused_late_copies_no_ticket() {
+    use vtc_service::elections::store::{TicketIssued, put_ticket, tickets};
+    for by_swap in [true, false] {
+        let fix = fixture(false).await;
+        let a = admin(&fix).await;
+        let b = admin(&fix).await;
+        let new = Party::new();
+        let elections = &fix.vtc.state.elections;
+        let ticket = TicketIssued {
+            election_id: "vote-1".into(),
+            signer: b.did.clone(),
+            issued_at: SystemTime::now(),
+            doc_id: "urn:uuid:1".into(),
+            doc_digest: "z1".into(),
+            pre_credential: None,
+        };
+        assert!(put_ticket(elections.ks(), &ticket).await.unwrap());
+        let held = elections
+            .carry_tickets("did:key:zNobody", "did:key:zNobodyElse")
+            .await
+            .unwrap();
+        let mut moving = Box::pin(async {
+            if by_swap {
+                swap_key(&fix, &b, &new).await
+            } else {
+                rotate(&fix, &b, &new).await
+            }
+        });
+        let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut moving).await;
+        assert!(early.is_err(), "the move waits for the lock: {early:?}");
+        // Suspended after the move's first checks.
+        vtc_service::acl::storage::put_suspension(
+            &fix.vtc.state.acl_ks,
+            &b.did,
+            &vtc_service::acl::Suspension {
+                action_id: "act-late".into(),
+                lands_at: u64::MAX,
+                requester: a.did.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        drop(held);
+        assert_suspended_refusal(&moving.await, "act-late");
+        assert!(entry(&fix, &new.did).await.is_none());
+        let kept = tickets(elections.ks(), "vote-1").await.unwrap();
+        assert_eq!(kept.len(), 1, "no copy");
+        assert_eq!(kept[0].signer, b.did);
+    }
+}
+
+/// An entry suspended by its writer's departure (VTI-ACL-075) keeps its DID as
+/// well. The refusal comes before anything is written: no rotation is audited
+/// and no ticket is copied.
+#[tokio::test]
+async fn an_entry_suspended_by_a_departure_does_not_move() {
+    use vtc_service::acl::lineage::{DepartureSuspension, SuspensionCause};
+    use vtc_service::elections::store::{TicketIssued, put_ticket, tickets};
+    let fix = fixture(false).await;
+    let _a = admin(&fix).await;
+    let b = Party::new();
+    let mut held = VtcAclEntry::new(
+        &b.did,
+        VtcRole::Admin,
+        vtc_service::acl::AdminAuthority::community_admin(),
+        "did:key:zDeparted",
+    );
+    held.lineage.suspension = Some(DepartureSuspension {
+        departed: "did:key:zDeparted".into(),
+        departed_entry: None,
+        cause: SuspensionCause::Revoked,
+        suspended_at: 1,
+        withdraw_after: 4_102_444_800,
+    });
+    store_acl_entry(&fix.vtc.state.acl_ks, &held).await.unwrap();
+    let elections = &fix.vtc.state.elections;
+    let ticket = TicketIssued {
+        election_id: "vote-1".into(),
+        signer: b.did.clone(),
+        issued_at: SystemTime::now(),
+        doc_id: "urn:uuid:1".into(),
+        doc_digest: "z1".into(),
+        pre_credential: None,
+    };
+    assert!(put_ticket(elections.ks(), &ticket).await.unwrap());
+
+    let new = Party::new();
+    for reply in [swap_key(&fix, &b, &new).await, rotate(&fix, &b, &new).await] {
+        assert_eq!(error_code(&reply), Some("permissionDenied"), "{reply}");
+        assert!(reply.to_string().contains("VTI-ACL-075"), "{reply}");
+    }
+    assert!(entry(&fix, &new.did).await.is_none());
+    let kept = entry(&fix, &b.did).await.unwrap();
+    assert!(kept.lineage.suspension.is_some());
+    assert!(
+        !audit_events(&fix)
+            .await
+            .iter()
+            .any(|e| matches!(e, AuditEvent::AclKeyRotated(_) | AuditEvent::DidRotated(_))),
+        "no rotation is audited"
+    );
+    assert_eq!(
+        tickets(elections.ks(), "vote-1").await.unwrap().len(),
+        1,
+        "no copy"
+    );
+}
+
+/// What moves is the entry as it stands when it moves: one reduced while the
+/// move was under way arrives reduced.
+///
+/// The move waits here for the elections' ticket lock, which it takes after its
+/// first checks and after the new DID was looked up.
+#[tokio::test]
+async fn an_entry_reduced_during_the_move_arrives_reduced() {
+    for by_swap in [true, false] {
+        let fix = fixture(false).await;
+        let _a = admin(&fix).await;
+        let b = admin(&fix).await;
+        let new = Party::new();
+        let held = fix
+            .vtc
+            .state
+            .elections
+            .carry_tickets("did:key:zNobody", "did:key:zNobodyElse")
+            .await
+            .unwrap();
+        let mut moving = Box::pin(async {
+            if by_swap {
+                swap_key(&fix, &b, &new).await
+            } else {
+                rotate(&fix, &b, &new).await
+            }
+        });
+        let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut moving).await;
+        assert!(early.is_err(), "the move waits for the lock: {early:?}");
+        let mut reduced = entry(&fix, &b.did).await.unwrap();
+        reduced.role = VtcRole::Member;
+        reduced.admin = VtcRole::Member.implied_authority();
+        store_acl_entry(&fix.vtc.state.acl_ks, &reduced)
+            .await
+            .unwrap();
+        drop(held);
+        let reply = moving.await;
+        assert!(entry(&fix, &b.did).await.is_none(), "{reply}");
+        let after = entry(&fix, &new.did).await.unwrap();
+        assert!(!after.is_administrator(), "it arrives as it was reduced");
+        assert_eq!(after.role, VtcRole::Member);
+    }
+}
+
+// ─── how often an entry moves, and requests that name a DID it had ────────
+
+/// When `did`'s entry last moved, newest first.
+async fn moved_at(fix: &Fixture, did: &str) -> Option<Vec<u64>> {
+    fix.vtc
+        .state
+        .acl_ks
+        .get(format!("moved-at:{did}"))
+        .await
+        .unwrap()
+}
+
+/// An entry moves twice in ten minutes, by either task, and again once ten
+/// minutes have passed since the first of the two.
+#[tokio::test]
+async fn an_entry_moves_at_most_twice_in_ten_minutes() {
+    let fix = fixture(false).await;
+    let b = admin(&fix).await;
+    let (second, third) = (Party::new(), Party::new());
+    assert_eq!(moved_at(&fix, &b.did).await, None);
+    swap_key(&fix, &b, &second).await;
+    rotate(&fix, &second, &third).await;
+    let moved = entry(&fix, &third.did).await.expect("moved twice");
+    let times = moved_at(&fix, &third.did)
+        .await
+        .expect("the times go along");
+    assert_eq!(times.len(), 2);
+    assert_eq!(moved_at(&fix, &b.did).await, None);
+    assert_eq!(moved_at(&fix, &second.did).await, None);
+
+    let fourth = Party::new();
+    let free = vta_sdk::protocols::auth::epoch_to_rfc3339(times[1] + 600);
+    for reply in [
+        swap_key(&fix, &third, &fourth).await,
+        rotate(&fix, &third, &fourth).await,
+    ] {
+        assert!(
+            reply
+                .to_string()
+                .contains(&format!("it can move again from {free}")),
+            "{reply}"
+        );
+        assert!(entry(&fix, &fourth.did).await.is_none());
+    }
+    // The move itself holds the rule too, whoever calls it.
+    let mut successor = moved.clone();
+    successor.did = fourth.did.clone();
+    vtc_service::acl::move_acl_entry(&fix.vtc.state.acl_ks, &third.did, None, &successor)
+        .await
+        .expect_err("not a third time");
+    assert_eq!(moved_at(&fix, &third.did).await, Some(times.clone()));
+
+    // Ten minutes after the first of the two.
+    fix.vtc
+        .state
+        .acl_ks
+        .insert(
+            format!("moved-at:{}", third.did),
+            &vec![times[0], times[0] - 600],
+        )
+        .await
+        .unwrap();
+    let reply = swap_key(&fix, &third, &fourth).await;
+    assert!(entry(&fix, &fourth.did).await.is_some(), "{reply}");
+    let fifth = Party::new();
+    swap_key(&fix, &fourth, &fifth).await;
+    assert!(entry(&fix, &fifth.did).await.is_none());
+}
+
+/// A removal or a change that names a DID the entry had before is refused with
+/// the DID it has now, for a caller who may read the entry, and changes nothing.
+#[tokio::test]
+async fn a_request_for_an_earlier_did_is_told_the_current_one() {
+    let mut fix = fixture(false).await;
+    let a = requester(&mut fix).await;
+    let b = admin(&fix).await;
+    let (second, third) = (Party::new(), Party::new());
+    // Asked for while the entry still had its first DID.
+    let revoke = signed(
+        &a,
+        REVOKE,
+        json!({ "subject": b.did, "revocation": { "kind": "entry" } }),
+    )
+    .await;
+    let (_, asked) = post(&fix.vtc, &revoke).await;
+    assert!(step_up_request(&asked).is_some(), "{asked}");
+    swap_key(&fix, &b, &second).await;
+    swap_key(&fix, &second, &third).await;
+    let before = entry(&fix, &third.did).await.expect("moved twice");
+    fix.gesturer.gesture(&fix.vtc, &a, &asked).await;
+
+    let named = format!("is now {}", third.did);
+    let (_, reply) = post(&fix.vtc, &revoke).await;
+    assert_eq!(
+        error_code(&reply),
+        Some("acl/revoke:subjectNotPresent"),
+        "{reply}"
+    );
+    assert!(reply.to_string().contains(&named), "{reply}");
+
+    let requests = [
+        ("acl/update/0.2", json!({ "subject": b.did, "label": "x" })),
+        (
+            "acl/change-role/0.2",
+            json!({ "subject": b.did, "fromRole": "community-admin", "toRole": "moderator" }),
+        ),
+        (
+            "acl/revoke/0.2",
+            json!({ "subject": second.did, "revocation": { "kind": "act", "act": { "scope": "none" } } }),
+        ),
+        (
+            "vtc/members/role/set/0.1",
+            json!({ "subject": b.did, "fromRole": "member", "toRole": "issuer" }),
+        ),
+        ("vtc/members/admin-remove/0.1", json!({ "did": b.did })),
+        ("vtc/members/purge/0.1", json!({ "did": second.did })),
+    ];
+    for (task, body) in &requests {
+        let uri = format!("https://trusttasks.org/spec/{task}");
+        let (_, reply) = post(&fix.vtc, &signed(&a, &uri, body.clone()).await).await;
+        assert!(reply.to_string().contains(&named), "{task}: {reply}");
+        // Someone who may not read the entry is not told its DID.
+        let (_, reply) = post(&fix.vtc, &signed(&Party::new(), &uri, body.clone()).await).await;
+        assert!(!reply.to_string().contains(&third.did), "{task}: {reply}");
+    }
+    assert_eq!(entry(&fix, &third.did).await, Some(before));
+
+    // No other entry takes an earlier DID, granted or moved, while this one is
+    // there.
+    let ks = &fix.vtc.state.acl_ks;
+    let mut own = entry(&fix, &a.did).await.unwrap();
+    own.did = second.did.clone();
+    let refused = store_acl_entry(ks, &own).await.unwrap_err().to_string();
+    assert!(refused.contains("can hold no other entry"), "{refused}");
+    let other = admin(&fix).await;
+    let recorded = audit_events(&fix).await.len();
+    swap_key(&fix, &other, &second).await;
+    assert!(entry(&fix, &other.did).await.is_some());
+    assert!(entry(&fix, &second.did).await.is_none());
+    assert_eq!(audit_events(&fix).await.len(), recorded);
+
+    // Nothing about the moves outlives the entries.
+    vtc_service::acl::delete_acl_entry(ks, &third.did)
+        .await
+        .unwrap();
+    assert!(ks.prefix_iter_raw("moved-").await.unwrap().is_empty());
+    store_acl_entry(ks, &own).await.unwrap();
+}
+
+/// An entry goes back to a DID it had, and that is a move like any other.
+#[tokio::test]
+async fn an_entry_moves_back_and_that_counts() {
+    let fix = fixture(false).await;
+    let b = admin(&fix).await;
+    let second = Party::new();
+    swap_key(&fix, &b, &second).await;
+    let reply = swap_key(&fix, &second, &b).await;
+    assert!(entry(&fix, &b.did).await.is_some(), "{reply}");
+    swap_key(&fix, &b, &second).await;
+    assert!(entry(&fix, &second.did).await.is_none());
+}
+
+/// A backup carries what is kept about the moves; one taken before any was kept
+/// restores entries that have never moved.
+#[tokio::test]
+async fn a_restored_entry_keeps_the_times_it_moved() {
+    use vtc_service::backup::{export_backup, import_backup};
+    const PW: &str = "backup-test-password";
+    let fix = fixture(false).await;
+    let state = &fix.vtc.state;
+    let dir = fix.vtc.data_dir();
+    state.config.write().await.config_path = dir.join("config.toml");
+    let secrets = vtc_service::keys::seed_store::PlaintextSecretStore::new(dir);
+    vtc_service::keys::seed_store::SecretStore::set(&secrets, b"bundle")
+        .await
+        .unwrap();
+    let b = admin(&fix).await;
+    let (second, third, fourth) = (Party::new(), Party::new(), Party::new());
+    let before = export_backup(state, &secrets, PW, false).await.unwrap();
+    swap_key(&fix, &b, &second).await;
+    swap_key(&fix, &second, &third).await;
+    let after = export_backup(state, &secrets, PW, false).await.unwrap();
+
+    import_backup(state, &secrets, &before, PW, true)
+        .await
+        .unwrap();
+    assert!(entry(&fix, &b.did).await.is_some());
+    assert_eq!(moved_at(&fix, &b.did).await, None);
+    let reply = swap_key(&fix, &b, &fourth).await;
+    assert!(entry(&fix, &fourth.did).await.is_some(), "{reply}");
+
+    import_backup(state, &secrets, &after, PW, true)
+        .await
+        .unwrap();
+    assert_eq!(moved_at(&fix, &third.did).await.map(|t| t.len()), Some(2));
+    let reply = swap_key(&fix, &third, &Party::new()).await;
+    assert!(reply.to_string().contains("can move again from"), "{reply}");
+    assert!(entry(&fix, &third.did).await.is_some());
+}

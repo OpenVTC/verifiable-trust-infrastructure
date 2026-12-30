@@ -1737,11 +1737,10 @@ impl HcpClient {
             self.emit(HcpEvent::NoticeIgnored { reason: "issuer" });
             return;
         }
-        match vta_sdk::trust_task_proof::verify_trust_task_proof_value(&doc, self.resolver().await)
-            .await
+        match vta_sdk::trust_task_proof::verify_trust_task_issuer(&doc, self.resolver().await).await
         {
             Ok(signer) if signer == self.vta_did => {}
-            Ok(signer) => {
+            Ok(signer) | Err(vta_sdk::trust_task_proof::DiProofError::NotIssuer { signer }) => {
                 tracing::warn!(%signer, "hcp client: a revocation notice signed by someone else — ignored");
                 self.emit(HcpEvent::NoticeIgnored { reason: "signer" });
                 return;

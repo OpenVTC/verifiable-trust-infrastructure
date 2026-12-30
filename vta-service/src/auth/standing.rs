@@ -1,0 +1,325 @@
+//! A caller's authority at the moment it is used.
+//!
+//! A caller is authenticated when its request starts: on the headers over
+//! HTTPS, on arrival over DIDComm and TSP. Its body and the DID
+//! document of its proof are read after that, and its entry can change
+//! meanwhile. So the claims a handler gets are read again just before it runs
+//! ([`reread`]), and an access control entry is written only by a caller whose
+//! own entry still says what its claims do ([`require_unchanged`]). A handler
+//! that waits for another host and then hands out a secret asks once more
+//! ([`recheck`]).
+//! VTI-ACL-001, VTI-ACL-004.
+
+use vti_common::acl::AclEntry;
+use vti_common::auth::session::{SessionState, get_session};
+
+use crate::auth::AuthClaims;
+use crate::error::AppError;
+use crate::server::AppState;
+
+/// Where a dispatch's claims came from, and so how they are read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimsSource {
+    /// A bearer token: the subject's entry, and the session the token names.
+    Bearer,
+    /// The proven sender of a DIDComm or TSP message that holds an entry.
+    #[cfg(any(feature = "didcomm", feature = "tsp"))]
+    Sender,
+    /// No entry stands behind them: an anonymous or counterparty claim, which
+    /// reaches nothing. Used as given.
+    Unbacked,
+}
+
+/// `auth` as it stands now. `Unauthorized` when a bearer's entry or session is
+/// gone, so that its client signs in again as it does for any request that
+/// starts later; `Forbidden` for a DIDComm or TSP sender.
+pub(crate) async fn reread(
+    state: &AppState,
+    source: ClaimsSource,
+    auth: &AuthClaims,
+) -> Result<AuthClaims, AppError> {
+    match source {
+        ClaimsSource::Unbacked => Ok(auth.clone()),
+        #[cfg(any(feature = "didcomm", feature = "tsp"))]
+        ClaimsSource::Sender => {
+            crate::messaging::auth::auth_from_did(&auth.did, &state.acl_ks, &state.sessions_ks)
+                .await
+        }
+        ClaimsSource::Bearer => {
+            // Not the token's `jti` pin: a refresh while the request is under
+            // way supersedes the token without withdrawing anything.
+            let session = get_session(&state.sessions_ks, &auth.session_id)
+                .await?
+                .filter(|s| s.state == SessionState::Authenticated && s.did == auth.did);
+            let Some(session) = session else {
+                tracing::warn!(did = %auth.did, "request refused: its session ended while it was under way");
+                return Err(AppError::Unauthorized("access withdrawn".into()));
+            };
+            // An assurance level the session has lost since counts as lost; one
+            // it has gained is the next token's.
+            let lowered = !session.acr.is_empty() && session.acr < auth.acr;
+            let (acr, amr) = if lowered {
+                (session.acr, session.amr)
+            } else {
+                (auth.acr.clone(), auth.amr.clone())
+            };
+            match super::backend::current_authority(&state.acl_ks, &auth.did).await {
+                Ok((role, allowed_contexts)) => Ok(AuthClaims {
+                    role,
+                    allowed_contexts,
+                    acr,
+                    amr,
+                    ..auth.clone()
+                }),
+                Err(AppError::Forbidden(reason) | AppError::Unauthorized(reason)) => {
+                    tracing::warn!(did = %auth.did, %reason, "request refused: its caller has no access now");
+                    Err(AppError::Unauthorized("access withdrawn".into()))
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+tokio::task_local! {
+    /// Where this dispatch's claims came from, and the contexts a consumed
+    /// consent grant conferred on it alone.
+    static DISPATCH: (ClaimsSource, Vec<String>);
+}
+
+/// Run a handler, `f`, with what its claims rest on recorded for
+/// [`require_unchanged`] and [`recheck`].
+pub(crate) async fn with_dispatch<F: std::future::Future>(
+    source: ClaimsSource,
+    delegated: Vec<String>,
+    f: F,
+) -> F::Output {
+    DISPATCH.scope((source, delegated), f).await
+}
+
+/// Refuse when `auth`, the claims this dispatch's handler was given, no longer
+/// stands. Outside a dispatch, also on a task spawned from one, it is not known
+/// what the claims rest on, and the answer is a refusal.
+pub(crate) async fn recheck(state: &AppState, auth: &AuthClaims) -> Result<(), AppError> {
+    let Ok((source, delegated)) = DISPATCH.try_with(Clone::clone) else {
+        tracing::error!(did = %auth.did, "refused: a caller's standing was asked for outside a dispatch");
+        return Err(AppError::Internal(
+            "a caller's standing was asked for outside a dispatch".into(),
+        ));
+    };
+    let now = reread(state, source, auth).await?;
+    if source == ClaimsSource::Unbacked {
+        return Ok(());
+    }
+    let now = now.with_delegated_authority(&delegated);
+    if now.role == auth.role && now.allowed_contexts == auth.allowed_contexts && now.acr == auth.acr
+    {
+        return Ok(());
+    }
+    Err(changed(auth))
+}
+
+/// Refuse a caller whose role or contexts are no longer those of `entry`, its
+/// own stored entry, or whose device has been disabled or wiped: a task that ran
+/// for a while (provisioning publishes a DID first) must not write an access
+/// control entry on what its caller held at the start. A consent grant's
+/// widening is allowed for. The entry's other limits (capabilities, keys,
+/// expiry, approve scope, purposes) are judged from the same read by the writer.
+pub(crate) fn require_unchanged(auth: &AuthClaims, entry: &AclEntry) -> Result<(), AppError> {
+    super::backend::device_access_gate(entry)?;
+    let stands = AuthClaims {
+        role: entry.role.clone(),
+        allowed_contexts: entry.allowed_contexts.clone(),
+        ..Default::default()
+    };
+    let stands = DISPATCH
+        .try_with(|(_, extra)| stands.with_delegated_authority(extra))
+        .unwrap_or(stands);
+    if stands.role == auth.role && stands.allowed_contexts == auth.allowed_contexts {
+        return Ok(());
+    }
+    Err(changed(auth))
+}
+
+fn changed(auth: &AuthClaims) -> AppError {
+    AppError::Forbidden(format!(
+        "the access of {} changed while this request was under way; send it again",
+        auth.did
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vti_common::acl::{Role, delete_acl_entry, store_acl_entry};
+    use vti_common::auth::session::{Session, now_epoch, store_session};
+
+    const DID: &str = "did:key:zCaller";
+
+    fn entry() -> AclEntry {
+        AclEntry::new(DID, Role::Admin, "test").with_contexts(vec!["a".into(), "b".into()])
+    }
+
+    fn claims() -> AuthClaims {
+        AuthClaims {
+            did: DID.into(),
+            role: Role::Admin,
+            allowed_contexts: vec!["a".into(), "b".into()],
+            session_id: "session".into(),
+            amr: vec!["did".into(), "passkey".into()],
+            acr: "aal2".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn session(state: &AppState, acr: &str) {
+        let row: Session = serde_json::from_value(serde_json::json!({
+            "session_id": "session", "did": DID, "challenge": "",
+            "state": "Authenticated", "created_at": now_epoch(), "last_seen": now_epoch(),
+            "refresh_token": null, "refresh_expires_at": null,
+            "amr": ["did"], "acr": acr,
+        }))
+        .unwrap();
+        store_session(&state.sessions_ks, &row).await.unwrap();
+    }
+
+    async fn state() -> (AppState, tempfile::TempDir) {
+        let (state, dir) = crate::test_support::build_signing_test_app_state().await;
+        store_acl_entry(&state.acl_ks, &entry()).await.unwrap();
+        session(&state, "aal2").await;
+        (state, dir)
+    }
+
+    fn disabled() -> AclEntry {
+        entry().with_device(Some(
+            serde_json::from_value(serde_json::json!({
+                "deviceId": "dev-1", "displayName": "phone",
+                "registeredAt": "2026-01-01T00:00:00Z", "disabledAt": "2026-01-02T00:00:00Z",
+            }))
+            .unwrap(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_bearers_claims_are_its_entry_and_session_as_they_stand() {
+        let (state, _dir) = state().await;
+        let read = async || reread(&state, ClaimsSource::Bearer, &claims()).await;
+
+        let same = read().await.unwrap();
+        assert_eq!((same.role, same.acr.as_str()), (Role::Admin, "aal2"));
+
+        let mut reduced = entry().with_contexts(vec!["a".into()]);
+        reduced.role = Role::Reader;
+        store_acl_entry(&state.acl_ks, &reduced).await.unwrap();
+        let now = read().await.unwrap();
+        assert_eq!(now.role, Role::Reader);
+        assert_eq!(now.allowed_contexts, ["a"]);
+
+        // A level the session no longer has is no longer claimed.
+        session(&state, "aal1").await;
+        let now = read().await.unwrap();
+        assert_eq!(now.acr, "aal1");
+        assert_eq!(now.amr, ["did"]);
+
+        for gone in [disabled(), entry().with_expires_at(Some(1))] {
+            store_acl_entry(&state.acl_ks, &gone).await.unwrap();
+            assert!(matches!(read().await, Err(AppError::Unauthorized(_))));
+        }
+        delete_acl_entry(&state.acl_ks, DID).await.unwrap();
+        assert!(matches!(read().await, Err(AppError::Unauthorized(_))));
+
+        store_acl_entry(&state.acl_ks, &entry()).await.unwrap();
+        read().await.unwrap();
+        vti_common::auth::session::delete_session(&state.sessions_ks, "session")
+            .await
+            .unwrap();
+        assert!(matches!(read().await, Err(AppError::Unauthorized(_))));
+    }
+
+    #[cfg(any(feature = "didcomm", feature = "tsp"))]
+    #[tokio::test]
+    async fn a_messaging_senders_claims_are_its_entry_as_it_stands() {
+        let (state, _dir) = state().await;
+        let read = async || reread(&state, ClaimsSource::Sender, &claims()).await;
+        assert_eq!(read().await.unwrap().role, Role::Admin);
+
+        let mut reduced = entry();
+        reduced.role = Role::Reader;
+        store_acl_entry(&state.acl_ks, &reduced).await.unwrap();
+        assert_eq!(read().await.unwrap().role, Role::Reader);
+
+        store_acl_entry(&state.acl_ks, &disabled()).await.unwrap();
+        assert!(matches!(read().await, Err(AppError::Forbidden(_))));
+        delete_acl_entry(&state.acl_ks, DID).await.unwrap();
+        assert!(matches!(read().await, Err(AppError::Forbidden(_))));
+    }
+
+    /// What `create_acl` and the other writers of entries ask of their caller.
+    #[tokio::test]
+    async fn an_entry_is_written_only_on_what_its_writer_holds_now() {
+        let (state, _dir) = state().await;
+        let ask = async |auth: &AuthClaims| {
+            crate::operations::acl::require_caller_unchanged(&state.acl_ks, auth).await
+        };
+        ask(&claims()).await.unwrap();
+
+        let mut reader = entry();
+        reader.role = Role::Reader;
+        for now in [reader, entry().with_contexts(vec!["a".into()]), disabled()] {
+            store_acl_entry(&state.acl_ks, &now).await.unwrap();
+            let refused = ask(&claims()).await;
+            assert!(
+                matches!(refused, Err(AppError::Forbidden(_))),
+                "{refused:?}"
+            );
+        }
+
+        // What a consent grant conferred on this dispatch is no change.
+        store_acl_entry(&state.acl_ks, &entry()).await.unwrap();
+        let widened = claims().with_delegated_authority(&["c".into()]);
+        assert!(ask(&widened).await.is_err());
+        with_dispatch(ClaimsSource::Bearer, vec!["c".into()], ask(&widened))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_handler_that_waited_asks_whether_its_caller_still_stands() {
+        let (state, _dir) = state().await;
+        let auth = claims();
+        let ask = |source| with_dispatch(source, Vec::new(), recheck(&state, &auth));
+        ask(ClaimsSource::Bearer).await.unwrap();
+
+        store_acl_entry(&state.acl_ks, &entry().with_contexts(vec!["a".into()]))
+            .await
+            .unwrap();
+        assert!(matches!(
+            ask(ClaimsSource::Bearer).await,
+            Err(AppError::Forbidden(_))
+        ));
+        delete_acl_entry(&state.acl_ks, DID).await.unwrap();
+        assert!(matches!(
+            ask(ClaimsSource::Bearer).await,
+            Err(AppError::Unauthorized(_))
+        ));
+        ask(ClaimsSource::Unbacked).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_caller_is_not_vouched_for_outside_a_dispatch() {
+        let (state, _dir) = state().await;
+        let auth = claims();
+        let refused = recheck(&state, &auth).await;
+        assert!(matches!(refused, Err(AppError::Internal(_))), "{refused:?}");
+
+        // Nor on a task spawned from one.
+        let spawned = with_dispatch(ClaimsSource::Bearer, Vec::new(), async move {
+            recheck(&state, &auth).await.unwrap();
+            tokio::spawn(async move { recheck(&state, &auth).await })
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(matches!(spawned, Err(AppError::Internal(_))), "{spawned:?}");
+    }
+}

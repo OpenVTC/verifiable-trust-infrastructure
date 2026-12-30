@@ -24,6 +24,8 @@ pub mod sealed_producer;
 // never argv (#2584, #2585).
 pub mod secret_input;
 pub mod secure_file;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 // Instants as the CLIs show them (local time) and read them (`--from`).
 pub mod time_fmt;
 // The start-up block both CLIs share: format, colour, banner (#2587).

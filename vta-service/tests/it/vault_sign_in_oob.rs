@@ -3288,3 +3288,61 @@ async fn a_uv_key_that_is_the_devices_own_key_is_refused() {
         assert!(b.to_string().contains("transport key"), "{b}");
     }
 }
+
+/// The entry of the DID `did`, an administrator of `contexts`.
+async fn set_entry(app: &App, did: &str, contexts: Vec<String>) {
+    let mut entry = vti_common::acl::get_acl_entry(&app.ctx.acl_ks, did)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| {
+            vti_common::acl::AclEntry::new(did, vti_common::acl::Role::Admin, "test")
+        });
+    entry.allowed_contexts = contexts;
+    vti_common::acl::store_acl_entry(&app.ctx.acl_ks, &entry)
+        .await
+        .unwrap();
+}
+
+/// A user's verification says who decided, not that they may decide as the
+/// persona: an approval addressed to this VTA also needs authority over the
+/// persona's entry, or, where it has none, the widest there is.
+#[tokio::test]
+async fn an_approval_addressed_here_needs_authority_over_the_persona() {
+    let uv = hardware_key(0x5e);
+    let app = app_with_hardware(&uv).await;
+    let (device, _) = did_for_seed(DEVICE_SEED);
+    set_entry(&app, &device, vec![CONTEXT.into()]).await;
+    let to = |recipient: &str, decision: &str| {
+        json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": DECISION_V0_3,
+            "issuer": app.principal,
+            "recipient": recipient,
+            "issuedAt": now(),
+            "payload": {
+                "challenge": "c", "payloadDigest": "zQm", "decision": decision,
+            },
+        })
+    };
+    let sign = async |envelope: Value| {
+        let d = uv_decision(&app, &uv, &envelope).await;
+        sign_v0_4(&app, &envelope, Some(d)).await
+    };
+    let refused = |(status, body): (StatusCode, Value)| {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["payload"]["code"], "permissionDenied", "{body}");
+    };
+
+    // No entry, and one that reaches further than the caller's.
+    refused(sign(to(&app.vta_did, "approve")).await);
+    refused(sign_v0_4(&app, &to(&app.vta_did, "deny"), None).await);
+    set_entry(&app, &app.principal, vec![]).await;
+    refused(sign(to(&app.vta_did, "approve")).await);
+    // Elsewhere it stays the user's decision alone.
+    let (s, b) = sign(to(VTC, "approve")).await;
+    assert_signed(s, &b, "authentication");
+    // One the caller could write.
+    set_entry(&app, &app.principal, vec![CONTEXT.into()]).await;
+    let (s, b) = sign(to(&app.vta_did, "approve")).await;
+    assert_signed(s, &b, "authentication");
+}

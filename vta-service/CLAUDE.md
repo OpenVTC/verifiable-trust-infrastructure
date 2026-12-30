@@ -553,8 +553,9 @@ When adding a flow, add it here and a line to the root index.
     best-effort (a racing refresh can slip past it), so `/auth/refresh` also
     refuses any claimed token that is not the one its session *currently*
     issues — answered as `RefreshSuperseded`, same as above. Currency comes
-    from a `refresh-current:{session_id}` record written only by
-    `store_refresh_index` (i.e. login and rotation), **never** from
+    from a `refresh-current:{session_id}` record written only when a token is
+    issued (`start_session` at login, `rotate_session` at refresh, each in one
+    batch with the row), **never** from
     `session.refresh_token`: the row is read-modify-written without atomicity
     (`resolve_did_session` on every DIDComm/TSP message, `touch_last_seen`,
     step-up's `update_session`), which can write an older token back into it.
@@ -1155,6 +1156,19 @@ When adding a flow, add it here and a line to the root index.
   `next_phase` moves a change on. The push engine is the one retry owner;
   `send_due` queues what no push carries. Every 2.0 release must call
   `record_released`, or its holder can never answer.
+- **Held rotations** (`did_webvh::key_roles_held`; `keys/rotate/1.6`,
+  `vta/dids/changes/{list,advance,abort}/0.1` in `trust_tasks::dids_changes`):
+  the new key is staged with a `KeySchedule` whose `switch_at` is `UNPUBLISHED`,
+  so it signs nothing; `run`, on the reconciler's pass, publishes after `loaded`
+  and lets auto-retire remove the old key after `switched`. Every path that
+  changes a role's keys must ask `busy` (revocation excepted), and every one
+  that removes a key `may_retire`; neither has an override. The first entry of a
+  change leaves only after `held_change::begin_publish`; `key_roles_held::abort`
+  ends a change after that only where no plan holds a signed entry, under the
+  DID's update lock. A staged key is released, and signed into an entry, only
+  while an open change delivers it (`held_change::is_delivering`), so nothing
+  may read an unpublished schedule row as a holder's key without asking that. `advance` always holds for a step-up bound to its own request
+  (`dids_step_up::payload_approval`).
 - **Invariants to preserve**: `heldElsewhere` is overridable only by an
   explicit acknowledgement — `ext["org.openvtc.holder-break"].acknowledge` on
   the versions before `vta/dids/_shared/0.6`, the typed
@@ -1185,6 +1199,8 @@ When adding a flow, add it here and a line to the root index.
   `vta-service/src/operations/dids/holder_record.rs`,
   `vta-service/src/operations/dids/held_change.rs`,
   `vta-service/src/trust_tasks/held_changes.rs`,
+  `vta-service/src/operations/did_webvh/key_roles_held.rs`,
+  `vta-service/src/trust_tasks/dids_changes.rs`,
   `vta-service/src/holders_cli.rs`,
   `vta-sdk/src/client/dids.rs` (`dispatch_held_keys`),
   `key_roles_{upgrade,retire,revoke,posture}.rs`,

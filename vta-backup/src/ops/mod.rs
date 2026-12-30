@@ -46,6 +46,7 @@ use vta_keys::seed_store::SeedStore;
 use vta_keys::seeds::{SeedRecord, get_active_seed_id, save_seed_record, set_active_seed_id};
 use vta_support::restore_stage::{self, StageMeta};
 use vta_support::seal::SealRecord;
+use vta_support::ties;
 use vti_common::auth::AuthClaims;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -155,6 +156,8 @@ pub async fn export_backup(
     vta_sdk::protocols::backup_management::validate_backup_password(password)
         .map_err(AppError::Validation)?;
 
+    // Before the first row is read: what is created meanwhile may be missing.
+    let created_at = affinidi_time::now();
     let seed_bytes = seed_store
         .get()
         .await
@@ -205,6 +208,7 @@ pub async fn export_backup(
     }
 
     let payload = BackupPayload {
+        created_at: Some(created_at),
         active_seed_hex,
         active_seed_id,
         jwt_signing_key: config.auth.jwt_signing_key.clone(),
@@ -571,6 +575,7 @@ pub async fn stage_import(
             .as_deref()
             .map(restore_stage::sha256_hex),
         anchor: prepared.anchor.clone(),
+        ties: ties::carried(&req.target.tied()?).await?,
     };
     let result = import_result(
         &payload,
@@ -1235,6 +1240,7 @@ pub(crate) mod tests {
 
     fn v2_payload() -> BackupPayload {
         BackupPayload {
+            created_at: None,
             active_seed_hex: hex::encode([42u8; 32]),
             active_seed_id: 1,
             seed_records: vec![],

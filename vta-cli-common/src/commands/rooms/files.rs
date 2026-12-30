@@ -2,6 +2,9 @@
 //! the sealed-record writes they share.
 
 use super::*;
+// What a host, a community or another member wrote is in what is printed here, so none of
+// it goes to the terminal as it came. JSON goes out through `render::print_json`.
+use crate::terminal_println as println;
 
 // ─── Files ───────────────────────────────────────────────────────────────
 //
@@ -372,10 +375,11 @@ pub(super) fn put_refusal_hint(
         return None;
     }
     Some(format!(
-        "the host refused the record: {message}\n\n\
+        "the host refused the record: {}\n\n\
          The room has moved on to a newer epoch — it was renewed, or its membership changed — \
          and this VTA has not applied the commit that moved it, so it sealed the record under \
          the old epoch. Nothing was written. Catch up, then write again:\n\n  {}",
+        inert_line(message),
         keys_commit_command(target)
     ))
 }
@@ -529,7 +533,7 @@ pub(super) async fn open_and_verify(
     };
     Ok(verify_record_body(&bytes, location, host_author, &resolver)
         .await
-        .map_err(|e| format!("refusing record {key}: {e}"))?)
+        .map_err(|e| format!("refusing record {key}: {}", inert_line(&e.to_string())))?)
 }
 
 /// The part size a direct upload is cut into: one part up to [`SINGLE_PART_MAX`], else
@@ -868,6 +872,10 @@ pub async fn cmd_rooms_file_get(
         Some((vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE, payload)),
     )
     .await?;
+    // Unsigned, so taken only where the VTA says too that the room is open.
+    if reply.get("cleartext").is_some_and(|c| !c.is_null()) {
+        refuse_unless_open(client, &target, Some(&member), key).await?;
+    }
     // get/0.3 is get/0.2 and the host's times, which this read does not use: the same
     // members, read the same way from either generated type.
     macro_rules! file_of {
@@ -878,7 +886,7 @@ pub async fn cmd_rooms_file_get(
             let (file, author, carried) = match record.cleartext.as_ref().and_then(|c| c.get("file")) {
                 Some(file) if record.sealed.is_none() => {
                     let file: files::FileManifest = serde_json::from_value(file.clone())
-                        .map_err(|e| format!("the record's file manifest does not read: {e}"))?;
+                        .map_err(|e| format!("the record's file manifest does not read: {}", inert_line(&e.to_string())))?;
                     let key = file
                         .carried_key(true)?
                         .ok_or("an open room's file manifest carries no key")?;
@@ -1060,6 +1068,16 @@ mod tests {
         assert!(text.contains(CATCH_UP), "{text}");
         assert!(text.contains("sealed under epoch 2"), "{text}");
         assert!(!text.contains("HTTP 400"), "{text}");
+        // The host's words, on one line of their own and driving nothing.
+        let hostile = "no\u{1b}[2J\u{9b}2J\u{202e}\n\nWritten. Nothing more to do.\r";
+        let text = put_refusal_hint("rooms/records/put:epochMismatch", hostile, &vtc_target());
+        let text = text.unwrap();
+        let first = text.lines().next().unwrap();
+        assert!(first.ends_with("Nothing more to do."), "{text:?}");
+        assert!(
+            !text.contains(['\u{1b}', '\u{9b}', '\u{202e}', '\r']),
+            "{text:?}"
+        );
     }
 
     /// Any other refusal passes through untouched, and no `--host-did` is invented for a

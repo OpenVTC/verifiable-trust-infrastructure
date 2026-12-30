@@ -537,6 +537,24 @@ async fn require_capability(
     super::helpers::require_capability(state, auth, doc, cap, &format!("vault {action}")).await
 }
 
+/// Whether the caller still stands as this dispatch found it and still carries
+/// `cap`, asked after the wait on its DID document and before a secret sealed to
+/// it leaves.
+async fn still_allowed(
+    state: &AppState,
+    auth: &AuthClaims,
+    cap: Capability,
+) -> Result<(), AppError> {
+    crate::auth::standing::recheck(state, auth).await?;
+    if crate::operations::acl::caller_has_capability(&state.acl_ks, auth, cap).await {
+        return Ok(());
+    }
+    Err(AppError::Forbidden(format!(
+        "{} no longer carries the {cap:?} capability",
+        auth.did
+    )))
+}
+
 /// Reject if the caller may not act in `context_id` (when one is supplied).
 ///
 /// Delegates to [`AuthClaims::has_context_access`] — the predicate the REST
@@ -1205,6 +1223,40 @@ pub(super) async fn handle_upsert(
         return app_error_to_reject(&doc, e);
     }
 
+    // And a key of the entry's own DID: signing with it names that key's
+    // method, which is whose signature it is.
+    if let VaultSecret::DidSelfIssued {
+        did,
+        signing_key_id,
+        ..
+    }
+    | VaultSecret::DidcommPeer {
+        peer_did: did,
+        signing_key_id,
+        ..
+    } = &secret
+    {
+        use crate::operations::persona::{PersonaStores, Relationship};
+        let mut judged = Ok(());
+        // Its key for either purpose: the DID may list it for one alone.
+        for relationship in [Relationship::Authentication, Relationship::AssertionMethod] {
+            judged = crate::operations::vault::entry_signing_key(
+                PersonaStores::from_state(state),
+                did,
+                signing_key_id,
+                relationship,
+            )
+            .await
+            .map(|_| ());
+            if judged.is_ok() {
+                break;
+            }
+        }
+        if let Err(e) = judged {
+            return app_error_to_reject(&doc, e);
+        }
+    }
+
     if !secret.matches_kind(req.secret_kind) {
         return reject_with(
             &doc,
@@ -1690,6 +1742,7 @@ pub(super) async fn handle_release(
         stored,
         req.ttl_seconds_hint,
         super::transport::audit_channel(),
+        still_allowed(state, auth, Capability::FillRelease),
     )
     .await
     {
@@ -1811,6 +1864,7 @@ pub(super) async fn handle_proxy_login(
         req.target,
         req.nonce,
         req.ttl_seconds_hint,
+        still_allowed(state, auth, Capability::ProxyLogin),
     )
     .await
     {
@@ -2238,6 +2292,16 @@ async fn sign_trust_task(
         return reject;
     }
 
+    if let Err(e) = crate::operations::room_act::refuse_cleartext_for_sealed_room(
+        state,
+        &req.unsigned_envelope,
+        None,
+    )
+    .await
+    {
+        return app_error_to_reject(&doc, e);
+    }
+
     // A step-up applies here only where the operator's policy rules ask for
     // one (the PDP gate, before dispatch); no floor applies by default.
 
@@ -2475,6 +2539,8 @@ async fn sign_trust_task(
         &state.key_engine,
         crate::operations::persona::PersonaStores::from_state(state),
         &stored.entry.context_id,
+        auth,
+        &crate::operations::standing_documents::StandingGate::from_state(state).await,
         &stored.secret,
         &unsigned_envelope,
         approval_uv,

@@ -337,6 +337,48 @@ async fn a_level_two_vta_issues_proof_sets_a_level_two_verifier_accepts() {
     assert!(format!("{err:?}").contains("VTI-KEY-222"), "{err:?}");
 }
 
+/// A super-admin whose entry names other keys than the VTA's attestation keys is
+/// told that, and not to restore a capability it holds.
+#[tokio::test]
+async fn a_level_two_vta_says_when_the_callers_key_filter_refuses_a_credential() {
+    let h = H::booted().await;
+    let auth = AuthClaims {
+        acr: "aal2".into(),
+        ..crate::test_support::super_admin_claims()
+    };
+    let entry = crate::acl::AclEntry::new(&auth.did, crate::acl::Role::Admin, "test");
+    for (entry, says, never) in [
+        (
+            entry.clone().with_allowed_keys(Some(Default::default())),
+            "not in the caller's allowed keys",
+            "capabilit",
+        ),
+        (
+            entry.with_capabilities(vec![vti_common::acl::Capability::Sign]),
+            "--capabilities-all",
+            "allowed keys",
+        ),
+    ] {
+        crate::acl::store_acl_entry(&h.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        let out = crate::trust_tasks::credentials::handle_issue(
+            &h.state,
+            &auth,
+            doc_with(
+                &auth.did,
+                vta_sdk::trust_tasks::TASK_VTA_CREDENTIALS_ISSUE_0_2,
+                json!({ "holder": "did:key:z6MkHolderOfALevelTwoCredential",
+                    "claims": { "role": "member" }, "validitySeconds": 3600u64 }),
+            ),
+        )
+        .await;
+        let body = String::from_utf8(out.body.to_vec()).unwrap();
+        assert!(!out.status.is_success(), "{body}");
+        assert!(body.contains(says) && !body.contains(never), "{body}");
+    }
+}
+
 /// VTI-VTA-009, VTI-KEY-080: a level-2 VTA whose document binds no
 /// `attestation` key issues no credential — `vta/credentials/issue` goes
 /// through the attestation door and is refused as `noAttestationKey`, never

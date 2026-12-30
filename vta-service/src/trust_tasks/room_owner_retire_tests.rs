@@ -934,6 +934,7 @@ async fn rooms_owner_retire_0_1_vti_vta_021_the_room_keys_refuse_every_door_whil
         &r.state.imported_ks,
         &r.state.contexts_ks,
         &r.state.acl_ks,
+        crate::operations::persona::PersonaStores::from_state(&r.state),
         &r.state.key_engine,
         &r.state.audit_sink,
         &auth,

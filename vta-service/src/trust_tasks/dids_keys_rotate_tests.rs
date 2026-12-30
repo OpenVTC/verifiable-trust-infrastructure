@@ -3038,17 +3038,14 @@ async fn a_deleted_identitys_key_paths_are_tombstoned() {
             .unwrap()
             .is_none()
     );
-    let tombstone: Value = h
-        .state
-        .keys_ks
-        .get(format!(
-            "{}{}",
-            crate::operations::key_custody::RETIRED_PATH_PREFIX,
-            key0_record.derivation_path
-        ))
-        .await
-        .unwrap()
-        .expect("the deleted identity's key path is tombstoned");
+    let raw = crate::operations::key_custody::path_tombstone(
+        &h.state.keys_ks,
+        &key0_record.derivation_path,
+    )
+    .await
+    .unwrap()
+    .expect("the deleted identity's key path is tombstoned");
+    let tombstone: Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(tombstone["keyId"], json!(key0));
     assert_eq!(tombstone["publicKey"], json!(key0_record.public_key));
 }

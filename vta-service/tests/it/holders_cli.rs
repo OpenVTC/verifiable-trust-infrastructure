@@ -386,4 +386,85 @@ async fn a_recorded_owner_survives_a_backup_round_trip() {
         listed,
         "the restored VTA lists what the source did"
     );
+
+    // The restore protects the slots created since the backup, until an
+    // operator ends that, once.
+    let end = [
+        "did-mgmt",
+        "servers",
+        "end-restore-protection",
+        "--reason",
+        "all accounted for",
+    ];
+    refused(&config, &end[..3]);
+    ok(&config, &end);
+    let out = refused(&config, &end);
+    assert!(out.contains("no protection is in force"), "{out}");
+}
+
+/// `vta holders confirm`: the one way to close a revocation whose holder never
+/// answers. It is recorded as an operator's word and audited, and is taken only
+/// for a holder of the change and the answer the change waits for.
+#[tokio::test]
+async fn an_operator_confirms_for_a_holder_that_cannot_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = seeded(dir.path()).await;
+    let key = format!("held-changes:{REGISTRY}");
+    let row = serde_json::json!({ "changes": [{
+        "changeId": "urn:uuid:revocation",
+        "did": REGISTRY,
+        "contextId": "registry",
+        "phase": "revoke",
+        "state": "waitingForHolder",
+        "add": [],
+        "remove": [{ "keyId": format!("{REGISTRY}#key-1"), "messaging": true }],
+        "holders": [{ "entry": "entry-of-registry" }],
+        "letOut": true,
+        "startedBy": CREDENTIAL,
+        "startedAt": 1_800_000_000,
+    }]});
+    {
+        let store = open(dir.path());
+        let webvh = store.keyspace(vta_keyspaces::WEBVH).unwrap();
+        webvh.insert(key.clone(), &row).await.unwrap();
+        store.persist().await.unwrap();
+    }
+    let confirm = |change: &'static str, holder: &'static str, gate: &'static str| {
+        [
+            "holders",
+            "confirm",
+            REGISTRY,
+            "--change",
+            change,
+            "--holder",
+            holder,
+            "--gate",
+            gate,
+            "--reason",
+            "disk wiped",
+        ]
+    };
+    let id = "urn:uuid:revocation";
+    refused(
+        &config,
+        &confirm("urn:uuid:other", "entry-of-registry", "revoked"),
+    );
+    refused(&config, &confirm(id, "somebody", "revoked"));
+    refused(&config, &confirm(id, "entry-of-registry", "loaded"));
+    refused(&config, &confirm(id, "entry-of-registry", "sworn"));
+    assert_eq!(corrections(dir.path()).await, []);
+
+    let out = ok(&config, &confirm(id, "entry-of-registry", "revoked"));
+    assert!(out.contains("completed"), "{out}");
+    refused(&config, &confirm(id, "entry-of-registry", "revoked"));
+    let rows = corrections(dir.path()).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "did.holder.confirmed");
+    assert!(rows[0].2.contains("gate=revoked") && rows[0].2.contains("disk wiped"));
+
+    let store = open(dir.path());
+    let webvh = store.keyspace(vta_keyspaces::WEBVH).unwrap();
+    let after: serde_json::Value = webvh.get(key).await.unwrap().unwrap();
+    let said = &after["changes"][0]["holders"][0]["confirmations"][0];
+    assert_eq!(said["confirmedBy"], "administrator", "{after}");
 }

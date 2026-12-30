@@ -120,6 +120,11 @@ pub struct StageMeta {
     /// Anti-rollback reservation, when the target runs an external counter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<AnchorBinding>,
+    /// What the store the restore replaces knew of DIDs and keys, added to what
+    /// it brings back ([`crate::ties`]). Read when the restore is staged: at the
+    /// boot that applies it the store may be under a key the VTA no longer has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ties: Vec<crate::ties::CarriedRow>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -358,6 +363,7 @@ mod tests {
 
     fn payload(rows: usize) -> BackupPayload {
         BackupPayload {
+            created_at: None,
             active_seed_hex: hex::encode([7u8; 32]),
             active_seed_id: 0,
             seed_records: vec![],
@@ -407,6 +413,7 @@ mod tests {
                 did: "did:example:vta".into(),
                 version: 7,
             }),
+            ties: Vec::new(),
         }
     }
 

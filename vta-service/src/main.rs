@@ -773,6 +773,13 @@ enum KeyCliCommands {
         #[arg(long)]
         context: Option<String>,
     },
+    /// Check that the key records of this VTA's DIDs match the DIDs
+    ///
+    /// Reports each record that holds another key than its DID's document gives
+    /// the method, or is in another context than the DID. Changes nothing.
+    /// Fails when there is one.
+    #[cfg(feature = "webvh")]
+    Check,
     /// List seed generations and their status
     Seeds,
     /// Rotate to a new master seed (retires the current seed)
@@ -1011,6 +1018,19 @@ enum WebvhCommands {
         /// Server identifier to delete
         id: String,
     },
+    /// End the protection of slots created after the backup this VTA was
+    /// restored from.
+    ///
+    /// Until then `servers/retire-orphan` refuses them: the restored VTA has no
+    /// record of a DID created since, which may well be in use. First run
+    /// `pnm did-mgmt servers reconcile` and account for each slot it lists as
+    /// newer than the backup; for one another party uses, record that with
+    /// `vta holders set-owner`, which protects it for good. Audited.
+    EndRestoreProtection {
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
     /// Create a did:webvh DID and publish to a WebVH server
     CreateDid {
         /// Target context ID
@@ -1080,6 +1100,31 @@ enum WebvhCommands {
         /// has no override. `--force` is accepted as a hidden alias.
         #[arg(long = "yes", short = 'y', alias = "force")]
         yes: bool,
+    },
+    /// List the stored DIDs whose log does not verify or lacks the version its
+    /// host confirmed, and, apart from them, those with something to look at.
+    ///
+    /// Reads only. The VTA daemon must be stopped (fjall lock); it makes the
+    /// same check each time it starts.
+    CheckLogs,
+    /// Put a DID's log back from a `did.jsonl`, such as the one its host
+    /// publishes, and its record into its keys' context. The log must verify,
+    /// and one that can be seen to be older than what is kept is refused.
+    /// The VTA daemon must be stopped (fjall lock).
+    RestoreLog {
+        /// The DID, as this VTA records it (did:webvh).
+        did: String,
+        /// The `did.jsonl` to put back.
+        #[arg(long)]
+        file: PathBuf,
+        /// The file is what the DID's host publishes now. Needed only where
+        /// nothing kept here can tell.
+        #[arg(long)]
+        current: bool,
+        /// The context the DID belongs to. Needed only where several keep keys
+        /// named for it.
+        #[arg(long)]
+        context: Option<String>,
     },
     /// Print the raw `did.jsonl` log for a webvh DID the VTA knows.
     ///
@@ -1210,6 +1255,19 @@ enum DidMgmtServerCommands {
         /// Server identifier to delete.
         id: String,
     },
+    /// End the protection of slots created after the backup this VTA was
+    /// restored from.
+    ///
+    /// Until then `servers/retire-orphan` refuses them: the restored VTA has no
+    /// record of a DID created since, which may well be in use. First run
+    /// `pnm did-mgmt servers reconcile` and account for each slot it lists as
+    /// newer than the backup; for one another party uses, record that with
+    /// `vta holders set-owner`, which protects it for good. Audited.
+    EndRestoreProtection {
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 /// `vta did-mgmt dids {…}` — DID lifecycle (offline).
@@ -1330,6 +1388,31 @@ enum DidMgmtDidCommands {
         #[arg(long = "yes", short = 'y', alias = "force")]
         yes: bool,
     },
+    /// List the stored DIDs whose log does not verify or lacks the version its
+    /// host confirmed, and, apart from them, those with something to look at.
+    ///
+    /// Reads only. The VTA daemon must be stopped (fjall lock); it makes the
+    /// same check each time it starts.
+    CheckLogs,
+    /// Put a DID's log back from a `did.jsonl`, such as the one its host
+    /// publishes, and its record into its keys' context. The log must verify,
+    /// and one that can be seen to be older than what is kept is refused.
+    /// The VTA daemon must be stopped (fjall lock).
+    RestoreLog {
+        /// The DID, as this VTA records it (did:webvh).
+        did: String,
+        /// The `did.jsonl` to put back.
+        #[arg(long)]
+        file: PathBuf,
+        /// The file is what the DID's host publishes now. Needed only where
+        /// nothing kept here can tell.
+        #[arg(long)]
+        current: bool,
+        /// The context the DID belongs to. Needed only where several keep keys
+        /// named for it.
+        #[arg(long)]
+        context: Option<String>,
+    },
     /// Print the raw `did.jsonl` log for a DID the VTA knows.
     ///
     /// Snapshot from provisioning time — use this for audit or
@@ -1362,6 +1445,9 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     WebvhCommands::UpdateServer { id, label }
                 }
                 DidMgmtServerCommands::Delete { id } => WebvhCommands::DeleteServer { id },
+                DidMgmtServerCommands::EndRestoreProtection { reason } => {
+                    WebvhCommands::EndRestoreProtection { reason }
+                }
             },
             DidMgmtCommands::Dids { command } => match command {
                 DidMgmtDidCommands::Create {
@@ -1425,6 +1511,18 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     local_only,
                     yes,
                 },
+                DidMgmtDidCommands::CheckLogs => WebvhCommands::CheckLogs,
+                DidMgmtDidCommands::RestoreLog {
+                    did,
+                    file,
+                    current,
+                    context,
+                } => WebvhCommands::RestoreLog {
+                    did,
+                    file,
+                    current,
+                    context,
+                },
                 DidMgmtDidCommands::GetLog { did, out } => WebvhCommands::DidLog { did, out },
             },
         }
@@ -1472,6 +1570,26 @@ enum HoldersCommands {
         /// Only this credential (`vta holders list`), not everything recorded.
         #[arg(long)]
         credential: Option<String>,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Say that a holder did what a key change waits for, when it cannot say so
+    /// itself (`pnm did-mgmt key-changes list` shows what each waits for).
+    /// Confirm only what you know: a key published before the service has it,
+    /// or removed while the service still uses it, cuts the service off.
+    Confirm {
+        did: String,
+        /// The change (`changeId`).
+        #[arg(long, value_name = "ID")]
+        change: String,
+        /// The holder: its credential, or its ACL entry if that is gone.
+        #[arg(long, value_name = "DID")]
+        holder: String,
+        /// What it did: `loaded`, `switched`, `retired`, or `revoked`, that it
+        /// destroyed the revoked keys.
+        #[arg(long, value_parser = ["loaded", "switched", "retired", "revoked"])]
+        gate: String,
         /// Why, for the audit row.
         #[arg(long)]
         reason: String,
@@ -2175,6 +2293,23 @@ async fn main() {
                     credential,
                     reason,
                 } => holders_cli::run_clear(cli.config, did, credential, reason).await,
+                HoldersCommands::Confirm {
+                    did,
+                    change,
+                    holder,
+                    gate,
+                    reason,
+                } => {
+                    use operations::dids::held_change::Gate;
+                    let gate = match gate.as_str() {
+                        "loaded" => Gate::Loaded,
+                        "switched" => Gate::Switched,
+                        "retired" => Gate::Retired,
+                        // The parser accepts these four alone.
+                        _ => Gate::Revoked,
+                    };
+                    holders_cli::run_confirm(cli.config, did, change, holder, gate, reason).await
+                }
                 HoldersCommands::SetOwner {
                     did,
                     vta,
@@ -2407,6 +2542,8 @@ async fn main() {
             // SEALED CHECK: secrets export and seed rotation
             match &command {
                 KeyCliCommands::List { .. } | KeyCliCommands::Seeds => {}
+                #[cfg(feature = "webvh")]
+                KeyCliCommands::Check => {}
                 KeyCliCommands::Secrets { .. }
                 | KeyCliCommands::RotateSeed { .. }
                 | KeyCliCommands::Bundle { .. } => {
@@ -2420,6 +2557,8 @@ async fn main() {
                 KeyCliCommands::Secrets { key_ids, context } => {
                     keys_cli::run_keys_secrets(cli.config, key_ids, context).await
                 }
+                #[cfg(feature = "webvh")]
+                KeyCliCommands::Check => keys_cli::run_keys_check(cli.config).await,
                 KeyCliCommands::Seeds => keys_cli::run_keys_seeds_list(cli.config).await,
                 KeyCliCommands::RotateSeed { mnemonic } => {
                     keys_cli::run_rotate_seed(cli.config, mnemonic).await
@@ -3082,6 +3221,7 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
     match &command {
         WebvhCommands::ListServers
         | WebvhCommands::ListDids { .. }
+        | WebvhCommands::CheckLogs
         | WebvhCommands::DidLog { .. } => {}
         _ => check_seal(&config_path).await,
     }
@@ -3094,6 +3234,9 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
             webvh_cli::run_update_server(config_path, id, label).await
         }
         WebvhCommands::DeleteServer { id } => webvh_cli::run_remove_server(config_path, id).await,
+        WebvhCommands::EndRestoreProtection { reason } => {
+            webvh_cli::run_end_restore_protection(config_path, reason).await
+        }
         WebvhCommands::CreateDid {
             context,
             server,
@@ -3131,6 +3274,13 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
             local_only,
             yes,
         } => webvh_cli::run_delete_did(config_path, did, local_only, yes).await,
+        WebvhCommands::CheckLogs => webvh_cli::run_check_logs(config_path).await,
+        WebvhCommands::RestoreLog {
+            did,
+            file,
+            current,
+            context,
+        } => webvh_cli::run_restore_log(config_path, did, file, current, context).await,
         WebvhCommands::DidLog { did, out } => webvh_cli::run_did_log(config_path, did, out).await,
         WebvhCommands::EditDid {
             did,

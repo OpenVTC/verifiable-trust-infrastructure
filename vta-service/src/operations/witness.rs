@@ -45,7 +45,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
 use vta_sdk::trust_task_proof::{
-    ProofPurpose, TrustTaskVmResolver, verify_proof_set, verify_trust_task_proof_value,
+    ProofPurpose, TrustTaskVmResolver, verify_proof_set, verify_trust_task_issuer,
 };
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
@@ -827,7 +827,7 @@ pub async fn verify_answer(
     if str_of("threadId") != Some(session_id) {
         return Err(invalid("it is not on the session's thread"));
     }
-    let signer = verify_trust_task_proof_value(response, resolver)
+    let signer = verify_trust_task_issuer(response, resolver)
         .await
         .map_err(|e| invalid(&format!("its proof does not verify ({e})")))?;
     if signer != witness {
@@ -1263,7 +1263,15 @@ pub async fn accept(
         }
         None => {}
     }
-    crate::vault::storage::put(state.vault_ks, &entry).await?;
+    // An id another context holds is refused, also with the same VWC. This is a security limit:
+    // store only through `put_received`.
+    crate::vault::storage::put_received(
+        state.vault_ks,
+        entry,
+        record.context_id.as_deref(),
+        |_| false,
+    )
+    .await?;
 
     // 6. `accepted`, keeping only the stub.
     let stub = AcceptedStub {

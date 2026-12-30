@@ -44,9 +44,11 @@ pub use purpose::{
     PurposeBound, PurposeVmResolver, UnclassifiedVersion, is_approval_document_type,
     purpose_for_document_type, required_proof_purpose,
 };
+#[allow(deprecated)] // the former name, for callers yet to move.
+pub use verify::verify_trust_task_proof_value;
 pub use verify::{
     APPROVAL_PROOF_PURPOSE, DiProofError, verify_approval_proof, verify_approval_proof_value,
-    verify_approval_proof_with, verify_trust_task_proof, verify_trust_task_proof_value,
-    verify_trust_task_proof_with,
+    verify_approval_proof_with, verify_trust_task_issuer, verify_trust_task_proof,
+    verify_trust_task_proof_signer_only, verify_trust_task_proof_with, verify_trust_task_reply,
 };
 pub use vm_resolver::{TrustTaskVmResolver, is_unretrievable, unretrievable};

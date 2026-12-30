@@ -887,6 +887,7 @@ pub async fn run_keys_bundle(
     let auth = AuthClaims::unsafe_local_cli_super_admin("keys-bundle");
 
     let deps = ExportDeps {
+        approvers: Some(&state.approvers),
         keys_ks: &state.keys_ks,
         contexts_ks: &state.contexts_ks,
         imported_ks: &state.imported_ks,
@@ -1273,6 +1274,7 @@ pub async fn run_context_delete(
     // Assigned by whichever arm below compiles, so neither build carries a
     // dead initialiser (CI runs clippy with `-D warnings`).
     let orphans: Vec<String>;
+    let secrets_left;
 
     // The offline delete takes the subtree's DIDs off their hosting servers
     // exactly as the online one does. An operator reaching for the break-glass
@@ -1294,6 +1296,8 @@ pub async fn run_context_delete(
         let no_bridge: Arc<crate::didcomm_bridge::DIDCommBridge> =
             Arc::new(crate::didcomm_bridge::DIDCommBridge::placeholder());
         let deps = crate::operations::did_webvh::WebvhDeps {
+            approvers: None,
+            acl_ks: Some(&acl_ks),
             delete_cascade: Some(crate::operations::did_webvh::DeleteCascadeDeps {
                 acl_ks: &acl_ks,
                 sessions_ks: &sessions_ks,
@@ -1325,7 +1329,7 @@ pub async fn run_context_delete(
             #[cfg(feature = "webs")]
             webs: None,
         };
-        let result = crate::operations::contexts::delete_context(
+        let result = crate::operations::contexts::delete_context_reporting(
             &ks,
             &auth,
             &id,
@@ -1336,11 +1340,12 @@ pub async fn run_context_delete(
             &hcp,
         )
         .await?;
-        orphans = result.daemon_cleanup_errors;
+        orphans = result.body.daemon_cleanup_errors;
+        secrets_left = result.secrets_left;
     }
     #[cfg(not(feature = "webvh"))]
     {
-        crate::operations::contexts::delete_context(
+        secrets_left = crate::operations::contexts::delete_context_reporting(
             &ks,
             &auth,
             &id,
@@ -1349,7 +1354,8 @@ pub async fn run_context_delete(
             #[cfg(feature = "hcp")]
             &hcp,
         )
-        .await?;
+        .await?
+        .secrets_left;
         // No webvh in this build, so no host copy could have been left behind.
         orphans = Vec::new();
     }
@@ -1368,6 +1374,13 @@ pub async fn run_context_delete(
         for line in &orphans {
             eprintln!("  - {line}");
         }
+    }
+    if !secrets_left.is_empty() {
+        eprintln!("\nwarning: the stored secrets of these deleted keys were NOT destroyed:");
+        for left in &secrets_left {
+            eprintln!("  - {}: {}", left.key_id.escape_debug(), left.reason);
+        }
+        eprintln!("`vta keys check` lists what is still stored.");
     }
     Ok(())
 }
@@ -1436,6 +1449,7 @@ pub async fn run_context_reprovision(
     let auth = AuthClaims::unsafe_local_cli_super_admin("context-reprovision");
 
     let deps = ExportDeps {
+        approvers: Some(&state.approvers),
         keys_ks: &state.keys_ks,
         contexts_ks: &state.contexts_ks,
         imported_ks: &state.imported_ks,

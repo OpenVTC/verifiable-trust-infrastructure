@@ -224,7 +224,9 @@ host confirms every `vote` (`vta-mcp`'s guard counts it destructive).
 Steps 0 – 3 and 4 – 6 belong in separate runs, apart in time (CONVENTIONS §6 item 3): the
 community knows when it issued the ticket and the ballot box when the cast arrived. `pnm
 elections ticket` takes the ticket alone; `pnm elections vote` with no ticket held takes one
-and stops unless given `--now`. Under a credential roll, `pnm elections ticket <id>
+and stops unless given `--now`. At a terminal `vote` first shows the answers by their labels and
+asks (`--yes` skips it), and `--manifest-digest`, which it needs wherever it does not ask, holds it to the election that was
+read. Under a credential roll, `pnm elections ticket <id>
 --membership-credential <handle>` presents that credential, and with `--member-of <did>` its
 read presents it too; `pnm elections show` takes the same two flags.
 

@@ -224,7 +224,7 @@ impl Holding {
     }
 
     /// `details.holders` (§22.5): the evidence of each holder.
-    fn holders(&self) -> Value {
+    pub(super) fn holders(&self) -> Value {
         Value::Array(
             self.evidence
                 .iter()

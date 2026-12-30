@@ -262,6 +262,8 @@ pub enum CreateError {
         code: String,
         message: String,
     },
+    /// The ballot box did not say whether it already holds the election: why.
+    BallotBoxUnanswered(String),
     App(AppError),
 }
 
@@ -333,11 +335,85 @@ pub async fn check_create(
     })
 }
 
+/// Refuse while a backup is being restored, or after a restore that did not finish: until one
+/// completes, the records may lack tickets issued since the backup was taken (VTI-VOT-022). Read
+/// from the store, where a restore records that it runs before it changes anything.
+async fn no_restore_pending(state: &AppState) -> Result<(), AppError> {
+    if crate::backup::import_in_progress(&state.config_ks).await? {
+        return Err(AppError::Conflict(
+            "this community is being restored from a backup, so no ticket is issued and no \
+             election is created. If this does not end, the import has to be completed on the \
+             community's host with `vtc admin import-backup`"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Ask `rec`'s ballot box whether it already holds the election, before the community records it.
+/// Registering is answered as a repeat for an election it holds, and then nothing would say that
+/// tickets the community has no record of were issued for it (VTI-VOT-022). `None` where it does
+/// not hold it; else whether its tickets have opened there.
+///
+/// # Errors
+/// [`CreateError::BallotBoxUnanswered`] where it does not say: nothing is created.
+/// [`CreateError::BallotBoxRefused`] where it holds another election under the identifier, or this
+/// one after it ended.
+async fn already_at_box(
+    state: &AppState,
+    rec: &ElectionRecord,
+) -> Result<Option<bool>, CreateError> {
+    let id = rec.election_id.as_str();
+    let payload = json!({ "community": community_did(state).await, "electionId": id });
+    let answer = match box_link(state, &rec.ballot_box).await {
+        Ok(link) => {
+            exchange_with_manifest(link.as_ref(), rec, "voting/election/show", &payload).await
+        }
+        Err(e) => Err(e),
+    };
+    let taken = |message: &str| {
+        Err(CreateError::BallotBoxRefused {
+            code: "alreadyRegistered".into(),
+            message: message.into(),
+        })
+    };
+    match answer {
+        Ok(BoxAnswer::Refused { code, .. }) if is_election_unknown(&code) => Ok(None),
+        Ok(BoxAnswer::Refused { code, message }) => {
+            Err(CreateError::BallotBoxRefused { code, message })
+        }
+        Err(e) => Err(CreateError::BallotBoxUnanswered(e.to_string())),
+        Ok(BoxAnswer::Success { payload, .. }) => {
+            let at_box = &payload["election"];
+            if at_box["electionId"] != id
+                || at_box["manifestDigest"] != rec.manifest_digest.as_str()
+            {
+                return taken(
+                    "it holds another election under this identifier; use another electionId",
+                );
+            }
+            match at_box["state"].as_str() {
+                Some("registered") => Ok(Some(false)),
+                Some("registration" | "voting") => Ok(Some(true)),
+                _ => taken(
+                    "it holds this election, and it has ended; create it again under another \
+                     electionId",
+                ),
+            }
+        }
+    }
+}
+
 /// Item 8: record the election `pendingRegistration`, then deliver the registration once. The
 /// answer it returns is the record as it then stands.
 ///
+/// The ballot box is asked first whether it holds the election already, as it does one created
+/// after the backup this community was restored from. Such an election is taken back, so that a
+/// manager can cancel it, and issues no ticket where any may have been issued before.
+///
 /// # Errors
 /// [`CreateError::ElectionExists`] when another creation won the identifier;
+/// [`CreateError::BallotBoxUnanswered`] when the ballot box did not say whether it holds it;
 /// [`CreateError::BallotBoxRefused`] when the ballot box refused (the record is discarded).
 pub async fn create(
     state: &AppState,
@@ -347,8 +423,10 @@ pub async fn create(
     action_id: Option<String>,
     now: SystemTime,
 ) -> Result<ElectionRecord, CreateError> {
+    let restores = state.elections.restores();
+    no_restore_pending(state).await?;
     let m = &checked.manifest;
-    let rec = ElectionRecord {
+    let mut rec = ElectionRecord {
         election_id: m.election_id.as_str().to_string(),
         manifest: manifest.clone(),
         manifest_digest: rules::digest_multibase(&checked.digest),
@@ -385,13 +463,36 @@ pub async fn create(
         pending_end: None,
         box_contact: None,
     };
-    if !store::put_new(state.elections.ks(), &rec).await? {
-        return Err(CreateError::ElectionExists);
+    if let Some(opened) = already_at_box(state, &rec).await?
+        && (opened || super::may_have_opened(&rec, now))
+    {
+        rec.issuance_closed_by_restore = Some(now);
+    }
+    {
+        // What the ballot box said is of no use if a restore began since: tickets may have been
+        // issued, and forgotten, between its answer and now (VTI-VOT-022).
+        let _guard = state.elections.issue_lock.lock().await;
+        no_restore_pending(state).await?;
+        if state.elections.restores() != restores {
+            return Err(AppError::Conflict(
+                "this community was restored from a backup while the ballot box was asked about \
+                 this election, so nothing was created; create it again"
+                    .into(),
+            )
+            .into());
+        }
+        if !store::put_new(state.elections.ks(), &rec).await? {
+            return Err(CreateError::ElectionExists);
+        }
     }
     match deliver_registration(state, rec, now).await? {
         Delivered::Registered(rec) | Delivered::Pending(rec) => Ok(rec),
         Delivered::Refused { rec, code, message } => {
-            store::remove(state.elections.ks(), &rec.election_id).await?;
+            // A restore since may have put another record under this identifier.
+            let _guard = state.elections.issue_lock.lock().await;
+            if state.elections.restores() == restores {
+                store::remove(state.elections.ks(), &rec.election_id).await?;
+            }
             Err(CreateError::BallotBoxRefused { code, message })
         }
     }
@@ -679,6 +780,7 @@ pub async fn issue_ticket(
     let ks = state.elections.ks();
     // Item 9: one critical section for items 7 – 11.
     let _guard = state.elections.issue_lock.lock().await;
+    no_restore_pending(state).await?;
 
     // Item 1: a resend of the document already answered.
     if let Some(t) = store::ticket(ks, ask.election_id, ask.signer).await?
@@ -1408,7 +1510,7 @@ async fn prove_trustee_steps(state: &AppState, entries: &[Value]) -> ProvenReque
     let resolver = state.trust_task_vm_resolver();
     let resolver = &resolver;
     ProvenRequests::prove(entries, |request| async move {
-        vti_common::auth::verify_trust_task_proof_value(&request, resolver)
+        vti_common::auth::verify_trust_task_issuer(&request, resolver)
             .await
             .ok()
     })

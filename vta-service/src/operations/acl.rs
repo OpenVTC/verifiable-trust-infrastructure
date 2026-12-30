@@ -398,13 +398,24 @@ async fn caller_entry_with_bytes(
         {
             Err(vti_common::acl::writer_gone(&auth.did))
         }
-        Some((entry, bytes)) => Ok((entry, Some(bytes))),
+        Some((entry, bytes)) => {
+            crate::auth::standing::require_unchanged(auth, &entry)?;
+            Ok((entry, Some(bytes)))
+        }
         None => Err(AppError::Forbidden(format!(
             "{} has no ACL entry of its own, so there is no authority to bound this change by \
              (VTI-ACL-001, VTI-ACL-053)",
             auth.did
         ))),
     }
+}
+
+/// Refuse a caller whose own entry no longer says what its claims do.
+pub(crate) async fn require_caller_unchanged(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+) -> Result<(), AppError> {
+    caller_entry_with_bytes(acl_ks, auth).await.map(|_| ())
 }
 
 /// Refuse a change to the caller's own entry (VTI-ACL-052).
@@ -904,7 +915,7 @@ pub async fn rotate_claim_onto(
         &auth.did,
         &entry.did,
         channel,
-        vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, expected, &entry).await,
+        super::acl_move::move_entry(acl_ks, &auth.did, expected, &entry, now_epoch()).await,
     )
     .await;
     let refusal = match outcome {
@@ -1030,6 +1041,7 @@ async fn prepare_claim_rotation(
             auth.did
         )));
     }
+    crate::auth::standing::require_unchanged(auth, &me)?;
     if successor.did == auth.did {
         return Err(AppError::Validation(
             "a claim rotation's successor must be a different subject".into(),
@@ -1040,6 +1052,14 @@ async fn prepare_claim_rotation(
         keys_ks,
         audit,
         &auth.did,
+        &successor.did,
+        channel,
+    )
+    .await?;
+    super::acl_subject::refuse_a_key_of_another_context(
+        keys_ks,
+        audit,
+        auth,
         &successor.did,
         channel,
     )
@@ -1372,9 +1392,19 @@ pub async fn create_acl(
             "ACL entry already exists for DID: {did}"
         )));
     }
+    super::acl_move::require_free(acl_ks, auth, did).await?;
+    // One whose keys cannot be read could be any key, and holds back the
+    // release of keys in contexts the caller may have nothing to do with.
+    if !super::context_secrets_release::subject_decodes(did) {
+        return Err(AppError::Validation(format!(
+            "`{did}` cannot be decoded, so nobody can sign in as it. Give a `did:peer:4` in its \
+             long form, and check any other for a missing part"
+        )));
+    }
     // An entry's subject is a credential of its own, never a DID document's
     // key the VTA holds (VTI-KEY-021). Audited when refused.
     super::acl_subject::refuse_a_did_documents_key(keys_ks, audit, &auth.did, did, channel).await?;
+    super::acl_subject::refuse_a_key_of_another_context(keys_ks, audit, auth, did, channel).await?;
 
     let entry = AclEntry::new(did, role, auth.did.clone())
         .with_label(label)
@@ -1661,9 +1691,11 @@ async fn update_acl_as(
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
     let (entry, purposes_narrowed, landed_over) = loop {
         let params = params.clone();
-        let (mut entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
+        let Some((mut entry, expected)) =
+            vti_common::acl::get_acl_entry_with_bytes(acl_ks, did).await?
+        else {
+            return Err(super::acl_move::not_found(acl_ks, auth, did).await);
+        };
 
         if !is_acl_entry_visible(auth, &entry) {
             return Err(not_manageable(auth, &entry, did, "update"));
@@ -2197,9 +2229,11 @@ async fn change_role_as(
     let _lock = vti_common::acl::lock_acl_entry(subject).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
     let entry = loop {
-        let (mut entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, subject)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {subject}")))?;
+        let Some((mut entry, expected)) =
+            vti_common::acl::get_acl_entry_with_bytes(acl_ks, subject).await?
+        else {
+            return Err(super::acl_move::not_found(acl_ks, auth, subject).await);
+        };
 
         if !is_acl_entry_visible(auth, &entry) {
             return Err(not_manageable(auth, &entry, subject, "change-role"));
@@ -2469,6 +2503,33 @@ pub(crate) fn could_write(adopter: &AclEntry, dependant: &AclEntry, now: u64) ->
         && validate_entry_write(&claims_of(adopter), adopter, dependant, Some(root)).is_ok()
 }
 
+/// Whether `auth` could itself write `entry` now, as it stands: the caller's own
+/// stored entry, its standing, and [`could_write`]. A grant of
+/// `sign-attestation` the entry carries is written only by a party that holds
+/// the capability for its identity (VTI-ACL-112); here that is an unrestricted
+/// administrator holding it. The local CLI principal, which has no entry,
+/// writes any.
+pub(crate) async fn caller_could_write(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    entry: &AclEntry,
+) -> Result<bool, AppError> {
+    if auth.is_local_cli_principal() {
+        return Ok(true);
+    }
+    let now = now_epoch();
+    let (me, _) = match caller_entry_with_bytes(acl_ks, auth).await {
+        Ok(me) => me,
+        // No entry, or one that confers nothing now.
+        Err(AppError::Forbidden(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(could_write(&me, entry, now)
+        && (entry.attestation_grants.is_empty()
+            || super::attestation_grants::holds_sign_attestation(&me, true, None, now))
+        && adopter_stands(acl_ks, &me, now).await?)
+}
+
 /// Whether a named adopter stands at `now` beyond its own row: its writer has
 /// not departed, and, where it is a sub-service, its service owner stands
 /// (VTI-ACL-075, VTI-CTX-042). Fails closed.
@@ -2649,9 +2710,11 @@ pub async fn revoke_entry(
     let _lock = vti_common::acl::lock_acl_entry(did).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
     let (removed_entry_id, removed_service, outcomes) = loop {
-        let (entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
+        let Some((entry, expected)) =
+            vti_common::acl::get_acl_entry_with_bytes(acl_ks, did).await?
+        else {
+            return Err(super::acl_move::not_found(acl_ks, auth, did).await.into());
+        };
         if !is_acl_entry_visible(auth, &entry) {
             return Err(not_manageable(auth, &entry, did, "delete").into());
         }
@@ -2885,6 +2948,10 @@ pub async fn swap_acl_to(
     vta_did: &str,
     channel: &str,
 ) -> Result<CreateAclResultBody, AppError> {
+    // How often the entry has moved comes first, before anything is resolved
+    // or recorded; the move below asks again.
+    super::acl_move::require_may_move(acl_ks, &auth.did, now_epoch()).await?;
+
     // Resolve the *claimed* new DID so we can verify the proof was made by a
     // key in its document. The claim is untrusted until `verify` succeeds.
     let pres = AclSwapPresentation::new(presentation);
@@ -2920,6 +2987,8 @@ pub async fn swap_acl_to(
     // key the VTA holds (VTI-KEY-021), even though the caller proved it holds
     // it — an exported verification method proves just as well.
     super::acl_subject::refuse_a_did_documents_key(keys_ks, audit, &auth.did, &new_did, channel)
+        .await?;
+    super::acl_subject::refuse_a_key_of_another_context(keys_ks, audit, auth, &new_did, channel)
         .await?;
 
     // The caller's own entry is what gets moved — and only while it is live.
@@ -2969,13 +3038,15 @@ pub async fn swap_acl_to(
     // the new DID still has none. Two writes let a concurrent rotation, revoke
     // or update land between the read and the move — a revoked entry was
     // re-created under the new DID, or two rotations both moved it.
+    #[cfg(test)]
+    write_hook::run().await;
     match audit_revoked_refusal(
         audit,
         "acl.swap",
         &auth.did,
         &new_did,
         channel,
-        vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, old_bytes, &entry).await,
+        super::acl_move::move_entry(acl_ks, &auth.did, old_bytes, &entry, now).await,
     )
     .await?
     {

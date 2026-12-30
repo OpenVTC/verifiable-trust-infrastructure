@@ -402,12 +402,26 @@ async fn sealed_room_with_owner_in(host: Host, context: Option<&str>) -> Sealed 
         vti_rooms::Visibility::Attributed,
     )
     .await;
-    let room_signing =
-        crate::test_support::seed_holder_key(&owner.state, ROOM_KEY_PATH, None).await;
-    let room_key = format!(
-        "{room_signing}#{}",
-        room_signing.strip_prefix("did:key:").unwrap()
-    );
+    // The record of the room's own key. Founding signs nothing, so the record is enough; what
+    // the room signs here, `room` signs.
+    let seeded = crate::test_support::seed_holder_key(&owner.state, ROOM_KEY_PATH, None).await;
+    let key_id = |did: &str| format!("{did}#{}", did.strip_prefix("did:key:").unwrap());
+    let mut record: crate::keys::KeyRecord = owner
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&key_id(&seeded)))
+        .await
+        .unwrap()
+        .expect("the seeded key");
+    let room_key = key_id(&room.did);
+    record.key_id = room_key.clone();
+    record.public_key = room.did.strip_prefix("did:key:").unwrap().to_string();
+    owner
+        .state
+        .keys_ks
+        .insert(crate::keys::store_key(&room_key), &record)
+        .await
+        .unwrap();
     let created = body(
         super::super::room_owner_group::handle_create(
             &owner.state,

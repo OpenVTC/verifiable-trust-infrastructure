@@ -639,13 +639,13 @@ mod tests {
     /// Swift/Kotlin/`Utc::now().to_rfc3339()` give fractional seconds and
     /// `+00:00`, JavaScript gives three-digit milliseconds. Whatever it sends,
     /// the signed document must verify **as received**, with the verifier
-    /// every VTA ingress uses (`verify_trust_task_proof_value`), and its
+    /// every VTA ingress uses (`verify_trust_task_issuer`), and its
     /// `issuedAt` and proof `created` must name the same instant in the same
     /// spelling.
     #[tokio::test]
     async fn authenticate_verifies_as_received_for_every_issued_at_shape() {
         use ed25519_dalek::{Signer as _, SigningKey};
-        use vta_sdk::trust_task_proof::{TrustTaskVmResolver, verify_trust_task_proof_value};
+        use vta_sdk::trust_task_proof::{TrustTaskVmResolver, verify_trust_task_issuer};
 
         struct EnclaveStub {
             sk: SigningKey,
@@ -695,10 +695,9 @@ mod tests {
                 received["issuedAt"], received["proof"]["created"],
                 "{issued_at}: issuedAt and created must agree"
             );
-            let proven =
-                verify_trust_task_proof_value(&received, &TrustTaskVmResolver::did_key_only())
-                    .await
-                    .unwrap_or_else(|e| panic!("{issued_at}: proof refused as received: {e}"));
+            let proven = verify_trust_task_issuer(&received, &TrustTaskVmResolver::did_key_only())
+                .await
+                .unwrap_or_else(|e| panic!("{issued_at}: proof refused as received: {e}"));
             assert_eq!(proven, did, "{issued_at}");
         }
     }

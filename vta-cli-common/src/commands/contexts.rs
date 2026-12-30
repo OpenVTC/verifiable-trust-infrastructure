@@ -651,6 +651,9 @@ pub async fn cmd_context_delete(
             client.delete_context_settling_hosts(id, true, true).await?
         }
     };
+    let left = vta_sdk::protocols::key_management::revoke::secrets_left(&serde_json::to_value(
+        &result.ext,
+    )?);
     let orphans = deletion_outcome(id, result)?;
     println!("Context deleted: {id}");
     // The deletion succeeded and is still not finished. Said plainly, and
@@ -665,6 +668,7 @@ pub async fn cmd_context_delete(
             eprintln!("  - {line}");
         }
     }
+    super::keys::warn_secrets_left(&left);
     Ok(())
 }
 

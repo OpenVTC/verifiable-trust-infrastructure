@@ -135,6 +135,7 @@ async fn signed_response_typed(type_uri: &str, payload: Value) -> Value {
     let (vta_did, vta_priv) = test_vta_key();
     let mut doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": "urn:uuid:00000000-0000-4000-8000-000000000000",
+        "issuer": vta_did,
         "type": type_uri,
         "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,

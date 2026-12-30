@@ -33,6 +33,7 @@ use super::{
 };
 use crate::auth::AuthClaims;
 use crate::error::AppError;
+use crate::keys::record_write::{Expected, amend_key_record, insert_new_key_record};
 use crate::keys::{self, KeyType, store_key};
 use crate::operations::protocol::document::{TSP_SERVICE_FRAGMENT, TSP_SERVICE_TYPE};
 use crate::store::KeyspaceHandle;
@@ -248,6 +249,87 @@ async fn publish<H: WebsHost>(
     Ok(())
 }
 
+/// Whether `key` is recorded for `record`'s context and is the key the method
+/// `key_id` names: a did:webs method is named by its key.
+fn is_key_of(key: &KeyRecord, record: &WebsDidRecord, key_id: &str) -> bool {
+    key.context_id.as_deref() == Some(record.context_id.as_str())
+        && ed25519_qb64(&key.public_key)
+            .is_ok_and(|qb64| key_id == format!("{}#{qb64}", record.did))
+}
+
+/// Revoke the record of the signing or role key `key_id` of `record`'s DID,
+/// which an event replaced. One that is recorded for another key or context is
+/// not this DID's to change: it is reported and left, and the event stands.
+async fn revoke_replaced(
+    keys_ks: &KeyspaceHandle,
+    record: &WebsDidRecord,
+    key_id: &str,
+    now: std::time::SystemTime,
+) -> Result<(), AppError> {
+    let Some(stored) = keys_ks.get::<KeyRecord>(store_key(key_id)).await? else {
+        return Ok(());
+    };
+    if !is_key_of(&stored, record, key_id) {
+        tracing::error!(
+            security_alert = true,
+            did = %record.did, key_id,
+            "the record of a replaced key is for another key or context; leaving it for an \
+             operator"
+        );
+        return Ok(());
+    }
+    if stored.status == KeyStatus::Revoked {
+        return Ok(());
+    }
+    amend_key_record(keys_ks, key_id, Expected::of(&stored), |r| {
+        r.status = KeyStatus::Revoked;
+        r.updated_at = now;
+    })
+    .await?;
+    Ok(())
+}
+
+/// Record the next key a rotation of `record`'s DID commits to, as `next`.
+///
+/// Its id carries the number of the event that commits to it, and that event is
+/// staged after the record: a run cut short between the two leaves a record of
+/// a key no event names. Only such a one is replaced — in the DID's context,
+/// and not the id of a key the DID has.
+async fn save_next_key(
+    keys_ks: &KeyspaceHandle,
+    record: &WebsDidRecord,
+    next: &KeyRecord,
+) -> Result<(), AppError> {
+    let row = store_key(&next.key_id);
+    let Some(raw) = keys_ks.get_raw(row.clone()).await? else {
+        return insert_new_key_record(keys_ks, next).await;
+    };
+    let left: KeyRecord = serde_json::from_slice(&raw)?;
+    let named = [&record.next_key_id, &record.signing_key_id];
+    if record.staged.is_some()
+        || named.contains(&&next.key_id)
+        || left.key_id != next.key_id
+        || left.context_id != next.context_id
+        || left.key_type != next.key_type
+    {
+        return Err(AppError::Conflict(format!(
+            "a key is already recorded as `{}`; it is left as it is",
+            next.key_id
+        )));
+    }
+    let mut batch = vti_common::store::Batch::new();
+    batch.require_unchanged(row.clone(), raw.to_vec());
+    batch.insert(row, next)?;
+    if keys_ks.apply_batch(batch).await?.is_applied() {
+        Ok(())
+    } else {
+        Err(AppError::Conflict(format!(
+            "the record stored as `{}` changed while it was being written; try again",
+            next.key_id
+        )))
+    }
+}
+
 /// Commit a staged rotation the host has accepted.
 ///
 /// Each step is idempotent, so a commit cut short is finished by running it
@@ -267,6 +349,14 @@ async fn commit_staged(
         && let Some(raw) = keys_ks.get_raw(store_key(&record.next_key_id)).await?
     {
         let mut successor: KeyRecord = serde_json::from_slice(&raw).map_err(AppError::from)?;
+        if !is_key_of(&successor, &record, &staged.signing_key_id) {
+            return Err(AppError::Conflict(format!(
+                "{} is recorded for another key or context than the committed next key of {}; \
+                 its rotation is not committed over it",
+                record.next_key_id, record.did
+            ))
+            .into());
+        }
         successor.key_id = staged.signing_key_id.clone();
         // The committed next key is now the identity's signing method, no
         // longer its update authority (VTI-KEY-021). Its status is carried as
@@ -293,8 +383,9 @@ async fn commit_staged(
             // Either way only the next-key record goes, and the material is
             // still held by a record, so no tombstone is owed.
             Some(sitting)
-                if serde_json::from_slice::<KeyRecord>(&sitting)
-                    .is_ok_and(|r| r.public_key == successor.public_key) =>
+                if serde_json::from_slice::<KeyRecord>(&sitting).is_ok_and(|r| {
+                    r.public_key == successor.public_key && r.context_id == successor.context_id
+                }) =>
             {
                 let sitting_active = serde_json::from_slice::<KeyRecord>(&sitting)
                     .is_ok_and(|r| r.status == KeyStatus::Active);
@@ -322,16 +413,7 @@ async fn commit_staged(
             .into());
         }
     }
-    if let Some(mut retired) = keys_ks
-        .get::<KeyRecord>(store_key(&staged.retired_key_id))
-        .await?
-    {
-        retired.status = KeyStatus::Revoked;
-        retired.updated_at = now;
-        keys_ks
-            .insert(store_key(&staged.retired_key_id), &retired)
-            .await?;
-    }
+    revoke_replaced(keys_ks, &record, &staged.retired_key_id, now).await?;
     record.keri_cesr = staged.keri_cesr;
     record.state = staged.state;
     record.signing_key_id = staged.signing_key_id;
@@ -443,19 +525,29 @@ async fn rotate_to<H: WebsHost>(
     let next_key_id = match next {
         Some((key, seed_id)) => {
             let id = format!("{}#pre-rotation-{}", record.did, state.sn);
-            keys::save_key_record(
+            let now = crate::clock::now();
+            save_next_key(
                 deps.keys_ks,
-                &id,
-                &key.path,
-                KeyType::Ed25519,
-                &key.public_key,
-                &key.label,
-                Some(&record.context_id),
-                Some(seed_id),
-                vta_sdk::keys::KeyPurpose::DidUpdate,
+                &record,
+                &KeyRecord {
+                    owner: None,
+                    owner_handle: None,
+                    purpose: Some(vta_sdk::keys::KeyPurpose::DidUpdate),
+                    key_id: id.clone(),
+                    derivation_path: key.path.clone(),
+                    key_type: KeyType::Ed25519,
+                    status: KeyStatus::Active,
+                    public_key: key.public_key.clone(),
+                    label: Some(key.label.clone()),
+                    context_id: Some(record.context_id.clone()),
+                    seed_id: Some(seed_id),
+                    exportable: None,
+                    origin: vta_sdk::keys::KeyOrigin::Derived,
+                    created_at: now,
+                    updated_at: now,
+                },
             )
-            .await
-            .map_err(|e| AppError::Internal(format!("{e}")))?;
+            .await?;
             Some(id)
         }
         None => None,
@@ -1379,13 +1471,7 @@ async fn commit_staged_roles(
         }
         // The mark is gone (an operator lifted it) or another claim changed
         // it: the event replaced the key all the same, so it is revoked.
-        if let Some(mut old_record) = keys_ks.get::<KeyRecord>(store_key(old)).await?
-            && old_record.status == KeyStatus::Active
-        {
-            old_record.status = KeyStatus::Revoked;
-            old_record.updated_at = crate::clock::now();
-            keys_ks.insert(store_key(old), &old_record).await?;
-        }
+        revoke_replaced(keys_ks, &next, old, crate::clock::now()).await?;
     }
     next.staged_roles = None;
     next.updated_at = vta_sdk::tt_time::now_rfc3339_offset();
@@ -1470,6 +1556,18 @@ pub async fn delete_did_webs<H: WebsHost>(
         ))));
     }
     let record = held(deps, auth, did).await?;
+    // As `webvh/dids/delete`: a DID that is an access-control subject is ended
+    // only by one who could write its entry. After the scope check above, so a
+    // refusal says nothing of a DID the caller cannot reach.
+    crate::operations::subject_authority::require_authority_over_did(
+        deps.subjects(),
+        deps.audit,
+        auth,
+        did,
+        "a DID deletion",
+        channel,
+    )
+    .await?;
     let newly_deactivated = !record.deactivated;
     let mut record = if record.deactivated {
         record

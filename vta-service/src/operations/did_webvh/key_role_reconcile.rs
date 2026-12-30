@@ -385,6 +385,25 @@ pub fn spawn(
                     warn!(error = %e, "the key-role change reconciler could not read the plans")
                 }
             }
+            // Then the rotations delivered to the services that hold the keys
+            // (CONVENTIONS §22.3): what their answers and the clock allow.
+            match super::key_roles_held::run(&deps).await {
+                Ok(done) => {
+                    use super::key_roles_held::Step;
+                    if done
+                        .iter()
+                        .any(|(_, s)| matches!(s, Step::Published { .. }))
+                    {
+                        state.collection.kick();
+                    }
+                    if done.iter().any(|(_, s)| matches!(s, Step::Asked(_))) {
+                        crate::trust_tasks::held_changes::send_due(&state).await;
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "the key changes services were told of could not be read")
+                }
+            }
             // Then the predecessors whose overlap has ended (CONVENTIONS
             // §10.2 phase 4): after the stalled plans are settled, so one an
             // earlier pass left half-applied is finished before another is

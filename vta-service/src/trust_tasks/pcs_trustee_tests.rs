@@ -123,7 +123,7 @@ fn manifest(trustees: &[String], ballot_box: &str) -> Value {
 /// The signer a trustee document proves, required to be its issuer — what the voting service
 /// checks before the box sees the payload.
 async fn proven(document: &Value) -> String {
-    let signer = vti_common::auth::verify_trust_task_proof_value(
+    let signer = vti_common::auth::verify_trust_task_issuer(
         document,
         &vti_common::auth::TrustTaskVmResolver::did_key_only(),
     )
@@ -177,7 +177,7 @@ async fn authorize(
     let resolver = vti_common::auth::TrustTaskVmResolver::did_key_only();
     let resolver = &resolver;
     let proven = vti_voting::steps::ProvenRequests::prove(&entries, |r| async move {
-        vti_common::auth::verify_trust_task_proof_value(&r, resolver)
+        vti_common::auth::verify_trust_task_issuer(&r, resolver)
             .await
             .ok()
     })

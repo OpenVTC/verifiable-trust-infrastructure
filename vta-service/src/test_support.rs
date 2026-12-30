@@ -60,6 +60,8 @@ pub struct TestStore {
     pub did_templates_ks: KeyspaceHandle,
     pub keys_ks: KeyspaceHandle,
     pub acl_ks: KeyspaceHandle,
+    /// No configured set; the store's own row.
+    pub approvers: crate::operations::approvers::Approvers,
     pub audit_ks: KeyspaceHandle,
     /// The sink over [`Self::audit_ks`] — tests that *write* audit rows take
     /// this, tests that read them back take the keyspace.
@@ -112,6 +114,7 @@ pub async fn open_test_store() -> TestStore {
             .expect("did_templates ks"),
         keys_ks: store.keyspace(crate::keyspaces::KEYS).expect("keys ks"),
         acl_ks: store.keyspace(crate::keyspaces::ACL).expect("acl ks"),
+        approvers: stored_approvers(&store),
         audit_ks: store.keyspace(crate::keyspaces::AUDIT).expect("audit ks"),
         audit: vta_audit::shared_keyspace_sink(
             store.keyspace(crate::keyspaces::AUDIT).expect("audit ks"),
@@ -144,6 +147,14 @@ pub async fn open_test_store() -> TestStore {
         _store: store,
         data_dir,
     }
+}
+
+/// The approver sets of `store`'s own row, none configured.
+pub fn stored_approvers(store: &Store) -> crate::operations::approvers::Approvers {
+    crate::operations::approvers::Approvers::new(
+        Default::default(),
+        store.keyspace(crate::keyspaces::POLICY).expect("policy ks"),
+    )
 }
 
 /// A minimal `AppConfig` suitable for in-memory tests. All external
@@ -194,6 +205,7 @@ pub fn test_app_config(data_dir: PathBuf) -> AppConfig {
 /// full happy path is needed.
 pub fn test_deps(ts: &TestStore) -> ProvisionIntegrationDeps {
     ProvisionIntegrationDeps {
+        approvers: ts.approvers.clone(),
         keys_ks: ts.keys_ks.clone(),
         acl_ks: ts.acl_ks.clone(),
         audit: vta_audit::shared_keyspace_sink(ts.audit_ks.clone()),
@@ -646,6 +658,7 @@ pub async fn bootstrap_test_vta(ts: &TestStore) -> (String, ProvisionIntegration
     .expect("DID resolver");
 
     let deps = ProvisionIntegrationDeps {
+        approvers: ts.approvers.clone(),
         keys_ks: ts.keys_ks.clone(),
         acl_ks: ts.acl_ks.clone(),
         audit: vta_audit::shared_keyspace_sink(ts.audit_ks.clone()),
@@ -1083,21 +1096,24 @@ impl TestAppContext {
             amr: Vec::new(),
             acr: String::new(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         };
         store_session(&self.sessions_ks, &session)
             .await
             .expect("store session");
-        let claims = self.jwt_keys.new_claims(
-            did.to_string(),
-            session_id,
-            role.to_string(),
-            contexts,
-            900,
-            false,
-        );
+        let claims = self
+            .jwt_keys
+            .new_claims(
+                did.to_string(),
+                session_id,
+                role.to_string(),
+                contexts,
+                900,
+                false,
+            )
+            .with_jti("test-jti");
         self.jwt_keys.encode(&claims).expect("encode jwt")
     }
 }
@@ -1333,6 +1349,76 @@ pub async fn build_provisionable_test_app() -> (axum::Router, TestAppContext) {
 #[derive(Clone)]
 struct PreseededDidResolver {
     docs: Arc<std::collections::HashMap<String, affinidi_tdk::did_common::Document>>,
+    hold: Option<Arc<ResolutionHold>>,
+}
+
+/// Holds the first resolution of one pre-seeded DID that misses the cache
+/// ([`build_test_app_holding`]). It blocks the resolving
+/// thread, so a test that uses it needs a multi-thread runtime.
+#[derive(Debug)]
+pub struct ResolutionHold {
+    did: String,
+    stage: std::sync::Mutex<HoldStage>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HoldStage {
+    Waiting,
+    Reached,
+    Released,
+}
+
+impl ResolutionHold {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    pub fn new(did: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            did: did.into(),
+            stage: std::sync::Mutex::new(HoldStage::Waiting),
+            changed: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Returns once the DID is being resolved.
+    pub async fn reached(self: &Arc<Self>) {
+        let hold = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let stage = hold.stage.lock().expect("hold lock");
+            let (stage, _) = hold
+                .changed
+                .wait_timeout_while(stage, Self::LIMIT, |s| *s == HoldStage::Waiting)
+                .expect("hold lock");
+            assert_ne!(*stage, HoldStage::Waiting, "{} was not resolved", hold.did);
+        })
+        .await
+        .expect("the resolution is reached");
+    }
+
+    /// Let the resolution go on, and every later one pass.
+    pub fn release(&self) {
+        *self.stage.lock().expect("hold lock") = HoldStage::Released;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self, did: &str) {
+        if did != self.did {
+            return;
+        }
+        let mut stage = self.stage.lock().expect("hold lock");
+        if *stage != HoldStage::Waiting {
+            return;
+        }
+        *stage = HoldStage::Reached;
+        self.changed.notify_all();
+        tokio::task::block_in_place(|| {
+            drop(
+                self.changed
+                    .wait_timeout_while(stage, Self::LIMIT, |s| *s != HoldStage::Released)
+                    .expect("hold lock"),
+            );
+        });
+    }
 }
 
 impl affinidi_did_resolver_cache_sdk::Resolver for PreseededDidResolver {
@@ -1344,6 +1430,9 @@ impl affinidi_did_resolver_cache_sdk::Resolver for PreseededDidResolver {
         &self,
         did: &affinidi_tdk::did_common::DID,
     ) -> affinidi_did_resolver_cache_sdk::Resolution {
+        if let Some(hold) = &self.hold {
+            hold.pass(&did.to_string());
+        }
         self.docs.get(&did.to_string()).cloned().map(Ok)
     }
 }
@@ -1363,7 +1452,16 @@ impl Drop for RemoveDirOnDrop {
 pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestAppContext) {
     // Boxed: the builder's future is large, and a wrapper awaiting it inline
     // would carry it on the caller's stack a second time.
-    Box::pin(build_test_app_sealed_with(opts, None)).await
+    Box::pin(build_test_app_sealed_with(opts, None, None)).await
+}
+
+/// [`build_test_app_with`], where the resolution of one pre-seeded DID waits for
+/// the test.
+pub async fn build_test_app_holding(
+    opts: TestAppOptions,
+    hold: Arc<ResolutionHold>,
+) -> (axum::Router, TestAppContext) {
+    Box::pin(build_test_app_sealed_with(opts, None, Some(hold))).await
 }
 
 /// [`build_test_app`] over a store sealed under `storage_key` before any
@@ -1373,6 +1471,7 @@ pub async fn build_sealed_test_app(storage_key: [u8; 32]) -> (axum::Router, Test
     Box::pin(build_test_app_sealed_with(
         TestAppOptions::default(),
         Some(storage_key),
+        None,
     ))
     .await
 }
@@ -1380,6 +1479,7 @@ pub async fn build_sealed_test_app(storage_key: [u8; 32]) -> (axum::Router, Test
 async fn build_test_app_sealed_with(
     opts: TestAppOptions,
     storage_key: Option<[u8; 32]>,
+    hold: Option<Arc<ResolutionHold>>,
 ) -> (axum::Router, TestAppContext) {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
@@ -1586,6 +1686,7 @@ async fn build_test_app_sealed_with(
                             method,
                             Box::new(PreseededDidResolver {
                                 docs: preseeded_docs.clone(),
+                                hold: hold.clone(),
                             }),
                         )
                         .expect("prepend the preseeded-doc resolver for a fresh test method");
@@ -1625,7 +1726,12 @@ async fn build_test_app_sealed_with(
 
     let policy_ks = store.keyspace(crate::keyspaces::POLICY).unwrap();
     let memory_locks = crate::operations::app_state::NamespaceLocks::default();
+    let approvers = crate::operations::approvers::Approvers::new(
+        config.read().await.policy.approver_sets.clone(),
+        policy_ks.clone(),
+    );
     let state = crate::server::AppState {
+        approvers,
         // The chained sink, as `build_app_state` installs in production: a test
         // VTA that writes a flat, keyless trail cannot show what a real one
         // records — the chain, or the commitments that stand in for personal
@@ -2489,4 +2595,26 @@ pub fn did_over_4096() -> String {
             did
         })
         .clone()
+}
+
+/// Give the running service's resolver the documents a start gives it
+/// ([`crate::server::preload_self_did_document`]).
+#[cfg(feature = "webvh")]
+pub async fn preload_as_at_start(state: &crate::server::AppState) {
+    let vta_did = state
+        .config
+        .read()
+        .await
+        .vta_did
+        .clone()
+        .expect("a VTA DID");
+    let mut resolver = state.did_resolver.clone().expect("a resolver");
+    crate::server::preload_self_did_document(
+        &mut resolver,
+        &vta_did,
+        Some(&state.webvh_ks),
+        Some(&state.webs_ks),
+        Some((&state.keys_ks, &state.contexts_ks)),
+    )
+    .await;
 }

@@ -146,6 +146,7 @@ fn seed_record_backup_debug_redacts_seed_hex() {
 #[test]
 fn backup_payload_debug_redacts_active_seed_and_jwt_signing_key() {
     let payload = BackupPayload {
+        created_at: None,
         active_seed_hex: MARKER.into(),
         active_seed_id: 1,
         seed_records: Vec::new(),

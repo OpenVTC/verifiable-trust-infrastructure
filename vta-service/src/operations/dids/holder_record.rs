@@ -42,7 +42,11 @@ pub const CLEARED_ACTION: &str = "did.holder.cleared";
 pub const OWNER_ACTION: &str = "did.holder.owner_set";
 
 /// How often the row is read again when another writer changed it.
-const WRITE_ATTEMPTS: u32 = 12;
+///
+/// An attempt fails only where another write landed, so this many writers at
+/// once are never refused. Instances of a service that share a credential
+/// hardly count: they write the same row, which is no change.
+pub(crate) const WRITE_ATTEMPTS: u32 = 12;
 /// The longest wait before the first of those attempts to be repeated; it
 /// doubles with each, up to [`MAX_RETRY_WAIT_MS`].
 const RETRY_WAIT_MS: u64 = 2;
@@ -693,7 +697,10 @@ pub async fn set_owner(
             .find(|c| c.state.is_open() && !c.is_revocation())
     {
         return Err(AppError::Conflict(format!(
-            "the key change {} of {did} is still open: hand the DID over once that has ended",
+            "the key change {0} of {did} is still open: let it finish, or end it before it is \
+             published (`pnm did-mgmt key-changes abort`), then hand the DID over. A holder that \
+             cannot answer is confirmed with `pnm did-mgmt key-changes advance`, or offline with \
+             `vta holders confirm`",
             open.change_id
         )));
     }

@@ -682,7 +682,7 @@ async fn check_pair(
         return Err("the response delivered a different VWC from the one presented".into());
     }
     // Check 4, last: the only one that resolves a DID.
-    let signer = vti_common::auth::verify_trust_task_proof_value(outcome, resolver)
+    let signer = vti_common::auth::verify_trust_task_issuer(outcome, resolver)
         .await
         .map_err(|e| format!("the response's proof does not verify ({e})"))?;
     if signer != recipient {

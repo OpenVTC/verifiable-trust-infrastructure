@@ -333,6 +333,7 @@ async fn a_document_proof_is_the_eddsa_jcs_2022_signature_over_its_hash_data() {
         crate::operations::keys::KeysVocabulary::Shared0_3,
         vta_signing::di::DocumentSuites::Through0_3,
         crate::operations::keys::SIGNER_DID_MAX_CHARS_THROUGH_0_4,
+        &crate::operations::standing_documents::StandingGate::from_state(s).await,
         CHANNEL,
     )
     .await

@@ -36,8 +36,9 @@ import {
   type QuestionResult,
 } from "@/lib/elections-api";
 import { listBoards } from "@/lib/boards";
-import { MEMBER_OF_KIND_TEXT, textReleaseWarning } from "@/lib/election-manifest";
+import { textReleaseWarning } from "@/lib/election-manifest";
 import { groupByBoard, stageSummary } from "@/lib/election-origin";
+import { partySaid, rollParty, wording } from "@/lib/election-shown";
 import { formatIso, shorten } from "@/lib/format";
 import { gestureFromConfirm } from "@/lib/signed-act";
 import { useToast } from "@/lib/toast";
@@ -233,7 +234,8 @@ function ElectionDetail({ electionId, e }: { electionId: string; e: Election }) 
   const release = e.manifest.textReleaseThreshold;
   const releaseWarning = textReleaseWarning(release);
   // VTI-VOT-090: under a credential roll, whose membership credential counts.
-  const roll = d.rollCredential;
+  const party = rollParty(e.manifest);
+  const ownRoll = party === e.manifest.community;
   return (
     <>
       <section className="card">
@@ -255,7 +257,7 @@ function ElectionDetail({ electionId, e }: { electionId: string; e: Election }) 
           <dt>Tickets issued</dt>
           <dd>
             {e.ticketsIssued ?? "—"}
-            {roll && (
+            {party && (
               // VTI-VOT-028: the community cannot know how many the roll admits.
               <div className="muted">
                 Who may vote is proven when each ticket is claimed, so there is no roll size:
@@ -279,11 +281,12 @@ function ElectionDetail({ electionId, e }: { electionId: string; e: Election }) 
         <dl className="kv">
           <dt>Ballot box</dt>
           <dd>
-            Run by {d.ballotBoxOperator} (<code title={d.ballotBox}>{shorten(d.ballotBox, 16, 6)}</code>).
-            Members send their votes there directly, never through this community.
-            {d.sameOperator && (
+            <code title={e.manifest.ballotBox}>{shorten(e.manifest.ballotBox, 16, 6)}</code>, run by{" "}
+            {d.ballotBoxOperator} as this community&rsquo;s settings state it. Members send their
+            votes there directly, never through this community.
+            {d.sameOperator !== false && (
               <div className="warning-text">
-                {d.ballotBoxOperator} also runs this community. Tickets are signed blind, so a
+                {d.ballotBoxOperator} also runs this community, or may. Tickets are signed blind, so a
                 ballot cannot be matched to a member from the data alone, but an operator that runs
                 both could match them by when a ticket was taken and when a vote arrived. Fine for
                 informal polls; use an independent ballot box for anything sensitive.
@@ -292,14 +295,14 @@ function ElectionDetail({ electionId, e }: { electionId: string; e: Election }) 
           </dd>
           <dt>Who can see the ballots</dt>
           <dd>
-            {d.boardVisibility === "public"
+            {e.manifest.board.visibility === "public"
               ? "Anyone. The ballot box publishes every ballot on its board, under one-time keys that never name the member."
               : "Only this community and its auditors can read the ballot box's board."}
-            {d.auditors.length > 0 && ` Auditors: ${d.auditors.join(", ")}.`}
+            {e.manifest.board.auditors.length > 0 && ` Auditors: ${e.manifest.board.auditors.join(", ")}.`}
           </dd>
           <dt>Changing a vote</dt>
           <dd>
-            {d.revote === "replace"
+            {e.manifest.revote === "replace"
               ? "Allowed: a member can vote again, and only their latest vote counts."
               : "Not allowed: a member's first vote is final."}
           </dd>
@@ -313,16 +316,16 @@ function ElectionDetail({ electionId, e }: { electionId: string; e: Election }) 
               </dd>
             </>
           )}
-          {roll && (
+          {party && (
             <>
               <dt>Whose credential counts</dt>
               <dd>
                 A membership credential issued by{" "}
-                {roll.memberOfName ? <strong>{roll.memberOfName}</strong> : "the party"} (
-                <code title={roll.memberOf}>{shorten(roll.memberOf, 16, 6)}</code>),{" "}
-                {MEMBER_OF_KIND_TEXT[roll.memberOfKind] ?? roll.memberOfKind}. Claiming a ticket shows
-                this community the member&rsquo;s membership of that party.
-                {roll.memberOfKind === "memberParty" && (
+                {ownRoll && "this community, "}
+                <code title={party}>{shorten(party, 16, 6)}</code>
+                {!ownRoll && partySaid(d.rollCredential) && `, which this community says ${partySaid(d.rollCredential)}`}.
+                Claiming a ticket shows this community the member&rsquo;s membership of that party.
+                {!ownRoll && d.rollCredential?.memberOfKind === "memberParty" && (
                   <div className="muted">
                     Shown only to this community&rsquo;s election managers, the party itself, and a
                     reader who presents that party&rsquo;s membership in reading it — so reading it
@@ -451,7 +454,7 @@ function BallotBoxCard({ box }: { box: BallotBox }) {
 type ManifestQuestion = Election["manifest"]["questions"][number];
 
 function optionLabel(q: ManifestQuestion | undefined, key: string): string {
-  return q?.options?.find((o) => o.key === key)?.label || key;
+  return wording(q?.options?.find((o) => o.key === key)?.label, key);
 }
 
 function abstainedLine(n: number) {
@@ -574,7 +577,7 @@ function ResultTable({ result, manifest }: { result: ElectionResult; manifest: E
         const q = manifest.questions.find((x) => x.key === r.question);
         return (
           <div key={r.question}>
-            <h3>{q?.text || r.question}</h3>
+            <h3>{wording(q?.text, r.question)}</h3>
             <QuestionTotals
               r={r}
               q={q}
