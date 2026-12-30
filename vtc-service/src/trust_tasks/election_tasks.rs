@@ -432,6 +432,20 @@ async fn handle_create(
                  electionId",
                 None,
             ),
+            // The earlier versions declare no code for it, and none of them can hold a vote so few
+            // people take part in.
+            CreateError::BelowCrowdFloor { floor, eligible } if under == CreateUnder::Earlier => {
+                unsupported_version(
+                    &doc,
+                    &format!(
+                        "update the tool you create elections with: it is too old for so small a \
+                         group. Only {eligible} may vote under this roll now, fewer than this \
+                         community's crowd floor of {floor}, so a ballot could be traced to \
+                         whoever cast it (VTI-VOT-066). A newer tool uses \
+                         vtc/elections/create/0.6, which can also create a small group vote"
+                    ),
+                )
+            }
             CreateError::BelowCrowdFloor { floor, eligible } => reject_with_code(
                 &doc,
                 extended_code(CREATE_ERR_BELOW_CROWD_FLOOR),

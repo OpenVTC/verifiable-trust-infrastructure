@@ -631,7 +631,16 @@ async fn member(tv: &TestVtc) -> Party {
     m
 }
 
+/// As many members as the crowd floor: no version creates an election for fewer.
+async fn enough_members(tv: &TestVtc) {
+    let floor = tv.state.config.read().await.voting.crowd_floor;
+    for _ in 0..floor {
+        member(tv).await;
+    }
+}
+
 async fn create(tv: &TestVtc, chair: &Party, m: Value) -> (StatusCode, Value) {
+    enough_members(tv).await;
     call(tv, chair, &uri("create"), json!({ "manifest": m })).await
 }
 

@@ -611,6 +611,29 @@ async fn an_election_short_of_its_floor_is_not_registered_at_the_last_minute() {
     assert!(bx.registered_at.lock().unwrap().is_empty());
 }
 
+/// VTI-VOT-066: an earlier version creates no election for fewer than the floor, and says which
+/// one to use. A roll the community cannot count, a board's idea and a motion are as before.
+#[tokio::test]
+async fn vti_vot_066_an_earlier_create_for_too_few_is_refused_naming_the_newer_one() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let chair = admin(&tv).await;
+    members(&tv, 9).await;
+    for v in ["0.3", "0.4", "0.5"] {
+        let body = json!({ "manifest": manifest("nine", false) });
+        let (_, doc) = call(&tv, &chair, &at("create", v), body).await;
+        assert_eq!(tt_error_code(&doc), "unsupportedVersion", "{v}: {doc}");
+        for said in ["update the tool", "vtc/elections/create/0.6"] {
+            assert!(doc.to_string().contains(said), "{doc}");
+        }
+    }
+    assert!(bx.registered_at.lock().unwrap().is_empty());
+    member(&tv).await;
+    let body = json!({ "manifest": manifest("ten", false) });
+    let (status, doc) = call(&tv, &chair, &at("create", "0.5"), body).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+}
+
 /// An election without a floor is never counted, watched or stopped for one.
 #[tokio::test]
 async fn an_election_created_under_an_earlier_version_keeps_its_rules() {

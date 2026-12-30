@@ -720,7 +720,7 @@ mod registrar {
         manifest: &Value,
         now: SystemTime,
     ) -> Result<CheckedManifest, Refusal> {
-        Ok(eops::check_create(state, acting, manifest, CreateUnder::Earlier, now).await?)
+        Ok(eops::check_create(state, acting, manifest, CreateUnder::BoardOrMeeting, now).await?)
     }
 
     /// Create the checked election, as `vtc/elections/create` would — never parked, since it is

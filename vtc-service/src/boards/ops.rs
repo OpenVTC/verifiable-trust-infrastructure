@@ -154,7 +154,7 @@ pub async fn check_template(
         .elections
         .acting()
         .map_err(|e| ("templateInvalid", e.to_string()))?;
-    match eops::check_create(state, &acting, &manifest, CreateUnder::Earlier, now).await {
+    match eops::check_create(state, &acting, &manifest, CreateUnder::BoardOrMeeting, now).await {
         Ok(_) | Err(CreateError::ElectionExists) => Ok(()),
         Err(CreateError::BallotBoxNotTrusted) => Err((
             "ballotBoxNotTrusted",
@@ -226,7 +226,8 @@ pub async fn open_election(
         message,
     };
     let checked =
-        match eops::check_create(state, &acting, &manifest, CreateUnder::Earlier, now).await {
+        match eops::check_create(state, &acting, &manifest, CreateUnder::BoardOrMeeting, now).await
+        {
             Ok(c) => c,
             Err(CreateError::App(e)) => return Err(OpenError::App(e)),
             Err(CreateError::InvalidManifest(why)) => return Err(refused("invalidManifest", why)),

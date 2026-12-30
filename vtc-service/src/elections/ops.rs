@@ -324,8 +324,12 @@ pub struct GroupBelowFloor {
 /// from the manifest itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateUnder {
-    /// `vtc/elections/create/0.5` and earlier, a board's idea and a meeting's motion.
+    /// `vtc/elections/create/0.5` and earlier: no crowd floor holds the election, so none is
+    /// created for fewer parties than it.
     Earlier,
+    /// A board's idea or a meeting's motion, which have no way to ask for a small group vote yet
+    /// (docs/05-design-notes/voting-divergences.md): under the earlier rules, whatever the number.
+    BoardOrMeeting,
     /// `vtc/elections/create/0.6`: the crowd floor, small group votes and the ticket count.
     CrowdFloor,
 }
@@ -354,7 +358,7 @@ pub async fn check_create(
     let deployment_floor = state.config.read().await.voting.crowd_floor;
     // What needs only the manifest and the clock; `cnm elections manifest check` runs the same.
     let (rules, m) = match under {
-        CreateUnder::Earlier => (
+        CreateUnder::Earlier | CreateUnder::BoardOrMeeting => (
             RuleSet::Earlier,
             rules::check_new_manifest(manifest, now).map_err(refused)?,
         ),
@@ -423,7 +427,20 @@ pub async fn check_create(
                 projection: manifest["board"]["visibility"] == "private",
             }
         }
-        _ => ElectionRules::Earlier,
+        _ => {
+            // The one place an election without a crowd floor is refused for too few voters. A roll
+            // the community cannot count is created as before.
+            if under == CreateUnder::Earlier
+                && let Some(eligible) = roll::eligible(state, manifest, roll_party.as_ref()).await?
+                && eligible < deployment_floor
+            {
+                return Err(CreateError::BelowCrowdFloor {
+                    floor: deployment_floor,
+                    eligible,
+                });
+            }
+            ElectionRules::Earlier
+        }
     };
     let digest = rule_set::election_digest(&rules, manifest).map_err(refused)?;
     Ok(CheckedManifest {

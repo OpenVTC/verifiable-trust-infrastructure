@@ -322,8 +322,9 @@ to the ballot box; nothing changes it afterwards.
   (`disclosure.ballotSecrecy: false`). An earlier election that names more than 10,000 listed
   parties, or more than 64 auditors, is read at `show/0.7`.
 
-Elections created under an earlier version, the ones boards and meetings open among them, have
-no crowd floor. That departs from the specification: see
+An earlier version of `create` is refused (`unsupportedVersion`) where fewer than the floor may
+vote: update the tool. The elections it does create, and the ones boards and meetings open for any number, have no
+crowd floor. That departs from the specification: see
 [where voting departs from it](../05-design-notes/voting-divergences.md).
 
 **After an upgrade**, an election an earlier build recorded and never heard registered is not
