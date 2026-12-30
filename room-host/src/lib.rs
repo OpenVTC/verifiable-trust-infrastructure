@@ -1108,7 +1108,7 @@ mod tests {
             .iter()
             .map(|r| (r.key.as_str(), r.version))
             .collect();
-        assert_eq!(listed, [("b", 1), ("a", 2)]);
+        assert_eq!(listed, [("a", 2), ("b", 3)]);
     }
 
     /// The `did:key` for a one-byte test seed, plus the private-key

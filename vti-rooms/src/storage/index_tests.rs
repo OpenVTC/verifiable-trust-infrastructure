@@ -409,61 +409,72 @@ async fn a_room_with_two_records_at_one_version_opens() {
     assert_matches_scan(&records, id).await;
 }
 
-/// The record its version's row does not name gets a version of its own, whether or not the
-/// index is there and also after the other one moved on. A second run finds nothing.
+/// Records that share a version each get one of their own, whether or not the index is
+/// there; so does one left without its row after the other moved on. A second run finds
+/// nothing.
 #[tokio::test]
-async fn a_record_that_shares_its_version_is_given_its_own() {
+async fn records_that_share_a_version_are_given_their_own() {
     for (reindex, move_on) in [(true, false), (false, false), (false, true)] {
         let (d, rooms, records) = open().await;
         let files = files(&d, rooms.clone());
         let id = "did:web:example.com:shared";
         sharing_a_version(&rooms, &records, id).await;
-        let mut watermark = 2;
+        let (mut watermark, mut keys) = (2, vec!["a", "b"]);
         if move_on {
             put_record(&rooms, &records, id, record("b", "y"), None, 3)
                 .await
                 .unwrap();
-            watermark = 3;
+            (watermark, keys) = (3, vec!["a"]);
         }
         if reindex {
             reindex_room(&records, id).await.unwrap();
         }
-        let before = get_record(&records, id, "a").await.unwrap();
+        let mut expected = Vec::new();
+        for (key, to) in keys.iter().zip(watermark + 1..) {
+            let before = get_record(&records, id, key).await.unwrap();
+            expected.push(Record {
+                version: to,
+                ..before
+            });
+        }
 
         let out = repair_shared_versions(&rooms, &records, &files)
             .await
             .unwrap();
         assert!(out.failed.is_empty(), "{:?}", out.failed);
-        assert_eq!(
-            out.moved,
-            [Reversioned {
+        let moved: Vec<_> = expected
+            .iter()
+            .map(|r| Reversioned {
                 room_id: id.into(),
-                key: "a".into(),
+                key: r.key.clone(),
                 from: 2,
-                to: watermark + 1,
-            }]
-        );
-        let after = get_record(&records, id, "a").await.unwrap();
-        let expected = Record {
-            version: watermark + 1,
-            ..before
-        };
-        assert_eq!(
-            serde_json::to_value(&after).unwrap(),
-            serde_json::to_value(&expected).unwrap(),
-            "only its version changed"
-        );
+                to: r.version,
+            })
+            .collect();
+        assert_eq!(out.moved, moved);
+        for expected in &expected {
+            let after = get_record(&records, id, &expected.key).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(&after).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "only its version changed"
+            );
+        }
+        let news: Vec<_> = expected
+            .iter()
+            .map(|r| (r.key.clone(), r.version))
+            .collect();
         assert_eq!(
             listed(&records, id, Some(watermark)).await,
-            at(&[("a", watermark + 1)]),
-            "a member who had listed everything learns of it"
+            news,
+            "a member who had listed everything learns of them"
         );
         assert_eq!(listed(&records, id, None).await.len(), 3);
         assert_matches_scan(&records, id).await;
         assert_pages_match_scan(&records, id).await;
         assert_eq!(
             get_room(&rooms, id).await.unwrap().next_version,
-            watermark + 2
+            watermark + 1 + keys.len() as u64
         );
         assert_eq!(
             repair_shared_versions(&rooms, &records, &files)
@@ -471,6 +482,92 @@ async fn a_record_that_shares_its_version_is_given_its_own() {
                 .unwrap(),
             SharedVersionRepair::default()
         );
+    }
+}
+
+/// A member who listed the room between the two writes and since asks only for what is new
+/// learns of the record written second, whichever of the two the index names.
+#[tokio::test]
+async fn a_member_who_asks_only_for_news_learns_of_both_records() {
+    for reindex in [false, true] {
+        for (first, second) in [("a", "b"), ("b", "a")] {
+            let (d, rooms, records) = open().await;
+            let files = files(&d, rooms.clone());
+            let id = "did:web:example.com:shared";
+            create_room(&rooms, &room(id)).await.unwrap();
+            let one = put_record(&rooms, &records, id, record(first, "x"), None, 1)
+                .await
+                .unwrap();
+            let mut two = record(second, "x");
+            two.version = one.version;
+            write_record(&records, id, None, &two).await.unwrap();
+            if reindex {
+                reindex_room(&records, id).await.unwrap();
+            }
+            repair_shared_versions(&rooms, &records, &files)
+                .await
+                .unwrap();
+            let news = listed(&records, id, Some(one.version)).await;
+            assert!(
+                news.iter().any(|(k, _)| k == second),
+                "{reindex} {first}: {news:?}"
+            );
+        }
+    }
+}
+
+/// A write to one of two records at one version leaves the other in the listings.
+#[tokio::test]
+async fn a_write_leaves_the_other_record_at_its_version_listed() {
+    for key in ["a", "b"] {
+        let (_d, rooms, records) = open().await;
+        let id = "did:web:example.com:shared";
+        sharing_a_version(&rooms, &records, id).await;
+        reindex_room(&records, id).await.unwrap();
+        put_record(&rooms, &records, id, record(key, "new"), None, 3)
+            .await
+            .unwrap();
+        let listed = listed(&records, id, None).await;
+        // `b` holds the row. Once it has moved on, `a` waits for the next start.
+        let expected = if key == "a" {
+            at(&[("z", 1), ("b", 2), ("a", 3)])
+        } else {
+            at(&[("z", 1), ("b", 3)])
+        };
+        assert_eq!(listed, expected);
+        remove_pruned(&rooms, &records, id, &[key.into()], 4)
+            .await
+            .unwrap();
+        assert_eq!(tree_head(&records, id).await.unwrap().record_count, 2);
+    }
+}
+
+/// A counter that is not above every record, left by a host that stopped after a write, is
+/// moved there at start, also in an archived room; nothing else of the room changes.
+#[tokio::test]
+async fn a_counter_behind_the_records_is_moved_past_them() {
+    for frozen_at in [None, Some(5)] {
+        let (d, rooms, records) = open().await;
+        let files = files(&d, rooms.clone());
+        let id = "did:web:example.com:behind";
+        let mut before = room(id);
+        before.frozen_at = frozen_at;
+        create_room(&rooms, &before).await.unwrap();
+        let mut a = record("a", "x");
+        a.version = 1;
+        write_record(&records, id, None, &a).await.unwrap();
+        for _ in 0..2 {
+            let out = repair_shared_versions(&rooms, &records, &files)
+                .await
+                .unwrap();
+            assert_eq!(out, SharedVersionRepair::default());
+            before.next_version = 2;
+            assert_eq!(
+                serde_json::to_value(get_room(&rooms, id).await.unwrap()).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+        }
+        assert_eq!(listed(&records, id, None).await, at(&[("a", 1)]));
     }
 }
 
@@ -498,11 +595,12 @@ async fn a_repaired_version_is_above_the_prune_mark_and_every_record() {
     let out = repair_shared_versions(&rooms, &records, &files)
         .await
         .unwrap();
-    assert_eq!((out.moved[0].from, out.moved[0].to), (2, 3));
+    let moved: Vec<_> = out.moved.iter().map(|m| (m.from, m.to)).collect();
+    assert_eq!(moved, [(2, 3), (2, 4)]);
 }
 
-/// Stopped after the counter moved but before the record did, or between two records, the
-/// repair is finished by running it again; what it had done stays as it was.
+/// Stopped after the counter moved but before the records did, the repair is finished by
+/// running it again.
 #[tokio::test]
 async fn an_interrupted_repair_is_finished_by_the_next_run() {
     let (d, rooms, records) = open().await;
@@ -512,28 +610,37 @@ async fn an_interrupted_repair_is_finished_by_the_next_run() {
     let mut c = record("c", "x");
     c.version = 2;
     write_record(&records, id, None, &c).await.unwrap();
-
-    // `a` was moved to 3, and the counter past 4 for `b`, whose record was not written.
-    let mut a = get_record(&records, id, "a").await.unwrap();
-    a.version = 3;
-    write_record(&records, id, None, &a).await.unwrap();
     let mut r = get_room(&rooms, id).await.unwrap();
-    r.next_version = 5;
+    r.next_version = 6;
     rooms.insert(room_key(id), &r).await.unwrap();
 
     let out = repair_shared_versions(&rooms, &records, &files)
         .await
         .unwrap();
-    assert_eq!(out.moved.len(), 1);
+    assert_eq!(out.moved.len(), 3);
     assert_eq!(
         listed(&records, id, None).await,
-        at(&[("z", 1), ("c", 2), ("a", 3), ("b", 5)])
+        at(&[("z", 1), ("a", 6), ("b", 7), ("c", 8)])
     );
     assert_matches_scan(&records, id).await;
 }
 
-/// A sealed body that does not say where it was sealed stays at its version, and is
-/// reported; one that does is moved and keeps saying it.
+/// Store `key`'s body as sealed, with or without the version it was sealed at.
+async fn seal(records: &KeyspaceHandle, id: &str, key: &str, sealed_version: Option<u64>) {
+    let mut r = get_record(records, id, key).await.unwrap();
+    r.cleartext = None;
+    r.sealed = Some("c2VhbGVk".into());
+    r.nonce = Some("bm9uY2U".into());
+    r.epoch = Some(1);
+    r.sealed_version = sealed_version;
+    records
+        .insert(record_storage_key(id, key), &r)
+        .await
+        .unwrap();
+}
+
+/// A sealed body that does not say where it was sealed stays at its version and is listed
+/// there once the other has moved; one that does say it is moved and keeps saying it.
 #[tokio::test]
 async fn a_body_of_unknown_sealing_version_is_not_moved() {
     for sealed_version in [None, Some(2)] {
@@ -541,31 +648,68 @@ async fn a_body_of_unknown_sealing_version_is_not_moved() {
         let files = files(&d, rooms.clone());
         let id = "did:web:example.com:shared";
         sharing_a_version(&rooms, &records, id).await;
-        let mut a = get_record(&records, id, "a").await.unwrap();
-        a.cleartext = None;
-        a.sealed = Some("c2VhbGVk".into());
-        a.nonce = Some("bm9uY2U".into());
-        a.epoch = Some(1);
-        a.sealed_version = sealed_version;
-        records
-            .insert(record_storage_key(id, "a"), &a)
-            .await
-            .unwrap();
+        seal(&records, id, "a", sealed_version).await;
         reindex_room(&records, id).await.unwrap();
 
         let out = repair_shared_versions(&rooms, &records, &files)
             .await
             .unwrap();
+        assert_eq!(out.left, []);
         let after = get_record(&records, id, "a").await.unwrap();
         assert_eq!(after.sealed_version, sealed_version);
-        if sealed_version.is_some() {
-            assert_eq!((after.version, out.left.len()), (3, 0));
+        let expected = if sealed_version.is_some() {
+            at(&[("z", 1), ("a", 3), ("b", 4)])
         } else {
-            assert_eq!((after.version, out.moved.len()), (2, 0));
-            assert_eq!(out.left, [(id.to_string(), "a".to_string(), 2)]);
-            assert_eq!(get_room(&rooms, id).await.unwrap().next_version, 3);
-        }
+            at(&[("z", 1), ("a", 2), ("b", 3)])
+        };
+        assert_eq!(listed(&records, id, None).await, expected);
+        assert_matches_scan(&records, id).await;
+        assert_eq!(
+            repair_shared_versions(&rooms, &records, &files)
+                .await
+                .unwrap(),
+            SharedVersionRepair::default()
+        );
     }
+}
+
+/// Of two such bodies at one version one stays listed and the other is reported at every
+/// start, until it is written again. That lists both.
+#[tokio::test]
+async fn two_bodies_of_unknown_sealing_version_are_both_listed_after_a_write() {
+    let (d, rooms, records) = open().await;
+    let files = files(&d, rooms.clone());
+    let id = "did:web:example.com:shared";
+    sharing_a_version(&rooms, &records, id).await;
+    seal(&records, id, "a", None).await;
+    seal(&records, id, "b", None).await;
+    reindex_room(&records, id).await.unwrap();
+    for _ in 0..2 {
+        let out = repair_shared_versions(&rooms, &records, &files)
+            .await
+            .unwrap();
+        assert!(out.moved.is_empty());
+        assert_eq!(out.left, [(id.to_string(), "a".to_string(), 2)]);
+        assert_eq!(listed(&records, id, None).await, at(&[("z", 1), ("b", 2)]));
+    }
+    let pin = Curation {
+        status: None,
+        pinned: Some(true),
+        expected_version: None,
+    };
+    curate_record(&rooms, &records, id, "a", pin, 9)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed(&records, id, None).await,
+        at(&[("z", 1), ("b", 2), ("a", 3)])
+    );
+    assert_eq!(
+        repair_shared_versions(&rooms, &records, &files)
+            .await
+            .unwrap(),
+        SharedVersionRepair::default()
+    );
 }
 
 /// A mirror opens but keeps its versions: they are the primary's. The primary's own repair
@@ -594,7 +738,20 @@ async fn a_mirror_is_not_given_versions_of_its_own() {
     store_mirrored_record(&rooms, &records, id, a, 10)
         .await
         .unwrap();
-    assert_eq!(listed(&records, id, Some(2)).await, at(&[("a", 3)]));
+    assert_eq!(
+        listed(&records, id, None).await,
+        at(&[("z", 1), ("b", 2), ("a", 3)])
+    );
+    let mut b = get_record(&records, id, "b").await.unwrap();
+    b.version = 4;
+    store_mirrored_record(&rooms, &records, id, b, 11)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed(&records, id, None).await,
+        at(&[("z", 1), ("a", 3), ("b", 4)])
+    );
+    assert_matches_scan(&records, id).await;
 }
 
 /// An archived room opens, and nothing in it changes until it is unarchived.
@@ -605,7 +762,7 @@ async fn an_archived_room_is_repaired_once_it_is_unarchived() {
     let id = "did:web:example.com:shared";
     sharing_a_version(&rooms, &records, id).await;
     let mut r = get_room(&rooms, id).await.unwrap();
-    for (frozen_at, moved) in [(Some(5), 0), (None, 1)] {
+    for (frozen_at, moved) in [(Some(5), 0), (None, 2)] {
         r.frozen_at = frozen_at;
         rooms.insert(room_key(id), &r).await.unwrap();
         reindex_room(&records, id).await.unwrap();
@@ -632,5 +789,5 @@ async fn a_room_that_cannot_be_read_does_not_stop_the_repair() {
     let out = repair_shared_versions(&rooms, &records, &files)
         .await
         .unwrap();
-    assert_eq!((out.moved.len(), out.failed.len()), (1, 1));
+    assert_eq!((out.moved.len(), out.failed.len()), (2, 1));
 }
