@@ -14,6 +14,7 @@ const SEED: [u8; 64] = [0x42; 64];
 const ROOM: &str = "did:webvh:QmRoom:rooms.example:northwind";
 const ALICE: &str = "did:key:zAlice";
 const FAY: &str = "did:key:zFay";
+const GUS: &str = "did:key:zGus";
 
 fn write_config(dir: &Path) -> PathBuf {
     let data_dir = dir.join("data");
@@ -87,16 +88,17 @@ async fn an_operator_finds_and_repairs_a_floor_that_keeps_a_member_from_reading(
     // The binary formats the store.
     let (ok, out) = vta(&config, &["contexts", "create", "--id", "rooms"]);
     assert!(ok, "{out}");
-    let (alice, fay) = (
+    let (alice, fay, gus) = (
         Member::new(ROOM, ALICE).unwrap(),
         Member::new(ROOM, FAY).unwrap(),
+        Member::new(ROOM, GUS).unwrap(),
     );
     let (ok, out) = vta(&config, &["room-floors", "list"]);
     assert!(ok && out.contains("No member's epoch floor"), "{out}");
     {
         let store = open(dir.path());
         let groups = store.keyspace(vta_keyspaces::ROOM_GROUPS).unwrap();
-        for (member, floor) in [(&alice, u32::MAX), (&fay, 1)] {
+        for (member, floor) in [(&alice, u32::MAX), (&fay, 3), (&gus, 8)] {
             let mut room = SealedRoom::new(ROOM, RoomGroup::create(member.persona()).unwrap());
             for joiner in ["did:key:zBob", "did:key:zCarol"] {
                 let (_s, kp) = IdentitySnapshot::mint(joiner).unwrap();
@@ -114,11 +116,23 @@ async fn an_operator_finds_and_repairs_a_floor_that_keeps_a_member_from_reading(
                 .await
                 .unwrap();
         }
+        // Gus was removed at epoch 4, and the room went on.
+        let removal = serde_json::json!({ "epoch": 4, "removedAt": 1 });
+        let key = format!("room-removed/{ROOM}/{GUS}");
+        groups.insert(key, &removal).await.unwrap();
         store.persist().await.unwrap();
     }
 
     let (ok, out) = vta(&config, &["room-floors", "list"]);
     assert!(ok && out.contains(ALICE) && !out.contains(FAY), "{out}");
+    assert!(
+        out.contains(GUS) && out.contains("removed: at epoch 4"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("rooms keys commit"),
+        "no room is at 4294967295"
+    );
 
     let repair = |member: &'static str, more: &[&'static str]| {
         let mut args = vec!["room-floors", "repair", "--room", ROOM, "--member", member];
@@ -135,8 +149,22 @@ async fn an_operator_finds_and_repairs_a_floor_that_keeps_a_member_from_reading(
     );
     let (ok, out) = repair(FAY, &["--yes", "--reason", "client bug"]);
     assert!(!ok && out.contains("not undone here"), "{out}");
+    let (ok, out) = repair(GUS, &["--yes", "--reason", "client bug"]);
+    assert!(!ok && out.contains("was removed from the room"), "{out}");
     let (ok, out) = repair(ALICE, &["--yes", "--to", "3", "--reason", "client bug"]);
     assert!(!ok && out.contains("not below epoch 3"), "{out}");
+    assert!(repairs(dir.path()).await.is_empty());
+
+    // While the VTA has its store open, neither command does anything.
+    {
+        let running = open(dir.path());
+        assert!(!vta(&config, &["room-floors", "list"]).0);
+        let (ok, out) = repair(ALICE, &["--yes", "--reason", "client bug"]);
+        assert!(!ok && !out.contains("Done"), "{out}");
+        let groups = running.keyspace(vta_keyspaces::ROOM_GROUPS).unwrap();
+        let floor = room_groups::epoch_floor(&groups, &alice).await.unwrap();
+        assert_eq!(floor, u32::MAX);
+    }
     assert!(repairs(dir.path()).await.is_empty());
 
     // A sealed VTA lists, and repairs nothing.
@@ -177,7 +205,8 @@ async fn an_operator_finds_and_repairs_a_floor_that_keeps_a_member_from_reading(
         .keyspace(vta_keyspaces::ROOM_GROUPS)
         .unwrap();
     assert_eq!(room_groups::epoch_floor(&groups, &alice).await.unwrap(), 0);
-    assert_eq!(room_groups::epoch_floor(&groups, &fay).await.unwrap(), 1);
+    assert_eq!(room_groups::epoch_floor(&groups, &fay).await.unwrap(), 3);
+    assert_eq!(room_groups::epoch_floor(&groups, &gus).await.unwrap(), 8);
     room_groups::file_key(&groups, &alice, &[7; 32], Some(3))
         .await
         .expect("the member reads the current epoch");

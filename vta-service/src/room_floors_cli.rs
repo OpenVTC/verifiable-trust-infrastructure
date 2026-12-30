@@ -18,8 +18,22 @@ type CliResult = Result<(), Box<dyn std::error::Error>>;
 const REPAIRED_ACTION: &str = "rooms.keys.floorRepaired";
 
 fn describe(f: &StrandingFloor) -> String {
+    let more = match f.removed_at {
+        Some(epoch) => format!(
+            "\n  removed: at epoch {epoch}; the floor may be the room administrator's and is not \
+             repaired"
+        ),
+        None if f.may_be_behind() => format!(
+            "\n  The member may only be behind its room. Catch up first, with the VTA running, \
+             and look again:\n    pnm rooms keys commit --room {} --host <host URL>\n  If the host \
+             refuses it, the member may have been removed: ask the room's administrator before a \
+             repair.",
+            f.member.room_id().escape_debug()
+        ),
+        None => String::new(),
+    };
     format!(
-        "room:    {}\n  member:  {}\n  floor:   {}\n  epoch:   {} (the member's group)",
+        "room:    {}\n  member:  {}\n  floor:   {}\n  epoch:   {} (the member's group){more}",
         f.member.room_id().escape_debug(),
         f.member.persona().escape_debug(),
         f.floor,
@@ -37,7 +51,7 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
         println!("{}", describe(f));
     }
     if found.is_empty() {
-        println!("No member's epoch floor is at or above the epoch its group is at.");
+        println!("No member's epoch floor is above the epoch its group is at.");
     }
     for (m, e) in &unread {
         eprintln!(
@@ -75,6 +89,50 @@ fn warning(to: u32) -> String {
     )
 }
 
+/// Put one step of a repair on record, and on disk.
+async fn audit(
+    cs: &CliStore,
+    found: &StrandingFloor,
+    to: u32,
+    reason: &str,
+    outcome: &str,
+) -> CliResult {
+    let detail = format!(
+        "member={}; floor={}; to={to}; groupEpoch={}; reason={reason}",
+        found.member.persona(),
+        found.floor,
+        found.epoch
+    );
+    vta_audit::record_with_detail(
+        &cs.audit_sink()?,
+        REPAIRED_ACTION,
+        BREAK_GLASS_ACTOR,
+        Some(found.member.room_id()),
+        outcome,
+        Some(BREAK_GLASS_CHANNEL),
+        None,
+        Some(&detail),
+    )
+    .await?;
+    Ok(cs.persist().await?)
+}
+
+/// Lower the floor `found` to `to`, on record before and after.
+async fn repair(cs: &CliStore, found: &StrandingFloor, to: u32, reason: &str) -> CliResult {
+    let groups = cs.keyspace(crate::keyspaces::ROOM_GROUPS)?;
+    // On record, and on disk, before the floor is lowered.
+    audit(cs, found, to, reason, "pending").await?;
+    let result = room_groups::repair_floor(&groups, found, to).await;
+    let outcome = if result.is_ok() { "success" } else { "failure" };
+    let row = audit(cs, found, to, reason, outcome).await;
+    cs.persist().await?;
+    result?;
+    if let Err(e) = row {
+        eprintln!("Warning: the floor was lowered, but only its start is in the audit log: {e}");
+    }
+    Ok(())
+}
+
 /// `vta room-floors repair --room <did> --member <did> [--to <epoch>] --reason <text> [--yes]`.
 pub async fn run_repair(
     config_path: Option<PathBuf>,
@@ -105,35 +163,7 @@ pub async fn run_repair(
         }
     }
 
-    let sink = cs.audit_sink()?;
-    let detail = format!(
-        "member={}; floor={}; to={to}; groupEpoch={}; reason={reason}",
-        member.persona(),
-        found.floor,
-        found.epoch
-    );
-    let audited = |outcome: &'static str| {
-        vta_audit::record_with_detail(
-            &sink,
-            REPAIRED_ACTION,
-            BREAK_GLASS_ACTOR,
-            Some(member.room_id()),
-            outcome,
-            Some(BREAK_GLASS_CHANNEL),
-            None,
-            Some(&detail),
-        )
-    };
-    // On record, and on disk, before the floor is lowered.
-    audited("pending").await?;
-    cs.persist().await?;
-    let result = room_groups::repair_floor(&groups, &found, to).await;
-    let row = audited(if result.is_ok() { "success" } else { "failure" }).await;
-    cs.persist().await?;
-    result?;
-    if let Err(e) = row {
-        eprintln!("Warning: the floor was lowered, but only its start is in the audit log: {e}");
-    }
+    repair(&cs, &found, to, &reason).await?;
     println!(
         "\nDone. The member reads from epoch {} on. Start the VTA, then fetch the older key \
          links, and the room's own floor if it has one, from the room's host:\n  \
@@ -142,4 +172,92 @@ pub async fn run_repair(
         member.room_id().escape_debug()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future as _;
+    use std::task::Poll;
+    use vti_common::config::StoreConfig;
+    use vti_common::store::Store;
+    use vti_rooms::mls::RoomGroup;
+
+    const ROOM: &str = "did:webvh:example.com:rooms:northwind";
+    const ALICE: &str = "did:key:zAlice";
+
+    fn open(dir: &std::path::Path) -> CliStore {
+        let store = Store::open(&StoreConfig {
+            data_dir: dir.to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        CliStore::from_store(store, Some([7; 32])).unwrap()
+    }
+
+    async fn outcomes(cs: &CliStore) -> Vec<String> {
+        let ks = cs.keyspace(crate::keyspaces::AUDIT).unwrap();
+        let mut out = Vec::new();
+        for (_, value) in ks.prefix_iter_raw("log:").await.unwrap() {
+            if let Ok(env) = serde_json::from_slice::<vta_audit::VtaAuditEnvelope>(&value)
+                && let vta_audit::VtaAuditEvent::VtaOperation(op) = env.event
+                && op.action == REPAIRED_ACTION
+            {
+                out.push(op.outcome);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// A stop after the repair was announced and before the floor was written: the attempt is
+    /// on record, the floor is as it was, and the repair can be made again.
+    #[tokio::test]
+    async fn a_stop_before_the_write_leaves_the_attempt_on_record_and_the_floor_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = Member::new(ROOM, ALICE).unwrap();
+        {
+            let cs = open(dir.path());
+            let groups = cs.keyspace(crate::keyspaces::ROOM_GROUPS).unwrap();
+            let record = room_groups::RoomGroupRecord {
+                snapshot: RoomGroup::create(ALICE).unwrap().snapshot().unwrap(),
+                member_did: ALICE.into(),
+                links: Vec::new(),
+                updated_at: 0,
+            };
+            let key = format!("room-group/{ROOM}/{ALICE}");
+            groups.insert(key, &record).await.unwrap();
+            room_groups::apply_epoch_floor(&groups, &alice, u32::MAX, 1)
+                .await
+                .unwrap();
+            let found = room_groups::check_floor_repair(&groups, &alice, 0)
+                .await
+                .unwrap();
+            // Step by step, and dropped as soon as the attempt is on record.
+            let mut run = Box::pin(repair(&cs, &found, 0, "client bug"));
+            loop {
+                let step = std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await;
+                assert!(step.is_pending(), "it ended with nothing on record");
+                let floor = room_groups::epoch_floor(&groups, &alice).await.unwrap();
+                let on_record = outcomes(&cs).await;
+                if !on_record.is_empty() {
+                    assert_eq!((on_record.len(), floor), (1, u32::MAX));
+                    break;
+                }
+                assert_eq!(floor, u32::MAX, "lowered with nothing on record");
+            }
+        }
+
+        let cs = open(dir.path());
+        let groups = cs.keyspace(crate::keyspaces::ROOM_GROUPS).unwrap();
+        assert_eq!(outcomes(&cs).await, ["pending"]);
+        let floor = || room_groups::epoch_floor(&groups, &alice);
+        assert_eq!(floor().await.unwrap(), u32::MAX);
+        let found = room_groups::check_floor_repair(&groups, &alice, 0)
+            .await
+            .unwrap();
+        repair(&cs, &found, 0, "client bug").await.unwrap();
+        assert_eq!(floor().await.unwrap(), 0);
+        assert_eq!(outcomes(&cs).await, ["pending", "pending", "success"]);
+    }
 }

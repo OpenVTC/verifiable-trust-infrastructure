@@ -2522,10 +2522,13 @@ What it does, and what it does not:
   snapshot.
 - **It cannot be undone.** No party keeps a copy that brings the rungs back.
 - **A floor too high for the member to read at all is repaired offline.** VTAs released before the
-  rule above took a floor from the member's own client. One at or above the epoch
+  rule above took a floor from the member's own client. One above the epoch
   the member's group is at makes the VTA refuse the room's current records: the
   member writes and cannot read (`beyondChain`). Stop the VTA, then
-  `vta room-floors list` names such members, and `vta room-floors repair --room
+  `vta room-floors list` names such members. **Catch up first** where it says that
+  the member may only be behind its room: start the VTA, run `pnm rooms keys
+  commit --room <did> --host <url>`, and list again; a floor the group has reached
+  needs no repair. Otherwise `vta room-floors repair --room
   <did> --member <did> --reason <text>` removes the floor (`--to <epoch>` sets a
   lower one). It says what it gives up and asks; it is audited
   (`rooms.keys.floorRepaired`), and refused on a sealed VTA (`vta unseal` first). The member reads the
@@ -2533,8 +2536,10 @@ What it does, and what it does not:
   <did> --host-did <did>`: it fetches the older links the host still has, and the
   room's real floor with them if the administrator pruned it. Until then the VTA
   does not know of a prune. (To a VTA that was behind the room, the number
-  relayed may have been the room's real floor; the backfill brings that back.) A floor below the group's epoch is left alone: it may
-  be the administrator's. There is no such command for a VTA in an enclave.
+  relayed may have been the room's real floor; the backfill brings that back.) A floor
+  that is not above the group's epoch is left alone, and so is that of a member
+  removed from the room, which the list shows as removed: it may be the
+  administrator's. There is no such command for a VTA in an enclave.
 
 `pnm rooms prune` reads the room first (its epoch and retention policy), prints
 what becomes unreadable, and asks before sending; without a terminal it refuses

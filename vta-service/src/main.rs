@@ -444,7 +444,7 @@ enum Commands {
     /// Find and repair a room epoch floor that keeps a member from reading what
     /// it writes, offline.
     ///
-    /// Earlier versions took a floor from the member's own client. One at or
+    /// Earlier versions took a floor from the member's own client. One
     /// above the epoch the member's group is at refuses even the room's current
     /// records, and nothing online lowers a floor.
     /// Daemon must be stopped; `repair` is refused when sealed.
@@ -456,13 +456,15 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum RoomFloorsCommands {
-    /// List the members whose floor is at or above the epoch their group is at.
+    /// List the members whose floor is above the epoch their group is at.
     List,
     /// Lower one member's floor (audited).
     ///
-    /// Only a floor at or above the epoch the member's group is at: a lower one
-    /// may be the room administrator's prune, which is not undone here. Until
-    /// the VTA fetches from the room's host again, it no longer knows of a
+    /// Only a floor above the epoch the member's group is at, and not of a
+    /// member that was removed from the room: any other may be the room
+    /// administrator's prune, which is not undone here. A member that is only
+    /// behind its room needs no repair: let it catch up first. Until the VTA
+    /// fetches from the room's host again, it no longer knows of a
     /// prune. Key links the floor discarded are not restored by this.
     Repair {
         /// The room's DID (`vta room-floors list`).
