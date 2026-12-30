@@ -96,7 +96,7 @@ struct H {
     _dir: tempfile::TempDir,
     sk: SigningKey,
     admin: String,
-    host: Option<vta_test_support::StubWebvhHost>,
+    host: Option<std::sync::Arc<vta_test_support::StubWebvhHost>>,
 }
 
 /// The id the stub hosting service is registered under in [`H::hosted`].
@@ -147,7 +147,7 @@ impl H {
             vta_test_support::STUB_WEBVH_SERVER_DID,
         )
         .await;
-        h.host = Some(host);
+        h.host = Some(std::sync::Arc::new(host));
         h
     }
 
@@ -754,6 +754,86 @@ async fn an_unknown_read_back_is_unconfirmed_not_released() {
         vta_key_roles::plan::PlanState::Applying { .. }
     ));
     assert_eq!(h.head(&did).await.version_id, at);
+}
+
+/// What a resolver reads of `did`'s log URL: the log the stub host serves for
+/// `slot` at that moment.
+fn resolve_from_host(h: &H, did: &str, slot: &str) {
+    let host = h.host.clone().unwrap();
+    let slot = slot.to_string();
+    crate::operations::did_webvh::own_raise::public_log_hook::set_with(did, move || {
+        Ok(host.served_log(&slot))
+    });
+}
+
+/// A host that takes the entry and then signs no answer the VTA can take — a
+/// hosting service whose own DID the entry changes — is confirmed by the log
+/// resolvers read, which is exactly the one the VTA published.
+#[tokio::test]
+async fn an_entry_the_public_log_shows_is_confirmed_when_the_host_cannot_answer() {
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let record = h.head(&did).await.record;
+    let apply = h.approved(h.change(&did, 1).await).await;
+    h.host().forge_replies();
+    resolve_from_host(&h, &did, &record.mnemonic);
+    let b = h.call(apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    let head = h.head(&did).await;
+    assert_ne!(head.version_id, at);
+    assert_eq!(
+        h.host().served_log(&record.mnemonic).unwrap().trim(),
+        head.log.trim()
+    );
+}
+
+/// The same after the request is gone: the service finishes the change by
+/// itself from the public log. While that log shows anything else — the base,
+/// another log, nothing — the change waits, and nothing is sent.
+#[tokio::test]
+async fn the_reconciler_finishes_a_change_the_public_log_shows_r2_1() {
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let record = h.head(&did).await.record;
+    let apply = h.approved(h.change(&did, 1).await).await;
+    let preview_id = apply["previewId"].as_str().unwrap().to_string();
+    h.host().forge_replies();
+    let b = h.call(apply).await;
+    assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
+    let base = h.head(&did).await.log;
+    let taken = h.host().served_log(&record.mnemonic).unwrap();
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let skew = Skew::default();
+    let clock = skew.clock();
+    for other in [None, Some(base), Some(format!("{taken}{{}}\n"))] {
+        crate::operations::did_webvh::own_raise::public_log_hook::set_with(&did, move || {
+            Ok(other.clone())
+        });
+        skew.advance(1_000);
+        let done = reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+        assert!(
+            matches!(
+                done.as_slice(),
+                [(id, reconcile::Reconciled::Waiting { host_version_id: None, attempts: 1 })]
+                    if *id == preview_id
+            ),
+            "{done:?}"
+        );
+        assert_eq!(h.head(&did).await.version_id, at);
+    }
+    resolve_from_host(&h, &did, &record.mnemonic);
+    skew.advance(1_000);
+    let done = reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    assert!(
+        matches!(
+            done.as_slice(),
+            [(_, reconcile::Reconciled::Completed { .. })]
+        ),
+        "{done:?}"
+    );
+    assert_eq!(h.head(&did).await.log.trim(), taken.trim());
+    assert!(h.plans().get(&preview_id).await.unwrap().is_none());
 }
 
 /// A hosted update publishes and commits, and installs no webvh key handle for

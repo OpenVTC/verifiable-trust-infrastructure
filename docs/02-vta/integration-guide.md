@@ -471,7 +471,12 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 > entry that became a holder later, and never under `key-export`. A key
 > revoked for compromise has no hold and is released to no one. A retiring
 > signing key (nothing to decrypt), and a key a change being published removes,
-> are withheld. A planned rotation's staged successor goes to the holder of
+> are withheld. While such a change is unfinished and the DID's document still
+> lists the key for a use no other active key serves, the answer is the
+> framework's `unavailable` instead of a bundle without it: the holder keeps
+> its keys and asks again. When the plan that was removing the key is gone and
+> its mark stayed, only that key is withheld; an alert and an audit row name
+> `vta key-roles marks lift`. A planned rotation's staged successor goes to the holder of
 > record, as `state: staged`, so it holds the key before the switch.
 >
 > A DID for which this VTA holds no key material is answered with an empty
