@@ -189,6 +189,9 @@ struct Stored {
 pub enum ImportReport {
     /// The bundle holds the keys the provider already has.
     Unchanged,
+    /// The bundle holds the keys the provider already has, and
+    /// [`RetirePolicy::DropNow`] removed these retired public keys.
+    RetiredDropped(Vec<String>),
     /// The keys were replaced.
     Replaced {
         /// Key ids whose public keys now sit in the retired list.
@@ -515,6 +518,11 @@ impl ProviderKeyring {
 
         if retiring.is_empty() && replaced_unpublished.is_empty() {
             self.pending_request = None;
+            // The keys were taken over earlier, and the operator now says the
+            // ones they replaced are not to be trusted.
+            if policy == RetirePolicy::DropNow && !self.retired.is_empty() {
+                return Ok(ImportReport::RetiredDropped(self.drop_retired()));
+            }
             return Ok(ImportReport::Unchanged);
         }
 
@@ -542,6 +550,11 @@ impl ProviderKeyring {
             },
             replaced_unpublished,
         })
+    }
+
+    /// Stop publishing every retired public key, returning their key ids.
+    pub fn drop_retired(&mut self) -> Vec<String> {
+        self.retired.drain(..).map(|r| r.key_id).collect()
     }
 
     /// Serialise for the store. The bytes hold private keys: wiped on drop.

@@ -95,8 +95,10 @@ vti-oidc-provider check --config /etc/vti-oidc-provider/provider.toml
 An app is configured with the issuer (`public_url`; it finds the rest by discovery), its client id and secret, the scopes
 `openid` (and `email` when it wants the synthetic address), PKCE `S256`, and an ID-token algorithm of ES256 or EdDSA
 (never RS256). Admission is asked again at every step, so removing a DID from the allow list stops its next code, token,
-refresh and `/userinfo` answer; an ID token already issued stays valid until it expires (300 s) and an app's own session
-is the app's.
+refresh and `/userinfo` answer; an ID token already issued stays valid until it expires (300 s, and never past the end of
+the wallet's approval) and an app's own session is the app's. While admission cannot answer (a VTC that is down, an allow
+file that is broken or absent) every step is refused but nothing is revoked: `/token` answers 503
+`temporarily_unavailable`, and the app's refresh token works again once admission does.
 
 `check` validates every rule (https URLs without a port; redirect URIs; a sector identifier for redirects on several
 hosts; `link_host` apart from the provider's domain; unknown keys refused), opens the allow file, and opens the secret
