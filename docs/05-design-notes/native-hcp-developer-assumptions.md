@@ -45,8 +45,9 @@ serves both; token end and revocation checks already fail closed (`instant_passe
   `grantRevoked`, `grantExpired`, `renewalLapsed`, or `permissionDenied` not marked `retryable`). Any other leaves it in
   place, unchecked, and is returned as `HcpError::PutOff` (a transient refusal must not destroy a valid grant); the VTA is
   asked again only after its `retryAfter` (an hour at most) or a wait that doubles from 1 second to 5 minutes. A renewal
-  and a held request asked again follow the same rule. A transport failure likewise leaves it unchecked and unusable
-  until the check succeeds. Fallback: end the handle on any refusal (fail closed, at the cost of the person connecting again).
+  follows the same rule. A held request asked again does not: it stays held only when the VTA could not answer
+  (`unavailable`, `internalError`, `indeterminate`) or marks the refusal `retryable`, and any other refusal ends it. A
+  transport failure likewise leaves the handle unchecked and unusable until the check succeeds. Fallback: end the handle on any refusal (fail closed, at the cost of the person connecting again).
 - **Assumption: a persistent grant's record holds no token** (P2's rule, applied now since the record type is written
   once). On restore its token end is blank, so the existing fail-closed `runs_out_soon` renews it with the client's key
   before use; a renewal refused for good ends the handle, and one refused only for now keeps it. Fallback:

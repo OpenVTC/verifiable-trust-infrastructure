@@ -123,7 +123,9 @@ host (an agent memory plugin, say) uses the same way:
    refusal keeps it, and the tool fails with `hcpTryLater`: nothing was done,
    the person's approval still stands, and `details.retryAfterSeconds` says when
    to make the same call again. `hcp_access_status` fails the same way when
-   the VTA refuses a held request only for now; the request stays open.
+   the VTA cannot answer for a held request now (`unavailable`, an internal
+   failure, or a refusal marked `retryable`): the request stays open. Any other
+   refusal ends it.
 4. The rest of the context plane, each by handle with the task's own payload
    in `request`, **without** `accessToken` (the bridge adds the grant's, and
    refuses a request that names one): `hcp_get_entry` (`entryId` or `ref`,

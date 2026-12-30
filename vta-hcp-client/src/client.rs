@@ -383,17 +383,30 @@ impl Refusal {
         }
     }
 
-    /// Whether a refusal of a renewal, of the check of a restored grant or of
-    /// a held request asked again is final: the grant is revoked, has run
-    /// out, or is none of this client's (`hcp/grants/renew`, "Errors"), or
-    /// the request was declined. Every other one, a code this client does not
-    /// know among them, is about this attempt only.
+    /// Whether a refusal of a renewal, or of the check of a restored grant, is
+    /// final: the grant is revoked, has run out, or is none of this client's
+    /// (`hcp/grants/renew`, "Errors"). Every other one, a code this client does
+    /// not know among them, is about this attempt only.
     fn is_final(&self) -> bool {
         match code_name(&self.code) {
             "invalidToken" | "grantExpired" | "renewalLapsed" => true,
             "permissionDenied" => !self.retryable,
             name => name.to_ascii_lowercase().contains("revoked"),
         }
+    }
+
+    /// Whether a refusal of a held request asked again leaves it held: the VTA
+    /// could not answer (`unavailable`, `internalError`, `indeterminate`: the
+    /// framework's codes for a failure on its own side), or says to ask again.
+    /// Every other one ends it, a code this client does not know among them:
+    /// no grant exists yet, and a request that can never succeed must not look
+    /// open for good.
+    fn keeps_a_held_request(&self) -> bool {
+        self.retryable
+            || matches!(
+                code_name(&self.code),
+                "unavailable" | "internalError" | "indeterminate"
+            )
     }
 }
 
@@ -904,7 +917,7 @@ impl HcpClient {
                 };
             }
             if let Reply::Refused(refused) = &reply
-                && !refused.is_final()
+                && refused.keeps_a_held_request()
                 && let Some(Slot::Pending { .. }) = state.slots.get(handle)
             {
                 // The person may be deciding still: the request stays held.
