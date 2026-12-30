@@ -514,11 +514,19 @@ mod tests {
         String,
         serde_json::Value,
     ) {
+        let ts = crate::test_support::open_test_store().await;
+        let (_, deps) = crate::test_support::bootstrap_test_vta(&ts).await;
+        let (did, document) = give_own_key_role_webs(&deps).await;
+        (ts, deps, did, document)
+    }
+
+    /// Replaces the identity of the VTA behind `deps` with a key-role did:webs.
+    async fn give_own_key_role_webs(
+        deps: &ProvisionIntegrationDeps,
+    ) -> (String, serde_json::Value) {
         use crate::operations::did_webs::{OwnWebsIdentity, WebsDeps, create_own_identity};
         use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
 
-        let ts = crate::test_support::open_test_store().await;
-        let (_, deps) = crate::test_support::bootstrap_test_vta(&ts).await;
         let mut config = deps.config.read().await.clone();
         config.dids.webs_enabled = true;
         config.vta_did = None;
@@ -556,7 +564,7 @@ mod tests {
             .await
             .expect("its own document");
         assert!(document.get("keyRoles").is_some(), "{document}");
-        (ts, deps, did, document)
+        (did, document)
     }
 
     /// VTI-VTA-009, VTI-KEY-082: a key-role did:webs VTA signs its
@@ -856,6 +864,95 @@ mod tests {
                 .is_empty(),
             "nothing signed, nothing recorded"
         );
+    }
+
+    /// VTI-VTA-009: the holder of a setup key hands its entry on as part of its
+    /// own provisioning, and the authorization credential is signed on its
+    /// authority: at level 2 it is given its bundle, whether its entry has a
+    /// claim window or not, for a rotation and for an integration alike.
+    #[tokio::test]
+    async fn vti_vta_009_a_holder_that_hands_its_entry_on_is_given_the_bundle_at_level_2() {
+        use crate::acl::{AclEntry, Role, get_acl_entry, store_acl_entry};
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        use vta_sdk::provision_integration::{
+            AdminRotationAsk, BootstrapAsk, BootstrapRequest, DidTemplateRef, TemplateBootstrapAsk,
+        };
+        const CONTEXT: &str = "ctx1";
+        let seed = [7u8; 32];
+        let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let holder =
+            affinidi_crypto::did_key::ed25519_pub_to_did_key(key.verifying_key().as_bytes());
+        let admin_template = DidTemplateRef {
+            name: "vta-admin".into(),
+            vars: Default::default(),
+        };
+        let rotation = BootstrapAsk::AdminRotation(AdminRotationAsk {
+            context_hint: Some(CONTEXT.into()),
+            admin_template: admin_template.clone(),
+            note: None,
+        });
+        let integration = BootstrapAsk::TemplateBootstrap(TemplateBootstrapAsk {
+            context_hint: Some(CONTEXT.into()),
+            template: DidTemplateRef {
+                name: "didcomm-mediator".into(),
+                vars: super::super::tests::mediator_template_vars(),
+            },
+            admin_template: Some(admin_template),
+            note: None,
+        });
+        for claim_window in [false, true] {
+            for ask in [&rotation, &integration] {
+                let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+                let deps = ProvisionIntegrationDeps::from(&state);
+                give_own_key_role_webs(&deps).await;
+                crate::contexts::create_context(&deps.contexts_ks, CONTEXT, CONTEXT)
+                    .await
+                    .unwrap();
+                let mut entry = AclEntry::new(&holder, Role::Admin, "test");
+                if claim_window {
+                    entry =
+                        entry.with_claim_by(Some(vti_common::auth::session::now_epoch() + 3600));
+                }
+                store_acl_entry(&deps.acl_ks, &entry).await.unwrap();
+                let ttl = std::time::Duration::from_secs(600);
+                let request =
+                    BootstrapRequest::sign(&seed, &holder, [3u8; 16], ttl, None, ask.clone())
+                        .await
+                        .unwrap()
+                        .verify()
+                        .unwrap();
+                let auth = crate::messaging::auth::auth_from_did(
+                    &holder,
+                    &state.acl_ks,
+                    &state.sessions_ks,
+                )
+                .await
+                .unwrap();
+                let asked = super::super::provision_integration(
+                    &deps,
+                    &auth,
+                    super::super::ProvisionIntegrationParams {
+                        origin_id: None,
+                        origin_task: None,
+                        request,
+                        context: CONTEXT.into(),
+                        admin_scope: vta_sdk::provision_integration::http::AdminScope::Context,
+                        assertion_mode: super::super::AssertionMode::DidSigned,
+                        vc_validity: None,
+                    },
+                );
+                let given = with_dispatch(&state, ClaimsSource::Sender, &auth, Vec::new(), asked)
+                    .await
+                    .expect("the holder is given its bundle");
+                assert!(!given.armored.is_empty());
+                let mine = get_acl_entry(&deps.acl_ks, &holder).await.unwrap();
+                assert!(mine.is_none(), "its entry went to the new administrator");
+                let admin = get_acl_entry(&deps.acl_ks, &given.summary.admin_did).await;
+                assert!(admin.unwrap().is_some());
+                let signed = deps.issued_credentials_ks.prefix_keys("attest:").await;
+                assert_eq!(signed.unwrap().len(), 1, "one credential, signed once");
+            }
+        }
     }
 
     /// VTI-VTA-009, R2.1: provisioning's preflight selects the attestation
