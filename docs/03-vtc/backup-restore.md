@@ -149,8 +149,11 @@ member who took one before could cast twice. So after such a loss, never reuse t
 election created since the community's backup: create it under another one. Keep every manifest you
 create an election from outside the community, so that you can tell which these are.
 
-From the start of an import until one completes, the community issues no ticket and creates no
-election.
+Nothing acts on an election while an import runs. It waits until what is under way is done, such as
+a ticket or an election being created, and from then until it completes the community issues no
+ticket, and creates, closes, cancels and certifies no election. Where the backup holds other keys
+than the service runs with, this lasts until the restart: until then the service would register an
+election under its earlier voting key.
 
 ### Interrupted imports
 

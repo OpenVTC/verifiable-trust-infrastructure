@@ -39,6 +39,8 @@ pub const IMPORT_ERR_DECRYPTION_FAILED: &str =
 use vti_common::store::KeyspaceHandle;
 
 use crate::config::MessagingConfig;
+use crate::elections::Elections;
+use crate::elections::gate::Restore;
 use crate::keys::seed_store::SecretStore;
 use crate::server::AppState;
 use crate::store::{Store, keyspaces};
@@ -331,7 +333,7 @@ pub(crate) async fn import_backup_for(
 /// What an operator is told of an import that failed after it began to replace the community's
 /// state. What failed is in the service's log, as for any internal error.
 const UNFINISHED_IMPORT: &str = "the import did not finish, so this community's state is partly restored. No ticket is issued \
-     and no election is created until an import completes. The service logged what failed; fix \
+     and no election is changed until an import completes. The service logged what failed; fix \
      that. Then, on the community's host, stop the service, run `vtc admin import-backup <FILE>` \
      with the same backup, as the user the service runs as and with the service's `--config`, and start the service again (see \"Interrupted imports\" in \
      docs/03-vtc/backup-restore.md)";
@@ -441,6 +443,9 @@ async fn import(
     let config_changes =
         keep_config(state, &payload.config, payload.key_bundle_hex.as_deref()).await?;
 
+    let other_keys = holds_other_keys(secret_store, payload.key_bundle_hex.as_deref()).await;
+    let interrupted_before = import_in_progress(&state.config_ks).await?;
+
     // Crash-safety: stamp the sentinel (in the excluded `config`
     // keyspace, so it survives the clear) + flush before mutating. The
     // value is *when*, not just *that* — purely informational (a refusal
@@ -448,13 +453,23 @@ async fn import(
     // expiry, see [`IMPORT_IN_PROGRESS_KEY`]. While it stands no ticket is
     // issued: one under way is waited for, and is cleared with the rest.
     let stamp = clock::rfc3339_offset(SystemTime::now());
-    let issuing = state.elections.restore_begins().await;
-    state
-        .config_ks
-        .insert_raw(IMPORT_IN_PROGRESS_KEY.to_vec(), stamp.clone().into_bytes())
-        .await?;
-    state.config_ks.persist().await?;
-    drop(issuing);
+    // Nothing acts on an election from here until an import completes (VTI-VOT-022, VTI-VOT-066):
+    // what is under way is waited for and nothing new starts. An import that fails from here on, or
+    // is abandoned, leaves it so.
+    let restore = state.elections.restore().await;
+    if let Err(e) = mark_import(&state.config_ks, &stamp).await {
+        // Nothing was replaced. Only an import that began before this one still has to complete.
+        if !interrupted_before
+            && state
+                .config_ks
+                .remove(IMPORT_IN_PROGRESS_KEY.to_vec())
+                .await
+                .is_ok()
+        {
+            restore.nothing_replaced();
+        }
+        return Err(e.into());
+    }
 
     // Clear every backed-up keyspace, then replay. The key assurance floors in
     // `community` are never cleared (L-E): a floor only goes up, and a backup
@@ -511,9 +526,13 @@ async fn import(
     // A restored election issues no more tickets: those issued after the backup are not in it,
     // and their holders could take a second (VTI-VOT-022). At once after the replay, before
     // anything else that can fail, and durable before the sentinel goes.
-    close_issuance_after_restore(state).await?;
+    close_issuance_after_restore(state, &restore).await?;
 
-    // Restore identity config + the signing key bundle.
+    // Restore identity config + the signing key bundle. This process goes on signing with the keys
+    // it started with.
+    if other_keys {
+        restore.other_keys();
+    }
     apply_config(
         state,
         secret_store,
@@ -568,6 +587,7 @@ async fn import(
         .remove(IMPORT_IN_PROGRESS_KEY.to_vec())
         .await?;
     state.config_ks.persist().await?;
+    restore.completed();
     config_copy::remove(&state.config.read().await.config_path);
 
     // The restored configs, not the ones this process opened with.
@@ -645,19 +665,46 @@ async fn import(
         source_did: payload.config.vtc_did.clone(),
         counts,
         message: format!(
-            "Import complete. Restart the daemon to serve the restored identity.{regrant}"
+            "Import complete. Restart the daemon to serve the restored identity. \
+             {ELECTIONS_AFTER_IMPORT}{regrant}"
         ),
     })
 }
 
+/// Set the sentinel, durably, before an import replaces anything.
+async fn mark_import(config_ks: &KeyspaceHandle, stamp: &str) -> Result<(), AppError> {
+    config_ks
+        .insert_raw(IMPORT_IN_PROGRESS_KEY.to_vec(), stamp.as_bytes().to_vec())
+        .await?;
+    config_ks.persist().await
+}
+
+/// Whether the backup's key bundle is not the one `secret_store` holds. One that cannot be read
+/// counts as another.
+async fn holds_other_keys(secret_store: &dyn SecretStore, key_bundle_hex: Option<&str>) -> bool {
+    let Some(restored) = key_bundle_hex else {
+        return false;
+    };
+    match secret_store.get().await {
+        Ok(Some(held)) => !restored.eq_ignore_ascii_case(&hex::encode(held)),
+        _ => true,
+    }
+}
+
+/// What a completed import leaves an administrator to do about elections.
+const ELECTIONS_AFTER_IMPORT: &str = "Elections that could have issued tickets since the backup was taken issue no more. An \
+     election created after it is not in it, but its ballot box still holds it: to take it back, \
+     create it again from the same manifest and identifier. It then issues no ticket either, and \
+     can be cancelled.";
+
 /// Close ticket issuance on every restored election that could have issued a ticket since the
 /// backup was taken, auditing each ([`crate::elections::Elections::close_issuance_after_restore`]).
-async fn close_issuance_after_restore(state: &AppState) -> Result<(), AppError> {
+async fn close_issuance_after_restore(
+    state: &AppState,
+    restore: &Restore<'_>,
+) -> Result<(), AppError> {
     use vtc_audit::{AuditEvent, ElectionChangedData};
-    let closed = state
-        .elections
-        .close_issuance_after_restore(SystemTime::now())
-        .await?;
+    let closed = Elections::close_issuance_after_restore(restore, SystemTime::now()).await?;
     for election_id in closed {
         tracing::warn!(
             election = %election_id,
