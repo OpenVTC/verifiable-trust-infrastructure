@@ -1113,6 +1113,60 @@ mod holder_records {
         assert!(holder_record::list(stores(&h)).await.unwrap().is_empty());
     }
 
+    /// The log line of an import says who owns the DID's key changes: this
+    /// VTA, until an operator names the owner, or the one already named.
+    #[tokio::test]
+    async fn an_imports_log_line_says_who_owns_the_key_changes() {
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self {
+                self.clone()
+            }
+        }
+        let other = "did:web:other-vta.example";
+        for named in [false, true] {
+            let h = H::new().await;
+            let did = h.level_one().await;
+            if named {
+                let owner = Owner::Vta(other.into());
+                holder_record::set_owner(stores(&h), None, &did, owner, by_operator("moved"))
+                    .await
+                    .unwrap();
+            }
+            let log = Captured::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(log.clone())
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            holder_record::record_imported(&h.state.webvh_ks, &did)
+                .await
+                .unwrap();
+            drop(guard);
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert!(log.contains("imported a log signed elsewhere"), "{log}");
+            assert_eq!(
+                log.contains("this VTA counts as the owner"),
+                !named,
+                "{log}"
+            );
+            assert_eq!(log.contains(other), named, "{log}");
+            let row = holder_record::row(&h.state.webvh_ks, &did).await.unwrap();
+            assert_eq!(row.imported_at.is_none(), named, "{row:?}");
+        }
+    }
+
     /// This VTA is never recorded as another party, under any of its names,
     /// and its own identity is never handed over.
     #[tokio::test]

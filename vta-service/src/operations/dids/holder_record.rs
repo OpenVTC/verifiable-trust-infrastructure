@@ -275,17 +275,28 @@ pub async fn record_exported(
 
 /// Record that `log_did`'s log was imported, signed elsewhere: this VTA has no
 /// way to know that it is the party that publishes the DID's changes, and says
-/// so until an operator names the owner.
+/// so until an operator names the owner. An owner an operator has named stays.
 pub async fn record_imported(webvh_ks: &KeyspaceHandle, log_did: &str) -> Result<(), AppError> {
     let now = crate::clock::now_secs_u64();
+    let mut named = None;
     edit(webvh_ks, log_did, |row| {
-        if row.owner.other().is_some() {
+        named = row.owner.other().is_some().then(|| row.owner.clone());
+        if named.is_some() {
             return None;
         }
         row.imported_at = Some(now);
         Some(Batch::new())
     })
     .await?;
+    if let Some(owner) = named {
+        tracing::info!(
+            did = log_did,
+            %owner,
+            "imported a log signed elsewhere; the owner an operator recorded for the DID's key \
+             changes stays recorded"
+        );
+        return Ok(());
+    }
     tracing::warn!(
         did = log_did,
         "imported a log signed elsewhere; this VTA counts as the owner of the DID's key changes \
