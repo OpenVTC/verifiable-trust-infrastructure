@@ -1174,17 +1174,23 @@ pub async fn cmd_acl_delete(
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // What is about to go, so the confirmation is about a thing, not a string.
-    let entry = client.get_acl(did).await?;
-    eprintln!(
-        "ACL entry {did}: role {}, contexts [{}]{}",
-        entry.role,
-        entry.allowed_contexts.join(", "),
-        entry
-            .label
-            .as_deref()
-            .map(|l| format!(", label \"{l}\""))
-            .unwrap_or_default()
-    );
+    // A suspended entry is absent to `get_acl`, and can be deleted too.
+    match client.get_acl(did).await {
+        Ok(entry) => eprintln!(
+            "ACL entry {did}: role {}, contexts [{}]{}",
+            entry.role,
+            entry.allowed_contexts.join(", "),
+            entry
+                .label
+                .as_deref()
+                .map(|l| format!(", label \"{l}\""))
+                .unwrap_or_default()
+        ),
+        Err(absent) => match client.suspended_acl_entry(did).await {
+            Ok(Some(entry)) => eprint!("{}", describe_suspended(&entry)),
+            _ => return Err(absent.into()),
+        },
+    }
     if crate::render::session_did() == Some(did) {
         eprintln!(
             "warning: {did} is the identity this session is signed in as. Deleting it ends \

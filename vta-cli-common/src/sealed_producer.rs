@@ -173,6 +173,9 @@ pub async fn seal_for_recipient(
     recipient: &SealedRecipient,
     payload: &SealedPayloadV1,
 ) -> Result<SealedOutput, Box<dyn std::error::Error>> {
+    if let Some(warning) = classical_seal_warning(&recipient.recipient, payload) {
+        eprintln!("{warning}");
+    }
     let (_producer_seed, producer_pk) = generate_ed25519_keypair();
     let producer_did = affinidi_crypto::did_key::ed25519_pub_to_did_key(&producer_pk);
     let producer = ProducerAssertion {
@@ -443,6 +446,35 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(out)
 }
 
+/// Post-quantum private keys in `payload` that a classical `recipient` key
+/// would protect no better than a classical one: whoever keeps the bundle and
+/// later breaks X25519 has them.
+fn classical_seal_warning(recipient: &Recipient, payload: &SealedPayloadV1) -> Option<String> {
+    use vta_sdk::keys::KeyType;
+    if !matches!(recipient, Recipient::X25519(_)) {
+        return None;
+    }
+    let secrets = match payload {
+        SealedPayloadV1::DidSecrets(bundle) => &bundle.secrets,
+        SealedPayloadV1::ContextProvision(bundle) => &bundle.did.as_ref()?.secrets,
+        _ => return None,
+    };
+    let classical = |t: &KeyType| matches!(t, KeyType::Ed25519 | KeyType::X25519 | KeyType::P256);
+    let keys: Vec<&str> = secrets
+        .iter()
+        .filter(|s| !classical(&s.key_type))
+        .map(|s| s.key_id.as_str())
+        .collect();
+    (!keys.is_empty()).then(|| {
+        format!(
+            "warning: the request asks for a classical seal (X25519), so these post-quantum \
+             private keys are only as safe as that: {}. Ask the recipient for a new request made \
+             without `--classical`",
+            keys.join(", ")
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,6 +487,44 @@ mod tests {
             "z1234567890",
             "did:key:z6MkVTA",
         )))
+    }
+
+    /// Post-quantum keys sealed to a classical request are named; nothing is
+    /// said of classical keys, nor of a post-quantum seal.
+    #[test]
+    fn a_classical_seal_of_post_quantum_keys_is_warned_about() {
+        use vta_sdk::{did_secrets::SecretEntry, keys::KeyType};
+        let bundle = |types: &[KeyType]| {
+            SealedPayloadV1::DidSecrets(Box::new(vta_sdk::did_secrets::DidSecretsBundle {
+                did: "did:web:a".into(),
+                secrets: types
+                    .iter()
+                    .map(|t| SecretEntry {
+                        key_id: format!("did:web:a#{t}"),
+                        key_type: t.clone(),
+                        private_key_multibase: "z".into(),
+                    })
+                    .collect(),
+            }))
+        };
+        let classical = Recipient::X25519([1; 32]);
+        let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+        let keys = bundle(&[KeyType::Ed25519, KeyType::MlDsa65, KeyType::MlKem1024]);
+        let warning = classical_seal_warning(&classical, &keys).unwrap();
+        for (key, named) in [
+            (KeyType::Ed25519, false),
+            (KeyType::MlDsa65, true),
+            (KeyType::MlKem1024, true),
+        ] {
+            let id = format!("did:web:a#{key}");
+            assert_eq!(warning.contains(&id), named, "{warning}");
+        }
+        assert_eq!(
+            classical_seal_warning(&Recipient::MlKem1024(pk), &keys),
+            None
+        );
+        let keys = bundle(&[KeyType::Ed25519, KeyType::X25519]);
+        assert_eq!(classical_seal_warning(&classical, &keys), None);
     }
 
     #[test]

@@ -1174,8 +1174,8 @@ and asks. The service keeps its DID and its keys. The administrator is the
 entry's writer from then on: removing the administrator's own entry later
 asks what happens to this one.
 
-A pnm without that command cannot do it: `pnm acl delete` does not find a
-suspended entry. The commands on the `vta` host can, with the VTA stopped:
+A pnm without that command cannot do it. The commands on the `vta` host
+can, with the VTA stopped:
 
 ```sh
 vta unseal                                   # asks for `pnm auth sign-challenge <hex>`

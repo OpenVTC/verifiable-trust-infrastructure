@@ -1184,3 +1184,32 @@ async fn a_setup_key_without_a_claim_window_leaves_no_context_behind() {
         assert_eq!(created.is_ok(), window, "{created:?}");
     }
 }
+
+/// `pnm acl delete` of a suspended entry removes it, as of any other; of a DID
+/// without an entry it is refused.
+#[tokio::test]
+async fn a_suspended_entry_is_deleted_by_the_command() {
+    use vta_cli_common::commands::acl::cmd_acl_delete;
+    use vta_sdk::protocols::acl_management::revoke::RevokeDisposition;
+
+    let mock = MockVta::start().await;
+    let admin = admin_client(&mock).await;
+    let writer = mock.signing_client(0x31, "admin", vec![]).await;
+    let writer_did = writer.signer_did().expect("signs as itself").to_string();
+    let subject = "did:key:z6MkRoundTripDependant";
+    let grant = CreateAclRequest::new(subject, "admin").contexts(vec!["ctx1".into()]);
+    writer.create_acl(grant).await.expect("grant");
+    let suspend = RevokeDisposition::Suspend;
+    admin
+        .revoke_acl_entry(&writer_did, Some(&suspend), false, None)
+        .await
+        .expect("the writer is removed");
+    assert!(admin.suspended_acl_entry(subject).await.unwrap().is_some());
+
+    cmd_acl_delete(&admin, subject, None, None, true)
+        .await
+        .expect("deleted");
+    assert_eq!(admin.suspended_acl_entry(subject).await.unwrap(), None);
+    let again = cmd_acl_delete(&admin, subject, None, None, true).await;
+    assert!(again.is_err());
+}
