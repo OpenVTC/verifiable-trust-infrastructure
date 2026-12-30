@@ -1083,46 +1083,25 @@ async fn a_change_whose_entry_only_its_plan_knows_of_is_not_ended() {
     let cid = change["changeId"].as_str().unwrap().to_string();
     let new = id(&change, "successors");
     s.holder_answers(&cid, "loaded").await;
-    held_change::begin_publish(&s.state().webvh_ks, &s.held.did, &cid)
-        .await
-        .unwrap();
-    let changes = format!("{}{}", held_change::CHANGES_PREFIX, s.held.did);
-    let schedule = format!(
-        "{}{new}",
-        crate::operations::dids::role_keys::SCHEDULE_PREFIX
-    );
-    let (webvh, keys) = (&s.state().webvh_ks, &s.state().keys_ks);
-    let old_changes = webvh.get_raw(changes.clone()).await.unwrap().unwrap();
-    let old_schedule = keys.get_raw(schedule.clone()).await.unwrap().unwrap();
 
-    // The plan as it is once its entry is signed and before it is spent.
-    let done = std::sync::atomic::AtomicBool::new(false);
-    let publish = async {
-        s.pass().await;
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
-    };
-    let watch = async {
-        let mut signed = Rows::new();
-        while !done.load(std::sync::atomic::Ordering::SeqCst) {
-            for (k, v) in s.plan_rows().await {
-                let plan = serde_json::from_slice::<vta_key_roles::plan::Plan>(&v);
-                if plan.is_ok_and(|p| p.holds_signed_entry()) {
-                    signed = vec![(k, v)];
-                }
-            }
-            tokio::task::yield_now().await;
-        }
-        signed
-    };
-    let ((), signed) = tokio::join!(publish, watch);
-    assert_eq!(signed.len(), 1, "the signed plan was not seen");
-    webvh
-        .insert_raw(changes, old_changes.to_vec())
+    // The entry is signed and held by its plan, and its host does not answer:
+    // nothing else knows of it.
+    let webvh = &s.state().webvh_ks;
+    let mut record = s.head().await.record;
+    record.server_id = "unreachable".into();
+    crate::webvh_store::store_did(webvh, &record).await.unwrap();
+    step!(s, Step::Waits(_));
+    let signed: Rows = s
+        .plan_rows()
         .await
-        .unwrap();
-    keys.insert_raw(schedule, old_schedule.to_vec())
-        .await
-        .unwrap();
+        .into_iter()
+        .filter(|(_, v)| {
+            serde_json::from_slice::<vta_key_roles::plan::Plan>(v)
+                .is_ok_and(|p| p.holds_signed_entry())
+        })
+        .collect();
+    assert_eq!(signed.len(), 1, "the plan holds its signed entry");
+    assert!(!s.lists(&new).await && s.schedule(&new).await.unwrap().is_unpublished());
     let end = json!({ "did": s.held.did, "changeId": cid });
     let config = s.state().config.read().await.clone();
     let resolver = s.state().did_resolver.as_ref().unwrap();
