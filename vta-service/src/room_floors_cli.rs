@@ -19,18 +19,24 @@ const REPAIRED_ACTION: &str = "rooms.keys.floorRepaired";
 
 fn describe(f: &StrandingFloor) -> String {
     let more = match f.removed_at {
-        Some(epoch) => format!(
+        Some(epoch) if f.may_be_the_rooms() => format!(
             "\n  removed: at epoch {epoch}; the floor may be the room administrator's and is not \
              repaired"
         ),
+        Some(epoch) => format!(
+            "\n  removed: at epoch {epoch}; no room reaches such a floor, but that of a removed \
+             member is not repaired"
+        ),
         None if f.may_be_behind() => format!(
             "\n  The member may only be behind its room. Catch up first, with the VTA running, \
-             and look again:\n    pnm rooms keys commit --room {} --host <host URL>\n  If the host \
-             refuses it, the member may have been removed: ask the room's administrator before a \
+             and look again:\n    pnm rooms keys commit --room {} --host <host URL> \
+             --host-did <host DID>\n  If the host refuses it under its right DID, the member may have been removed: ask the room's administrator before a \
              repair.",
             f.member.room_id().escape_debug()
         ),
-        None => String::new(),
+        None => "\n  No room reaches such a floor. If the member may have been removed from the \
+                 room, ask the room's administrator before a repair."
+            .to_string(),
     };
     format!(
         "room:    {}\n  member:  {}\n  floor:   {}\n  epoch:   {} (the member's group){more}",
@@ -67,7 +73,7 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
     Ok(())
 }
 
-fn warning(to: u32) -> String {
+fn warning(found: &StrandingFloor, to: u32) -> String {
     let forgets = if to == 0 {
         "This VTA forgets the floor. If the room's administrator did prune the room, the VTA \
          does not know it until it hears so from the host again, and until then it keeps and \
@@ -80,12 +86,17 @@ fn warning(to: u32) -> String {
              key link above {to} it is sent. Nothing at or below {to} comes back."
         )
     };
+    let whose = if found.may_be_the_rooms() {
+        "If this VTA was behind the room when it was given the floor, it may be the \
+         administrator's own: fetch from the host again as soon as the VTA runs."
+    } else {
+        "If the member may have been removed from the room, ask the room's administrator first: \
+         this VTA does not know of a removal it has not heard of."
+    };
     format!(
         "Warning: a floor is what makes this VTA forget old room keys, and lowering it gives that \
          up.\n- {forgets}\n- The key links the floor discarded are not restored: only a host that \
-         still has them can serve them. Earlier memberships it discarded are lost for good.\n- If this \
-         VTA was behind the room when it was given the floor, it may be the administrator's own: \
-         fetch from the host again as soon as the VTA runs."
+         still has them can serve them. Earlier memberships it discarded are lost for good.\n- {whose}"
     )
 }
 
@@ -150,7 +161,7 @@ pub async fn run_repair(
     let cs = CliStore::open(&config).await?;
     let groups = cs.keyspace(crate::keyspaces::ROOM_GROUPS)?;
     let found = room_groups::check_floor_repair(&groups, &member, to).await?;
-    println!("{}\n\n{}", describe(&found), warning(to));
+    println!("{}\n\n{}", describe(&found), warning(&found, to));
     if !yes {
         if !std::io::stdin().is_terminal() {
             return Err("nothing was changed: no terminal to ask at; add --yes".into());

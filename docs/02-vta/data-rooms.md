@@ -2527,8 +2527,11 @@ What it does, and what it does not:
   member writes and cannot read (`beyondChain`). Stop the VTA, then
   `vta room-floors list` names such members. **Catch up first** where it says that
   the member may only be behind its room: start the VTA, run `pnm rooms keys
-  commit --room <did> --host <url>`, and list again; a floor the group has reached
-  needs no repair. Otherwise `vta room-floors repair --room
+  commit --room <did> --host <url> --host-did <did>`, and list again; a floor the
+  group has reached needs no repair. Without `--host-did` a VTC refuses the request,
+  which says nothing about the member; refused under the host's right DID, the member
+  may have been removed. Where it may have been, also when the floor is a number no
+  room reaches, ask the room's administrator before a repair. Otherwise `vta room-floors repair --room
   <did> --member <did> --reason <text>` removes the floor (`--to <epoch>` sets a
   lower one). It says what it gives up and asks; it is audited
   (`rooms.keys.floorRepaired`), and refused on a sealed VTA (`vta unseal` first). The member reads the

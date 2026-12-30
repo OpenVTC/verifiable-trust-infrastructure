@@ -32,9 +32,14 @@ pub struct StrandingFloor {
 }
 
 impl StrandingFloor {
+    /// Whether a room may have reached the floor, so that it may be its administrator's.
+    pub fn may_be_the_rooms(&self) -> bool {
+        self.floor <= PLAUSIBLE_EPOCH
+    }
+
     /// Whether the floor may be the room's own, and the member only behind its room.
     pub fn may_be_behind(&self) -> bool {
-        self.removed_at.is_none() && self.floor <= PLAUSIBLE_EPOCH
+        self.removed_at.is_none() && self.may_be_the_rooms()
     }
 }
 
@@ -90,10 +95,16 @@ pub async fn check_floor_repair(
     };
     let (floor, epoch) = (found.floor, found.epoch);
     if let Some(removed) = found.removed_at {
+        let why = if found.may_be_the_rooms() {
+            "may be the room administrator's decision about what it may still read, which is not \
+             undone here"
+        } else {
+            "is no epoch a room reaches, but which keys the room's administrator took from it is \
+             not known here, so it is left as it is: ask the administrator"
+        };
         return Err(AppError::Conflict(format!(
             "the member was removed from the room at epoch {removed}: the epoch floor held, \
-             {floor}, may be the room administrator's decision about what it may still read, \
-             which is not undone here"
+             {floor}, {why}"
         )));
     }
     if floor <= epoch {

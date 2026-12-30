@@ -15,6 +15,8 @@ const ROOM: &str = "did:webvh:QmRoom:rooms.example:northwind";
 const ALICE: &str = "did:key:zAlice";
 const FAY: &str = "did:key:zFay";
 const GUS: &str = "did:key:zGus";
+const HAL: &str = "did:key:zHal";
+const IDA: &str = "did:key:zIda";
 
 fn write_config(dir: &Path) -> PathBuf {
     let data_dir = dir.join("data");
@@ -88,17 +90,25 @@ async fn an_operator_finds_and_repairs_a_floor_that_keeps_a_member_from_reading(
     // The binary formats the store.
     let (ok, out) = vta(&config, &["contexts", "create", "--id", "rooms"]);
     assert!(ok, "{out}");
-    let (alice, fay, gus) = (
+    let (alice, fay, gus, hal, ida) = (
         Member::new(ROOM, ALICE).unwrap(),
         Member::new(ROOM, FAY).unwrap(),
         Member::new(ROOM, GUS).unwrap(),
+        Member::new(ROOM, HAL).unwrap(),
+        Member::new(ROOM, IDA).unwrap(),
     );
     let (ok, out) = vta(&config, &["room-floors", "list"]);
     assert!(ok && out.contains("No member's epoch floor"), "{out}");
     {
         let store = open(dir.path());
         let groups = store.keyspace(vta_keyspaces::ROOM_GROUPS).unwrap();
-        for (member, floor) in [(&alice, u32::MAX), (&fay, 3), (&gus, 8)] {
+        for (member, floor) in [
+            (&alice, u32::MAX),
+            (&fay, 3),
+            (&gus, 8),
+            (&hal, 7),
+            (&ida, u32::MAX),
+        ] {
             let mut room = SealedRoom::new(ROOM, RoomGroup::create(member.persona()).unwrap());
             for joiner in ["did:key:zBob", "did:key:zCarol"] {
                 let (_s, kp) = IdentitySnapshot::mint(joiner).unwrap();
@@ -116,23 +126,33 @@ async fn an_operator_finds_and_repairs_a_floor_that_keeps_a_member_from_reading(
                 .await
                 .unwrap();
         }
-        // Gus was removed at epoch 4, and the room went on.
+        // Gus and Ida were removed at epoch 4, and the room went on.
         let removal = serde_json::json!({ "epoch": 4, "removedAt": 1 });
-        let key = format!("room-removed/{ROOM}/{GUS}");
-        groups.insert(key, &removal).await.unwrap();
+        for gone in [GUS, IDA] {
+            let key = format!("room-removed/{ROOM}/{gone}");
+            groups.insert(key, &removal).await.unwrap();
+        }
         store.persist().await.unwrap();
     }
 
     let (ok, out) = vta(&config, &["room-floors", "list"]);
     assert!(ok && out.contains(ALICE) && !out.contains(FAY), "{out}");
-    assert!(
-        out.contains(GUS) && out.contains("removed: at epoch 4"),
-        "{out}"
-    );
-    assert!(
-        !out.contains("rooms keys commit"),
-        "no room is at 4294967295"
-    );
+    // What is said of each member, from its own block.
+    let of = |member: &str| {
+        let block = out.split("room:    ").find(|b| b.contains(member));
+        block
+            .unwrap_or_else(|| panic!("{member}: {out}"))
+            .to_owned()
+    };
+    let catch_up =
+        format!("pnm rooms keys commit --room {ROOM} --host <host URL> --host-did <host DID>\n");
+    assert!(of(HAL).contains(&catch_up), "{out}");
+    assert!(!of(HAL).contains("No room reaches"), "{out}");
+    // No room is at 4294967295: nothing to catch up with, and no administrator's decision.
+    assert!(!of(ALICE).contains("rooms keys commit"), "{out}");
+    assert!(of(ALICE).contains("ask the room's administrator before"));
+    assert!(of(GUS).contains("removed: at epoch 4; the floor may be the room administrator's"));
+    assert!(of(IDA).contains("removed: at epoch 4; no room reaches"));
 
     let repair = |member: &'static str, more: &[&'static str]| {
         let mut args = vec!["room-floors", "repair", "--room", ROOM, "--member", member];
@@ -147,10 +167,18 @@ async fn an_operator_finds_and_repairs_a_floor_that_keeps_a_member_from_reading(
         !ok && out.contains("Warning") && out.contains("--yes"),
         "{out}"
     );
+    assert!(out.contains("ask the room's administrator first"), "{out}");
+    assert!(!out.contains("administrator's own"), "{out}");
+    let (_, out) = repair(HAL, &["--reason", "client bug"]);
+    assert!(out.contains("administrator's own"), "{out}");
     let (ok, out) = repair(FAY, &["--yes", "--reason", "client bug"]);
     assert!(!ok && out.contains("not undone here"), "{out}");
     let (ok, out) = repair(GUS, &["--yes", "--reason", "client bug"]);
     assert!(!ok && out.contains("was removed from the room"), "{out}");
+    assert!(out.contains("administrator's decision"), "{out}");
+    let (ok, out) = repair(IDA, &["--yes", "--reason", "client bug"]);
+    assert!(!ok && out.contains("was removed from the room"), "{out}");
+    assert!(!out.contains("administrator's decision"), "{out}");
     let (ok, out) = repair(ALICE, &["--yes", "--to", "3", "--reason", "client bug"]);
     assert!(!ok && out.contains("not below epoch 3"), "{out}");
     assert!(repairs(dir.path()).await.is_empty());
