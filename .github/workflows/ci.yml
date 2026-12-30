@@ -1211,7 +1211,7 @@ jobs:
       && startsWith(github.head_ref, 'release-plz-')
       && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 240
     permissions:
       contents: read
     steps:

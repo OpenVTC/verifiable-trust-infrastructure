@@ -209,7 +209,7 @@ jobs:
       && (inputs.package != '' || needs.release-plz-prepare.outputs.pending != 'false')
       && !(needs.release-plz-verified.result == 'success' && needs.release-plz-verified.outputs.skip == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 240
     permissions:
       contents: read
     outputs:
