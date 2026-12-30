@@ -1277,6 +1277,17 @@ fn recipient_admin_acl_request(
     new_admin_acl_request(recipient_did, context_id, admin_label).claim_by(expires_at)
 }
 
+/// The DID document of the newest entry of `log`: a DID log is JSON Lines,
+/// one entry per version, oldest first.
+fn latest_document(log: &str) -> Result<Option<serde_json::Value>, String> {
+    let Some(newest) = log.lines().rfind(|line| !line.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let entry: serde_json::Value =
+        serde_json::from_str(newest).map_err(|e| format!("failed to parse DID log: {e}"))?;
+    Ok(entry.get("state").cloned())
+}
+
 /// The DID material of a context's DID, for a reprovision bundle.
 async fn context_did_material(
     client: &VtaClient,
@@ -1290,13 +1301,9 @@ async fn context_did_material(
 
     // Fetch the DID log and extract the DID document from it
     let log_resp = client.get_did_webvh_log(did_id).await?;
-    let (did_document, log_entry) = if let Some(ref log_str) = log_resp.log {
-        let parsed: serde_json::Value =
-            serde_json::from_str(log_str).map_err(|e| format!("failed to parse DID log: {e}"))?;
-        let doc = parsed.get("state").cloned();
-        (doc, Some(log_str.clone()))
-    } else {
-        (None, None)
+    let (did_document, log_entry) = match log_resp.log {
+        Some(log) => (latest_document(&log)?, Some(log)),
+        None => (None, None),
     };
 
     // Fetch all active key secrets for this context
@@ -1697,9 +1704,27 @@ mod tests {
     };
     use super::{
         admin_credential_candidates, context_admin_dids, create_request_for_path, deletion_outcome,
-        is_foreign_did_key, new_admin_acl_request, refuse_foreign_did_admin_key,
+        is_foreign_did_key, latest_document, new_admin_acl_request, refuse_foreign_did_admin_key,
     };
     use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
+
+    /// The bundle's document is the one the DID has now: the newest entry's,
+    /// whatever the number of entries or a line break at the end.
+    #[test]
+    fn the_document_is_the_newest_entrys() {
+        let log = "{\"versionId\":\"1-a\",\"state\":{\"v\":1}}\n\
+                   {\"versionId\":\"2-b\",\"state\":{\"v\":2}}\n";
+        let newest = Some(serde_json::json!({ "v": 2 }));
+        assert_eq!(latest_document(log).unwrap(), newest);
+        assert_eq!(latest_document(log.trim_end()).unwrap(), newest);
+        let first = log.lines().next().unwrap();
+        assert_eq!(
+            latest_document(first).unwrap(),
+            Some(serde_json::json!({ "v": 1 }))
+        );
+        assert_eq!(latest_document("\n").unwrap(), None);
+        assert!(latest_document("not json").is_err());
+    }
 
     /// An Ed25519 key whose public key is `[byte; 32]`, and its `did:key`.
     fn ed25519_key(key_id: &str, byte: u8, label: Option<&str>) -> (KeyRecord, String) {

@@ -376,7 +376,7 @@ mod tests {
     fn futures_executor_block_on(fut: impl std::future::Future<Output = Result<(), AppError>>) {
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
-        let mut fut = Box::pin(fut);
+        let mut fut = std::pin::pin!(fut);
         match fut.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(r) => r.expect("plaintext write succeeds"),
             std::task::Poll::Pending => panic!("plaintext set must complete without yielding"),

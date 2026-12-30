@@ -34,10 +34,11 @@
 //!
 //! Versions are allocated from [`super::Room::next_version`], monotonic **per room**. A
 //! write reads the room, takes the next number, writes the record, then writes the room
-//! back. That read-modify-write is not atomic across the two keyspaces, and the failure it
-//! can produce is a *skipped* version rather than a duplicated one — which is the direction
-//! it has to fail in, because `sinceVersion` only needs monotonicity, not density. A
-//! duplicate would make two records indistinguishable to a watermark; a gap costs nothing.
+//! back. The two writes are in different keyspaces and are not atomic, so a host that stops
+//! between them holds a record at a version the counter has not moved past. Every
+//! allocation therefore takes the higher of the counter and one past the highest version a
+//! record holds ([`next_free_version`]): `sinceVersion` needs monotonicity, and a
+//! duplicate would make two changes indistinguishable to a watermark. A gap costs nothing.
 
 use vti_common::error::AppError;
 use vti_common::identifier::validate_did;
@@ -884,6 +885,17 @@ pub async fn purge_room_rows(
     Ok(out)
 }
 
+/// The version the room's next change takes: its counter, or one past the highest version
+/// a record holds if the counter is behind that — a write that stored its record and never
+/// reached [`take_version`] (module docs). The room must be indexed ([`index::ensure`]), and
+/// the caller holds the record-write lock.
+async fn next_free_version(records: &KeyspaceHandle, room: &Room) -> Result<u64, AppError> {
+    let stored = index::highest_version(records, &room.room_id).await?;
+    Ok(stored.map_or(room.next_version, |v| {
+        room.next_version.max(v.saturating_add(1))
+    }))
+}
+
 /// Write a record, assigning it the room's next version.
 ///
 /// `expected_version` is an optional precondition:
@@ -982,11 +994,13 @@ pub async fn put_record(
         ));
     }
 
+    let version = next_free_version(records, &room).await?;
+
     // A new body is sealed for the version it is about to take, and that is recorded now —
     // the one moment it is known (rooms `_shared/0.1` `SealedRecord.version`: "MUST record
     // the version a body was sealed at when it stores it"). Whatever an earlier body at this
     // key was sealed at no longer applies.
-    record.sealed_version = record.sealed.as_ref().map(|_| room.next_version);
+    record.sealed_version = record.sealed.as_ref().map(|_| version);
     // The host's own times and first author (`rooms/records/put/0.5` Host items 16–17),
     // whichever put version wrote this: they are the host's metadata, not the writer's, so
     // what a caller supplied is replaced. A record's first version sets `createdAt` and
@@ -1006,7 +1020,7 @@ pub async fn put_record(
         }
     }
     record.body_stored_at = Some(now);
-    record.version = room.next_version;
+    record.version = version;
     record.updated_at = now;
 
     write_record_if_unchanged(records, room_id, existing_raw, existing.as_ref(), &record).await?;
@@ -1801,7 +1815,7 @@ pub async fn curate_record(
     // here: a host that predates the field may already have curated the record, so its
     // version need not be the one the body was sealed at. Unknown stays unknown, and readers
     // search for it.
-    record.version = room.next_version;
+    record.version = next_free_version(records, &room).await?;
     record.updated_at = now;
 
     // Conditional on the record still being the one `expected_version` was checked against,
@@ -1869,19 +1883,22 @@ pub async fn remove_pruned(
             "a prune that removes nothing leaves no mark".into(),
         ));
     }
+    index::ensure(records, room_id).await?;
+    // Read before anything is removed: the mark goes past every version a record holds,
+    // including one the counter never moved past (module docs).
+    let free = next_free_version(records, &get_room(rooms, room_id).await?).await?;
     let (_, mark) = update_room(rooms, room_id, |room| {
         let mark = crate::record_retention::RecordPrune {
-            version: room.next_version,
+            version: room.next_version.max(free),
             at: now,
             removed: keys.len() as u64,
         };
-        room.next_version += 1;
+        room.next_version = mark.version + 1;
         room.last_prune = Some(mark);
         room.updated_at = now;
         Ok(mark)
     })
     .await?;
-    index::ensure(records, room_id).await?;
     for key in keys {
         match get_record(records, room_id, key).await {
             Ok(existing) => remove_record(records, room_id, &existing).await?,
@@ -2070,6 +2087,111 @@ mod tests {
             created_by: None,
             body_stored_at: None,
         }
+    }
+
+    /// Run `write` as a host that stops after storing the record and before moving the
+    /// room's counter: the room row is put back as it was.
+    async fn stopping_before_the_counter<T>(
+        rooms: &KeyspaceHandle,
+        write: impl std::future::Future<Output = Result<T, AppError>>,
+    ) -> T {
+        let before = rooms.get_raw(room_key("r1")).await.unwrap().unwrap();
+        let out = write.await.unwrap();
+        rooms.insert_raw(room_key("r1"), before).await.unwrap();
+        out
+    }
+
+    /// A record stored without the counter moving keeps its version: the next write takes a
+    /// later one, and both records stay in the version-ordered listing.
+    #[tokio::test]
+    async fn a_put_after_a_lost_counter_write_takes_a_new_version() {
+        let (_d, rooms, rec) = open().await;
+        create_room(&rooms, &room("r1", Visibility::Open))
+            .await
+            .unwrap();
+        let a = stopping_before_the_counter(
+            &rooms,
+            put_record(&rooms, &rec, "r1", open_record("a"), None, 1),
+        )
+        .await;
+        let b = put_record(&rooms, &rec, "r1", open_record("b"), None, 2)
+            .await
+            .unwrap();
+
+        assert!(b.version > a.version, "{} then {}", a.version, b.version);
+        let listed = list_records_page(&rec, "r1", None, None, None, None)
+            .await
+            .unwrap();
+        let keys: Vec<&str> = listed.records.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["a", "b"]);
+        let after_a = list_records_page(&rec, "r1", None, Some(a.version), None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            after_a.records.len(),
+            1,
+            "a reader at `a` still learns of `b`"
+        );
+        assert_eq!(
+            get_room(&rooms, "r1").await.unwrap().next_version,
+            b.version + 1
+        );
+    }
+
+    /// The same for a curation: it must move the record past the version it already has, or
+    /// no `since_version` reader learns of it.
+    #[tokio::test]
+    async fn a_curation_after_a_lost_counter_write_takes_a_new_version() {
+        let (_d, rooms, rec) = open().await;
+        create_room(&rooms, &room("r1", Visibility::Open))
+            .await
+            .unwrap();
+        let a = stopping_before_the_counter(
+            &rooms,
+            put_record(&rooms, &rec, "r1", open_record("a"), None, 1),
+        )
+        .await;
+        let curated = curate_record(
+            &rooms,
+            &rec,
+            "r1",
+            "a",
+            Curation {
+                status: Some(RecordStatus::Retracted),
+                ..Default::default()
+            },
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(curated.version > a.version);
+    }
+
+    /// And for a prune's mark, which takes a version from the same counter.
+    #[tokio::test]
+    async fn a_prune_after_a_lost_counter_write_marks_a_new_version() {
+        let (_d, rooms, rec) = open().await;
+        create_room(&rooms, &room("r1", Visibility::Open))
+            .await
+            .unwrap();
+        put_record(&rooms, &rec, "r1", open_record("a"), None, 1)
+            .await
+            .unwrap();
+        let b = stopping_before_the_counter(
+            &rooms,
+            put_record(&rooms, &rec, "r1", open_record("b"), None, 2),
+        )
+        .await;
+        // The record removed is the older one, so `b` stays at its version.
+        let mark = remove_pruned(&rooms, &rec, "r1", &["a".to_string()], 3)
+            .await
+            .unwrap();
+        assert!(
+            mark.version > b.version,
+            "{} vs {}",
+            mark.version,
+            b.version
+        );
     }
 
     /// VTI-B158: a head computed with no record lock while records are written is

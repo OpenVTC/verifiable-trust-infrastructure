@@ -414,6 +414,18 @@ impl<'a> PlanStore<'a> {
         request: &ApplyRequest<'_>,
         now: i64,
     ) -> Result<ClaimedPlan, ClaimError> {
+        self.claim_under(preview_id, request, None, now).await
+    }
+
+    /// [`Self::claim`], recording the entry whose grant it is claimed under
+    /// ([`Plan::service_entry`]) in the same write.
+    pub async fn claim_under(
+        &self,
+        preview_id: &str,
+        request: &ApplyRequest<'_>,
+        service_entry: Option<&str>,
+        now: i64,
+    ) -> Result<ClaimedPlan, ClaimError> {
         for _ in 0..ATTEMPTS {
             let Some((mut plan, raw)) = self.get_raw(preview_id).await? else {
                 return Err(ClaimError::Refused(ApplyRefusal::Stale(
@@ -424,6 +436,7 @@ impl<'a> PlanStore<'a> {
                 .map_err(ClaimError::Refused)?;
             plan.begin_apply(now)
                 .map_err(|_| ClaimError::Refused(ApplyRefusal::Stale(StaleReason::Applied)))?;
+            plan.service_entry = service_entry.map(str::to_string);
             let mut batch = Batch::new();
             batch.require_unchanged(plan_key(preview_id), raw);
             batch.insert(plan_key(preview_id), &plan)?;

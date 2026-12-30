@@ -116,9 +116,9 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
     ),
     (
         "operations/did_webvh/key_roles.rs",
-        0,
         1,
-        "a creation asks for `key-mint` in its own way, and for `key-export` with another controller",
+        1,
+        "a creation asks for `key-mint` in its own way, and for `key-export` with another controller; the role only tells an administrator from a service under `context-did-create`",
     ),
     (
         "operations/did_webvh/mod.rs",

@@ -868,7 +868,9 @@ When adding a flow, add it here and a line to the root index.
 - **SSHSIG**: `keys/sign-sshsig/0.1` (git commit signing, `did-git-sign`) —
   the VTA builds the PROTOCOL.sshsig signed data from a digest + namespace and
   signs it as `SigningDomain::ProtocolDefined`, so it is not a general oracle
-  and is gated on its own `sign-sshsig` capability (`sign` also accepted).
+  and is gated on its own `sign-sshsig` capability. `sign` alone is still accepted
+  for a transition period, with a warning a day per caller and `capability=sign`
+  in the audit row; a later release refuses it.
   Never let it sign caller-supplied bytes; that would make the narrow grant
   equal to `sign`.
 - **JWS and certificate requests** (the VTC's VTA-held verifier identities,
@@ -1698,7 +1700,7 @@ When adding a flow, add it here and a line to the root index.
   `contextId`).
 - **Built-ins** (`vta_sdk::did_templates::BUILTIN_NAMES`, shipped with
   the SDK, always available): `ai-agent`, `ai-agent-peer`,
-  `ballot-box`, `did-host-didcomm`, `did-host-http`, `did-host-http-didcomm`,
+  `ballot-box`, `context-signer-ml-dsa-87`, `did-host-didcomm`, `did-host-http`, `did-host-http-didcomm`,
   `did-host-http-tsp`, `did-host-tsp`, `didcomm-mediator`,
   `dtg-witness`, `push-gateway`, `room`, `room-host`, `swiyu-verifier`, `trust-registry`, `vta-admin`, `vtc-group`, `vtc-host`, `vtc-host-classical` (`vtc-host` less its post-quantum slot, derived at load: a did:webs VTC's template). The `did-host-*` names encode
   the DID-document **shape** (`http` = WebVHHosting, `didcomm` =

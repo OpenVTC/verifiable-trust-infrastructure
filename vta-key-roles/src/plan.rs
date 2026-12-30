@@ -289,6 +289,13 @@ pub struct Plan {
     /// The bound step-up's approval, once given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<Approval>,
+    /// The entry whose `context-did-create` a creation was claimed under
+    /// (VTI-CTX-043), written with the claim: whoever finishes the apply makes
+    /// the identity its context's primary DID, and no step-up is owed for it.
+    /// It says nothing of a pending plan, whose next claim decides again, and
+    /// a decline clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_entry: Option<String>,
     /// What the method's apply publishes, computed with the preview so the
     /// approval binds exactly it (CONVENTIONS §6.1): for did:webvh, the signed
     /// first log entry and where it is published. Opaque to this crate. Held
@@ -346,6 +353,7 @@ impl Plan {
             expires_at: now.saturating_add(ttl_secs),
             state: PlanState::Pending,
             approval: None,
+            service_entry: None,
             prepared: None,
         }
     }
@@ -506,6 +514,8 @@ impl Plan {
             approver: approver.to_string(),
             at: now,
         };
+        // A person said no: an earlier claim's grant does not outlast it.
+        self.service_entry = None;
         Ok(())
     }
 
@@ -742,8 +752,9 @@ pub fn approval_floor(change: KeyChange, level: KeyAssuranceLevel) -> ApprovalFl
 
 /// Whether this VTA holds `change` for a bound step-up: wherever the floor
 /// says MUST, and wherever it says SHOULD — this VTA's policy takes every
-/// recommendation in §6.5, a level-2 creation included (VTI-KEY-180). A
-/// session elevation never answers it (CONVENTIONS §6.2).
+/// recommendation in §6.5, a level-2 creation included (VTI-KEY-180), except
+/// one claimed under a service's grant ([`Plan::service_entry`]). A session
+/// elevation never answers it (CONVENTIONS §6.2).
 pub fn requires_bound_step_up(change: KeyChange, level: KeyAssuranceLevel) -> bool {
     matches!(
         approval_floor(change, level).bound_step_up,

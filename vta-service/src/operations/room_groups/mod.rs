@@ -164,7 +164,8 @@ const JOINED: &str = "room-joined";
 /// `room-epoch-floor/<roomId>/<persona>` (`rooms/_shared/0.1` `EpochFloor`; trust-tasks-tf
 /// #869). Kept apart from the group row so it outlives whatever the group row is rewritten
 /// to, and kept for as long as anything is held for the room (item 4): it is what stops a
-/// rung or key below it being stored or derived again.
+/// rung or key below it being stored or derived again. It only rises, but for an operator's
+/// offline repair of one that keeps the member from reading at all ([`repair_floor`]).
 const EPOCH_FLOOR: &str = "room-epoch-floor";
 
 /// The last admission this owner applied, per owner: `room-admitted/<roomId>/<persona>`.
@@ -441,6 +442,7 @@ pub(crate) async fn record_removal_for_test(
 
 mod advance;
 mod custody;
+mod floor_repair;
 mod join;
 mod migrate;
 mod open;
@@ -449,6 +451,7 @@ mod search;
 
 pub use advance::*;
 pub use custody::*;
+pub use floor_repair::*;
 pub use join::*;
 pub use migrate::*;
 pub use open::*;

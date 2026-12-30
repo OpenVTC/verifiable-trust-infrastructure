@@ -13,12 +13,12 @@
 //!    flow end-to-end.
 //! 3. Read back the minted private key material via
 //!    `super::keys::get_key_secret` for inclusion in the sealed bundle.
-//! 4. Register the holder (`client_did`) as admin of the target context
-//!    via `super::acl::create_acl`.
-//! 5. Build + sign a `VtaAuthorizationCredential` (the VC type tag the
+//! 4. Build + sign a `VtaAuthorizationCredential` (the VC type tag the
 //!    VTA issues; see [`vta_sdk::provision_integration::credential`])
 //!    using the VTA's `{vta_did}#key-0` signing key (see
 //!    `vta_keys::load_vta_vc_issuance_signer`).
+//! 5. Register the holder (`client_did`) as admin of the target context
+//!    via `super::acl::create_acl`.
 //! 6. Assemble the [`TemplateBootstrapPayload`](vta_sdk::provision_integration::TemplateBootstrapPayload)
 //!    and seal it to the holder's X25519 (derived from `client_did`)
 //!    via `sealed_transfer::seal_payload`. Producer assertion is
@@ -1309,7 +1309,40 @@ async fn provision_integration_inner<W: WebsHostSource>(
     drop(config);
     let vta_trust = vta_keys::load_vta_trust_bundle(state, auth, &vta_did).await?;
 
-    // ── 5. Register the (possibly rolled-over) admin as admin ──────
+    // ── 5. Build + sign the VTA authorization VC ────────────────────
+    //
+    // On the caller's authority (at level 2 or 3 it must hold
+    // `sign-attestation`), so before the step that may hand its entry on.
+    // Should that step refuse, the credential goes no further than this fn.
+    let claim = VtaAuthorizationClaim {
+        // Subject is the long-term admin DID — `client_did` when no
+        // rollover, the VTA-minted DID when an `adminTemplate` was
+        // requested. Holders verify this VC offline at bundle open
+        // and install the matching keys from the `secrets` map.
+        id: admin_did.clone(),
+        admin_of: AdminOfClaim {
+            vta: vta_did.clone(),
+            context: context.clone(),
+            role: "admin".into(),
+        },
+        operator_of: Some(OperatorOfClaim {
+            did: integration_did.clone(),
+            template: template_name.clone(),
+        }),
+    };
+    let mut vc_params = VtaAuthorizationParams::new(claim);
+    if let Some(validity) = vc_validity {
+        vc_params = vc_params.with_validity(validity);
+    }
+
+    // Split key-use: `#key-0` issues the VC's Data-Integrity proof;
+    // `#sealed-transfer-0` signs the sealed-transfer producer assertion
+    // below. Keeping them disjoint means losing one doesn't void the
+    // other and each can rotate independently.
+    let vc_value =
+        vta_keys::issue_authorization_credential(state, auth, &vta_did, vc_params, origin).await?;
+
+    // ── 6. Register the (possibly rolled-over) admin as admin ──────
     //
     // ACL principal is `admin_did`: equals `client_did` when no
     // rollover, equals the freshly-minted VTA-derived DID when
@@ -1343,35 +1376,6 @@ async fn provision_integration_inner<W: WebsHostSource>(
     // key-role path handed off or retired only once the answer is recorded
     // (`rollover`): until then a failure leaves the holder able to send the
     // same request again.
-
-    // ── 6. Build + sign the VTA authorization VC ────────────────────
-    let claim = VtaAuthorizationClaim {
-        // Subject is the long-term admin DID — `client_did` when no
-        // rollover, the VTA-minted DID when an `adminTemplate` was
-        // requested. Holders verify this VC offline at bundle open
-        // and install the matching keys from the `secrets` map.
-        id: admin_did.clone(),
-        admin_of: AdminOfClaim {
-            vta: vta_did.clone(),
-            context: context.clone(),
-            role: "admin".into(),
-        },
-        operator_of: Some(OperatorOfClaim {
-            did: integration_did.clone(),
-            template: template_name.clone(),
-        }),
-    };
-    let mut vc_params = VtaAuthorizationParams::new(claim);
-    if let Some(validity) = vc_validity {
-        vc_params = vc_params.with_validity(validity);
-    }
-
-    // Split key-use: `#key-0` issues the VC's Data-Integrity proof;
-    // `#sealed-transfer-0` signs the sealed-transfer producer assertion
-    // below. Keeping them disjoint means a leak of one doesn't void the
-    // other and each can rotate independently.
-    let vc_value =
-        vta_keys::issue_authorization_credential(state, auth, &vta_did, vc_params, origin).await?;
 
     // Template side outputs: today we always ship the webvh log for the
     // integration DID if create_did_webvh produced one. Future template
@@ -2261,7 +2265,29 @@ async fn provision_admin_rotation(
     drop(config);
     let vta_trust = vta_keys::load_vta_trust_bundle(state, auth, &vta_did).await?;
 
-    // ── 2. Register admin in ACL ────────────────────────────────────
+    // ── 2. Build + sign the VTA authorization VC ────────────────────
+    //
+    // Before the caller's own entry is replaced, as on the TemplateBootstrap
+    // path (5). No `operator_of` — there is no integration DID to
+    // operate.
+    let claim = VtaAuthorizationClaim {
+        id: admin_did.clone(),
+        admin_of: AdminOfClaim {
+            vta: vta_did.clone(),
+            context: context.to_string(),
+            role: "admin".into(),
+        },
+        operator_of: None,
+    };
+    let mut vc_params = VtaAuthorizationParams::new(claim);
+    if let Some(validity) = vc_validity {
+        vc_params = vc_params.with_validity(validity);
+    }
+
+    let vc_value =
+        vta_keys::issue_authorization_credential(state, auth, &vta_did, vc_params, origin).await?;
+
+    // ── 3. Register admin in ACL ────────────────────────────────────
     //
     // Re-run safety: a second AdminRotation against the same admin_did
     // hits a Conflict — same handling as the TemplateBootstrap path.
@@ -2285,26 +2311,6 @@ async fn provision_admin_rotation(
     // AdminRotation always mints a fresh admin DID, so the ephemeral
     // `client_did` is always swapped out — once the bundle is sealed (step
     // 5.5), as on the TemplateBootstrap path.
-
-    // ── 3. Build + sign the VTA authorization VC ────────────────────
-    //
-    // No `operator_of` — there is no integration DID to operate.
-    let claim = VtaAuthorizationClaim {
-        id: admin_did.clone(),
-        admin_of: AdminOfClaim {
-            vta: vta_did.clone(),
-            context: context.to_string(),
-            role: "admin".into(),
-        },
-        operator_of: None,
-    };
-    let mut vc_params = VtaAuthorizationParams::new(claim);
-    if let Some(validity) = vc_validity {
-        vc_params = vc_params.with_validity(validity);
-    }
-
-    let vc_value =
-        vta_keys::issue_authorization_credential(state, auth, &vta_did, vc_params, origin).await?;
 
     let vta_url = state.config.read().await.public_url.clone();
 
@@ -2880,7 +2886,7 @@ mod tests {
     // tests under `tests/` can share them via the `test-support`
     // feature (review item 24).
 
-    fn mediator_template_vars() -> BTreeMap<String, Value> {
+    pub(super) fn mediator_template_vars() -> BTreeMap<String, Value> {
         let mut vars = BTreeMap::new();
         vars.insert("URL".into(), Value::String("https://mediator.test".into()));
         vars.insert(
@@ -3116,8 +3122,8 @@ mod tests {
         );
     }
 
-    /// Every built-in webvh template but the verifier one is an integration a
-    /// bundle can carry.
+    /// Every built-in webvh template is an integration a bundle can carry, but
+    /// the two that keep their update key out of the document.
     #[test]
     fn every_builtin_webvh_integration_template_has_the_bundle_shape() {
         for name in vta_sdk::did_templates::BUILTIN_NAMES {
@@ -3130,7 +3136,7 @@ mod tests {
             let shaped = templates::require_bundle_shape(name, &template);
             assert_eq!(
                 shaped.is_ok(),
-                *name != "swiyu-verifier",
+                !["context-signer-ml-dsa-87", "swiyu-verifier"].contains(name),
                 "{name}: {shaped:?}"
             );
         }

@@ -254,6 +254,7 @@ fn reject_refused(doc: &TrustTask<Value>, refused: Refused) -> TrustTaskOutcome 
             t::error_codes::NOT_RELEASABLE,
             "vta/contexts/secrets: the DID holds key material this VTA does not release",
         ),
+        Refused::Unavailable => reject_with(doc, RejectReason::Unavailable { retry_after: None }),
         // `Refused` is the operation's; a code it adds later is an internal
         // error here until 2.0 declares it.
         _ => reject_with(
