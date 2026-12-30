@@ -2,6 +2,55 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.87.7](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.87.6...vta-service-v0.87.7) — 2026-12-30
+
+
+### Fixed
+
+- Hold DID and key changes, passkeys and rooms to the rights of the entry (#3607)
+
+* fix(vta-sdk): refuse a key its DID document marks as revoked or expired
+
+  A key that a DID document marks as `revoked`, or gives an `expires` that has
+  passed, verifies no proof (VTI-KEY-127), whatever `created` the proof states
+  (VTI-KEY-135). `authorised_method` refuses it although the document lists it
+  under the proof's purpose. This is a security fix.
+
+  Any `revoked` counts, one still to come or not a time included, and so does
+  an `expires` that is not a time.
+
+- **health**: Fail /livez once the store is poisoned (Fig backport of #3101) (#3603)
+
+* fix(health): fail /livez once the store is poisoned (#3101)
+
+  fjall poisons a database when a flush, a journal write or a background
+  worker fails, and from then on refuses every write until the database is
+  reopened. Its own guidance (fjall::Error::Poisoned) is to let the
+  application crash and recover. /livez checked nothing but the HTTP
+  server, on the reasoning that a restart cures no storage trouble, so a
+  poisoned VTA stayed up, unready and refusing every write, until someone
+  restarted it: on the VTA Farm on 6 Dec 2026 that was 100 minutes, with
+  the readiness probe failing every 2 seconds and every sweeper, the audit
+  checkpoint and shutdown's persist failing alongside it. The restart
+  cleared it.
+
+  ReadinessProbe now records when its store check fails with Poisoned, and
+  ReadinessProbe::liveness answers 503 {"status":"storePoisoned"} from then
+  on. It runs the same cached check as readiness, so a deployment probing
+  only liveness still learns of it. Every other failure (a missing data
+  directory, a slow disk, a timed-out check, the mediator) leaves the
+  process live, as before: a restart cures none of them. The VTA and VTC
+  route /livez to it; vti_common::health::livez stays for a service with
+  no store.
+
+  The local store probe now flushes the journal before checking the data
+  directory, so a store that is both poisoned and missing its directory is
+  recognised as poisoned rather than masked by the directory check.
+
+  A test poisons a real fjall database (a flush into a removed tables
+  directory) and checks liveness fails.
+
+
 ## [0.87.6](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.87.5...vta-service-v0.87.6) — 2026-12-29
 
 

@@ -2,6 +2,24 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.47.4](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.47.3...vta-backup-v0.47.4) — 2026-12-30
+
+
+### Fixed
+
+- Hold DID and key changes, passkeys and rooms to the rights of the entry (#3607)
+
+* fix(vta-sdk): refuse a key its DID document marks as revoked or expired
+
+  A key that a DID document marks as `revoked`, or gives an `expires` that has
+  passed, verifies no proof (VTI-KEY-127), whatever `created` the proof states
+  (VTI-KEY-135). `authorised_method` refuses it although the document lists it
+  under the proof's purpose. This is a security fix.
+
+  Any `revoked` counts, one still to come or not a time included, and so does
+  an `expires` that is not a time.
+
+
 ## [0.47.3](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.47.2...vta-backup-v0.47.3) — 2026-12-29
 
 

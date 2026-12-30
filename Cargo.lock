@@ -11837,7 +11837,7 @@ dependencies = [
 
 [[package]]
 name = "vta-backup"
-version = "0.47.3"
+version = "0.47.4"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2 0.6.0",
@@ -11986,7 +11986,7 @@ dependencies = [
 
 [[package]]
 name = "vta-keyspaces"
-version = "0.44.3"
+version = "0.44.4"
 dependencies = [
  "vti-common",
 ]
@@ -12081,7 +12081,7 @@ dependencies = [
 
 [[package]]
 name = "vta-sdk"
-version = "0.94.4"
+version = "0.94.5"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -12152,7 +12152,7 @@ dependencies = [
 
 [[package]]
 name = "vta-service"
-version = "0.87.6"
+version = "0.87.7"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -12398,7 +12398,7 @@ dependencies = [
 
 [[package]]
 name = "vta-vault"
-version = "0.46.3"
+version = "0.46.4"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -12512,7 +12512,7 @@ dependencies = [
 
 [[package]]
 name = "vtc-service"
-version = "0.35.5"
+version = "0.35.6"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -12629,7 +12629,7 @@ dependencies = [
 
 [[package]]
 name = "vti-common"
-version = "0.70.3"
+version = "0.70.4"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-did-resolver-cache-sdk",
@@ -12774,7 +12774,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms"
-version = "0.41.2"
+version = "0.41.3"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
