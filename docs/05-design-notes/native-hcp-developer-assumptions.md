@@ -41,13 +41,16 @@ serves both; token end and revocation checks already fail closed (`instant_passe
 - **Assumption: "checked" is separate from "confirmed" and is not stored.** A grant taken back from the store is read at
   the VTA (`hcp/grants/read-own`) before anything is presented under it, on `restore_grants` or on first use. Reason:
   §3.5 says each grant is read after a restart. Fallback: none needed; this is the plan's own rule.
-- **Assumption: any refusal other than a dead-token code during the check leaves the handle in place, unchecked**, with
-  the error returned (a transient refusal must not destroy a valid grant); a dead-token code (`invalidToken`,
-  `grantRevoked`) ends it. A transport failure likewise leaves it unchecked and unusable until the check succeeds.
-  Fallback: end the handle on any refusal (fail closed, at the cost of the person connecting again).
+- **Assumption: only a refusal that says the grant is gone ends the handle during the check** (`invalidToken`,
+  `grantRevoked`, `grantExpired`, `renewalLapsed`, or `permissionDenied` not marked `retryable`). Any other leaves it in
+  place, unchecked, and is returned as `HcpError::PutOff` (a transient refusal must not destroy a valid grant); the VTA is
+  asked again only after its `retryAfter` (an hour at most) or a wait that doubles from 1 second to 5 minutes. A renewal
+  and a held request asked again follow the same rule. A transport failure likewise leaves it unchecked and unusable
+  until the check succeeds. Fallback: end the handle on any refusal (fail closed, at the cost of the person connecting again).
 - **Assumption: a persistent grant's record holds no token** (P2's rule, applied now since the record type is written
   once). On restore its token end is blank, so the existing fail-closed `runs_out_soon` renews it with the client's key
-  before use; a renewal refused ends the handle. Fallback: not storing persistent grants at all until P2.
+  before use; a renewal refused for good ends the handle, and one refused only for now keeps it. Fallback:
+  not storing persistent grants at all until P2.
 - **Assumption: the grant store write is synchronous inside the client's state lock.** Writes are small and rare (a
   grant, a renewal, a confirmation); the Azure backend already isolates its own thread. Fallback: `spawn_blocking` with
   the write ordered before the grant is reported.
@@ -404,11 +407,11 @@ Investigated (read the code, not assumed):
   `renew_grant`, `vta-service` routes `hcp/grants/elect` (management client only) and `hcp/grants/renew`
   (`trust_tasks/hcp.rs`), a persistent-asking request is held after approval until `electBy`, and the 24-hour token,
   `renewableUntil`, `renewalLapsed` (grant stays active) and `grantRevoked` are covered by `vta-hcp/src/c9_tests.rs`.
-- **The client already renewed, kept no token for a persistent record, ended a handle on any renewal refusal and
-  checked restored grants on first use** (step 2). Step 14 adds the asking API and the acceptance tests; the renewal
-  code is unchanged.
-- A restored persistent grant is renewed on its first use (`check_restored`), not inside `restore_grants`, so
-  `restore_grants` alone sends nothing for it.
+- **The client already renewed, kept no token for a persistent record, and checked restored grants before use** (step 2).
+  Step 14 added the asking API and the acceptance tests. Since then a renewal refused only for now no longer ends the
+  handle (`HcpError::PutOff`); only a refusal that says the grant is gone does.
+- A restored persistent grant is renewed by `restore_grants` (`check_restored`), or on its first use where the host does
+  not call that.
 - A grant counts as persistent from `election: persistent` or `grant.grantType: persistent`; one not elected comes back
   as `election: temporary` with a token and an `expiresAt`, and is kept, ended and restored as any temporary grant.
 
