@@ -2521,6 +2521,20 @@ What it does, and what it does not:
   (`vti-rooms-wasm`) applies it with `applyEpochFloor` and keeps it in its
   snapshot.
 - **It cannot be undone.** No party keeps a copy that brings the rungs back.
+- **A floor too high for the member to read at all is repaired offline.** VTAs released before the
+  rule above took a floor from the member's own client. One at or above the epoch
+  the member's group is at makes the VTA refuse the room's current records: the
+  member writes and cannot read (`beyondChain`). Stop the VTA, then
+  `vta room-floors list` names such members, and `vta room-floors repair --room
+  <did> --member <did> --reason <text>` removes the floor (`--to <epoch>` sets a
+  lower one). It says what it gives up and asks; it is audited
+  (`rooms.keys.floorRepaired`), and refused on a sealed VTA (`vta unseal` first). The member reads the
+  current epoch at once. Start the VTA and run `pnm rooms keys backfill --room
+  <did> --host-did <did>`: it fetches the older links the host still has, and the
+  room's real floor with them if the administrator pruned it. Until then the VTA
+  does not know of a prune. (To a VTA that was behind the room, the number
+  relayed may have been the room's real floor; the backfill brings that back.) A floor below the group's epoch is left alone: it may
+  be the administrator's. There is no such command for a VTA in an enclave.
 
 `pnm rooms prune` reads the room first (its epoch and retention policy), prints
 what becomes unreadable, and asks before sending; without a terminal it refuses
@@ -2772,6 +2786,7 @@ happened. `reason` is yours alone: it is never kept, signed or published.
 | `this VTA holds N AuthorityCredentials issued by room …` | Two credentials of one kind for one room; the oracle will not guess which to attenuate |
 | record "does not open", VTA reports an older epoch | A missed commit (§6). A read fetches it from the host itself; still refused (`cannotOpen`, `notDelivered`) means the host does not have it — the owner re-delivers it |
 | `rooms/keys/read:cannotOpen`, `beyondChain` | Written before the member joined, and the host keeps no epoch link that far back (§6). Nothing on the member's side recovers it |
+| `rooms/keys/open:unknownEpoch`, `beyondChain`, for a record just sealed at the current epoch | The member's VTA holds an epoch floor that is too high, taken from its client by an earlier version. Repair it offline with `vta room-floors repair` (§10.4) |
 | `an authority credential must name \`validUntil\`` | `rooms/owner/issue-authority` with no expiry. There is no default and no revocation — pick a window (§5.3) |
 | `no invitation presented for room …` | `key-package`/`welcome` without the VIC |
 | `the invitation names …, which is not a persona you may act as here` | The VIC names a DID this VTA does not hold for you — another context's persona, a DID it holds nothing for (the two read alike), or your client's own `did:key`. Invite the persona, and call from its context |

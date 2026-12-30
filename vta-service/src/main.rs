@@ -47,6 +47,7 @@ mod import_did;
 mod key_roles_cli;
 mod keys_cli;
 mod proof_sets_cli;
+mod room_floors_cli;
 mod services_cli;
 #[cfg(feature = "setup")]
 mod setup_wizard;
@@ -439,6 +440,48 @@ enum Commands {
     ProofSets {
         #[command(subcommand)]
         command: ProofSetsCommands,
+    },
+    /// Find and repair a room epoch floor that keeps a member from reading what
+    /// it writes, offline.
+    ///
+    /// Earlier versions took a floor from the member's own client. One at or
+    /// above the epoch the member's group is at refuses even the room's current
+    /// records, and nothing online lowers a floor.
+    /// Daemon must be stopped; `repair` is refused when sealed.
+    RoomFloors {
+        #[command(subcommand)]
+        command: RoomFloorsCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoomFloorsCommands {
+    /// List the members whose floor is at or above the epoch their group is at.
+    List,
+    /// Lower one member's floor (audited).
+    ///
+    /// Only a floor at or above the epoch the member's group is at: a lower one
+    /// may be the room administrator's prune, which is not undone here. Until
+    /// the VTA fetches from the room's host again, it no longer knows of a
+    /// prune. Key links the floor discarded are not restored by this.
+    Repair {
+        /// The room's DID (`vta room-floors list`).
+        #[arg(long)]
+        room: String,
+        /// The member's DID in the room (`vta room-floors list`).
+        #[arg(long)]
+        member: String,
+        /// The new floor, below the epoch the group is at. 0, no floor, lets
+        /// the host serve all it still has; give the room's own floor if you
+        /// know it.
+        #[arg(long, default_value_t = 0, value_name = "EPOCH")]
+        to: u32,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -2866,6 +2909,26 @@ async fn main() {
                     )
                     .await
                 }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::RoomFloors { command }) => {
+            // SEALED CHECK: repair writes the member's floor.
+            if !matches!(command, RoomFloorsCommands::List) {
+                check_seal(&cli.config).await;
+            }
+            let result = match command {
+                RoomFloorsCommands::List => room_floors_cli::run_list(cli.config).await,
+                RoomFloorsCommands::Repair {
+                    room,
+                    member,
+                    to,
+                    reason,
+                    yes,
+                } => room_floors_cli::run_repair(cli.config, room, member, to, reason, yes).await,
             };
             if let Err(e) = result {
                 eprintln!("Error: {e}");
