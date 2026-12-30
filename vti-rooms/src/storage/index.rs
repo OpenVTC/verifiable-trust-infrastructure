@@ -160,9 +160,15 @@ fn decode_leaf(raw: &[u8]) -> Option<(u64, Hash)> {
 /// Add to `batch` the index rows for record `old` becoming `new` at the same key —
 /// `None` for "not there". The caller puts the record row itself in the same batch.
 ///
-/// The room must be indexed ([`ensure`]) before the batch is built.
-pub(super) fn stage(
+/// The version row `old` leaves behind is removed only if it names `old`: two records may
+/// share a version until [`super::repair_shared_versions`] has seen the room, and the row
+/// is then the other's.
+///
+/// The room must be indexed ([`ensure`]) before the batch is built, and the caller holds
+/// the record-write lock.
+pub(super) async fn stage(
     batch: &mut Batch,
+    records: &KeyspaceHandle,
     room_id: &str,
     old: Option<&Record>,
     new: Option<&Record>,
@@ -172,7 +178,10 @@ pub(super) fn stage(
     if let Some(old) = old
         && new.is_none_or(|n| n.version != old.version)
     {
-        batch.remove(by_version_key(room_id, old.version));
+        let row = by_version_key(room_id, old.version);
+        if records.get_raw(row.clone()).await?.as_deref() == Some(old.key.as_bytes()) {
+            batch.remove(row);
+        }
     }
     match (old, new) {
         (_, Some(new)) => {
@@ -314,8 +323,8 @@ pub(super) async fn build_over(
 
     // A host that stopped between a record's write and the room's counter gave the next
     // record the same version. A version row names one key, so one of them is listed: the
-    // last by key, so that two builders agree. [`super::repair_shared_versions`] gives the
-    // other a version of its own.
+    // last by key, so that two builders agree. [`super::repair_shared_versions`] gives each a
+    // version of its own.
     let named: std::collections::HashMap<u64, &str> =
         rows.iter().map(|(k, v, _)| (*v, k.as_str())).collect();
     for (key, version, _) in &rows {
@@ -404,30 +413,77 @@ struct Leaf {
     hash: Hash,
 }
 
-/// The room's records that no listing by version returns, as `(version, key)` in that
-/// order, and the highest version any record of the room holds. A record is left out when
-/// the row of its version names another record, or was removed when that one moved on.
-pub(super) async fn unlisted(
+/// A version whose row does not account for every record at it: several records hold it, or
+/// its row is missing or names another record.
+pub(super) struct SharedVersion {
+    pub(super) version: u64,
+    /// The records at it, by key.
+    pub(super) keys: Vec<String>,
+    /// The record its row names, if that is one of `keys`: the one listings return.
+    pub(super) listed: Option<String>,
+}
+
+/// The room's [`SharedVersion`]s in order, and the highest version any record holds.
+pub(super) async fn shared_versions(
     records: &KeyspaceHandle,
     room_id: &str,
-) -> Result<(Vec<(u64, String)>, u64), AppError> {
+) -> Result<(Vec<SharedVersion>, u64), AppError> {
     ensure(records, room_id).await?;
-    let listed: std::collections::HashMap<Vec<u8>, Vec<u8>> = records
+    let rows: std::collections::HashMap<Vec<u8>, Vec<u8>> = records
         .prefix_iter_raw(by_version_prefix(room_id))
         .await?
         .into_iter()
         .collect();
-    let mut highest = 0;
-    let mut out = Vec::new();
+    let mut at = std::collections::BTreeMap::<u64, Vec<String>>::new();
     for leaf in load_leaves(records, room_id).await? {
-        highest = highest.max(leaf.version);
-        let row = listed.get(by_version_key(room_id, leaf.version).as_bytes());
-        if row.map(Vec::as_slice) != Some(leaf.key.as_bytes()) {
-            out.push((leaf.version, leaf.key));
-        }
+        at.entry(leaf.version).or_default().push(leaf.key);
     }
-    out.sort();
-    Ok((out, highest))
+    let highest = at.last_key_value().map_or(0, |(v, _)| *v);
+    let shared = at
+        .into_iter()
+        .filter_map(|(version, keys)| {
+            let row = rows.get(by_version_key(room_id, version).as_bytes());
+            let listed = keys
+                .iter()
+                .find(|k| row.map(Vec::as_slice) == Some(k.as_bytes()))
+                .cloned();
+            (keys.len() > 1 || listed.is_none()).then_some(SharedVersion {
+                version,
+                keys,
+                listed,
+            })
+        })
+        .collect();
+    Ok((shared, highest))
+}
+
+/// Add to `batch` the index rows for records `moved` from `version` to versions no record
+/// holds, where `version`'s row then names `stays`. The caller puts the records in it.
+pub(super) fn stage_moved(
+    batch: &mut Batch,
+    room_id: &str,
+    version: u64,
+    moved: &[Record],
+    stays: Option<&str>,
+) -> Result<(), AppError> {
+    let row = by_version_key(room_id, version);
+    match stays {
+        Some(key) => batch.insert_raw(row, key.as_bytes().to_vec()),
+        None => batch.remove(row),
+    };
+    for record in moved {
+        batch
+            .insert_raw(
+                leaf_key(room_id, &record.key),
+                encode_leaf(record.version, &leaf_of(room_id, record)?),
+            )
+            .insert_raw(
+                by_version_key(room_id, record.version),
+                record.key.as_bytes().to_vec(),
+            );
+    }
+    batch.insert(head_key(room_id), &HeadRow::stale())?;
+    Ok(())
 }
 
 /// Every leaf row of the room, ordered by key — the commitment's order.

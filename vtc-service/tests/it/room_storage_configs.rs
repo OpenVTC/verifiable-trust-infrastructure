@@ -1576,5 +1576,5 @@ async fn records_that_share_a_version_are_given_one_each() {
         .iter()
         .map(|r| (r.key.as_str(), r.version))
         .collect();
-    assert_eq!(listed, [("b", 1), ("a", 2)]);
+    assert_eq!(listed, [("a", 2), ("b", 3)]);
 }
