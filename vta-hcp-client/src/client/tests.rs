@@ -1591,6 +1591,62 @@ async fn an_unavailable_relinquish_keeps_the_grant() {
     ));
 }
 
+/// A held request asked again while the VTA is busy stays held: the person's
+/// decision is not lost, and the request is not sent before the wait is over.
+#[tokio::test]
+async fn a_held_request_refused_for_now_stays_held() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([held(&v, 1), refused(&v, "unavailable", "busy")]);
+    let (c, events) = observed(&vta);
+    let handle = granted_handle(&c).await;
+    c.ready_now(&handle).await;
+    let err = c.access_status(&handle).await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            HcpError::PutOff {
+                operation: Operation::Request,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let status = c.access_status(&handle).await.unwrap();
+    assert!(matches!(status, GrantStatus::Pending { .. }), "{status:?}");
+    assert_eq!(vta.sent().len(), 2, "not before the wait is over");
+    assert!(
+        !events
+            .events()
+            .iter()
+            .any(|e| matches!(e, HcpEvent::Ended { .. }))
+    );
+
+    c.ready_now(&handle).await;
+    vta.script([granted(&v)]);
+    let status = c.access_status(&handle).await.unwrap();
+    assert!(matches!(status, GrantStatus::Granted(_)), "{status:?}");
+    let sent = vta.sent();
+    assert_eq!(sent[2]["threadId"], sent[0]["threadId"]);
+}
+
+/// A held request the person declined, or that was held too long, ends.
+#[tokio::test]
+async fn a_held_request_refused_for_good_ends() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([held(&v, 1), refused(&v, "permissionDenied", "no")]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    c.ready_now(&handle).await;
+    let err = c.access_status(&handle).await.unwrap_err();
+    assert!(matches!(err, HcpError::Refused { .. }), "{err:?}");
+    assert!(matches!(
+        c.status(&handle).await,
+        Some(GrantStatus::Ended { .. })
+    ));
+}
+
 // ─── One-scan: the offer, the fetch, the push ─────────────────────────────
 //
 // Ported from the one-scan cases Brendan A. Miller and Alberto Leon wrote
