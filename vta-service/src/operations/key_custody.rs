@@ -1008,8 +1008,15 @@ pub const PENDING_KEY_DESTROYED_ACTION: &str = "did.keys.pendingDestroyed";
 /// a pending key is refused destruction, and its plan kept, if a custodian
 /// record already binds the plan's keys (the plan was applied and must not be
 /// reaped; keys only staged for a holder are left to the pass that destroys
-/// them, [`only_staged_by`](crate::operations::dids::role_keys::only_staged_by)) — and each destroyed key is audited with its public key, never its
-/// path. Its path is never allocated again, so nothing derives it afterwards.
+/// them, [`only_staged_by`](crate::operations::dids::role_keys::only_staged_by)).
+///
+/// A key with a custodian record of another plan is not this plan's to destroy
+/// either: the entry that publishes a key delivered to a holder has a plan of
+/// its own, which names that key. It is left alone, and not audited.
+///
+/// Each destroyed key is audited with its public key, never its path. Its path
+/// is never allocated again, so nothing derives it afterwards. Answers how many
+/// were destroyed.
 pub async fn destroy_pending_role_keys(
     keys_ks: &KeyspaceHandle,
     audit_sink: &vta_audit::SharedAuditSink,
@@ -1018,9 +1025,7 @@ pub async fn destroy_pending_role_keys(
     if plan.pending_keys.is_empty() {
         return Ok(0);
     }
-    let staged =
-        crate::operations::dids::role_keys::only_staged_by(keys_ks, &plan.preview_id).await?;
-    let Some(staged) = staged else {
+    if !crate::operations::dids::role_keys::only_staged_by(keys_ks, &plan.preview_id).await? {
         error!(
             security_alert = true,
             preview_id = %plan.preview_id,
@@ -1041,12 +1046,16 @@ pub async fn destroy_pending_role_keys(
             "plan `{}` has keys bound to an identity; it is not reaped",
             plan.preview_id
         )));
-    };
+    }
+    let mut destroyed = 0;
     for key in &plan.pending_keys {
-        // Recorded for a holder: destroyed with its record, not with the plan.
-        if key
-            .fragment()
-            .is_ok_and(|f| staged.iter().any(|id| id.ends_with(&format!("#{f}"))))
+        // Recorded as a key of the identity, by this plan or another: it goes
+        // with its record, not with the plan. A creation has no identity yet.
+        if let vta_key_roles::plan::PlanSubject::Identity { did } = &plan.subject
+            && let Ok(fragment) = key.fragment()
+            && crate::operations::dids::role_keys::binding(keys_ks, &format!("{did}#{fragment}"))
+                .await?
+                .is_some()
         {
             continue;
         }
@@ -1067,6 +1076,7 @@ pub async fn destroy_pending_role_keys(
                     Some(&detail),
                 )
                 .await;
+                destroyed += 1;
             }
             // `#[non_exhaustive]`: a pending key held some other way (level 3's
             // generated keys) needs its own destruction. Refuse rather than drop
@@ -1079,7 +1089,7 @@ pub async fn destroy_pending_role_keys(
             }
         }
     }
-    Ok(plan.pending_keys.len())
+    Ok(destroyed)
 }
 
 /// Audit action for a key bound to a role, refused a use its role does not

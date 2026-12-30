@@ -1323,19 +1323,15 @@ pub async fn plan_has_bound_keys(
     Ok(false)
 }
 
-/// The keys bound by the plan `preview_id` that were only ever staged for a
+/// Whether every key bound by the plan `preview_id` was only ever staged for a
 /// holder ([`stage_for_holder`]): published by no version, or destroyed since.
-/// `None` where one of its keys is anything else, or cannot be read: the plan
+/// `false` where one of its keys is anything else, or cannot be read: the plan
 /// was applied. The keys are not the plan's to destroy; the pass over the
 /// delivered rotations does (`did_webvh::key_roles_held`).
-pub async fn only_staged_by(
-    keys_ks: &KeyspaceHandle,
-    preview_id: &str,
-) -> Result<Option<Vec<String>>, AppError> {
-    let mut staged = Vec::new();
+pub async fn only_staged_by(keys_ks: &KeyspaceHandle, preview_id: &str) -> Result<bool, AppError> {
     for (_, raw) in keys_ks.prefix_iter_raw(BINDING_PREFIX).await? {
         let Ok(b) = serde_json::from_slice::<RoleBinding>(&raw) else {
-            return Ok(None);
+            return Ok(false);
         };
         if b.preview_id != preview_id {
             continue;
@@ -1348,11 +1344,10 @@ pub async fn only_staged_by(
                 .is_some_and(|r| r.status == KeyStatus::Revoked),
         };
         if !unpublished {
-            return Ok(None);
+            return Ok(false);
         }
-        staged.push(b.key_id);
     }
-    Ok(Some(staged))
+    Ok(true)
 }
 
 /// What [`activate_and_complete`] could not do.
