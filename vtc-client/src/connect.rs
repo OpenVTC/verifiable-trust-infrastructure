@@ -75,7 +75,8 @@ impl SessionIdentity {
     /// or, for a bundle, the first key that the identity's own DID document
     /// lists under `authentication` or, at key level 2 or 3, binds to
     /// `operational` (VTI-KEY-087) and that the bundle holds as an Ed25519 key.
-    /// Where it holds several, the document's order decides. The document is resolved through the process's shared DID
+    /// Where it holds several, the document's order decides. The document is resolved
+    /// through the process's shared DID
     /// resolver; [`Self::holder_key_in`] takes it from the caller.
     ///
     /// # Errors
@@ -146,9 +147,10 @@ impl SessionIdentity {
 /// request is an authentication, VTI-KEY-022) or, when the document separates
 /// its keys by role (key level 2 or 3), binds to `operational` (VTI-KEY-087),
 /// that the bundle holds as an Ed25519 key. A listed key it does not hold is
-/// passed over: while a rotation publishes the old key and the new, or an
-/// ML-DSA key stands first, the VTC accepts any of them. The key's fragment is never consulted: a persona whose keys
-/// are named by role, or by their multibase, is chosen the same as one whose
+/// passed over, and so is one marked as revoked or expired: a rotation publishes
+/// the old key and the new, and an ML-DSA key may stand first. The VTC accepts
+/// an Ed25519 key so listed, unless the DID declares the `pq` posture. The key's
+/// fragment is never consulted: a persona whose keys are named by role, or by their multibase, is chosen the same as one whose
 /// signing key is `#key-0`, and a key the document lists under no relationship
 /// (an ID-token key) is never taken.
 ///

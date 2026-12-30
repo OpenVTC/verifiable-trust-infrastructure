@@ -242,8 +242,9 @@ impl NodeKeyIds {
     /// Every key `document` lets its subject authenticate with, in document
     /// order: a key-role identity's `operational` keys, never one also bound
     /// to `attestation` or `authenticator`; a level-1 document's
-    /// `authentication` entries that are not `authenticator` keys. For a
-    /// holder of some of the keys, which during a rotation need not be the
+    /// `authentication` entries that are not `authenticator` keys. A key the
+    /// document marks as revoked or expired is left out, as a verifier refuses
+    /// it. For a holder of some of the keys, which during a rotation need not be the
     /// first. Empty when it lists none: a signing key does not stand in.
     ///
     /// # Errors
@@ -264,6 +265,7 @@ impl NodeKeyIds {
                 .map(|id| absolute(did, &id))
                 .collect()
         };
+        never.extend(ended_keys(did, document));
         keys.retain(|id| !never.contains(id));
         Ok(keys)
     }
@@ -413,6 +415,32 @@ fn role_keys(did: &str, document: &Value, role: &str) -> Vec<String> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .filter_map(entry_id)
+        .map(|id| absolute(did, &id))
+        .collect()
+}
+
+/// The ids of the methods `document` marks as revoked, or as expired by now,
+/// where it declares them or embeds them in `authentication`. Read as a
+/// verifier reads them (`trust_task_proof::has_ended`): any `revoked` counts,
+/// and an `expires` that is not a time.
+fn ended_keys(did: &str, document: &Value) -> Vec<String> {
+    let ended = |method: &&Value| {
+        method.get("revoked").is_some_and(|v| !v.is_null())
+            || method
+                .get("expires")
+                .filter(|v| !v.is_null())
+                .is_some_and(|at| {
+                    at.as_str()
+                        .and_then(|at| affinidi_time::parse_rfc3339(at).ok())
+                        .is_none_or(|at| at <= affinidi_time::now())
+                })
+    };
+    ["verificationMethod", "authentication"]
+        .iter()
+        .filter_map(|list| document.get(list)?.as_array())
+        .flatten()
+        .filter(ended)
         .filter_map(entry_id)
         .map(|id| absolute(did, &id))
         .collect()

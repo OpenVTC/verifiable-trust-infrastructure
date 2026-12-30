@@ -200,7 +200,9 @@ impl DidSecretsBundle {
     ///
     /// The first **held**, not the first listed: a rotation lists the old and
     /// the new key together for a while, and a hybrid identity may list its
-    /// ML-DSA key first. A verifier accepts any key so listed.
+    /// ML-DSA key first. A verifier accepts an Ed25519 key so listed, unless
+    /// the DID declares the `pq` posture: then no Ed25519 proof stands alone.
+    /// A key the document marks as revoked or expired is passed over.
     ///
     /// Not "the first Ed25519 key": a `did:webs` names every key by itself and
     /// a VTA also holds its pre-rotated successors, so position says nothing
@@ -606,6 +608,37 @@ mod tests {
         document["authentication"] = serde_json::json!(["#DOld", "#DSigning"]);
         assert!(bundle.lead_with_trust_task_signing_key(&document));
         assert_eq!(bundle.secrets[0].key_id, format!("{WEBS}#DSigning"));
+    }
+
+    /// A listed key that the document marks as revoked or expired is passed
+    /// over, for one listed after it too; one that expires later is not.
+    #[test]
+    fn a_revoked_or_expired_key_is_not_the_signing_key() {
+        for (member, at, ended) in [
+            ("revoked", "2026-01-01T00:00:00Z", true),
+            ("revoked", "9999-01-01T00:00:00Z", true),
+            ("expires", "2026-01-01T00:00:00Z", true),
+            ("expires", "not a time", true),
+            ("expires", "9999-01-01T00:00:00Z", false),
+        ] {
+            let mut bundle = webs_bundle();
+            bundle
+                .secrets
+                .push(entry(&format!("{WEBS}#DNext"), KeyType::Ed25519));
+            let mut document = webs_document();
+            document["authentication"] = serde_json::json!(["#DSigning", "#DNext"]);
+            document["verificationMethod"][0][member] = serde_json::json!(at);
+            let want = if ended { "#DNext" } else { "#DSigning" };
+            let chosen = bundle.trust_task_signing_key_for(&document).unwrap();
+            assert_eq!(chosen.key_id, format!("{WEBS}{want}"), "{member} {at}");
+
+            document["authentication"] = serde_json::json!(["#DSigning"]);
+            assert_eq!(
+                bundle.trust_task_signing_key_for(&document).is_none(),
+                ended,
+                "{member} {at}"
+            );
+        }
     }
 
     /// Neither an `authenticator` key of a persona nor, once roles separate the
