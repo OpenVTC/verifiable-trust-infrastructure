@@ -105,7 +105,7 @@ multibase = { workspace = true }
 # O(log n) membership change are not things to reimplement.
 openmls = { version = "0.9", optional = true }
 openmls_rust_crypto = { workspace = true, optional = true }
-openmls_basic_credential = { version = "0.6", optional = true }
+openmls_basic_credential = { version = "0.7", optional = true }
 openmls_traits = { version = "0.6", optional = true }
 tls_codec = { version = "0.5", optional = true }
 chacha20poly1305 = { workspace = true, optional = true }
