@@ -839,22 +839,24 @@ async fn voter_preamble<P: DeserializeOwned>(
     Ok((context, str_of(doc, "community").to_string()))
 }
 
-/// `vta/pcs/voter/read/0.8`: `vtc/elections/list/0.5`, `vtc/elections/show/0.8` or
+/// `vta/pcs/voter/read/0.9`: `vtc/elections/list/0.5`, `vtc/elections/show/0.9` or
 /// `vtc/elections/tombstones/show/0.1`, signed as the member (items 3 – 8), the `show` carrying the
 /// member's presentation of `membershipCredential` where the request names one, issued by
-/// `memberOf` where it names that (VTI-VOT-016); 0.7 and 0.6, which sign `show/0.6`, and of which
-/// only 0.7 signs a tombstone read; 0.3, which signs `list/0.3` or `show/0.3`; and 0.2, which signs
-/// `list/0.3` or `show/0.2`. The version the request names picks the reads signed.
-#[allow(deprecated)] // vta/pcs/voter/read/0.2 – 0.7 and the reads they sign: still served
+/// `memberOf` where it names that (VTI-VOT-016); 0.8, which signs `show/0.8`; 0.7 and 0.6, which
+/// sign `show/0.6`, and of which only 0.7 signs a tombstone read; 0.3, which signs `list/0.3` or
+/// `show/0.3`; and 0.2, which signs `list/0.3` or `show/0.2`. The version the request names picks
+/// the reads signed.
+#[allow(deprecated)] // vta/pcs/voter/read/0.2 – 0.8 and the reads they sign: still served
 pub(super) async fn handle_voter_read(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::voter::read::v0_8 as t;
+    use spec::voter::read::v0_9 as t;
     use vti_specs::vtc::elections::{
         list::v0_3 as list_0_3, list::v0_5 as list, show::v0_2 as show_0_2, show::v0_3 as show_0_3,
-        show::v0_6 as show_0_6, show::v0_8 as show, tombstones::show::v0_1 as tombstone,
+        show::v0_6 as show_0_6, show::v0_8 as show_0_8, show::v0_9 as show,
+        tombstones::show::v0_1 as tombstone,
     };
     let (_context, community) = match voter_preamble::<t::Payload>(state, auth, &doc).await {
         Ok(v) => v,
@@ -868,8 +870,10 @@ pub(super) async fn handle_voter_read(
         6
     } else if names::<spec::voter::read::v0_7::Payload>(&doc) {
         7
-    } else {
+    } else if names::<spec::voter::read::v0_8::Payload>(&doc) {
         8
+    } else {
+        9
     };
     let read = doc.payload["read"].as_str().unwrap_or_default();
     let payload = value_of(&doc, "payload");
@@ -909,6 +913,11 @@ pub(super) async fn handle_voter_read(
         ("show", 6 | 7) => (
             <show_0_6::Payload as trust_tasks_rs::Payload>::TYPE_URI,
             vta_sdk::schema_cache::check_payload::<show_0_6::Payload>(&payload)
+                .map_err(|e| e.to_string()),
+        ),
+        ("show", 8) => (
+            <show_0_8::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+            vta_sdk::schema_cache::check_payload::<show_0_8::Payload>(&payload)
                 .map_err(|e| e.to_string()),
         ),
         ("show", _) => (
@@ -994,6 +1003,9 @@ pub(super) async fn handle_voter_read(
         Ok(document) if version == 7 => {
             respond::<spec::voter::read::v0_7::Response>(&doc, json!({ "document": document }))
         }
+        Ok(document) if version == 8 => {
+            respond::<spec::voter::read::v0_8::Response>(&doc, json!({ "document": document }))
+        }
         Ok(document) => respond::<t::Response>(&doc, json!({ "document": document })),
         Err(e) => refuse(&doc, e, codes),
     }
@@ -1029,6 +1041,9 @@ pub(super) async fn handle_voter_register(
         TaskVersion::V0_5 => Registration::V0_6 {
             manifest_digest: doc.payload.get("manifestDigest").and_then(Value::as_str),
             small_group_confirmed: doc.payload["smallGroupConfirmed"] == true,
+            shown_crowd_floor:
+                doc.payload["ext"][crate::operations::pcs_voter::ELECTIONS_EXT]["crowdFloor"]
+                    .as_u64(),
         },
     };
     let version = if names::<spec::voter::register::v0_3::Payload>(&doc)

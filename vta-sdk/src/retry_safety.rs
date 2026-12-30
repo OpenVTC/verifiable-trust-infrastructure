@@ -724,6 +724,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_6, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_7, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_8, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_9, RetrySafe),
     // ── Member events engine (`vta/pcs/member/*`) ───────────────────────
     // Each request draws fresh blinding state and replaces the last for its classes, so a
     // retry must get the original document, whose answer the kept state unblinds.

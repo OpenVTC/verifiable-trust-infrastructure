@@ -1560,31 +1560,37 @@ digest = "sha256:ad9118f4f87571ac8c787e1fadda7c0e9b1e52157968bc2f5fe0b0509332738
 slug = "vta/pcs/voter/read"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/vta/pcs/voter/read/0.2"
-digest = "sha256:20df024d5d3c36aa8aa4afc95a3dc73f4d5cf78357c919fe4f68c94c5b8da8b9"
+digest = "sha256:533f6b99ba4c8eab0a9220f30c844a6cb35c120a8691b74c51f8d1ced152ce59"
 
 [[task]]
 slug = "vta/pcs/voter/read"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vta/pcs/voter/read/0.3"
-digest = "sha256:16b528c928bf284546773a3ca2cfe6abb819b7e711c43936abfa8fbbd06176e0"
+digest = "sha256:a0e8b540071b523cb751273d9092fa8ba06f8289308f68a620f38d801536e0b7"
 
 [[task]]
 slug = "vta/pcs/voter/read"
 version = "0.6"
 type_uri = "https://trusttasks.org/spec/vta/pcs/voter/read/0.6"
-digest = "sha256:3a9f608b4f5b742fbf88f1a1a23729c68559c289cb59321f747cd77ddb208b21"
+digest = "sha256:27c8d61822437e2c735acc1509402cb41491cb7592bde1f1f55dc4f4ab2d3fa9"
 
 [[task]]
 slug = "vta/pcs/voter/read"
 version = "0.7"
 type_uri = "https://trusttasks.org/spec/vta/pcs/voter/read/0.7"
-digest = "sha256:d324503260f94d4aaa6b90a2202efc87209152fda8cda2e376d5d96b9b3fc9ed"
+digest = "sha256:e3688fbd4401ff8fd945f524c2228d2a2f1b8f94c11a6589aecb4f88175d1887"
 
 [[task]]
 slug = "vta/pcs/voter/read"
 version = "0.8"
 type_uri = "https://trusttasks.org/spec/vta/pcs/voter/read/0.8"
-digest = "sha256:bf459b8a84f2dcfac1a9c563b928008ef43162c91f22c2bc7f0d3d30f31b2210"
+digest = "sha256:b65eff81044602e68cce967441ba071d0536068fc8079d33b5c85b98275b248a"
+
+[[task]]
+slug = "vta/pcs/voter/read"
+version = "0.9"
+type_uri = "https://trusttasks.org/spec/vta/pcs/voter/read/0.9"
+digest = "sha256:13dd0475c4c85a390663ef150fe48b792d39609706b8947592dc82f629958ecd"
 
 [[task]]
 slug = "vta/pcs/voter/receipt"
