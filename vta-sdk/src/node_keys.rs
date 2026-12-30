@@ -239,6 +239,35 @@ impl NodeKeyIds {
         }
     }
 
+    /// Every key `document` lets its subject authenticate with, in document
+    /// order: a key-role identity's `operational` keys, never one also bound
+    /// to `attestation` or `authenticator`; a level-1 document's
+    /// `authentication` entries that are not `authenticator` keys. For a
+    /// holder of some of the keys, which during a rotation need not be the
+    /// first. Empty when it lists none: a signing key does not stand in.
+    ///
+    /// # Errors
+    /// [`NodeKeyError::Malformed`] if its `keyRoles` or `keyAssurance` cannot
+    /// be read.
+    pub fn authentication_keys(did: &str, document: &Value) -> Result<Vec<String>, NodeKeyError> {
+        let mut never = role_keys(did, document, "authenticator");
+        let mut keys = if separates(did, document)? {
+            never.extend(role_keys(did, document, "attestation"));
+            role_keys(did, document, "operational")
+        } else {
+            document
+                .get("authentication")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(entry_id)
+                .map(|id| absolute(did, &id))
+                .collect()
+        };
+        keys.retain(|id| !never.contains(id));
+        Ok(keys)
+    }
+
     /// The key a node receives with (key agreement): a key-role identity's
     /// `messaging` key and nothing else — its first `keyAgreement` entry is
     /// never taken instead (VTI-KEY-081); a level-1 document's first

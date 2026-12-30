@@ -333,7 +333,10 @@ async fn require_operational(
             .get("verificationMethod")
             .and_then(Value::as_str)
             .ok_or(ReplyRefusal::Malformed)?;
-        require_approver_method(&document, method).map_err(|e| match e {
+        // The document names its keys without a `did:scid` locator, which the proof
+        // may carry (VTI-KEY-160).
+        let key = vta_sdk::did_scid::strip_src(method);
+        require_approver_method(&document, &key).map_err(|e| match e {
             ApproverMethodError::Malformed(member) => ReplyRefusal::RolesUnreadable(member),
             _ => ReplyRefusal::NotOperational {
                 method: method.to_string(),
@@ -981,6 +984,38 @@ mod tests {
         );
         // The operational key of the same document still answers.
         check(&vtc, &vtc.did, &answer(&vtc).await).await.unwrap();
+    }
+
+    /// A `did:scid` community at level 2 whose proof names its key with the
+    /// `src` locator: the document lists the key without one, and it is the same
+    /// key. Its attestation key is still refused.
+    #[tokio::test]
+    async fn a_level_2_did_scid_reply_may_carry_the_src_locator() {
+        use vta_signing::{Signer as _, SigningSecret};
+        let did = "did:scid:vh:1:QmScid";
+        let secret = || SigningSecret::ed25519([0x61; 32]);
+        let public = secret().public_key().to_multibase();
+        for (role, other, answers) in [
+            ("operational", "attestation", true),
+            ("attestation", "operational", false),
+        ] {
+            let document = json!({
+                "id": did,
+                "verificationMethod": [{ "id": format!("{did}#k"), "type": "Multikey",
+                    "controller": did, "publicKeyMultibase": public }],
+                "authentication": [format!("{did}#k")],
+                "keyAssurance": { "level": 2 },
+                "keyRoles": { role: [format!("{did}#k")], other: [format!("{did}#other")] },
+            });
+            let method = format!("{did}?src=a.example#k");
+            let vtc = FakeVtc::with_document(did, secret(), &method, document).await;
+            let got = check(&vtc, did, &answer(&vtc).await).await;
+            if answers {
+                got.unwrap();
+            } else {
+                assert_eq!(got.unwrap_err(), ReplyRefusal::NotOperational { method });
+            }
+        }
     }
 
     /// A document that declares level 2 but binds no roles is judged by role

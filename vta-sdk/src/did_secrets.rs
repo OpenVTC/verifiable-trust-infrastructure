@@ -178,7 +178,7 @@ impl DidSecretsBundle {
     ///
     /// This is the bundle's **first** Ed25519 entry, for a caller that holds
     /// the bundle but not the DID's document. A bundle built for a document
-    /// leads with the key the document lists for authentication
+    /// leads with a key the document lists for authentication
     /// ([`Self::lead_with_trust_task_signing_key`]; every provisioned bundle
     /// is, through `DidKeyMaterialV2::secrets_bundle`), so the first entry is
     /// that key. A caller that holds the document asks
@@ -191,39 +191,33 @@ impl DidSecretsBundle {
     }
 
     /// The bundle's Trust Task signing key as `document` — the current DID
-    /// document of [`Self::did`] — assigns it: the key it lists for
-    /// authentication, by role (VTI-KEY-150, [`crate::node_keys`]: a key-role
-    /// identity's `operational` key and nothing else, a level-1 document's
-    /// `authentication[0]`).
+    /// document of [`Self::did`] — assigns it: of the keys the document lists
+    /// for authentication, by role (VTI-KEY-150,
+    /// [`NodeKeyIds::authentication_keys`](crate::node_keys::NodeKeyIds::authentication_keys):
+    /// a key-role identity's `operational` keys and nothing else, a level-1
+    /// document's `authentication`), the first that the bundle holds as an
+    /// Ed25519 key.
+    ///
+    /// The first **held**, not the first listed: a rotation lists the old and
+    /// the new key together for a while, and a hybrid identity may list its
+    /// ML-DSA key first. A verifier accepts any key so listed.
     ///
     /// Not "the first Ed25519 key": a `did:webs` names every key by itself and
     /// a VTA also holds its pre-rotated successors, so position says nothing
-    /// about role. `None` when the document lists no authentication key or the
-    /// bundle does not hold the one it lists as an Ed25519 key — never another
-    /// key in its place, which would sign a proof no verifier accepts.
+    /// about role. `None` when the bundle holds none of the listed keys as an
+    /// Ed25519 key, or the document's roles cannot be read — never a key the
+    /// document does not list, which would sign a proof no verifier accepts.
     #[must_use]
     pub fn trust_task_signing_key_for(&self, document: &serde_json::Value) -> Option<&SecretEntry> {
         let did = crate::did_scid::strip_src(&self.did);
-        // The operational key alone: a Trust Task proof needs nothing else.
-        let authentication =
-            crate::node_keys::NodeKeyIds::operational_from_document(&did, document).ok()?;
-        // A document listing no `authentication` falls back to its signing key
-        // in `NodeKeyIds`; a Trust Task proof is an authentication proof, so
-        // only a key the document lists for it answers here.
-        let listed = document
-            .get("keyRoles")
-            .and_then(|r| r.get("operational"))
-            .is_some()
-            || document
-                .get("authentication")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|a| !a.is_empty());
-        if !listed {
-            return None;
-        }
-        self.secrets
+        crate::node_keys::NodeKeyIds::authentication_keys(&did, document)
+            .ok()?
             .iter()
-            .find(|e| e.key_id == authentication && matches!(e.key_type, KeyType::Ed25519))
+            .find_map(|id| {
+                self.secrets
+                    .iter()
+                    .find(|e| e.key_id == *id && matches!(e.key_type, KeyType::Ed25519))
+            })
     }
 
     /// Move the key [`Self::trust_task_signing_key_for`] picks to the front, so
@@ -601,6 +595,39 @@ mod tests {
         let mut no_auth = webs_document();
         no_auth.as_object_mut().unwrap().remove("authentication");
         assert!(webs_bundle().trust_task_signing_key_for(&no_auth).is_none());
+    }
+
+    /// While a rotation lists the old key and the new one, a bundle holding
+    /// only the new one signs with it, and leads with it.
+    #[test]
+    fn during_a_rotation_the_held_key_is_the_signing_key() {
+        let mut bundle = webs_bundle();
+        let mut document = webs_document();
+        document["authentication"] = serde_json::json!(["#DOld", "#DSigning"]);
+        assert!(bundle.lead_with_trust_task_signing_key(&document));
+        assert_eq!(bundle.secrets[0].key_id, format!("{WEBS}#DSigning"));
+    }
+
+    /// Neither an `authenticator` key of a persona nor, once roles separate the
+    /// keys, one also bound to `attestation` is taken when the bundle holds
+    /// nothing else.
+    #[test]
+    fn a_key_of_another_role_is_never_the_signing_key() {
+        for (role, level) in [("authenticator", 1), ("attestation", 2)] {
+            let mut document = webs_document();
+            document["authentication"] = serde_json::json!(["#DOld", "#DSigning"]);
+            document["keyAssurance"] = serde_json::json!({ "level": level });
+            document["keyRoles"] = serde_json::json!({ role: ["#DSigning"] });
+            if level == 2 {
+                document["keyRoles"]["operational"] = serde_json::json!(["#DOld", "#DSigning"]);
+            }
+            assert!(
+                webs_bundle()
+                    .trust_task_signing_key_for(&document)
+                    .is_none(),
+                "{role}"
+            );
+        }
     }
 
     /// A webvh bundle in the order every provisioning has written keeps it.
