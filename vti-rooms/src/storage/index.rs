@@ -220,6 +220,23 @@ async fn build(records: &KeyspaceHandle, room_id: &str) -> Result<(), AppError> 
     .map_err(|e| internal(room_id, e))??;
     rows.sort_by(|a, b| a.0.cmp(&b.0));
 
+    // A host that stopped between a record's write and the room's counter gave the next
+    // record the same version. A version row names one key, so one of them is listed: the
+    // last by key, so that two builders agree. [`super::repair_shared_versions`] gives the
+    // other a version of its own.
+    let named: std::collections::HashMap<u64, &str> =
+        rows.iter().map(|(k, v, _)| (*v, k.as_str())).collect();
+    for (key, version, _) in &rows {
+        if named.get(version) != Some(&key.as_str()) {
+            tracing::warn!(
+                room = room_id,
+                record = ?key,
+                version,
+                "two records of a room share a version; this one is left out of its listings"
+            );
+        }
+    }
+
     let wanted_leaves: std::collections::HashSet<Vec<u8>> = rows
         .iter()
         .map(|(k, _, _)| leaf_key(room_id, k).into_bytes())
@@ -249,9 +266,10 @@ async fn build(records: &KeyspaceHandle, room_id: &str) -> Result<(), AppError> 
     for chunk in rows.chunks(BUILD_CHUNK) {
         let mut batch = Batch::new();
         for (key, version, hash) in chunk {
-            batch
-                .insert_raw(leaf_key(room_id, key), encode_leaf(*version, hash))
-                .insert_raw(by_version_key(room_id, *version), key.as_bytes().to_vec());
+            batch.insert_raw(leaf_key(room_id, key), encode_leaf(*version, hash));
+            if named.get(version) == Some(&key.as_str()) {
+                batch.insert_raw(by_version_key(room_id, *version), key.as_bytes().to_vec());
+            }
         }
         apply(records, batch).await?;
     }
@@ -278,6 +296,32 @@ struct Leaf {
     key: String,
     version: u64,
     hash: Hash,
+}
+
+/// The room's records that no listing by version returns, as `(version, key)` in that
+/// order, and the highest version any record of the room holds. A record is left out when
+/// the row of its version names another record, or was removed when that one moved on.
+pub(super) async fn unlisted(
+    records: &KeyspaceHandle,
+    room_id: &str,
+) -> Result<(Vec<(u64, String)>, u64), AppError> {
+    ensure(records, room_id).await?;
+    let listed: std::collections::HashMap<Vec<u8>, Vec<u8>> = records
+        .prefix_iter_raw(by_version_prefix(room_id))
+        .await?
+        .into_iter()
+        .collect();
+    let mut highest = 0;
+    let mut out = Vec::new();
+    for leaf in load_leaves(records, room_id).await? {
+        highest = highest.max(leaf.version);
+        let row = listed.get(by_version_key(room_id, leaf.version).as_bytes());
+        if row.map(Vec::as_slice) != Some(leaf.key.as_bytes()) {
+            out.push((leaf.version, leaf.key));
+        }
+    }
+    out.sort();
+    Ok((out, highest))
 }
 
 /// Every leaf row of the room, ordered by key — the commitment's order.
