@@ -238,6 +238,10 @@ pub enum Refused {
     FailedPrecondition,
     /// `vta/contexts/secrets:notReleasable`.
     NotReleasable,
+    /// The framework's `unavailable`: a change to the DID is not finished, and
+    /// the keys its document lists cannot all be given until it is. Nothing is
+    /// released, no `bundleVersion` is used, and the producer asks again.
+    Unavailable,
     /// The node failed after the decision (a store, the key engine, the audit
     /// log): an internal error, never a refusal. Says nothing more.
     Internal,
@@ -262,6 +266,9 @@ impl From<Refused> for AppError {
             Refused::NotReleasable => {
                 AppError::Conflict(format!("{PREFIX}: the DID holds a key no caller may take"))
             }
+            Refused::Unavailable => vti_common::error::service_unavailable_error(format!(
+                "{PREFIX}: a change to the DID is not finished; ask again later"
+            )),
             Refused::Internal => AppError::Internal(format!("{PREFIX}: the release failed")),
         }
     }
@@ -500,6 +507,9 @@ impl RefusalNote {
     }
 }
 
+/// The condition behind [`Refused::Unavailable`].
+const CHANGE_UNFINISHED: &str = "change-unfinished";
+
 /// What a refusal is audited and logged with.
 struct Refusal<'a> {
     deps: &'a ExportDeps<'a>,
@@ -536,6 +546,16 @@ impl Refusal<'_> {
                 condition,
                 key = key.unwrap_or("-"),
                 "vta/contexts/secrets/2.0 refused under key-export"
+            );
+        } else if condition == CHANGE_UNFINISHED {
+            // Expected while a change is being published: no alert.
+            tracing::info!(
+                caller = %self.auth.did,
+                context = %self.context_id,
+                did = self.did.as_deref().unwrap_or("-"),
+                condition,
+                key = key.unwrap_or("-"),
+                "vta/contexts/secrets answered unavailable until the DID's change is finished"
             );
         } else if self.holds {
             tracing::warn!(
@@ -1425,17 +1445,15 @@ async fn read_did_document(deps: &ExportDeps<'_>, did: &str) -> Result<DidDocume
 /// the set a holder of record would be released, and the state of each (2.0
 /// `bundleVersion`).
 ///
-/// `Ok((candidates, fingerprint, withdrawn_only))`; `Err` names the condition
-/// and the key a record of which could not be read.
+/// `Err` names the condition and the key a record of which could not be read.
 #[cfg(feature = "webvh")]
-#[allow(clippy::type_complexity)]
 async fn scan_keys(
     deps: &ExportDeps<'_>,
     did: &str,
     records: &[vta_sdk::keys::KeyRecord],
     doc: &DidDocument,
     holder: Option<&str>,
-) -> Result<(Vec<Candidate>, String, bool), (&'static str, String)> {
+) -> Result<KeyScan, (&'static str, String)> {
     use vta_key_roles::rotate::{ScheduleSide, ScheduledState};
     use vta_sdk::did_secrets::select_secret_kid;
     use vta_sdk::keys::{KeyPurpose, KeyStatus};
@@ -1446,6 +1464,7 @@ async fn scan_keys(
     let mut withdrawn_only = true;
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut fingerprint: Vec<String> = Vec::new();
+    let mut leaving: Vec<String> = Vec::new();
     if doc.head.as_ref().is_some_and(|h| deactivated(&h.log)) {
         fingerprint.push("deactivated".into());
     }
@@ -1597,6 +1616,14 @@ async fn scan_keys(
         withdrawn_only = false;
         if scheduled == Some(ScheduledState::Retiring) || pending {
             fingerprint.push(format!("{kid}|retiring|{}", record.public_key));
+            if pending {
+                match pending_for_revocation(deps, &record.key_id).await {
+                    // A revoked key is withheld whatever else is held.
+                    Ok(true) => {}
+                    Ok(false) => leaving.push(kid),
+                    Err(_) => return Err(("marks-unreadable", record.key_id.clone())),
+                }
+            }
             continue;
         }
         // An `attestation` or `update` key is left out without refusing
@@ -1666,11 +1693,59 @@ async fn scan_keys(
             removed: false,
         });
     }
-    Ok((
+    Ok(KeyScan {
         candidates,
-        fingerprint.join("\n"),
-        held_any && withdrawn_only,
-    ))
+        fingerprint: fingerprint.join("\n"),
+        withdrawn_only: held_any && withdrawn_only,
+        leaving,
+    })
+}
+
+/// The first key of `leaving` the DID's current document still lists for a use
+/// (key agreement, or signing) that no released `active` key serves: what
+/// makes a bundle incomplete while the change removing the key is unfinished
+/// (2.0 Conformance item 8). Under `messaging_only` key agreement alone
+/// counts, since no other key is released.
+#[cfg(feature = "webvh")]
+fn left_without_a_key(
+    did: &str,
+    doc: &DidDocument,
+    candidates: &[Candidate],
+    leaving: &[String],
+    messaging_only: bool,
+) -> Option<String> {
+    let (document, log_did) = (doc.document.as_ref()?, doc.log_did.as_deref()?);
+    let uses = |kid: &str| -> Vec<bool> {
+        relationships_of(did, log_did, document, kid)
+            .into_iter()
+            .map(|r| r == "keyAgreement")
+            .filter(|agreement| *agreement || !messaging_only)
+            .collect()
+    };
+    let served: Vec<bool> = candidates
+        .iter()
+        .filter(|c| c.state == ReleaseState::Active && c.published.is_some())
+        .flat_map(|c| uses(&c.kid))
+        .collect();
+    leaving
+        .iter()
+        .find(|kid| uses(kid).iter().any(|u| !served.contains(u)))
+        .cloned()
+}
+
+/// What [`scan_keys`] reads of a DID's keys.
+#[cfg(feature = "webvh")]
+struct KeyScan {
+    /// The keys the answer carries.
+    candidates: Vec<Candidate>,
+    /// The DID's key state (what `bundleVersion` follows).
+    fingerprint: String,
+    /// Whether key material is held for the DID and every such key is
+    /// withdrawn.
+    withdrawn_only: bool,
+    /// The keys withheld only because an unfinished change, not a revocation,
+    /// removes them.
+    leaving: Vec<String>,
 }
 
 /// Whether a plan whose entry revokes a key (`vta/dids/keys/revoke`, or any
@@ -1717,7 +1792,7 @@ async fn fingerprint_now(deps: &ExportDeps<'_>, context_id: &str, did: &str) -> 
     scan_keys(deps, did, &records, &doc, None)
         .await
         .ok()
-        .map(|(_, f, _)| f)
+        .map(|scan| scan.fingerprint)
 }
 
 /// Step 3 of the module documentation, the task's own refusals in its order,
@@ -1807,11 +1882,15 @@ async fn read_did_keys(
         }
         None => None,
     };
-    let (candidates, fingerprint, withdrawn_only) =
-        match scan_keys(deps, &did, &records, &doc, holder).await {
-            Ok(scan) => scan,
-            Err((condition, key)) => return Err(refusal.deny(condition, Some(&key)).await),
-        };
+    let KeyScan {
+        candidates,
+        fingerprint,
+        withdrawn_only,
+        leaving,
+    } = match scan_keys(deps, &did, &records, &doc, holder).await {
+        Ok(scan) => scan,
+        Err((condition, key)) => return Err(refusal.deny(condition, Some(&key)).await),
+    };
     if withdrawn_only {
         return Err(refusal
             .task("every-key-withdrawn", None, Refused::FailedPrecondition)
@@ -1855,6 +1934,22 @@ async fn read_did_keys(
     } else {
         candidates
     };
+
+    // While a change to the DID is unfinished its document still lists the keys
+    // the change removes. An answer without them would read as "destroy them"
+    // to a holder that serves the DID now, so it is refused until the change
+    // ends (2.0 Conformance item 8).
+    if let Some(kid) = left_without_a_key(
+        &did,
+        &doc,
+        &candidates,
+        &leaving,
+        refusal.authority == Authority::ContextMessagingRelease,
+    ) {
+        return Err(refusal
+            .task(CHANGE_UNFINISHED, Some(&kid), Refused::Unavailable)
+            .await);
+    }
 
     // `notReleasable`: a key no caller may take (VTI-CTX-033 item 5).
     for c in &candidates {

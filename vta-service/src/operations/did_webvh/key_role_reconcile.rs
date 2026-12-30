@@ -30,7 +30,8 @@
 //! | yes | the base | — (self-published) | commit and activate: nothing left the VTA, and the change was approved |
 //! | yes | the base | the entry | commit and activate |
 //! | yes | the base | the base | publish the same full log again while fewer than [`REPUBLISH_ATTEMPTS`] attempts are recorded; confirmed → commit and activate |
-//! | yes | the base | no answer | wait; nothing known |
+//! | yes | the base | no answer, and the identity's public log is the base with the entry on top | commit and activate |
+//! | yes | the base | no answer otherwise | wait; nothing known |
 //! | yes | past the base, onto another entry | — | superseded once the host is read serving exactly the local log; otherwise left |
 //! | yes | neither (behind the base, or the base missing) | — | the host is read and recorded; left, `security_alert` |
 //! | unreadable | — | — | the host is read and recorded; left, `security_alert` |
@@ -1281,8 +1282,15 @@ async fn settle(
                 });
             }
         }
-        // No answer, or nothing served: nothing is known, nothing is sent.
+        // No answer the VTA can take. The log resolvers read still shows
+        // whether the entry was taken: a hosting service whose own DID the
+        // entry changes may serve it and yet sign no answer with a key it
+        // lists. Only the exact log, the base with this entry on top, says
+        // so; anything else leaves the change unknown, and nothing is sent.
         _ => {
+            if super::own_raise::host_serves_log(&head.record.did, &head.log, &full_log).await {
+                return complete(deps, plans, claimed, &head, &entry, &full_log).await;
+            }
             return Ok(Reconciled::Waiting {
                 host_version_id: None,
                 attempts: obs.publish_attempts,
