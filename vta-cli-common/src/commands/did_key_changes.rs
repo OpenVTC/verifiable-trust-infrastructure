@@ -213,6 +213,19 @@ fn describe(c: &Value) -> String {
             "  Service: {} — {did}\n",
             h["holder"].as_str().unwrap_or("-")
         ));
+        // Whoever has done what is waited for needs no notice of it.
+        let met = h["confirmations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|a| a["gate"] == c["waitingFor"]);
+        if c["state"] == "waitingForHolder" && !met {
+            let sent = match h["lastNoticeAt"].as_str() {
+                Some(at) => format!("last sent {at}"),
+                None => "not sent yet".to_string(),
+            };
+            out.push_str(&format!("  Notice:  {sent}\n"));
+        }
     }
     out
 }
@@ -305,6 +318,38 @@ mod tests {
         );
         assert!(text.contains("did:key:zB — has not answered"), "{text}");
         assert!(!text.contains("Old key:"), "{text}");
+    }
+
+    #[test]
+    fn an_open_change_says_whether_each_service_was_sent_its_notice() {
+        let mut change = json!({
+            "changeId": "urn:uuid:c",
+            "kind": "revocation",
+            "state": "waitingForHolder",
+            "waitingFor": "revoked",
+            "holders": [
+                { "holder": "did:key:zA", "confirmations": [],
+                  "lastNoticeAt": "2027-01-10T09:00:00Z" },
+                { "holder": "did:key:zB", "confirmations": [] },
+                { "holder": "did:key:zC", "confirmations": [
+                    { "gate": "revoked", "confirmedBy": "administrator" },
+                ]},
+            ],
+        });
+        let text = describe(&change);
+        assert!(
+            text.contains(
+                "did:key:zA — has not answered\n  Notice:  last sent 2027-01-10T09:00:00Z\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("did:key:zB — has not answered\n  Notice:  not sent yet\n"),
+            "{text}"
+        );
+        assert_eq!(text.matches("Notice:").count(), 2, "{text}");
+        change["state"] = json!("aborted");
+        assert!(!describe(&change).contains("Notice:"));
     }
 
     #[test]
