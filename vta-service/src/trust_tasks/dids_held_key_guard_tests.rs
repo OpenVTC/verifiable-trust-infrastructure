@@ -344,6 +344,28 @@ async fn vti_key_233_a_webvh_rotation_of_a_held_did_needs_the_acknowledgement() 
     refused_with(&b, holder_guard::Family::Webvh.would_strand_transport());
 }
 
+/// The VTA's own log is not guarded, also where the VTA is configured with that
+/// log's did:scid. A log of the same identity at another address is.
+#[tokio::test]
+async fn a_webvh_change_is_unguarded_for_the_own_log_alone() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    provisioned(&h, &did).await;
+    let id = vta_webvh::webvh_store::ScidIdentity::of(&did, true, true).unwrap();
+    vta_webvh::webvh_store::store_scid_identity(&h.state.webvh_ks, &id)
+        .await
+        .unwrap();
+    let scid = did.split(':').nth(2).unwrap();
+    let elsewhere = format!("did:webvh:{scid}:elsewhere.example");
+    let held = holder_guard::Family::Webvh.held_elsewhere();
+    for (own, guarded) in [(&did, false), (&id.scid_did, false), (&elsewhere, true)] {
+        h.state.config.write().await.vta_did = Some(own.clone());
+        let b = call_as(&h, &sa, ROTATE_KEYS, json!({ "did": did })).await;
+        assert_eq!(b.to_string().contains(held), guarded, "{own}: {b}");
+    }
+}
+
 /// VTI-KEY-233: `vta/webvh/dids/update` on a held DID is refused when its
 /// document drops a key, and only then; acknowledged, it is applied.
 #[tokio::test]
@@ -784,13 +806,15 @@ mod holder_records {
     }
 
     /// Releases at once all land: each lost race waits a moment and reads
-    /// again.
+    /// again. A race is lost only to a write that landed, so as many writers as
+    /// there are attempts all get through, however slow the machine is.
     #[tokio::test]
     async fn releases_at_once_are_all_recorded() {
         let h = H::new().await;
+        let writers = holder_record::WRITE_ATTEMPTS;
         let did = "did:webvh:QmMany:many.example";
         let (webvh, acl) = (&h.state.webvh_ks, &h.state.acl_ks);
-        let all = futures_util::future::join_all((0..40).map(|i| async move {
+        let all = futures_util::future::join_all((0..writers).map(|i| async move {
             let credential = format!("did:key:z6Mk{i}");
             holder_record::record_taken(webvh, acl, did, Some(&credential), None, "x").await
         }))
@@ -799,7 +823,7 @@ mod holder_records {
             done.unwrap();
         }
         let row = holder_record::row(webvh, did).await.unwrap();
-        assert_eq!(row.taken.len(), 40);
+        assert_eq!(row.taken.len(), writers as usize);
     }
 
     /// A credential its holder replaced (VTI-ACL-052) is read as it is now,
@@ -1324,6 +1348,110 @@ mod holder_records {
         assert!(message(&b).contains(OTHER), "{b}");
         let b = reconcile(&h, &sa).await;
         assert_eq!(b["payload"]["ext"].as_object().unwrap().len(), 1, "{b}");
+    }
+
+    /// After a restore, a slot reserved since the backup is not known to be an
+    /// orphan: the report says so and `retire-orphan` refuses, for a slot with a
+    /// DID and one without, until an operator ends the protection. A slot from
+    /// before the backup is retired as ever.
+    #[tokio::test]
+    async fn a_slot_newer_than_the_restored_backup_is_not_retired() {
+        use crate::operations::did_webvh::end_restore_protection;
+        use vta_sdk::protocols::did_management::servers::AFTER_BACKUP_EXT;
+        use vta_support::restore_gap;
+        let mut h = H::new().await;
+        let host = super::super::retire::hosted(&mut h).await;
+        let sa = Caller::super_admin();
+        let webvh = &h.state.webvh_ks;
+        let theirs = "did:webvh:QmAfter:webvh-host.test:after";
+        for (slot, did, at) in [
+            ("before", None, "2026-03-01T00:00:00Z"),
+            ("skewed", None, "2026-03-09T23:00:00Z"),
+            ("after", Some(theirs), "2026-03-11T00:00:00Z"),
+            ("reserved", None, "2026-03-12T00:00:00Z"),
+        ] {
+            host.list_slot(slot, did);
+            host.slot_created(slot, at);
+        }
+        let b = reconcile(&h, &sa).await;
+        assert!(b["payload"].get("ext").is_none(), "nothing restored: {b}");
+        assert!(
+            end_restore_protection(webvh, &h.state.audit_sink, &by_operator("x"))
+                .await
+                .is_err()
+        );
+
+        let backup = "2026-03-10T00:00:00Z";
+        restore_gap::widen(webvh, Some(affinidi_time::parse_rfc3339(backup).unwrap()))
+            .await
+            .unwrap();
+        let b = reconcile(&h, &sa).await;
+        assert_eq!(b["payload"]["hostOnly"].as_array().unwrap().len(), 4, "{b}");
+        let marked = b["payload"]["ext"][AFTER_BACKUP_EXT].as_array().unwrap();
+        let slots: Vec<_> = marked
+            .iter()
+            .map(|m| m["slotId"].as_str().unwrap())
+            .collect();
+        assert_eq!(slots, ["after", "reserved", "skewed"], "{b}");
+        assert!(
+            marked[0]["backupAt"]
+                .as_str()
+                .unwrap()
+                .starts_with("2026-03-10")
+                && marked[0]["createdAt"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("2026-03-11"),
+            "{b}"
+        );
+        for slot in slots {
+            let b = retire_orphan(&h, &sa, slot).await;
+            assert_eq!(b["payload"]["details"]["reason"], NOT_ORPHANED, "{b}");
+            assert!(message(&b).contains("end-restore-protection"), "{b}");
+        }
+        assert_eq!(host.deletes(), 0);
+        let b = retire_orphan(&h, &sa, "before").await;
+        assert_eq!(b["payload"]["retired"], true, "{b}");
+
+        // Known to be another party's, it is reported as that alone, and stays
+        // so when the protection ends.
+        hand_over(&h, theirs).await.unwrap();
+        let b = reconcile(&h, &sa).await;
+        assert_eq!(
+            b["payload"]["ext"][AFTER_BACKUP_EXT]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "{b}"
+        );
+        end_restore_protection(webvh, &h.state.audit_sink, &by_operator("all looked at"))
+            .await
+            .unwrap();
+        assert!(h.audit_text().await.contains("all looked at"));
+        let b = retire_orphan(&h, &sa, "reserved").await;
+        assert_eq!(b["payload"]["retired"], true, "{b}");
+        let b = retire_orphan(&h, &sa, "after").await;
+        assert!(message(&b).contains(OTHER), "{b}");
+        assert_eq!(host.deletes(), 2);
+
+        // A backup that does not say when it was made: any slot may be newer.
+        restore_gap::widen(webvh, None).await.unwrap();
+        let b = retire_orphan(&h, &sa, "before").await;
+        assert_eq!(b["payload"]["details"]["reason"], NOT_ORPHANED, "{b}");
+        // A row that does not read refuses too, and can be ended.
+        webvh
+            .insert_raw("restored:gap", b"{bad".to_vec())
+            .await
+            .unwrap();
+        let b = retire_orphan(&h, &sa, "before").await;
+        assert!(b["payload"].get("retired").is_none(), "{b}");
+        assert_eq!(host.deletes(), 2);
+        end_restore_protection(webvh, &h.state.audit_sink, &by_operator("x"))
+            .await
+            .unwrap();
+        let b = retire_orphan(&h, &sa, "before").await;
+        assert_eq!(b["payload"]["retired"], true, "{b}");
     }
 
     /// Registering an imported log with `force` may replace a newer one of the

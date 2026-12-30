@@ -1018,6 +1018,19 @@ enum WebvhCommands {
         /// Server identifier to delete
         id: String,
     },
+    /// End the protection of slots created after the backup this VTA was
+    /// restored from.
+    ///
+    /// Until then `servers/retire-orphan` refuses them: the restored VTA has no
+    /// record of a DID created since, which may well be in use. First run
+    /// `pnm did-mgmt servers reconcile` and account for each slot it lists as
+    /// newer than the backup; for one another party uses, record that with
+    /// `vta holders set-owner`, which protects it for good. Audited.
+    EndRestoreProtection {
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
     /// Create a did:webvh DID and publish to a WebVH server
     CreateDid {
         /// Target context ID
@@ -1242,6 +1255,19 @@ enum DidMgmtServerCommands {
         /// Server identifier to delete.
         id: String,
     },
+    /// End the protection of slots created after the backup this VTA was
+    /// restored from.
+    ///
+    /// Until then `servers/retire-orphan` refuses them: the restored VTA has no
+    /// record of a DID created since, which may well be in use. First run
+    /// `pnm did-mgmt servers reconcile` and account for each slot it lists as
+    /// newer than the backup; for one another party uses, record that with
+    /// `vta holders set-owner`, which protects it for good. Audited.
+    EndRestoreProtection {
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 /// `vta did-mgmt dids {…}` — DID lifecycle (offline).
@@ -1419,6 +1445,9 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     WebvhCommands::UpdateServer { id, label }
                 }
                 DidMgmtServerCommands::Delete { id } => WebvhCommands::DeleteServer { id },
+                DidMgmtServerCommands::EndRestoreProtection { reason } => {
+                    WebvhCommands::EndRestoreProtection { reason }
+                }
             },
             DidMgmtCommands::Dids { command } => match command {
                 DidMgmtDidCommands::Create {
@@ -1541,6 +1570,26 @@ enum HoldersCommands {
         /// Only this credential (`vta holders list`), not everything recorded.
         #[arg(long)]
         credential: Option<String>,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Say that a holder did what a key change waits for, when it cannot say so
+    /// itself (`pnm did-mgmt key-changes list` shows what each waits for).
+    /// Confirm only what you know: a key published before the service has it,
+    /// or removed while the service still uses it, cuts the service off.
+    Confirm {
+        did: String,
+        /// The change (`changeId`).
+        #[arg(long, value_name = "ID")]
+        change: String,
+        /// The holder: its credential, or its ACL entry if that is gone.
+        #[arg(long, value_name = "DID")]
+        holder: String,
+        /// What it did: `loaded`, `switched`, `retired`, or `revoked`, that it
+        /// destroyed the revoked keys.
+        #[arg(long, value_parser = ["loaded", "switched", "retired", "revoked"])]
+        gate: String,
         /// Why, for the audit row.
         #[arg(long)]
         reason: String,
@@ -2244,6 +2293,23 @@ async fn main() {
                     credential,
                     reason,
                 } => holders_cli::run_clear(cli.config, did, credential, reason).await,
+                HoldersCommands::Confirm {
+                    did,
+                    change,
+                    holder,
+                    gate,
+                    reason,
+                } => {
+                    use operations::dids::held_change::Gate;
+                    let gate = match gate.as_str() {
+                        "loaded" => Gate::Loaded,
+                        "switched" => Gate::Switched,
+                        "retired" => Gate::Retired,
+                        // The parser accepts these four alone.
+                        _ => Gate::Revoked,
+                    };
+                    holders_cli::run_confirm(cli.config, did, change, holder, gate, reason).await
+                }
                 HoldersCommands::SetOwner {
                     did,
                     vta,
@@ -3168,6 +3234,9 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
             webvh_cli::run_update_server(config_path, id, label).await
         }
         WebvhCommands::DeleteServer { id } => webvh_cli::run_remove_server(config_path, id).await,
+        WebvhCommands::EndRestoreProtection { reason } => {
+            webvh_cli::run_end_restore_protection(config_path, reason).await
+        }
         WebvhCommands::CreateDid {
             context,
             server,

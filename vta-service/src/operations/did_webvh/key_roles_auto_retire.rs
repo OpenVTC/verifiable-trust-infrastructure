@@ -21,8 +21,9 @@
 //! rotation's initiator — the plan's caller, recorded in the schedule row
 //! (`KeySchedule::initiated_by`) — and only while that authority still holds:
 //!
-//! - the initiator's ACL entry is read live (`check_acl_entry`: present and
-//!   not expired), and its role and act scope are what the retirement acts
+//! - the initiator's ACL entry is read live, by the rule a sign-in is
+//!   (`auth::backend::current_authority`: present, not expired, its device
+//!   neither disabled nor wiped), and its role and act scope are what the retirement acts
 //!   with: the identity in their reach and the role's cell (CONVENTIONS §7),
 //!   checked by the handler as for their request;
 //! - the operator's policy rules are evaluated for the request the VTA makes,
@@ -270,7 +271,7 @@ pub(crate) enum ReportClass {
     Deferred,
     /// The schedule records no initiator.
     NoInitiator,
-    /// The initiator holds no ACL entry.
+    /// The initiator has no access now.
     NoAclEntry,
     /// The identity is no longer held.
     IdentityGone,
@@ -368,16 +369,17 @@ fn deferred(why: impl Into<String>) -> Judged {
 }
 
 /// The initiator's authority as it stands now: their live ACL entry's role
-/// and act scope, as a session of theirs would carry it. `None` when no entry
-/// is present, or it has expired.
-async fn initiator_claims(deps: &AppendDeps<'_>, initiator: &str) -> Option<AuthClaims> {
-    let entry = vti_common::acl::check_acl_entry(deps.acl_ks, initiator)
+/// and act scope, as a session of theirs would carry it. `None` where they
+/// could not sign in ([`current_authority`](crate::auth::backend::current_authority)):
+/// no entry, one that has expired, or a device that was disabled or wiped.
+pub(super) async fn initiator_claims(deps: &AppendDeps<'_>, initiator: &str) -> Option<AuthClaims> {
+    let (role, allowed_contexts) = crate::auth::backend::current_authority(deps.acl_ks, initiator)
         .await
         .ok()?;
     Some(AuthClaims {
-        did: entry.did,
-        role: entry.role,
-        allowed_contexts: entry.allowed_contexts,
+        did: initiator.to_string(),
+        role,
+        allowed_contexts,
         ..Default::default()
     })
 }
@@ -425,7 +427,9 @@ fn read_plans(
     let type_uri = bare(vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2);
     let mut resume = None;
     for p in found {
-        if Some(p.preview_id.as_str()) == mine {
+        // This retirement's own, or the approval of a request, which changes
+        // nothing by itself (`payload_approval`).
+        if Some(p.preview_id.as_str()) == mine || p.roles.is_empty() {
             continue;
         }
         let own = p.caller == initiator && p.type_uri == type_uri && p.request_digest == digest;
@@ -496,7 +500,7 @@ async fn attempt(
             ReportClass::NoAclEntry,
             "permissionDenied",
             format!(
-                "the rotation's initiator {initiator} no longer holds an ACL entry here; the VTA \
+                "the rotation's initiator {initiator} no longer has access here; the VTA \
                  retires on the initiator's authority alone (CONVENTIONS §7, §12), so nothing is \
                  retired. Retire the predecessor by request (vta/dids/keys/retire)"
             ),
@@ -550,7 +554,8 @@ async fn attempt(
     let preview_id = match resume {
         Some(id) => id,
         None => {
-            let (outcome, _) = key_roles_retire::retire_scheduled(deps, stores, &auth, &raw).await;
+            let step = || key_roles_retire::retire_scheduled(deps, stores, &auth, &raw);
+            let (outcome, _) = crate::auth::standing::on_entry(state, &auth, step).await;
             match outcome {
                 Ok(KeyRoleRetire::Previewed { response, .. }) => {
                     match response["preview"]["previewId"].as_str() {
@@ -605,14 +610,15 @@ async fn attempt(
         return withheld(
             ReportClass::NoAclEntry,
             "permissionDenied",
-            format!("the rotation's initiator {initiator} no longer holds an ACL entry here"),
+            format!("the rotation's initiator {initiator} no longer has access here"),
         );
     };
     raw["previewId"] = json!(preview_id);
     if let Some(r) = policy(state, &auth, &raw).await {
         return r;
     }
-    let (outcome, _) = key_roles_retire::retire_scheduled(deps, stores, &auth, &raw).await;
+    let step = || key_roles_retire::retire_scheduled(deps, stores, &auth, &raw);
+    let (outcome, _) = crate::auth::standing::on_entry(state, &auth, step).await;
     match outcome {
         Ok(KeyRoleRetire::Applied(response)) => Judged {
             outcome: AutoRetired::Applied {

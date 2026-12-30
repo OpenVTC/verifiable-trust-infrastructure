@@ -105,8 +105,8 @@ pub struct ReconcileWebvhServerDidsResultBody {
     /// 14, all matched" rather than an empty screen that could equally mean the
     /// listing failed.
     pub in_both: u32,
-    /// Extension members (SPEC.md §4.5.1), [`OTHER_OWNER_EXT`] and
-    /// [`HELD_HERE_EXT`] among them.
+    /// Extension members (SPEC.md §4.5.1), [`OTHER_OWNER_EXT`],
+    /// [`HELD_HERE_EXT`] and [`AFTER_BACKUP_EXT`] among them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext: Option<serde_json::Value>,
 }
@@ -183,6 +183,42 @@ impl HeldHereSlot {
     }
 }
 
+/// The `ext` member of a reconcile report naming the `hostOnly` slots that may
+/// be of DIDs this VTA created after the backup it was restored from: it has no
+/// record of them for that reason, and they may be in use. An array of
+/// [`AfterBackupSlot`]; `servers/retire-orphan` refuses each of them until an
+/// operator ends that protection (`vta did-mgmt servers
+/// end-restore-protection`).
+pub const AFTER_BACKUP_EXT: &str = "org.openvtc.after-backup";
+
+/// One entry of [`AFTER_BACKUP_EXT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct AfterBackupSlot {
+    /// The slot, as its `hostOnly` entry names it.
+    pub slot_id: String,
+    /// When it was reserved, by the host's clock (RFC 3339).
+    pub created_at: String,
+    /// When the backup was made (RFC 3339). Absent: it does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_at: Option<String>,
+}
+
+impl AfterBackupSlot {
+    pub fn new(
+        slot_id: impl Into<String>,
+        created_at: impl Into<String>,
+        backup_at: Option<String>,
+    ) -> Self {
+        Self {
+            slot_id: slot_id.into(),
+            created_at: created_at.into(),
+            backup_at,
+        }
+    }
+}
+
 /// The members of `ext[name]`, none where it is absent or does not read.
 fn ext_items<T: serde::de::DeserializeOwned>(
     ext: Option<&serde_json::Value>,
@@ -194,6 +230,13 @@ fn ext_items<T: serde::de::DeserializeOwned>(
 }
 
 impl ReconcileWebvhServerDidsResultBody {
+    /// The `hostOnly` slots that may be newer than the backup this VTA was
+    /// restored from ([`AFTER_BACKUP_EXT`]). As for the others, the VTA refuses
+    /// to retire them whether or not this build can read them.
+    pub fn after_backup_slots(&self) -> Vec<AfterBackupSlot> {
+        ext_items(self.ext.as_ref(), AFTER_BACKUP_EXT)
+    }
+
     /// The `hostOnly` slots whose DID this VTA holds ([`HELD_HERE_EXT`]). As
     /// for [`Self::other_owner_slots`], the VTA refuses to retire them whether
     /// or not this build can read them.

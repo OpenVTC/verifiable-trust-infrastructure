@@ -28,6 +28,7 @@ use crate::auth::AuthClaims;
 use crate::keys::paths::peek_path_counter;
 use crate::operations::did_webvh::concurrency::{DID_UPDATE_LOCKS, RecordSnapshot};
 use crate::operations::did_webvh::webvh_keys::{self, WebvhKeyHandle, WebvhKeyRole};
+use crate::operations::key_authority::{self, Change, Needs};
 use crate::webvh_store;
 
 /// Plan an update without performing it: run the real path up to — and not
@@ -542,6 +543,32 @@ fn is_agent_name(v: &serde_json::Value, domain: &str, name: &str) -> bool {
     host.eq_ignore_ascii_case(domain) && local == name
 }
 
+/// Ask `auth` for what a change to the DID of `record` `needs`: a plan records in
+/// `authorized` that they are missing, an update is refused.
+async fn judge_key_authority(
+    auth: &AuthClaims,
+    record: &vta_sdk::webvh::WebvhDidRecord,
+    mode: Mode,
+    needs: Needs,
+    authorized: &mut bool,
+) -> Result<(), UpdateDidWebvhError> {
+    if mode == Mode::Execute {
+        return key_authority::require(
+            auth,
+            Some(&record.context_id),
+            Some(&record.did),
+            needs.change,
+            "a change to a DID",
+        )
+        .await
+        .map_err(UpdateDidWebvhError::from_key_authority);
+    }
+    *authorized &= key_authority::holds(auth, needs)
+        .await
+        .map_err(UpdateDidWebvhError::from_key_authority)?;
+    Ok(())
+}
+
 /// Whether [`run_update`] stops at the last read or goes on to commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -878,7 +905,10 @@ async fn run_update(
     // context), so a requester that held neither on its own token passes here iff
     // an approver conferred them. This is what lets a purely unprivileged agent
     // execute a task an approver blessed.
-    let requester_authorized =
+    //
+    // And its entry must carry the rights to change a DID (`key_authority`): one
+    // narrowed without them is, like any other, a requester to be approved.
+    let mut requester_authorized =
         auth.require_admin().is_ok() && auth.has_context_access(&record.context_id);
     match mode {
         // A dry-run reveals only the public DID-document diff and reserves
@@ -900,6 +930,13 @@ async fn run_update(
         }
         Mode::Execute => {}
     }
+    let mut needs = Needs {
+        change: Change::Other,
+        own: key_authority::is_own(auth, &record.did)
+            .await
+            .map_err(UpdateDidWebvhError::from_key_authority)?,
+    };
+    judge_key_authority(auth, &record, mode, needs, &mut requester_authorized).await?;
 
     // 2a. Only a single-key (level-1) identity is this path's to change. A
     //     key-role identity's history is written by the key-role log append
@@ -1178,6 +1215,7 @@ async fn run_update(
     //     decides who authenticates as the DID. Where the DID is itself an
     //     access-control subject here, that takes authority over its entry,
     //     not over its context alone. In a plan as in the update it plans.
+    //     And it asks the caller for the right to give a key out.
     if keys_from == KeysFrom::Caller
         && let Some(doc) = &new_doc
         && !crate::operations::subject_authority::brought_in(&prior_document, doc, &record.did)
@@ -1198,6 +1236,8 @@ async fn run_update(
                 other => other.to_string(),
             })
         })?;
+        needs.change = Change::TakesIn;
+        judge_key_authority(auth, &record, mode, needs, &mut requester_authorized).await?;
     }
 
     // A document that takes a key, or a use of one, from the DID gives nobody
@@ -1833,8 +1873,20 @@ async fn run_update(
             path_counter_pin,
             subject_context: record.context_id.clone(),
             requester_authorized,
+            needs,
         }));
     }
+
+    // Asked once, here: the hosts were read above, and a change that is
+    // committed below is published whatever its caller loses.
+    crate::auth::standing::recheck(auth)
+        .await
+        .map_err(|e| match e {
+            crate::error::AppError::Forbidden(why) | crate::error::AppError::Unauthorized(why) => {
+                UpdateDidWebvhError::SubjectAuthority(why)
+            }
+            e => UpdateDidWebvhError::Persistence(format!("ask about the caller: {e}")),
+        })?;
 
     // 12. Persist new log + new key handles + updated record.
     let new_log_jsonl = state_to_jsonl(result.state())?;

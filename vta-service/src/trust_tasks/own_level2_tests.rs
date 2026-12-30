@@ -717,23 +717,38 @@ mod hybrid_replies {
                     did: did.clone(),
                     role: Role::Admin,
                     allowed_contexts: Vec::new(),
-                    session_id: "sess".into(),
+                    session_id: "internal:test".into(),
                     access_expires_at: 0,
                     issued_at: 0,
-                    amr: vec![],
+                    amr: vec!["internal".into()],
                     acr: "aal2".into(),
                 },
                 key: vta_sdk::trust_task_sign::HolderKey::from_did_key(&did, seed).unwrap(),
             }
         }
 
+        /// One asking on its own stored entry, as setup writes it for the
+        /// first administrator: nothing narrowed, nothing granted.
+        async fn first_of(state: &AppState) -> Self {
+            let mut admin = Self::new();
+            admin.auth.session_id = "a-session".into();
+            admin.auth.amr = vec!["did".into()];
+            let entry = AclEntry::new(&admin.auth.did, Role::Admin, "cli:bootstrap-admin");
+            crate::acl::store_acl_entry(&state.acl_ks, &entry)
+                .await
+                .unwrap();
+            admin
+        }
+
         async fn posture(&self, state: &AppState, payload: Value) -> Value {
-            let out = crate::trust_tasks::dids_posture::handle_posture_set(
+            use crate::auth::standing::{ClaimsSource, with_dispatch};
+            let asked = crate::trust_tasks::dids_posture::handle_posture_set(
                 state,
                 &self.auth,
                 doc_with(&self.auth.did, POSTURE, payload),
-            )
-            .await;
+            );
+            let out =
+                with_dispatch(state, ClaimsSource::Unbacked, &self.auth, Vec::new(), asked).await;
             serde_json::from_slice(&out.body).unwrap()
         }
 
@@ -846,7 +861,8 @@ mod hybrid_replies {
         }
 
         /// The booted level-2 VTA moved to `hybrid` through
-        /// `vta/dids/posture/set` alone: no switch, no restart.
+        /// `vta/dids/posture/set` alone, asked by its first administrator: no
+        /// switch, no restart.
         async fn raised_in_place() -> (Self, String) {
             let mut h = Self::booted().await;
             let reply: Value = serde_json::from_slice(&signed_now(&h.state).await.body).unwrap();
@@ -857,7 +873,8 @@ mod hybrid_replies {
             assert_eq!(reply["proof"]["verificationMethod"], json!(h.operational()));
 
             h.state.config.write().await.crypto.pq_hybrid_didcomm = true;
-            Admin::new()
+            Admin::first_of(&h.state)
+                .await
                 .set_posture(&h.state, json!({ "did": h.did, "posture": "hybrid" }))
                 .await;
             let operational = h.operational();
@@ -1393,8 +1410,9 @@ mod hybrid_replies {
                 .await;
             server
         };
+        let own = crate::operations::internal_authority::claims_everywhere("internal:test");
         let send = async |server: &MockServer, doc: Value| {
-            Outbound::from_app_state(&h.state, h.state.did_resolver.as_ref().unwrap())
+            Outbound::from_app_state(&h.state, h.state.did_resolver.as_ref().unwrap(), &own)
                 .with_https_base(Some(server.uri()))
                 .rest_only()
                 .send(&h.did, doc, ReplyTrust::SignedByRecipient)

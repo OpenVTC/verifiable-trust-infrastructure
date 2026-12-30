@@ -99,15 +99,21 @@ impl DidVmResolver {
         purpose: ProofPurpose,
     ) -> Result<[u8; 96], AppError> {
         use serde_json::Value;
-        use vta_sdk::trust_task_proof::purpose::{
-            authorised_method, check_did_key_method, split_vm,
-        };
+        use vta_sdk::trust_task_proof::purpose::{authorised_method, split_vm};
         let refused = |e: DataIntegrityError| {
             AppError::Validation(format!("verification method refused: {e}"))
         };
-        let (base_did, _) = split_vm(vm).map_err(refused)?;
-        if base_did.starts_with("did:key:") {
-            check_did_key_method(vm).map_err(refused)?;
+        let (base_did, fragment) = split_vm(vm).map_err(refused)?;
+        if let Some(id) = base_did.strip_prefix("did:key:") {
+            // Not `check_did_key_method`: it accepts the keys Data Integrity's
+            // own resolver decodes, and a BLS12-381 key is not one of them.
+            // The rule is the same: a did:key's one method is its own key, and
+            // the decode below takes a G2 key and nothing else.
+            if fragment != id {
+                return Err(AppError::Validation(
+                    "verification method refused: it is not the did:key's own key".to_string(),
+                ));
+            }
             return affinidi_crypto::bls12381::did_key_to_g2_pub(base_did).map_err(|e| {
                 AppError::Validation(format!("the verification method is not a BBS did:key: {e}"))
             });
@@ -207,5 +213,47 @@ mod tests {
             !err.contains("a.example"),
             "no identifiers in the refusal: {err}"
         );
+    }
+
+    /// A BBS issuer's did:key names its own G2 key and no other method, and
+    /// only a G2 key is taken.
+    #[cfg(feature = "bbs")]
+    #[tokio::test]
+    async fn a_bbs_did_key_names_only_its_own_g2_key() {
+        let key = |seed: &[u8]| {
+            let sk = affinidi_bbs::keygen(seed, b"").unwrap();
+            affinidi_bbs::sk_to_pk(&sk).to_bytes()
+        };
+        let g2 = key(b"vtc-bbs-method-key-material-32by");
+        let did = affinidi_crypto::bls12381::g2_pub_to_did_key(&g2);
+        let id = did.strip_prefix("did:key:").unwrap();
+        let other =
+            affinidi_crypto::bls12381::g2_pub_to_did_key(&key(b"vtc-bbs-other-key-material-32byt"));
+        let other_id = other.strip_prefix("did:key:").unwrap();
+        let ed = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+        let resolver = DidVmResolver::new(None);
+        let resolve = |vm: String| {
+            let resolver = &resolver;
+            async move {
+                resolver
+                    .resolve_bbs_g2(&vm, ProofPurpose::AssertionMethod)
+                    .await
+            }
+        };
+
+        assert_eq!(resolve(format!("{did}#{id}")).await.expect("own key"), g2);
+        for refused in [
+            did.clone(),
+            format!("{did}#"),
+            format!("{did}#key-0"),
+            format!("{did}#vm"),
+            format!("{did}#{other_id}"),
+            format!("{did}#{id}#{id}"),
+            // An Ed25519 did:key's own method is not a BBS key.
+            format!("did:key:{ed}#{ed}"),
+        ] {
+            assert!(resolve(refused.clone()).await.is_err(), "{refused}");
+        }
     }
 }

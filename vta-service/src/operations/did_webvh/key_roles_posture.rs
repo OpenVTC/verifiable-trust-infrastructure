@@ -61,6 +61,7 @@ use crate::error::AppError;
 use crate::operations::dids::plans::{PlanStore, PreviewError};
 use crate::operations::dids::role_keys::{MintError, bindings_for, mint_pending};
 use crate::operations::dids::{self, DidStores};
+use crate::operations::key_authority;
 use crate::webvh_store;
 
 /// The audit action of every posture change and its refusals (conformance
@@ -371,6 +372,17 @@ async fn set(
             "setting the cryptographic posture of {did} needs the super-admin role"
         )));
     }
+    if let Some(why) = key_authority::refusal(
+        auth,
+        Some(&context_id),
+        Some(did),
+        key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?
+    {
+        return Err(KeyRolePostureError::Denied(why));
+    }
     let request = read_request(raw, type_uri, did)?;
     refuse_unless_pq_protected(
         deps.config,
@@ -420,6 +432,11 @@ async fn set(
     // Another owner's change to make (VTI-KEY-226): at the preview and again
     // at the apply.
     holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri).await?;
+    for role in [IdentityKeyRole::Operational, IdentityKeyRole::Messaging] {
+        if let Some(why) = super::key_roles_held::busy(deps, &log_did, role).await? {
+            return Err(in_progress(why));
+        }
+    }
     let opts = PlanOptions::new(
         request.attestation_key_type,
         !head.next_key_hashes.is_empty(),

@@ -303,6 +303,19 @@ impl ChangeHolder {
         messaging || !self.messaging_only || self.cut_down_at.is_some()
     }
 
+    /// Whether `gate` is met for it, for every key it is given now or had
+    /// during the change.
+    pub fn has_met_for_all(&self, gate: Gate) -> bool {
+        self.has_met_for(gate, !self.has_had(false))
+    }
+
+    /// The confirmations that speak for every key it had during the change.
+    pub fn full_confirmations(&self) -> impl Iterator<Item = &Confirmation> {
+        self.confirmations
+            .iter()
+            .filter(|c| !c.messaging_only || !self.has_had(false))
+    }
+
     /// Whether it can still answer for them.
     fn can_answer_for(&self, messaging: bool) -> bool {
         self.left_at.is_none() && self.is_told_of(messaging)
@@ -315,6 +328,29 @@ impl ChangeHolder {
     fn notice(&self, phase: Phase) -> Option<&Notice> {
         self.notices.iter().find(|n| n.phase == phase)
     }
+}
+
+/// What a planned rotation publishes and when: the approved request, kept
+/// because its entries are made after the request was answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotationTerms {
+    /// The approved plan's `previewId`, which its schedule rows carry too.
+    pub rotation_id: String,
+    pub role: String,
+    /// The earliest switch and end of the overlap asked for, epoch seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activates_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap_until: Option<i64>,
+    pub auto_retire: bool,
+    /// The successors as the approved plan minted them, for the entry that
+    /// publishes them. No private half: where to derive it, as in the plan.
+    #[serde(default)]
+    pub successors: Vec<vta_key_roles::role_keys::PendingKey>,
+    /// Why, in the initiator's words. Never published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// A change to keys a service holds.
@@ -341,6 +377,23 @@ pub struct HeldChange {
     /// nothing about what the holder still has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_floor: Option<u64>,
+    /// `None` for a revocation, which is published when it is opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terms: Option<RotationTerms>,
+    /// Whether an entry of it may have left the VTA. Never unset: whoever has
+    /// a signed entry can publish it.
+    #[serde(default)]
+    pub let_out: bool,
+    /// The version that published the new keys, once known to be published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_in: Option<String>,
+    /// The version that removed the old ones, likewise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_in: Option<String>,
+    /// An access entry that cannot be read and may be a holder's. The change
+    /// does not move on while there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_entry: Option<String>,
     pub started_by: String,
     pub started_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,6 +421,23 @@ impl HeldChange {
         h.left_at.is_none() && self.concerns(h, self.phase) && !h.has_met(self.phase.gate())
     }
 
+    /// Whether it is an open change to `role`.
+    pub fn holds_role(&self, role: &str) -> bool {
+        self.state.is_open() && self.terms.as_ref().is_some_and(|t| t.role == role)
+    }
+
+    /// Whether its new keys are published, or may be, and the switch has not
+    /// been asked for: `loaded` was met, and who holds the keys since is asked
+    /// at the next gate.
+    fn is_let_out(&self) -> bool {
+        self.phase == Phase::Deliver && self.let_out
+    }
+
+    /// Whether the old keys may be removed: every holder uses the new ones.
+    pub fn may_remove(&self) -> bool {
+        self.phase == Phase::Switch && self.state == State::WaitingForTime
+    }
+
     /// The keys `phase` asks about: whether it has `messaging` keys, and
     /// whether it has others.
     fn kinds(&self, phase: Phase) -> impl Iterator<Item = bool> + '_ {
@@ -386,6 +456,9 @@ impl HeldChange {
     /// or by an administrator. Once the old keys are out of the document there
     /// is nothing left to hold back.
     fn gate_met(&self) -> bool {
+        if self.is_let_out() {
+            return true;
+        }
         let gate = self.phase.gate();
         let planned = matches!(self.phase, Phase::Deliver | Phase::Switch);
         self.kinds(self.phase).all(|m| {
@@ -407,7 +480,8 @@ impl HeldChange {
 
     /// Move on if nobody is waited for any more.
     fn settle(&mut self, now: i64) {
-        if self.state != State::WaitingForHolder || !self.gate_met() {
+        if self.state != State::WaitingForHolder || self.unread_entry.is_some() || !self.gate_met()
+        {
             return;
         }
         match self.phase {
@@ -455,9 +529,17 @@ impl HeldChange {
             .map(|k| k.messaging)
             .chain(self.remove.iter().map(|k| k.messaging))
             .any(|m| !m);
+        self.unread_entry = None;
         for i in 0..self.holders.len() {
             let before = &self.holders[i];
             let entry = before.entry.clone();
+            if before.left_at.is_none()
+                && let Some(row) = held.unread(&entry)
+            {
+                // Neither here nor gone, as far as this VTA can tell.
+                self.unread_entry = Some(row.to_string());
+                continue;
+            }
             let Some(mut h) = self.holder_now(&entry, held) else {
                 if before.left_at.is_none() {
                     lost.push((entry, true));
@@ -484,6 +566,14 @@ impl HeldChange {
         }
         self.settle(now);
         lost
+    }
+
+    /// Decided on for publishing, and not known to be published: whether an
+    /// entry was signed is for its plan to say.
+    pub fn may_be_unsigned(&self) -> bool {
+        self.state == State::Publishing
+            && self.phase == Phase::Deliver
+            && self.published_in.is_none()
     }
 
     /// End it: nothing more is asked or accepted, so its challenges go.
@@ -601,6 +691,8 @@ pub struct Stores<'a> {
     pub mediator_did: Option<&'a str>,
     /// Finds whether a holder is reached only through the DID that changes.
     pub resolver: Option<&'a DIDCacheClient>,
+    /// Where [`open`] says that it could not read who all the holders are.
+    pub audit: Option<&'a vta_audit::SharedAuditSink>,
 }
 
 /// A change to start.
@@ -616,6 +708,8 @@ pub struct NewChange {
     pub started_by: String,
     /// The `bundleVersion` a revocation raised; `None` for a planned change.
     pub revoked_at_version: Option<u64>,
+    /// The approved rotation a planned change carries out.
+    pub terms: Option<RotationTerms>,
 }
 
 /// Start a change: a planned one asks its holders to load the new keys, a
@@ -692,6 +786,41 @@ pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppE
         .await?
         .of(stores, &log_did, std::iter::once(new.did.as_str()))
         .await?;
+    if !revocation {
+        held.whole()?;
+    }
+    // A revocation is published already: whoever is known is told, and it stays
+    // open for whoever is not.
+    let unread = held.unread.as_ref().map(|u| u.row.clone());
+    for id in held.unread.iter().flat_map(|u| &u.missing) {
+        holders.push(ChangeHolder {
+            entry: id.clone(),
+            messaging_only: false,
+            left_at: None,
+            cut_down_at: None,
+            confirmations: Vec::new(),
+            notices: Vec::new(),
+        });
+    }
+    if let Some(row) = &unread {
+        tracing::warn!(did = %new.did, change = %change_id, entry = %row,
+            "an access entry cannot be read and may belong to a holder of revoked keys");
+        if let Some(audit) = stores.audit
+            && let Err(e) = vta_audit::record_with_detail(
+                audit,
+                UNREAD_ACTION,
+                &new.started_by,
+                Some(&log_did),
+                "failure",
+                None,
+                Some(&new.context_id),
+                Some(&format!("change={change_id}; unreadable={row}")),
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "an unreadable access entry was not audited");
+        }
+    }
     for id in &new.holders {
         if holders.iter().any(|h| h.entry == *id) {
             continue;
@@ -760,6 +889,11 @@ pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppE
         hold_until: None,
         next_step_after: None,
         bundle_floor: new.revoked_at_version,
+        terms: new.terms,
+        let_out: revocation,
+        published_in: None,
+        removed_in: None,
+        unread_entry: unread,
         started_by: new.started_by,
         started_at: now,
         ended_at: None,
@@ -772,12 +906,33 @@ pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppE
     // Nobody may have anything to load, where only signing keys are added and
     // every holder has the messaging keys alone.
     change.settle(now);
+    let rotation = |c: &HeldChange| c.terms.as_ref().map(|t| t.rotation_id.clone());
     edit(stores.webvh_ks, &log_did, |row| {
+        // The same approved rotation again, after a crash: the change it
+        // started, open or ended, never a second one.
+        if let Some(id) = rotation(&change)
+            && let Some(started) = row
+                .changes
+                .iter()
+                .find(|c| rotation(c).as_ref() == Some(&id))
+        {
+            return Ok(started.clone());
+        }
         if !revocation {
             if let Some(k) = change.add.iter().find(|k| is_revoked(row, &k.key_id)) {
                 return Err(AppError::Conflict(format!(
                     "{} was revoked: it is never published again",
                     k.key_id
+                )));
+            }
+            // The caller asked before (`key_roles_held::busy`); this decides
+            // between two rotations started at once.
+            if let Some(role) = change.terms.as_ref().map(|t| &t.role)
+                && let Some(other) = row.changes.iter().find(|c| c.holds_role(role))
+            {
+                return Err(AppError::Conflict(format!(
+                    "the key change {} of the `{role}` role of {} is still open",
+                    other.change_id, change.did
                 )));
             }
             for other in &row.changes {
@@ -876,11 +1031,50 @@ pub async fn next_phase(
             )));
         }
     };
+    step(webvh_ks, log_did, change_id, (from, to), hold_until, None).await
+}
+
+/// [`next_phase`] after `version` removed the old keys of a rotation: its
+/// holders are asked to destroy them once `hold_until` has passed.
+pub async fn removed(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    change_id: &str,
+    version: &str,
+    hold_until: i64,
+) -> Result<HeldChange, AppError> {
+    let phases = (Phase::Switch, Phase::Retire);
+    step(
+        webvh_ks,
+        log_did,
+        change_id,
+        phases,
+        Some(hold_until),
+        Some(version),
+    )
+    .await
+}
+
+async fn step(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    change_id: &str,
+    (from, to): (Phase, Phase),
+    hold_until: Option<i64>,
+    removed_in: Option<&str>,
+) -> Result<HeldChange, AppError> {
     edit(webvh_ks, log_did, |row| {
         let revoked = find(row, change_id)?.add.clone();
         let revoked = revoked.iter().any(|k| is_revoked(row, &k.key_id));
         let change = find(row, change_id)?;
-        if !change.state.is_open() || change.phase != from || !change.gate_met() || revoked {
+        // A rotation is published before anyone is asked to use its keys.
+        let unpublished = change.terms.is_some() && change.published_in.is_none();
+        if !change.state.is_open()
+            || change.phase != from
+            || !change.gate_met()
+            || revoked
+            || unpublished
+        {
             return Err(AppError::Conflict(format!(
                 "the key change {change_id} is not ready for {}",
                 to.as_str()
@@ -890,7 +1084,241 @@ pub async fn next_phase(
         change.state = State::WaitingForHolder;
         change.hold_until = hold_until;
         change.next_step_after = None;
+        if let Some(version) = removed_in {
+            change.removed_in = Some(version.to_string());
+        }
         change.settle(crate::clock::now_secs());
+        Ok(change.clone())
+    })
+    .await
+}
+
+/// Bring the holders `change_id` waits for up to date before it takes a step
+/// that needs them all (VTI-KEY-229): one that took the keys since is asked
+/// too, and one that left is no longer waited for (VTI-CTX-032). `true` when
+/// the change now waits for somebody; and who was found to have lost its keys,
+/// for the caller to audit.
+pub async fn sync_holders(
+    stores: Stores<'_>,
+    log_did: &str,
+    change_id: &str,
+) -> Result<(bool, Vec<Left>), AppError> {
+    let kept = changes(stores.webvh_ks, log_did).await?;
+    let held = Standing::load(stores)
+        .await?
+        .of(stores, log_did, kept.iter().map(|c| c.did.as_str()))
+        .await?;
+    held.whole()?;
+    let now = crate::clock::now_secs();
+    edit(stores.webvh_ks, log_did, |row| {
+        let change = find(row, change_id)?;
+        if !matches!(change.phase, Phase::Deliver | Phase::Switch) || change.is_let_out() {
+            return Ok((false, Vec::new()));
+        }
+        for (entry, messaging_only) in held.askable() {
+            let holder = ChangeHolder {
+                entry,
+                messaging_only,
+                left_at: None,
+                cut_down_at: None,
+                confirmations: Vec::new(),
+                notices: Vec::new(),
+            };
+            let told = change.added_for(&holder).next().is_some()
+                || change.removed_for(&holder).next().is_some();
+            if told && change.holders.iter().all(|h| h.entry != holder.entry) {
+                change.holders.push(holder);
+            }
+        }
+        let left = lost(change, &held, now);
+        Ok((!change.gate_met(), left))
+    })
+    .await
+}
+
+/// Whether an open change of `log_did` adds the key `key_id`: only then is an
+/// unpublished key a holder's to take.
+pub async fn is_delivering(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    key_id: &str,
+) -> Result<bool, AppError> {
+    let fragment = |id: &str| id.split_once('#').map(|(_, f)| f.to_string());
+    let wanted = fragment(key_id);
+    Ok(changes(webvh_ks, log_did).await?.iter().any(|c| {
+        c.state.is_open() && wanted.is_some() && c.add.iter().any(|k| fragment(&k.key_id) == wanted)
+    }))
+}
+
+/// Take the one decision between publishing `change_id` and ending it
+/// (CONVENTIONS §22.8): from here it counts as published, so [`abort`] refuses
+/// it unless its caller found that no entry was signed, and after an abort this
+/// refuses. Made before the entry is signed.
+/// Asking again while it is `publishing` is how an interrupted one resumes.
+pub async fn begin_publish(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    change_id: &str,
+) -> Result<HeldChange, AppError> {
+    edit(webvh_ks, log_did, |row| {
+        let added = find(row, change_id)?.add.clone();
+        if let Some(k) = added.iter().find(|k| is_revoked(row, &k.key_id)) {
+            return Err(AppError::Conflict(format!(
+                "{} was revoked: it is never published",
+                k.key_id
+            )));
+        }
+        let change = find(row, change_id)?;
+        if !change.state.is_open()
+            || change.phase != Phase::Deliver
+            || change.published_in.is_some()
+            || !change.gate_met()
+        {
+            return Err(AppError::Conflict(format!(
+                "the key change {change_id} is not ready to be published"
+            )));
+        }
+        change.state = State::Publishing;
+        change.let_out = true;
+        Ok(change.clone())
+    })
+    .await
+}
+
+/// Record that `version` published the new keys. The holders are asked to
+/// switch at `switch_at`, no earlier than that version's cache horizon.
+pub async fn published(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    change_id: &str,
+    version: &str,
+    switch_at: i64,
+) -> Result<HeldChange, AppError> {
+    edit(webvh_ks, log_did, |row| {
+        let change = find(row, change_id)?;
+        // A revocation may have ended it while its entry was on its way; the
+        // version is still where its keys were published.
+        if change.published_in.is_none() {
+            change.published_in = Some(version.to_string());
+            if change.state == State::Publishing {
+                change.state = State::WaitingForTime;
+                change.next_step_after = Some(switch_at);
+            }
+        }
+        Ok(change.clone())
+    })
+    .await
+}
+
+/// Why an administrator's step on a change is refused.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StepRefusal {
+    /// No such change of this DID is kept.
+    Unknown,
+    /// It does not wait for that holder at that gate.
+    NotWaiting,
+    /// An entry of it is published, or may be.
+    AlreadyPublished(State),
+    Failed(AppError),
+}
+
+impl From<AppError> for StepRefusal {
+    fn from(e: AppError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// End `change_id` at an administrator's request, while nothing of it can have
+/// been published. The caller destroys the new keys afterwards; until it has,
+/// they are staged and in no document.
+///
+/// `unsigned` is the caller's finding, under the identity's update lock, that
+/// no entry of the change was ever signed: only then may one that was about to
+/// be published still be ended (CONVENTIONS §22.8: it is published from the
+/// moment an entry leaves the VTA signed).
+pub async fn abort(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    change_id: &str,
+    reason: Option<&str>,
+    unsigned: bool,
+) -> Result<HeldChange, StepRefusal> {
+    edit(webvh_ks, log_did, |row| {
+        let change = row
+            .changes
+            .iter_mut()
+            .find(|c| c.change_id == change_id)
+            .ok_or(StepRefusal::Unknown)?;
+        if change.let_out && !(unsigned && change.may_be_unsigned()) {
+            return Err(StepRefusal::AlreadyPublished(change.state));
+        }
+        // Ended before anything left the VTA, by this or by a revocation.
+        if !change.state.is_open() {
+            return Ok(change.clone());
+        }
+        change.let_out = false;
+        change.end(
+            State::Aborted,
+            reason.map(str::to_string),
+            crate::clock::now_secs(),
+        );
+        Ok(change.clone())
+    })
+    .await
+}
+
+/// An administrator's word for one holder at one gate.
+#[derive(Debug, Clone, Copy)]
+pub struct Advance<'a> {
+    pub change_id: &'a str,
+    /// The holder's `entryId`.
+    pub entry: &'a str,
+    pub gate: Gate,
+    /// The administrator; `None` for the offline command.
+    pub by: Option<&'a str>,
+    pub reason: Option<&'a str>,
+}
+
+/// Record `a` in place of the holder's answer (CONVENTIONS §22.8), as the
+/// administrator's and never as a proof. It opens no later step early: each
+/// still waits for its own time. A gate met already stays as it was met. The
+/// caller has checked who asks, and audited it.
+pub async fn advance(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    a: Advance<'_>,
+) -> Result<HeldChange, StepRefusal> {
+    let now = crate::clock::now_secs();
+    edit(webvh_ks, log_did, |row| {
+        let change = row
+            .changes
+            .iter_mut()
+            .find(|c| c.change_id == a.change_id)
+            .ok_or(StepRefusal::Unknown)?;
+        let waiting = change.state == State::WaitingForHolder && change.phase.gate() == a.gate;
+        let holder = change
+            .holders
+            .iter_mut()
+            .find(|h| h.entry == a.entry)
+            .ok_or(StepRefusal::NotWaiting)?;
+        if holder.has_met_for_all(a.gate) {
+            return Ok(change.clone());
+        }
+        if !waiting {
+            return Err(StepRefusal::NotWaiting);
+        }
+        holder.confirmations.push(Confirmation {
+            gate: a.gate,
+            by: ConfirmedBy::Administrator {
+                did: a.by.map(str::to_string),
+                reason: a.reason.map(str::to_string),
+            },
+            at: now,
+            // For every key it had, those it lost since included.
+            messaging_only: !holder.has_had(false),
+        });
+        change.settle(now);
         Ok(change.clone())
     })
     .await
@@ -985,7 +1413,7 @@ enum HeldAs {
 /// together.
 struct Standing {
     entries: Vec<AclEntry>,
-    /// The first ACL row that could not be read.
+    /// The first ACL row that could not be read, by its credential.
     unreadable: Option<String>,
     holders: Vec<SecretsHolder>,
 }
@@ -998,7 +1426,9 @@ impl Standing {
             match serde_json::from_slice(&raw) {
                 Ok(entry) => entries.push(entry),
                 Err(_) => {
-                    unreadable.get_or_insert(String::from_utf8_lossy(&key).into_owned());
+                    let key = String::from_utf8_lossy(&key);
+                    let did = key.strip_prefix("acl:").unwrap_or(&key);
+                    unreadable.get_or_insert(did.to_string());
                 }
             }
         }
@@ -1011,8 +1441,8 @@ impl Standing {
 
     /// Who holds the keys of `log_did` now, which its changes call `dids`.
     ///
-    /// An error where an ACL row cannot be read and a holder's entry is not
-    /// found: that row may be it, and it must not count as one that left.
+    /// Where an ACL row cannot be read, a holder whose entry is not found may be
+    /// that row's: [`Held::unread`], and never one that left.
     async fn of<'a>(
         &self,
         stores: Stores<'_>,
@@ -1022,25 +1452,32 @@ impl Standing {
         let mut names = holder_record::names(stores.webvh_ks, log_did).await?;
         names.extend(dids.map(str::to_owned));
         let taken = holder_record::row(stores.webvh_ks, log_did).await?.taken;
-        if let Some(row) = &self.unreadable {
-            let recorded = self
-                .holders
+        let found = |id: &str| {
+            self.entries
                 .iter()
-                .filter(|h| names.contains(&h.did))
-                .map(|h| h.entry.as_str())
-                .chain(taken.iter().filter_map(|t| t.entry.as_deref()));
-            let found = |id: &str| {
-                self.entries
-                    .iter()
-                    .any(|e| e.entry_id.as_deref() == Some(id))
-            };
-            if let Some(missing) = recorded.into_iter().find(|id| !found(id)) {
-                return Err(AppError::Internal(format!(
-                    "the access entry {row} cannot be read, and {missing}, which holds the keys \
-                     of {log_did}, is not found: who holds them is not known"
-                )));
+                .any(|e| e.entry_id.as_deref() == Some(id))
+        };
+        let mut missing: Vec<String> = Vec::new();
+        for id in self
+            .holders
+            .iter()
+            .filter(|h| names.contains(&h.did))
+            .map(|h| &h.entry)
+            .chain(taken.iter().filter_map(|t| t.entry.as_ref()))
+        {
+            if !found(id) && !missing.contains(id) {
+                missing.push(id.clone());
             }
         }
+        let unread = self
+            .unreadable
+            .clone()
+            .filter(|_| !missing.is_empty())
+            .map(|row| Unread {
+                row,
+                did: log_did.to_string(),
+                missing,
+            });
         let now = u64::try_from(crate::clock::now_secs()).unwrap_or_default();
         let mut held = BTreeMap::new();
         for e in &self.entries {
@@ -1069,23 +1506,63 @@ impl Standing {
             };
             held.insert(id.clone(), (e.did.clone(), kind));
         }
-        Ok(Held(held))
+        Ok(Held { held, unread })
     }
 }
 
 /// Who holds one DID's keys, by `entryId`: its credential, and how.
-struct Held(BTreeMap<String, (String, HeldAs)>);
+struct Held {
+    held: BTreeMap<String, (String, HeldAs)>,
+    unread: Option<Unread>,
+}
+
+/// An access entry that cannot be read, and the recorded holders of a DID whose
+/// entries were not found, any of which it may be.
+struct Unread {
+    /// The credential it is kept under.
+    row: String,
+    did: String,
+    missing: Vec<String>,
+}
 
 impl Held {
+    /// The unreadable entry that may be `entry`'s.
+    fn unread(&self, entry: &str) -> Option<&str> {
+        let u = self.unread.as_ref()?;
+        u.missing.iter().any(|m| m == entry).then_some(&u.row)
+    }
+
+    /// Refuse to go on where it is not known who all the holders are.
+    fn whole(&self) -> Result<(), AppError> {
+        match &self.unread {
+            None => Ok(()),
+            Some(u) => Err(AppError::Internal(format!(
+                "the access entry of {} cannot be read, and {}, which holds the keys of {}, is \
+                 not found: who holds them is not known",
+                u.row,
+                u.missing.join(", "),
+                u.did
+            ))),
+        }
+    }
+
     fn credential(&self, entry: &str) -> Option<&str> {
-        self.0.get(entry).map(|(did, _)| did.as_str())
+        self.held.get(entry).map(|(did, _)| did.as_str())
+    }
+
+    /// Every entry a planned change can ask, and whether it is given the
+    /// messaging keys alone.
+    fn askable(&self) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.held
+            .keys()
+            .filter_map(|e| Some((e.clone(), self.may_be_asked(e, true)?)))
     }
 
     /// Whether `entry` can be asked to take part in a change, and if so whether
     /// it is given the messaging keys alone. Only a release capability is given
     /// a key before it is published, so a planned change asks no other.
     fn may_be_asked(&self, entry: &str, planned: bool) -> Option<bool> {
-        match self.0.get(entry)?.1 {
+        match self.held.get(entry)?.1 {
             HeldAs::Released { messaging_only } => Some(messaging_only),
             HeldAs::Export => (!planned).then_some(false),
         }
@@ -1103,6 +1580,22 @@ pub struct Left {
     /// Whether it has none of the DID's keys any more; else it is given the
     /// `messaging` keys alone.
     pub entirely: bool,
+}
+
+impl Left {
+    /// What the audit row says of it ([`LEFT_ACTION`]).
+    pub fn detail(&self) -> String {
+        format!(
+            "change={}; entry={}; lost={}",
+            self.change_id,
+            self.entry,
+            if self.entirely {
+                "all"
+            } else {
+                "all but messaging"
+            }
+        )
+    }
 }
 
 /// Every DID with an open change, its holders brought up to date with who
@@ -1131,6 +1624,20 @@ pub async fn refresh(
     Ok((out, left))
 }
 
+/// [`HeldChange::apply`], with what is audited of it.
+fn lost(c: &mut HeldChange, held: &Held, now: i64) -> Vec<Left> {
+    c.apply(held, now)
+        .into_iter()
+        .map(|(entry, entirely)| Left {
+            did: c.did.clone(),
+            context_id: c.context_id.clone(),
+            change_id: c.change_id.clone(),
+            entry,
+            entirely,
+        })
+        .collect()
+}
+
 async fn refresh_one(
     stores: Stores<'_>,
     standing: &Standing,
@@ -1140,22 +1647,11 @@ async fn refresh_one(
     let named = changes.iter().map(|c| c.did.as_str());
     let held = standing.of(stores, did, named).await?;
     let now = crate::clock::now_secs();
-    let apply = |changes: &mut [HeldChange]| {
-        let mut left = Vec::new();
-        for c in changes {
-            left.extend(
-                c.apply(&held, now)
-                    .into_iter()
-                    .map(|(entry, entirely)| Left {
-                        did: c.did.clone(),
-                        context_id: c.context_id.clone(),
-                        change_id: c.change_id.clone(),
-                        entry,
-                        entirely,
-                    }),
-            );
-        }
-        left
+    let apply = |changes: &mut [HeldChange]| -> Vec<Left> {
+        changes
+            .iter_mut()
+            .flat_map(|c| lost(c, &held, now))
+            .collect()
     };
     let mut fresh = changes.clone();
     apply(&mut fresh);
@@ -1208,6 +1704,31 @@ fn mentions(v: &serde_json::Value, is: &impl Fn(&str) -> bool) -> bool {
         Value::Object(o) => o.values().any(|v| mentions(v, is)),
         _ => false,
     }
+}
+
+/// The entries that hold `did`'s keys under a release capability now, and
+/// whether each is given the `messaging` keys alone: those that can be asked
+/// to take part in a change.
+pub async fn askable_holders(
+    stores: Stores<'_>,
+    did: &str,
+) -> Result<Vec<(String, bool)>, AppError> {
+    let log_did = holder_record::log_did(stores.webvh_ks, did).await?;
+    let held = Standing::load(stores)
+        .await?
+        .of(stores, &log_did, std::iter::once(did))
+        .await?;
+    held.whole()?;
+    Ok(held.askable().collect())
+}
+
+/// The current credential of the entry `id`; `None` when it is gone.
+pub async fn credential_of(acl_ks: &KeyspaceHandle, id: &str) -> Result<Option<String>, AppError> {
+    Ok(vti_common::acl::list_acl_entries(acl_ks)
+        .await?
+        .into_iter()
+        .find(|e| e.entry_id.as_deref() == Some(id))
+        .map(|e| e.did))
 }
 
 // ── Released bundles ────────────────────────────────────────────────────────
@@ -1851,6 +2372,9 @@ pub async fn answer(
 
 /// The audit action of a holder that left while a change waited for it.
 pub const LEFT_ACTION: &str = "did.held_change.holder_left";
+/// The audit action of an access entry that could not be read when a revocation
+/// was opened, and that may be a holder's.
+pub const UNREAD_ACTION: &str = "did.held_change.holder_unread";
 /// The audit action of an answer.
 pub const ANSWERED_ACTION: &str = "did.held_change.answered";
 

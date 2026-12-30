@@ -10,8 +10,8 @@ server and click around.
 |---|------------------------------------------|--------------------------------------------------------|---|
 | 1 | Health check                              | `GET /health`                                         | implemented |
 | 2 | Bootstrap auth (paste JWT)                | (purely client-side; needed when there's no passkey VM yet) | implemented |
-| 3 | Enrol a passkey VM                        | `POST /did/verification-methods/passkey/challenge` + browser WebAuthn API + `POST /did/verification-methods/passkey` | implemented |
-| 4 | Passkey login (DID-VM-resolved WebAuthn)  | `POST /auth/passkey-login/start` + browser WebAuthn API + `POST /auth/passkey-login/finish` | implemented |
+| 3 | Enrol a passkey VM                        | `GET /auth/portal?mode=enrol` in a popup | implemented |
+| 4 | Passkey login (DID-VM-resolved WebAuthn)  | `GET /auth/portal?mode=login` in a popup | implemented |
 | 5 | Session inspection + revoke               | `auth/sessions/list/0.1`, `auth/revoke-session/0.2` Trust Tasks | implemented (unsigned — see Step 5) |
 | 6 | Trust-task dispatch                       | `POST /api/trust-tasks` with bearer auth              | implemented |
 | 7 | DIDComm primitives smoke-test             | (purely client-side; resolve + pack against any DID)  | implemented |
@@ -71,6 +71,10 @@ Reload the VTA after changing the config (`pnm vta restart` or kill
 `cors_origins` is non-empty — production VTAs leave it empty by
 default.
 
+Steps 3 and 4 also need passkey sign-in turned on: `webauthn = true` under
+`[services]`, and `public_url` set to the address the browser uses for the
+VTA (`http://localhost:8100` here).
+
 Wildcards are not accepted. Add only the specific origins you want
 allowed. The bearer token is the only cross-origin credential, so a
 loose CORS policy means a loose authorisation policy.
@@ -110,16 +114,17 @@ needed.
    - Enter a WebVH-managed DID your operator has admin role on.
    - Optional label (e.g. `"MacBook Touch ID"`).
    - Click "Enrol passkey".
-   - Browser invokes WebAuthn registration; touch your authenticator.
-   - On success the demo shows the new VM's `id`, the computed
-     multikey, and the WebVH version that recorded the change.
+   - The VTA's own page opens in a popup and asks for your
+     authenticator. A passkey belongs to the VTA's origin, so this page
+     cannot make or use one itself.
+   - On success the demo shows the new VM's `id`, its multikey, and
+     the WebVH version that recorded the change.
    - The enrolled DID is pre-filled into Step 4's input.
 
 4. **Step 4 — Passkey login** (you can do this fresh after enrolment
    or after signing out):
-   - Click "Start" to fetch the challenge.
-   - Click "Finish" to invoke `navigator.credentials.get(...)` and
-     submit the assertion.
+   - Click "Sign in"; the VTA's page opens in a popup and asks for
+     your authenticator.
    - On success the session panel (Step 5) appears with the new JWT.
 
 5. **Step 5 — Session inspection**:
@@ -252,13 +257,14 @@ stays zero-build at runtime.
 ## Related crates
 
 - **vti-webauthn** — the server-side verifier the passkey-login
-  finish endpoint calls into. Server-side counterpart to the
-  WebAuthn assertion the demo's Finish step sends.
+  finish endpoint calls into.
 - **vta-sdk** — the Rust client library. Programmatic equivalents of
   the trust-task dispatch flow (`VtaClient::post_trust_task`).
 - **vta-service::routes::auth** — the route handlers behind every
   `/auth/*` endpoint.
-- **vta-service::routes::passkey_vms** — the routes Step 3 hits.
+- **vta-service::routes::auth_portal** — the page Steps 3 and 4 open.
+- **vta-service::routes::passkey_vms** — the enrolment routes that page
+  calls.
 - **vta-service::routes::trust_tasks** — the dispatcher behind
   `POST /api/trust-tasks` that fans out to per-slice handlers.
 
@@ -272,10 +278,6 @@ stays zero-build at runtime.
 - **No persistence**: the demo holds the JWT in memory. Reloading
   the page loses the session — you'll need to re-bootstrap or
   re-login.
-- **The login Finish step passes `verificationMethod: ""`** — the
-  server matches on `credential_id` to find the right VM. If a
-  future passkey-login wire format requires the client to declare
-  the VM explicitly, the demo will need updating.
 - **Step 7 is a primitive showcase, not a transport.** It packs
   but doesn't deliver. See Step 8 for the actual delivery path,
   or future work for the mediator-routed transport.

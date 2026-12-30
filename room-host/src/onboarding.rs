@@ -341,6 +341,19 @@ pub struct VtaIdentity {
 mod tests {
     use super::*;
 
+    /// Keep the sessions these tests make in memory. The store is process-global, and a
+    /// build with the keyring in it (`session-keyring`, or another crate's `vta-sdk/keyring`)
+    /// has none until something installs one: `main` does, a test process does not. Without
+    /// it `enrol` fails there, and with the platform's own store a test would write to the
+    /// keychain of whoever runs it.
+    fn install_mock_keyring() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let store = keyring_core::mock::Store::new().expect("build mock keyring store");
+            keyring_core::set_default_store(store);
+        });
+    }
+
     /// One host, two VTAs, two sessions.
     ///
     /// A fixed session key would make enrolling with a second VTA overwrite the first — and
@@ -359,6 +372,7 @@ mod tests {
     /// a *different* one, because that would discard a grant already made against the first.
     #[test]
     fn enrolment_is_idempotent_while_it_waits() {
+        install_mock_keyring();
         let dir = tempfile::tempdir().unwrap();
         let vta = "did:webvh:QmScid:vta.example:agent";
 
@@ -371,6 +385,13 @@ mod tests {
             "a bootstrap identity dials out and is never dialled, so it needs no service \
              block: {ephemeral_did}"
         );
+
+        // The parked identity is kept: the next start connects with the one the operator was
+        // asked to grant.
+        assert!(matches!(
+            enrol(dir.path(), vta).expect("start again"),
+            Enrolment::Enrolled
+        ));
 
         // The instructions name the DID an operator has to paste, and the context they have
         // to choose. Asserted because a message that omits either is a support ticket.

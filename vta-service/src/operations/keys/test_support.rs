@@ -134,10 +134,10 @@ impl TestHarness {
             did: "did:key:z6MkCtxAdmin".to_string(),
             role: Role::Admin,
             allowed_contexts: vec!["test-ctx".to_string()],
-            session_id: "ctx-admin-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         }
     }
@@ -147,10 +147,10 @@ impl TestHarness {
             did: "did:key:z6MkTestAdmin".to_string(),
             role: Role::Admin,
             allowed_contexts: vec![], // empty = super admin
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         }
     }

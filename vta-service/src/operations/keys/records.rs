@@ -383,6 +383,15 @@ pub async fn import_key(
         ));
     };
 
+    crate::operations::key_authority::require(
+        auth,
+        context_id.as_deref(),
+        None,
+        crate::operations::key_authority::Change::Other,
+        "a key import",
+    )
+    .await?;
+
     // Validate key bytes and derive public key
     let mut private_bytes = params.private_key_bytes;
     let (public_key, key_type_str) = match params.key_type {
@@ -1311,6 +1320,54 @@ impl SecretsOf<'_> {
     }
 }
 
+/// Delete the record of `key_id`, then the stored secret it named, audited.
+/// The record goes first: it is the step that can be refused, and leaves the key
+/// whole. `None` where there was no record.
+///
+/// Nothing but the record names the secret, so where the secret cannot be looked
+/// for now (its store or the seed does not answer) nothing is deleted, and the
+/// caller's next attempt finishes both.
+pub(crate) async fn delete_key_with_secret(
+    keys_ks: &KeyspaceHandle,
+    secrets: KeySecrets<'_>,
+    audit: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    channel: &str,
+) -> Result<Option<(KeyRecord, SecretFate)>, AppError> {
+    // One that does not read names no secret, and is deleted all the same.
+    let raw = keys_ks.get_raw(keys::store_key(key_id)).await?;
+    let record = raw
+        .as_ref()
+        .and_then(|raw| serde_json::from_slice::<KeyRecord>(raw).ok());
+    match &record {
+        Some(record) if has_stored_secret(record) => {
+            secrets.stored_as(keys_ks, record).await?;
+        }
+        None if raw.is_some() => tracing::error!(
+            security_alert = true,
+            key_id,
+            "a key record that cannot be read is deleted; a stored secret it may have had is \
+             not looked for"
+        ),
+        _ => {}
+    }
+    crate::operations::key_custody::delete_key_record(keys_ks, key_id).await?;
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    // Again after a fault: no later attempt finds the record.
+    let mut fate = secrets.destroy(keys_ks, &record).await;
+    for _ in 0..2 {
+        if !matches!(fate, SecretFate::Failed(_)) {
+            break;
+        }
+        fate = secrets.destroy(keys_ks, &record).await;
+    }
+    audit_secret_fate(audit, actor, &record, &fate, channel).await;
+    Ok(Some((record, fate)))
+}
+
 /// Audit what became of the secret of a key that is revoked or deleted, and
 /// alert where it is not known to be destroyed.
 pub(crate) async fn audit_secret_fate(
@@ -1361,6 +1418,14 @@ async fn revoke(
     // in its own namespace (VTI-B084).
     let stored_id = record.key_id.clone();
     let key_id = stored_id.as_str();
+    crate::operations::key_authority::require(
+        auth,
+        record.context_id.as_deref(),
+        Some(crate::operations::standing_documents::bare(key_id)),
+        crate::operations::key_authority::Change::Other,
+        "a key revocation",
+    )
+    .await?;
     let store_key = keys::store_key(key_id);
 
     // A key published in a role of an identity is withdrawn with the document,
@@ -2165,10 +2230,10 @@ mod tests {
             did: "did:key:zMonitor".into(),
             role: Role::Monitor,
             allowed_contexts: vec!["test-ctx".into()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
 
@@ -2205,10 +2270,10 @@ mod tests {
             did: "did:key:zReader".into(),
             role: Role::Reader,
             allowed_contexts: vec!["test-ctx".into()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         get_key(&h.keys_ks, &reader, &key.key_id, "test")

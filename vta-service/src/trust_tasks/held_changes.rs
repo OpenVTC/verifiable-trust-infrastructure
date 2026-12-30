@@ -40,6 +40,7 @@ fn stores<'a>(state: &'a AppState, mediator_did: Option<&'a str>) -> Stores<'a> 
         acl_ks: &state.acl_ks,
         mediator_did,
         resolver: state.did_resolver.as_ref(),
+        audit: Some(&state.audit_sink),
     }
 }
 
@@ -69,7 +70,7 @@ pub(super) async fn handle_adopted(
         return reject_with(&doc, RejectReason::PermissionDenied { reason: why });
     }
     // That resolved the caller's DID, and its entry may have changed since.
-    if let Err(e) = crate::auth::standing::recheck(state, auth).await {
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
         return super::helpers::app_error_to_reject(&doc, e);
     }
     let Some(answer) = read_answer(&req) else {
@@ -304,16 +305,7 @@ async fn record_left(state: &AppState, left: &held_change::Left) {
         "success",
         None,
         Some(&left.context_id),
-        Some(&format!(
-            "change={}; entry={}; lost={}",
-            left.change_id,
-            left.entry,
-            if left.entirely {
-                "all"
-            } else {
-                "all but messaging"
-            }
-        )),
+        Some(&left.detail()),
     )
     .await
     {

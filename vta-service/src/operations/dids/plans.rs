@@ -612,6 +612,44 @@ impl<'a> PlanStore<'a> {
         Ok(out)
     }
 
+    /// Drop the plan `preview_id`, whose approval is spent already on a change
+    /// that no plan carries on (a rotation delivered to its holders): its apply
+    /// died after starting the change. Its keys are that change's, so none is
+    /// destroyed. Left where an apply may still be running (claimed within
+    /// `lease_secs`) or a signed entry is held. `true` when it was dropped.
+    pub async fn drop_spent(
+        &self,
+        preview_id: &str,
+        now: i64,
+        lease_secs: i64,
+    ) -> Result<bool, AppError> {
+        let Some((plan, raw)) = self.get_raw(preview_id).await? else {
+            return Ok(false);
+        };
+        let running = matches!(plan.state, PlanState::Applying { since }
+            if now.saturating_sub(since) < lease_secs);
+        if running || plan.holds_signed_entry() {
+            return Ok(false);
+        }
+        self.reap(Reapable { plan, raw }).await
+    }
+
+    /// Whether a plan `matches` accepts, live or quarantined, holds a signed
+    /// entry. A plan that cannot be read may be one: an error.
+    pub async fn any_signed(&self, matches: impl Fn(&Plan) -> bool) -> Result<bool, AppError> {
+        for prefix in [PLAN_PREFIX, QUARANTINE_PREFIX] {
+            for (_, raw) in self.ks.prefix_iter_raw(prefix).await? {
+                let plan: Plan = serde_json::from_slice(&raw).map_err(|e| {
+                    AppError::Internal(format!("a key-change plan cannot be read: {e}"))
+                })?;
+                if plan.holds_signed_entry() && matches(&plan) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Every readable plan of `subject`, in any state (`vta/dids/keys/list`'s
     /// pending keys and change records read this). A scan, as
     /// [`Self::in_flight_for`].

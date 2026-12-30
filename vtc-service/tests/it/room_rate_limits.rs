@@ -215,6 +215,145 @@ async fn two_presenters_behind_one_address_have_their_own_budgets() {
     }
 }
 
+/// Documents nothing authorizes, sent from a member's own address, spend that
+/// address's budget for strangers and leave the member's reads alone.
+#[tokio::test]
+async fn an_unauthorized_flood_behind_one_address_does_not_stop_a_member_there() {
+    let vtc = TestVtc::builder()
+        .with_room_rate_limits(RoomRateLimitsConfig {
+            address_burst: Some(100),
+            address_interval_ms: Some(3_600_000),
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let f = hosted(&vtc).await;
+    assert_eq!(info(&vtc, &f, &f.owner, NAT).await.status, StatusCode::OK);
+    let anonymous = json!({
+        "type": "https://trusttasks.org/spec/rooms/records/get/0.4",
+        "payload": {},
+    });
+    let mut sent = 0;
+    while post_from(&vtc, NAT, &anonymous).await.limiter.is_none() {
+        sent += 1;
+        assert!(sent <= 5, "no refusal after {sent} unauthorized documents");
+    }
+    for i in 0..40 {
+        let r = info(&vtc, &f, &f.owner, NAT).await;
+        assert_eq!(r.status, StatusCode::OK, "read {i}: {}", r.body);
+    }
+}
+
+/// Asking to host a room shows nothing but a signature. A signer this community
+/// refuses one stays a stranger, and the refusal counts as a failure.
+#[tokio::test]
+async fn a_refused_room_creation_does_not_make_a_signer_known() {
+    let vtc = TestVtc::builder()
+        .with_room_rate_limits(RoomRateLimitsConfig {
+            address_burst: Some(100),
+            address_interval_ms: Some(3_600_000),
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let f = hosted(&vtc).await;
+    assert_eq!(info(&vtc, &f, &f.owner, NAT).await.status, StatusCode::OK);
+    let mut answered = 0;
+    for n in 0..40 {
+        let stranger = Party::new();
+        let create = signed(
+            &stranger,
+            "https://trusttasks.org/spec/rooms/create/0.2",
+            json!({
+                "roomId": format!("did:web:nowhere.example:r{n}"),
+                "ownerDid": stranger.did,
+                "visibility": "attributed",
+            }),
+        )
+        .await;
+        let r = post_from(&vtc, NAT, &create).await;
+        assert_ne!(r.status, StatusCode::OK, "{}", r.body);
+        answered += u32::from(r.limiter.is_none());
+        let failing = signed(
+            &stranger,
+            INFO,
+            json!({ "roomId": f.room.room_id, "presentation": f.as_owner() }),
+        )
+        .await;
+        let r = post_from(&vtc, NAT, &failing).await;
+        answered += u32::from(r.limiter.is_none());
+    }
+    assert_eq!(answered, 4, "100 at 26 each");
+    let r = info(&vtc, &f, &f.owner, NAT).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+/// Room members hold no entry at the community, so their first document is
+/// charged to the budget all such signers share. After it each has a share of
+/// its own: the busiest does not refuse the others, nor do strangers.
+#[tokio::test]
+async fn a_room_member_does_not_spend_what_the_others_need() {
+    use vti_trust_task_server::budget::BudgetClock;
+    let vtc = TestVtc::builder()
+        .with_operation_budget(20, 3, BudgetClock::manual())
+        .with_room_rate_limits(RoomRateLimitsConfig {
+            address_burst: Some(60),
+            address_interval_ms: Some(3_600_000),
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let f = hosted(&vtc).await;
+    let (busy, quiet) = (NAT, [198, 51, 100, 8]);
+    assert_eq!(info(&vtc, &f, &f.owner, busy).await.status, StatusCode::OK);
+    assert_eq!(
+        info(&vtc, &f, &f.successor, quiet).await.status,
+        StatusCode::OK
+    );
+    for i in 0..20 {
+        let r = info(&vtc, &f, &f.owner, busy).await;
+        assert_eq!(r.status, StatusCode::OK, "read {i}: {}", r.body);
+    }
+    let r = info(&vtc, &f, &f.owner, busy).await;
+    assert_eq!(r.body["payload"]["code"], "unavailable", "its own share");
+    let r = info(&vtc, &f, &f.successor, quiet).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Strangers spend the shared budget, each from an address of its own.
+    let stranger = Party::new();
+    let refused_from = async |ip: [u8; 4]| {
+        let doc = signed(
+            &stranger,
+            INFO,
+            json!({ "roomId": f.room.room_id, "presentation": f.as_owner() }),
+        )
+        .await;
+        let r = post_from(&vtc, ip, &doc).await;
+        assert_eq!(r.limiter, None, "{}", r.body);
+        r.body["payload"]["code"].clone()
+    };
+    let mut from = 10;
+    while refused_from([198, 51, 100, from]).await != "unavailable" {
+        from += 1;
+        assert!(from < 30, "the shared budget has no end");
+    }
+    // It has no document left, and still pays for a failure: three spend an
+    // address's 60, and the member there goes on.
+    for _ in 0..3 {
+        assert_eq!(refused_from(quiet).await, "unavailable");
+    }
+    let doc = signed(
+        &stranger,
+        INFO,
+        json!({ "roomId": f.room.room_id, "presentation": f.as_owner() }),
+    )
+    .await;
+    let r = post_from(&vtc, quiet, &doc).await;
+    assert_eq!(r.limiter.as_deref(), Some("room-address"), "{}", r.body);
+    let r = info(&vtc, &f, &f.successor, quiet).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
 /// A presenter the room does not authorize buys nothing by signing: every
 /// such document costs the address's room ceiling extra, so a flood from one
 /// address stops there — after a handful, not after its burst.

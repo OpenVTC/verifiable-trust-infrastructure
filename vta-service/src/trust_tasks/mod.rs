@@ -81,6 +81,8 @@ use crate::error::AppError;
 use crate::server::AppState;
 use vti_common::trust_task::envelope::EnvelopeRole;
 
+#[cfg(all(test, any(feature = "didcomm", feature = "tsp")))]
+mod access_withdrawn_tests;
 mod acl;
 mod app_state;
 #[cfg(feature = "tee")]
@@ -117,6 +119,8 @@ mod dids;
 // for a did:webs identity in a build without did:webvh too, and the door
 // level-2+ issuance goes through.
 mod dids_attest;
+#[cfg(feature = "webvh")]
+mod dids_changes;
 #[cfg(feature = "webvh")]
 mod dids_create;
 #[cfg(feature = "webvh")]
@@ -3360,7 +3364,7 @@ async fn dispatch_claimed(
             Err(e) => no_longer_admitted(&doc, e),
             Ok(now) => {
                 let auth = &now.with_delegated_authority(&delegated_contexts);
-                standing::with_dispatch(source, delegated_contexts, async {
+                standing::with_dispatch(state, source, auth, delegated_contexts, async {
                     if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
                         let mut doc = doc;
                         wire_v0_2::downconvert_request(&mut doc.payload, spec);
@@ -5155,6 +5159,21 @@ dispatch_table! {
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3 => dids_keys_rotate::handle_keys_rotate
+        [ Destructive None false ],
+    // 1.6 is the version that rotates a role a service holds: the new keys go
+    // to it first (VTI-KEY-228, VTI-KEY-229).
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6 => dids_keys_rotate::handle_keys_rotate
+        [ Destructive None false ],
+    // Following, advancing and ending such a rotation (CONVENTIONS §22.8).
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_1 => dids_changes::handle_list
+        [ None Metadata false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_1 => dids_changes::handle_advance
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ABORT_0_1 => dids_changes::handle_abort
         [ Destructive None false ],
     // Over `vta/dids/_shared/0.4`: an `mlkem1024` key may be retired or
     // revoked, which 1.1 and 1.2 refuse (`vta/dids:unsupportedKeyType`).

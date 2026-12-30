@@ -15,7 +15,10 @@
 //! - `moved-to:<earlier did>`: the DID that entry has now.
 //!
 //! All are written in the batch that moves the entry and removed in the batch
-//! that removes it.
+//! that removes it. With them goes
+//!
+//! - `move-pending:<earlier did>`: a move whose other parts, the member record
+//!   among them, are not done yet ([`Pending`]).
 //!
 //! A DID an entry moved away from holds no other entry while that one is there
 //! ([`check_free`]), so a request that names it never meets another one.
@@ -47,6 +50,72 @@ fn from_key(did: &str) -> String {
 
 fn to_key(earlier: &str) -> String {
     format!("moved-to:{earlier}")
+}
+
+const PENDING_PREFIX: &str = "move-pending:";
+
+fn pending_key(old: &str) -> String {
+    format!("{PENDING_PREFIX}{old}")
+}
+
+/// A move of an entry whose other parts are not known to be done. The entry is
+/// moved in one batch; the member record, the directory card, the grants the
+/// member made and the audit row of a rotation are in other stores and follow
+/// it. Written with the move, removed once they are done ([`settle`]), so what
+/// a crash interrupted is found and completed (`super::move_finish`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Pending {
+    pub to: String,
+    /// Unix seconds.
+    pub at: u64,
+}
+
+/// Every move not settled, by the DID it left.
+pub(crate) async fn pending(ks: &KeyspaceHandle) -> Result<Vec<(String, Pending)>, AppError> {
+    let mut out = Vec::new();
+    for (k, raw) in ks
+        .prefix_iter_raw(PENDING_PREFIX.as_bytes().to_vec())
+        .await?
+    {
+        let old = String::from_utf8_lossy(&k[PENDING_PREFIX.len()..]).into_owned();
+        match serde_json::from_slice(&raw) {
+            Ok(p) => out.push((old, p)),
+            Err(e) => tracing::warn!(error = %e, "unreadable record of an unfinished move"),
+        }
+    }
+    Ok(out)
+}
+
+/// Every part of the move of `old`'s entry to `new` is done.
+pub(crate) async fn settle(ks: &KeyspaceHandle, old: &str, new: &str) -> Result<(), AppError> {
+    let Some(raw) = ks.get_raw(pending_key(old)).await? else {
+        return Ok(());
+    };
+    // A later move from `old` is not this one.
+    if serde_json::from_slice::<Pending>(&raw)?.to == new {
+        let mut batch = Batch::new();
+        batch
+            .require_unchanged(pending_key(old), raw)
+            .remove(pending_key(old));
+        ks.apply_batch(batch).await?;
+    }
+    Ok(())
+}
+
+/// Every DID an entry had before, with the DID that entry has now.
+pub(crate) async fn earlier_and_now(
+    ks: &KeyspaceHandle,
+) -> Result<Vec<(String, String)>, AppError> {
+    let prefix = to_key("");
+    let mut out = Vec::new();
+    for (k, raw) in ks.prefix_iter_raw(prefix.as_bytes().to_vec()).await? {
+        let earlier = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
+        match serde_json::from_slice(&raw) {
+            Ok(now) => out.push((earlier, now)),
+            Err(e) => tracing::warn!(error = %e, "unreadable record of an entry's move"),
+        }
+    }
+    Ok(out)
 }
 
 /// Refuse a move of `did`'s entry at `now` when its last moves, at `times`
@@ -178,6 +247,11 @@ pub(super) async fn move_into_batch(
     batch.remove(from_key(old));
     batch.insert(at_key(new), &times)?;
     batch.insert(from_key(new), &earlier)?;
+    let pending = Pending {
+        to: new.to_string(),
+        at: now,
+    };
+    batch.insert(pending_key(old), &pending)?;
     Ok(())
 }
 

@@ -53,9 +53,9 @@ use std::time::Duration;
 
 use rand::RngExt as _;
 use tokio::time::Instant;
-use vti_common::acl::Role;
 
 use crate::auth::AuthClaims;
+use crate::operations::room_retirement_rights;
 use crate::operations::room_revocation::{self, OutstandingDelivery};
 use crate::server::AppState;
 
@@ -241,9 +241,10 @@ pub(crate) enum Resumed {
     Pending { why: String },
     /// The retirement's own signature cannot be made — the room's key unreadable, or no
     /// longer matching the room's document — or no request can be signed as the persona the
-    /// record names. Retried on the backoff, reported with `security_alert`: the room's keys
-    /// refuse every other use meanwhile, and the hosts may still honour its credentials.
-    /// Never dropped.
+    /// record names; or the DID asks for more than the retirement's request was found to hold
+    /// (`operations::room_retirement_rights`). Retried on the backoff, reported with
+    /// `security_alert`: the room's keys refuse every other use meanwhile, and the hosts may
+    /// still honour its credentials. Never dropped.
     Unsignable { why: String },
     /// A record kept before retirements kept their hosts: only a repeat, which names them,
     /// carries it on. Parked.
@@ -358,6 +359,12 @@ pub(crate) async fn resume_retirement(state: &AppState, room_id: &str) -> Resume
     if rec.hosts.is_empty() {
         return Resumed::NoHosts;
     }
+    // No caller is here to ask, so the record has to say that one was.
+    match room_retirement_rights::uncovered(state, &rec).await {
+        Ok(None) => {}
+        Ok(Some(why)) => return Resumed::Unsignable { why },
+        Err(e) => return pending(e.to_string()),
+    }
     let Some(resolver) = state.did_resolver.clone() else {
         return pending("this agent has no DID resolver configured".into());
     };
@@ -469,6 +476,14 @@ pub(crate) struct DeactivationSchedule {
     due: HashMap<String, (u32, Instant)>,
 }
 
+impl DeactivationSchedule {
+    fn failed(&mut self, room_id: &str, now: Instant) {
+        let entry = self.due.entry(room_id.to_string()).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now + jittered(ceiling(entry.0));
+    }
+}
+
 /// `rooms/owner/retire/0.1` item 6: publish each retired room's deactivating entry to the
 /// hosting service until it is accepted. This sweeper is the one retry owner for it as for
 /// the final list's deliveries; the retire task makes one attempt and leaves the rest here.
@@ -494,7 +509,18 @@ pub(crate) async fn republish_due(
         {
             continue;
         }
-        match super::room_owner_retire::publish(state, &resolver, &r.room_id).await {
+        let published = match room_retirement_rights::uncovered(state, r).await {
+            Ok(None) => super::room_owner_retire::publish(state, &resolver, &r.room_id).await,
+            Ok(Some(why)) => {
+                schedule.failed(&r.room_id, now);
+                tracing::warn!(security_alert = true, room = %r.room_id, reason = %why,
+                    "a deactivation is signed and not published: its DID still resolves; \
+                     kept, asked about again later");
+                continue;
+            }
+            Err(e) => Err(e),
+        };
+        match published {
             Ok(()) => {
                 crate::operations::room_retirement::mark_published(
                     &state.room_groups_ks,
@@ -507,9 +533,7 @@ pub(crate) async fn republish_due(
                 accepted.push(r.room_id.clone());
             }
             Err(e) => {
-                let entry = schedule.due.entry(r.room_id.clone()).or_insert((0, now));
-                entry.0 = entry.0.saturating_add(1);
-                entry.1 = now + jittered(ceiling(entry.0));
+                schedule.failed(&r.room_id, now);
                 tracing::warn!(room = %r.room_id, error = %e,
                     "a retired room's deactivation is not yet published; retrying later");
             }
@@ -646,13 +670,7 @@ pub(crate) async fn redeliver(state: &AppState, d: &OutstandingDelivery) -> Atte
 
 /// This agent's own authority: an unrestricted administrator, as [`ACTOR`].
 fn own_claims() -> AuthClaims {
-    AuthClaims {
-        did: ACTOR.to_string(),
-        role: Role::Admin,
-        allowed_contexts: Vec::new(),
-        session_id: ACTOR.to_string(),
-        ..Default::default()
-    }
+    crate::operations::internal_authority::claims_everywhere(ACTOR)
 }
 
 /// Why a redelivery cannot act as the persona a record names.

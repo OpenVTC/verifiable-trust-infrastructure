@@ -391,7 +391,28 @@ impl Switch {
             .unwrap_or_else(|| activates_at.saturating_add(DEFAULT_OVERLAP_SECS))
             .max(floor)
     }
+
+    /// [`Self::effective_overlap_until`] where the publication waited for the
+    /// holder of the role: a switch the horizon moved past `activates_at`
+    /// moves the end of the overlap by as much
+    /// (`vta/dids/keys/rotate/1.6`, *A role held outside the VTA*, item 4).
+    pub fn moved_overlap_until(&self, activates_at: i64) -> i64 {
+        let moved = self
+            .activates_at
+            .map_or(0, |asked| activates_at.saturating_sub(asked).max(0));
+        Self {
+            overlap_until: self.overlap_until.map(|at| at.saturating_add(moved)),
+            ..self.clone()
+        }
+        .effective_overlap_until(activates_at)
+    }
 }
+
+/// The `switch_at` of a successor that no version publishes yet: it was
+/// delivered to the service that holds the role, and is published once that
+/// service has proved it holds it (CONVENTIONS §22.3). It reads as `staged`
+/// for as long as the row says so, and activation replaces the row.
+pub const UNPUBLISHED: i64 = i64::MAX;
 
 /// Which side of a planned rotation a key is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +492,37 @@ impl ScheduledState {
 }
 
 impl KeySchedule {
+    /// The row of `key_id`, a successor delivered to its holder and not yet
+    /// published ([`UNPUBLISHED`]).
+    pub fn unpublished(
+        key_id: &str,
+        did: &str,
+        role: &str,
+        rotation_id: &str,
+        switch: &Switch,
+        initiated_by: &str,
+    ) -> Self {
+        Self {
+            key_id: key_id.to_string(),
+            did: did.to_string(),
+            role: role.to_string(),
+            rotation_id: rotation_id.to_string(),
+            side: ScheduleSide::Successor,
+            counterpart: switch.replaces.clone(),
+            started_in_version_id: String::new(),
+            cache_horizon_at: UNPUBLISHED,
+            switch_at: UNPUBLISHED,
+            overlap_until: UNPUBLISHED,
+            auto_retire: switch.auto_retire,
+            initiated_by: Some(initiated_by.to_string()),
+        }
+    }
+
+    /// Whether no version publishes this key yet.
+    pub fn is_unpublished(&self) -> bool {
+        self.switch_at == UNPUBLISHED
+    }
+
     /// The key's state at `now`.
     pub fn state_at(&self, now: i64) -> ScheduledState {
         match (self.side, now >= self.switch_at) {

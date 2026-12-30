@@ -10,6 +10,10 @@
 //!   the evidence that names nobody.
 //! - `clear <did> [--credential <did>] --reason <text>`: forget holders that
 //!   are gone.
+//! - `confirm <did> --change <id> --holder <did> --gate <gate> --reason <text>`:
+//!   record that a holder did what a key change waits for, when it cannot say
+//!   so itself. The only way for a revocation, whose `revoked` no online task
+//!   takes from an administrator.
 //! - `set-owner <did> --vta <did> | --service <did> | --this-vta --reason
 //!   <text>`: hand the DID's key changes over, or take them back.
 
@@ -20,6 +24,7 @@ use vta_key_roles::plan::PlanSubject;
 use crate::cli_store::{BREAK_GLASS_ACTOR, BREAK_GLASS_CHANNEL, CliStore};
 use crate::config::AppConfig;
 use crate::operations::did_webvh::holder_guard::{self, Evidence, GuardStores};
+use crate::operations::dids::held_change::{self, Advance, Gate, StepRefusal};
 use crate::operations::dids::holder_record::{self, Correction, HolderRecord, Owner};
 use crate::operations::dids::plans::PlanStore;
 use crate::store::KeyspaceHandle;
@@ -164,6 +169,94 @@ pub async fn run_clear(
     }
     if left.evidence.contains(&Evidence::Transport) {
         println!("It is this VTA's own mediator, which always counts as a holder.");
+    }
+    Ok(())
+}
+
+/// The audit action of [`run_confirm`], written before it takes effect.
+const CONFIRMED_ACTION: &str = "did.holder.confirmed";
+
+/// `vta holders confirm <did> --change <id> --holder <did> --gate <gate>
+/// --reason <text>`: an administrator's word in place of a holder's answer
+/// (CONVENTIONS §22.8). It proves nothing, and is recorded as what it is.
+pub async fn run_confirm(
+    config_path: Option<PathBuf>,
+    did: String,
+    change: String,
+    holder: String,
+    gate: Gate,
+    reason: String,
+) -> CliResult {
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let stores = Stores::open(&cs)?;
+    let log_did = crate::webvh_store::log_did_for(&stores.webvh, &did)
+        .await?
+        .unwrap_or_else(|| did.clone());
+    let kept = held_change::changes(&stores.webvh, &log_did).await?;
+    let found = kept
+        .iter()
+        .find(|c| c.change_id == change)
+        .ok_or_else(|| format!("no key change {change} of {did} is kept"))?;
+    let mut entry = None;
+    for h in &found.holders {
+        let now = held_change::credential_of(&stores.acl, &h.entry).await?;
+        if h.entry == holder || now.as_deref() == Some(holder.as_str()) {
+            entry = Some(h.entry.clone());
+        }
+    }
+    let entry = entry.ok_or_else(|| {
+        let all: Vec<&str> = found.holders.iter().map(|h| h.entry.as_str()).collect();
+        format!(
+            "{holder} is no holder in {change}; its holders, by ACL entry, are {}",
+            all.join(", ")
+        )
+    })?;
+    if !found.state.is_open() || found.phase.gate() != gate {
+        return Err(format!("{change} does not wait for `{}`", gate.as_str()).into());
+    }
+    vta_audit::record_with_detail(
+        &stores.audit,
+        CONFIRMED_ACTION,
+        BREAK_GLASS_ACTOR,
+        Some(&log_did),
+        "success",
+        Some(BREAK_GLASS_CHANNEL),
+        Some(&found.context_id),
+        Some(&format!(
+            "change={change}; entry={entry}; gate={}; reason={reason}",
+            gate.as_str()
+        )),
+    )
+    .await?;
+    let result = held_change::advance(
+        &stores.webvh,
+        &log_did,
+        Advance {
+            change_id: &change,
+            entry: &entry,
+            gate,
+            by: None,
+            reason: Some(&reason),
+        },
+    )
+    .await;
+    cs.persist().await?;
+    let after = result.map_err(|e| match e {
+        StepRefusal::Failed(e) => e.to_string(),
+        e => format!("{change} was not changed: {e:?}"),
+    })?;
+    println!(
+        "Recorded as an operator's word, not as the holder's proof. The change is now {}.",
+        serde_json::to_value(after.state)?
+            .as_str()
+            .unwrap_or_default()
+    );
+    if let Some(row) = &after.unread_entry {
+        println!(
+            "It stays open: the access entry of {row} cannot be read and may belong to another \
+             holder."
+        );
     }
     Ok(())
 }

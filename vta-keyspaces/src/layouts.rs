@@ -292,6 +292,13 @@ pub const SESSIONS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"stepup:",
             segments: &[Segment::hidden_rest()],
         },
+        // Set once the sessions that a passkey raised before a passkey's method
+        // was asked for are ended.
+        Family {
+            name: "passkey_end",
+            head: b"earlier_passkey_sessions_ended",
+            segments: &[],
+        },
         // Legacy: swept, no longer written.
         Family {
             name: "nonce",
@@ -791,6 +798,14 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "holder",
             head: b"holder:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `restored:gap`: when the backup this store was restored from was
+        // made (`vta_support::restore_gap`). Backed up with the rest: a backup
+        // made after a restore does not know those DIDs either.
+        Family {
+            name: "restored",
+            head: b"restored:",
             segments: &[Segment::hidden_rest()],
         },
         // `held-changes:<log DID>`: the DID's key changes that wait for the

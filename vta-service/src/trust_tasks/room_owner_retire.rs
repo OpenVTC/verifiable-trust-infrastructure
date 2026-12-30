@@ -12,6 +12,11 @@
 //! must not need: the deactivation is this agent acting for the room's owner. Withdrawing the
 //! retired identity's record stays an administrator's act.
 //!
+//! That is for a data room. A DID this agent does not recognise as one, one that a trust
+//! context acts as, and this agent's own are other identities, or more than a room: ending
+//! one asks for what a change to it does (`operations::room_retirement_rights`), on every
+//! request with a step left to do, and of the retry owner from the record.
+//!
 //! # The order (conformance items 1 – 9)
 //!
 //! 1. A room already retired is answered from its record (*Repeats*), signing nothing, after
@@ -60,6 +65,7 @@ use vti_specs::rooms::owner::retire::v0_1 as spec;
 use crate::auth::AuthClaims;
 use crate::operations::persona::PersonaStores;
 use crate::operations::room_retirement::{self as retirement, KeptDeactivation, Retirement};
+use crate::operations::room_retirement_rights as rights;
 use crate::operations::room_revocation as revocation;
 use crate::server::AppState;
 
@@ -204,6 +210,23 @@ pub(super) async fn handle_retire(
     // *Repeats*: answered from the record, signing nothing; the kept list delivered again.
     if let Some(r) = held.as_ref().filter(|r| r.complete()) {
         let mut r = r.clone();
+        // A deactivation the retry owner may not publish yet is a step left to do: it is let
+        // go by a caller who holds what the DID asks for, and by no other.
+        if r.deactivation
+            .as_ref()
+            .is_some_and(|d| !d.serverless && !d.published)
+        {
+            let let_go = async {
+                if rights::uncovered(state, &r).await?.is_some() {
+                    let asked = rights::require(state, auth, &room_id).await?;
+                    keep_asked(state, &mut r, asked).await?;
+                }
+                Ok(())
+            };
+            if let Err(e) = let_go.await {
+                return app_error_to_reject(&doc, e);
+            }
+        }
         let Some(list) = kept_list(&r) else {
             return app_error_to_reject(&doc, unreadable_list(&room_id));
         };
@@ -231,6 +254,12 @@ pub(super) async fn handle_retire(
         );
     }
 
+    // What the DID asks for besides, before anything is written: nothing for a data room.
+    let asked = match rights::require(state, auth, &room_id).await {
+        Ok(asked) => asked,
+        Err(e) => return app_error_to_reject(&doc, e),
+    };
+
     // Item 3: the room's keys marked retiring and the retirement recorded, before anything
     // is signed. The pass is what lets the retirement's own signatures through the marks.
     // A mark held for another room refuses the whole batch, writing nothing: answered as any
@@ -251,6 +280,9 @@ pub(super) async fn handle_retire(
                 {
                     return app_error_to_reject(&doc, e);
                 }
+                if let Err(e) = keep_asked(state, &mut rec, asked).await {
+                    return app_error_to_reject(&doc, e);
+                }
                 (rec, pass)
             }
             Ok(None) => {
@@ -269,6 +301,23 @@ pub(super) async fn handle_retire(
                     AppError::Internal("no signing key resolved for a new retirement".into()),
                 );
             };
+            // The room's keys sign for the access-control entry its DID may have, so whoever
+            // ends them must be able to write that entry, as for the DID's deletion.
+            #[cfg(feature = "webvh")]
+            if let Err(e) = crate::operations::subject_authority::require_authority_over_did(
+                Some(crate::operations::subject_authority::Subjects::from_state(
+                    state,
+                )),
+                &state.audit_sink,
+                auth,
+                &room_id,
+                "a room's retirement",
+                "trust-task",
+            )
+            .await
+            {
+                return app_error_to_reject(&doc, e);
+            }
             let retired_at = match vta_sdk::tt_time::rfc3339_secs(crate::clock::now()) {
                 Ok(t) => t,
                 Err(e) => return app_error_to_reject(&doc, AppError::Internal(e.to_string())),
@@ -286,6 +335,7 @@ pub(super) async fn handle_retire(
                 keys_retired: false,
                 hosts: Vec::new(),
                 handed_off: Vec::new(),
+                asked,
             };
             r.add_hosts(&hosts);
             let pass = match retirement::begin(
@@ -382,6 +432,20 @@ pub(super) async fn handle_retire(
     // Item 9.
     record(state, "rooms.owner.retire", auth, &room_id).await;
     answer(&doc, &rec, &list, deliveries)
+}
+
+/// Keep in `rec` what its DID asked for of a request that held it, if that is more than the
+/// record says.
+async fn keep_asked(
+    state: &AppState,
+    rec: &mut Retirement,
+    asked: rights::Asked,
+) -> Result<(), AppError> {
+    if asked <= rec.asked {
+        return Ok(());
+    }
+    rec.asked = asked;
+    retirement::keep(&state.room_groups_ks, rec).await
 }
 
 /// Why carrying a retirement on ([`carry_on`]) stopped. The record keeps what was done.
@@ -503,7 +567,7 @@ pub(super) async fn carry_on(
     deactivate_and_publish(state, resolver, actor, rec, pass).await?;
 
     // Items 7 and 8.
-    stop_and_retire_keys(state, rec)
+    stop_and_retire_keys(state, actor, rec)
         .await
         .map_err(Stopped::Store)?;
     Ok((list, deliveries))
@@ -586,6 +650,7 @@ pub(super) async fn deactivate_and_publish(
 /// collector excludes it from here on.
 pub(super) async fn stop_and_retire_keys(
     state: &AppState,
+    actor: &str,
     rec: &mut Retirement,
 ) -> Result<(), AppError> {
     if rec.list.is_none() || rec.deactivation.is_none() {
@@ -599,6 +664,13 @@ pub(super) async fn stop_and_retire_keys(
     if !rec.keys_retired {
         retirement::retire_keys(
             PersonaStores::from_state(state),
+            crate::operations::keys::KeySecrets {
+                imported_ks: &state.imported_ks,
+                internal_ks: &state.internal_ks,
+                engine: Some(&state.key_engine),
+            },
+            &state.audit_sink,
+            actor,
             &rec.room_id,
             &rec.signing_key_record,
         )

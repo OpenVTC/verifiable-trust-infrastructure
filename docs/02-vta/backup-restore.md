@@ -67,6 +67,40 @@ used. A plain or hardened VTA takes both from the backup. An enclave takes them
 from its own configuration — if they differ, update the deployment (or the DID)
 so the two agree.
 
+### DIDs created after the backup
+
+The restored VTA has no record of a DID created after its backup was made, while
+the DID-hosting server still lists the DID's slot under this VTA. The DID may be
+in use: another VTA or a service may have been given it.
+
+So such slots are not orphans to a restored VTA. `pnm did-mgmt servers
+reconcile` lists them apart, and `vta/webvh/servers/retire-orphan` refuses to
+remove them. A slot counts when the server says it was reserved after the
+backup, or up to a day before it, since the two clocks may differ. A backup from
+a VTA that did not yet record when it was made says nothing of its time: then
+every slot without a record counts.
+
+Go through them:
+
+1. Find out who uses each. Where another VTA or a service does, record that with
+   the VTA stopped. It protects the DID for good:
+
+   ```sh
+   vta holders set-owner '<did>' --vta '<their did>' --reason 'handed over in March'
+   ```
+
+2. When every slot is accounted for, end the protection, also with the VTA
+   stopped. Audited. The slots nobody uses can then be removed as orphans:
+
+   ```sh
+   vta did-mgmt servers end-restore-protection --reason 'all slots checked'
+   ```
+
+The protection does not end by itself, and covers slots created after the restore
+too: a copy restored beside its source shares the server's listing with it. A
+backup made while it is in force carries it, with the older time. In an enclave,
+where the offline commands do not run, remove a slot nobody uses at the server.
+
 ### Into a Nitro enclave
 
 Nothing extra. The restored seed and JWT key are sealed under the enclave's KMS

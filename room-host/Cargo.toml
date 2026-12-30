@@ -181,6 +181,8 @@ didcomm = [
 ]
 
 [dev-dependencies]
+# Its in-memory store, so the enrolment tests never reach the OS keyring.
+keyring-core = { workspace = true }
 # Credentials stating purposes, for the read-purpose tests (VTI-ACL-110).
 dtg-credentials = { workspace = true }
 # A mediator in-process, so the carrier round trip is tested against a real one

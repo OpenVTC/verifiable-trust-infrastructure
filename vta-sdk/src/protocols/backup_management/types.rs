@@ -57,6 +57,16 @@ pub struct EncryptionParams {
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct BackupPayload {
+    /// When the backup was made: before its first row was read. The envelope's
+    /// own `created_at` is not authenticated, and later. Absent in a backup
+    /// written before this member existed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+    pub created_at: Option<std::time::SystemTime>,
     /// Hex-encoded active seed bytes (32 bytes → 64 hex chars).
     pub active_seed_hex: String,
     /// Active seed generation ID.
@@ -193,6 +203,7 @@ impl std::fmt::Display for BackupEnvironment {
 impl std::fmt::Debug for BackupPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BackupPayload")
+            .field("created_at", &self.created_at)
             .field("active_seed_hex", &"<redacted>")
             .field("active_seed_id", &self.active_seed_id)
             .field("seed_records", &self.seed_records)

@@ -1819,6 +1819,11 @@ async fn boot(
     // pass over the action list and the markers), no network and no wait on
     // another task, so the startup path still reaches its shutdown select.
     crate::admin_actions::reconcile_suspensions(&state).await?;
+    // A member whose move to a new key was interrupted is one member again
+    // before anything is served.
+    if let Err(e) = crate::acl::move_finish::finish_moves(&state, std::time::Duration::ZERO).await {
+        warn!(error = %e, "interrupted moves to a new key not completed; the sweep retries");
+    }
 
     // Git namespaces: the projector — lifecycle sweeps, forge role projection
     // and bridge job dispatch always; the registry projection when a registry

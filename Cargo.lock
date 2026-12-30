@@ -225,9 +225,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.4"
+version = "0.11.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f281113a5c2ea92b5a4092670b67922b9b1b463f77e011b84fb198faff6fe8d"
+checksum = "f474b214a3daf9e640fee4d00aca7d9c44d10191573b4de3623608698b3b7322"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -261,9 +261,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-traits"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a65731992b1b16c7371ee33f82dc45b7abdf66403ac2c6f37f847deb96050ee5"
+checksum = "9aaab9a77d03a1d67cf5bfc389d9f7849d3751c5de3101c41a43919e479bdec2"
 dependencies = [
  "affinidi-did-common",
  "thiserror 2.0.21",
@@ -287,9 +287,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-webs"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "becc2c8dc17ecfc444be094860cf9d9ccdc9c63a2ad6be59a0828f200bfd92d7"
+checksum = "24c743028e9bc0b554dc53c057f417ba81d5a6ed471e5282cc60b56348e86d6c"
 dependencies = [
  "affinidi-cesr",
  "affinidi-crypto",
@@ -6264,9 +6264,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libcrux-aead"
@@ -9145,6 +9145,7 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "futures-util",
  "ipnetwork",
+ "keyring-core",
  "multibase",
  "openmls_rust_crypto",
  "reqwest",

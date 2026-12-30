@@ -1788,7 +1788,9 @@ async fn serve_v2_from(
         crate::trust_tasks::transport::with_binding(
             binding,
             crate::auth::standing::with_dispatch(
+                &h.state,
                 source,
+                auth,
                 Vec::new(),
                 Box::pin(crate::trust_tasks::context_secrets_v2::handle_secrets(
                     &h.state, auth, doc,

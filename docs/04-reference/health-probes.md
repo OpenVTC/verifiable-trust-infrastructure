@@ -83,3 +83,18 @@ readinessProbe:
 Use the service's own listen port (the VTC defaults to `8200`). A VTA built
 without REST serves no probes; use an exec probe or the mediator-side signals
 instead.
+
+## Docker
+
+The image's `HEALTHCHECK` asks `/livez` on port `8100`, so a container whose
+store is poisoned turns `unhealthy` after three failed checks. Kubernetes
+ignores it; use the probes above there. Docker Swarm replaces an unhealthy
+container. Docker alone and Docker Compose only show the state, and a
+`restart:` policy acts only when the process exits: watch for `unhealthy` and
+restart the container.
+
+## launchd and systemd
+
+Both restart a process that exits, and neither calls a probe. A VTA with a
+poisoned store keeps running, so probe `/livez` from your monitoring and
+restart the service when it answers `503`.

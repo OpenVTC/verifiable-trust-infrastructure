@@ -234,6 +234,13 @@ impl ReadyRestore {
 
         wipe(target).await?;
         write_state(target, payload, &seed).await?;
+        // The DIDs created since the backup are not in it: their slots at the
+        // host must not pass for orphans.
+        vta_support::restore_gap::widen(
+            &target.keyspace(vta_keyspaces::WEBVH)?,
+            payload.created_at,
+        )
+        .await?;
         // What this VTA knew of DIDs and keys is added to, never replaced.
         ties::merge(&target.tied()?, &meta.ties).await?;
         let internal_keys_lost = reconcile_internal_keys(target).await?;

@@ -1302,6 +1302,7 @@ pub async fn run_context_delete(
                 acl_ks: &acl_ks,
                 sessions_ks: &sessions_ks,
                 issued_credentials_ks: &issued_credentials_ks,
+                internal_ks: &internal_ks,
             }),
             keys_ks: &keys_ks,
             imported_ks: &imported_ks,
