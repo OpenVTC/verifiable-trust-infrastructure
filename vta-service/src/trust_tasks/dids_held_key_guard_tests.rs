@@ -3,7 +3,7 @@
 //! break-before-make change it covers: `vta/dids/upgrade`,
 //! `vta/dids/keys/retire`, `vta/dids/keys/revoke`, `vta/webvh/dids/update`
 //! and `vta/webvh/dids/rotate-keys` (`vta/dids/posture/set` is held in
-//! `dids_posture_tests`). For each: the refusal on a held DID, the override
+//! `dids_posture_tests`, `vta/dids/keys/add` in `dids_keys_add_tests`). For each: the refusal on a held DID, the override
 //! accepted where one is allowed, and the override refused on the mediator's
 //! DID and for the last key. A child of the rotation tests, whose harness it
 //! shares.
@@ -299,7 +299,15 @@ async fn vti_key_230_the_last_key_of_a_role_is_not_revoked_online_on_a_held_did(
     refused_with(&b, holder_guard::LAST_KEY_OF_ROLE);
     assert!(!message(&b).contains("org.openvtc.holder-break"), "{b}");
 
-    let second = added_operational(&h, &sa, &did).await;
+    let second = h
+        .add(
+            &sa,
+            acknowledged(json!({ "did": did, "role": "operational", "keyType": "ed25519" })),
+        )
+        .await["keys"][0]["verificationMethod"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let b = call_as(&h, &sa, REVOKE, dry(last.clone())).await;
     assert_eq!(b["payload"]["outcome"], "preview", "another key stays: {b}");
     let b = call_as(

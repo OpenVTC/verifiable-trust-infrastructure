@@ -101,7 +101,7 @@ The document is re-rendered wholesale from the role keys by
 | `vta/dids/upgrade/1.1–1.3` (raise from level 1 to 2) | `operations/did_webvh/key_roles_upgrade.rs`, `trust_tasks/dids_upgrade.rs` | Every role is minted: attestation, operational and messaging (default layout in `layout_to_mint`) | **Every level-1 method is replaced**, including the `keyAgreement` x25519 key and any ML-KEM key (`previous_keys`: "every one of which the raise replaces"). `retire` removes them. `revoke` keeps them listed but marked `revoked`, in no relationship. `keep` keeps only the single `authentication` key, as `operational`. `key-roles-implementation.md` §8c-iii already notes "`retire` is applied without an overlap period". | **No.** Whatever `previousKeys` says, the holder loses its keys before it has the new ones. |
 | `vta/dids/posture/set/1.0`, moving up | `key_roles_posture.rs`, `vta-key-roles/src/posture.rs` | ML-DSA-65 operational, ML-DSA attestation, ML-KEM-1024 and MLKEM768-X25519 messaging, as the services require | Classical keys are carried over | Additive. But the holder gets the new PQ keys only at its next refresh, and senders may use them before then. |
 | `vta/dids/posture/set/1.0`, moving down | same file (`posture.rs:451-456`) | — | **Every PQ key is retired**, and a retired key never comes back (CONVENTIONS §21.7 item 3) | **No.** |
-| `vta/dids/keys/add/1.1–1.4` | `key_roles_add.rs`, `vta-key-roles/src/add.rs` | One role key | None | Additive, with the same refresh lag. |
+| `vta/dids/keys/add/1.1–1.4` | `key_roles_add.rs`, `vta-key-roles/src/add.rs` | One role key | None | Additive, with the same refresh lag; on a held DID an `operational` or `messaging` key needs the acknowledgement (*Interim guard*). |
 | `vta/dids/keys/rotate/1.1–1.3` | `key_roles_rotate.rs`, `vta-key-roles/src/rotate.rs` | The successor is published **beside** the predecessor (phase 1 of CONVENTIONS §10.2) | None. The switch is a `KeySchedule` row, not an entry. The predecessor is removed by a later entry, from `keys/retire` or from auto-retire at `overlapUntil` (`key_roles_auto_retire.rs`). Default overlap is `DEFAULT_OVERLAP_SECS`, the 24 h verifier cache cap. | **In the document, yes.** But only the VTA's clock drives the switch and the retirement. Auto-retire publishes the removal whether or not the holder ever loaded the successor. |
 | `vta/dids/keys/retire/1.1–1.3` | `key_roles_retire.rs` | — | The key leaves its relationship, `keyRoles` and `verificationMethod`. Its record is retired, so it is never again in a secrets bundle. | Planned, but the holder is never considered. |
 | `vta/dids/keys/revoke/1.1–1.3` | `key_roles_revoke.rs` | An emergency replacement is minted if the role would otherwise be empty | The key leaves every relationship, with no overlap (VTI-KEY-123) | **No, by design** (compromise). |
@@ -865,11 +865,12 @@ true:
 **What the guard does.** It runs at preview and again at apply, on every
 operation that is break-before-make today: `upgrade`, `posture/set` lowering
 and raising (which publishes keys the holder has never had, VTI-KEY-228),
+`keys/add` of an `operational` or `messaging` key (for the same reason),
 `webvh/dids/rotate-keys`, `keys/retire`, `keys/revoke`, and
 `webvh/dids/update` dropping a key.
 
 - **Held DID, planned change** (`upgrade`, `posture/set` in either direction,
-  `rotate-keys`, `keys/retire`, an `update` that drops a key): refused with
+  `keys/add`, `rotate-keys`, `keys/retire`, an `update` that drops a key): refused with
   `vta/dids:heldElsewhere`, naming the holder evidence and the safe sequence,
   unless the request carries the explicit override. Every use of the override
   is audited with the holder evidence it overrode, and logged `security_alert`.

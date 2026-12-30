@@ -715,6 +715,55 @@ async fn an_unconfirmed_publish_keeps_the_plan_and_resumes_the_same_entry_r1_1_r
     );
 }
 
+/// An added key whose entry is signed when a service takes the identity's keys
+/// is finished by the same request: the entry may be published already, and the
+/// plan would otherwise hold up every other change.
+#[tokio::test]
+async fn an_added_key_with_a_signed_entry_is_finished_after_a_release() {
+    const ADD: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_4;
+    let h = H::hosted().await;
+    let (did, _) = h.create().await;
+    let auth = h.admin();
+    let call = |payload: Value| async {
+        body(
+            &super::super::dids_keys_add::handle_keys_add(
+                &h.state,
+                &auth,
+                doc_with(&auth.did, ADD, payload),
+            )
+            .await,
+        )
+    };
+    let mut apply = json!({ "did": did, "role": "operational", "keyType": "ed25519" });
+    let b = call(apply.clone()).await;
+    let preview_id = b["payload"]["expects"][0]["hint"]["preview"]["previewId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    apply["previewId"] = json!(preview_id);
+    let held = call(apply.clone()).await;
+    h.approve(&held).await;
+    h.host().fail_next_publishes(1);
+    let b = call(apply.clone()).await;
+    assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
+    let mut plan = h.plans().get(&preview_id).await.unwrap().unwrap();
+    assert!(plan.holds_signed_entry());
+
+    vta_webvh::webvh_store::mark_secrets_exported(&h.state.webvh_ks, &did, "trust-task")
+        .await
+        .unwrap();
+    plan.state = vta_key_roles::plan::PlanState::Applying {
+        since: affinidi_time::unix_seconds(crate::clock::now()) - 600,
+    };
+    h.state
+        .dids_plans_ks
+        .insert(format!("plan:{preview_id}"), &plan)
+        .await
+        .unwrap();
+    let b = call(apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+}
+
 /// A publish that lands but whose reply is lost is confirmed by reading the
 /// host's head back: it serves the entry, so the apply goes on.
 #[tokio::test]
