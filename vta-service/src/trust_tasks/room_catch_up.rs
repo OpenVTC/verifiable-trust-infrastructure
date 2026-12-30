@@ -64,7 +64,7 @@ fn lock_for(member: &room_groups::Member) -> Arc<tokio::sync::Mutex<()>> {
 ///
 /// Returns why the repair did not complete, for the refusal's message; `Ok(())` means it
 /// did what it could and the caller should open the record again. Never repairs
-/// [`OpenError::Removed`] or [`OpenError::App`].
+/// [`OpenError::Removed`], [`OpenError::Busy`] or [`OpenError::App`].
 pub(super) async fn repair(
     state: &AppState,
     auth: &AuthClaims,
@@ -80,7 +80,9 @@ pub(super) async fn repair(
 
     let epoch = match *refused {
         OpenError::NotDelivered { epoch, .. } | OpenError::BeyondChain { epoch, .. } => epoch,
-        OpenError::Removed { .. } | OpenError::App(_) => return Err("nothing to repair".into()),
+        OpenError::Removed { .. } | OpenError::Busy | OpenError::App(_) => {
+            return Err("nothing to repair".into());
+        }
     };
     // Which state the record's epoch chooses, read under the lock: another request may have
     // repaired it while we waited, or fixed a prior membership's removal.

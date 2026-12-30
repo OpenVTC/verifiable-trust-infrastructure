@@ -14,6 +14,7 @@ use vti_rooms_dtg::test_support::Party;
 use super::queues::{decide_as, item, items_of_kind, join_changed};
 use super::summary::{KIND_JOIN_REVIEW, KIND_VETTING_REVIEW};
 use super::{Category, ClosedReason, Decided, DecisionError, Status};
+use crate::acl::move_tests::move_by;
 use crate::acl::{AdminAuthority, AdminRole, VtcAclEntry, VtcRole, get_acl_entry, store_acl_entry};
 use crate::join::{JoinRequest, JoinStatus, get_join_request, store_join_request};
 use crate::members::{Member, get_member, store_member};
@@ -293,6 +294,15 @@ struct Withdrawal {
 /// A member admitted on a vetting statement, whose vetter then withdraws it
 /// (`vtc/vetting/revoke-statement`): `needsReview`.
 async fn withdrawn(state: &AppState) -> Withdrawal {
+    let w = admitted(state).await;
+    withdraw_statement(state, &w).await;
+    w
+}
+
+const STATEMENT: &str = "urn:uuid:9a7b6c5d-4e3f-4a2b-8c1d-0e9f8a7b6c5d";
+
+/// A member admitted on a vetting statement that still stands.
+async fn admitted(state: &AppState) -> Withdrawal {
     let vetter = Party::new();
     let member = Party::new();
     seed(state, &vetter.did, AdminAuthority::none()).await;
@@ -302,13 +312,12 @@ async fn withdrawn(state: &AppState) -> Withdrawal {
     store_join_request(&state.join_requests_ks, &req)
         .await
         .unwrap();
-    let statement_id = "urn:uuid:9a7b6c5d-4e3f-4a2b-8c1d-0e9f8a7b6c5d";
     let facts = crate::vetting::VettingFacts {
         criterion_id: "vetted".into(),
         requirements_digest: "z".into(),
         applicant_digest_matches: true,
         statements: vec![crate::vetting::VettingStatementFact {
-            id: Some(statement_id.into()),
+            id: Some(STATEMENT.into()),
             issuer: Some(vetter.did.clone()),
             verified: true,
             eligible: true,
@@ -329,22 +338,62 @@ async fn withdrawn(state: &AppState) -> Withdrawal {
     crate::join::store_vetting_facts(&state.join_requests_ks, req.id, &facts, Utc::now())
         .await
         .unwrap();
-    let body: vta_sdk::protocols::vetting::revoke_statement::v0_1::Payload =
-        serde_json::from_value(json!({
-            "statementId": statement_id,
-            "statementDigestMultibase":
-                dtg_credentials::digest_multibase_json(&json!({ "statement": 1 })).unwrap(),
-            "reason": "mistake",
-        }))
-        .unwrap();
-    crate::vetting::revocation::withdraw(state, &vetter.did, &body)
-        .await
-        .unwrap();
     Withdrawal {
         vetter,
         member,
         request: req.id,
     }
+}
+
+/// The vetter of `w` withdraws their statement.
+async fn withdraw_statement(state: &AppState, w: &Withdrawal) {
+    let body: vta_sdk::protocols::vetting::revoke_statement::v0_1::Payload =
+        serde_json::from_value(json!({
+            "statementId": STATEMENT,
+            "statementDigestMultibase":
+                dtg_credentials::digest_multibase_json(&json!({ "statement": 1 })).unwrap(),
+            "reason": "mistake",
+        }))
+        .unwrap();
+    crate::vetting::revocation::withdraw(state, &w.vetter.did, &body)
+        .await
+        .unwrap();
+}
+
+/// A member who has moved to a new key since they joined is found by the DID
+/// they go by now.
+#[tokio::test]
+async fn a_withdrawal_reaches_a_member_who_moved_to_a_new_key() {
+    let vtc = vtc().await;
+    admin(&vtc.state).await;
+    let w = admitted(&vtc.state).await;
+    let (second, third) = (Party::new(), Party::new());
+    move_by(true, &vtc.state, &w.member, &second).await;
+    move_by(false, &vtc.state, &second, &third).await;
+    withdraw_statement(&vtc.state, &w).await;
+    let items = items_of_kind(&vtc.state, KIND_VETTING_REVIEW).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].subject, third.did);
+}
+
+/// A review decided for good stays decided when the member moves to a new key.
+#[tokio::test]
+async fn a_decided_review_is_not_raised_again_under_a_new_key() {
+    let vtc = vtc().await;
+    let a = admin(&vtc.state).await;
+    let w = withdrawn(&vtc.state).await;
+    let rec = items_of_kind(&vtc.state, KIND_VETTING_REVIEW)
+        .await
+        .remove(0);
+    decide_as(&vtc.state, &a.did, &rec.id, true, None)
+        .await
+        .unwrap();
+    move_by(true, &vtc.state, &w.member, &Party::new()).await;
+    super::sweep_once(&vtc.state).await.unwrap();
+    assert_eq!(
+        items_of_kind(&vtc.state, KIND_VETTING_REVIEW).await.len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -602,4 +651,164 @@ async fn members_filter_before_paging_and_count_the_matches() {
     seen.sort();
     members.sort();
     assert_eq!(seen, members);
+}
+
+/// A vetter review names the member a vetter or leaves them as they are, by the
+/// decider's own authority; a grant made elsewhere closes it.
+#[tokio::test]
+async fn a_vetter_review_grants_by_hand_or_leaves_the_grant_revoked() {
+    use super::summary::KIND_VETTER_REVIEW;
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let a = admin(state).await;
+    let by_hand = async |did: &str| {
+        crate::vetting::vetters::live_grant(state, did, Utc::now())
+            .await
+            .unwrap()
+            .is_some_and(|g| !g.auto_granted)
+    };
+    for approve in [Some(true), Some(false), None] {
+        let m = Party::new();
+        seed(state, &m.did, AdminAuthority::none()).await;
+        let member = get_member(&state.members_ks, &m.did)
+            .await
+            .unwrap()
+            .unwrap();
+        super::queues::raise_vetter_review(state, &member, Uuid::new_v4())
+            .await
+            .unwrap();
+        let rec = items_of_kind(state, KIND_VETTER_REVIEW)
+            .await
+            .into_iter()
+            .find(|r| r.subject == m.did)
+            .unwrap();
+        let deciders: Vec<&str> = rec.approvers.iter().map(|s| s.did.as_str()).collect();
+        assert_eq!(deciders, vec![a.did.as_str()], "never the member");
+        match approve {
+            Some(yes) => {
+                decide_as(state, &a.did, &rec.id, yes, None).await.unwrap();
+            }
+            None => {
+                let body = serde_json::from_value(json!({ "memberDid": m.did })).unwrap();
+                crate::vetting::vetters::grant(state, &a.did, &body)
+                    .await
+                    .unwrap();
+                super::sweep_once(state).await.unwrap();
+            }
+        }
+        assert_eq!(by_hand(&m.did).await, approve != Some(false));
+        let expected = match approve {
+            Some(false) => Status::Declined,
+            _ => Status::Completed,
+        };
+        assert_eq!(item(state, &rec.id).await.status, expected);
+    }
+}
+
+/// Granting is for who manages vetting as a whole, so only they are asked: a
+/// manager of one criterion could not answer.
+#[tokio::test]
+async fn a_manager_of_one_criterion_is_not_asked_about_a_vetter() {
+    use super::summary::KIND_VETTER_REVIEW;
+    use crate::acl::{CapRef, Capability, CapabilityScope, ResourceQualifier};
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let a = admin(state).await;
+    let lead = Party::new();
+    let mut one = AdminAuthority::for_role(AdminRole::VettingLead);
+    let criterion = ResourceQualifier::Criterion("vetted".into());
+    one.capabilities = CapabilityScope::Listed {
+        grants: vec![CapRef::new(Capability::VettingManage, Some(criterion)).into()],
+    };
+    seed(state, &lead.did, one).await;
+    let m = Party::new();
+    seed(state, &m.did, AdminAuthority::none()).await;
+    let member = get_member(&state.members_ks, &m.did)
+        .await
+        .unwrap()
+        .unwrap();
+    super::queues::raise_vetter_review(state, &member, Uuid::new_v4())
+        .await
+        .unwrap();
+    let rec = items_of_kind(state, KIND_VETTER_REVIEW).await.remove(0);
+    let deciders: Vec<&str> = rec.approvers.iter().map(|s| s.did.as_str()).collect();
+    assert_eq!(deciders, vec![a.did.as_str()]);
+    // Not at a later sweep either.
+    super::queues::refresh_slots(state).await.unwrap();
+    assert!(item(state, &rec.id).await.slot(&lead.did).is_none());
+}
+
+/// Nor may one decide who was asked while they managed all of it.
+#[tokio::test]
+async fn one_who_manages_a_criterion_now_no_longer_decides_about_a_vetter() {
+    use super::summary::KIND_VETTER_REVIEW;
+    use crate::acl::{CapRef, Capability, CapabilityScope, ResourceQualifier};
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    admin(state).await;
+    let lead = Party::new();
+    let whole = AdminAuthority::for_role(AdminRole::VettingLead);
+    seed(state, &lead.did, whole.clone()).await;
+    let m = Party::new();
+    seed(state, &m.did, AdminAuthority::none()).await;
+    let member = get_member(&state.members_ks, &m.did)
+        .await
+        .unwrap()
+        .unwrap();
+    super::queues::raise_vetter_review(state, &member, Uuid::new_v4())
+        .await
+        .unwrap();
+    let rec = items_of_kind(state, KIND_VETTER_REVIEW).await.remove(0);
+    assert!(rec.slot(&lead.did).is_some());
+
+    let mut one = whole;
+    let criterion = ResourceQualifier::Criterion("vetted".into());
+    one.capabilities = CapabilityScope::Listed {
+        grants: vec![CapRef::new(Capability::VettingManage, Some(criterion)).into()],
+    };
+    seed(state, &lead.did, one).await;
+    for approve in [true, false] {
+        let refused = decide_as(state, &lead.did, &rec.id, approve, None).await;
+        assert!(
+            matches!(refused, Err(super::DecisionError::NotAnApprover)),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(item(state, &rec.id).await.status, Status::Open);
+}
+
+/// A decided question is not asked again.
+#[tokio::test]
+async fn a_vetter_review_is_asked_until_it_is_decided() {
+    use super::summary::KIND_VETTER_REVIEW;
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let a = admin(state).await;
+    let m = Party::new();
+    seed(state, &m.did, AdminAuthority::none()).await;
+    let member = get_member(&state.members_ks, &m.did)
+        .await
+        .unwrap()
+        .unwrap();
+    let grant = Uuid::new_v4();
+    for _ in 0..2 {
+        super::queues::raise_vetter_review(state, &member, grant)
+            .await
+            .unwrap();
+        assert_eq!(items_of_kind(state, KIND_VETTER_REVIEW).await.len(), 1);
+    }
+    let rec = items_of_kind(state, KIND_VETTER_REVIEW).await.remove(0);
+    // Stored as an act of its own.
+    let stored = state.admin_actions_ks.get(super::action_key(&rec.id));
+    let stored: serde_json::Value = stored.await.unwrap().unwrap();
+    assert_eq!(stored["act"], "vetterReview");
+    decide_as(state, &a.did, &rec.id, false, None)
+        .await
+        .unwrap();
+    super::queues::raise_vetter_review(state, &member, grant)
+        .await
+        .unwrap();
+    let items = items_of_kind(state, KIND_VETTER_REVIEW).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].status, Status::Declined);
 }

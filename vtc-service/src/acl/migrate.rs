@@ -29,7 +29,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use vti_common::error::AppError;
 
-use super::{AdminAuthority, VtcAclEntry, VtcRole, store_acl_entry};
+use super::{AdminAuthority, VtcAclEntry, VtcRole, replace_acl_entry_if_unchanged};
 use crate::server::AppState;
 
 /// What one migrated row became, for the import report.
@@ -166,12 +166,21 @@ pub async fn migrate_on_boot(state: &AppState) -> Result<BootMigration, AppError
                 entry.did
             )));
         }
-        planned.push((entry, how));
+        planned.push((entry, how, value));
     }
 
     let mut out = BootMigration::default();
-    for (entry, how) in planned {
-        store_acl_entry(&state.acl_ks, &entry).await?;
+    for (entry, how, read) in planned {
+        // Rewritten only while the row is still the one mapped: a write to it
+        // since (none is expected before boot authorizes anything) is never
+        // replaced by a mapping of the older row.
+        if !replace_acl_entry_if_unchanged(&state.acl_ks, read, &entry, None).await? {
+            return Err(AppError::Conflict(format!(
+                "the ACL row for {} changed while it was being migrated; nothing more was \
+                 written — start the daemon again to migrate what remains",
+                entry.did
+            )));
+        }
         out.migrated += 1;
         if entry.is_administrator() {
             out.administrators += 1;

@@ -16,6 +16,7 @@ use crate::keys::imported;
 use crate::keys::seed_store::SeedStore;
 use crate::keys::seeds::{self as seeds, get_active_seed_id, load_seed_bytes};
 use crate::operations::key_custody::require_instance_authority;
+use crate::server::AppState;
 use crate::store::KeyspaceHandle;
 
 /// List the seed generations (metadata only: never seed bytes).
@@ -85,6 +86,45 @@ static ROTATE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 /// by authorization on every deployment. It is not left to the TEE store's
 /// `Conflict` (FTL-29904). Rotation re-encrypts every retired generation and
 /// every imported key in the store, with no context filtering at any step.
+///
+/// The seed makes the keys of the whole VTA, its own among them, so the
+/// caller's own stored entry must not be narrowed either, as for the seed's
+/// release and a backup
+/// ([`require_authority_over_all`](super::subject_authority::require_authority_over_all)).
+/// No approval stands in for that. Asked again once this rotation's turn comes.
+pub(crate) async fn rotate_seed_of(
+    state: &AppState,
+    auth: &AuthClaims,
+    mnemonic: Option<&str>,
+    channel: &str,
+) -> Result<RotateSeedResultBody, AppError> {
+    let entitled = || {
+        super::subject_authority::require_authority_over_all(
+            state,
+            auth,
+            "vta/seeds/rotate",
+            channel,
+        )
+    };
+    rotate_in(
+        &state.keys_ks,
+        &state.imported_ks,
+        &state.seed_store,
+        &state.audit_sink,
+        auth,
+        mnemonic,
+        channel,
+        entitled,
+    )
+    .await
+}
+
+/// [`rotate_seed_of`], for a caller that has the stores and not the state.
+///
+/// Whether the caller may do it is read from the state of the Trust Task under
+/// way. Outside one it cannot be read, and the rotation is refused, so new code
+/// should not use this.
+#[allow(clippy::too_many_arguments)]
 pub async fn rotate_seed(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
@@ -94,11 +134,57 @@ pub async fn rotate_seed(
     mnemonic: Option<&str>,
     channel: &str,
 ) -> Result<RotateSeedResultBody, AppError> {
+    // The offline command line has no entry to read.
+    let here = match auth.is_local_cli_principal() {
+        true => None,
+        false => Some(crate::auth::standing::here(auth)?),
+    };
+    let entitled = || async {
+        match &here {
+            None => Ok(()),
+            Some(here) => {
+                super::subject_authority::require_authority_over_all(
+                    here.state(),
+                    auth,
+                    "vta/seeds/rotate",
+                    channel,
+                )
+                .await
+            }
+        }
+    };
+    rotate_in(
+        keys_ks,
+        imported_ks,
+        seed_store,
+        audit,
+        auth,
+        mnemonic,
+        channel,
+        entitled,
+    )
+    .await
+}
+
+/// [`rotate_seed_of`] in the given stores, for a caller `entitled` admits.
+#[allow(clippy::too_many_arguments)]
+async fn rotate_in<Asked: Future<Output = Result<(), AppError>>>(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    seed_store: &Arc<dyn SeedStore>,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    mnemonic: Option<&str>,
+    channel: &str,
+    entitled: impl Fn() -> Asked,
+) -> Result<RotateSeedResultBody, AppError> {
     require_instance_authority(auth, "seed.rotate", audit, channel).await?;
+    entitled().await?;
     let actor = auth.did.as_str();
 
     // Held across read-generation → archive → write-new → re-encrypt.
     let _rotation_guard = ROTATE_LOCK.lock().await;
+    entitled().await?;
 
     // Refuse rotation on a seed store whose `set` does not survive a
     // restart (the TEE KMS store). Rotating would bump `active_seed_id`
@@ -322,7 +408,7 @@ mod tests {
         );
 
         let before = seeds::get_active_seed_id(&h.keys_ks).await.unwrap();
-        let rotate = rotate_seed(
+        let rotate = rotate_in(
             &h.keys_ks,
             &h.imported_ks,
             &h.seed_store,
@@ -330,6 +416,7 @@ mod tests {
             &tenant,
             None,
             "test",
+            || async { Ok(()) },
         )
         .await;
         assert!(
@@ -362,7 +449,7 @@ mod tests {
         list_seeds(&h.keys_ks, &admin, &h.audit, "test")
             .await
             .expect("super-admin lists");
-        rotate_seed(
+        rotate_in(
             &h.keys_ks,
             &h.imported_ks,
             &h.seed_store,
@@ -370,6 +457,7 @@ mod tests {
             &admin,
             None,
             "test",
+            || async { Ok(()) },
         )
         .await
         .expect("super-admin rotates");
@@ -421,7 +509,7 @@ mod tests {
             "us-east-1".into(),
         ));
 
-        let err = rotate_seed(
+        let err = rotate_in(
             &keys_ks,
             &imported_ks,
             &seed_store,
@@ -429,6 +517,7 @@ mod tests {
             &super_admin(),
             None,
             "test",
+            || async { Ok(()) },
         )
         .await
         .expect_err("TEE rotation must be refused");
@@ -459,7 +548,7 @@ mod tests {
             let audit = h.audit.clone();
             let seed_store = h.seed_store.clone();
             handles.push(tokio::spawn(async move {
-                rotate_seed(
+                rotate_in(
                     &keys_ks,
                     &imported_ks,
                     &seed_store,
@@ -467,6 +556,7 @@ mod tests {
                     &super_admin(),
                     None,
                     "test",
+                    || async { Ok(()) },
                 )
                 .await
                 .expect("rotate")
@@ -506,7 +596,7 @@ mod tests {
             .expect("gen-0 seed present");
 
         // Rotate the seed
-        let result = rotate_seed(
+        let result = rotate_in(
             &h.keys_ks,
             &h.imported_ks,
             &h.seed_store,
@@ -514,6 +604,7 @@ mod tests {
             &super_admin(),
             None,
             "test",
+            || async { Ok(()) },
         )
         .await
         .expect("rotate_seed should succeed");
@@ -579,5 +670,83 @@ mod tests {
             active_seed.as_slice(),
             "retired and active seeds must differ"
         );
+    }
+
+    /// A rotation that waited for its turn is for the caller as its entry then
+    /// stands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rotation_that_waited_is_decided_by_the_entry_as_it_stands() {
+        use vti_common::acl::{AclEntry, Capability, Role, store_acl_entry};
+        for narrowed in [true, false] {
+            let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+            let auth = crate::test_support::super_admin_claims();
+            let mut entry = AclEntry::new(auth.did.clone(), Role::Admin, "test");
+            store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+            let before = get_active_seed_id(&state.keys_ks).await.unwrap();
+
+            let turn = ROTATE_LOCK.lock().await;
+            let waiting = tokio::spawn({
+                let state = state.clone();
+                async move { super::rotate_seed_of(&state, &auth, None, "test").await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(!waiting.is_finished());
+            if narrowed {
+                entry.capabilities = vec![Capability::KeyMint, Capability::Sign];
+                store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+            }
+            drop(turn);
+
+            let done = waiting.await.unwrap();
+            assert_eq!(
+                matches!(done, Err(AppError::Forbidden(_))),
+                narrowed,
+                "{done:?}"
+            );
+            assert_eq!(
+                get_active_seed_id(&state.keys_ks).await.unwrap(),
+                before + u32::from(!narrowed)
+            );
+        }
+    }
+
+    /// The form that is given the stores reads its caller's entry from the
+    /// request under way, and is refused where there is none.
+    #[tokio::test]
+    async fn a_rotation_in_given_stores_asks_the_same() {
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        use vti_common::acl::{AclEntry, Capability, Role, store_acl_entry};
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let auth = crate::test_support::super_admin_claims();
+        let mut entry = AclEntry::new(auth.did.clone(), Role::Admin, "test");
+        store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+        let rotate = async || {
+            super::rotate_seed(
+                &state.keys_ks,
+                &state.imported_ks,
+                &state.seed_store,
+                &state.audit_sink,
+                &auth,
+                None,
+                "test",
+            )
+            .await
+        };
+        let before = get_active_seed_id(&state.keys_ks).await.unwrap();
+        assert!(rotate().await.is_err(), "no request is under way");
+        for narrowed in [true, false] {
+            entry.capabilities = match narrowed {
+                true => vec![Capability::KeyMint, Capability::Sign],
+                false => Vec::new(),
+            };
+            store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+            let done =
+                with_dispatch(&state, ClaimsSource::Sender, &auth, Vec::new(), rotate()).await;
+            assert_eq!(done.is_err(), narrowed, "{done:?}");
+            assert_eq!(
+                get_active_seed_id(&state.keys_ks).await.unwrap(),
+                before + u32::from(!narrowed)
+            );
+        }
     }
 }

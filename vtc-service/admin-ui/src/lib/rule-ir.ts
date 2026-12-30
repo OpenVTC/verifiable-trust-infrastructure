@@ -388,7 +388,13 @@ const ROLE_CHANGE: ConditionDef[] = [
 ];
 
 /** How a member came into the community, as `admittedVia` spells it. */
-const ADMITTED_VIA = ["genesis", "vetting", "invitation", "open"] as const;
+const ADMITTED_VIA = [
+  "genesis",
+  "vetting",
+  "invitation",
+  "open",
+  "unknown",
+] as const;
 
 // Which members the automatic sweep names vetters (docs/03-vtc/vetting.md).
 // Whom to trust as a vetter, and after how long, is each community's decision —
@@ -420,7 +426,9 @@ const VETTER_ELIGIBILITY: ConditionDef[] = [
     phrase: (a) =>
       a === "genesis"
         ? "is a founding member"
-        : `was admitted by ${a ?? "?"}`,
+        : a === "unknown"
+          ? "was admitted in a way that is not on record"
+          : `was admitted by ${a ?? "?"}`,
     test: (f, a) => f.admittedVia === a,
   },
   {

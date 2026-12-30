@@ -191,6 +191,11 @@ pub(super) async fn handle_revoke(
                 }
             }
 
+            // The hosts were read; the list is signed for a caller who still may.
+            if let Err(e) = crate::auth::standing::recheck(auth).await {
+                return app_error_to_reject(&doc, e);
+            }
+
             // Item 3: `revokedAt` is the time this agent signs — never a time the caller
             // chose, so a `subject` or `room` entry withdraws exactly what the room had
             // issued until now.

@@ -44,6 +44,7 @@ mod validate;
 
 pub use errors::UpdateDidWebvhError;
 pub use options::{RotateDidWebvhKeysOptions, UpdateDidWebvhOptions, UpdateDidWebvhResult};
+pub(crate) use orchestrator::plan_did_webvh_update_and_needs;
 pub use orchestrator::{
     AgentNameVerb, Commit, agent_name_op, check_agent_name, list_agent_names,
     plan_did_webvh_update, update_did_webvh, update_did_webvh_reporting_commit,

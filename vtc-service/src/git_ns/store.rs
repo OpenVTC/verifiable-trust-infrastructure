@@ -152,15 +152,16 @@ pub async fn put_rights(h: &GitNsHandles, scope: &Scope, set: &RightsSet) -> Res
         }
     }
 
-    let (mut gaining, mut losing, mut removing) = (Vec::new(), Vec::new(), Vec::new());
-    for mut entry in holders(&h.acl_ks).await? {
-        let mut kept = Vec::with_capacity(entry.resource_grants.len());
+    // Each subject's change as `(did, grants on this scope as read, grants it
+    // is to hold on this scope)`, applied below to the entry as stored when
+    // its write lands.
+    type Change = (String, Vec<rg::ResourceGrant>, Vec<rg::ResourceGrant>);
+    let (mut gaining, mut losing): (Vec<Change>, Vec<Change>) = (Vec::new(), Vec::new());
+    for entry in holders(&h.acl_ks).await? {
         let mut before = Vec::new();
-        for g in std::mem::take(&mut entry.resource_grants) {
-            if grant_on_scope(&h.ks, &g, scope).await? {
-                before.push(g);
-            } else {
-                kept.push(g);
+        for g in &entry.resource_grants {
+            if grant_on_scope(&h.ks, g, scope).await? {
+                before.push(g.clone());
             }
         }
         let after = desired.remove(&entry.did).unwrap_or_default();
@@ -168,63 +169,110 @@ pub async fn put_rights(h: &GitNsHandles, scope: &Scope, set: &RightsSet) -> Res
             continue;
         }
         let gains = after.iter().any(|g| !before.contains(g));
-        kept.extend(after);
-        entry.resource_grants = kept;
-        if entry.resource_grants.is_empty() && entry.is_application() {
-            removing.push(entry.did.clone());
-        } else if gains {
-            gaining.push(entry);
+        if gains {
+            gaining.push((entry.did, before, after));
         } else {
-            losing.push(entry);
+            losing.push((entry.did, before, after));
         }
     }
     // Subjects the index does not name: an entry with no grants yet, or none.
     for (did, grants) in desired {
-        let entry = match crate::acl::get_acl_entry(&h.acl_ks, &did).await? {
-            Some(mut e) => {
-                e.resource_grants.extend(grants);
-                e
+        if crate::acl::get_acl_entry(&h.acl_ks, &did).await?.is_none()
+            && let Some(g) = grants
+                .iter()
+                .find(|g| g.git_right().is_some_and(|r| r.is_elevated()))
+        {
+            return Err(elevated_to_non_member(g, &did));
+        }
+        gaining.push((did, Vec::new(), grants));
+    }
+
+    for (did, before, after) in gaining.iter().chain(losing.iter()) {
+        write_scope_grants(&h.acl_ks, did, before, after).await?;
+    }
+    Ok(())
+}
+
+fn elevated_to_non_member(g: &crate::acl::resource_grant::ResourceGrant, did: &str) -> AppError {
+    AppError::Internal(format!(
+        "git-ns: refusing to write {} to {did}, which holds no membership — an elevated right \
+         goes to a current member only",
+        g.display()
+    ))
+}
+
+/// Make `did`'s entry hold `after` in place of `before` (its grants on one
+/// scope, as read), as one conditional write on the entry as stored when it
+/// lands: a change made to the rest of the entry meanwhile — an
+/// administrator's narrowing — is kept, never written back from the read. A
+/// subject with no entry gets an `application` one, created only while it
+/// still has none; an `application` entry left holding nothing is removed.
+async fn write_scope_grants(
+    acl_ks: &KeyspaceHandle,
+    did: &str,
+    before: &[crate::acl::resource_grant::ResourceGrant],
+    after: &[crate::acl::resource_grant::ResourceGrant],
+) -> Result<(), AppError> {
+    use crate::acl::resource_grant as rg;
+    let mut retry = crate::acl::AclWriteRetry::privilege_reducing();
+    loop {
+        let written = match crate::acl::get_acl_entry_with_bytes(acl_ks, did).await? {
+            Some((mut e, bytes)) => {
+                let mut grants: Vec<rg::ResourceGrant> = std::mem::take(&mut e.resource_grants)
+                    .into_iter()
+                    .filter(|g| !before.contains(g))
+                    .collect();
+                for g in after {
+                    if !grants.contains(g) {
+                        grants.push(g.clone());
+                    }
+                }
+                e.resource_grants = grants;
+                if e.resource_grants.is_empty() && e.is_application() {
+                    crate::acl::storage::drop_acl_entry_if_unchanged(acl_ks, did, &bytes).await?
+                } else if crate::acl::replace_acl_entry_if_unchanged(acl_ks, bytes, &e, None)
+                    .await?
+                {
+                    if e.resource_grants.is_empty() {
+                        rg::index_holder(acl_ks, did, false).await?;
+                    }
+                    true
+                } else {
+                    false
+                }
             }
+            None if after.is_empty() => return Ok(()),
             None => {
-                if let Some(g) = grants
+                if let Some(g) = after
                     .iter()
                     .find(|g| g.git_right().is_some_and(|r| r.is_elevated()))
                 {
-                    return Err(AppError::Internal(format!(
-                        "git-ns: refusing to write {} to {did}, which holds no membership — an \
-                         elevated right goes to a current member only",
-                        g.display()
-                    )));
+                    return Err(elevated_to_non_member(g, did));
                 }
-                let by = grants
+                let by = after
                     .first()
                     .map(|g| g.delegated_by.clone())
                     .unwrap_or_default();
                 let mut e = crate::acl::VtcAclEntry::new(
-                    did.clone(),
+                    did.to_string(),
                     crate::acl::VtcRole::Application,
                     crate::acl::AdminAuthority::none(),
                     by,
                 );
                 e.label = Some("holds git rights without membership".into());
-                e.resource_grants = grants;
-                e
+                e.resource_grants = after.to_vec();
+                crate::acl::create_acl_entry_if_absent(acl_ks, &e, None)
+                    .await?
+                    .is_ok()
             }
         };
-        gaining.push(entry);
-    }
-
-    for e in gaining.iter().chain(losing.iter()) {
-        crate::acl::store_acl_entry(&h.acl_ks, e).await?;
-        if e.resource_grants.is_empty() {
-            rg::index_holder(&h.acl_ks, &e.did, false).await?;
+        if written {
+            return Ok(());
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(did));
         }
     }
-    for did in removing {
-        h.acl_ks.remove(format!("acl:{did}")).await?;
-        rg::index_holder(&h.acl_ks, &did, false).await?;
-    }
-    Ok(())
 }
 
 /// The entries that hold resource grants, read through the holder index.

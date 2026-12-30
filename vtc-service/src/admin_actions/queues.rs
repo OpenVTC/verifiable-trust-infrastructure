@@ -7,6 +7,7 @@
 //! | `gitNs.breakGlass.review` | a break-glass is recorded unratified | `git-ns/right/ratify` | `git-ns/right/revoke` |
 //! | `member.join.review` | a join request is referred for review (`admission: review`) | `vtc/join-requests/decide` `approved` | `… rejected` |
 //! | `vetting.withdrawal.review` | a withdrawn vetting statement leaves a current membership resting on it (`needsReview`) | keep the member | `vtc/members/admin-remove` |
+//! | `vetting.vetter.review` | the sweep revokes an automatic vetter grant because no record is left of how its member was admitted | `vtc/vetting/vetters/grant` | nothing: the grant stays revoked |
 //!
 //! No wire task changes. Each item's `typeUri` names a **record type** — never
 //! sent, never dispatched, like a grants review's — and its payload is that
@@ -84,6 +85,12 @@ pub(crate) fn type_uri(act: Act) -> &'static str {
     }
 }
 
+/// Whether `rec` asks about a member's vetter grant, not about a withdrawal:
+/// both are reviews for who manages vetting.
+pub(super) fn is_vetter_review(rec: &ActionRecord) -> bool {
+    rec.type_uri == summary::VETTER_REVIEW_URI
+}
+
 fn join_key(id: Uuid) -> String {
     format!("join:{id}")
 }
@@ -109,11 +116,11 @@ fn new_challenge() -> String {
     )
 }
 
-fn slot_for(act: Act, payload: &Value, did: &str) -> Result<ApproverSlot, AppError> {
+fn slot_for(type_uri: &str, payload: &Value, did: &str) -> Result<ApproverSlot, AppError> {
     let challenge = new_challenge();
     Ok(ApproverSlot {
         did: did.to_string(),
-        wire_digest: task_consent::wire_digest(type_uri(act), payload, &challenge)?,
+        wire_digest: task_consent::wire_digest(type_uri, payload, &challenge)?,
         challenge,
     })
 }
@@ -132,6 +139,7 @@ async fn community_did(state: &AppState) -> String {
 /// What raising an item needs.
 struct QueueSpec {
     act: Act,
+    type_uri: &'static str,
     key: String,
     requester: String,
     subject: String,
@@ -147,11 +155,12 @@ struct QueueSpec {
 /// stop an administrator acting, and nobody asked for these.
 async fn raise(state: &AppState, spec: QueueSpec) -> Result<Option<String>, AppError> {
     let now = now_epoch();
-    let type_uri = type_uri(spec.act);
+    let type_uri = spec.type_uri;
     let digest = task_consent::payload_digest(type_uri, &spec.payload)?;
-    let deciders = admin_consent::approvers_for(
+    let deciders = admin_consent::approvers_for_record(
         state,
         spec.act,
+        type_uri,
         &spec.stake,
         &spec.requester,
         &spec.subject,
@@ -160,7 +169,7 @@ async fn raise(state: &AppState, spec: QueueSpec) -> Result<Option<String>, AppE
     .await?;
     let mut slots = Vec::with_capacity(deciders.len());
     for did in &deciders {
-        slots.push(slot_for(spec.act, &spec.payload, did)?);
+        slots.push(slot_for(type_uri, &spec.payload, did)?);
     }
     let rec = ActionRecord {
         id: format!("act-{}", uuid::Uuid::new_v4().simple()),
@@ -307,6 +316,21 @@ async fn resolution(state: &AppState, rec: &ActionRecord) -> Result<Resolution, 
                 ),
             }
         }
+        Act::VettingReview if is_vetter_review(rec) => {
+            use crate::vetting::vetters;
+            let member = s("member");
+            let by_hand = vetters::live_grant(state, &member, chrono::Utc::now())
+                .await?
+                .is_some_and(|g| !g.auto_granted);
+            match crate::members::storage::get_member(&state.members_ks, &member).await? {
+                Some(m) if m.removed_at.is_none() && by_hand => Resolution::Decided {
+                    approved: true,
+                    by: None,
+                },
+                Some(m) if m.removed_at.is_none() => Resolution::Pending,
+                _ => Resolution::Gone(format!("{member} is no longer a member")),
+            }
+        }
         Act::VettingReview => {
             let member = s("member");
             match crate::members::storage::get_member(&state.members_ks, &member).await? {
@@ -414,7 +438,7 @@ pub(super) async fn decide(
                     && let Some(key) = latest.queue_key.as_deref()
                 {
                     // Decided here: never raised again for this withdrawal and
-                    // this member.
+                    // this member, or for this vetter grant.
                     state
                         .admin_actions_ks
                         .insert_raw(done_key(key), latest.id.as_bytes().to_vec())
@@ -535,6 +559,19 @@ async fn execute(
             // The credentials went to the applicant; the item keeps the outcome.
             Ok(json!({ "requestId": response.request_id, "status": response.status }))
         }
+        Act::VettingReview if is_vetter_review(rec) => {
+            let member = p["member"].as_str().unwrap_or_default().to_string();
+            if !approve {
+                return Ok(json!({ "member": member, "granted": false }));
+            }
+            // `vtc/vetting/vetters/grant`, as the decider, with every check it makes.
+            let body = serde_json::from_value(json!({ "memberDid": member }))
+                .map_err(|e| format!("the grant could not be formed: {e}"))?;
+            let grant = crate::vetting::vetters::grant(state, decider, &body)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(grant.response).map_err(|e| e.to_string())
+        }
         Act::VettingReview => {
             let member = p["member"].as_str().unwrap_or_default().to_string();
             if approve {
@@ -627,6 +664,7 @@ fn join_spec(req: &crate::join::JoinRequest) -> QueueSpec {
     let act = Act::JoinReview;
     QueueSpec {
         act,
+        type_uri: type_uri(act),
         key: join_key(req.id),
         requester: req.applicant_did.clone(),
         subject: req.applicant_did.clone(),
@@ -713,6 +751,7 @@ fn break_glass_spec(u: &crate::git_ns::break_glass::Unratified) -> Option<QueueS
     );
     Some(QueueSpec {
         act: Act::BreakGlassReview,
+        type_uri: type_uri(Act::BreakGlassReview),
         key,
         // The administrator who broke the glass: shown it, never deciding it.
         requester: u.row.subject.clone(),
@@ -784,21 +823,28 @@ async fn try_raise_vetting_reviews(
     state: &AppState,
     open: Option<&std::collections::HashSet<String>>,
 ) -> Result<(), AppError> {
-    use crate::vetting::ops::{RevocationReviewState, revocation_rows};
+    use crate::vetting::ops::{RevocationReviewState, revocation_rows_with_names};
     let community = community_did(state).await;
-    for row in revocation_rows(state).await? {
+    for (row, names) in revocation_rows_with_names(state).await? {
         if row.review_state != RevocationReviewState::NeedsReview {
             continue;
         }
         for member in &row.affected_members {
             let key = vetting_key(&row.issuer, &row.statement_id, member);
-            if open.is_some_and(|o| o.contains(&key))
-                || state
+            if open.is_some_and(|o| o.contains(&key)) {
+                continue;
+            }
+            // Decided for good, under whichever DID the member had then.
+            let mut decided = false;
+            for name in names.get(member).into_iter().flatten() {
+                let key = vetting_key(&row.issuer, &row.statement_id, name);
+                decided |= state
                     .admin_actions_ks
                     .get_raw(done_key(&key))
                     .await?
-                    .is_some()
-            {
+                    .is_some();
+            }
+            if decided {
                 continue;
             }
             let act = Act::VettingReview;
@@ -817,6 +863,7 @@ async fn try_raise_vetting_reviews(
                 state,
                 QueueSpec {
                     act,
+                    type_uri: type_uri(act),
                     key,
                     requester: community.clone(),
                     subject: member.clone(),
@@ -829,6 +876,46 @@ async fn try_raise_vetting_reviews(
         }
     }
     Ok(())
+}
+
+// ─── vetter review ───────────────────────────────────────────────────────
+
+/// The sweep revokes `member`'s automatic vetter grant `grant` because nothing
+/// on record says how they were admitted: ask an administrator. Asked at every
+/// sweep until one has decided, so a question that could not be stored is not
+/// lost; one that is open is not asked twice.
+pub(crate) async fn raise_vetter_review(
+    state: &AppState,
+    member: &crate::members::Member,
+    grant: Uuid,
+) -> Result<(), AppError> {
+    let act = Act::VettingReview;
+    let key = format!("vetter:{grant}");
+    let done = state.admin_actions_ks.get_raw(done_key(&key)).await?;
+    if done.is_some() {
+        return Ok(());
+    }
+    raise(
+        state,
+        QueueSpec {
+            act,
+            type_uri: summary::VETTER_REVIEW_URI,
+            key,
+            requester: community_did(state).await,
+            subject: member.did.clone(),
+            stake: act.default_stake(),
+            payload: json!({
+                "member": member.did,
+                "joinedAt": rfc3339(member.joined_at.timestamp().max(0) as u64),
+            }),
+            summary: format!(
+                "Name {} a vetter again or leave the grant revoked",
+                member.did
+            ),
+        },
+    )
+    .await
+    .map(|_| ())
 }
 
 // ─── the sweeper's share ─────────────────────────────────────────────────
@@ -880,9 +967,10 @@ pub(crate) async fn refresh_slots(state: &AppState) -> Result<(), AppError> {
         if rec.category != Category::Queue || rec.status != Status::Open {
             continue;
         }
-        let deciders = admin_consent::approvers_for(
+        let deciders = admin_consent::approvers_for_record(
             state,
             rec.act,
+            &rec.type_uri,
             &rec.stake,
             &rec.requester,
             &rec.subject,
@@ -892,7 +980,7 @@ pub(crate) async fn refresh_slots(state: &AppState) -> Result<(), AppError> {
         let mut changed = false;
         for did in deciders {
             if rec.slot(&did).is_none() {
-                let slot = slot_for(rec.act, &rec.payload, &did)?;
+                let slot = slot_for(&rec.type_uri, &rec.payload, &did)?;
                 state
                     .admin_actions_ks
                     .insert_raw(wire_key(&slot.wire_digest), rec.id.as_bytes().to_vec())

@@ -35,6 +35,9 @@ enum Change {
     Expired,
     DeviceDisabled,
     SessionEnded,
+    /// The rest of what the entry says.
+    Capabilities,
+    NamedKeys,
 }
 
 async fn apply(w: &World, did: &str, change: Change) {
@@ -56,11 +59,19 @@ async fn apply(w: &World, did: &str, change: Change) {
             json!({ "subject": did, "revocation": {
                 "kind": "act", "act": { "scope": "contexts", "contexts": ["ctx1"] } } }),
         ),
-        Change::Reader | Change::Expired | Change::DeviceDisabled => {
+        Change::Reader
+        | Change::Expired
+        | Change::DeviceDisabled
+        | Change::Capabilities
+        | Change::NamedKeys => {
             let mut entry = get_acl_entry(&w.ctx.acl_ks, did).await.unwrap().unwrap();
             match change {
                 Change::Reader => entry.role = Role::Reader,
                 Change::Expired => entry.expires_at = Some(1),
+                Change::Capabilities => {
+                    entry.capabilities = vec![vti_common::acl::Capability::VaultRead];
+                }
+                Change::NamedKeys => entry.allowed_keys = Some(["another".to_string()].into()),
                 _ => {
                     let device: DeviceBinding = serde_json::from_value(json!({
                         "deviceId": "dev-1", "displayName": "laptop",
@@ -293,5 +304,166 @@ async fn a_passkey_enrolment_is_decided_by_the_entry_as_it_stands_once_it_is_rea
                 ),
             }
         }
+    }
+}
+
+const FAR: &str = "did:web:far.example";
+
+/// The document of a DID at another host, listing `keys`.
+fn far_document(keys: &[String]) -> Value {
+    let methods: Vec<Value> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            json!({ "id": format!("{FAR}#k{i}"), "type": "Multikey",
+                "controller": FAR, "publicKeyMultibase": key })
+        })
+        .collect();
+    let ids: Vec<Value> = methods.iter().map(|m| m["id"].clone()).collect();
+    json!({ "@context": ["https://www.w3.org/ns/did/v1"], "id": FAR,
+        "verificationMethod": methods, "authentication": ids, "assertionMethod": ids })
+}
+
+/// A proof by the first key of [`FAR`] that it agrees to be an entry's new DID.
+fn swap_proof(key: &ed25519_dalek::SigningKey, vta: &str, now: u64) -> String {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use ed25519_dalek::Signer;
+    let header = json!({ "alg": "EdDSA", "typ": "JWT", "kid": format!("{FAR}#k0") });
+    let payload = json!({ "iss": FAR, "aud": vta, "exp": now + 300,
+        "vp": { "type": ["VerifiablePresentation", "AclSwapRequest"], "holder": FAR } });
+    let input = format!(
+        "{}.{}",
+        B64.encode(header.to_string()),
+        B64.encode(payload.to_string())
+    );
+    let signature = B64.encode(key.sign(input.as_bytes()).to_bytes());
+    format!("{input}.{signature}")
+}
+
+/// A world with an unrestricted administrator, where `hold` controls a look-up of
+/// [`FAR`].
+async fn far_world(hold: Arc<ResolutionHold>, keys: &[String]) -> (World, String) {
+    let caller = did_for_seed(CALLER_KEY).0;
+    let (router, ctx) = build_test_app_holding(
+        TestAppOptions {
+            provisionable_vta: true,
+            preseed_did_docs: vec![(FAR.into(), far_document(keys))],
+            ..Default::default()
+        },
+        hold,
+    )
+    .await;
+    let vta = ctx.config.read().await.vta_did.clone().unwrap();
+    store_acl_entry(&ctx.acl_ks, &AclEntry::new(&caller, Role::Admin, "test"))
+        .await
+        .unwrap();
+    let token = ctx.mint_token(&caller, "admin", vec![]).await;
+    ctx.state.did_resolver.as_ref().unwrap().remove(FAR).await;
+    let w = World {
+        router,
+        ctx,
+        vta,
+        token,
+        x: String::new(),
+    };
+    (w, caller)
+}
+
+/// Send `payload` as `caller`, making `change` while [`FAR`] is looked up.
+async fn send_during_the_look_up(
+    w: World,
+    hold: &Arc<ResolutionHold>,
+    (uri, payload): (&str, Value),
+    caller: &str,
+    change: Change,
+) -> (Arc<World>, StatusCode, Value) {
+    let mut doc = serde_json::from_value(unsigned(&w, uri, caller, payload)).unwrap();
+    sign_as_for(CALLER_KEY, "authentication", &mut doc);
+    let doc = serde_json::to_value(&doc).unwrap();
+    let w = Arc::new(w);
+    let request = tokio::spawn({
+        let w = w.clone();
+        async move { post(&w, Some(&w.token), &doc).await }
+    });
+    hold.reached().await;
+    apply(&w, caller, change).await;
+    hold.release();
+    let (status, body) = request.await.unwrap();
+    (w, status, body)
+}
+
+/// An entry moves to a new DID only for a session that stands once that DID is
+/// looked up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_moves_only_for_a_caller_who_still_stands() {
+    let key = did_for_seed(0x7a).0;
+    let key = key.strip_prefix("did:key:").unwrap().to_string();
+    for (change, expected) in [
+        (Change::Nothing, StatusCode::OK),
+        (Change::Revoked, StatusCode::FORBIDDEN),
+        (Change::SessionEnded, StatusCode::FORBIDDEN),
+        (Change::Reader, StatusCode::FORBIDDEN),
+        (Change::Capabilities, StatusCode::FORBIDDEN),
+    ] {
+        let hold = ResolutionHold::new(FAR);
+        let (w, caller) = far_world(hold.clone(), std::slice::from_ref(&key)).await;
+        let now = vti_common::auth::session::now_epoch();
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x7a; 32]);
+        let proof = swap_proof(&signing, &w.vta, now);
+        let ask = json!({ "currentSubject": caller, "newSubject": FAR, "linkProof": proof });
+        let task = (t::TASK_ACL_SWAP_KEY_0_1, ask);
+        let (w, status, body) = send_during_the_look_up(w, &hold, task, &caller, change).await;
+        let moved = get_acl_entry(&w.ctx.acl_ks, FAR).await.unwrap();
+        assert_eq!(status, expected, "{change:?}: {body}");
+        assert_eq!(
+            moved.is_some(),
+            change == Change::Nothing,
+            "{change:?}: {moved:?}"
+        );
+    }
+}
+
+/// A document is signed only if its caller holds, once the signer is looked up,
+/// what it held as it asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_document_is_signed_only_for_a_caller_who_still_holds_what_it_did() {
+    let path = "m/26'/2'/0'/77'";
+    let first = far_world(ResolutionHold::new("did:web:none.example"), &[])
+        .await
+        .0;
+    let seeds = |w: &World| w.ctx.state.seed_store.clone();
+    let key =
+        vta_service::test_support::seed_holder_key(&first.ctx.state, path, Some("ctx1")).await;
+    let seed = seeds(&first).get().await.unwrap().unwrap();
+    let public = key.strip_prefix("did:key:").unwrap().to_string();
+    for (change, expected) in [
+        (Change::Nothing, StatusCode::OK),
+        (Change::Capabilities, StatusCode::FORBIDDEN),
+        (Change::NamedKeys, StatusCode::FORBIDDEN),
+        (Change::Revoked, StatusCode::FORBIDDEN),
+    ] {
+        let hold = ResolutionHold::new(FAR);
+        let (w, caller) = far_world(hold.clone(), std::slice::from_ref(&public)).await;
+        // The same key in this world, which the far document lists.
+        seeds(&w).set(&seed).await.unwrap();
+        let same =
+            vta_service::test_support::seed_holder_key(&w.ctx.state, path, Some("ctx1")).await;
+        assert_eq!(same, key);
+        let ask = json!({ "keyId": format!("{key}#{public}"), "document": {
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "id": "urn:uuid:7c0e9a44-2b1d-4f6e-9a35-1d2c3b4a5e60",
+            "type": ["VerifiableCredential"], "issuer": FAR,
+            "validFrom": "2026-10-18T09:00:00Z",
+            "credentialSubject": { "id": "did:example:subject" } } });
+        let task = (t::TASK_KEYS_SIGN_DOCUMENT_0_1, ask);
+        let (_, status, body) = send_during_the_look_up(w, &hold, task, &caller, change).await;
+        assert_eq!(status, expected, "{change:?}: {body}");
+        let signed = &body["payload"]["proof"];
+        assert_eq!(
+            signed.is_object(),
+            change == Change::Nothing,
+            "{change:?}: {body}"
+        );
     }
 }

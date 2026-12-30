@@ -372,8 +372,8 @@ pub(crate) async fn ensure_may_sign_sshsig(
     auth: &AuthClaims,
 ) -> Result<(), AppError> {
     let entry = entry_for_capability_gate(acl_ks, auth, "keys/sign-sshsig", "sign-sshsig").await?;
-    if entry_or_role_has(entry.as_ref(), auth, Capability::SignSshsig)
-        || entry_or_role_has(entry.as_ref(), auth, Capability::Sign)
+    if auth.holds(entry.as_ref(), Capability::SignSshsig)
+        || auth.holds(entry.as_ref(), Capability::Sign)
     {
         return Ok(());
     }
@@ -512,7 +512,7 @@ pub(super) async fn ensure_may_protocol_sign(
     cap_name: &str,
 ) -> Result<(), AppError> {
     let entry = entry_for_capability_gate(acl_ks, auth, task, cap_name).await?;
-    if entry_or_role_has(entry.as_ref(), auth, cap) {
+    if auth.holds(entry.as_ref(), cap) {
         return Ok(());
     }
     Err(AppError::Forbidden(format!(
@@ -901,6 +901,7 @@ pub async fn sign_document(
                     "the document of {signer} could not be resolved: {e}"
                 ))
             })?;
+            crate::auth::standing::recheck(auth).await?;
             let doc = serde_json::to_value(&resolved.doc)
                 .map_err(|e| AppError::Internal(format!("resolved document: {e}")))?;
             signer_methods(&signer, &doc)
@@ -1710,10 +1711,10 @@ mod tests {
             did: "did:key:z6MkScopedStaff".to_string(),
             role: Role::Admin,
             allowed_contexts: vec!["locked-ctx".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         let denied = sign_payload(
@@ -1841,10 +1842,10 @@ mod tests {
             did: caller_did.to_string(),
             role: Role::Application,
             allowed_contexts: vec!["test-ctx".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         let sign = |key_id: &'static str| {
@@ -1954,10 +1955,10 @@ mod tests {
             did: caller_did.to_string(),
             role: Role::Application,
             allowed_contexts: vec!["test-ctx".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         store_acl_entry(
@@ -2071,10 +2072,10 @@ mod tests {
             did: caller_did.to_string(),
             role: Role::Application,
             allowed_contexts: vec!["test-ctx".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         let denied = sign_payload(
@@ -2225,10 +2226,10 @@ mod tests {
             did: "did:key:z6MkDomainB".to_string(),
             role: Role::Admin,
             allowed_contexts: vec!["domain-b".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
 
@@ -2337,10 +2338,10 @@ mod tests {
             did: "did:key:z6MkScopedStaff".to_string(),
             role: Role::Admin,
             allowed_contexts: vec!["some-ctx".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         assert!(!scoped.is_super_admin());

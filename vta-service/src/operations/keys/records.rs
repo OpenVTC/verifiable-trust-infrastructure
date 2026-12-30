@@ -352,6 +352,15 @@ pub async fn import_key(
         ));
     };
 
+    crate::operations::key_authority::require(
+        auth,
+        context_id.as_deref(),
+        None,
+        crate::operations::key_authority::Change::Other,
+        "a key import",
+    )
+    .await?;
+
     // Validate key bytes and derive public key
     let mut private_bytes = params.private_key_bytes;
     let (public_key, key_type_str) = match params.key_type {
@@ -1012,6 +1021,14 @@ async fn revoke(
             "only super admin can revoke keys without a context".into(),
         ));
     }
+    crate::operations::key_authority::require(
+        auth,
+        record.context_id.as_deref(),
+        Some(crate::operations::standing_documents::bare(key_id)),
+        crate::operations::key_authority::Change::Other,
+        "a key revocation",
+    )
+    .await?;
 
     if record.status == KeyStatus::Revoked {
         // A revocation cut short before it destroyed the secret is finished.
@@ -1549,10 +1566,10 @@ mod tests {
             did: "did:key:zMonitor".into(),
             role: Role::Monitor,
             allowed_contexts: vec!["test-ctx".into()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
 
@@ -1588,10 +1605,10 @@ mod tests {
             did: "did:key:zReader".into(),
             role: Role::Reader,
             allowed_contexts: vec!["test-ctx".into()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         get_key(&h.keys_ks, &reader, &key.key_id, "test")

@@ -154,6 +154,7 @@ pub(crate) async fn issue_credential_for(
 
     let now = Utc::now();
     let entry = vti_common::acl::get_acl_entry(&state.acl_ks, &auth.did).await?;
+    crate::auth::standing::require_entry(auth, entry.as_ref())?;
     require_within_entry(
         entry.as_ref(),
         now.timestamp().max(0) as u64,

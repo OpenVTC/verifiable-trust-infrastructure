@@ -445,6 +445,7 @@ pub async fn run_delete_did(
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
     let sessions_ks = cs.keyspace(crate::keyspaces::SESSIONS)?;
     let issued_credentials_ks = cs.keyspace(crate::keyspaces::ISSUED_CREDENTIALS)?;
+    let internal_ks = cs.keyspace(crate::keyspaces::INTERNAL_KEYS)?;
     let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
         Arc::from(create_seed_store(&config)?);
 
@@ -513,7 +514,7 @@ pub async fn run_delete_did(
         &did,
         config.vta_did.as_deref(),
         "cli",
-        options,
+        options.with_internal_keys(&internal_ks),
     )
     .await?;
     cs.persist().await?;

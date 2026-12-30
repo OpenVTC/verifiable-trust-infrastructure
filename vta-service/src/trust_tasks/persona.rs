@@ -319,11 +319,12 @@ use vti_specs::persona as spec;
 ///
 /// The correlation key is derived per agent and lives beside the at-rest key;
 /// it never leaves the agent, which is what makes the blinded index blinded.
-pub(super) fn store(state: &AppState) -> PersonaStore {
+pub(super) fn store(state: &AppState, auth: &AuthClaims) -> PersonaStore {
     PersonaStore::new(state.persona_ks.clone(), state.persona_correlation_key).with_credentials(
         std::sync::Arc::new(VaultCredentials {
             vault: state.vault_ks.clone(),
             resolver: state.trust_task_vm_resolver(),
+            auth: auth.clone(),
         }),
     )
 }
@@ -341,6 +342,9 @@ struct VaultCredentials {
     /// Re-verifies an SD-JWT-VC's issuer before its claims are read — a
     /// `did:web` / `did:webvh` issuer through the DID cache.
     resolver: vti_common::auth::TrustTaskVmResolver,
+    /// Who asked: a value read after the issuer was looked up is given only to
+    /// a caller that still stands.
+    auth: AuthClaims,
 }
 
 #[async_trait::async_trait]
@@ -394,6 +398,7 @@ impl vta_persona::CredentialSource for VaultCredentials {
         let Ok(claims) = crate::vault::receive::stored_claims(&cred, &self.resolver).await else {
             return Ok(Derived::Stale(StaleReason::NotFound));
         };
+        crate::auth::standing::recheck(&self.auth).await?;
         Ok(match claims.pointer(claim_path) {
             Some(v) => Derived::Value(v.clone()),
             None => Derived::Stale(StaleReason::NotFound),
@@ -692,7 +697,7 @@ pub(super) async fn handle_attribute_put(
     attribute.endorsements = endorsements;
 
     let attribute_id = attribute.attribute_id.clone();
-    let s = store(state);
+    let s = store(state, auth);
 
     // A credential-backed attribute names a credential the vault must hold in a
     // state its value can be derived from; one it cannot is refused with the
@@ -846,7 +851,7 @@ pub(super) async fn handle_attribute_get(
 
     let attribute_id = req.attribute_id.to_string();
     let visibility = ValueVisibility::from_flags(req.include_value, req.include_sensitive);
-    let read = match store(state)
+    let read = match store(state, auth)
         .get_attribute(&attribute_id, req.version.map(|v| v.0.get()), visibility)
         .await
     {
@@ -940,7 +945,7 @@ pub(super) async fn handle_attribute_list(
     // own, so the two collapse into one visibility here rather than travelling
     // as a pair every reader has to remember the fourth state of.
     let visibility = ValueVisibility::from_flags(req.include_values, req.include_sensitive);
-    let s = store(state);
+    let s = store(state, auth);
     let prefix = req.type_prefix.as_ref().map(|p| p.as_str());
     let listing = match s.list_attributes(prefix, visibility).await {
         Ok(l) => l,
@@ -1009,7 +1014,7 @@ pub(super) async fn handle_attribute_delete(
     }
 
     let id = req.attribute_id.to_string();
-    let out = match store(state).delete(&id, req.cascade).await {
+    let out = match store(state, auth).delete(&id, req.cascade).await {
         Ok(o) => o,
         Err(e) => return reject(&doc, e),
     };
@@ -1072,7 +1077,7 @@ pub(super) async fn handle_attribute_purge_version(
         .versions
         .as_ref()
         .map(|vs| vs.iter().map(|v| v.get()).collect());
-    let s = store(state);
+    let s = store(state, auth);
 
     // The current value is `delete`'s, never this task's. Checked here so the
     // refusal carries the specification's code; the store refuses it too.
@@ -1174,7 +1179,7 @@ pub(super) async fn handle_profile_put(
     // A pin to a version this VTA neither holds nor kept presents nothing from
     // the moment it is written. Refused with the specification's code, naming
     // the pins, so a caller can repin rather than guess.
-    match store(state).unavailable_pins(&entries).await {
+    match store(state, auth).unavailable_pins(&entries).await {
         Ok(missing) if !missing.is_empty() => {
             return reject_with_code(
                 &doc,
@@ -1215,7 +1220,7 @@ pub(super) async fn handle_profile_put(
             Some(reach) => profile.reach = reach,
             None => return reject(&doc, AppError::Validation("unrecognised reach".into())),
         },
-        None => match store(state).get_profile(&profile.profile_id).await {
+        None => match store(state, auth).get_profile(&profile.profile_id).await {
             Ok(Some(existing)) => profile.reach = existing.reach,
             Ok(None) => {}
             Err(e) => return reject(&doc, e),
@@ -1223,7 +1228,7 @@ pub(super) async fn handle_profile_put(
     }
     let profile_id = profile.profile_id.clone();
     let entry_count = profile.entries.len();
-    match store(state)
+    match store(state, auth)
         .reach_would_exclude(&profile_id, &profile.reach)
         .await
     {
@@ -1242,7 +1247,7 @@ pub(super) async fn handle_profile_put(
         Err(e) => return reject(&doc, e),
     }
 
-    let written = match store(state)
+    let written = match store(state, auth)
         .put_profile(profile, req.expected_version.map(|v| *v))
         .await
     {
@@ -1353,7 +1358,7 @@ pub(super) async fn handle_profile_compose(
         until: req.until.map(|u| u.to_rfc3339()),
     };
 
-    let s = store(state);
+    let s = store(state, auth);
     // Checked here to carry the specification's code for each refusal; the
     // store runs the same check, so no other path can skip it.
     let slug = slug_from_doc(&doc);
@@ -1507,7 +1512,7 @@ pub(super) async fn handle_attribute_promote(
         .iter()
         .map(|p| usize::try_from(*p).unwrap_or(usize::MAX))
         .collect();
-    let s = store(state);
+    let s = store(state, auth);
 
     // Checked here for the specification's codes; the store checks both again
     // under the same read, so no other path can skip them.
@@ -1607,7 +1612,7 @@ pub(super) async fn handle_profile_retire(
     }
     let id = req.profile_id.to_string();
     let ctx = req.context_id.as_ref().map(|c| c.to_string());
-    let retired = match store(state)
+    let retired = match store(state, auth)
         .retire_profile(&id, ctx.as_deref(), req.expected_version.map(|v| *v))
         .await
     {
@@ -1661,7 +1666,7 @@ pub(super) async fn handle_profile_reinstate(
     }
     let id = req.profile_id.to_string();
     let ctx = req.context_id.as_ref().map(|c| c.to_string());
-    let version = match store(state)
+    let version = match store(state, auth)
         .reinstate_profile(&id, ctx.as_deref(), req.expected_version.map(|v| *v))
         .await
     {
@@ -1697,7 +1702,7 @@ pub(super) async fn handle_profile_usage(
     }
     let id = req.profile_id.to_string();
     let ctx = req.context_id.as_ref().map(|c| c.to_string());
-    let (reach, usage) = match store(state).face_usage(&id, ctx.as_deref()).await {
+    let (reach, usage) = match store(state, auth).face_usage(&id, ctx.as_deref()).await {
         Ok(u) => u,
         Err(e) => return reject(&doc, e),
     };
@@ -1741,7 +1746,7 @@ pub(super) async fn handle_profile_timeline(
     let ctx = req.context_id.as_ref().map(|c| c.to_string());
     let since = req.since.map(|t| t.to_rfc3339());
     let limit = usize::try_from(req.limit.get()).unwrap_or(100).min(500);
-    let page = match store(state)
+    let page = match store(state, auth)
         .face_timeline(
             &id,
             ctx.as_deref(),
@@ -1782,7 +1787,7 @@ pub(super) async fn handle_profile_get(
     }
 
     let id = req.profile_id.to_string();
-    let s = store(state);
+    let s = store(state, auth);
     let Some(profile) = (match s.get_profile(&id).await {
         Ok(p) => p,
         Err(e) => return reject(&doc, e),
@@ -1868,7 +1873,7 @@ pub(super) async fn handle_profile_list(
     }
     // No resolve option, deliberately: resolving every profile at once would
     // decrypt the holder's entire pool to answer a question about names.
-    let profiles: Vec<_> = match store(state).list_profiles().await {
+    let profiles: Vec<_> = match store(state, auth).list_profiles().await {
         // A retired face is one the holder has stopped being; offering it back
         // in a picker would undo that by accident.
         Ok(p) => p
@@ -1895,7 +1900,7 @@ pub(super) async fn handle_profile_delete(
     }
 
     let id = req.profile_id.to_string();
-    let s = store(state);
+    let s = store(state, auth);
 
     // Refuse while a persona is bound unless the holder said unbind. A persona
     // that silently stopped presenting anything is a failure they discover from
@@ -1983,7 +1988,7 @@ pub(super) async fn handle_binding_set(
     let profile_id = req.profile_id.as_ref().map(|p| p.to_string());
     let public = req.public_entries.iter().map(|e| e.to_string()).collect();
     let until = req.until.map(|u| u.to_rfc3339());
-    let s = store(state);
+    let s = store(state, auth);
     // Named, or the persona the holder already uses here (§9.7). Never minted:
     // a DID has a lifecycle of its own, and a write that could half-create one
     // would leave a published identity nobody holds.
@@ -2149,7 +2154,7 @@ pub(super) async fn handle_binding_get(
     }
 
     let persona = req.persona_did.to_string();
-    let sum = match store(state).binding_summary(&ctx, &persona).await {
+    let sum = match store(state, auth).binding_summary(&ctx, &persona).await {
         Ok(s) => s,
         Err(e) => return reject(&doc, e),
     };
@@ -2206,7 +2211,7 @@ pub(super) async fn handle_binding_list(
         return reject(&doc, e);
     }
 
-    let sums = match store(state).list_binding_summaries(&ctx).await {
+    let sums = match store(state, auth).list_binding_summaries(&ctx).await {
         Ok(s) => s,
         Err(e) => return reject(&doc, e),
     };
@@ -2256,7 +2261,7 @@ pub(super) async fn handle_contact_delete(
     }
     let id = req.contact_id.to_string();
 
-    let (existed, removed, retained) = match store(state).delete_contact(&ctx, &id).await {
+    let (existed, removed, retained) = match store(state, auth).delete_contact(&ctx, &id).await {
         Ok(o) => o,
         Err(e) => return reject(&doc, e),
     };
@@ -2305,7 +2310,7 @@ pub(super) async fn handle_disclosure_history(
     let claim = req.attribute_type.as_ref().map(|t| t.to_string());
     let since = req.since.map(|s| s.to_rfc3339());
 
-    let records = match store(state)
+    let records = match store(state, auth)
         .disclosure_history(&vta_persona::HistoryQuery {
             context_id: ctx.as_deref(),
             verifier_did: verifier.as_deref(),
@@ -2323,7 +2328,7 @@ pub(super) async fn handle_disclosure_history(
     // pairs and `citedContactRevisions` are not members of the row, which is
     // `additionalProperties: false`, so a non-empty history failed validation
     // whole. It went unnoticed because the only test read an empty one.
-    let s = store(state);
+    let s = store(state, auth);
     let mut rows = Vec::with_capacity(records.len());
     for r in &records {
         let currency = match s.claim_currency(r).await {
@@ -2386,7 +2391,7 @@ pub(super) async fn handle_correlation_analyze(
         return reject(&doc, e);
     }
 
-    let s = store(state);
+    let s = store(state, auth);
     let attribute_id = req.attribute_id.as_ref().map(|a| a.to_string());
     let candidate = req
         .candidate
@@ -2646,7 +2651,7 @@ pub(super) async fn handle_local_profile_put(
     }
     let profile_id = profile.profile_id.clone();
     let entry_count = profile.entries.len();
-    let s = store(state);
+    let s = store(state, auth);
 
     let written = match s
         .put_local_profile(&ctx, profile, req.expected_version.map(|v| *v))
@@ -2755,7 +2760,7 @@ pub(super) async fn handle_local_profile_get(
     let id = req.profile_id.to_string();
     // Resolves nothing against the pool, because a local profile references
     // nothing there.
-    match store(state).get_local_profile(&ctx, &id).await {
+    match store(state, auth).get_local_profile(&ctx, &id).await {
         Ok(Some(p)) => {
             audit_persona(
                 state,
@@ -2811,7 +2816,7 @@ pub(super) async fn handle_local_profile_list(
     {
         return reject(&doc, e);
     }
-    let profiles = match store(state).list_local_profiles(&ctx).await {
+    let profiles = match store(state, auth).list_local_profiles(&ctx).await {
         Ok(p) => p,
         Err(e) => return reject(&doc, e),
     };
@@ -2857,7 +2862,7 @@ pub(super) async fn handle_local_profile_delete(
         return reject(&doc, e);
     }
     let id = req.profile_id.to_string();
-    let s = store(state);
+    let s = store(state, auth);
 
     let mut unbound = 0usize;
     if req.unbind {
@@ -2937,7 +2942,7 @@ pub(super) async fn handle_local_binding_set(
     let persona = req.persona_did.to_string();
     let profile_id = req.profile_id.as_ref().map(|p| p.to_string());
     let until = req.until.map(|u| u.to_rfc3339());
-    let s = store(state);
+    let s = store(state, auth);
     if let Some(refused) = refuse_binding(
         &doc,
         &s,
@@ -3029,7 +3034,7 @@ pub(super) async fn handle_disclosure_preview(
         Some(req.requested_claims.iter().map(|c| c.to_string()).collect())
     };
 
-    let preview = match store(state)
+    let preview = match store(state, auth)
         .create_preview(
             &ctx,
             &req.persona_did.to_string(),
@@ -3102,7 +3107,7 @@ pub(super) async fn handle_disclosure_present(
     //
     // A peek rather than a read-modify-write: nothing here mutates, and the
     // consume below re-reads under the store's own lock.
-    match store(state).peek_preview(&preview_id).await {
+    match store(state, auth).peek_preview(&preview_id).await {
         Ok(Some(preview)) => {
             if PersonaStore::requires_step_up(&preview) && preview.approved_at.is_none() {
                 let claim_types: Vec<String> =
@@ -3133,7 +3138,7 @@ pub(super) async fn handle_disclosure_present(
     // a stale claim, and writes the disclosure record BEFORE returning the
     // artifact — a crash between signing and recording would release data the
     // holder could never afterwards discover they had released.
-    let (artifact, record) = match store(state)
+    let (artifact, record) = match store(state, auth)
         .present(
             &preview_id,
             req.challenge.as_ref().map(|c| c.to_string()).as_deref(),
@@ -3196,7 +3201,7 @@ pub(super) async fn handle_world_put(
         return reject(&doc, e);
     }
 
-    let s = store(state);
+    let s = store(state, auth);
     // `.map(|u| u.to_string())` rather than `.map(ToString::to_string)`: the
     // generated `Ulid` is a newtype with `Deref` and no `Display`, so the
     // method call auto-derefs to `String` while the function path does not.
@@ -3279,7 +3284,7 @@ pub(super) async fn handle_world_list(
     if let Err(e) = authorize(state, auth, uris::TASK_PERSONA_WORLD_LIST_1_0, None).await {
         return reject(&doc, e);
     }
-    let worlds = match store(state).list_worlds().await {
+    let worlds = match store(state, auth).list_worlds().await {
         Ok(f) => f,
         Err(e) => return reject(&doc, e),
     };
@@ -3305,7 +3310,7 @@ pub(super) async fn handle_world_delete(
     // Touches no profile and no attribute. There is no cascading form of this
     // call because there is no cascading form of the idea: a world is an
     // arrangement, not a container.
-    let (existed, released) = match store(state)
+    let (existed, released) = match store(state, auth)
         .delete_world(
             &req.world_id.to_string(),
             req.expected_version.map(u64::from),
@@ -3426,9 +3431,10 @@ fn put_annotations(
 
 async fn held_lists(
     state: &AppState,
+    auth: &AuthClaims,
     ctx: &str,
 ) -> Result<std::collections::BTreeSet<String>, AppError> {
-    Ok(store(state)
+    Ok(store(state, auth)
         .contact_lists(ctx)
         .await?
         .into_iter()
@@ -3450,7 +3456,7 @@ pub(super) async fn handle_contact_put(
         return reject(&doc, e);
     }
     let change = annotation_change(&doc.payload);
-    let s = store(state);
+    let s = store(state, auth);
 
     // The annotating form: no revision, no `rev` movement (item 7).
     if let Some(contact_id) = req.contact_id.as_ref().map(|c| c.to_string()) {
@@ -3590,7 +3596,7 @@ pub(super) async fn handle_contact_get(
         return reject(&doc, e);
     }
     let id = req.contact_id.to_string();
-    let s = store(state);
+    let s = store(state, auth);
     let Some(contact) = (match s.get_contact(&ctx, &id).await {
         Ok(c) => c,
         Err(e) => return reject(&doc, e),
@@ -3619,7 +3625,7 @@ pub(super) async fn handle_contact_get(
     // The current annotations, with any revision.
     let (annotations, held) = match (
         s.contact_annotations(&ctx, &id).await,
-        held_lists(state, &ctx).await,
+        held_lists(state, auth, &ctx).await,
     ) {
         (Ok(a), Ok(h)) => (a, h),
         (Err(e), _) | (_, Err(e)) => return reject(&doc, e),
@@ -3716,8 +3722,8 @@ pub(super) async fn handle_contact_list(
             }
         },
     };
-    let s = store(state);
-    let held = match held_lists(state, &ctx).await {
+    let s = store(state, auth);
+    let held = match held_lists(state, auth, &ctx).await {
         Ok(h) => h,
         Err(e) => return reject(&doc, e),
     };
@@ -3846,7 +3852,9 @@ pub(super) async fn handle_contact_lists_put(
             .and_then(|o| u32::try_from(o).ok()),
     };
     let list_id = p.get("listId").and_then(Value::as_str);
-    let (view, created, changed) = match store(state).put_contact_list(&ctx, list_id, change).await
+    let (view, created, changed) = match store(state, auth)
+        .put_contact_list(&ctx, list_id, change)
+        .await
     {
         Ok(r) => r,
         Err(ListError::NotFound) => return reject(&doc, AppError::NotFound("list".into())),
@@ -3925,7 +3933,7 @@ pub(super) async fn handle_contact_lists_list(
             }
         },
     };
-    let lists = match store(state).contact_lists(&ctx).await {
+    let lists = match store(state, auth).contact_lists(&ctx).await {
         Ok(l) => l,
         Err(e) => return reject(&doc, e),
     };
@@ -3973,7 +3981,7 @@ pub(super) async fn handle_contact_lists_show(
         return reject(&doc, e);
     }
     let id = req.list_id.to_string();
-    match store(state).contact_list(&ctx, &id).await {
+    match store(state, auth).contact_list(&ctx, &id).await {
         Ok(Some(v)) => {
             audit_persona(
                 state,
@@ -4012,7 +4020,7 @@ pub(super) async fn handle_contact_lists_delete(
         return reject(&doc, e);
     }
     let id = req.list_id.to_string();
-    let (existed, updated) = match store(state).delete_contact_list(&ctx, &id).await {
+    let (existed, updated) = match store(state, auth).delete_contact_list(&ctx, &id).await {
         Ok(r) => r,
         Err(e) => return reject(&doc, e),
     };

@@ -80,6 +80,8 @@ use crate::error::AppError;
 use crate::server::AppState;
 use vti_common::trust_task::envelope::EnvelopeRole;
 
+#[cfg(all(test, any(feature = "didcomm", feature = "tsp")))]
+mod access_withdrawn_tests;
 mod acl;
 mod app_state;
 #[cfg(feature = "tee")]
@@ -2389,7 +2391,7 @@ async fn dispatch_claimed(
                 Err(e) => no_longer_admitted(&doc, e),
                 Ok(now) => {
                     let auth = &now.with_delegated_authority(&delegated_contexts);
-                    standing::with_dispatch(source, delegated_contexts, async {
+                    standing::with_dispatch(state, source, auth, delegated_contexts, async {
                         if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
                             let mut doc = doc;
                             wire_v0_2::downconvert_request(&mut doc.payload, spec);

@@ -24,6 +24,8 @@ struct RecordingHost {
     published: Mutex<Vec<(String, String)>>,
     deleted: Mutex<Vec<String>>,
     refuse: Mutex<Option<&'static str>>,
+    /// The caller's entry goes as the deletion of a context reaches this host.
+    withdraws: bool,
 }
 
 impl RecordingHost {
@@ -134,6 +136,19 @@ impl Rig {
     }
 
     async fn run(&self, uri: &str, payload: Value) -> TrustTaskOutcome {
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        let handled = Box::pin(self.handle(uri, payload));
+        with_dispatch(
+            &self.state,
+            ClaimsSource::Unbacked,
+            &self.auth,
+            Vec::new(),
+            handled,
+        )
+        .await
+    }
+
+    async fn handle(&self, uri: &str, payload: Value) -> TrustTaskOutcome {
         let type_uri: TypeUri = uri.parse().expect("uri");
         let doc = TrustTask::new(
             format!("urn:uuid:{}", uuid::Uuid::new_v4()),
@@ -1031,6 +1046,9 @@ impl crate::operations::contexts::WebsDidSettler for RigSettler<'_> {
         auth: &AuthClaims,
         did: &str,
     ) -> Result<Option<(Option<String>, String)>, AppError> {
+        if self.0.host.withdraws {
+            vti_common::acl::delete_acl_entry(&self.0.state.acl_ks, &auth.did).await?;
+        }
         let config = self.0.state.config.read().await;
         let deps = WebsDeps::from_app_state(&self.0.state, &config, &self.0.resolver);
         Ok(
@@ -1062,15 +1080,20 @@ impl Rig {
             host_copies,
             webs: Some(&settler),
         };
-        crate::operations::contexts::delete_context(
+        let deletion = crate::operations::contexts::delete_context(
             &ks,
             &self.auth,
             CTX,
             force,
             "test",
             Some(&cleanup),
-        )
-        .await
+        );
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        let source = match self.host.withdraws {
+            true => ClaimsSource::Sender,
+            false => ClaimsSource::Unbacked,
+        };
+        with_dispatch(&self.state, source, &self.auth, Vec::new(), deletion).await
     }
 }
 
@@ -1254,4 +1277,135 @@ async fn a_persona_did_cannot_become_a_node_identity_context_did() {
         .unwrap()
         .unwrap();
     assert_eq!(after.did.as_deref(), Some(node.as_str()));
+}
+
+/// A narrowed administrator changes and deletes a did:webs with `key-mint` only
+/// (`operations::key_authority`).
+#[tokio::test]
+async fn a_change_to_a_did_webs_needs_key_mint() {
+    use vti_common::acl::{AclEntry, Capability, Role, store_acl_entry};
+    let mut rig = Rig::new().await;
+    let created = ok(&rig
+        .run(uris::TASK_VTA_WEBS_DIDS_CREATE_0_1, create_payload())
+        .await);
+    let did = created["did"].as_str().unwrap().to_string();
+    let before = serde_json::to_value(rig.record(&did).await).unwrap();
+    // From here on, on its entry rather than on claims of the node's own.
+    rig.auth.session_id = "session-1".into();
+    let hold = |rights: &[Capability]| {
+        let mut entry =
+            AclEntry::new(&rig.auth.did, Role::Admin, "test").with_contexts(vec![CTX.into()]);
+        entry.capabilities = [&[Capability::RoomPresent], rights].concat();
+        let acl = rig.state.acl_ks.clone();
+        async move { store_acl_entry(&acl, &entry).await.unwrap() }
+    };
+    let asks = [
+        (
+            uris::TASK_VTA_WEBS_DIDS_UPDATE_0_1,
+            json!({ "did": did, "services": { "mediator": false, "tsp": true } }),
+        ),
+        (
+            uris::TASK_VTA_WEBS_DIDS_ROTATE_KEYS_0_1,
+            json!({ "did": did }),
+        ),
+        (uris::TASK_VTA_WEBS_DIDS_DELETE_0_1, json!({ "did": did })),
+    ];
+    hold(&[Capability::KeyExport]).await;
+    for (uri, payload) in &asks {
+        let b = body(&rig.run(uri, payload.clone()).await).to_string();
+        assert!(b.contains("is not open to"), "{uri}: {b}");
+        assert!(b.contains("key-mint"), "{uri}: {b}");
+    }
+    assert_eq!(
+        serde_json::to_value(rig.record(&did).await).unwrap(),
+        before
+    );
+    assert!(rig.host.deleted.lock().unwrap().is_empty());
+    hold(&[Capability::KeyMint]).await;
+    for (uri, payload) in &asks {
+        ok(&rig.run(uri, payload.clone()).await);
+    }
+}
+
+fn own_entry(contexts: &[&str]) -> crate::acl::AclEntry {
+    let admin = vti_common::acl::Role::Admin;
+    crate::acl::AclEntry::new("did:key:z6MkContextAdmin", admin, "test")
+        .with_contexts(contexts.iter().map(|c| c.to_string()).collect())
+}
+
+/// `rig`, asked by an administrator of the context whose entry stands behind it.
+async fn asked_by_an_entry(rig: &mut Rig) {
+    let (entry, acl_ks) = (own_entry(&[CTX]), &rig.state.acl_ks);
+    crate::acl::store_acl_entry(acl_ks, &entry).await.unwrap();
+    rig.auth = crate::messaging::auth::auth_from_did(&entry.did, acl_ks, &rig.state.sessions_ks)
+        .await
+        .unwrap();
+}
+
+/// A did:webs is rotated, and deleted, also where only its slot is left, for a
+/// caller whose access is as it was once its host is looked up.
+#[tokio::test]
+async fn keys_change_and_dids_end_only_for_a_caller_who_still_stands() {
+    use crate::auth::standing::{ClaimsSource, with_dispatch};
+    let (rotate, delete) = (
+        uris::TASK_VTA_WEBS_DIDS_ROTATE_KEYS_0_1,
+        uris::TASK_VTA_WEBS_DIDS_DELETE_0_1,
+    );
+    for (uri, ended) in [(rotate, false), (delete, false), (delete, true)] {
+        for changed in [true, false] {
+            let mut rig = Rig::new().await;
+            asked_by_an_entry(&mut rig).await;
+            let created = ok(&rig
+                .run(uris::TASK_VTA_WEBS_DIDS_CREATE_0_1, create_payload())
+                .await);
+            let did = created["did"].as_str().unwrap().to_string();
+            let read = || crate::webs_store::get(&rig.state.webs_ks, &did);
+            if ended {
+                let mut record = read().await.unwrap().unwrap();
+                record.deactivated = true;
+                crate::webs_store::put(&rig.state.webs_ks, &record)
+                    .await
+                    .unwrap();
+            }
+            let published = rig.host.published.lock().unwrap().len();
+            let ask = async {
+                if changed {
+                    let wider = own_entry(&[CTX, "another"]);
+                    crate::acl::store_acl_entry(&rig.state.acl_ks, &wider)
+                        .await
+                        .unwrap();
+                }
+                rig.handle(uri, json!({ "did": did })).await
+            };
+            let out =
+                with_dispatch(&rig.state, ClaimsSource::Sender, &rig.auth, Vec::new(), ask).await;
+            let out = String::from_utf8_lossy(&out.body).to_string();
+            let case = format!("{uri} ended={ended} changed={changed}: {out}");
+            assert_eq!(out.contains("permissionDenied"), changed, "{case}");
+            let sent = rig.host.published.lock().unwrap().len() - published;
+            assert_eq!(sent, usize::from(!changed && !ended), "{case}");
+            let removed = rig.host.deleted.lock().unwrap().len();
+            assert_eq!(removed, usize::from(!changed && uri == delete), "{case}");
+        }
+    }
+}
+
+/// A deletion that has begun ends, whatever becomes of its caller's access.
+#[tokio::test]
+async fn a_context_deletion_that_has_begun_ends() {
+    use crate::operations::contexts::HostCopies;
+    let mut rig = Rig::new().await;
+    ok(&rig
+        .run(uris::TASK_VTA_WEBS_DIDS_CREATE_0_1, create_payload())
+        .await);
+    asked_by_an_entry(&mut rig).await;
+    rig.host.withdraws = true;
+    let deleted = rig
+        .delete_context(true, HostCopies::RequireRemoved)
+        .await
+        .expect("deleted");
+    assert!(deleted.daemon_cleanup_errors.is_empty(), "{deleted:?}");
+    assert_eq!(rig.host.deleted.lock().unwrap().len(), 1);
+    let left = crate::contexts::get_context(&rig.state.contexts_ks, CTX).await;
+    assert!(left.unwrap().is_none());
 }

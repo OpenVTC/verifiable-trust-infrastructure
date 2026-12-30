@@ -207,6 +207,7 @@ pub async fn register_did_with_server(
     })?;
     let response = super::register_did_atomic_on_server(
         deps,
+        auth,
         vta_did_value,
         &server,
         &request_path,

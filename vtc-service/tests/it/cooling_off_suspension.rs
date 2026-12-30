@@ -1458,3 +1458,41 @@ async fn a_restored_entry_keeps_the_times_it_moved() {
     assert!(reply.to_string().contains("can move again from"), "{reply}");
     assert!(entry(&fix, &third.did).await.is_some());
 }
+
+/// A restore leaves this node's suspensions in place from beginning to end, and
+/// takes none from the backup: they belong to the action list, which no backup
+/// carries.
+#[tokio::test]
+async fn a_restore_keeps_this_nodes_suspensions_and_no_others() {
+    use vtc_service::backup::{export_backup, import_backup};
+    const PW: &str = "backup-test-password";
+    let mut fix = fixture(false).await;
+    let a = requester(&mut fix).await;
+    let b = admin(&fix).await;
+    let dir = fix.vtc.data_dir().to_path_buf();
+    fix.vtc.state.config.write().await.config_path = dir.join("config.toml");
+    let secrets = vtc_service::keys::seed_store::PlaintextSecretStore::new(&dir);
+    vtc_service::keys::seed_store::SecretStore::set(&secrets, b"bundle")
+        .await
+        .unwrap();
+    // The backup holds a suspension of `a` that this node's action list does not.
+    let foreign = vtc_service::acl::Suspension {
+        action_id: "elsewhere".into(),
+        lands_at: u64::MAX,
+        requester: "did:key:zElsewhere".into(),
+    };
+    let marker = format!("suspended:{}", a.did);
+    let ks = fix.vtc.state.acl_ks.clone();
+    ks.insert(marker.clone(), &foreign).await.unwrap();
+    let backup = export_backup(&fix.vtc.state, &secrets, PW, false)
+        .await
+        .unwrap();
+    ks.remove(marker).await.unwrap();
+    cool_off(&mut fix, &a, &b).await;
+
+    import_backup(&fix.vtc.state, &secrets, &backup, PW, true)
+        .await
+        .unwrap();
+    assert!(entry(&fix, &b.did).await.unwrap().is_suspended());
+    assert!(!entry(&fix, &a.did).await.unwrap().is_suspended());
+}

@@ -29,6 +29,7 @@ use crate::auth::AuthClaims;
 use crate::keys::paths::peek_path_counter;
 use crate::operations::did_webvh::concurrency::{DID_UPDATE_LOCKS, RecordSnapshot};
 use crate::operations::did_webvh::webvh_keys::{self, WebvhKeyHandle, WebvhKeyRole};
+use crate::operations::key_authority::{self, Change, Needs};
 use crate::webvh_store;
 
 /// Plan an update without performing it: run the real path up to — and not
@@ -52,6 +53,18 @@ pub async fn plan_did_webvh_update(
     scid: &str,
     opts: UpdateDidWebvhOptions,
 ) -> Result<UpdatePlan, UpdateDidWebvhError> {
+    let (plan, _) = plan_did_webvh_update_and_needs(deps, auth, scid, opts).await?;
+    Ok(plan)
+}
+
+/// [`plan_did_webvh_update`], with what the update needs of whoever approves it
+/// for a requester without it.
+pub(crate) async fn plan_did_webvh_update_and_needs(
+    deps: &super::super::WebvhDeps<'_>,
+    auth: &AuthClaims,
+    scid: &str,
+    opts: UpdateDidWebvhOptions,
+) -> Result<(UpdatePlan, Needs), UpdateDidWebvhError> {
     match run_update(
         deps,
         auth,
@@ -67,7 +80,7 @@ pub async fn plan_did_webvh_update(
     )
     .await?
     {
-        Outcome::Planned(plan) => Ok(plan),
+        Outcome::Planned(plan, needs) => Ok((plan, needs)),
         Outcome::Executed(_) => Err(UpdateDidWebvhError::Library(
             "plan mode committed an update".into(),
         )),
@@ -103,7 +116,7 @@ pub async fn update_did_webvh(
     .await?
     {
         Outcome::Executed(result) => Ok(result),
-        Outcome::Planned(_) => Err(UpdateDidWebvhError::Library(
+        Outcome::Planned(..) => Err(UpdateDidWebvhError::Library(
             "execute mode returned a plan".into(),
         )),
     }
@@ -206,7 +219,7 @@ pub(super) async fn update_did_webvh_tracked(
     .await
     {
         Ok(Outcome::Executed(result)) => Ok(result),
-        Ok(Outcome::Planned(_)) => Err((
+        Ok(Outcome::Planned(..)) => Err((
             UpdateDidWebvhError::Library("execute mode returned a plan".into()),
             commit,
         )),
@@ -484,7 +497,7 @@ pub async fn agent_name_op(
     .await?
     {
         Outcome::Executed(result) => Ok(result),
-        Outcome::Planned(_) => Err(UpdateDidWebvhError::Library(
+        Outcome::Planned(..) => Err(UpdateDidWebvhError::Library(
             "execute mode returned a plan".into(),
         )),
     }
@@ -543,6 +556,32 @@ fn is_agent_name(v: &serde_json::Value, domain: &str, name: &str) -> bool {
     host.eq_ignore_ascii_case(domain) && local == name
 }
 
+/// Ask `auth` for what a change to the DID of `record` `needs`: a plan records in
+/// `authorized` that they are missing, an update is refused.
+async fn judge_key_authority(
+    auth: &AuthClaims,
+    record: &vta_sdk::webvh::WebvhDidRecord,
+    mode: Mode,
+    needs: Needs,
+    authorized: &mut bool,
+) -> Result<(), UpdateDidWebvhError> {
+    if mode == Mode::Execute {
+        return key_authority::require(
+            auth,
+            Some(&record.context_id),
+            Some(&record.did),
+            needs.change,
+            "a change to a DID",
+        )
+        .await
+        .map_err(UpdateDidWebvhError::from_key_authority);
+    }
+    *authorized &= key_authority::holds(auth, needs)
+        .await
+        .map_err(UpdateDidWebvhError::from_key_authority)?;
+    Ok(())
+}
+
 /// Whether [`run_update`] stops at the last read or goes on to commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -551,7 +590,8 @@ enum Mode {
 }
 
 enum Outcome {
-    Planned(UpdatePlan),
+    /// The plan, and what its approver needs.
+    Planned(UpdatePlan, Needs),
     Executed(UpdateDidWebvhResult),
 }
 
@@ -740,7 +780,10 @@ async fn run_update(
     // context), so a requester that held neither on its own token passes here iff
     // an approver conferred them. This is what lets a purely unprivileged agent
     // execute a task an approver blessed.
-    let requester_authorized =
+    //
+    // And its entry must carry the rights to change a DID (`key_authority`): one
+    // narrowed without them is, like any other, a requester to be approved.
+    let mut requester_authorized =
         auth.require_admin().is_ok() && auth.has_context_access(&record.context_id);
     match mode {
         // A dry-run reveals only the public DID-document diff and reserves
@@ -762,6 +805,13 @@ async fn run_update(
         }
         Mode::Execute => {}
     }
+    let mut needs = Needs {
+        change: Change::Other,
+        own: key_authority::is_own(auth, &record.did)
+            .await
+            .map_err(UpdateDidWebvhError::from_key_authority)?,
+    };
+    judge_key_authority(auth, &record, mode, needs, &mut requester_authorized).await?;
 
     // 3. Validate caller-supplied inputs (cheap; do before key derivation).
     let mut new_doc = match opts.document {
@@ -915,6 +965,7 @@ async fn run_update(
     //     decides who authenticates as the DID. Where the DID is itself an
     //     access-control subject here, that takes authority over its entry,
     //     not over its context alone. In a plan as in the update it plans.
+    //     And it asks the caller for the right to give a key out.
     if keys_from == KeysFrom::Caller
         && let Some(doc) = &new_doc
         && !crate::operations::subject_authority::brought_in(&prior_document, doc, &record.did)
@@ -935,6 +986,8 @@ async fn run_update(
                 other => other.to_string(),
             })
         })?;
+        needs.change = Change::TakesIn;
+        judge_key_authority(auth, &record, mode, needs, &mut requester_authorized).await?;
     }
     // Snapshotted for the same reason, and needed for the same invariant the
     // other two serve: the new entry's `versionTime` must be strictly later
@@ -1368,7 +1421,7 @@ async fn run_update(
     // actual next log entry above. What it reports is not a description of the
     // update — it is the update, uncommitted.
     if mode == Mode::Plan {
-        return Ok(Outcome::Planned(UpdatePlan {
+        let plan = UpdatePlan {
             did: record.did.clone(),
             scid: scid.to_string(),
             prior_version_id,
@@ -1389,8 +1442,20 @@ async fn run_update(
             path_counter_pin,
             subject_context: record.context_id.clone(),
             requester_authorized,
-        }));
+        };
+        return Ok(Outcome::Planned(plan, needs));
     }
+
+    // Asked once, here: the hosts were read above, and a change that is
+    // committed below is published whatever its caller loses.
+    crate::auth::standing::recheck(auth)
+        .await
+        .map_err(|e| match e {
+            crate::error::AppError::Forbidden(why) | crate::error::AppError::Unauthorized(why) => {
+                UpdateDidWebvhError::SubjectAuthority(why)
+            }
+            e => UpdateDidWebvhError::Persistence(format!("ask about the caller: {e}")),
+        })?;
 
     // 12. Persist new log + new key handles + updated record.
     let new_log_jsonl = state_to_jsonl(result.state())?;

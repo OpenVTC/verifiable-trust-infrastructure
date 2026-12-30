@@ -5468,7 +5468,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Of their applicants, those who are current members."
+            "description": "Of their applicants, those who are current members, by the DID each\ngoes by now."
           },
           "issuer": {
             "type": "string",

@@ -62,8 +62,13 @@ pub(super) enum ProfileError {
     NotAMember(String),
     NoAuthority(String),
     HostUnreachable(String),
-    HostRefused { code: String, message: String },
+    HostRefused {
+        code: String,
+        message: String,
+    },
     Contended(String),
+    /// The profile's version has to be searched for, and too many searches run already.
+    Busy,
     App(AppError),
 }
 
@@ -80,6 +85,7 @@ impl std::fmt::Display for ProfileError {
                 write!(f, "{m}")
             }
             Self::Contended(m) => write!(f, "{m}"),
+            Self::Busy => write!(f, "{}", room_groups::OpenError::Busy),
             Self::HostRefused { code, message } => write!(f, "{code}: {message}"),
             Self::App(e) => write!(f, "{e}"),
         }
@@ -124,6 +130,8 @@ pub(super) struct Speaker<'a> {
     /// The grants minted so far, by action. A walk fetches one location per epoch, and
     /// minting signs a leaf, so one is minted per action and reused for the request.
     presentations: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    /// What the walk may spend on searches, over all its epochs.
+    searches: room_groups::SearchBudget,
 }
 
 impl<'a> Speaker<'a> {
@@ -156,6 +164,7 @@ impl<'a> Speaker<'a> {
             principal,
             member,
             presentations: Default::default(),
+            searches: room_groups::SearchBudget::for_request(&auth.did),
         })
     }
 
@@ -176,6 +185,7 @@ impl<'a> Speaker<'a> {
             principal,
             member,
             presentations: Default::default(),
+            searches: room_groups::SearchBudget::for_request(&auth.did),
         }
     }
 
@@ -241,7 +251,11 @@ impl<'a> Speaker<'a> {
         crate::operations::room_host::send_signed_room_task_typed(
             &self.state.room_groups_ks,
             &self.member,
-            &crate::operations::outbound::Outbound::from_app_state(self.state, self.resolver),
+            &crate::operations::outbound::Outbound::for_caller(
+                self.state,
+                self.resolver,
+                self.auth,
+            ),
             self.host,
             document,
             &format!("{task}#response"),
@@ -506,7 +520,7 @@ pub(super) async fn resolve(
         } else {
             room_groups::Search::Earlier
         };
-        let (plaintext, sealed_at) = match room_groups::open_record_at(
+        let (plaintext, sealed_at) = match room_groups::open_record_within(
             &sp.state.room_groups_ks,
             &sp.member,
             key,
@@ -515,10 +529,13 @@ pub(super) async fn resolve(
             &sealed_content.nonce,
             sealed_content.epoch,
             search,
+            &sp.searches,
         )
         .await
         {
             Ok(opened) => opened,
+            // Not known yet, which is not the same as no profile.
+            Err(room_groups::OpenError::Busy) => return Err(ProfileError::Busy),
             // The AEAD binds room, key, version and epoch: a record that does not open here
             // was not sealed for this location — a version race lost, or a copy.
             Err(_) => {
@@ -617,6 +634,7 @@ fn refuse(doc: &TrustTask<Value>, codes: &Codes, e: ProfileError) -> TrustTaskOu
             Some(c) => reject_with_code(doc, declared(c), m, None),
             None => app_error_to_reject(doc, AppError::Conflict(m)),
         },
+        ProfileError::Busy => super::room_group::open_busy(doc),
         ProfileError::App(e) => app_error_to_reject(doc, e),
     }
 }

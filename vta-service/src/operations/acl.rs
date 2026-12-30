@@ -401,7 +401,7 @@ fn not_covered(did: &str, verb: &str) -> AppError {
 ///   it, nor one that never expires;
 /// - **approve scope** — every context granted must be one the caller could
 ///   itself confer in: by its own approve scope, or by administrative standing
-///   there (the predicate the consent gate uses, [`acl_entry_can_confer`]).
+///   there with the rights an approval carries (`operations::key_authority`).
 ///
 /// Without this a narrowed administrator widens itself in one step: it cannot
 /// edit its own entry, but it can create one for another DID it controls,
@@ -485,32 +485,64 @@ fn validate_within_caller(
         }
     }
 
-    if let ApproveScope::Contexts(cs) = &target.approve_scope {
-        // The caller as it acts now: the token's role and contexts, with the
-        // row's approve scope.
-        let acting = AclEntry {
-            role: auth.role.clone(),
-            allowed_contexts: auth.allowed_contexts.clone(),
-            ..caller.clone()
-        };
-        let cannot: Vec<&String> = cs
-            .iter()
-            .filter(|c| !acl_entry_can_confer(&acting, c))
-            .collect();
-        if !cannot.is_empty() {
-            return Err(AppError::Forbidden(format!(
-                "you cannot confer approve authority in {cannot:?}: you neither approve nor \
-                 administer there yourself (VTI-ACL-042)"
-            )));
+    // Approve authority carries any change to a context's DIDs and keys, so an
+    // administrator gives it only with the rights to make one; `all` is asked
+    // for an unrestricted role already ([`validate_approve_scope_grant`]).
+    let administers = || {
+        use super::key_authority::{Change, lacks};
+        lacks(auth, Some(caller), Change::TakesIn).is_none()
+    };
+    // The caller as it acts now: the token's role and contexts, with the
+    // row's approve scope.
+    let acting = AclEntry {
+        role: auth.role.clone(),
+        allowed_contexts: auth.allowed_contexts.clone(),
+        ..caller.clone()
+    };
+    let cannot = match &target.approve_scope {
+        ApproveScope::None => Vec::new(),
+        ApproveScope::All if caller.approve_scope == ApproveScope::All || administers() => {
+            Vec::new()
         }
+        ApproveScope::All => vec!["all contexts"],
+        ApproveScope::Contexts(cs) => cs
+            .iter()
+            .filter(|c| {
+                !(caller.approve_scope.covers(c)
+                    || acl_entry_can_confer(&acting, c) && administers())
+            })
+            .map(String::as_str)
+            .collect(),
+    };
+    if !cannot.is_empty() {
+        return Err(AppError::Forbidden(format!(
+            "you cannot confer approve authority in {cannot:?}: you neither approve there \
+             yourself nor administer it with key-export and key-mint (VTI-ACL-042)"
+        )));
     }
     Ok(())
 }
 
-/// Whether `auth` could itself write `entry` now, as it stands: every rule a
-/// create of it applies ([`create_acl`]), measured from the caller's own stored
-/// entry and not from its token. Only an administrator writes another's entry
-/// whole. The local CLI principal, which has no entry, writes any.
+/// Whether the subject of `me`, an entry that stands, could write `entry` now:
+/// every rule a create of it applies ([`create_acl`]). Only an administrator
+/// writes another's entry whole.
+pub(crate) fn could_write(me: &AclEntry, entry: &AclEntry) -> bool {
+    if me.role != Role::Admin {
+        return false;
+    }
+    let claims = claims_of(me);
+    caller_covers_entry(&claims, entry)
+        && validate_role_assignment(&claims, &entry.role).is_ok()
+        && validate_acl_modification(&claims, &entry.role, &entry.allowed_contexts).is_ok()
+        && validate_additive_capability_grant(&claims, &entry.capabilities).is_ok()
+        && validate_approve_scope_grant(&claims, &entry.approve_scope).is_ok()
+        && validate_within_caller(&claims, me, entry).is_ok()
+        && validate_purposes_within_caller(me, &entry.purposes).is_ok()
+}
+
+/// Whether `auth` could itself write `entry` now, as it stands: [`could_write`],
+/// measured from the caller's own stored entry and not from its token. The
+/// local CLI principal, which has no entry, writes any.
 pub(crate) async fn caller_could_write(
     acl_ks: &KeyspaceHandle,
     auth: &AuthClaims,
@@ -525,17 +557,7 @@ pub(crate) async fn caller_could_write(
         Err(AppError::Forbidden(_)) => return Ok(false),
         Err(e) => return Err(e),
     };
-    if me.role != Role::Admin {
-        return Ok(false);
-    }
-    let claims = claims_of(&me);
-    Ok(caller_covers_entry(&claims, entry)
-        && validate_role_assignment(&claims, &entry.role).is_ok()
-        && validate_acl_modification(&claims, &entry.role, &entry.allowed_contexts).is_ok()
-        && validate_additive_capability_grant(&claims, &entry.capabilities).is_ok()
-        && validate_approve_scope_grant(&claims, &entry.approve_scope).is_ok()
-        && validate_within_caller(&claims, &me, entry).is_ok()
-        && validate_purposes_within_caller(&me, &entry.purposes).is_ok())
+    Ok(could_write(&me, entry))
 }
 
 /// The claims an entry's subject holds by the entry alone, with no session.
@@ -845,8 +867,7 @@ pub async fn caller_has_capability(
     cap: Capability,
 ) -> bool {
     match get_acl_entry(acl_ks, &auth.did).await {
-        Ok(Some(entry)) => vti_common::acl::entry_has_capability(&entry, cap),
-        Ok(None) => vti_common::acl::role_has_capability(&auth.role, cap),
+        Ok(entry) => auth.holds(entry.as_ref(), cap),
         Err(e) => {
             tracing::error!(
                 error = %e, did = %auth.did, capability = ?cap,
@@ -1697,6 +1718,8 @@ pub async fn swap_acl(
         .resolve(&claimed)
         .await
         .map_err(|e| AppError::Validation(format!("resolve new DID {claimed}: {e}")))?;
+    // The look-up may take a while; the caller may have lost its access since.
+    crate::auth::standing::recheck(auth).await?;
     let doc = serde_json::to_value(&resolved.doc)?;
 
     let now = now_epoch();
@@ -1939,6 +1962,16 @@ mod tests {
 
     /// Admin with no context restriction — `is_super_admin` is exactly that
     /// pair, which is the whole subject of #746.
+    /// `auth` for a step that asks about it again, outside a dispatch.
+    fn stands_alone(auth: &AuthClaims) -> AuthClaims {
+        AuthClaims {
+            did: auth.did.clone(),
+            role: auth.role.clone(),
+            allowed_contexts: auth.allowed_contexts.clone(),
+            ..crate::operations::internal_authority::claims_everywhere("internal:test")
+        }
+    }
+
     fn super_admin(did: &str) -> AuthClaims {
         ctx_admin(did, &[])
     }
@@ -4031,9 +4064,17 @@ mod tests {
             .await
             .unwrap();
 
-        swap_acl(&acl_ks, &audit, &auth, &pres, &resolver, vta_did, "test")
-            .await
-            .expect("rotation");
+        swap_acl(
+            &acl_ks,
+            &audit,
+            &stands_alone(&auth),
+            &pres,
+            &resolver,
+            vta_did,
+            "test",
+        )
+        .await
+        .expect("rotation");
 
         assert!(get_acl_entry(&acl_ks, &old_did).await.unwrap().is_none());
         let moved = get_acl_entry(&acl_ks, &new_did).await.unwrap().unwrap();

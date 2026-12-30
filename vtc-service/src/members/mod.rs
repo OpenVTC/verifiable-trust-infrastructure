@@ -28,6 +28,7 @@
 
 pub mod inbound_vmc;
 pub mod match_code;
+pub(crate) mod moves;
 /// The operations its Trust Tasks run, over their generated payloads (#2574).
 pub(crate) mod ops;
 pub mod pseudonym;

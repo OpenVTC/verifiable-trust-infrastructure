@@ -42,7 +42,7 @@ use crate::acl::delegation::{self, DelegationReview};
 use crate::acl::granting::{self, GrantRefusal};
 use crate::acl::{
     AdminAuthority, AdminRole, CapRef, Capability, CapabilityScope, VtcAclEntry, VtcActScope,
-    VtcRole, delete_acl_entry, get_acl_entry, store_acl_entry,
+    VtcRole, get_acl_entry,
 };
 use crate::auth::session::now_epoch;
 use crate::error::{AppError, TaskError};
@@ -608,6 +608,10 @@ pub(crate) struct GrantPlan {
     /// Whether, and under which exception, the writer is the subject
     /// (**VTI-ACL-052**).
     pub(crate) self_edit: SelfEdit,
+    /// The writer's own entry as it was read when the plan was checked
+    /// against it; `None` when the writer is the subject (`prior` is then the
+    /// same entry). The commit applies only while it is still stored.
+    granter: Option<VtcAclEntry>,
 }
 
 /// A subject writing its own entry, under one of the exceptions
@@ -809,6 +813,7 @@ pub(crate) async fn plan_write(
         event,
         reason,
         self_edit: SelfEdit::No,
+        granter: Some(actor),
     })
 }
 
@@ -906,6 +911,7 @@ async fn plan_self_write(
         event,
         reason,
         self_edit,
+        granter: None,
     })
 }
 
@@ -925,6 +931,7 @@ pub(crate) async fn commit_grant(
         reduces,
         event,
         self_edit,
+        granter,
         ..
     } = plan;
     // Taking `vtc.roles.assign` away is attrition like any removal, checked and
@@ -958,28 +965,64 @@ pub(crate) async fn commit_grant(
     // write keeps whatever the stored entry holds now — read under the
     // git-namespace write lock, so a grant written between plan and commit is
     // not lost.
+    //
+    // Everything else the plan was checked against must still be what is
+    // stored: the write is one conditional batch, applied only while the
+    // subject's row is still the one planned on (absent, for a creation) and
+    // the writer's own row is still the one whose authority bounded it. A
+    // change landing meanwhile — another administrator's narrowing, a
+    // creation, the writer's own demotion — refuses this write rather than
+    // being overwritten or exceeded; nothing is written and the caller
+    // re-reads and retries.
     let mut entry = entry;
-    let had_entry = prior.is_some();
     {
         let _git = crate::git_ns::store::write_lock().await;
-        // So are the grants its groups provision (VTI-DIR-100): the groups'
-        // own writer keeps them, under the same lock.
-        let stored = get_acl_entry(&state.acl_ks, &entry.did).await?;
-        // The entry this write was planned on moved to another key or was
-        // removed meanwhile: writing it would put it back.
-        if had_entry && stored.is_none() {
-            return Err(AppError::Conflict(format!(
-                "{}'s ACL entry was moved or removed while this write was being decided; \
-                 nothing was written — re-read it and retry",
+        let changed = |what: &str| {
+            AppError::Conflict(format!(
+                "{what} changed while this ACL write for {} was being decided; nothing was \
+                 written — re-read it and retry",
                 entry.did
-            )));
+            ))
+        };
+        let granter_bytes = match granter.as_ref() {
+            Some(g) => Some(
+                crate::acl::bytes_if_still(&state.acl_ks, g)
+                    .await?
+                    .ok_or_else(|| changed("the writer's own ACL entry"))?,
+            ),
+            None => None,
+        };
+        let bound = granter_bytes.map(|b| (actor_did, b));
+        match prior.as_ref() {
+            None => {
+                entry.resource_grants = Vec::new();
+                entry.group_grants = Vec::new();
+                crate::acl::create_acl_entry_if_absent(&state.acl_ks, &entry, bound)
+                    .await?
+                    .map_err(|r| crate::acl::create_refusal(&entry.did, r))?;
+            }
+            Some(prior) => {
+                // So are the grants its groups provision (VTI-DIR-100): the
+                // groups' own writer keeps them, under the same lock.
+                let (stored, bytes) =
+                    crate::acl::get_acl_entry_with_bytes(&state.acl_ks, &entry.did)
+                        .await?
+                        .ok_or_else(|| changed("the entry"))?;
+                let mut as_planned = stored.clone();
+                as_planned.resource_grants = prior.resource_grants.clone();
+                as_planned.group_grants = prior.group_grants.clone();
+                if serde_json::to_value(&as_planned)? != serde_json::to_value(prior)? {
+                    return Err(changed("the entry"));
+                }
+                entry.resource_grants = stored.resource_grants;
+                entry.group_grants = stored.group_grants;
+                if !crate::acl::replace_acl_entry_if_unchanged(&state.acl_ks, bytes, &entry, bound)
+                    .await?
+                {
+                    return Err(changed("the entry or the writer's own entry"));
+                }
+            }
         }
-        entry.resource_grants = stored
-            .as_ref()
-            .map(|e| e.resource_grants.clone())
-            .unwrap_or_default();
-        entry.group_grants = stored.map(|e| e.group_grants).unwrap_or_default();
-        store_acl_entry(&state.acl_ks, &entry).await?;
     }
     crate::admin_actions::record_effect(state).await;
     drop(_admin_set);
@@ -1442,21 +1485,20 @@ pub(crate) async fn set_community_role(
 
     // The ceremony's executor owns the write; re-read and stamp provenance
     // (item 15: `updatedAt`, `updatedBy`).
+    // Stamped on the entry as stored when the write lands, so a change made
+    // to it since the ceremony's write is kept.
     let acl = state.acl_ks.clone();
-    let (mut written, as_read) = crate::acl::get_acl_entry_with_bytes(&acl, did)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
-    written.updated_at = Some(now_epoch());
-    written.updated_by = Some(actor.did.clone());
-    if written.admin.is_administrator() && written.admin != prior.admin {
-        written.delegated_by = Some(actor.did.clone());
-    }
-    if !crate::acl::replace_acl_entry_if_unchanged(&acl, as_read, &written).await? {
-        return Err(AppError::Conflict(format!(
-            "{did}'s ACL entry changed right after its role was set, so who set it was not \
-             recorded on the entry — re-read it"
-        )));
-    }
+    let now = now_epoch();
+    let (written, ()) = crate::acl::modify_acl_entry(&acl, did, |written| {
+        written.updated_at = Some(now);
+        written.updated_by = Some(actor.did.clone());
+        if written.admin.is_administrator() && written.admin != prior.admin {
+            written.delegated_by = Some(actor.did.clone());
+        }
+        Ok(())
+    })
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
 
     if written.admin.is_administrator() {
         ensure_admin_sister_record(state, did).await?;
@@ -1682,7 +1724,32 @@ pub(crate) async fn remove_entry(
             .await
             .map_err(attrition)?;
     }
-    delete_acl_entry(&acl, &did).await?;
+    // Removed only while the entry is still the one checked, gated and
+    // consented to above, and the writer's own entry still the one that
+    // covered it: changed meanwhile, nothing is removed and the caller
+    // re-reads and retries.
+    let changed = || {
+        TaskError::App(AppError::Conflict(format!(
+            "the ACL entry for {did}, or the revoking administrator's own, changed while the \
+             revocation was being decided; nothing was removed — re-read it and retry"
+        )))
+    };
+    let bytes = crate::acl::bytes_if_still(&acl, &prior)
+        .await?
+        .ok_or_else(changed)?;
+    let actor_bytes = crate::acl::bytes_if_still(&acl, &actor)
+        .await?
+        .ok_or_else(changed)?;
+    if !crate::acl::delete_acl_entry_if_unchanged(
+        &acl,
+        &did,
+        &bytes,
+        Some((actor_did, actor_bytes)),
+    )
+    .await?
+    {
+        return Err(changed());
+    }
     crate::admin_actions::record_effect(state).await;
     drop(_admin_set);
     // Whatever admissions to the community's rooms the entry's holder still has are owed a
@@ -1979,6 +2046,14 @@ pub(crate) async fn swap_key(
             "{new} gained an ACL entry or a membership concurrently"
         )));
     }
+    if crate::directory::cards::entry_of(state.directory.ks(), new)
+        .await?
+        .is_some()
+    {
+        return Err(SwapError::SubjectAlreadyInUse(format!(
+            "{new} already has a directory entry in this community"
+        )));
+    }
     crate::acl::moves::check_target(&state.acl_ks, current, new).await?;
     // The look-up may have taken long: the time and the entry are read now.
     let now = now_epoch();
@@ -2039,29 +2114,24 @@ pub(crate) async fn swap_key(
     }
 
     // The membership row follows the entry, as a member's own rotation moves it.
-    if let Some(mut m) = get_member(&state.members_ks, current).await? {
-        m.did = new.to_string();
-        if !state
-            .members_ks
-            .swap(
-                format!("members:{current}").into_bytes(),
-                format!("members:{new}").into_bytes(),
-                &m,
-            )
-            .await?
-        {
-            tracing::warn!(
-                current,
-                new,
-                "the member row could not follow the rotated entry"
-            );
-        }
+    if crate::members::storage::move_member(&state.members_ks, current, new).await?
+        == crate::members::storage::MemberMove::TargetExists
+    {
+        tracing::warn!(
+            current,
+            new,
+            "the member row could not follow the rotated entry"
+        );
     }
+    // So does the directory card, keeping its entry identifier: the member's
+    // groups, and what those provision, name the card (VTI-DIR-122).
+    crate::directory::cards::rotate(state.directory.ks(), current, new).await?;
     // Held until here, so nobody is removed under one DID and kept under the other.
     drop(hold);
     let repointed = delegation::repoint(state, current, new).await?;
     // VTI-CLT-031: the previous key has no standing.
     let revoked = crate::routes::auth::revoke_sessions_for_did(&state.sessions_ks, current).await?;
+    crate::acl::moves::settle(&state.acl_ks, current, new).await?;
     info!(
         old = %current,
         new = %new,

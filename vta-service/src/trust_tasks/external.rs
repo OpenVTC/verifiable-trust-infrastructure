@@ -49,14 +49,12 @@ use super::helpers::{
 
 // ─── Shared plumbing ─────────────────────────────────────────────────────────
 
-/// Whether the caller holds `cap`: its ACL entry's effective set, or — with no
-/// entry, as for the offline CLI's synthesized claims — its role's. Mirrors
+/// Whether the caller holds `cap` ([`AuthClaims::holds`]). Mirrors
 /// [`super::helpers::require_capability`], answering a bool so a read can fall
 /// through from one standing to the next.
 async fn holds(state: &AppState, auth: &AuthClaims, cap: Capability) -> bool {
     match vti_common::acl::get_acl_entry(&state.acl_ks, &auth.did).await {
-        Ok(Some(entry)) => vti_common::acl::entry_has_capability(&entry, cap),
-        Ok(None) => vti_common::acl::role_has_capability(&auth.role, cap),
+        Ok(entry) => auth.holds(entry.as_ref(), cap),
         Err(e) => {
             tracing::error!(error = %e, did = %auth.did, "ACL read failed during an external-accounts check; refusing");
             false
@@ -1575,7 +1573,7 @@ pub(super) async fn handle_issue(
     };
     // Finding that key resolved the caller's DID, and its entry may have changed
     // since.
-    if let Err(e) = crate::auth::standing::recheck(state, auth).await {
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
         return app_error_to_reject(&doc, e);
     }
 
@@ -1799,7 +1797,7 @@ mod tests {
     ) -> TrustTaskOutcome {
         use crate::auth::standing::{ClaimsSource, with_dispatch};
         let issue = super::handle_issue(state, auth, doc);
-        with_dispatch(ClaimsSource::Unbacked, Vec::new(), issue).await
+        with_dispatch(state, ClaimsSource::Unbacked, auth, Vec::new(), issue).await
     }
 
     fn claims(did: &str, role: Role) -> AuthClaims {
@@ -1807,10 +1805,10 @@ mod tests {
             did: did.to_string(),
             role,
             allowed_contexts: vec![CTX.to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         }
     }

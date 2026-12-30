@@ -201,14 +201,33 @@ pub async fn all(ks: &KeyspaceHandle) -> Result<Vec<Binding>, AppError> {
 /// lapse with the old name.
 pub async fn repoint(ks: &KeyspaceHandle, old: &str, new: &str) -> Result<usize, AppError> {
     let mut n = 0;
-    for mut b in all(ks).await? {
-        if b.delegated_by.as_deref() == Some(old)
-            || (b.delegated_by.is_none() && b.created_by == old)
-        {
+    for (key, mut raw) in ks.prefix_iter_raw(b"gbind:".to_vec()).await? {
+        // Written back only while it is still as read: a binding deleted or put
+        // into removal meanwhile is neither brought back nor kept.
+        while let Ok(mut b) = serde_json::from_slice::<Binding>(&raw) {
+            if b.delegated_by.as_deref() != Some(old)
+                && !(b.delegated_by.is_none() && b.created_by == old)
+            {
+                break;
+            }
             b.delegated_by = Some(new.to_string());
-            put(ks, &b).await?;
-            n += 1;
+            let mut batch = vti_common::store::Batch::new();
+            batch
+                .require_unchanged(key.clone(), raw)
+                .insert(key.clone(), &b)?;
+            if ks.apply_batch(batch).await?.is_applied() {
+                n += 1;
+                break;
+            }
+            match ks.get_raw(key.clone()).await? {
+                Some(now) => raw = now,
+                None => break,
+            }
         }
+    }
+    if n > 0 {
+        crate::admin_events::notify(crate::admin_events::Topic::Groups);
+        kick();
     }
     Ok(n)
 }

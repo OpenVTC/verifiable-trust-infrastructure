@@ -1451,6 +1451,20 @@ pub async fn run(
         #[cfg(feature = "webs")]
         publish_own_webs_identity(&app_state).await;
 
+        // Sessions a passkey raised under an earlier version end here,
+        // once, before anything is served: that version took any P-256 key for a
+        // passkey. A start that cannot end them does not go on to serve them.
+        match crate::operations::passkey_login::end_earlier_passkey_sessions(&app_state.sessions_ks)
+            .await?
+        {
+            0 => {}
+            ended => info!(
+                ended,
+                "ended the sessions raised by a passkey before this version; \
+                 their holders sign in again"
+            ),
+        }
+
         // Agent memory written by `vta/memory/*/0.1` before the store was
         // versioned (#2115) moves into the versioned layout before anything is
         // served, so both versions read one store from the first request.
@@ -1634,6 +1648,7 @@ pub async fn run(
             if !enforcement {
                 warn_if_policies_unenforced(&app_state.policy_ks).await;
             }
+            crate::operations::key_authority::note_limited_administrators(&app_state).await;
         }
 
         // Fail-closed on missing identity (P0.9b). `init_auth` (inside

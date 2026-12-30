@@ -30,10 +30,10 @@ fn claims(did: &str, role: Role, contexts: Vec<String>) -> AuthClaims {
         did: did.to_string(),
         role,
         allowed_contexts: contexts,
-        session_id: "test-session".into(),
+        session_id: "internal:test".into(),
         access_expires_at: 0,
         issued_at: 0,
-        amr: Vec::new(),
+        amr: vec!["internal".into()],
         acr: String::new(),
     }
 }

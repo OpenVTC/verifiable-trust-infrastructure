@@ -13,8 +13,14 @@
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
+use crate::auth::session::{Session, SessionState, delete_session};
+use crate::error::AppError;
+use crate::store::{KeyspaceHandle, ScanOpts};
 use vta_sdk::trust_task_proof::{ProofPurpose, purpose::authorised_method};
 use vti_webauthn::{
     ResolvedVm, ResolverError, VerifierConfig, VerifyError, VmResolver, multikey,
@@ -51,6 +57,34 @@ impl VtaVmResolver {
     pub fn new(did_resolver: DIDCacheClient) -> Self {
         Self { did_resolver }
     }
+
+    /// Refuse a method that the DID's document does not name as a passkey.
+    ///
+    /// A signature shows only that a P-256 key made it, and a DID may list one
+    /// held in software. A passkey's method carries the name every enrolment
+    /// derives from its credential.
+    ///
+    /// The name is what the document says of the key.
+    pub fn require_passkey_method(
+        &self,
+        vm_url: &str,
+        credential_id: &[u8],
+    ) -> Result<(), ResolverError> {
+        let (_, fragment) = vm_url.split_once('#').ok_or(ResolverError::NotFound)?;
+        if fragment == fragment_for_credential(credential_id) {
+            return Ok(());
+        }
+        Err(ResolverError::MalformedVm(
+            "the method is not named after its credential".into(),
+        ))
+    }
+}
+
+/// The fragment an enrolment gives the verification method of `credential_id`:
+/// `passkey-<base64url(sha256(credential_id))>`.
+pub(crate) fn fragment_for_credential(credential_id: &[u8]) -> String {
+    let hash = Sha256::digest(credential_id);
+    format!("passkey-{}", URL_SAFE_NO_PAD.encode(hash))
 }
 
 #[async_trait]
@@ -168,9 +202,65 @@ pub struct PasskeyVmRef {
     pub credential_id: Vec<u8>,
 }
 
+/// Set in the sessions keyspace once [`end_earlier_passkey_sessions`] has run.
+const EARLIER_PASSKEY_SESSIONS_ENDED: &str = "earlier_passkey_sessions_ended";
+
+/// End, once, every session raised by a passkey before this version.
+///
+/// Earlier versions took any P-256 key the DID lists under `authentication` for
+/// a passkey at sign-in. Such a session is `aal2` for as long as it is
+/// refreshed, and its row names neither the key nor, in every version, whether
+/// the passkey signed in or stepped up. So all of them end, and their holders
+/// sign in again. Sessions no passkey had a part in stay.
+///
+/// Call it before anything is served: a later sign-in must not be ended. The
+/// marker is written last, so a run cut short is taken up again at the next
+/// start. It also stays when an earlier version runs in between: sessions opened
+/// there are not ended by a later start. Returns the number of sessions ended.
+pub async fn end_earlier_passkey_sessions(sessions_ks: &KeyspaceHandle) -> Result<usize, AppError> {
+    if sessions_ks
+        .get_raw(EARLIER_PASSKEY_SESSIONS_ENDED)
+        .await?
+        .is_some()
+    {
+        return Ok(0);
+    }
+    let mut ended = 0;
+    // In pages: one read of every session may exceed what a remote store
+    // returns at once.
+    let mut pages = sessions_ks.scan_pager(ScanOpts::new("session:", 512));
+    loop {
+        let page = pages.next_page().await?;
+        if page.is_empty() {
+            break;
+        }
+        for (_, row) in &page {
+            // A row that does not read as a session authenticates nobody.
+            let Ok(session) = serde_json::from_slice::<Session>(row) else {
+                continue;
+            };
+            if session.state == SessionState::Authenticated
+                && session.amr.iter().any(|method| method == "passkey")
+            {
+                delete_session(sessions_ks, &session.session_id).await?;
+                ended += 1;
+            }
+        }
+    }
+    sessions_ks
+        .insert_raw(EARLIER_PASSKEY_SESSIONS_ENDED, b"1".to_vec())
+        .await?;
+    Ok(ended)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::session::{
+        get_session_by_refresh, list_sessions, store_refresh_index, store_session,
+    };
+    use crate::config::StoreConfig;
+    use crate::store::Store;
     use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
     use vti_webauthn::VerificationAlgorithm;
 
@@ -258,5 +348,107 @@ mod tests {
         // Force algorithm enum into scope — guards against the enum
         // being renamed or its P256 variant being moved.
         let _ = VerificationAlgorithm::P256;
+    }
+
+    fn session(id: &str, amr: &[&str], acr: &str, deadline: Option<u64>) -> Session {
+        Session {
+            session_id: id.into(),
+            did: "did:key:zHolder".into(),
+            challenge: String::new(),
+            state: SessionState::Authenticated,
+            created_at: 1,
+            last_seen: 1,
+            refresh_token: Some(format!("refresh-{id}")),
+            refresh_expires_at: Some(u64::MAX),
+            tee_attested: false,
+            amr: amr.iter().map(|m| m.to_string()).collect(),
+            acr: acr.into(),
+            acr_expires_at: deadline,
+            token_id: None,
+            session_pubkey_b58btc: None,
+            not_after: None,
+        }
+    }
+
+    async fn stored(ks: &KeyspaceHandle) -> Vec<String> {
+        let mut ids: Vec<_> = list_sessions(ks)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// The sessions a passkey raised end once: a run cut short is
+    /// finished by the next, no other session ends, and nor does one opened
+    /// afterwards.
+    #[tokio::test]
+    async fn earlier_passkey_sessions_end_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap();
+        let ks = store.keyspace(crate::keyspaces::SESSIONS).unwrap();
+        let mut waiting = session("waiting", &["passkey"], "aal2", None);
+        waiting.state = SessionState::ChallengeSent;
+        for s in [
+            session("end-1", &["passkey"], "aal2", None),
+            session("end-2", &["passkey"], "aal2", None),
+            session(
+                "end-3-stepped-up-by-did",
+                &["passkey", "did"],
+                "aal2",
+                Some(9),
+            ),
+            session("end-4-older-version", &["did", "passkey"], "aal2", None),
+            session("keep-did", &["did"], "aal1", None),
+            session(
+                "end-5-stepped-up-by-passkey",
+                &["did", "passkey"],
+                "aal2",
+                Some(9),
+            ),
+            session("keep-stepped-up-by-did", &["did"], "aal2", Some(9)),
+            session("keep-no-methods", &[], "", None),
+            waiting,
+        ] {
+            store_session(&ks, &s).await.unwrap();
+            store_refresh_index(&ks, &format!("refresh-{}", s.session_id), &s.session_id)
+                .await
+                .unwrap();
+        }
+        // More than one page of them.
+        for n in 0..600 {
+            store_session(
+                &ks,
+                &session(&format!("many-{n}"), &["passkey"], "aal2", None),
+            )
+            .await
+            .unwrap();
+        }
+        let kept = [
+            "keep-did",
+            "keep-no-methods",
+            "keep-stepped-up-by-did",
+            "waiting",
+        ];
+
+        // A run that stopped after its first session: no marker yet.
+        delete_session(&ks, "end-1").await.unwrap();
+        assert_eq!(end_earlier_passkey_sessions(&ks).await.unwrap(), 4 + 600);
+        assert_eq!(stored(&ks).await, kept);
+        for (id, refreshes) in [("end-2", false), ("keep-stepped-up-by-did", true)] {
+            let found = get_session_by_refresh(&ks, &format!("refresh-{id}")).await;
+            assert_eq!(found.unwrap().is_some(), refreshes, "{id}");
+        }
+
+        store_session(&ks, &session("later", &["passkey"], "aal2", None))
+            .await
+            .unwrap();
+        assert_eq!(end_earlier_passkey_sessions(&ks).await.unwrap(), 0);
+        assert!(stored(&ks).await.contains(&"later".to_string()));
     }
 }

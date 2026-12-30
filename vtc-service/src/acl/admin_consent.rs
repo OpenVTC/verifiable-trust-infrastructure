@@ -222,6 +222,11 @@ pub enum Act {
     /// rests on (`vtc/vetting/revocations/list`, `needsReview`), for a holder
     /// of `vtc.vetting.manage` to keep the member or start their removal. The
     /// subject is the member.
+    ///
+    /// Also, told apart by the record type
+    /// ([`crate::admin_actions::summary::VETTER_REVIEW_URI`]): the sweep revoked
+    /// a member's automatic vetter grant because no record is left of how they
+    /// were admitted, for the same holders to name them a vetter by hand or not.
     VettingReview,
     /// A **direct admission** the community's `admission` policy referred for
     /// approval: adding a member without a join request
@@ -403,7 +408,9 @@ impl Act {
             // as its stake; unqualified is the community-wide holder.
             Self::BreakGlassReview => vec![CapRef::all(Capability::GitNsAdmin)],
             Self::JoinReview => vec![CapRef::all(Capability::JoinDecide)],
-            Self::VettingReview => vec![CapRef::all(Capability::VettingManage)],
+            Self::VettingReview => {
+                vec![CapRef::all(Capability::VettingManage)]
+            }
             Self::DirectAdmission => vec![CapRef::all(Capability::MembersManage)],
             Self::ChangeStorage => vec![CapRef::all(Capability::RoomsAdmin)],
             Self::ChangeTrustedWitnesses => vec![CapRef::all(Capability::ConfigAdmin)],
@@ -450,6 +457,7 @@ impl Act {
             Self::GrantsReview => s::KIND_GRANTS_REVIEW,
             Self::BreakGlassReview => s::KIND_BREAK_GLASS_REVIEW,
             Self::JoinReview => s::KIND_JOIN_REVIEW,
+            Self::VettingReview if type_uri == s::VETTER_REVIEW_URI => s::KIND_VETTER_REVIEW,
             Self::VettingReview => s::KIND_VETTING_REVIEW,
             Self::DirectAdmission
                 if type_uri == crate::trust_tasks::admission_tasks::MAKE_MEMBERSHIP_TYPE =>
@@ -557,8 +565,24 @@ pub fn may_approve(entry: &VtcAclEntry, stake: &[CapRef], now: u64) -> bool {
 /// qualifier: a queue item *is* the decision — the join review the Join
 /// requests page has always taken to `vtc.join.decide` — so whoever may make
 /// that decision decides it here (`vtc-action-list.md` §8.2).
+///
+/// [`Act::VettingReview`] is read as the review of a withdrawal. Who decides one
+/// of a vetter's grant is narrower.
 #[must_use]
 pub fn may_decide(entry: &VtcAclEntry, act: Act, stake: &[CapRef], now: u64) -> bool {
+    may_decide_record(entry, act, "", stake, now)
+}
+
+/// [`may_decide`] for a record of type `type_uri`, which tells the two reviews
+/// under [`Act::VettingReview`] apart.
+#[must_use]
+pub(crate) fn may_decide_record(
+    entry: &VtcAclEntry,
+    act: Act,
+    type_uri: &str,
+    stake: &[CapRef],
+    now: u64,
+) -> bool {
     if !act.is_queue() {
         return may_approve(entry, stake, now);
     }
@@ -567,8 +591,11 @@ pub fn may_decide(entry: &VtcAclEntry, act: Act, stake: &[CapRef], now: u64) -> 
     }
     match act {
         // A criterion-qualified vetting manager manages vetting too; the
-        // removal this item can start applies its own rules.
-        Act::VettingReview => entry.can_any(Capability::VettingManage),
+        // removal this item can start applies its own rules. Naming a vetter is
+        // for who manages vetting as a whole.
+        Act::VettingReview if type_uri != crate::admin_actions::summary::VETTER_REVIEW_URI => {
+            entry.can_any(Capability::VettingManage)
+        }
         _ => stake.iter().all(|c| entry.holds(c)),
     }
 }
@@ -1596,6 +1623,19 @@ pub(crate) async fn approvers_for(
     subject: &str,
     now: u64,
 ) -> Result<Vec<String>, AppError> {
+    approvers_for_record(state, act, "", stake, requester, subject, now).await
+}
+
+/// [`approvers_for`] a record of type `type_uri` ([`may_decide_record`]).
+pub(crate) async fn approvers_for_record(
+    state: &AppState,
+    act: Act,
+    type_uri: &str,
+    stake: &[CapRef],
+    requester: &str,
+    subject: &str,
+    now: u64,
+) -> Result<Vec<String>, AppError> {
     let stake = act.stake_or_default(stake);
     // A group-wide act has a party in every member of the group: each gains
     // or loses by it, so none decides it.
@@ -1608,7 +1648,7 @@ pub(crate) async fn approvers_for(
     Ok(super::list_authority_entries(&state.acl_ks)
         .await?
         .into_iter()
-        .filter(|e| may_decide(e, act, &stake, now))
+        .filter(|e| may_decide_record(e, act, type_uri, &stake, now))
         .map(|e| e.did)
         .filter(|d| {
             d != requester && !(act.excludes_subject() && d == subject) && !parties.contains(d)
@@ -1738,7 +1778,9 @@ pub(crate) async fn pin_for(
         Act::GrantsReview => json!(subject),
         // A queue item is settled against its record, never a pin
         // (`crate::admin_actions::queues::resolution`).
-        Act::BreakGlassReview | Act::JoinReview | Act::VettingReview => json!(subject),
+        Act::BreakGlassReview | Act::JoinReview | Act::VettingReview => {
+            json!(subject)
+        }
         // What the approvers were shown is a DID with this ACL entry (none, for
         // an add) and no live membership. Either moving — the entry granted,
         // changed or revoked, a member record written — means the admission
