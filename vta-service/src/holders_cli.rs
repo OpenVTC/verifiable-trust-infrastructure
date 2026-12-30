@@ -140,7 +140,7 @@ fn describe_revocations(did: &str, changes: &[HeldChange], owed: &[OwedRevocatio
                 "said that it destroyed it"
             } else if h.left_at.is_some() {
                 "left without an answer"
-            } else if h.notices.is_empty() {
+            } else if h.notices.iter().all(|n| n.last_at == 0) {
                 "not told yet"
             } else {
                 "told, has not answered"

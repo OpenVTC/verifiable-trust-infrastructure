@@ -492,15 +492,28 @@ is in a backup. An ended change is kept 31 days.
 - **A repeat** of the last answer is told what was recorded. An earlier answer
   is `phaseOutOfOrder`, and one for a change that ended is `unknownChange`: the
   holder fetches its keys and follows their states.
-- **A revocation** (`keys/revoke`, or `upgrade` with `previousKeys: revoke`) is
-  published and committed first and never waits for a holder. The batch that
+- **A revocation** (`keys/revoke`) is published and committed first and never waits
+  for a holder (VTI-VTA-063; `changed/0.2`, producer item 5). `upgrade` with
+  `previousKeys: revoke` is refused online for an identity a service holds
+  (VTI-KEY-230). Should a service take the keys between that check and the
+  activation, the same rows and notices cover it. The batch that
   revokes the key's record also records that its holders are owed a notice
   (`keys ▸ role_revoked:<previewId>`, key ids only). The request itself, and
   after it every reconciler pass, raises the DID's `bundleVersion`, opens the
   change and removes that row (`operations::did_webvh::revocation_notices`); a
   VTA that stops in between goes on from there, and one plan opens one change.
-  It is audited `did.held_change.revocation`: who is told, or that nobody is and
-  why (another party changes the DID, or whoever took the keys has no entry).
+  It is audited `did.held_change.revocation`, before a notice is queued:
+  `toTell=` names the entries it is for, and each entry that cannot be told has a
+  row of its own with outcome `failure` and the reason (`notTold=`): it is reached
+  only through the DID, its entry cannot be read or has expired, or it had the key
+  and is given messaging keys alone now. An expired entry that is renewed is not
+  told later: it loses the key when it next fetches. `toTell=nobody` is a failure
+  (another party changes the DID, or whoever took the keys has no entry);
+  `toTell=none` is not: the services on record never had the key.
+- **A notice that cannot be opened**, for example because a key record cannot be
+  read, is tried on every pass. It is audited once after an hour
+  (`toTell=nobody yet`, with the cause) and given up after 90 days and 60 more
+  failed attempts. One pass at a time opens and queues notices.
 - **It closes** with the holder's answer, with `vta holders confirm` offline,
   when the holder's entry is removed, or after 90 days, which is audited
   (`did.held_change.unanswered`). It first ends every open change that adds a key

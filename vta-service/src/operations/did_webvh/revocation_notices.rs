@@ -1,5 +1,5 @@
 //! Telling the services that hold a key that it was revoked for compromise
-//! (VTI-KEY-229; `vta/contexts/secrets/changed/0.2`, phase `revoke`).
+//! (VTI-VTA-063; `vta/contexts/secrets/changed/0.2`, producer item 5).
 //!
 //! A revocation is published and committed whatever its holders do, and never
 //! waits for this. Its activation records what the holders are owed in the
@@ -11,14 +11,17 @@
 //!    for the same key state, it is the same version;
 //! 2. the revocation is opened as a held change, once per plan
 //!    ([`held_change::open_revocation`]);
-//! 3. it is audited, and only then
+//! 3. it is audited, with whom it is for and who cannot be told, and only then
 //! 4. the owed row goes. A stop between the two audits it twice; each row
 //!    names the change.
+//!
+//! One pass at a time runs it (`trust_tasks::held_changes`).
 //!
 //! From then on it is any other held change: who is told is read again for
 //! every notice, the push engine repeats it, and it ends after
 //! [`held_change::REVOCATION_WAITS_SECS`]. An owed row that cannot be worked
-//! off ends after the same time.
+//! off is on record after an hour ([`REPORT_AFTER_SECS`]), and ends after the
+//! same time.
 
 use super::key_role_append::AppendDeps;
 use super::key_roles_held::{context_name, is_transport, stores, under};
@@ -32,6 +35,14 @@ use crate::operations::export::ExportDeps;
 /// The audit action of a revocation its holders are told of, or are not, and
 /// why.
 pub const TOLD_ACTION: &str = "did.held_change.revocation";
+
+/// How long a notice is held up before that is on record: past what a retry
+/// clears.
+const REPORT_AFTER_SECS: i64 = 3600;
+
+/// How many attempts fail, past [`held_change::REVOCATION_WAITS_SECS`], before
+/// an owed notice is given up: an hour of passes.
+const LATE_ATTEMPTS: u32 = 60;
 
 /// What became of one owed notice.
 enum Told {
@@ -49,24 +60,26 @@ pub(crate) async fn open_owed(
 ) -> Result<usize, AppError> {
     let mut opened = 0;
     for (owed, raw) in role_keys::owed_revocations(deps.keys_ks).await? {
-        let told = match open(deps, export, &owed).await {
-            Err(e) if crate::clock::now_secs() - owed.at > held_change::REVOCATION_WAITS_SECS => {
-                Ok(Told::Nobody(format!("given up: {e}")))
-            }
-            told => told,
-        };
-        let settled = match told {
+        let done = match open(deps, export, &owed).await {
             Ok(told) => settle(deps, &owed, raw, &told).await.map(|()| {
                 opened += usize::from(matches!(told, Told::Opened(_)));
             }),
-            Err(e) => Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    did = %owed.did,
+                    preview_id = %owed.preview_id,
+                    error = %e,
+                    "the holders of a revoked key are not told yet"
+                );
+                put_off(deps, &owed, raw, &e).await
+            }
         };
-        if let Err(e) = settled {
+        if let Err(e) = done {
             tracing::warn!(
                 did = %owed.did,
                 preview_id = %owed.preview_id,
                 error = %e,
-                "the holders of a revoked key are not told yet; it is tried again"
+                "a revocation services are owed notice of was not settled; it is tried again"
             );
         }
     }
@@ -162,64 +175,98 @@ async fn open(
     Ok(Told::Opened(Box::new(change)))
 }
 
-/// Put `told` on record, then drop the owed row.
+/// Put `told` on record, then drop the owed row. What is on record of an opened
+/// notice is whom it is for: none is queued yet.
 async fn settle(
     deps: &AppendDeps<'_>,
     owed: &OwedRevocation,
     raw: Vec<u8>,
     told: &Told,
 ) -> Result<(), AppError> {
-    let keys: Vec<&str> = owed.revoked.iter().map(|k| k.key_id.as_str()).collect();
-    let keys = keys.join(",");
-    let row = match told {
-        Told::NotHeld => None,
-        Told::Opened(c) if c.holders.is_empty() => Some((
-            "failure",
-            format!(
-                "change={}; previewId={}; revoked={keys}; told=nobody: no entry of a service that \
-                 took the keys is on record; have whoever has them destroy them",
-                c.change_id, owed.preview_id
-            ),
-        )),
+    match told {
+        Told::NotHeld => {}
+        Told::Nobody(why) => audit(deps, owed, "failure", &format!("toTell=nobody: {why}")).await?,
         Told::Opened(c) => {
-            let entries: Vec<&str> = c.holders.iter().map(|h| h.entry.as_str()).collect();
-            Some((
-                "success",
-                format!(
-                    "change={}; previewId={}; revoked={keys}; told={}",
-                    c.change_id,
-                    owed.preview_id,
-                    entries.join(",")
-                ),
-            ))
+            let who = held_change::audience(stores(deps), c).await?;
+            let change = format!("change={}; ", c.change_id);
+            for (entry, why) in &who.cannot {
+                let said =
+                    format!("{change}notTold={entry}: {why}; have its operator destroy them");
+                audit(deps, owed, "failure", &said).await?;
+            }
+            let (outcome, whom) = if !who.to_tell.is_empty() {
+                ("success", who.to_tell.join(","))
+            } else if who.others && who.cannot.is_empty() {
+                let why = "none: the services on record hold other keys of the DID";
+                ("success", why.to_string())
+            } else {
+                let why = "nobody: no entry on record that took the keys can be told; have \
+                           whoever has them destroy them";
+                ("failure", why.to_string())
+            };
+            audit(deps, owed, outcome, &format!("{change}toTell={whom}")).await?;
         }
-        Told::Nobody(why) => Some((
-            "failure",
-            format!(
-                "previewId={}; revoked={keys}; told=nobody: {why}",
-                owed.preview_id
-            ),
-        )),
-    };
-    if let Some((outcome, detail)) = row {
-        if outcome == "failure" {
-            tracing::warn!(did = %owed.did, detail, "no holder of a revoked key is told of it");
-        }
-        let context = match told {
-            Told::Opened(c) => Some(c.context_id.as_str()),
-            _ => None,
-        };
-        vta_audit::record_with_detail(
-            deps.audit,
-            TOLD_ACTION,
-            &owed.revoked_by,
-            Some(&owed.did),
-            outcome,
-            Some("scheduled"),
-            context,
-            Some(&detail),
-        )
-        .await?;
     }
     role_keys::settle_revocation(deps.keys_ks, &owed.preview_id, raw).await
+}
+
+/// Keep an owed notice that could not be opened for the next attempt: on record
+/// once it has been held up for [`REPORT_AFTER_SECS`], and given up after
+/// [`LATE_ATTEMPTS`] more once a holder's time to answer is over, so not for one
+/// passing fault.
+async fn put_off(
+    deps: &AppendDeps<'_>,
+    owed: &OwedRevocation,
+    raw: Vec<u8>,
+    e: &AppError,
+) -> Result<(), AppError> {
+    let mut next = owed.clone();
+    let waited = crate::clock::now_secs() - owed.at;
+    if waited > held_change::REVOCATION_WAITS_SECS {
+        next.late_failures += 1;
+        if next.late_failures >= LATE_ATTEMPTS {
+            return settle(deps, owed, raw, &Told::Nobody(format!("given up: {e}"))).await;
+        }
+    }
+    if !owed.delay_audited && waited >= REPORT_AFTER_SECS {
+        audit(deps, owed, "failure", &format!("toTell=nobody yet: {e}")).await?;
+        next.delay_audited = true;
+    }
+    if next != *owed {
+        role_keys::note_owed_revocation(deps.keys_ks, &next, raw).await?;
+    }
+    Ok(())
+}
+
+async fn audit(
+    deps: &AppendDeps<'_>,
+    owed: &OwedRevocation,
+    outcome: &'static str,
+    said: &str,
+) -> Result<(), AppError> {
+    let keys: Vec<&str> = owed.revoked.iter().map(|k| k.key_id.as_str()).collect();
+    let detail = format!(
+        "previewId={}; revoked={}; {said}",
+        owed.preview_id,
+        keys.join(",")
+    );
+    if outcome == "failure" {
+        tracing::warn!(did = %owed.did, detail, "a holder of a revoked key is not told of it");
+    }
+    let context = crate::webvh_store::get_did(deps.webvh_ks, &owed.did)
+        .await
+        .ok()
+        .flatten()
+        .map(|r| r.context_id);
+    vta_audit::record_with_detail(
+        deps.audit,
+        TOLD_ACTION,
+        &owed.revoked_by,
+        Some(&owed.did),
+        outcome,
+        Some("scheduled"),
+        context.as_deref(),
+        Some(&detail),
+    )
+    .await
 }

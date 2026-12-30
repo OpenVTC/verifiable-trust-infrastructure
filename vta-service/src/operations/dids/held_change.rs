@@ -241,13 +241,20 @@ pub struct Notice {
     pub phase: Phase,
     /// Its `threadId`: the same for every attempt, and of no other notice.
     pub thread: String,
-    /// Epoch seconds of the last attempt.
+    /// Epoch seconds when it was last queued; `0` while it never was.
     pub last_at: i64,
+    /// Epoch seconds when it last could not be sent; `0` if it always could.
+    #[serde(default, skip_serializing_if = "is_never")]
+    failed_at: i64,
     /// The `adoptBefore` it carried.
     pub adopt_before: i64,
     /// The challenges of the last few attempts, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     challenges: Vec<Vec<Challenge>>,
+}
+
+fn is_never(at: &i64) -> bool {
+    *at == 0
 }
 
 /// One holder of record of keys in the change.
@@ -1519,12 +1526,9 @@ impl Standing {
             });
         let now = u64::try_from(crate::clock::now_secs()).unwrap_or_default();
         let mut held = BTreeMap::new();
+        let mut expired = Vec::new();
         for e in &self.entries {
             let Some(id) = &e.entry_id else { continue };
-            // An expired credential can neither fetch nor answer.
-            if e.expires_at.is_some_and(|at| at <= now) {
-                continue;
-            }
             let has = |c| e.capabilities.contains(&c);
             let recorded = self
                 .holders
@@ -1543,15 +1547,26 @@ impl Standing {
             } else {
                 continue;
             };
+            // An expired credential can neither fetch nor answer.
+            if e.expires_at.is_some_and(|at| at <= now) {
+                expired.push((id.clone(), kind));
+                continue;
+            }
             held.insert(id.clone(), (e.did.clone(), kind));
         }
-        Ok(Held { held, unread })
+        Ok(Held {
+            held,
+            expired,
+            unread,
+        })
     }
 }
 
 /// Who holds one DID's keys, by `entryId`: its credential, and how.
 struct Held {
     held: BTreeMap<String, (String, HeldAs)>,
+    /// The entries that would hold them but have expired.
+    expired: Vec<(String, HeldAs)>,
     unread: Option<Unread>,
 }
 
@@ -1772,6 +1787,97 @@ pub async fn known_holders(stores: Stores<'_>, did: &str) -> Result<Vec<String>,
     Ok(held.held.into_keys().collect())
 }
 
+/// Whom a revocation's notice goes to, and who is on record for the DID's keys
+/// and gets none.
+#[derive(Debug, Default)]
+pub struct Audience {
+    /// The entries it is to be sent to.
+    pub to_tell: Vec<String>,
+    /// The entries that may have the keys and cannot be told, and why.
+    pub cannot: Vec<(String, String)>,
+    /// Whether an entry holds other keys of the DID and never had these.
+    pub others: bool,
+}
+
+/// The [`Audience`] of `change`, a revocation just opened, as it is now.
+pub async fn audience(stores: Stores<'_>, change: &HeldChange) -> Result<Audience, AppError> {
+    let names = holder_record::names(stores.webvh_ks, &change.did).await?;
+    let log_did = holder_record::log_did(stores.webvh_ks, &change.did).await?;
+    let held = Standing::load(stores)
+        .await?
+        .of(stores, &log_did, std::iter::once(change.did.as_str()))
+        .await?;
+    let mut out = Audience::default();
+    for h in change.holders.iter().filter(|h| h.left_at.is_none()) {
+        match held.credential(&h.entry) {
+            Some(credential) => match check_reach(stores, &names, credential).await {
+                Ok(()) => out.to_tell.push(h.entry.clone()),
+                Err(why) => out.cannot.push((h.entry.clone(), why)),
+            },
+            None if held.unread(&h.entry).is_some() => out.cannot.push((
+                h.entry.clone(),
+                "its access entry cannot be read; it is told once that is repaired".into(),
+            )),
+            None => {}
+        }
+    }
+    let asked = |entry: &str| change.holders.iter().any(|h| h.entry == entry);
+    let messaging = change.remove.iter().any(|k| k.messaging);
+    for (entry, kind) in &held.expired {
+        if asked(entry) {
+            continue;
+        }
+        let messaging_only = HeldAs::Released {
+            messaging_only: true,
+        };
+        if messaging
+            || *kind != messaging_only
+            || was_released(stores.webvh_ks, &log_did, entry, change).await?
+        {
+            out.cannot.push((
+                entry.clone(),
+                "its access entry has expired; if that is renewed it is not told of this, and \
+                 loses the keys when it next fetches"
+                    .into(),
+            ));
+        } else {
+            out.others = true;
+        }
+    }
+    for entry in held.held.keys().filter(|e| !asked(e)) {
+        if was_released(stores.webvh_ks, &log_did, entry, change).await? {
+            out.cannot.push((
+                entry.clone(),
+                "it may still have these keys, but is told of messaging keys alone now".into(),
+            ));
+        } else {
+            out.others = true;
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a bundle on record as released to `entry` has a key `change`
+/// removes. A row that cannot be read says so of every key.
+async fn was_released(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    entry: &str,
+    change: &HeldChange,
+) -> Result<bool, AppError> {
+    let Some(raw) = webvh_ks.get_raw(bundles_key(log_did, entry)).await? else {
+        return Ok(false);
+    };
+    let Ok(bundles) = serde_json::from_slice::<Vec<ReleasedBundle>>(&raw) else {
+        return Ok(true);
+    };
+    let has = |b: &ReleasedBundle| {
+        let mut gone = change.remove.iter();
+        gone.any(|k| b.keys.contains_key(fragment(&k.key_id)))
+    };
+    Ok(bundles.iter().any(has))
+}
+
 /// The current credential of the entry `id`; `None` when it is gone.
 pub async fn credential_of(acl_ks: &KeyspaceHandle, id: &str) -> Result<Option<String>, AppError> {
     Ok(vti_common::acl::list_acl_entries(acl_ks)
@@ -1949,7 +2055,8 @@ pub fn due(
                 continue;
             }
             let wait = h.notice(c.phase).is_some_and(|n| {
-                in_flight.contains(&n.thread) || now.saturating_sub(n.last_at) < NOTICE_GAP_SECS
+                let last = n.last_at.max(n.failed_at);
+                in_flight.contains(&n.thread) || now.saturating_sub(last) < NOTICE_GAP_SECS
             });
             if !wait {
                 out.push((log_did.to_string(), c.change_id.clone(), h.entry.clone()));
@@ -1961,7 +2068,8 @@ pub fn due(
 
 /// Make the notice of `change_id`'s current phase for `entry`, with fresh
 /// challenges, and record them before it is sent. `None` when the holder owes
-/// no answer, or no longer holds the keys.
+/// no answer, or no longer holds the keys. Until [`noted`] says what became of
+/// it, it is due: a stop in between delays nothing.
 pub async fn make_notice(
     stores: Stores<'_>,
     log_did: &str,
@@ -2013,7 +2121,8 @@ pub async fn make_notice(
             holder.notices.push(Notice {
                 phase,
                 thread: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-                last_at: now,
+                last_at: 0,
+                failed_at: 0,
                 adopt_before,
                 challenges: Vec::new(),
             });
@@ -2023,7 +2132,6 @@ pub async fn make_notice(
             .iter_mut()
             .find(|n| n.phase == phase)
             .expect("just added");
-        notice.last_at = now;
         notice.adopt_before = adopt_before;
         if !issued.is_empty() {
             notice.challenges.push(issued);
@@ -2039,7 +2147,35 @@ pub async fn make_notice(
     .await
 }
 
-/// [`make_notice`] again for the notice of `thread`: a new attempt at it.
+/// Record that the notice of `thread` was `queued`, or could not be, now.
+/// Nothing for one no change has any more.
+pub async fn noted(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    thread: &str,
+    queued: bool,
+) -> Result<(), AppError> {
+    let now = crate::clock::now_secs();
+    edit(webvh_ks, log_did, |row| {
+        let mut notices = row
+            .changes
+            .iter_mut()
+            .flat_map(|c| &mut c.holders)
+            .flat_map(|h| &mut h.notices);
+        if let Some(n) = notices.find(|n| n.thread == thread) {
+            if queued {
+                n.last_at = now;
+            } else {
+                n.failed_at = now;
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// [`make_notice`] again for the notice of `thread`, which the push engine
+/// carries: a new attempt at it.
 pub async fn renew_notice(
     stores: Stores<'_>,
     did: &str,
@@ -2056,7 +2192,13 @@ pub async fn renew_notice(
             c.holders.iter().find(|h| of(h)).map(|h| h.entry.clone())
         });
     match entry {
-        Some(entry) => make_notice(stores, &log_did, change_id, &entry).await,
+        Some(entry) => {
+            let notice = make_notice(stores, &log_did, change_id, &entry).await?;
+            if notice.is_some() {
+                noted(stores.webvh_ks, &log_did, thread, true).await?;
+            }
+            Ok(notice)
+        }
         None => Ok(None),
     }
 }

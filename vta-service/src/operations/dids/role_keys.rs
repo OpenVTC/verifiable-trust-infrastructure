@@ -125,8 +125,16 @@ fn hold_key(key_id: &str) -> String {
 /// (`operations::did_webvh::revocation_notices`).
 pub const REVOKED_PREFIX: &str = "role_revoked:";
 
+/// Whether a holder outside this VTA can hold a key of `role`: never an
+/// `attestation` or `update` key, which never leave the VTA (CONVENTIONS
+/// §5.5, `ExportPolicy::never_exportable`), so a change to one strands
+/// nobody.
+pub fn holder_may_hold(role: IdentityKeyRole) -> bool {
+    !ExportPolicy::of(role, KeyAssuranceLevel::RoleSeparated).never_exportable
+}
+
 /// Keys revoked for compromise whose holders have still to be told
-/// (VTI-KEY-229). Names keys by id; no key material.
+/// (VTI-VTA-063). Names keys by id; no key material.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwedRevocation {
@@ -142,6 +150,16 @@ pub struct OwedRevocation {
     /// The keys the same entry published, for the roles a service may hold.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<OwedKey>,
+    /// Whether it is on record that something holds the notice up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delay_audited: bool,
+    /// Attempts that failed after the time a holder has to answer was over.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub late_failures: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// One key of an [`OwedRevocation`].
@@ -163,10 +181,7 @@ fn owed_revocation(plan: &Plan, did: &str, now: i64) -> Option<OwedRevocation> {
             let (Ok(role), Some(id)) = (role, c["verificationMethod"].as_str()) else {
                 continue;
             };
-            if c["op"] == op
-                && !ExportPolicy::of(role, KeyAssuranceLevel::RoleSeparated).never_exportable
-                && !out.iter().any(|k| k.key_id == id)
-            {
+            if c["op"] == op && holder_may_hold(role) && !out.iter().any(|k| k.key_id == id) {
                 out.push(OwedKey {
                     key_id: id.to_string(),
                     messaging: role == IdentityKeyRole::Messaging,
@@ -183,6 +198,8 @@ fn owed_revocation(plan: &Plan, did: &str, now: i64) -> Option<OwedRevocation> {
         at: now,
         revoked,
         added: keys("addKey"),
+        delay_audited: false,
+        late_failures: 0,
     })
 }
 
@@ -206,7 +223,23 @@ pub async fn owed_revocations(
     Ok(out)
 }
 
-/// The holders were told, or there is nobody to tell: remove the row `raw`.
+/// Keep `owed` in place of the row `raw`, as a failed attempt left it.
+pub async fn note_owed_revocation(
+    keys_ks: &KeyspaceHandle,
+    owed: &OwedRevocation,
+    raw: Vec<u8>,
+) -> Result<(), AppError> {
+    let key = format!("{REVOKED_PREFIX}{}", owed.preview_id);
+    let mut batch = Batch::new();
+    batch.require_unchanged(key.clone(), raw);
+    batch.insert(key, owed)?;
+    // Not applied: the row is gone, or was written again.
+    let _ = keys_ks.apply_batch(batch).await?;
+    Ok(())
+}
+
+/// The holders are to be told, or there is nobody to tell: remove the row
+/// `raw`.
 pub async fn settle_revocation(
     keys_ks: &KeyspaceHandle,
     preview_id: &str,
@@ -1787,7 +1820,7 @@ async fn activation_batch(
         release_in(&mut batch, raw_key, raw, &mark, &plan.preview_id)?;
     }
     // The services that hold a key revoked for compromise are told next: owed
-    // from the moment the revocation is committed (VTI-KEY-229).
+    // from the moment the revocation is committed (VTI-VTA-063).
     if let Some(owed) = owed_revocation(&plan, did, crate::clock::unix_secs(now)) {
         batch.insert(format!("{REVOKED_PREFIX}{}", owed.preview_id), &owed)?;
     }

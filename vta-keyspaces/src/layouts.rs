@@ -63,7 +63,7 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         },
         // `role_revoked:<preview id>`: the keys a published revocation for
         // compromise revoked and whose holders are still to be told
-        // (VTI-KEY-229), written by the activation that revokes their records
+        // (VTI-VTA-063), written by the activation that revokes their records
         // and removed once the holders' notice is on record. Scanned whole.
         Family {
             name: "role_revoked",

@@ -306,7 +306,8 @@ pub(crate) async fn view(deps: &AppendDeps<'_>, change: &HeldChange) -> Result<V
                 list.push(one);
             }
         }
-        if let Some(n) = h.notices.iter().max_by_key(|n| n.last_at) {
+        let sent = h.notices.iter().filter(|n| n.last_at > 0);
+        if let Some(n) = sent.max_by_key(|n| n.last_at) {
             view["lastNoticeAt"] = json!(at(n.last_at));
             view["adoptBefore"] = json!(at(n.adopt_before));
         }

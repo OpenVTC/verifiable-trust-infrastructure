@@ -1736,9 +1736,17 @@ pub async fn raise_bundle_version(
 ) -> Result<u64, AppError> {
     const ATTEMPTS: usize = 5;
     for _ in 0..ATTEMPTS {
-        let state = fingerprint_now(deps, context_id, did)
-            .await
-            .ok_or_else(|| AppError::Internal(format!("the key state of {did} cannot be read")))?;
+        let Some(state) = fingerprint_now(deps, context_id, did).await else {
+            // Any key record may be one of this DID's, so one that cannot be
+            // read is named.
+            let why = match strict_key_records(deps.keys_ks).await {
+                Err(e) => format!(": {e}"),
+                Ok(_) => String::new(),
+            };
+            return Err(AppError::Internal(format!(
+                "the key state of {did} cannot be read{why}"
+            )));
+        };
         let next = propose_bundle_version(deps.contexts_ks, did, &state).await?;
         if commit_bundle_version(deps.contexts_ks, did, &next).await? {
             return Ok(next.version);
