@@ -1427,7 +1427,8 @@ pub const TASK_KEYS_SIGN_0_1: &str = "https://trusttasks.org/spec/keys/sign/0.1"
 /// unlike [`TASK_KEYS_SIGN_0_1`] it is not a general oracle: the result verifies
 /// as an SSHSIG statement in the named namespace and as nothing else.
 /// Payload: [`crate::protocols::key_management::sign_sshsig::SignSshsigPayload`].
-/// Auth: write, plus the `sign-sshsig` (or `sign`) capability.
+/// Auth: write, plus the `sign-sshsig` capability. A VTA may accept `sign` for
+/// a transition period; grant `sign-sshsig`.
 // The 0.1 version, superseded by 0.2: named directly, since the SDK's
 // `sign_sshsig` types are 0.2's.
 #[allow(deprecated)]

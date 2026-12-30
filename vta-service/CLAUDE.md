@@ -868,7 +868,9 @@ When adding a flow, add it here and a line to the root index.
 - **SSHSIG**: `keys/sign-sshsig/0.1` (git commit signing, `did-git-sign`) —
   the VTA builds the PROTOCOL.sshsig signed data from a digest + namespace and
   signs it as `SigningDomain::ProtocolDefined`, so it is not a general oracle
-  and is gated on its own `sign-sshsig` capability (`sign` also accepted).
+  and is gated on its own `sign-sshsig` capability. `sign` alone is still accepted
+  for a transition period, with a warning a day per caller and `capability=sign`
+  in the audit row; a later release refuses it.
   Never let it sign caller-supplied bytes; that would make the narrow grant
   equal to `sign`.
 - **JWS and certificate requests** (the VTC's VTA-held verifier identities,
