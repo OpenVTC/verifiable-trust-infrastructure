@@ -2383,7 +2383,9 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
         DID, KeyType, OneOrMany, PeerKeyRole, PeerService, PeerServiceEndpoint,
         PeerServiceEndpointLong,
     };
-    use vta_cli_common::commands::elections::{VoteTarget, cmd_ticket, cmd_vote_confirming};
+    use vta_cli_common::commands::elections::{
+        SmallGroupConfirmation, VoteTarget, cmd_ticket, cmd_vote_confirming,
+    };
     use vta_cli_common::commands::elections_confirm::{Ask, VoteConfirmation};
     use vta_sdk::client::{CreateContextRequest, CreateKeyRequest};
     use vta_sdk::keys::KeyType as VtaKeyType;
@@ -2554,7 +2556,7 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     let mut relabelled = registered.clone();
     relabelled.manifest["questions"][0]["options"][0]["label"] = json!("Bob");
     relabelled.manifest_digest =
-        vtc_client::election_disclosure::manifest_digest(&relabelled.manifest).unwrap();
+        digest_multibase(&vti_voting::rules::manifest_digest(&relabelled.manifest).unwrap());
     let mut misstated = relabelled.clone();
     misstated.manifest_digest = registered.manifest_digest.clone();
     // Only what it asks changes: the community's count of tickets and the rest stay.
@@ -2570,9 +2572,19 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
         let (client, target) = (&client, target());
         async move {
             let answers = ["chair=alice".to_string()];
-            cmd_vote_confirming(client, target, "e2e-member", &answers, None, now, true, by)
-                .await
-                .map_err(|e| e.to_string())
+            Box::pin(cmd_vote_confirming(
+                client,
+                target,
+                "e2e-member",
+                &answers,
+                None,
+                now,
+                true,
+                SmallGroupConfirmation::never(),
+                by,
+            ))
+            .await
+            .map_err(|e| e.to_string())
         }
     };
     let tickets = || async {

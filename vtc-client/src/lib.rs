@@ -125,6 +125,7 @@ pub mod actions;
 pub mod boards;
 mod connect;
 pub mod election_disclosure;
+pub mod election_rules;
 pub mod elections;
 pub mod git_ns;
 pub mod members;
@@ -430,6 +431,11 @@ pub enum VtcError {
     /// bound, …). Caught before anything is sent.
     #[error("invalid request payload: {0}")]
     InvalidPayload(String),
+    /// An election was answered in a way that cannot be true of any one election
+    /// ([`election_rules::ElectionRules::shown`]), such as a small group vote not said to be one.
+    /// Nothing may be done on such an answer (`vtc/elections/show/0.9`).
+    #[error("the community's answer about the election cannot be right: {0}")]
+    MalformedElection(String),
     /// [`VtcClient::send_task`] was asked for a Type URI it will not send: a
     /// version this client does not pin, or a `#response` URI. Nothing was
     /// sent — an unpinned version has no schema to check a payload against,

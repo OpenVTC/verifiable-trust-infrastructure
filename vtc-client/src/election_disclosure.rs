@@ -7,43 +7,6 @@
 //! calls the party a roll names — is shown as the community's own statement.
 
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
-
-use crate::elections::show;
-
-/// The digest of `manifest`, taken here rather than read from the answer that shows it: the
-/// multibase SHA-256 multihash of its RFC 8785 canonical form (VTI-VOT-011).
-///
-/// # Errors
-/// That it has no canonical form.
-pub fn manifest_digest(manifest: &Value) -> Result<String, String> {
-    let jcs = serde_json_canonicalizer::to_vec(manifest).map_err(|e| e.to_string())?;
-    let mut hash = vec![0x12, 0x20];
-    hash.extend_from_slice(&Sha256::digest(jcs));
-    Ok(multibase::encode(multibase::Base::Base58Btc, hash))
-}
-
-/// Whether `shown`, a `vtc/elections/show` answer as received, describes `election_id` of
-/// `community` and holds together: its digest is that of the manifest it carries, no key names two
-/// questions or two options, and its disclosure contradicts nothing ([`agrees`]). It has to read as
-/// the published answer does, so that its state is one there is, its dates are dates, and a number
-/// is written as one ([`written_as_published`]).
-///
-/// # Errors
-/// Why not: nothing is shown, signed or cast on such an answer (VTI-VOT-011, VTI-VOT-090).
-#[allow(deprecated)] // show 0.7 is what this client sends
-pub fn holds_together(shown: &Value, election_id: &str, community: &str) -> Result<(), String> {
-    let manifest = &shown["manifest"];
-    if manifest["electionId"] != election_id || manifest["community"] != community {
-        return Err("the manifest is another election's than the one asked for".into());
-    }
-    if shown["manifestDigest"] != manifest_digest(manifest)? {
-        return Err("the manifest digest is not that of the manifest shown (VTI-VOT-011)".into());
-    }
-    written_as_published::<show::Response>(shown)?;
-    distinct_keys(manifest)?;
-    agrees(manifest, &shown["disclosure"])
-}
 
 /// Whether `answer` reads as `T`, the published form of its task's answer. The digest does not see
 /// how a number is written (`1.0` has the digest of `1`), and nothing covers what stands beside the
@@ -56,32 +19,6 @@ pub fn written_as_published<T: serde::de::DeserializeOwned>(answer: &Value) -> R
         let why = plain(&e.to_string());
         format!("the answer is not written as its specification has it: {why}")
     })
-}
-
-/// Whether each question, and each option of one, is the only one its key names. An answer says
-/// no more than the key, so a voter could not tell which of two it stands for.
-///
-/// # Errors
-/// Which key is repeated, or that one cannot be shown as it is.
-pub fn distinct_keys(manifest: &Value) -> Result<(), String> {
-    fn distinct(of: &Value, what: &str) -> Result<(), String> {
-        let mut seen = std::collections::BTreeSet::new();
-        for item in of.as_array().into_iter().flatten() {
-            let key = item["key"].as_str().unwrap_or_default();
-            if key.is_empty() || plain(key) != key {
-                return Err(format!("the manifest has {what} with no readable key"));
-            }
-            if !seen.insert(key) {
-                return Err(format!("the manifest has {what} key twice: {key}"));
-            }
-        }
-        Ok(())
-    }
-    distinct(&manifest["questions"], "a question")?;
-    for q in manifest["questions"].as_array().into_iter().flatten() {
-        distinct(&q["options"], "an option")?;
-    }
-    Ok(())
 }
 
 /// Whether `disclosure` says nothing `manifest` contradicts.
@@ -354,89 +291,6 @@ mod tests {
             plain(" Yes\u{61c}\n   \t\u{a0}\u{2028}No\u{200b} "),
             "Yes No"
         );
-    }
-
-    fn shown() -> Value {
-        let mut m = manifest(COMMUNITY);
-        let more = json!({
-            "electionId": "agm", "secrecy": "talliedEncrypted", "binding": false,
-            "registrationOpensAt": "2026-01-01T00:00:00Z",
-            "votingOpensAt": "2026-01-02T00:00:00Z", "votingClosesAt": "2026-01-03T00:00:00Z",
-            "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 1,
-            "questions": [{ "key": "carry", "type": "choice", "text": "Carry it?",
-                "minSelections": 1, "maxSelections": 1, "optional": false,
-                "options": [{ "key": "yes", "label": "Yes" }, { "key": "no", "label": "No" }] }],
-        });
-        for (k, v) in more.as_object().unwrap() {
-            m[k] = v.clone();
-        }
-        let mut d = disclosure(&m, "thisCommunity");
-        d["coercionResistance"] = json!(false);
-        json!({ "state": "voting", "manifestDigest": manifest_digest(&m).unwrap(),
-            "parameters": { "suite": "ps-ddh-bls12381", "votingKey": "z2D" },
-            "disclosure": d, "checkpoints": [], "manifest": m })
-    }
-
-    /// Nothing beside the manifest is covered by its digest, nor how a number in it is written.
-    #[test]
-    fn an_answer_that_is_not_written_as_published_is_refused() {
-        let with = |member: &str, v: Value| {
-            let mut s = shown();
-            s[member] = v;
-            s
-        };
-        let in_manifest = |member: &str, v: Value| {
-            let mut s = shown();
-            s["manifest"][member] = v;
-            s["manifestDigest"] = json!(manifest_digest(&s["manifest"]).unwrap());
-            s
-        };
-        let whole = in_manifest("textReleaseThreshold", json!(1.0));
-        assert_eq!(whole["manifestDigest"], shown()["manifestDigest"]);
-        for bad in [
-            with("state", json!("voting\u{1b}[2J")),
-            with("state", json!("open")),
-            with("state", Value::Null),
-            with("state", json!(["voting"])),
-            with("title", json!("another")),
-            in_manifest("votingOpensAt", json!("tomorrow")),
-            in_manifest("votingClosesAt", json!("2026-01-03T00:00:00Z\u{1b}[2J")),
-            in_manifest("votingClosesAt", Value::Null),
-            whole,
-        ] {
-            let e = holds_together(&bad, "agm", COMMUNITY).unwrap_err();
-            assert!(e.contains("specification") && !e.contains('\u{1b}'), "{e}");
-        }
-    }
-
-    #[test]
-    fn vti_vot_011_wording_under_another_manifests_digest_is_refused() {
-        let ok = shown();
-        holds_together(&ok, "agm", COMMUNITY).unwrap();
-        assert!(holds_together(&ok, "other", COMMUNITY).is_err());
-        assert!(holds_together(&ok, "agm", PARTY).is_err());
-        // The true digest beside other wording.
-        let mut relabelled = ok.clone();
-        relabelled["manifest"]["questions"][0]["options"][0]["label"] = json!("No");
-        let e = holds_together(&relabelled, "agm", COMMUNITY).unwrap_err();
-        assert!(e.contains("digest"), "{e}");
-    }
-
-    #[test]
-    fn a_key_that_names_two_questions_or_options_is_refused() {
-        let ok = shown()["manifest"].clone();
-        distinct_keys(&ok).unwrap();
-        let option = |key: &str| {
-            let mut m = ok.clone();
-            m["questions"][0]["options"][1]["key"] = json!(key);
-            m
-        };
-        for m in [option("yes"), option("yes\u{200b}"), option("")] {
-            assert!(distinct_keys(&m).is_err(), "{m}");
-        }
-        let mut twice = ok.clone();
-        twice["questions"] = json!([ok["questions"][0], ok["questions"][0]]);
-        assert!(distinct_keys(&twice).is_err());
     }
 
     #[test]

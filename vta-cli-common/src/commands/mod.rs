@@ -21,6 +21,7 @@ pub mod did_raise;
 pub mod did_templates;
 pub mod dids;
 pub mod elections;
+mod elections_0_5;
 pub mod elections_confirm;
 pub mod elections_trustee;
 pub mod external;
