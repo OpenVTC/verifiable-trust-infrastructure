@@ -1,7 +1,7 @@
 [package]
 name = "vta-service"
 description = "Service for Verifiable Trust Agents operating in Verifiable Trust Communities"
-version = "0.87.6"
+version = "0.87.7"
 edition.workspace = true
 # Published for one reason: `openvtc-core` dev-depends on it for
 # `test_support::MockVta`, the in-process VTA its end-to-end tests run against.
@@ -181,12 +181,12 @@ name = "it"
 path = "tests/it/main.rs"
 
 [dependencies]
-vti-common = { path = "../vti-common", version = "0.70.3", features = ["encryption", "passkey", "openapi", "rate-limit"] }
+vti-common = { path = "../vti-common", version = "0.70.4", features = ["encryption", "passkey", "openapi", "rate-limit"] }
 # Seed-store backends + `create_seed_store` factory + `SecretsConfig` (lifted
 # from this crate into a shared crate so external integrations can reuse them).
 # Per-backend features are activated by this crate's matching features below.
 vti-secrets = { path = "../vti-secrets", version = "0.43" }
-vta-keyspaces = { path = "../vta-keyspaces", version = "0.44" }
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.44.4" }
 # The durable accepted-document-id record (`StoreAcceptedIds`, VTI-OPS-025 …
 # 027), shared with the VTC.
 vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.16" }
@@ -211,7 +211,7 @@ vta-signing = { path = "../vta-signing", version = "0.1.3" }
 # its own crate and re-exported as `crate::vault`. Feature edges: this crate's
 # `bbs` / `webvh` features enable `vta-vault/bbs` / `vta-vault/webvh`.
 vta-persona = { path = "../vta-persona", version = "0.48" }
-vta-vault = { path = "../vta-vault", version = "0.46.3" }
+vta-vault = { path = "../vta-vault", version = "0.46.4" }
 # External accounts — the VTA as the key authority for cloud and third-party
 # accounts (`external/*`), re-exported as `crate::external`.
 vta-external = { path = "../vta-external", version = "0.31" }
@@ -239,7 +239,7 @@ dtg-credentials = { workspace = true }
 # feature unification turns `host` on here too. That adds nothing new to the
 # graph — `host` adds only `vti-common`, `tokio`, `uuid` and `tracing`, all
 # direct dependencies of this crate already (#2566).
-vti-rooms = { path = "../vti-rooms", version = "0.41", default-features = false, features = [
+vti-rooms = { path = "../vti-rooms", version = "0.41.3", default-features = false, features = [
   "mls",
 ] }
 vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.43" }
@@ -250,7 +250,7 @@ vta-sweepers = { path = "../vta-sweepers", version = "0.43" }
 # extracted and re-exported as crate::operations::backup +
 # crate::{backup_bundle_store,backup_bundle_sweeper}. Feature edges: this
 # crate's `webvh` / `tee` features enable `vta-backup/webvh` / `vta-backup/tee`.
-vta-backup = { path = "../vta-backup", version = "0.47.3" }
+vta-backup = { path = "../vta-backup", version = "0.47.4" }
 # TEE bootstrap subsystem (attestation, KMS, anchor MAC, DID autogen),
 # extracted and re-exported as crate::tee behind this crate's `tee` feature.
 vta-tee = { path = "../vta-tee", version = "0.47", optional = true }
@@ -260,7 +260,7 @@ vta-policy = { path = "../vta-policy", version = "0.43" }
 # The local did:webvh store, extracted to its own crate and re-exported as
 # crate::webvh_store behind this crate's `webvh` feature.
 vta-webvh = { path = "../vta-webvh", version = "0.44.3", optional = true }
-vta-sdk = { path = "../vta-sdk", version = "0.94.4", features = ["didcomm", "sealed-transfer", "provision-integration", "openapi", "crypto-provider", "acl-setup", "x509-issuers"] }
+vta-sdk = { path = "../vta-sdk", version = "0.94.5", features = ["didcomm", "sealed-transfer", "provision-integration", "openapi", "crypto-provider", "acl-setup", "x509-issuers"] }
 # DID-VM-resolved WebAuthn assertion verifier — drives the new
 # `vta/auth/passkey-login-{start,finish}/1.0` trust-task handlers.
 # Distinct from `webauthn-rs` (which drives the passkey *enrolment*
@@ -484,7 +484,7 @@ vta-service = { path = ".", features = ["test-support", "config-seed"] }
 # here rather than from `vta-sdk`'s own tests — the workspace patches `vta-sdk`
 # onto itself, so `-p vta-sdk --features test-loopback` leaves the built unit
 # Fresh and the feature never reaches the compiler.
-vta-sdk = { path = "../vta-sdk", version = "0.94.4", features = [
+vta-sdk = { path = "../vta-sdk", version = "0.94.5", features = [
   "provision-client",
   "test-loopback",
 ] }
