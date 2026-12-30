@@ -722,7 +722,9 @@ pnm acl create --did <service-did> --role initiator --contexts gw \
   Only a did:webvh (or its did:scid presentation) that the VTA mints in that
   create, every key derived under the context's own base and key agreement
   on its own key: a create naming a signing or key-agreement key, a
-  document, a log or a template is refused. The set is audited
+  document or a log is refused, and so is any template but the built-in
+  `context-signer-ml-dsa-87` without variables, which gives a context that
+  only signs an ML-DSA-87 key. The set is audited
   `context.primary_did_set` (entry, context, DID); a refusal
   `context.did_create_denied`, with a security alert. A sub-service holds
   the capability only while every writer up to the service root still does.
