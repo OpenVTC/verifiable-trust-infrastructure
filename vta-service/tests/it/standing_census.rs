@@ -634,6 +634,12 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
     ),
     (
         "operations/dids/held_change.rs",
+        "audience",
+        Nothing,
+        "whom the node tells of a revocation already applied, for its audit row",
+    ),
+    (
+        "operations/dids/held_change.rs",
         "open_as",
         Nothing,
         "a change its caller was asked about; publishing it reads its initiator's entry again",
