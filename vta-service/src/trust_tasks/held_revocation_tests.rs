@@ -137,6 +137,22 @@ impl Service {
             .collect()
     }
 
+    /// An export of `resource` on the audit trail, as the VTA keeps it.
+    async fn exported(&self, actor: &str, channel: &str, resource: &str, detail: Option<String>) {
+        vta_audit::record_with_detail(
+            &vta_audit::shared_keyspace_sink(self.state().audit_ks.clone()),
+            "key.secret_export",
+            actor,
+            Some(resource),
+            "success",
+            Some(channel),
+            None,
+            detail.as_deref(),
+        )
+        .await
+        .unwrap();
+    }
+
     /// Change the one owed row.
     async fn change_owed(&self, change: impl FnOnce(&mut Value)) {
         let (key, raw) = self.owed_rows().await.remove(0);
@@ -823,23 +839,16 @@ async fn whoever_took_the_keys_without_an_entry_is_on_record_as_not_told() {
                         .unwrap()
                 }
                 _ => {
-                    let sink = vta_audit::shared_keyspace_sink(s.state().audit_ks.clone());
-                    vta_audit::record_with_detail(
-                        &sink,
-                        "key.secret_export",
-                        "did:key:zAdmin",
-                        Some(&s.held.id("key-0")),
-                        "success",
-                        Some("trust-task"),
-                        None,
-                        None,
-                    )
-                    .await
-                    .unwrap();
-                    if case == "accounted" {
-                        // The holder that is told, or named, itself.
-                        let who = Some(s.held.auth.did.as_str());
-                        holder_record::record_exported(webvh, acl, &did, who, "trust-task")
+                    // By a stranger, or by a holder that is on record.
+                    let holder = case == "accounted";
+                    let who = if holder {
+                        s.held.auth.did.as_str()
+                    } else {
+                        STRANGER
+                    };
+                    s.exported(who, "trust-task", &key, None).await;
+                    if holder {
+                        holder_record::record_exported(webvh, acl, &did, Some(who), "trust-task")
                             .await
                             .unwrap();
                     }
@@ -859,6 +868,255 @@ async fn whoever_took_the_keys_without_an_entry_is_on_record_as_not_told() {
             assert_eq!(told, usize::from(reachable), "{what}");
             s.held.rows = Default::default();
         }
+    }
+}
+
+const STRANGER: &str = "did:key:zStranger";
+
+/// What a case of [`only_exports_and_markers_nobody_accounts_for_are_named`] has
+/// on record. `Holder` is the service that is told.
+enum Had {
+    /// An audited export by an actor, over a channel, of a resource, with detail.
+    Export(Who, &'static str, Of, Option<Of>),
+    Taken(Who, Option<&'static str>, &'static str),
+    Marker(&'static str),
+    Provisioned,
+}
+
+#[derive(Clone, Copy)]
+enum Who {
+    Holder,
+    Stranger,
+    Nobody,
+}
+
+#[derive(Clone, Copy)]
+enum Of {
+    Revoked,
+    Other,
+    Unknown,
+    Did,
+}
+
+/// Each marker, and each export of the revoked key, that the holder record does
+/// not account for is on record, by its actor where there is one; no other is.
+#[tokio::test]
+async fn only_exports_and_markers_nobody_accounts_for_are_named() {
+    use Had::*;
+    use Of::*;
+    use Who::*;
+    const TT: &str = "trust-task";
+    const PI: &str = "provision-integration";
+    let export = |who, channel, of| Export(who, channel, of, None);
+    let cases: Vec<(&str, Vec<Had>, Vec<&str>)> = vec![
+        (
+            "another credential exports after the service took the keys",
+            vec![
+                Taken(Holder, None, TT),
+                Marker(TT),
+                export(Stranger, TT, Revoked),
+            ],
+            vec![STRANGER],
+        ),
+        (
+            "the holder exports",
+            vec![export(Holder, TT, Revoked)],
+            vec![],
+        ),
+        (
+            "the one that took the keys exports",
+            vec![
+                Taken(Stranger, None, TT),
+                export(Stranger, "didcomm", Revoked),
+            ],
+            vec![STRANGER],
+        ),
+        (
+            "a key that stays",
+            vec![export(Stranger, TT, Other)],
+            vec![],
+        ),
+        (
+            "a key not known",
+            vec![export(Stranger, TT, Unknown)],
+            vec![STRANGER],
+        ),
+        (
+            "no key named",
+            vec![export(Stranger, TT, Did)],
+            vec![STRANGER],
+        ),
+        (
+            "a bundle with the key",
+            vec![Export(Stranger, TT, Did, Some(Revoked))],
+            vec![STRANGER],
+        ),
+        (
+            "a bundle without it",
+            vec![Export(Stranger, TT, Did, Some(Other))],
+            vec![],
+        ),
+        (
+            "two exports by one actor",
+            vec![
+                export(Stranger, TT, Revoked),
+                export(Stranger, "didcomm", Revoked),
+            ],
+            vec![STRANGER],
+        ),
+        (
+            "no actor",
+            vec![export(Nobody, TT, Revoked)],
+            vec!["unnamed"],
+        ),
+        (
+            "provisioning, recorded",
+            vec![Taken(Holder, None, PI), export(Stranger, PI, Revoked)],
+            vec![],
+        ),
+        (
+            "provisioning, not recorded",
+            vec![Taken(Holder, None, TT), export(Stranger, PI, Revoked)],
+            vec![STRANGER],
+        ),
+        (
+            "an offline export, recorded",
+            vec![
+                Taken(Nobody, None, "offline"),
+                export(Stranger, "offline", Revoked),
+            ],
+            vec!["unnamed"],
+        ),
+        (
+            "an export over another channel than the offline one",
+            vec![
+                Taken(Nobody, None, "offline"),
+                export(Stranger, TT, Revoked),
+            ],
+            vec!["unnamed", STRANGER],
+        ),
+        (
+            "the holder changed its channel",
+            vec![Marker("didcomm"), Taken(Holder, None, "tsp")],
+            vec![],
+        ),
+        (
+            "an export before the records, and provisioning since",
+            vec![Marker(TT), Taken(Holder, None, PI)],
+            vec!["unnamed"],
+        ),
+        (
+            "an export before the records",
+            vec![Marker(TT)],
+            vec!["unnamed"],
+        ),
+        (
+            "provisioned before the records",
+            vec![Provisioned],
+            vec!["unnamed"],
+        ),
+        (
+            "provisioned, recorded",
+            vec![Provisioned, Taken(Holder, None, PI)],
+            vec![],
+        ),
+        (
+            "provisioned, and taken again since",
+            vec![Provisioned, Marker(TT), Taken(Holder, Some("mediator"), TT)],
+            vec![],
+        ),
+    ];
+    for (case, had, expected) in cases {
+        let (s, added) = Service::with_more(2).await;
+        s.held.fetch().await;
+        let did = s.held.did.clone();
+        let who = |w| match w {
+            Holder => s.held.auth.did.as_str(),
+            Stranger => STRANGER,
+            Nobody => "",
+        };
+        let of = |o| match o {
+            Revoked => added[0].clone(),
+            Other => added[1].clone(),
+            Unknown => s.held.id("key-99"),
+            Did => did.clone(),
+        };
+        let state = s.state();
+        for h in had {
+            match h {
+                Export(w, channel, resource, keys) => {
+                    let detail = keys.map(|k| format!("binding=x; keys={}; digest=y", of(k)));
+                    s.exported(who(w), channel, &of(resource), detail).await;
+                }
+                Taken(w, kind, through) => {
+                    let w = Some(who(w)).filter(|w| !w.is_empty());
+                    let (webvh, acl) = (&state.webvh_ks, &state.acl_ks);
+                    holder_record::record_taken(webvh, acl, &did, w, kind, through)
+                        .await
+                        .unwrap();
+                }
+                Marker(channel) => {
+                    crate::webvh_store::mark_secrets_exported(&state.webvh_ks, &did, channel)
+                        .await
+                        .unwrap()
+                }
+                Provisioned => {
+                    crate::operations::collection::mark_provisioned(&state.collection_ks, &did)
+                        .await
+                        .unwrap()
+                }
+            }
+        }
+        s.revoke_and_stop(&added[0]).await;
+        assert_eq!(s.told().await.len(), 1, "{case}");
+        let rows = s.told_rows().await;
+        let failed: Vec<&str> = rows
+            .iter()
+            .filter(|(o, _)| o == "failure")
+            .map(|(_, d)| d.as_str())
+            .collect();
+        assert_eq!(failed.len(), expected.len(), "{case}: {rows:?}");
+        for (row, who) in failed.iter().zip(expected) {
+            assert!(row.contains(&format!("notTold={who}: ")), "{case}: {row}");
+        }
+        match case {
+            "provisioned before the records" => {
+                assert!(failed[0].contains(&format!("vta holders clear {did}")));
+                assert!(failed[0].contains("a service named in this same record"));
+                assert!(failed[0].contains("Without --credential it also forgets"));
+            }
+            "a key not known" => assert!(failed[0].contains("that may include a revoked one")),
+            "no actor" => assert!(failed[0].contains("passed that on to a holder listed here")),
+            _ => {}
+        }
+        assert_eq!(rows.iter().filter(|(o, _)| o == "success").count(), 1);
+    }
+}
+
+/// A service that is told of messaging keys alone, and exported the key by
+/// itself, is named: its place on record does not say that it had the key.
+#[tokio::test]
+async fn a_holder_of_other_keys_that_exported_the_key_is_named() {
+    for exported in [true, false] {
+        let s = Service::new().await;
+        s.held
+            .capabilities(vec![Capability::ContextMessagingRelease])
+            .await;
+        let b = s.add_operational().await;
+        let key = b["keys"][0]["verificationMethod"].as_str().unwrap();
+        s.held.fetch().await;
+        let holder = s.held.auth.did.as_str();
+        if exported {
+            s.exported(holder, "trust-task", key, None).await;
+        }
+        s.revoke_and_stop(key).await;
+        assert!(s.told().await.is_empty());
+        let rows = s.told_rows().await;
+        let named = rows
+            .iter()
+            .any(|(o, d)| o == "failure" && d.contains(&format!("notTold={holder}: ")));
+        let none = rows.iter().any(|(_, d)| d.contains("toTell=none"));
+        assert_eq!((named, none), (exported, !exported), "{rows:?}");
     }
 }
 

@@ -510,9 +510,22 @@ is in a backup. An ended change is kept 31 days.
   bundle on record has the key, when it took the keys another way (provisioning
   or an export), when no bundle is on record for it, or when so many are that
   older ones were dropped. Whoever took the keys and has no access entry now has
-  such a row too, also beside a holder that is told: an entry of the holder record
-  without one, and a marker or an audited export that no entry of the holder record
-  accounts for (`notTold=unnamed`). An expired entry that is renewed is not
+  such a row too, also beside a holder that is told, and so has whatever the holder
+  record does not account for (`holder_record::unnamed_takers`):
+  - an audited export of a revoked key, or of one this VTA does not know, by its
+    actor. It is accounted for when the actor is recorded as having taken the keys
+    or is a holder named in the same record, or when the holder record has the
+    release it was part of (provisioning, or an offline export on that channel).
+    The actor may have passed the key on to a holder that is named;
+  - the marker of an export or of provisioning made before it was recorded who
+    took the keys (`notTold=unnamed`). It may be a holder that is named. Once every
+    service that has the keys is listed by its access entry, `vta holders clear`,
+    offline, ends such a row; without `--credential` it also forgets every
+    credential recorded as having taken the keys.
+
+  Known limits: a holder that changed its credential since it exported a key is
+  reported by the old one, and an old export whose audit row was pruned can stay
+  hidden. An expired entry that is renewed is not
   told later: it loses the key when it next fetches. `toTell=nobody` is a failure
   (another party changes the DID, or whoever took the keys has no entry);
   `toTell=none` is not: the record shows that no service had the key.

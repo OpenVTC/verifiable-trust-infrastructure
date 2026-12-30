@@ -204,13 +204,22 @@ async fn settle(
         Told::Nobody(why) => audit(deps, owed, "failure", &format!("toTell=nobody: {why}")).await?,
         Told::Opened(c) => {
             let mut who = held_change::audience(stores(deps), c).await?;
-            for e in holder_record::unnamed_takers(deps.guard_stores(), &owed.did).await? {
-                let why = format!(
-                    "taken by someone with no access entry on record: {}",
-                    e.describe()
-                );
-                who.cannot.push(("unnamed".into(), why));
-            }
+            let revoked: Vec<&str> = owed.revoked.iter().map(|k| k.key_id.as_str()).collect();
+            let named: Vec<&str> = who
+                .to_tell
+                .iter()
+                .chain(who.cannot.iter().map(|(entry, _)| entry))
+                .map(String::as_str)
+                .collect();
+            let unnamed = holder_record::unnamed_takers(
+                deps.guard_stores(),
+                deps.keys_ks,
+                &owed.did,
+                &revoked,
+                &named,
+            )
+            .await?;
+            who.cannot.extend(unnamed);
             let change = format!("change={}; ", c.change_id);
             for (entry, why) in &who.cannot {
                 let said =

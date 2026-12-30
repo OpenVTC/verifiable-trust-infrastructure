@@ -423,42 +423,140 @@ pub async fn read(stores: GuardStores<'_>, did: &str) -> Result<HolderRecord, Ap
     read_with(stores, did, &exports, &entries, &credentials).await
 }
 
-/// How much later than the release it is of an export's audit row can be.
-const AUDITED_WITHIN_SECS: u64 = 300;
+/// The channel a release is recorded under starts with this when provisioning
+/// made it.
+const PROVISIONING: &str = "provision-integration";
 
-/// What says that `did`'s keys left this VTA with somebody [`Row::taken`] does
-/// not name: each marker or audited export that none of its rows accounts for.
+/// Who may have the keys `revoked` of `did`, by what the markers and the audit
+/// trail say, and is not accounted for by the holder record: each with why, for
+/// whoever reads the audit trail. `named` are the entries already named, as told
+/// or as not told.
 ///
-/// A release now leaves its row in `taken` beside its marker, so a marker of the
-/// same kind of release is taken for that one's, and so is an export audited no
-/// earlier than the first row. The DID being this VTA's mediator is not among
-/// them.
+/// The two markers name nobody, and a DID has one of each, so a marker counts as
+/// that of a recorded holder that took the keys the same way: by provisioning, or
+/// otherwise. An export has its actor on record, and is accounted for by that
+/// actor being recorded or named, or by the row of the release it was part of.
 pub(crate) async fn unnamed_takers(
     stores: GuardStores<'_>,
+    keys_ks: &KeyspaceHandle,
     did: &str,
-) -> Result<Vec<Evidence>, AppError> {
+    revoked: &[&str],
+    named: &[&str],
+) -> Result<Vec<(String, String)>, AppError> {
     let log_did = log_did(stores.webvh_ks, did).await?;
     let names = names(stores.webvh_ks, did).await?;
     let row = row(stores.webvh_ks, &log_did).await?;
-    let mut out = marker_evidence(stores, &names, &row).await?;
-    out.retain(|e| match e {
-        Evidence::Transport => false,
-        // A kind is recorded by provisioning alone, and stays when the same
-        // holder later takes the keys another way.
-        Evidence::Provisioned => !row
-            .taken
-            .iter()
-            .any(|t| t.kind.is_some() || t.through.starts_with("provision-integration")),
-        Evidence::SecretsExported(channel) => !row.taken.iter().any(|t| t.through == *channel),
-        Evidence::AuditedExport => true,
-    });
-    let first = row.taken.iter().map(|t| t.first_at).min();
-    let exports = Exports::load(stores.audit_ks).await?;
-    let mut unaccounted = exports.of(&names, row.cleared_at);
-    if unaccounted.any(|at| first.is_none_or(|f| at.saturating_add(AUDITED_WITHIN_SECS) < f)) {
-        out.push(Evidence::AuditedExport);
+    let by_provisioning = |t: &Taken| t.through.starts_with(PROVISIONING);
+    // A kind is recorded by provisioning alone, and stays when the same holder
+    // later takes the keys another way.
+    let provisioned = row
+        .taken
+        .iter()
+        .any(|t| t.kind.is_some() || by_provisioning(t));
+
+    let mut out = Vec::new();
+    for e in marker_evidence(stores, &names, &row).await? {
+        let accounted = match e {
+            Evidence::Transport | Evidence::AuditedExport => true,
+            Evidence::Provisioned => provisioned,
+            Evidence::SecretsExported(_) => row.taken.iter().any(|t| !by_provisioning(t)),
+        };
+        if !accounted {
+            let why = format!(
+                "{}, before it was recorded who took them; that may be a service named in this \
+                 same record. If every service that has the keys is listed by its access entry, \
+                 `vta holders clear {log_did} --reason <text>`, offline, ends this. Without --credential it also \
+                 forgets every credential recorded as having taken the keys, so it is not safe \
+                 otherwise",
+                e.describe()
+            );
+            out.push(("unnamed".to_string(), why));
+        }
+    }
+
+    let credentials = Credentials::load(stores.acl_ks).await?;
+    let mut known: BTreeSet<&str> = BTreeSet::new();
+    for t in &row.taken {
+        known.extend(t.credential.as_deref());
+        let now = t.entry.as_ref().and_then(|e| credentials.0.get(e));
+        known.extend(now.map(String::as_str));
+    }
+    let holders = vti_common::acl::list_secrets_holders(stores.acl_ks).await?;
+    for h in &holders {
+        // One that is told of other keys alone, and is not named, is not known
+        // to have had this one.
+        if named.contains(&h.entry.as_str()) && names.iter().any(|n| same_identity(n, &h.did)) {
+            known.extend(credentials.0.get(&h.entry).map(String::as_str));
+        }
+    }
+
+    let revoked: BTreeSet<&str> = revoked.iter().map(|k| fragment(k)).collect();
+    // By actor: the channels, and whether a revoked key is named.
+    let mut by: BTreeMap<String, (BTreeSet<String>, bool)> = BTreeMap::new();
+    for x in &Exports::load(stores.audit_ks).await?.0 {
+        if !x.of(&names, row.cleared_at) {
+            continue;
+        }
+        // One of a key that is not known here may be of a revoked one.
+        let mut counts = x.keys.is_empty();
+        for k in &x.keys {
+            counts = counts
+                || revoked.contains(fragment(k))
+                || !is_key_of(keys_ks, &names, fragment(k)).await?;
+        }
+        let accounted = known.contains(x.actor.as_str())
+            || (provisioned && x.channel.starts_with(PROVISIONING))
+            || row
+                .taken
+                .iter()
+                .any(|t| t.credential.is_none() && t.through == x.channel);
+        if !counts || accounted {
+            continue;
+        }
+        let actor = if x.actor.is_empty() {
+            "unnamed"
+        } else {
+            &x.actor
+        };
+        let (channels, certain) = by.entry(actor.to_string()).or_default();
+        channels.insert(x.channel.clone());
+        *certain |= x.keys.iter().any(|k| revoked.contains(fragment(k)));
+    }
+    for (actor, (channels, certain)) in by {
+        let what = if certain {
+            "a revoked key"
+        } else {
+            "keys of the DID that may include a revoked one"
+        };
+        let channels = channels.into_iter().collect::<Vec<_>>().join(", ");
+        let why = format!(
+            "the audit trail records that it exported {what} ({channels}); it may have passed \
+             that on to a holder listed here"
+        );
+        out.push((actor, why));
     }
     Ok(out)
+}
+
+/// Whether this VTA has a record of the key `fragment` of the DID known by
+/// `names`.
+async fn is_key_of(
+    keys_ks: &KeyspaceHandle,
+    names: &[String],
+    fragment: &str,
+) -> Result<bool, AppError> {
+    for n in names {
+        let key = crate::keys::store_key(&format!("{n}#{fragment}"));
+        if keys_ks.get_raw(key).await?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The part of a key id after its DID.
+fn fragment(key_id: &str) -> &str {
+    key_id.rsplit_once('#').map_or(key_id, |(_, f)| f)
 }
 
 /// The subject of each ACL entry, by its `entry_id`.
@@ -527,7 +625,7 @@ pub async fn list(stores: GuardStores<'_>) -> Result<Vec<HolderRecord>, AppError
         }
     }
     dids.extend(entries.iter().map(|h| h.did.clone()));
-    dids.extend(exports.0.iter().map(|(did, _)| did.clone()));
+    dids.extend(exports.0.iter().filter(|x| x.by_key).map(|x| x.did.clone()));
     dids.extend(stores.mediator_did.map(str::to_owned));
 
     let mut out: Vec<HolderRecord> = Vec::new();
@@ -544,9 +642,31 @@ pub async fn list(stores: GuardStores<'_>) -> Result<Vec<HolderRecord>, AppError
     Ok(out)
 }
 
-/// The audited exports of DIDs' keys: `(DID, epoch seconds)`. The evidence of
+/// One audited export of a DID's keys.
+struct Export {
+    did: String,
+    /// In epoch seconds.
+    at: u64,
+    /// Empty where the row no longer has it.
+    actor: String,
+    channel: String,
+    /// The keys, by id; none where the row does not say.
+    keys: Vec<String>,
+    /// Whether it is on record by its key, not by the DID of its bundle.
+    by_key: bool,
+}
+
+impl Export {
+    /// Whether it is of the DID known by `names`, after `cleared_at` where the
+    /// operator cleared it.
+    fn of(&self, names: &[String], cleared_at: Option<u64>) -> bool {
+        cleared_at.is_none_or(|c| self.at > c) && names.iter().any(|n| same_identity(n, &self.did))
+    }
+}
+
+/// The audited exports of DIDs' keys. Those on record by key are the evidence of
 /// releases made before the markers existed.
-pub(crate) struct Exports(Vec<(String, u64)>);
+pub(crate) struct Exports(Vec<Export>);
 
 impl Exports {
     pub(crate) async fn load(audit_ks: &KeyspaceHandle) -> Result<Self, AppError> {
@@ -567,8 +687,31 @@ impl Exports {
                         .is_some_and(|d| d.contains(&under_capability))
                 })
                 .filter_map(|r| {
-                    let did = r.resource.as_deref()?.split_once('#')?.0.to_string();
-                    Some((did, r.timestamp))
+                    let resource = r.resource?;
+                    let (did, keys, by_key) = match resource.split_once('#') {
+                        Some((did, _)) => (did.to_string(), vec![resource.clone()], true),
+                        // A bundle's row names its keys in its detail.
+                        None => {
+                            let keys = r
+                                .detail
+                                .as_deref()
+                                .and_then(|d| d.split("; ").find_map(|m| m.strip_prefix("keys=")))
+                                .into_iter()
+                                .flat_map(|k| k.split(','))
+                                .filter(|k| !k.is_empty())
+                                .map(str::to_owned)
+                                .collect();
+                            (resource, keys, false)
+                        }
+                    };
+                    Some(Export {
+                        did,
+                        at: r.timestamp,
+                        actor: r.actor,
+                        channel: r.channel.unwrap_or_default(),
+                        keys,
+                        by_key,
+                    })
                 })
                 .collect(),
         ))
@@ -577,21 +720,7 @@ impl Exports {
     /// Whether one of the keys of the DID known by `names` was exported, after `cleared_at` where the
     /// operator cleared it.
     pub(crate) fn any(&self, names: &[String], cleared_at: Option<u64>) -> bool {
-        self.of(names, cleared_at).next().is_some()
-    }
-
-    /// When each of those exports was audited.
-    fn of<'a>(
-        &'a self,
-        names: &'a [String],
-        cleared_at: Option<u64>,
-    ) -> impl Iterator<Item = u64> + 'a {
-        self.0
-            .iter()
-            .filter(move |(did, at)| {
-                cleared_at.is_none_or(|c| *at > c) && names.iter().any(|n| same_identity(n, did))
-            })
-            .map(|(_, at)| *at)
+        self.0.iter().any(|x| x.by_key && x.of(names, cleared_at))
     }
 }
 
