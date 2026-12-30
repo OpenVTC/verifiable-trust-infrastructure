@@ -32,7 +32,7 @@ vta-service = { path = "../vta-service", version = "0.116", default-features = f
 # `proof-verify`: the stub host verifies a request's proof against the
 # issuer's document as it serves it, as the real control plane does.
 vta-sdk = { path = "../vta-sdk", version = "0.123", features = ["proof-verify"] }
-vti-common = { path = "../vti-common", version = "0.98" }
+vti-common = { path = "../vti-common", version = "0.99" }
 vti-specs = { path = "../vti-specs", version = "0.39" }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 affinidi-messaging-core = { workspace = true }
