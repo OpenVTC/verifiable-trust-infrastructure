@@ -547,15 +547,17 @@ async fn fetch_did_material_offline(
 ) -> Result<ProvisionedDid, AppError> {
     // Fetch the raw did.jsonl log from the local webvh store. `get_did_webvh`
     // with `include_log` returns a record whose `log` field holds the
-    // serialized log string; parse it to extract the latest document
-    // state.
+    // serialized log string; the document is its newest entry's. A log that
+    // cannot be read is reported: a bundle without the document would only
+    // fail later, at the service it is for.
     let log_result =
         super::did_webvh::get_did_webvh(deps.webvh_ks, auth, did, channel, true).await?;
     let log_entry = log_result.log;
     let did_document = log_entry
         .as_deref()
-        .and_then(|log_str| serde_json::from_str::<serde_json::Value>(log_str).ok())
-        .and_then(|v| v.get("state").cloned());
+        .map(super::protocol::document::current_document_from_log)
+        .transpose()
+        .map_err(|e| AppError::Internal(format!("the stored DID log of {did}: {e}")))?;
 
     let secrets_bundle =
         build_did_secrets_bundle(deps, auth, context_id, ExportChannel::Local(channel)).await?;
@@ -735,6 +737,62 @@ mod tests {
     #[allow(dead_code)]
     fn _unused_data_dir(env: &TestEnv) -> &PathBuf {
         &env.data_dir
+    }
+
+    /// The offline reprovision carries the document of the newest log entry,
+    /// whatever the number of entries, and reports a log it cannot read.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn the_offline_material_has_the_newest_document_or_an_error() {
+        use vta_sdk::webvh::WebvhDidRecord;
+        use vta_webvh::webvh_store::{store_did, store_did_log};
+
+        let env = open_env().await;
+        let did = seed_context_with_keys(&env, "med-ctx").await;
+        let now = crate::clock::now();
+        let record = WebvhDidRecord {
+            did: did.clone(),
+            context_id: "med-ctx".into(),
+            server_id: "serverless".into(),
+            mnemonic: String::new(),
+            scid: "QmScid".into(),
+            portable: false,
+            log_entry_count: 3,
+            pre_rotation_count: 0,
+            next_fragment_id: 2,
+            created_at: now,
+            updated_at: now,
+        };
+        store_did(&env.webvh_ks, &record).await.unwrap();
+        let mut log = String::new();
+        for n in 1..=3 {
+            let entry = serde_json::json!({
+                "versionId": format!("{n}-QmEntry"),
+                "versionTime": "2026-12-01T00:00:00Z",
+                "parameters": {},
+                "state": { "id": did, "version": n },
+            });
+            log.push_str(&format!("{entry}\n"));
+            store_did_log(&env.webvh_ks, &did, &log).await.unwrap();
+            let deps = deps_of(&env);
+            let material =
+                fetch_did_material_offline(&deps, &super_admin(), &did, "med-ctx", "test")
+                    .await
+                    .unwrap();
+            assert_eq!(material.did_document.unwrap()["version"], n);
+            assert_eq!(material.log_entry.as_deref(), Some(log.as_str()));
+            assert!(!material.secrets.is_empty());
+        }
+
+        store_did_log(&env.webvh_ks, &did, "not a log\n")
+            .await
+            .unwrap();
+        let deps = deps_of(&env);
+        let err = fetch_did_material_offline(&deps, &super_admin(), &did, "med-ctx", "test")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&did) && err.contains("parse"), "{err}");
     }
 
     /// The DID a seeded context is given. Every operating key below is a
