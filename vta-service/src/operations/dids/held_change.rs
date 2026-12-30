@@ -394,6 +394,10 @@ pub struct HeldChange {
     /// does not move on while there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread_entry: Option<String>,
+    /// A revocation: the `previewId` of the plan that made it, by which it is
+    /// opened once ([`open_revocation`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_in: Option<String>,
     pub started_by: String,
     pub started_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -726,6 +730,24 @@ pub struct NewChange {
 /// reached is kept and waited for, so an operator sees it. With nobody to tell
 /// it is returned as completed, and says so.
 pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppError> {
+    open_as(stores, new, None).await
+}
+
+/// [`open`] for the revocation the applied plan `preview_id` made: asked again,
+/// after a crash or by two passes at once, it answers the change it opened.
+pub async fn open_revocation(
+    stores: Stores<'_>,
+    new: NewChange,
+    preview_id: &str,
+) -> Result<HeldChange, AppError> {
+    open_as(stores, new, Some(preview_id)).await
+}
+
+async fn open_as(
+    stores: Stores<'_>,
+    new: NewChange,
+    revoked_in: Option<&str>,
+) -> Result<HeldChange, AppError> {
     let refuse = |why: String| Err(AppError::Validation(why));
     let revocation = new.revoked_at_version.is_some();
     let change_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
@@ -894,6 +916,7 @@ pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppE
         published_in: None,
         removed_in: None,
         unread_entry: unread,
+        revoked_in: revoked_in.map(str::to_owned),
         started_by: new.started_by,
         started_at: now,
         ended_at: None,
@@ -908,6 +931,14 @@ pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppE
     change.settle(now);
     let rotation = |c: &HeldChange| c.terms.as_ref().map(|t| t.rotation_id.clone());
     edit(stores.webvh_ks, &log_did, |row| {
+        if revoked_in.is_some()
+            && let Some(opened) = row
+                .changes
+                .iter()
+                .find(|c| c.revoked_in.as_deref() == revoked_in)
+        {
+            return Ok(opened.clone());
+        }
         // The same approved rotation again, after a crash: the change it
         // started, open or ended, never a second one.
         if let Some(id) = rotation(&change)
@@ -1351,8 +1382,13 @@ pub async fn end(
 /// Drop what is kept no longer: changes that ended more than
 /// [`KEEP_ENDED_SECS`] ago, everything of a DID this VTA no longer has, and
 /// the bundles recorded for an entry that is gone. A revocation nobody
-/// answered within [`REVOCATION_WAITS_SECS`] ends here.
-pub async fn prune(webvh_ks: &KeyspaceHandle, acl_ks: &KeyspaceHandle) -> Result<(), AppError> {
+/// answered within [`REVOCATION_WAITS_SECS`] ends here, and is answered with
+/// its log DID, for the caller to audit ([`UNANSWERED_ACTION`]).
+pub async fn prune(
+    webvh_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+) -> Result<Vec<(String, HeldChange)>, AppError> {
+    let mut given_up = Vec::new();
     let now = crate::clock::now_secs();
     let oldest = now - KEEP_ENDED_SECS;
     let unanswered = |c: &HeldChange| {
@@ -1362,7 +1398,8 @@ pub async fn prune(webvh_ks: &KeyspaceHandle, acl_ks: &KeyspaceHandle) -> Result
         let gone = crate::webvh_store::get_did(webvh_ks, &did).await?.is_none();
         let stale = |c: &HeldChange| gone || c.ended_at.is_some_and(|at| at < oldest);
         if changes.iter().any(|c| stale(c) || unanswered(c)) {
-            edit::<_, AppError, _>(webvh_ks, &did, |row| {
+            let ended = edit::<_, AppError, _>(webvh_ks, &did, |row| {
+                let mut ended = Vec::new();
                 row.changes.retain(|c| !stale(c));
                 for c in row.changes.iter_mut().filter(|c| unanswered(c)) {
                     tracing::warn!(
@@ -1372,15 +1409,17 @@ pub async fn prune(webvh_ks: &KeyspaceHandle, acl_ks: &KeyspaceHandle) -> Result
                     );
                     let why = "not every holder confirmed that it destroyed the revoked keys";
                     c.end(State::Aborted, Some(why.into()), now);
+                    ended.push(c.clone());
                 }
-                Ok(())
+                Ok(ended)
             })
             .await?;
+            given_up.extend(ended.into_iter().map(|c| (did.clone(), c)));
         }
     }
     let bundles = webvh_ks.prefix_keys(BUNDLES_PREFIX).await?;
     if bundles.is_empty() {
-        return Ok(());
+        return Ok(given_up);
     }
     let mut entries = std::collections::BTreeSet::new();
     for (_, raw) in acl_ks.prefix_iter_raw("acl:").await? {
@@ -1395,7 +1434,7 @@ pub async fn prune(webvh_ks: &KeyspaceHandle, acl_ks: &KeyspaceHandle) -> Result
             webvh_ks.remove(key).await?;
         }
     }
-    Ok(())
+    Ok(given_up)
 }
 
 // ── Holders ─────────────────────────────────────────────────────────────────
@@ -1720,6 +1759,17 @@ pub async fn askable_holders(
         .await?;
     held.whole()?;
     Ok(held.askable().collect())
+}
+
+/// The entries that hold `did`'s keys now, however they got them: those a
+/// revocation tells. An entry that cannot be read is [`open`]'s to name.
+pub async fn known_holders(stores: Stores<'_>, did: &str) -> Result<Vec<String>, AppError> {
+    let log_did = holder_record::log_did(stores.webvh_ks, did).await?;
+    let held = Standing::load(stores)
+        .await?
+        .of(stores, &log_did, std::iter::once(did))
+        .await?;
+    Ok(held.held.into_keys().collect())
 }
 
 /// The current credential of the entry `id`; `None` when it is gone.
@@ -2370,6 +2420,8 @@ pub async fn answer(
     recorded
 }
 
+/// The audit action of a revocation that ended without every holder's answer.
+pub const UNANSWERED_ACTION: &str = "did.held_change.unanswered";
 /// The audit action of a holder that left while a change waited for it.
 pub const LEFT_ACTION: &str = "did.held_change.holder_left";
 /// The audit action of an access entry that could not be read when a revocation

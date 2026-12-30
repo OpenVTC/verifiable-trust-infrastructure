@@ -27,7 +27,9 @@ use super::helpers::{
 };
 use crate::auth::AuthClaims;
 use crate::operations::did_webvh::holder_guard;
-use crate::operations::dids::held_change::{self, Answer, Gate, Outgoing, Proof, Refusal, Stores};
+use crate::operations::dids::held_change::{
+    self, Answer, Gate, HeldChange, Outgoing, Proof, Refusal, Stores,
+};
 use crate::server::AppState;
 
 /// How long the push engine repeats one notice. A change still waiting after
@@ -236,6 +238,75 @@ async fn record_refused(
 }
 
 // ── Notices ─────────────────────────────────────────────────────────────────
+
+/// How long a request that revoked a key waits for its holders' notices to be
+/// queued. What is not done by then the reconciler does.
+const TELL_WITHIN: Duration = Duration::from_secs(5);
+
+/// Open the notice of every revocation whose holders are still to be told, and
+/// queue it. Run after a revocation is applied and on every reconciler pass;
+/// what fails is logged and tried again on the next. It may be stopped
+/// anywhere.
+pub(crate) async fn tell_revoked(state: &AppState) {
+    use crate::operations::did_webvh::{key_role_append::AppendDeps, revocation_notices};
+    let Some(resolver) = state.did_resolver.as_ref() else {
+        return;
+    };
+    // A snapshot: finding whether a holder can be reached may use the network.
+    let config = state.config.read().await.clone();
+    let deps = AppendDeps::from_app_state(state, &config, resolver);
+    match revocation_notices::open_owed(&deps, &super::contexts::export_deps(state)).await {
+        Ok(0) => {}
+        Ok(_) => send_due(state).await,
+        Err(e) => {
+            tracing::warn!(error = %e, "the revocations services are owed notice of could not be read");
+        }
+    }
+}
+
+/// [`tell_revoked`] for the request that revoked the key, which is applied
+/// whatever becomes of this and is not held up by it.
+pub(super) async fn tell_revoked_soon(state: &AppState) {
+    if tokio::time::timeout(TELL_WITHIN, Box::pin(tell_revoked(state)))
+        .await
+        .is_err()
+    {
+        tracing::warn!("the holders of a revoked key are not told yet; the next pass goes on");
+    }
+}
+
+/// Audit the revocations [`held_change::prune`] stopped asking about.
+pub(crate) async fn record_unanswered(state: &AppState, ended: &[(String, HeldChange)]) {
+    let actor = state.config.read().await.vta_did.clone();
+    for (did, c) in ended {
+        let silent: Vec<&str> = c
+            .holders
+            .iter()
+            .filter(|h| h.left_at.is_none() && !h.has_met(Gate::Revoked))
+            .map(|h| h.entry.as_str())
+            .collect();
+        let keys: Vec<&str> = c.remove.iter().map(|k| k.key_id.as_str()).collect();
+        if let Err(e) = vta_audit::record_with_detail(
+            &state.audit_sink,
+            held_change::UNANSWERED_ACTION,
+            actor.as_deref().unwrap_or("vta"),
+            Some(did),
+            "failure",
+            None,
+            Some(&c.context_id),
+            Some(&format!(
+                "change={}; revoked={}; unanswered={}",
+                c.change_id,
+                keys.join(","),
+                silent.join(",")
+            )),
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "an unanswered revocation was not audited");
+        }
+    }
+}
 
 /// Queue every notice that is owed and that no push carries. Run on the push
 /// engine's sweep, and by the operation that starts a phase.

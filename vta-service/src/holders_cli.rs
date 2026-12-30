@@ -6,8 +6,8 @@
 //! refuses it while the VTA is up. Not for TEE deployments.
 //!
 //! - `list [<did>]`: every DID held outside this VTA or owned by another
-//!   party — its owner, each holder with what it last proved it loaded, and
-//!   the evidence that names nobody.
+//!   party — its owner, each holder with what it last proved it loaded, the
+//!   evidence that names nobody, and each revocation a holder has not answered.
 //! - `clear <did> [--credential <did>] --reason <text>`: forget holders that
 //!   are gone.
 //! - `confirm <did> --change <id> --holder <did> --gate <gate> --reason <text>`:
@@ -24,9 +24,10 @@ use vta_key_roles::plan::PlanSubject;
 use crate::cli_store::{BREAK_GLASS_ACTOR, BREAK_GLASS_CHANNEL, CliStore};
 use crate::config::AppConfig;
 use crate::operations::did_webvh::holder_guard::{self, Evidence, GuardStores};
-use crate::operations::dids::held_change::{self, Advance, Gate, StepRefusal};
+use crate::operations::dids::held_change::{self, Advance, Gate, HeldChange, StepRefusal};
 use crate::operations::dids::holder_record::{self, Correction, HolderRecord, Owner};
 use crate::operations::dids::plans::PlanStore;
+use crate::operations::dids::role_keys::{self, OwedRevocation};
 use crate::store::KeyspaceHandle;
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
@@ -119,6 +120,45 @@ fn describe(r: &HolderRecord) -> String {
     out
 }
 
+/// The revocations of `r`'s keys whose holders have not all answered, and
+/// those they are still to be told of.
+fn describe_revocations(did: &str, changes: &[HeldChange], owed: &[OwedRevocation]) -> String {
+    let mut out = String::new();
+    for c in changes
+        .iter()
+        .filter(|c| c.is_revocation() && c.state.is_open())
+    {
+        let keys: Vec<&str> = c.remove.iter().map(|k| k.key_id.as_str()).collect();
+        out += &format!(
+            "\n  revoked:    {} (change {}, since {})",
+            keys.join(", "),
+            c.change_id,
+            when(u64::try_from(c.started_at).unwrap_or_default())
+        );
+        for h in &c.holders {
+            let said = if h.has_met(Gate::Revoked) {
+                "said that it destroyed it"
+            } else if h.left_at.is_some() {
+                "left without an answer"
+            } else if h.notices.is_empty() {
+                "not told yet"
+            } else {
+                "told, has not answered"
+            };
+            out += &format!("\n    ACL entry {}: {said}", h.entry);
+        }
+    }
+    for o in owed.iter().filter(|o| o.did == did) {
+        let keys: Vec<&str> = o.revoked.iter().map(|k| k.key_id.as_str()).collect();
+        out += &format!(
+            "\n  revoked:    {} ({}): its holders are still to be told",
+            keys.join(", "),
+            when(u64::try_from(o.at).unwrap_or_default())
+        );
+    }
+    out
+}
+
 /// `vta holders list [<did>]`.
 pub async fn run_list(config_path: Option<PathBuf>, did: Option<String>) -> CliResult {
     let config = AppConfig::load(config_path)?;
@@ -131,8 +171,19 @@ pub async fn run_list(config_path: Option<PathBuf>, did: Option<String>) -> CliR
     if records.is_empty() {
         println!("No DID is recorded as held outside this VTA.");
     }
+    let keys = cs.keyspace(crate::keyspaces::KEYS)?;
+    let owed: Vec<OwedRevocation> = role_keys::owed_revocations(&keys)
+        .await?
+        .into_iter()
+        .map(|(o, _)| o)
+        .collect();
     for r in &records {
-        println!("{}", describe(r));
+        let changes = held_change::changes(&stores.webvh, &r.did).await?;
+        println!(
+            "{}{}",
+            describe(r),
+            describe_revocations(&r.did, &changes, &owed)
+        );
     }
     Ok(())
 }

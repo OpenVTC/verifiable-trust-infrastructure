@@ -144,11 +144,17 @@ fn describe(c: &Value) -> String {
             "loaded" => "waiting for the service to load the new key; nothing is published yet",
             "switched" => "waiting for the service to use the new key; both keys are published",
             "retired" => "waiting for the service to destroy the old key",
+            "revoked" => {
+                "waiting for the service to destroy a revoked key; the key is refused already"
+            }
             _ => "waiting for the service",
         },
         "publishing" => "being published",
         "waitingForTime" => "waiting for its next step",
         "completed" => "completed",
+        "aborted" if c["kind"] == "revocation" => {
+            "ended: not every service said that it destroyed the key"
+        }
         "aborted" => "ended before it was published",
         "superseded" => "ended: the identity had changed; start it again",
         other => other,
@@ -170,6 +176,8 @@ fn describe(c: &Value) -> String {
     for (label, member) in [("New key:", "successors"), ("Old key:", "predecessors")] {
         let keys = list(member);
         if !keys.is_empty() {
+            let revoked = c["kind"] == "revocation" && member == "predecessors";
+            let label = if revoked { "Revoked:" } else { label };
             out.push_str(&format!("  {label} {keys}\n"));
         }
     }
@@ -297,5 +305,25 @@ mod tests {
         );
         assert!(text.contains("did:key:zB — has not answered"), "{text}");
         assert!(!text.contains("Old key:"), "{text}");
+    }
+
+    #[test]
+    fn a_revocation_says_that_the_key_is_refused_already() {
+        let mut change = json!({
+            "changeId": "urn:uuid:c",
+            "kind": "revocation",
+            "state": "waitingForHolder",
+            "waitingFor": "revoked",
+            "predecessors": ["did:webvh:Qm:r.example#key-3"],
+        });
+        let text = describe(&change);
+        assert!(text.contains("to destroy a revoked key"), "{text}");
+        assert!(
+            text.contains("Revoked: did:webvh:Qm:r.example#key-3"),
+            "{text}"
+        );
+        change["state"] = json!("aborted");
+        let text = describe(&change);
+        assert!(!text.contains("before it was published"), "{text}");
     }
 }

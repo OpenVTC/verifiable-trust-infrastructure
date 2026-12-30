@@ -160,6 +160,8 @@ pub(super) async fn handle_upgrade(
             // The raise retired the level-1 keys: a collected session of the
             // identity drops them now, not at the collector's next pass.
             state.collection.kick();
+            // And a service that holds one it revoked is told.
+            super::held_changes::tell_revoked_soon(state).await;
             match conform(&doc, response) {
                 Ok(r) => success_response(&doc, r),
                 Err(r) => r,

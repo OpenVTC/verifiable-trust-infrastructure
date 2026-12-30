@@ -634,7 +634,7 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
     ),
     (
         "operations/dids/held_change.rs",
-        "open",
+        "open_as",
         Nothing,
         "a change its caller was asked about; publishing it reads its initiator's entry again",
     ),

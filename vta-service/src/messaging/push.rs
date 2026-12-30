@@ -176,10 +176,12 @@ pub async fn sweep_loop(state: AppState) {
         #[cfg(feature = "webvh")]
         if tidied.is_none_or(|at| at.elapsed() >= HELD_CHANGES_TIDY) {
             tidied = Some(tokio::time::Instant::now());
-            if let Err(e) =
-                crate::operations::dids::held_change::prune(&state.webvh_ks, &state.acl_ks).await
+            match crate::operations::dids::held_change::prune(&state.webvh_ks, &state.acl_ks).await
             {
-                warn!(error = %e, "ended key changes not tidied up; retrying later");
+                Ok(ended) => {
+                    crate::trust_tasks::held_changes::record_unanswered(&state, &ended).await
+                }
+                Err(e) => warn!(error = %e, "ended key changes not tidied up; retrying later"),
             }
         }
     }

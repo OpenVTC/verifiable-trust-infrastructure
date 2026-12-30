@@ -204,6 +204,9 @@ macro_rules! step {
     }};
 }
 
+#[path = "held_revocation_tests.rs"]
+mod held_revocation_tests;
+
 fn id(change: &Value, member: &str) -> String {
     let list = change[member].as_array().unwrap();
     assert_eq!(list.len(), 1, "{change}");

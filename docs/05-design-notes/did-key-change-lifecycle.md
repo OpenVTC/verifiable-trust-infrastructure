@@ -104,7 +104,7 @@ The document is re-rendered wholesale from the role keys by
 | `vta/dids/keys/add/1.1–1.4` | `key_roles_add.rs`, `vta-key-roles/src/add.rs` | One role key | None | Additive, with the same refresh lag. |
 | `vta/dids/keys/rotate/1.1–1.3` | `key_roles_rotate.rs`, `vta-key-roles/src/rotate.rs` | The successor is published **beside** the predecessor (phase 1 of CONVENTIONS §10.2) | None. The switch is a `KeySchedule` row, not an entry. The predecessor is removed by a later entry, from `keys/retire` or from auto-retire at `overlapUntil` (`key_roles_auto_retire.rs`). Default overlap is `DEFAULT_OVERLAP_SECS`, the 24 h verifier cache cap. | **In the document, yes.** But only the VTA's clock drives the switch and the retirement. Auto-retire publishes the removal whether or not the holder ever loaded the successor. |
 | `vta/dids/keys/retire/1.1–1.3` | `key_roles_retire.rs` | — | The key leaves its relationship, `keyRoles` and `verificationMethod`. Its record is retired, so it is never again in a secrets bundle. | Planned, but the holder is never considered. |
-| `vta/dids/keys/revoke/1.1–1.3` | `key_roles_revoke.rs` | An emergency replacement is minted if the role would otherwise be empty | The key leaves every relationship, with no overlap (VTI-KEY-123) | **No, by design** (compromise). |
+| `vta/dids/keys/revoke/1.1–1.3` | `key_roles_revoke.rs` | An emergency replacement is minted if the role would otherwise be empty | The key leaves every relationship, with no overlap (VTI-KEY-123) | **No, by design** (compromise). The holder is told at once (*Notices and answers*). |
 | `vta/webvh/dids/update/1.0, 1.1, 1.4` (level 1 only) | `trust_tasks/webvh.rs`, `operations/did_webvh/update/` | Whatever the caller's document says. 1.4 can add or remove ML-KEM-1024 (`update/ml_kem.rs`) and X-Wing keys (`update/xwing.rs`). | Whatever the caller's document leaves out | Depends on the caller. Setting `pqHybridDidcomm: true` is the caller *vouching* that the holder "fetches the ML-KEM-1024 key … at its next refresh" (`did_webvh/pq_accept.rs:18-23`). |
 | `vta/webvh/dids/rotate-keys/1.0` (level 1 only) | `operations/did_webvh/update/rotate.rs` | New material for every key held | **Same ids, new material**, in one entry. The old record is kept as `{id}@{versionId}`, revoked. | **No, and it is the worst case.** The holder cannot even tell from the key id that its key changed. |
 | The VTA's own identity | `own_raise.rs`, `own_key_switch.rs`, `own_identity.rs` | — | — | Done carefully, in process. The VTA switches only once the host serves the new document, and retires the old material for good (`vta-service/CLAUDE.md` *Changed own key ids*; `docs/02-vta/mediator-connection.md`). It works because the holder *is* the VTA. |
@@ -492,15 +492,27 @@ is in a backup. An ended change is kept 31 days.
 - **A repeat** of the last answer is told what was recorded. An earlier answer
   is `phaseOutOfOrder`, and one for a change that ended is `unknownChange`: the
   holder fetches its keys and follows their states.
-- **A revocation** is not opened by the running service yet: `keys/revoke`
-  tells no holder so far. What follows is how one behaves once it is. It closes
-  with the holder's answer, with `vta holders confirm` offline, when the holder's
-  entry is removed, or after 90 days. It first ends every open change that adds a key it revoked, and
-  takes the key out of every other, even when it can tell nobody. No step
-  publishes a revoked key. It is closed only by a bundle at or after the
+- **A revocation** (`keys/revoke`, or `upgrade` with `previousKeys: revoke`) is
+  published and committed first and never waits for a holder. The batch that
+  revokes the key's record also records that its holders are owed a notice
+  (`keys ▸ role_revoked:<previewId>`, key ids only). The request itself, and
+  after it every reconciler pass, raises the DID's `bundleVersion`, opens the
+  change and removes that row (`operations::did_webvh::revocation_notices`); a
+  VTA that stops in between goes on from there, and one plan opens one change.
+  It is audited `did.held_change.revocation`: who is told, or that nobody is and
+  why (another party changes the DID, or whoever took the keys has no entry).
+- **It closes** with the holder's answer, with `vta holders confirm` offline,
+  when the holder's entry is removed, or after 90 days, which is audited
+  (`did.held_change.unanswered`). It first ends every open change that adds a key
+  it revoked, and takes the key out of every other, even when it can tell nobody.
+  No step publishes a revoked key. It is closed only by a bundle at or after the
   `bundleVersion` it raised that no longer has the key, whatever became of the
-  replacement. It does not hold up a hand-over to another owner, and ends after
-  90 days without every answer, saying so.
+  replacement. It does not hold up a hand-over to another owner.
+- **Where to see it.** `pnm did-mgmt key-changes list`, and offline
+  `vta holders list`.
+- **Not covered.** A key taken out by a planned removal that was forced with
+  `acknowledgeHolderBreak`: `revoke` says a key was compromised, and `retire`
+  may only follow an answered `switch`. Its holder finds out at its next fetch.
 - **A holder that has only `context-messaging-release`** is told of messaging
   keys alone, and a phase that gives it nothing to do does not wait for it.
 

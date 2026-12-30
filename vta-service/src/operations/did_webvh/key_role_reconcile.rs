@@ -385,6 +385,11 @@ pub fn spawn(
                     warn!(error = %e, "the key-role change reconciler could not read the plans")
                 }
             }
+            // Then the services that hold a key revoked for compromise are told,
+            // where the request that revoked it, or an earlier pass, did not
+            // get to it. Before the rotations: a revocation ends those of its
+            // key.
+            crate::trust_tasks::held_changes::tell_revoked(&state).await;
             // Then the rotations delivered to the services that hold the keys
             // (CONVENTIONS §22.3): what their answers and the clock allow.
             match super::key_roles_held::run(&state, &deps).await {

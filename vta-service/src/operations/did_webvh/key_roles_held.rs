@@ -109,7 +109,7 @@ pub(crate) enum Held {
     Unable(Unable),
 }
 
-fn stores<'a>(deps: &'a AppendDeps<'_>) -> held_change::Stores<'a> {
+pub(super) fn stores<'a>(deps: &'a AppendDeps<'_>) -> held_change::Stores<'a> {
     held_change::Stores {
         webvh_ks: deps.webvh_ks,
         acl_ks: deps.acl_ks,
@@ -540,13 +540,13 @@ fn joined<'a>(ids: impl Iterator<Item = &'a str>) -> String {
 }
 
 /// `key_id` under the name `did`.
-fn under(did: &str, key_id: &str) -> String {
+pub(super) fn under(did: &str, key_id: &str) -> String {
     let fragment = key_id.split_once('#').map_or(key_id, |(_, f)| f);
     format!("{did}#{fragment}")
 }
 
 /// The DID as the identity's context, and so its holder, names it.
-async fn context_name(
+pub(super) async fn context_name(
     deps: &AppendDeps<'_>,
     context_id: &str,
     log_did: &str,

@@ -1720,6 +1720,35 @@ async fn fingerprint_now(deps: &ExportDeps<'_>, context_id: &str, did: &str) -> 
         .map(|(_, f, _)| f)
 }
 
+/// Raise `did`'s `bundleVersion` for its key state as it is now, and answer it:
+/// what a revocation's notice needs before it is sent (`changed/0.2`).
+///
+/// A bundle at or after the version answered was built from this state or a
+/// later one: a release still being built from an earlier state cannot commit
+/// its version once this one is recorded ([`commit_bundle_version`]), and one
+/// already released has a lower number. Asked again for the same state it
+/// answers the same version.
+#[cfg(feature = "webvh")]
+pub async fn raise_bundle_version(
+    deps: &ExportDeps<'_>,
+    context_id: &str,
+    did: &str,
+) -> Result<u64, AppError> {
+    const ATTEMPTS: usize = 5;
+    for _ in 0..ATTEMPTS {
+        let state = fingerprint_now(deps, context_id, did)
+            .await
+            .ok_or_else(|| AppError::Internal(format!("the key state of {did} cannot be read")))?;
+        let next = propose_bundle_version(deps.contexts_ks, did, &state).await?;
+        if commit_bundle_version(deps.contexts_ks, did, &next).await? {
+            return Ok(next.version);
+        }
+    }
+    Err(AppError::Conflict(format!(
+        "the bundleVersion of {did} kept changing"
+    )))
+}
+
 /// Step 3 of the module documentation, the task's own refusals in its order,
 /// for either authority: `notFound`, `failedPrecondition`, then the
 /// `notReleasable` refusals about a key that hold for every caller. `entry_id`
