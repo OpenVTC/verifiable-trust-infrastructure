@@ -240,8 +240,26 @@ picks the key up at its next secrets refresh (at most an hour) or restart;
 send hybrid traffic after that. Resolvers that cached the previous document
 keep packing classical DIDComm until their cache expires.
 
+Until then the document lists a key the mediator does not have. The VTA
+therefore refuses to list one on a DID whose keys a service holds
+(`vta/webvh:heldElsewhere`, VTI-KEY-228), and pnm prints the command again with
+`--acknowledge-holder-break`: confirm that the service loads and uses the key,
+run it, and give the service its keys again at once.
+
+For **the mediator this VTA connects through** there is no such option
+(`vta/webvh:wouldStrandTransport`). List the key while the VTA is stopped, and
+advertise the profile when the mediator has the key:
+
+```sh
+# VTA stopped; update.json: { "mlKem1024KeyAgreement": true }
+vta did-mgmt dids edit --did <mediator-did> --options-file update.json
+vta contexts reprovision --id <context> --recipient <request.json>  # install at the mediator
+# mediator and VTA started again
+pnm did-mgmt dids ml-kem-key --did <mediator-did> --pq-hybrid
+```
+
 CLI: `pnm did-mgmt dids ml-kem-key --did <did> [--list|--remove]
-[--pq-hybrid|--no-pq-hybrid] [--yes]` (also `pnm webvh ml-kem-key-did`). `--pq-hybrid` without
+[--pq-hybrid|--no-pq-hybrid] [--acknowledge-holder-break] [--yes]` (also `pnm webvh ml-kem-key-did`). `--pq-hybrid` without
 `--remove` also lists the key, as `--list` does, so the profile always has one the VTA
 holds; a refusal prints the command that fixes it.
 `VtaClient::update_did_webvh_by_did` sends 1.4 when

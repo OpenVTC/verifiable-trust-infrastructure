@@ -4388,6 +4388,14 @@ pub(crate) enum WebvhCommands {
         /// Audit label for this update.
         #[arg(long)]
         label: Option<String>,
+        /// List or remove the key although a service outside this VTA holds the
+        /// DID's keys: it does not have the new one, or loses one it uses, until
+        /// it is given the keys again. See `--help`.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::POSTURE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt. `--yes`, as on every
         /// other command; `--no-confirm` is still accepted (#2591).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
@@ -5093,6 +5101,14 @@ pub(crate) enum DidMgmtDidCommands {
         /// Audit label for this update.
         #[arg(long)]
         label: Option<String>,
+        /// List or remove the key although a service outside this VTA holds the
+        /// DID's keys: it does not have the new one, or loses one it uses, until
+        /// it is given the keys again. See `--help`.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::POSTURE_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt. `--yes`, as on every
         /// other command; `--no-confirm` is still accepted (#2591).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
@@ -5372,6 +5388,7 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     pq_hybrid,
                     no_pq_hybrid,
                     label,
+                    acknowledge_holder_break,
                     no_confirm,
                 } => WebvhCommands::MlKemKeyDid {
                     did,
@@ -5380,6 +5397,7 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     pq_hybrid,
                     no_pq_hybrid,
                     label,
+                    acknowledge_holder_break,
                     no_confirm,
                 },
                 DidMgmtDidCommands::Register {

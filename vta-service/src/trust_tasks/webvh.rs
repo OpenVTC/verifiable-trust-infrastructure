@@ -167,9 +167,9 @@ async fn refuse_key_role_identity(
 
 /// The held-key guard for the `vta/webvh/dids/*` key changes
 /// (VTI-KEY-231, VTI-KEY-233; `operations::did_webvh::holder_guard`).
-/// `what` reads the change against the DID's current document: `None` when
-/// it removes or replaces no key. Run only for a caller with standing over
-/// the DID — any other is refused by the operation itself, and must not
+/// `change` reads the change against the DID's current document: what it does
+/// and the safe sequence, or `None` when it adds, removes or replaces no key.
+/// Run only for a caller with standing over the DID — any other is refused by the operation itself, and must not
 /// learn from this refusal what holds the DID — and never for the VTA's own
 /// identity, which is its own holder. A store error refuses (fail closed).
 async fn refuse_held_key_change(
@@ -177,8 +177,7 @@ async fn refuse_held_key_change(
     auth: &AuthClaims,
     doc: &TrustTask<Value>,
     log_did: &str,
-    what: impl FnOnce(&Value) -> Option<String>,
-    safe: String,
+    change: impl FnOnce(&Value) -> Option<(String, String)>,
 ) -> Option<TrustTaskOutcome> {
     use operations::did_webvh::holder_guard::{self, Break, Family, GuardStores};
     let record = match vta_webvh::webvh_store::get_did(&state.webvh_ks, log_did).await {
@@ -218,7 +217,7 @@ async fn refuse_held_key_change(
         Err(e) => return Some(app_error_to_reject(doc, e)),
     };
     let document = current_document(&log)?;
-    let what = what(&document)?;
+    let (what, safe) = change(&document)?;
     holder_guard::check(
         GuardStores::from_app_state(state, mediator_did.as_deref()),
         Family::Webvh,
@@ -585,36 +584,51 @@ pub(super) async fn handle_dids_update(
         Ok(o) => o,
         Err(resp) => return reject_with(&doc, resp),
     };
-    // A replacement document or a post-quantum removal that drops or
-    // replaces a key of a DID held outside this VTA strands its holder.
-    let (replacement, drop_ml_kem, drop_xwing) = (
+    // A replacement document or a post-quantum member that drops or replaces a
+    // key of a DID held outside this VTA strands its holder, and so does one
+    // that lists a key the holder does not have (VTI-KEY-228).
+    // (`xwingKeyAgreement: true` is refused by the operation.)
+    let (replacement, ml_kem, drop_xwing) = (
         options.document.clone(),
-        options.ml_kem_1024_key_agreement == Some(false),
+        options.ml_kem_1024_key_agreement,
         options.xwing_key_agreement == Some(false),
     );
-    if let Some(reject) = refuse_held_key_change(
-        state,
-        auth,
-        &doc,
-        &did,
-        |current| {
-            let mut dropped = match &replacement {
-                Some(next) => {
-                    operations::did_webvh::holder_guard::dropped_methods(current, next, &did)
-                }
-                None => Vec::new(),
-            };
-            if drop_ml_kem && operations::did_webvh::ml_kem_1024_report(current, &did).0 {
-                dropped.push("its ML-KEM-1024 key-agreement key".into());
-            }
-            if drop_xwing && operations::did_webvh::publishes_xwing_key_agreement(current) {
-                dropped.push("its X-Wing key-agreement key".into());
-            }
-            (!dropped.is_empty())
-                .then(|| format!("the update removes or replaces {}", dropped.join(", ")))
-        },
-        operations::did_webvh::holder_guard::redeliver_after("an update that drops a key"),
-    )
+    if let Some(reject) = refuse_held_key_change(state, auth, &doc, &did, |current| {
+        use operations::did_webvh::holder_guard::{
+            added_methods, deliver_before_adding, dropped_methods, redeliver_after,
+        };
+        let (mut dropped, mut added) = match &replacement {
+            Some(next) => (
+                dropped_methods(current, next, &did),
+                added_methods(current, next, &did),
+            ),
+            None => Default::default(),
+        };
+        // A replaced key is told as that.
+        added.retain(|id| !dropped.contains(id));
+        let lists_ml_kem = operations::did_webvh::ml_kem_1024_report(current, &did).0;
+        if ml_kem == Some(false) && lists_ml_kem {
+            dropped.push("its ML-KEM-1024 key-agreement key".into());
+        }
+        if ml_kem == Some(true) && !lists_ml_kem {
+            added.push("a new ML-KEM-1024 key-agreement key".into());
+        }
+        if drop_xwing && operations::did_webvh::publishes_xwing_key_agreement(current) {
+            dropped.push("its X-Wing key-agreement key".into());
+        }
+        let mut does = Vec::new();
+        if !dropped.is_empty() {
+            does.push(format!("removes or replaces {}", dropped.join(", ")));
+        }
+        if !added.is_empty() {
+            does.push(format!("publishes {}", added.join(", ")));
+        }
+        let safe = match dropped.is_empty() {
+            true => deliver_before_adding(),
+            false => redeliver_after("an update that drops a key"),
+        };
+        (!does.is_empty()).then(|| (format!("the update {}", does.join(" and ")), safe))
+    })
     .await
     {
         return reject;
@@ -927,14 +941,12 @@ pub(super) async fn handle_dids_rotate_keys(
     }
     // A rotation replaces the DID's keys under the same ids in one entry
     // (VTI-KEY-233, VTI-KEY-231).
-    if let Some(reject) = refuse_held_key_change(
-        state,
-        auth,
-        &doc,
-        &log_did,
-        |_| Some("a rotation replaces every key under the same ids in one entry".into()),
-        operations::did_webvh::holder_guard::redeliver_after("a rotation"),
-    )
+    if let Some(reject) = refuse_held_key_change(state, auth, &doc, &log_did, |_| {
+        Some((
+            "a rotation replaces every key under the same ids in one entry".into(),
+            operations::did_webvh::holder_guard::redeliver_after("a rotation"),
+        ))
+    })
     .await
     {
         return reject;

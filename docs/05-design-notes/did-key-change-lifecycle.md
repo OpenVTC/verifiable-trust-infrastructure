@@ -105,7 +105,7 @@ The document is re-rendered wholesale from the role keys by
 | `vta/dids/keys/rotate/1.1–1.3` | `key_roles_rotate.rs`, `vta-key-roles/src/rotate.rs` | The successor is published **beside** the predecessor (phase 1 of CONVENTIONS §10.2) | None. The switch is a `KeySchedule` row, not an entry. The predecessor is removed by a later entry, from `keys/retire` or from auto-retire at `overlapUntil` (`key_roles_auto_retire.rs`). Default overlap is `DEFAULT_OVERLAP_SECS`, the 24 h verifier cache cap. | **In the document, yes.** But only the VTA's clock drives the switch and the retirement. Auto-retire publishes the removal whether or not the holder ever loaded the successor. |
 | `vta/dids/keys/retire/1.1–1.3` | `key_roles_retire.rs` | — | The key leaves its relationship, `keyRoles` and `verificationMethod`. Its record is retired, so it is never again in a secrets bundle. | Planned, but the holder is never considered. |
 | `vta/dids/keys/revoke/1.1–1.3` | `key_roles_revoke.rs` | An emergency replacement is minted if the role would otherwise be empty | The key leaves every relationship, with no overlap (VTI-KEY-123) | **No, by design** (compromise). |
-| `vta/webvh/dids/update/1.0, 1.1, 1.4` (level 1 only) | `trust_tasks/webvh.rs`, `operations/did_webvh/update/` | Whatever the caller's document says. 1.4 can add or remove ML-KEM-1024 (`update/ml_kem.rs`) and X-Wing keys (`update/xwing.rs`). | Whatever the caller's document leaves out | Depends on the caller. Setting `pqHybridDidcomm: true` is the caller *vouching* that the holder "fetches the ML-KEM-1024 key … at its next refresh" (`did_webvh/pq_accept.rs:18-23`). |
+| `vta/webvh/dids/update/1.0, 1.1, 1.4` (level 1 only) | `trust_tasks/webvh.rs`, `operations/did_webvh/update/` | Whatever the caller's document says. 1.4 can add or remove ML-KEM-1024 (`update/ml_kem.rs`) and X-Wing keys (`update/xwing.rs`). | Whatever the caller's document leaves out | Depends on the caller; on a held DID an added key needs the acknowledgement too (*Interim guard*). Setting `pqHybridDidcomm: true` is the caller *vouching* that the holder "fetches the ML-KEM-1024 key … at its next refresh" (`did_webvh/pq_accept.rs:18-23`). |
 | `vta/webvh/dids/rotate-keys/1.0` (level 1 only) | `operations/did_webvh/update/rotate.rs` | New material for every key held | **Same ids, new material**, in one entry. The old record is kept as `{id}@{versionId}`, revoked. | **No, and it is the worst case.** The holder cannot even tell from the key id that its key changed. |
 | The VTA's own identity | `own_raise.rs`, `own_key_switch.rs`, `own_identity.rs` | — | — | Done carefully, in process. The VTA switches only once the host serves the new document, and retires the old material for good (`vta-service/CLAUDE.md` *Changed own key ids*; `docs/02-vta/mediator-connection.md`). It works because the holder *is* the VTA. |
 
@@ -867,10 +867,10 @@ operation that is break-before-make today: `upgrade`, `posture/set` lowering
 and raising (which publishes keys the holder has never had, VTI-KEY-228),
 `keys/add` of an `operational` or `messaging` key (for the same reason),
 `webvh/dids/rotate-keys`, `keys/retire`, `keys/revoke`, and
-`webvh/dids/update` dropping a key.
+`webvh/dids/update` dropping a key or listing a new one.
 
 - **Held DID, planned change** (`upgrade`, `posture/set` in either direction,
-  `keys/add`, `rotate-keys`, `keys/retire`, an `update` that drops a key): refused with
+  `keys/add`, `rotate-keys`, `keys/retire`, an `update` that drops or adds a key): refused with
   `vta/dids:heldElsewhere`, naming the holder evidence and the safe sequence,
   unless the request carries the explicit override. Every use of the override
   is audited with the holder evidence it overrode, and logged `security_alert`.
@@ -916,7 +916,7 @@ overlap.
   to confirm that the holder's software uses them, stop it, apply, re-deliver
   and start it again. Lowering the posture is the way back, and retires the new
   keys for good.
-- **`webvh/dids/update`:** names the dropped key ids.
+- **`webvh/dids/update`:** names the dropped and the added keys.
 - **`keys/revoke`, last key:** "this leaves the holder no key in <role>. Stop
   the VTA and revoke offline, then re-deliver its keys."
 - **Mediator:** "this DID is the mediator this VTA connects through; applying

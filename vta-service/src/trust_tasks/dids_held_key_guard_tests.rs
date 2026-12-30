@@ -23,6 +23,7 @@ const UPGRADE_1_5: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5;
 const RETIRE_1_5: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5;
 const REVOKE_1_5: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5;
 const ROTATE_KEYS_1_1: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1;
+const WEBVH_UPDATE_1_4: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4;
 const WEBVH_UPDATE_1_5: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5;
 
 fn typed(mut payload: Value) -> Value {
@@ -109,7 +110,7 @@ async fn call_as(h: &H, caller: &Caller, type_uri: &str, payload: Value) -> Valu
         ROTATE_KEYS | ROTATE_KEYS_1_1 => {
             crate::trust_tasks::webvh::handle_dids_rotate_keys(&h.state, &caller.auth, doc).await
         }
-        WEBVH_UPDATE | WEBVH_UPDATE_1_5 => {
+        WEBVH_UPDATE | WEBVH_UPDATE_1_4 | WEBVH_UPDATE_1_5 => {
             crate::trust_tasks::webvh::handle_dids_update(&h.state, &caller.auth, doc).await
         }
         vta_sdk::trust_tasks::TASK_WEBVH_DIDS_DELETE_1_0 => {
@@ -640,6 +641,71 @@ async fn section_22_webvh_changes_of_a_held_did_are_refused_with_the_declared_co
     let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, typed(update)).await;
     assert_eq!(super::code(&b), "vta/webvh:wouldStrandTransport", "{b}");
     declared(&b, "vta/webvh:wouldStrandTransport");
+}
+
+/// VTI-KEY-228, VTI-KEY-233, VTI-KEY-231: `vta/webvh/dids/update` does not list a key the
+/// holder of a DID does not have, an ML-KEM-1024 key the VTA mints or one in the caller's
+/// document, unless that is acknowledged, and never on the connected mediator.
+#[tokio::test]
+async fn vti_key_233_an_update_that_adds_a_key_to_a_held_did_needs_the_acknowledgement() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let list = |did: &str| json!({ "did": did, "mlKem1024KeyAgreement": true });
+
+    let free = h.level_one().await;
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, list(&free)).await;
+    assert!(b["payload"]["code"].is_null(), "not held: {b}");
+
+    let did = h.level_one().await;
+    provisioned(&h, &did).await;
+    let before = h.head(&did).await;
+    let mut document = before.document.clone();
+    let new = json!({
+        "id": format!("{did}#key-9"), "type": "Multikey", "controller": did,
+        "publicKeyMultibase": "z6MkiTBz1ymuepAQ4HEHYSF1H8quG5GLVVQR3djdX3mDooWp",
+    });
+    document["verificationMethod"]
+        .as_array_mut()
+        .unwrap()
+        .push(new);
+    let supplied = json!({ "did": did, "document": document });
+    for (payload, names) in [(list(&did), "ML-KEM-1024"), (supplied.clone(), "#key-9")] {
+        let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, payload.clone()).await;
+        declared(&b, "vta/webvh:heldElsewhere");
+        assert!(message(&b).contains("the update publishes"), "{b}");
+        assert!(message(&b).contains(names), "{b}");
+        // 1.4 declares no code and takes the interim form alone.
+        for payload in [payload.clone(), typed(payload)] {
+            let b = call_as(&h, &sa, WEBVH_UPDATE_1_4, payload).await;
+            assert!(!b["payload"]["code"].is_null(), "{b}");
+        }
+    }
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_4, list(&did)).await;
+    refused_with(&b, holder_guard::Family::Webvh.held_elsewhere());
+    assert_eq!(h.head(&did).await.version_id, before.version_id);
+    assert_eq!(holder_breaks(&h).await, 0);
+
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_4, acknowledged(supplied)).await;
+    assert!(b["payload"]["code"].is_null(), "{b}");
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, typed(list(&did))).await;
+    assert!(b["payload"]["code"].is_null(), "{b}");
+    let (listed, ..) =
+        crate::operations::did_webvh::ml_kem_1024_report(&h.head(&did).await.document, &did);
+    assert!(listed);
+    assert_eq!(holder_breaks(&h).await, 2);
+    // Listed already: nothing is added, so nothing is asked.
+    let profile = json!({ "did": did, "mlKem1024KeyAgreement": true });
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, profile).await;
+    assert!(
+        message(&b).contains("noChange") || super::code(&b).ends_with("noChange"),
+        "{b}"
+    );
+
+    let mediator = h.level_one().await;
+    transport(&h, &mediator).await;
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, typed(list(&mediator))).await;
+    declared(&b, "vta/webvh:wouldStrandTransport");
+    assert!(message(&b).contains("vta did-mgmt dids edit"), "{b}");
 }
 
 mod holder_records {

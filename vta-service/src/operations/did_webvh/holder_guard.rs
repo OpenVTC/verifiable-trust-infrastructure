@@ -14,7 +14,8 @@
 //!
 //! Raising a posture removes nothing, and strands the holder all the same: it
 //! publishes keys only this VTA has, which senders encrypt to and recipients
-//! expect a signature from (VTI-KEY-228).
+//! expect a signature from (VTI-KEY-228). So does adding a key, by
+//! `vta/dids/keys/add` or `vta/webvh/dids/update`.
 //!
 //! Until the phased change (deliver, acknowledge, publish beside, switch,
 //! remove) is implemented, this guard:
@@ -385,6 +386,12 @@ const OFFLINE: &str = "There is no online path: stop the VTA and make the change
      --recipient <request.json>`, installed at the holder), then restart. The offline command \
      for this change is not yet available";
 
+/// [`OFFLINE`] for `vta/webvh/dids/update`, which has its offline command.
+const OFFLINE_UPDATE: &str = "There is no online path: stop the VTA, make the change with \
+     `vta did-mgmt dids edit --did <did> --options-file <update.json>`, re-deliver the keys to \
+     the holder (`vta contexts reprovision --id <context> --recipient <request.json>`, \
+     installed at the holder), then restart both";
+
 /// Check `brk` against what holds `did`. `Ok` when nothing is held, when the
 /// change is a revocation leaving held keys, or when a planned change carries
 /// the acknowledgement its version takes (audited here, `security_alert`).
@@ -419,6 +426,10 @@ pub async fn check(
         })
     };
     if held.is_transport() {
+        let offline = match type_uri.contains("/vta/webvh/dids/update/") {
+            true => OFFLINE_UPDATE,
+            false => OFFLINE,
+        };
         let what = match &brk {
             Break::Planned { what, .. } | Break::LastKey { what } | Break::Revocation { what } => {
                 what
@@ -428,9 +439,9 @@ pub async fn check(
             family.would_strand_transport(),
             format!(
                 "{did} is the mediator this VTA connects through, and {what}; applied online it \
-                 would cut the VTA off from its own transport (VTI-KEY-231). {OFFLINE}"
+                 would cut the VTA off from its own transport (VTI-KEY-231). {offline}"
             ),
-            OFFLINE,
+            offline,
         ));
     }
     match brk {
@@ -463,12 +474,18 @@ pub async fn check(
             } else {
                 format!("`ext[\"{OVERRIDE_NAMESPACE}\"] = {{\"acknowledge\": true}}`")
             };
+            // A plan is bound to the request it previewed, acknowledgement
+            // included, so one previewed without it cannot be applied with it.
+            let again = match family {
+                Family::Dids => format!("preview again with {how} and apply that preview"),
+                Family::Webvh => format!("re-send with {how}"),
+            };
             Err(refused(
                 family.held_elsewhere(),
                 format!(
                     "{did}'s keys are held outside this VTA ({evidence}), and {what}; the holder \
                      cannot use the new keys until it reloads them. {safe} To proceed anyway, \
-                     re-send with {how} (VTI-KEY-233)"
+                     {again} (VTI-KEY-233)"
                 ),
                 &safe,
             ))
@@ -548,28 +565,35 @@ pub fn holder_may_hold(role: vta_sdk::specs::vta::dids::create::v1_5::IdentityKe
     .never_exportable
 }
 
-/// The verification methods of `document` as `(absolute id, key material)`.
+/// The verification methods of `document` as `(absolute id, key material)`,
+/// those written inside a relationship included.
 fn methods(document: &Value, did: &str) -> Vec<(String, String)> {
-    document
-        .get("verificationMethod")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|vm| {
-            let id = vm.get("id")?.as_str()?;
-            let id = if id.starts_with('#') {
-                format!("{did}{id}")
-            } else {
-                id.to_string()
-            };
-            let material = vm
-                .get("publicKeyMultibase")
-                .or_else(|| vm.get("publicKeyJwk"))
-                .map(Value::to_string)
-                .unwrap_or_default();
-            Some((id, material))
-        })
-        .collect()
+    [
+        "verificationMethod",
+        "authentication",
+        "assertionMethod",
+        "keyAgreement",
+        "capabilityInvocation",
+        "capabilityDelegation",
+    ]
+    .into_iter()
+    .filter_map(|member| document.get(member)?.as_array())
+    .flatten()
+    .filter_map(|vm| {
+        let id = vm.get("id")?.as_str()?;
+        let id = if id.starts_with('#') {
+            format!("{did}{id}")
+        } else {
+            id.to_string()
+        };
+        let material = vm
+            .get("publicKeyMultibase")
+            .or_else(|| vm.get("publicKeyJwk"))
+            .map(Value::to_string)
+            .unwrap_or_default();
+        Some((id, material))
+    })
+    .collect()
 }
 
 /// The verification methods of `before` that `after` drops or replaces: an
@@ -581,6 +605,27 @@ pub fn dropped_methods(before: &Value, after: &Value, did: &str) -> Vec<String> 
         .filter(|(id, material)| !after.iter().any(|(i, m)| i == id && m == material))
         .map(|(id, _)| id)
         .collect()
+}
+
+/// The verification methods of `after` that `before` does not have under any
+/// id: keys the document would list for the first time.
+pub fn added_methods(before: &Value, after: &Value, did: &str) -> Vec<String> {
+    let before = methods(before, did);
+    methods(after, did)
+        .into_iter()
+        .filter(|(_, material)| !before.iter().any(|(_, m)| m == material))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// The safe sequence for a key published before its holder has it
+/// (VTI-KEY-228).
+pub fn deliver_before_adding() -> String {
+    "The VTA cannot yet deliver an added key before it publishes it. First confirm that the \
+     holder's software loads and uses a key of this type, then add it, re-deliver the keys at \
+     once (`vta contexts reprovision --id <context> --recipient <request.json>`, installed at \
+     the holder) and restart the holder."
+        .to_string()
 }
 
 /// The safe sequence for a change that re-delivery repairs.
@@ -702,6 +747,25 @@ mod tests {
             [format!("{did}#key-1"), format!("{did}#key-2")]
         );
         assert!(dropped_methods(&before, &before, did).is_empty());
+        assert_eq!(
+            added_methods(&before, &after, did),
+            [format!("{did}#key-1")]
+        );
+        assert!(added_methods(&before, &before, did).is_empty());
+        // A method written inside a relationship is one all the same.
+        let mut inside = before.clone();
+        inside["keyAgreement"] = json!([
+            "#key-1",
+            { "id": "#key-3", "publicKeyMultibase": "z6LSD" },
+        ]);
+        let key_3 = [format!("{did}#key-3")];
+        assert_eq!(added_methods(&before, &inside, did), key_3);
+        assert_eq!(dropped_methods(&inside, &before, did), key_3);
+        // The same key under another id is not new to its holder.
+        let renamed = json!({ "verificationMethod": [
+            { "id": "#other", "publicKeyMultibase": "z6MkA" },
+        ]});
+        assert!(added_methods(&before, &renamed, did).is_empty());
     }
 
     /// SPEC §8.5: each family's codes sit in its own namespace, and every

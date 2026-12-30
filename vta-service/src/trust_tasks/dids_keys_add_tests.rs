@@ -893,6 +893,8 @@ async fn vti_key_233_a_key_added_to_a_held_did_needs_the_acknowledgement() {
         assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
         assert!(message(&b).contains("vta/dids:heldElsewhere:"), "{b}");
         assert!(message(&b).contains("org.openvtc.holder-break"), "{b}");
+        // Not "re-send": the plan is bound to the request without the acknowledgement.
+        assert!(message(&b).contains("preview again with"), "{b}");
     }
     assert_eq!(head_version(&h, &did).await, at, "nothing was appended");
     assert!(!h.audit_text().await.contains("did.keys.holder_break"));
@@ -916,6 +918,26 @@ async fn an_attestation_key_is_added_to_a_held_did_without_an_acknowledgement() 
         &sa,
         ADD_1_4,
         json!({ "did": did, "role": "attestation", "keyType": "mldsa44" }),
+    )
+    .await;
+    assert!(!h.audit_text().await.contains("did.keys.holder_break"));
+}
+
+/// The VTA is the holder of its own identity, whatever a marker says: a key is added to it
+/// without an acknowledgement.
+#[tokio::test]
+async fn a_key_is_added_to_the_vtas_own_identity_without_an_acknowledgement() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.create_with_didcomm(&sa).await;
+    h.make_own(&did, true).await;
+    crate::operations::collection::mark_provisioned(&h.state.collection_ks, &did)
+        .await
+        .unwrap();
+    h.add(
+        &sa,
+        ADD_1_4,
+        json!({ "did": did, "role": "messaging", "keyType": "mlkem1024" }),
     )
     .await;
     assert!(!h.audit_text().await.contains("did.keys.holder_break"));

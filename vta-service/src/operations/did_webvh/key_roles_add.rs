@@ -277,11 +277,7 @@ async fn refuse_held_elsewhere(
                 "adding to it publishes a new {} key in `{}`",
                 request.key_type, request.role
             ),
-            safe: "The VTA cannot yet deliver an added key before it publishes it. First confirm \
-                   that the holder's software loads and uses a key of this type, then add it, \
-                   re-deliver the keys at once (`vta contexts reprovision --id <context> \
-                   --recipient <request.json>`, installed at the holder) and restart the holder."
-                .into(),
+            safe: holder_guard::deliver_before_adding(),
         },
     )
     .await?;
