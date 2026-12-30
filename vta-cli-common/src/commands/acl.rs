@@ -3,7 +3,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     widgets::{Block, Cell, Row, Table},
 };
-use vta_sdk::acl::{ApproveScope, ContextDirection};
+use vta_sdk::acl::{ActScope, ApproveScope, ContextDirection};
 use vta_sdk::client::ChangeAclRoleRequest;
 use vta_sdk::prelude::*;
 use vti_common::acl::{Role, act_scope_for};
@@ -12,7 +12,9 @@ use crate::display::{
     NAME_HEADER, NameBook, NameSource, book_from_acl, did_cell, full_display_pairs, name_cell,
     named_did_cell, resolve_agent_names_into,
 };
-use crate::render::{is_full_display, print_full_entry_owned, print_full_list_title, print_widget};
+use crate::render::{
+    RESET, YELLOW, is_full_display, print_full_entry_owned, print_full_list_title, print_widget,
+};
 
 /// Human-readable context list — **role-aware**, because an empty
 /// `allowed_contexts` means opposite things depending on the role.
@@ -641,6 +643,41 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
     Ok(())
 }
 
+/// The warning for an operator who has just made a second admin unrestricted
+/// in scope while no HCP Management Client is named. `reason` is
+/// `readiness.reason` from `hcp/management-client/get`: only `ambiguous`
+/// (several candidates, none chosen) warns.
+fn unnamed_management_client_warning(reason: &str) -> Option<&'static str> {
+    (reason == "ambiguous").then_some(
+        "this VTA has more than one unrestricted admin and no HCP Management Client is named, \
+         so new HCP grant requests are refused and no admin can revoke or govern grants until \
+         one is (VTI-HCP-021).\n  Run: pnm hcp management-client set <did>   (the unrestricted \
+         admin that should approve them)",
+    )
+}
+
+/// After creating `entry`: if it is an admin unrestricted in scope, ask the VTA
+/// whether that leaves the HCP Management Client undecided, and say so on
+/// stderr. Advice only: a VTA without HCP refuses the question, and no answer
+/// here fails the command that already succeeded. Only `acl create` asks: a
+/// role change carries the act scope across, and `acl update --contexts`
+/// cannot send an empty list.
+async fn warn_if_management_client_unnamed(client: &VtaClient, entry: &AclEntryResponse) {
+    if entry.role != "admin" || *entry.act() != ActScope::All {
+        return;
+    }
+    let Ok(answer) = client.hcp_management_client_get().await else {
+        return;
+    };
+    let Ok(answer) = serde_json::to_value(answer) else {
+        return;
+    };
+    let reason = answer["readiness"]["reason"].as_str().unwrap_or_default();
+    if let Some(warning) = unnamed_management_client_warning(reason) {
+        eprintln!("{YELLOW}warning:{RESET} {warning}");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_acl_create(
     client: &VtaClient,
@@ -769,6 +806,7 @@ pub async fn cmd_acl_create(
             crate::duration::format_remaining(secs),
         );
     }
+    warn_if_management_client_unnamed(client, &entry).await;
     Ok(())
 }
 
@@ -1066,6 +1104,19 @@ fn name_the_disposition_flags(e: vta_sdk::error::VtaError) -> Box<dyn std::error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an undecided choice warns, and the warning names the command.
+    #[test]
+    fn only_an_ambiguous_management_client_warns() {
+        let warning = unnamed_management_client_warning("ambiguous").expect("warns");
+        assert!(
+            warning.contains("pnm hcp management-client set <did>"),
+            "{warning}"
+        );
+        for reason in ["ready", "notSeen", "noCandidate", ""] {
+            assert_eq!(unnamed_management_client_warning(reason), None, "{reason}");
+        }
+    }
 
     // ── sign-attestation grants ────────────────────────────────────
 
