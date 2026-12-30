@@ -435,6 +435,9 @@ async fn provision_integration_inner<W: WebsHostSource>(
     // like any other; without one the holder is given an entry itself. Asked
     // before anything is minted.
     if preconditions::extract_admin_template(request.ask()).is_some() {
+        if auth.did == client_did {
+            refuse_rollover_without_claim_window(state, &client_did, &context).await?;
+        }
         super::acl_move::require_may_move(
             &state.acl_ks,
             &client_did,
@@ -1908,7 +1911,7 @@ async fn register_admin(
         return Ok(None);
     }
     if rolling_over_itself {
-        refuse_unmarked_expiring_rollover(state, client_did, context).await?;
+        refuse_rollover_without_claim_window(state, client_did, context).await?;
     }
     // Also where the row below turns out to exist, and nothing is written: what
     // follows seals the integration's keys.
@@ -1963,17 +1966,18 @@ async fn register_admin(
     }
 }
 
-/// Refuse an ephemeral that rolls itself over with an expiring entry and no
-/// claim window, with an error that names the fix.
+/// Refuse a holder that hands over to a new administrator with an entry that
+/// carries no claim window, with an error that names the fix.
 ///
-/// The long-term row is permanent, so an ordinary grant from an expiring caller
-/// is refused by VTI-ACL-053 anyway, but its generic text ("give it an expiry
-/// no later than yours") points the operator at the wrong remedy: what is
-/// missing is a bootstrap entry — a short `claimBy` beside the grant's real
-/// life (VTI-CLT-014) — which the provisioning rotates onto the long-term
-/// admin. `claimBy` is set only at creation, so the fix is a re-grant, and the
-/// message prints it.
-async fn refuse_unmarked_expiring_rollover(
+/// Its own entry cannot be rotated onto the successor (VTI-CLT-014), so the
+/// successor would be written by the holder and suspended as its dependant the
+/// moment the holder's entry is retired (VTI-ACL-075): the bundle would name an
+/// administrator that confers nothing. An expiring entry could not write a
+/// permanent successor either (VTI-ACL-053). `claimBy` is set only at
+/// creation, so the fix is a new grant, and the message prints it.
+///
+/// Asked before anything is minted, and again at the hand-over.
+async fn refuse_rollover_without_claim_window(
     state: &ProvisionIntegrationDeps,
     client_did: &str,
     context: &str,
@@ -1981,9 +1985,9 @@ async fn refuse_unmarked_expiring_rollover(
     let Some(entry) = get_acl_entry(&state.acl_ks, client_did).await? else {
         return Ok(());
     };
-    let Some(expires_at) = entry.expires_at else {
+    if entry.is_unclaimed() {
         return Ok(());
-    };
+    }
     // Re-grant exactly the scope it holds; an unrestricted admin takes no
     // `--contexts`, and a row authorized nowhere is shown the context it
     // asked to provision into.
@@ -2011,12 +2015,15 @@ async fn refuse_unmarked_expiring_rollover(
     // `pnm acl delete` takes the DID positionally; `pnm acl create` takes it
     // as `--did`.
     Err(AppError::Forbidden(format!(
-        "{client_did}'s entry expires at {expires_at} and carries no claim window \
-         (claimBy), so it cannot be rotated onto the permanent long-term admin \
-         (VTI-ACL-053, VTI-CLT-014). The claim window is set only when the entry is created \
-         — remove the grant (`pnm acl delete {client_did}`), start again with a new \
-         setup key, since a DID whose grant was removed cannot be granted again, and grant that \
-         one: `pnm acl create --did <new setup DID> --role admin{contexts} --claim-by 1h{capabilities}`"
+        "{client_did}'s entry carries no claim window (claimBy), so it cannot be rotated onto \
+         the long-term admin this request asks for (VTI-CLT-014), and an admin it granted \
+         instead would be suspended with it (VTI-ACL-075). If {client_did} is a setup key: the \
+         claim window is set only when the entry is created — remove the grant \
+         (`pnm acl delete {client_did}`), start again with a new setup key, since a DID whose \
+         grant was removed cannot be granted again, and grant that one: `pnm acl create \
+         --did <new setup DID> --role admin{contexts} --claim-by 1h{capabilities}`. If it is an \
+         administrator's long-term entry, keep it: another administrator can run the \
+         provisioning, or the entry moves to a new key with acl/swap-key"
     )))
 }
 
@@ -4058,45 +4065,39 @@ mod tests {
         .unwrap()
         .verify()
         .unwrap();
-        let plain = AclEntry::new(&holder, Role::Admin, "test").with_contexts(vec![CONTEXT.into()]);
-        for entry in [
-            plain.clone(),
-            plain.with_claim_by(Some(vti_common::auth::session::now_epoch() + 3600)),
-        ] {
-            for request in [&rotation, &integration] {
-                let (_, ctx) = crate::test_support::build_provisionable_test_app().await;
-                let state = &ctx.state;
-                store_acl_entry(&state.acl_ks, &entry).await.unwrap();
-                let auth = crate::messaging::auth::auth_from_did(
-                    &holder,
-                    &state.acl_ks,
-                    &state.sessions_ks,
-                )
-                .await
-                .unwrap();
-                let deps = ProvisionIntegrationDeps::from(state);
-                let asked = provision_integration(
-                    &deps,
-                    &auth,
-                    ProvisionIntegrationParams {
-                        origin_id: None,
-                        origin_task: None,
-                        request: request.clone(),
-                        context: CONTEXT.into(),
-                        admin_scope: AdminScope::Context,
-                        assertion_mode: AssertionMode::PinnedOnly,
-                        vc_validity: None,
-                    },
-                );
-                let given = with_dispatch(state, ClaimsSource::Sender, &auth, Vec::new(), asked)
+        let entry = AclEntry::new(&holder, Role::Admin, "test")
+            .with_contexts(vec![CONTEXT.into()])
+            .with_claim_by(Some(vti_common::auth::session::now_epoch() + 3600));
+        for request in [&rotation, &integration] {
+            let (_, ctx) = crate::test_support::build_provisionable_test_app().await;
+            let state = &ctx.state;
+            store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+            let auth =
+                crate::messaging::auth::auth_from_did(&holder, &state.acl_ks, &state.sessions_ks)
                     .await
-                    .expect("the holder is given its bundle");
-                assert!(!given.armored.is_empty());
-                let mine = get_acl_entry(&state.acl_ks, &holder).await.unwrap();
-                assert!(mine.is_none(), "its entry went to the new administrator");
-                let admin = get_acl_entry(&state.acl_ks, &given.summary.admin_did).await;
-                assert!(admin.unwrap().is_some());
-            }
+                    .unwrap();
+            let deps = ProvisionIntegrationDeps::from(state);
+            let asked = provision_integration(
+                &deps,
+                &auth,
+                ProvisionIntegrationParams {
+                    origin_id: None,
+                    origin_task: None,
+                    request: request.clone(),
+                    context: CONTEXT.into(),
+                    admin_scope: AdminScope::Context,
+                    assertion_mode: AssertionMode::PinnedOnly,
+                    vc_validity: None,
+                },
+            );
+            let given = with_dispatch(state, ClaimsSource::Sender, &auth, Vec::new(), asked)
+                .await
+                .expect("the holder is given its bundle");
+            assert!(!given.armored.is_empty());
+            let mine = get_acl_entry(&state.acl_ks, &holder).await.unwrap();
+            assert!(mine.is_none(), "its entry went to the new administrator");
+            let admin = get_acl_entry(&state.acl_ks, &given.summary.admin_did).await;
+            assert!(admin.unwrap().is_some());
         }
     }
 
@@ -4400,15 +4401,12 @@ mod tests {
         assert!(after.iter().any(|entry| entry.did == client_did));
     }
 
-    /// An ephemeral granted a time-boxed row (`pnm contexts create
-    /// --admin-expires 1h`) that is itself the authenticated caller cannot
-    /// roll over to a permanent successor: nothing it writes may outlive it
-    /// (VTI-ACL-053). The row carries no claim window (`claimBy`) that tells a
-    /// bootstrap entry apart from any other time-boxed admin, and exempting the
-    /// rollover would let every time-boxed admin make itself permanent. The
-    /// grant is refused before anything is minted, and the ephemeral keeps its
-    /// row. Grant the ephemeral without an expiry (the rollover retires it), or
-    /// have an operator whose own entry does not expire run the provisioning.
+    /// A setup key granted a time-boxed entry (`pnm contexts create
+    /// --admin-expires 1h`) and no claim window (`claimBy`) cannot hand over to
+    /// a permanent administrator: its entry cannot be rotated (VTI-CLT-014),
+    /// nothing it writes may outlive it (VTI-ACL-053), and what it writes is
+    /// suspended with it (VTI-ACL-075). Refused before anything is minted, and
+    /// the setup key keeps its entry.
     #[tokio::test]
     async fn an_expiring_ephemeral_cannot_roll_over_to_a_permanent_successor() {
         use crate::acl::{AclEntry, Role, store_acl_entry};
@@ -4451,7 +4449,7 @@ mod tests {
         .err()
         .expect("a permanent successor would outlive its granter");
         assert!(
-            matches!(&err, AppError::Forbidden(m) if m.contains("VTI-ACL-053")),
+            matches!(&err, AppError::Forbidden(m) if m.contains("VTI-ACL-075")),
             "{err:?}"
         );
         // The refusal names the fix — the missing claim window, re-granted at

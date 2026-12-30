@@ -506,6 +506,36 @@ pub struct AclEntryResponse {
     attestation_grants: Vec<String>,
 }
 
+/// An entry that confers nothing for now, as `acl/show/0.6` states it: what an
+/// administrator looks at before standing behind it again.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SuspendedAclEntry {
+    pub subject: String,
+    pub role: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    /// The act scope as the wire has it (`{"scope": "contexts", "contexts": […]}`).
+    #[serde(default)]
+    pub act: serde_json::Value,
+    #[serde(default)]
+    pub version: Option<u64>,
+    pub suspension: AclSuspension,
+}
+
+/// Why an entry confers nothing for now: the entry that wrote it departed
+/// (VTI-ACL-075), as `acl/show/0.6` states it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AclSuspension {
+    /// The subject whose entry wrote this one, and is gone.
+    pub departed: String,
+    /// `removed`, `revoked`, `expired` and so on; a word this SDK does not
+    /// know is passed on as it came.
+    pub cause: String,
+    /// When the entry is withdrawn unless it is re-established (RFC 3339).
+    pub withdraw_after: String,
+}
+
 /// An AclEntry as a VTA answers it: 0.3 is 0.2's members plus `purposes`
 /// (`acl/_shared/0.3` CONVENTIONS §8a), so `purposes` is taken off and the rest
 /// read as the 0.2 (or swap-key's 0.1) entry.

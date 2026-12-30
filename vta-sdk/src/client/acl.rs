@@ -5,8 +5,8 @@ use super::types::{
     capability_scope_with_grants,
 };
 use super::{
-    AclEntryResponse, AclListResponse, ChangeAclRoleRequest, CreateAclRequest, SwapAclRequest,
-    UpdateAclRequest, VtaClient,
+    AclEntryResponse, AclListResponse, ChangeAclRoleRequest, CreateAclRequest, SuspendedAclEntry,
+    SwapAclRequest, UpdateAclRequest, VtaClient,
 };
 use crate::acl::ContextDirection;
 use crate::error::VtaError;
@@ -85,6 +85,64 @@ impl VtaClient {
         shown
             .entry
             .ok_or_else(|| VtaError::NotFound(format!("ACL entry not found for DID: {did}")))
+    }
+
+    /// The entry for `did` while it is suspended (`acl/show/0.6`), or `None`
+    /// where it is in force, or there is none this caller may see. The entries
+    /// the other calls return cannot say it (AclEntry 0.3 has no such member),
+    /// so a client that has just written one asks here whether it confers
+    /// anything.
+    pub async fn suspended_acl_entry(
+        &self,
+        did: &str,
+    ) -> Result<Option<SuspendedAclEntry>, VtaError> {
+        #[derive(serde::Deserialize)]
+        struct Shown {
+            entry: Option<serde_json::Value>,
+        }
+        let shown: Shown = self
+            .rpc_tt(
+                crate::trust_tasks::TASK_ACL_SHOW_0_6,
+                serde_json::json!({ "subject": did }),
+                30,
+            )
+            .await?;
+        match shown.entry {
+            Some(entry) if entry.get("suspension").is_some_and(|s| !s.is_null()) => {
+                Ok(Some(serde_json::from_value(entry)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Lift the suspension of `entry` (`acl/suspended/re-establish/0.1`,
+    /// VTI-ACL-077): the caller's own entry becomes its writer, and the entry
+    /// is otherwise unchanged. Refused when the entry, or what it was suspended
+    /// for, is no longer as `entry` shows it, and when the caller could not
+    /// itself write it.
+    pub async fn reestablish_acl_entry(
+        &self,
+        entry: &SuspendedAclEntry,
+        reason: Option<&str>,
+    ) -> Result<(), VtaError> {
+        let mut payload = serde_json::json!({
+            "dependant": { "kind": "entry", "subject": entry.subject },
+            "departed": entry.suspension.departed,
+        });
+        if let Some(version) = entry.version {
+            payload["expectedVersion"] = version.into();
+        }
+        if let Some(reason) = reason {
+            payload["reason"] = reason.into();
+        }
+        let _: serde_json::Value = self
+            .rpc_tt(
+                crate::trust_tasks::TASK_ACL_SUSPENDED_REESTABLISH_0_1,
+                payload,
+                30,
+            )
+            .await?;
+        Ok(())
     }
 
     /// Grant an entry (`acl/grant/0.3`). The request is sent with every axis

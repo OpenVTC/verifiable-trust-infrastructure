@@ -4,7 +4,7 @@ use ratatui::{
     widgets::{Block, Cell, Row, Table},
 };
 use vta_sdk::acl::{ApproveScope, ContextDirection};
-use vta_sdk::client::ChangeAclRoleRequest;
+use vta_sdk::client::{ChangeAclRoleRequest, SuspendedAclEntry};
 use vta_sdk::prelude::*;
 use vti_common::acl::{Role, act_scope_for};
 
@@ -641,6 +641,111 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
     Ok(())
 }
 
+/// Whether the entry just granted to `did` is suspended, and so confers nothing
+/// (VTI-ACL-075): a grant over a suspended entry changes it and leaves the
+/// suspension. A VTA that cannot say (one before `acl/show/0.6`) is read as
+/// "no"; any other failure is reported, never taken for an answer.
+pub(crate) async fn suspended_after_grant(
+    client: &VtaClient,
+    did: &str,
+) -> Option<SuspendedAclEntry> {
+    match client.suspended_acl_entry(did).await {
+        Ok(suspended) => suspended,
+        Err(vta_sdk::error::VtaError::UnsupportedTaskType { .. }) => None,
+        Err(e) => {
+            eprintln!("Could not check whether {did}'s entry is suspended: {e}");
+            None
+        }
+    }
+}
+
+/// The line a grant is reported under.
+pub(crate) fn grant_heading(what: &str, suspended: bool) -> String {
+    if suspended {
+        format!("{what} stored, but SUSPENDED:")
+    } else {
+        format!("{what} created:")
+    }
+}
+
+/// The refusal a grant ends with when the entry stays suspended.
+pub(crate) fn suspended_grant_error(e: &SuspendedAclEntry) -> String {
+    format!(
+        "{} is suspended and confers nothing: the entry that wrote it, {}, is gone ({}; \
+         VTI-ACL-075). Granting it again does not lift that. An administrator lifts it with \
+         {}, until {}; after that the entry is removed and can be granted anew",
+        e.subject,
+        e.suspension.departed,
+        e.suspension.cause,
+        reestablish_command(crate::render::bin_name(), &e.subject),
+        e.suspension.withdraw_after
+    )
+}
+
+/// How an administrator using `bin` re-establishes `did`; only `pnm` has the
+/// command.
+fn reestablish_command(bin: &str, did: &str) -> String {
+    match bin {
+        "pnm" => format!("`pnm acl re-establish {did}`"),
+        _ => "the task acl/suspended/re-establish".to_string(),
+    }
+}
+
+/// `pnm acl re-establish`: lift the suspension of an entry whose writer is
+/// gone (`acl/suspended/re-establish/0.1`, VTI-ACL-077).
+pub async fn cmd_acl_reestablish(
+    client: &VtaClient,
+    did: &str,
+    reason: Option<&str>,
+    yes: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(entry) = client.suspended_acl_entry(did).await? else {
+        // Which of the two it is: a suspended entry is absent to this call, one
+        // in force is not.
+        client.get_acl(did).await?;
+        return Err(format!(
+            "{did}'s entry is not suspended, so there is nothing to lift. Nothing was changed"
+        )
+        .into());
+    };
+    eprint!("{}", describe_suspended(&entry));
+    let what = format!("re-establish the entry for {did}, with you as the one who vouches for it");
+    if !crate::confirm::confirm_grant(&what, yes)? {
+        eprintln!("Cancelled. Nothing was changed.");
+        return Ok(());
+    }
+    client.reestablish_acl_entry(&entry, reason).await?;
+    if crate::render::is_json_output() {
+        crate::render::print_json(&serde_json::json!({ "ok": true, "reestablished": did }))?;
+    } else {
+        println!("ACL entry re-established: {did}");
+    }
+    Ok(())
+}
+
+/// What is suspended, on whose departure, why, and until when it can be lifted.
+fn describe_suspended(e: &SuspendedAclEntry) -> String {
+    let acts = match e.act["scope"].as_str() {
+        Some("all") => "every context".to_string(),
+        Some("contexts") => e.act["contexts"]
+            .as_array()
+            .map(|cs| cs.iter().filter_map(|c| c.as_str()).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .join(", "),
+        _ => "no context".to_string(),
+    };
+    format!(
+        "Suspended ACL entry {}\n  Role:       {}\n  Contexts:   {acts}\n  Label:      {}\n  \
+         Written by: {} (gone: {})\n  Removed:    {}, unless re-established before\n",
+        e.subject,
+        e.role,
+        e.label.as_deref().unwrap_or("-"),
+        e.suspension.departed,
+        e.suspension.cause,
+        e.suspension.withdraw_after,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_acl_create(
     client: &VtaClient,
@@ -715,7 +820,8 @@ pub async fn cmd_acl_create(
     let entry = client.create_acl(req).await.map_err(|e| {
         explain_attestation_grant_refusal(e, &subject, Some(&role_echo), &grants_echo)
     })?;
-    println!("ACL entry created:");
+    let suspended = suspended_after_grant(client, &entry.did).await;
+    println!("{}", grant_heading("ACL entry", suspended.is_some()));
     println!("  DID:        {}", entry.did);
     println!(
         "  Role:       {}",
@@ -768,6 +874,9 @@ pub async fn cmd_acl_create(
             crate::duration::format_local_time(secs),
             crate::duration::format_remaining(secs),
         );
+    }
+    if let Some(suspended) = suspended {
+        return Err(suspended_grant_error(&suspended).into());
     }
     Ok(())
 }
@@ -1773,5 +1882,43 @@ mod rooms_tests {
             rooms_change_payload("did:key:zAgent", &clear_cap).unwrap()["ext"],
             serde_json::json!({ "org.openvtc.presentation-lifetime-secs": null })
         );
+    }
+
+    /// A grant over a suspended entry is not reported as one that took effect.
+    #[test]
+    fn a_grant_that_stays_suspended_says_so() {
+        assert_eq!(grant_heading("ACL entry", false), "ACL entry created:");
+        assert!(!grant_heading("ACL entry", true).contains("created"));
+        let entry: SuspendedAclEntry = serde_json::from_value(serde_json::json!({
+            "subject": "did:key:zService",
+            "role": "admin",
+            "act": { "scope": "contexts", "contexts": ["mediator"] },
+            "version": 2,
+            "suspension": {
+                "departed": "did:key:zSetup",
+                "cause": "removed",
+                "suspendedAt": "2026-12-25T00:00:00Z",
+                "withdrawAfter": "2027-01-24T00:00:00Z",
+            },
+        }))
+        .unwrap();
+        let why = [
+            "did:key:zService",
+            "did:key:zSetup",
+            "removed",
+            "2027-01-24",
+        ];
+        let error = suspended_grant_error(&entry);
+        let shown = describe_suspended(&entry);
+        for part in why {
+            assert!(error.contains(part), "{error}");
+            assert!(shown.contains(part), "{shown}");
+        }
+        assert!(error.contains(&reestablish_command("vta", "did:key:zService")));
+        assert_eq!(
+            reestablish_command("pnm", "did:key:zService"),
+            "`pnm acl re-establish did:key:zService`"
+        );
+        assert!(shown.contains("mediator"), "{shown}");
     }
 }

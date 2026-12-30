@@ -1088,3 +1088,49 @@ async fn app_state_list_of_an_unwritten_namespace_is_a_valid_reply() {
         .expect("pull after a write");
     assert_eq!(feed["highWatermark"], serde_json::json!(1));
 }
+
+/// An entry suspended because its writer is gone is said to be so, also after
+/// it is granted again, until an administrator re-establishes it; one in force
+/// is not (`acl/show/0.6`, `acl/suspended/re-establish/0.1`).
+#[tokio::test]
+async fn a_suspended_entry_is_told_apart_and_lifted_through_the_real_client() {
+    use vta_sdk::protocols::acl_management::revoke::RevokeDisposition;
+
+    let mock = MockVta::start().await;
+    let admin = admin_client(&mock).await;
+    let writer = mock.signing_client(0x31, "admin", vec![]).await;
+    let writer_did = writer.signer_did().expect("signs as itself").to_string();
+    let subject = "did:key:z6MkRoundTripDependant";
+    let grant = || CreateAclRequest::new(subject, "admin").contexts(vec!["ctx1".into()]);
+
+    writer.create_acl(grant()).await.expect("grant");
+    assert_eq!(admin.suspended_acl_entry(subject).await.unwrap(), None);
+    let suspend = RevokeDisposition::Suspend;
+    admin
+        .revoke_acl_entry(&writer_did, Some(&suspend), false, None)
+        .await
+        .expect("the writer is removed");
+    let before = admin.suspended_acl_entry(subject).await.unwrap();
+    let before = before.expect("suspended");
+    admin.create_acl(grant()).await.expect("granted again");
+
+    let suspended = admin.suspended_acl_entry(subject).await.unwrap();
+    let suspended = suspended.expect("still suspended");
+    assert_eq!(suspended.suspension.departed, writer_did);
+    assert_eq!(suspended.suspension.cause, "revoked");
+    assert_eq!(suspended.act["contexts"], serde_json::json!(["ctx1"]));
+
+    // Only what the administrator looked at is lifted.
+    assert!(admin.reestablish_acl_entry(&before, None).await.is_err());
+    admin
+        .reestablish_acl_entry(&suspended, Some("still in use"))
+        .await
+        .expect("re-established");
+    assert_eq!(admin.suspended_acl_entry(subject).await.unwrap(), None);
+    let entry = admin.get_acl(subject).await.expect("in force again");
+    assert_eq!(entry.allowed_contexts, vec!["ctx1".to_string()]);
+    // A second time there is nothing to lift, nor for a DID without an entry.
+    assert!(admin.reestablish_acl_entry(&suspended, None).await.is_err());
+    let nobody = admin.suspended_acl_entry("did:key:z6MkNobody").await;
+    assert_eq!(nobody.unwrap(), None);
+}

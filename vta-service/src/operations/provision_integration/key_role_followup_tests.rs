@@ -334,7 +334,7 @@ async fn l_d_a_rollover_retires_the_holder_only_after_the_seal() {
     let ts = open_test_store().await;
     let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
     community(&ts).await;
-    let holder = holder_claims(&ts, "community").await;
+    let holder = bootstrap_holder(&deps).await;
     let rollover = || async {
         provision_integration(
             &deps,
@@ -382,7 +382,7 @@ async fn a_rollover_retires_the_holder_as_a_departure() {
     let ts = open_test_store().await;
     let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
     community(&ts).await;
-    let holder = holder_claims(&ts, "community").await;
+    let holder = bootstrap_holder(&deps).await;
     let holder_entry = crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
         .await
         .unwrap()
@@ -1275,15 +1275,15 @@ async fn l1_a_failed_rollover_is_retried_from_its_record() {
     assert_eq!(claim_rows(&ts, "success").await, 1);
 }
 
-/// L1: a retirement rollover (a holder entry without a claim window) left owed by
-/// a process that died after the answer is performed by the reconciler after
-/// its grace: the holder is retired.
+/// L1: a retirement rollover — one an earlier release recorded for a holder
+/// entry without a claim window — left owed by a process that died after the
+/// answer is performed by the reconciler after its grace: the holder is retired.
 #[tokio::test]
 async fn l1_an_owed_retirement_is_performed_after_its_grace() {
     let ts = open_test_store().await;
     let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
     community(&ts).await;
-    let holder = holder_claims(&ts, "community").await;
+    let holder = bootstrap_holder(&deps).await;
 
     CRASH_AT
         .scope(Stage::AnswerRecorded, submit_rollover(&deps, &holder))
@@ -1292,11 +1292,15 @@ async fn l1_an_owed_retirement_is_performed_after_its_grace() {
         .expect("the injected crash");
     let rows = rollover_rows(&ts).await;
     assert_eq!(rows.len(), 1);
-    let owed: Value = serde_json::from_slice(&rows[0].1).unwrap();
-    assert!(
-        owed.get("handoff").is_none(),
-        "a retirement, not a claim rotation"
-    );
+    let mut owed: Value = serde_json::from_slice(&rows[0].1).unwrap();
+    owed.as_object_mut()
+        .unwrap()
+        .remove("handoff")
+        .expect("a claim rotation, recorded here as a retirement");
+    ts.dids_plans_ks
+        .insert_raw(rows[0].0.clone(), serde_json::to_vec(&owed).unwrap())
+        .await
+        .unwrap();
     let recorded_at = owed["recordedAt"].as_i64().unwrap();
     assert!(
         crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
