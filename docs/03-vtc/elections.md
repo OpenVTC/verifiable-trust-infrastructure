@@ -156,7 +156,8 @@ terminal, show nothing or reorder text. A line longer than the terminal is wide 
 ballot box over its own connection, and the VTA answers `included` or `notIncluded`. A cast the
 head omits is printed in red and the command fails: the VTA keeps the receipt, with the head and
 the proof that omit it, as the evidence to raise with the community. It works until the VTA sweeps
-the receipts, 30 days after close.
+the receipts, 30 days after close. Where the manifest allows an early close and the community closed
+voting early, the last head is from before the planned closing time; `verify` says so, and its date.
 
 Taking the ticket and voting are separate runs: the community knows when it issued a ticket and
 the ballot box when a cast arrived, so a cast sent straight after its ticket can be paired by

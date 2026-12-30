@@ -1194,8 +1194,9 @@ async fn keep_receipt_0_5(
 
 /// The head to check receipts against, and where it came from: the newest head the community
 /// kept, once voting has closed. From `vtc/elections/show`, only once the election is closed or
-/// tallied and the community kept a head dated at or after the close; from a tombstone, the
-/// newest it keeps — a board is deleted only after its elections have ended (VTI-BRD-007).
+/// tallied and the community kept a head dated at or after the close, or its manifest allows an
+/// early close, which that last head may be of; from a tombstone, the newest it keeps — a board is
+/// deleted only after its elections have ended (VTI-BRD-007).
 fn closing_checkpoint(shown: &Value, from_tombstone: bool) -> Result<Value, String> {
     if !from_tombstone {
         match shown["state"].as_str().unwrap_or_default() {
@@ -1224,6 +1225,7 @@ fn closing_checkpoint(shown: &Value, from_tombstone: bool) -> Result<Value, Stri
             affinidi_time::parse_rfc3339(closes),
         )
         && at < closes
+        && shown["manifest"]["allowEarlyClose"] != true
     {
         return Err(
             "the community has not kept the head from the close yet: try again in a little while"
@@ -1231,6 +1233,43 @@ fn closing_checkpoint(shown: &Value, from_tombstone: bool) -> Result<Value, Stri
         );
     }
     Ok(last["document"].clone())
+}
+
+/// The date of `checkpoint`, a [`closing_checkpoint`], if it is from before the manifest's closing
+/// time: voting was closed early.
+///
+/// # Errors
+/// If it is also from before one of the casts `receipts` are for. The community asks for its last
+/// head right after an early close, so one that lacks a cast then may only be the one before.
+fn closed_early(
+    shown: &Value,
+    checkpoint: &Value,
+    receipts: &[Value],
+) -> Result<Option<String>, String> {
+    let head = &checkpoint["payload"]["head"];
+    let time = |v: &Value| affinidi_time::parse_rfc3339(v.as_str()?).ok();
+    let (Some(at), Some(closes)) = (
+        time(&head["issuedAt"]),
+        time(&shown["manifest"]["votingClosesAt"]),
+    ) else {
+        return Ok(None);
+    };
+    if at >= closes {
+        return Ok(None);
+    }
+    let issued = head["issuedAt"].as_str().unwrap_or_default().to_string();
+    let size = head["treeSize"].as_u64();
+    if receipts
+        .iter()
+        .any(|r| r["payload"]["leafIndex"].as_u64() >= size)
+    {
+        return Err(format!(
+            "voting was closed early, and the newest head the community shows, of {issued}, is from \
+             before one of your casts: try again in a little while. If it stays so, ask the \
+             community for the head from the close"
+        ));
+    }
+    Ok(Some(issued))
 }
 
 /// The inclusion proof of `leaf` in a tree of `size`, from the ballot box over its HTTPS door,
@@ -1436,6 +1475,11 @@ pub async fn cmd_verify(
     if !v0_5::same_as_ticketed(&kept, &shown, rules)? {
         say(&v0_5::not_compared());
     }
+    if let Some(issued) = closed_early(&shown, &checkpoint, &receipts)?
+        && !is_json_output()
+    {
+        tell!("voting was closed early: checking against the board's head of {issued}");
+    }
     let ballot_box = kept["ballotBox"].as_str().unwrap_or_default();
     pause(no_delay, "asking the ballot box").await;
     let url = ballot_box_url(ballot_box).await?;
@@ -1534,6 +1578,39 @@ mod tests {
             json!({ "at": "2026-11-09T00:00:00Z" })
         );
         assert!(closing_checkpoint(&json!({ "checkpoints": [] }), true).is_err());
+    }
+
+    /// An election its manifest let the community close early has no head from after the closing
+    /// time: it is checked against the last one, and a cast that one is too early for is not
+    /// reported as missing.
+    #[test]
+    fn vti_vot_053_an_election_closed_early_is_checked_against_the_last_head() {
+        let head = json!({ "issuedAt": "2026-11-05T00:00:00Z", "treeSize": 9 });
+        let document = json!({ "payload": { "head": head } });
+        let mut shown = json!({
+            "state": "closed",
+            "manifest": { "votingClosesAt": "2026-11-10T00:00:00Z", "allowEarlyClose": true },
+            "checkpoints": [{ "head": head, "document": document }],
+        });
+        for state in ["closed", "tallied"] {
+            shown["state"] = json!(state);
+            assert_eq!(closing_checkpoint(&shown, false).unwrap(), document);
+        }
+        let receipt = |leaf: u64| json!({ "payload": { "leafIndex": leaf } });
+        assert_eq!(
+            closed_early(&shown, &document, &[receipt(8)]).unwrap(),
+            Some("2026-11-05T00:00:00Z".to_string())
+        );
+        let later = closed_early(&shown, &document, &[receipt(8), receipt(9)]).unwrap_err();
+        assert!(later.contains("closed early"), "{later}");
+        shown["manifest"]["votingClosesAt"] = json!("2026-11-05T00:00:00Z");
+        assert_eq!(
+            closed_early(&shown, &document, &[receipt(9)]).unwrap(),
+            None
+        );
+
+        shown["manifest"] = json!({ "votingClosesAt": "2026-11-10T00:00:00Z" });
+        assert!(closing_checkpoint(&shown, false).is_err());
     }
 
     #[test]
