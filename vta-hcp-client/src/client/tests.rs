@@ -2235,3 +2235,38 @@ async fn a_handed_over_offer_ends_when_no_push_comes_in_time() {
 
 mod persistent;
 mod restore;
+
+/// A refusal keeps `retryAfter` and `details.reason`, so a host can tell "rate
+/// limited, try then" from "unavailable"; anything not of that shape is dropped.
+#[tokio::test]
+async fn a_refusal_carries_retry_after_and_reason() {
+    for (sent, expected) in [
+        (
+            json!({ "retryAfter": "2030-01-01T00:00:00Z", "details": { "reason": "denied" } }),
+            (Some("2030-01-01T00:00:00Z"), Some("denied")),
+        ),
+        (
+            json!({ "retryAfter": "soon", "details": { "reason": format!("bad {TOKEN}") } }),
+            (None, None),
+        ),
+        (json!({}), (None, None)),
+    ] {
+        let vta = FakeVta::new();
+        let v = vta.did.clone();
+        let mut refusal = refused(&v, "unavailable", "no");
+        for (name, value) in sent.as_object().unwrap() {
+            refusal["payload"][name] = value.clone();
+        }
+        vta.script([granted(&v), refusal]);
+        let c = client(&vta);
+        let handle = granted_handle(&c).await;
+        let err = c.query(&handle, query_args()).await.unwrap_err();
+        let HcpError::Refused { detail, .. } = &err else {
+            panic!("{err}")
+        };
+        assert_eq!(
+            (detail.retry_after.as_deref(), detail.reason.as_deref()),
+            expected
+        );
+    }
+}

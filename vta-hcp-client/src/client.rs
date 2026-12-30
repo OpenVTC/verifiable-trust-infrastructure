@@ -12,7 +12,7 @@ use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 use vta_sdk::trust_task_sign::HolderKey;
 
 use crate::config::HcpConfig;
-use crate::error::{EndReason, HcpError, Operation};
+use crate::error::{EndReason, HcpError, Operation, RefusalDetail};
 use crate::grants::{GrantRecord, GrantStore};
 use crate::observe::HcpEvent;
 use crate::token::{Token, scrub, scrub_text};
@@ -272,8 +272,12 @@ enum Reply {
     Held { retry_after: u64 },
     /// A `#response`: its payload.
     Response(Value),
-    /// A `trust-task-error`: its code and message.
-    Refused { code: String, message: String },
+    /// A `trust-task-error`: its code, message and what else it said.
+    Refused {
+        code: String,
+        message: String,
+        detail: RefusalDetail,
+    },
 }
 
 /// The token to present under a handle, and the grant it is for.
@@ -597,6 +601,7 @@ impl HcpClient {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
+                detail: refusal_detail(&payload),
             });
         }
         Err(HcpError::UnexpectedReply(format!(
@@ -872,7 +877,11 @@ impl HcpClient {
                     };
                     (Ok(status), event)
                 }
-                Reply::Refused { code, message } => {
+                Reply::Refused {
+                    code,
+                    message,
+                    detail,
+                } => {
                     let reason = EndReason::Refused { code: code.clone() };
                     state.slots.insert(
                         handle.to_string(),
@@ -887,7 +896,7 @@ impl HcpClient {
                         reason,
                     };
                     (
-                        Err(refusal(Operation::Request, &code, &message, None)),
+                        Err(refusal(Operation::Request, &code, &message, detail, None)),
                         event,
                     )
                 }
@@ -1367,12 +1376,16 @@ impl HcpClient {
                     payload: response,
                 })
             }
-            Reply::Refused { code, message } => {
+            Reply::Refused {
+                code,
+                message,
+                detail,
+            } => {
                 if refuses_the_token(&code) {
                     self.forget(handle, EndReason::TokenRefused { code: code.clone() })
                         .await;
                 }
-                Err(refusal(operation, &code, &message, Some(token)))
+                Err(refusal(operation, &code, &message, detail, Some(token)))
             }
             Reply::Held { .. } => Err(HcpError::UnexpectedReply(format!(
                 "the VTA answered {operation} with a next step"
@@ -1624,7 +1637,11 @@ impl HcpClient {
                     };
                     (Ok(token), event)
                 }
-                Reply::Refused { code, message } => {
+                Reply::Refused {
+                    code,
+                    message,
+                    detail,
+                } => {
                     let reason = EndReason::RenewalRefused { code: code.clone() };
                     state.slots.insert(
                         handle.to_string(),
@@ -1639,7 +1656,10 @@ impl HcpClient {
                         grant_id: Some(grant_id.to_string()),
                         reason,
                     };
-                    (Err(refusal(Operation::Renew, &code, &message, None)), event)
+                    (
+                        Err(refusal(Operation::Renew, &code, &message, detail, None)),
+                        event,
+                    )
                 }
                 Reply::Held { .. } => {
                     return Err(HcpError::UnexpectedReply(
@@ -1914,11 +1934,39 @@ fn unknown_handle(handle: &str) -> HcpError {
 
 /// A VTA refusal, its message scrubbed of `token` (a message can quote the
 /// request it refuses).
-fn refusal(operation: Operation, code: &str, message: &str, token: Option<&str>) -> HcpError {
+fn refusal(
+    operation: Operation,
+    code: &str,
+    message: &str,
+    detail: RefusalDetail,
+    token: Option<&str>,
+) -> HcpError {
     HcpError::Refused {
         operation,
         code: code.to_string(),
         message: scrub_text(message, token),
+        detail,
+    }
+}
+
+/// The parts of an error payload a host acts on. Each is kept only in the
+/// shape it should have, so neither can carry free text (or a quoted token).
+fn refusal_detail(payload: &Value) -> RefusalDetail {
+    let retry_after = payload
+        .get("retryAfter")
+        .and_then(Value::as_str)
+        .filter(|at| affinidi_time::parse_rfc3339(at).is_ok())
+        .map(str::to_string);
+    let reason = payload
+        .pointer("/details/reason")
+        .and_then(Value::as_str)
+        .filter(|r| {
+            (1..=64).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+        })
+        .map(str::to_string);
+    RefusalDetail {
+        retry_after,
+        reason,
     }
 }
 

@@ -130,7 +130,7 @@ mod wire;
 pub use client::{Answer, GrantInfo, GrantStatus, HcpClient, Offer, QueryArgs, asking_persistence};
 pub use config::{ClientSecrets, HcpConfig, session_key};
 pub use connect_scan::ConnectScan;
-pub use error::{EndReason, HcpError, Operation};
+pub use error::{EndReason, HcpError, Operation, RefusalDetail};
 pub use grants::{GrantRecord, GrantStore, GrantStoreError};
 pub use observe::{HcpEvent, HcpObserver, MemNoticeLog, NoticeLog};
 pub use one_scan::FetchCode;

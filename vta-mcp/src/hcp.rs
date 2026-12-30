@@ -289,6 +289,7 @@ fn to_tool(e: HcpError) -> ToolError {
             operation,
             code,
             message,
+            ..
         } => ToolError::new(
             "hcpRefused",
             format!("the VTA refused it ({code}): {message}"),
@@ -372,6 +373,7 @@ mod tests {
                     operation: Operation::Query,
                     code: "permissionDenied".into(),
                     message: "no".into(),
+                    detail: Default::default(),
                 },
                 "hcpRefused",
             ),
@@ -414,6 +416,7 @@ mod tests {
             operation: Operation::Renew,
             code: "hcp/grants/renew:grantRevoked".into(),
             message: "revoked".into(),
+            detail: Default::default(),
         });
         assert_eq!(
             e.message,

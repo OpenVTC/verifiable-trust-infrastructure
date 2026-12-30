@@ -117,6 +117,19 @@ impl fmt::Display for EndReason {
     }
 }
 
+/// What a refusal said beyond its code and message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RefusalDetail {
+    /// The error's `retryAfter`: the earliest instant (RFC 3339, as sent) to
+    /// try again. HCP's "rate limited" is `unavailable` with this set. Absent
+    /// when the VTA sent none, or something that is not an instant.
+    pub retry_after: Option<String>,
+    /// The error's `details.reason`, where the task's specification gives one
+    /// (`denied`, say). Absent unless it is a short identifier.
+    pub reason: Option<String>,
+}
+
 /// An HCP client operation's failure.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -171,6 +184,8 @@ pub enum HcpError {
         code: String,
         /// Its message, scrubbed of the token.
         message: String,
+        /// When to retry and why, where the VTA said.
+        detail: RefusalDetail,
     },
     /// The VTA answered with something this client cannot use: a reply from
     /// another party, a next step it cannot follow, a grant with no token.
