@@ -423,6 +423,44 @@ pub async fn read(stores: GuardStores<'_>, did: &str) -> Result<HolderRecord, Ap
     read_with(stores, did, &exports, &entries, &credentials).await
 }
 
+/// How much later than the release it is of an export's audit row can be.
+const AUDITED_WITHIN_SECS: u64 = 300;
+
+/// What says that `did`'s keys left this VTA with somebody [`Row::taken`] does
+/// not name: each marker or audited export that none of its rows accounts for.
+///
+/// A release now leaves its row in `taken` beside its marker, so a marker of the
+/// same kind of release is taken for that one's, and so is an export audited no
+/// earlier than the first row. The DID being this VTA's mediator is not among
+/// them.
+pub(crate) async fn unnamed_takers(
+    stores: GuardStores<'_>,
+    did: &str,
+) -> Result<Vec<Evidence>, AppError> {
+    let log_did = log_did(stores.webvh_ks, did).await?;
+    let names = names(stores.webvh_ks, did).await?;
+    let row = row(stores.webvh_ks, &log_did).await?;
+    let mut out = marker_evidence(stores, &names, &row).await?;
+    out.retain(|e| match e {
+        Evidence::Transport => false,
+        // A kind is recorded by provisioning alone, and stays when the same
+        // holder later takes the keys another way.
+        Evidence::Provisioned => !row
+            .taken
+            .iter()
+            .any(|t| t.kind.is_some() || t.through.starts_with("provision-integration")),
+        Evidence::SecretsExported(channel) => !row.taken.iter().any(|t| t.through == *channel),
+        Evidence::AuditedExport => true,
+    });
+    let first = row.taken.iter().map(|t| t.first_at).min();
+    let exports = Exports::load(stores.audit_ks).await?;
+    let mut unaccounted = exports.of(&names, row.cleared_at);
+    if unaccounted.any(|at| first.is_none_or(|f| at.saturating_add(AUDITED_WITHIN_SECS) < f)) {
+        out.push(Evidence::AuditedExport);
+    }
+    Ok(out)
+}
+
 /// The subject of each ACL entry, by its `entry_id`.
 struct Credentials(BTreeMap<String, String>);
 
@@ -539,9 +577,21 @@ impl Exports {
     /// Whether one of the keys of the DID known by `names` was exported, after `cleared_at` where the
     /// operator cleared it.
     pub(crate) fn any(&self, names: &[String], cleared_at: Option<u64>) -> bool {
-        self.0.iter().any(|(did, at)| {
-            cleared_at.is_none_or(|c| *at > c) && names.iter().any(|n| same_identity(n, did))
-        })
+        self.of(names, cleared_at).next().is_some()
+    }
+
+    /// When each of those exports was audited.
+    fn of<'a>(
+        &'a self,
+        names: &'a [String],
+        cleared_at: Option<u64>,
+    ) -> impl Iterator<Item = u64> + 'a {
+        self.0
+            .iter()
+            .filter(move |(did, at)| {
+                cleared_at.is_none_or(|c| *at > c) && names.iter().any(|n| same_identity(n, did))
+            })
+            .map(|(_, at)| *at)
     }
 }
 

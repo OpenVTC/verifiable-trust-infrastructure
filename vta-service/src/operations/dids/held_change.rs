@@ -1522,7 +1522,7 @@ impl Standing {
             .map(|row| Unread {
                 row,
                 did: log_did.to_string(),
-                missing,
+                missing: missing.clone(),
             });
         let now = u64::try_from(crate::clock::now_secs()).unwrap_or_default();
         let mut held = BTreeMap::new();
@@ -1557,6 +1557,8 @@ impl Standing {
         Ok(Held {
             held,
             expired,
+            taken,
+            gone: missing,
             unread,
         })
     }
@@ -1567,6 +1569,10 @@ struct Held {
     held: BTreeMap<String, (String, HeldAs)>,
     /// The entries that would hold them but have expired.
     expired: Vec<(String, HeldAs)>,
+    /// Who took all the keys other than under a release capability.
+    taken: Vec<holder_record::Taken>,
+    /// The recorded holders whose entry was not found.
+    gone: Vec<String>,
     unread: Option<Unread>,
 }
 
@@ -1793,7 +1799,8 @@ pub async fn known_holders(stores: Stores<'_>, did: &str) -> Result<Vec<String>,
 pub struct Audience {
     /// The entries it is to be sent to.
     pub to_tell: Vec<String>,
-    /// The entries that may have the keys and cannot be told, and why.
+    /// Who may have the keys and cannot be told, by entry where one is known,
+    /// and why.
     pub cannot: Vec<(String, String)>,
     /// Whether an entry holds other keys of the DID and never had these.
     pub others: bool,
@@ -1832,7 +1839,7 @@ pub async fn audience(stores: Stores<'_>, change: &HeldChange) -> Result<Audienc
         };
         if messaging
             || *kind != messaging_only
-            || was_released(stores.webvh_ks, &log_did, entry, change).await?
+            || may_have_had(stores.webvh_ks, &log_did, &held, entry, change).await?
         {
             out.cannot.push((
                 entry.clone(),
@@ -1845,7 +1852,7 @@ pub async fn audience(stores: Stores<'_>, change: &HeldChange) -> Result<Audienc
         }
     }
     for entry in held.held.keys().filter(|e| !asked(e)) {
-        if was_released(stores.webvh_ks, &log_did, entry, change).await? {
+        if may_have_had(stores.webvh_ks, &log_did, &held, entry, change).await? {
             out.cannot.push((
                 entry.clone(),
                 "it may still have these keys, but is told of messaging keys alone now".into(),
@@ -1854,19 +1861,50 @@ pub async fn audience(stores: Stores<'_>, change: &HeldChange) -> Result<Audienc
             out.others = true;
         }
     }
+    let nobody = |through: &str| {
+        format!("it took the keys{through}, and there is no access entry for it now")
+    };
+    for entry in &held.gone {
+        if held.unread(entry).is_some() {
+            if !asked(entry) {
+                let why = "its access entry cannot be read".to_string();
+                out.cannot.push((entry.clone(), why));
+            }
+            continue;
+        }
+        let taken = held
+            .taken
+            .iter()
+            .find(|t| t.entry.as_ref() == Some(entry))
+            .map(|t| format!(" ({})", t.through));
+        out.cannot
+            .push((entry.clone(), nobody(&taken.unwrap_or_default())));
+    }
+    for t in held.taken.iter().filter(|t| t.entry.is_none()) {
+        let who = t.credential.as_deref().unwrap_or("unnamed");
+        out.cannot
+            .push((who.to_string(), nobody(&format!(" ({})", t.through))));
+    }
     Ok(out)
 }
 
-/// Whether a bundle on record as released to `entry` has a key `change`
-/// removes. A row that cannot be read says so of every key.
-async fn was_released(
+/// Whether `entry` may have a key `change` removes: a bundle on record as
+/// released to it has one, or the record does not show every bundle it had. It
+/// does not where the row is missing or cannot be read (the bundles before it
+/// were not recorded), where it is full (older ones were dropped), and for one
+/// that took the keys another way.
+async fn may_have_had(
     webvh_ks: &KeyspaceHandle,
     log_did: &str,
+    held: &Held,
     entry: &str,
     change: &HeldChange,
 ) -> Result<bool, AppError> {
+    if held.taken.iter().any(|t| t.entry.as_deref() == Some(entry)) {
+        return Ok(true);
+    }
     let Some(raw) = webvh_ks.get_raw(bundles_key(log_did, entry)).await? else {
-        return Ok(false);
+        return Ok(true);
     };
     let Ok(bundles) = serde_json::from_slice::<Vec<ReleasedBundle>>(&raw) else {
         return Ok(true);
@@ -1875,7 +1913,7 @@ async fn was_released(
         let mut gone = change.remove.iter();
         gone.any(|k| b.keys.contains_key(fragment(&k.key_id)))
     };
-    Ok(bundles.iter().any(has))
+    Ok(bundles.len() >= KEEP_BUNDLES || bundles.iter().any(has))
 }
 
 /// The current credential of the entry `id`; `None` when it is gone.

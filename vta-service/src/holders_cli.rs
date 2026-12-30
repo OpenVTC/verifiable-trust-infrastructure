@@ -172,11 +172,15 @@ pub async fn run_list(config_path: Option<PathBuf>, did: Option<String>) -> CliR
         println!("No DID is recorded as held outside this VTA.");
     }
     let keys = cs.keyspace(crate::keyspaces::KEYS)?;
-    let owed: Vec<OwedRevocation> = role_keys::owed_revocations(&keys)
-        .await?
-        .into_iter()
-        .map(|(o, _)| o)
-        .collect();
+    let owed = role_keys::owed_revocations(&keys).await?;
+    for (row, why) in &owed.unread {
+        eprintln!(
+            "A revocation whose holders are still to be told cannot be read ({}): {}",
+            row.escape_debug(),
+            why.escape_debug()
+        );
+    }
+    let owed: Vec<OwedRevocation> = owed.rows.into_iter().map(|(o, _)| o).collect();
     for r in &records {
         let changes = held_change::changes(&stores.webvh, &r.did).await?;
         println!(

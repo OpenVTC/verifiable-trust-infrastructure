@@ -505,15 +505,25 @@ is in a backup. An ended change is kept 31 days.
   It is audited `did.held_change.revocation`, before a notice is queued:
   `toTell=` names the entries it is for, and each entry that cannot be told has a
   row of its own with outcome `failure` and the reason (`notTold=`): it is reached
-  only through the DID, its entry cannot be read or has expired, or it had the key
-  and is given messaging keys alone now. An expired entry that is renewed is not
+  only through the DID, its entry cannot be read or has expired, or it is given
+  messaging keys alone now and may have had the key. It may have had it when a
+  bundle on record has the key, when it took the keys another way (provisioning
+  or an export), when no bundle is on record for it, or when so many are that
+  older ones were dropped. Whoever took the keys and has no access entry now has
+  such a row too, also beside a holder that is told: an entry of the holder record
+  without one, and a marker or an audited export that no entry of the holder record
+  accounts for (`notTold=unnamed`). An expired entry that is renewed is not
   told later: it loses the key when it next fetches. `toTell=nobody` is a failure
   (another party changes the DID, or whoever took the keys has no entry);
-  `toTell=none` is not: the services on record never had the key.
+  `toTell=none` is not: the record shows that no service had the key.
 - **A notice that cannot be opened**, for example because a key record cannot be
-  read, is tried on every pass. It is audited once after an hour
+  read, or that is open and cannot be put on record, is tried on every pass. It is audited once after an hour
   (`toTell=nobody yet`, with the cause) and given up after 90 days and 60 more
-  failed attempts. One pass at a time opens and queues notices.
+  failed attempts. For one that is open the row names the change instead
+  (`change=…; toTell=unknown yet`): its holders are sent it all the same. An owed
+  row that cannot itself be read does not say since when it is owed, so it is
+  audited at once, by its key, and again after a restart; it is kept until it is
+  repaired. One pass at a time opens and queues notices.
 - **It closes** with the holder's answer, with `vta holders confirm` offline,
   when the holder's entry is removed, or after 90 days, which is audited
   (`did.held_change.unanswered`). It first ends every open change that adds a key

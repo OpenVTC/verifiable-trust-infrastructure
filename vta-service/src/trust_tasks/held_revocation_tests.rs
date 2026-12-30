@@ -97,7 +97,7 @@ impl Service {
 
     async fn owed(&self) -> Vec<OwedRevocation> {
         let rows = owed_revocations(&self.state().keys_ks).await.unwrap();
-        rows.into_iter().map(|(o, _)| o).collect()
+        rows.rows.into_iter().map(|(o, _)| o).collect()
     }
 
     async fn owed_rows(&self) -> Rows {
@@ -716,4 +716,204 @@ async fn a_notice_counts_as_sent_once_it_is_queued() {
         .await
         .unwrap();
     assert!(s.change(&id).await["holders"][0]["lastNoticeAt"].is_string());
+}
+
+/// A service with messaging keys alone counts as one that never had the key
+/// only where the record shows every bundle it had: not one that took the keys
+/// another way, whose bundles were not recorded, or had more than are kept.
+#[tokio::test]
+async fn a_service_that_may_have_had_the_key_is_named() {
+    for case in ["taken", "not recorded", "dropped"] {
+        let s = Service::new().await;
+        s.held
+            .capabilities(vec![Capability::ContextMessagingRelease])
+            .await;
+        let b = s.add_operational().await;
+        let key = b["keys"][0]["verificationMethod"].as_str().unwrap();
+        s.held.fetch().await;
+        let entry = s.held.entry().await;
+        let (webvh, acl) = (&s.state().webvh_ks, &s.state().acl_ks);
+        let bundles = format!("{}{}\0{entry}", held_change::BUNDLES_PREFIX, s.held.did);
+        match case {
+            "taken" => {
+                let who = Some(s.held.auth.did.as_str());
+                holder_record::record_taken(webvh, acl, &s.held.did, who, None, "trust-task")
+                    .await
+                    .unwrap();
+            }
+            "not recorded" => webvh.remove(bundles).await.unwrap(),
+            _ => {
+                for n in 0..8 {
+                    held_change::record_released(
+                        webvh,
+                        &s.held.did,
+                        &entry,
+                        &format!("digest-{n}"),
+                        100 + n,
+                        &[(s.held.id("key-1"), "active")],
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+        s.revoke_and_stop(key).await;
+        assert!(s.told().await.is_empty());
+        let rows = s.told_rows().await;
+        assert!(rows.iter().all(|(o, _)| o == "failure"), "{case}: {rows:?}");
+        assert!(
+            rows[0].1.contains(&format!("notTold={entry}: ")),
+            "{case}: {rows:?}"
+        );
+    }
+}
+
+/// Whoever took the keys and has no access entry is named as not told, also
+/// beside a holder that is.
+#[tokio::test]
+async fn whoever_took_the_keys_without_an_entry_is_on_record_as_not_told() {
+    const GONE: &str = "did:key:zGone";
+    for reachable in [true, false] {
+        for case in [
+            "unnamed",
+            "gone",
+            "marker",
+            "provisioned",
+            "audited",
+            "accounted",
+        ] {
+            let mut s = Service::new().await;
+            let added = s.add_operational().await;
+            let key = added["keys"][0]["verificationMethod"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            s.held.fetch().await;
+            let did = s.held.did.clone();
+            if !reachable {
+                // It has messaging keys alone and never had this one.
+                let (webvh, entry) = (&s.state().webvh_ks, s.held.entry().await);
+                let row = format!("{}{did}\0{entry}", held_change::BUNDLES_PREFIX);
+                webvh.remove(row).await.unwrap();
+                s.held
+                    .capabilities(vec![Capability::ContextMessagingRelease])
+                    .await;
+                s.held.fetch().await;
+            }
+            let (webvh, acl) = (&s.state().webvh_ks, &s.state().acl_ks);
+            match case {
+                "unnamed" => holder_record::record_exported(webvh, acl, &did, None, "offline")
+                    .await
+                    .unwrap(),
+                "gone" => {
+                    entry(&s.held.h, GONE, &[CONTEXT], vec![]).await.unwrap();
+                    let who = Some(GONE);
+                    holder_record::record_taken(webvh, acl, &did, who, None, "trust-task")
+                        .await
+                        .unwrap();
+                    vti_common::acl::delete_acl_entry(acl, GONE).await.unwrap();
+                }
+                "marker" => crate::webvh_store::mark_secrets_exported(webvh, &did, "offline")
+                    .await
+                    .unwrap(),
+                "provisioned" => {
+                    let ks = &s.state().collection_ks;
+                    crate::operations::collection::mark_provisioned(ks, &did)
+                        .await
+                        .unwrap()
+                }
+                _ => {
+                    let sink = vta_audit::shared_keyspace_sink(s.state().audit_ks.clone());
+                    vta_audit::record_with_detail(
+                        &sink,
+                        "key.secret_export",
+                        "did:key:zAdmin",
+                        Some(&s.held.id("key-0")),
+                        "success",
+                        Some("trust-task"),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    if case == "accounted" {
+                        // The holder that is told, or named, itself.
+                        let who = Some(s.held.auth.did.as_str());
+                        holder_record::record_exported(webvh, acl, &did, who, "trust-task")
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            s.revoke_and_stop(&key).await;
+            let sent = s.told().await;
+            assert_eq!(sent.len(), usize::from(reachable), "{case}");
+            let rows = s.told_rows().await;
+            let what = format!("{case}, {reachable}: {rows:?}");
+            let mine = format!("notTold={}: ", s.held.entry().await);
+            let others = rows
+                .iter()
+                .filter(|(o, d)| o == "failure" && d.contains("notTold=") && !d.contains(&mine));
+            assert_eq!(others.count(), usize::from(case != "accounted"), "{what}");
+            let told = rows.iter().filter(|(o, _)| o == "success").count();
+            assert_eq!(told, usize::from(reachable), "{what}");
+            s.held.rows = Default::default();
+        }
+    }
+}
+
+/// A notice that is opened and cannot be put on record is held up as one that
+/// cannot be opened: audited once after an hour, and settled later.
+#[tokio::test]
+async fn a_notice_that_cannot_be_settled_is_on_record_after_an_hour() {
+    let (s, added) = Service::with_more(1).await;
+    s.held.fetch().await;
+    s.revoke_and_stop(&added[0]).await;
+    let (key, raw) = s.owed_rows().await.remove(0);
+    assert_eq!(s.told().await.len(), 1);
+    s.held.rows.0.lock().await.clear();
+    let keys = &s.state().keys_ks;
+    keys.insert_raw(key, raw).await.unwrap();
+    let webvh = &s.state().webvh_ks;
+    let row = format!("{}{}", holder_record::HOLDER_PREFIX, s.held.did);
+    let whole = webvh.get_raw(row.clone()).await.unwrap();
+    webvh.insert_raw(row.clone(), b"{".to_vec()).await.unwrap();
+
+    s.told().await;
+    assert!(s.told_rows().await.is_empty(), "not within the hour");
+    s.change_owed(|o| o["at"] = json!(o["at"].as_i64().unwrap() - 3600))
+        .await;
+    for _ in 0..2 {
+        s.told().await;
+    }
+    let rows = s.told_rows().await;
+    assert!(
+        matches!(&rows[..], [(o, d)] if o == "failure" && d.contains("toTell=unknown yet")),
+        "{rows:?}"
+    );
+    match whole {
+        Some(raw) => webvh.insert_raw(row, raw).await.unwrap(),
+        None => webvh.remove(row).await.unwrap(),
+    }
+    s.told().await;
+    assert!(s.owed().await.is_empty());
+    assert_eq!(s.told_rows().await[1].0, "success");
+}
+
+/// An owed row that cannot be read is on record, once, and stays.
+#[tokio::test]
+async fn an_owed_row_that_cannot_be_read_is_on_record_once() {
+    let s = Service::new().await;
+    let key = format!("{REVOKED_PREFIX}{}", uuid::Uuid::new_v4());
+    let keys = &s.state().keys_ks;
+    keys.insert_raw(key.clone(), b"{".to_vec()).await.unwrap();
+    for _ in 0..2 {
+        s.told().await;
+    }
+    let rows = s.told_rows().await;
+    assert!(
+        matches!(&rows[..], [(o, d)] if o == "failure" && d.contains(&key)),
+        "{rows:?}"
+    );
+    assert_eq!(s.owed_rows().await.len(), 1);
 }

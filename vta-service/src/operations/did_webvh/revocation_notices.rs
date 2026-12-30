@@ -23,6 +23,9 @@
 //! off is on record after an hour ([`REPORT_AFTER_SECS`]), and ends after the
 //! same time.
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
+
 use super::key_role_append::AppendDeps;
 use super::key_roles_held::{context_name, is_transport, stores, under};
 use crate::error::AppError;
@@ -59,22 +62,35 @@ pub(crate) async fn open_owed(
     export: &ExportDeps<'_>,
 ) -> Result<usize, AppError> {
     let mut opened = 0;
-    for (owed, raw) in role_keys::owed_revocations(deps.keys_ks).await? {
-        let done = match open(deps, export, &owed).await {
-            Ok(told) => settle(deps, &owed, raw, &told).await.map(|()| {
-                opened += usize::from(matches!(told, Told::Opened(_)));
-            }),
-            Err(e) => {
-                tracing::warn!(
-                    did = %owed.did,
-                    preview_id = %owed.preview_id,
-                    error = %e,
-                    "the holders of a revoked key are not told yet"
-                );
-                put_off(deps, &owed, raw, &e).await
+    let kept = role_keys::owed_revocations(deps.keys_ks).await?;
+    for (row, why) in &kept.unread {
+        audit_unread(deps, row, why).await;
+    }
+    for (owed, raw) in kept.rows {
+        let (e, whom) = match open(deps, export, &owed).await {
+            Ok(told) => {
+                let whom = match &told {
+                    // It is open, and sent, whatever becomes of its audit row.
+                    Told::Opened(c) => {
+                        opened += 1;
+                        format!("change={}; toTell=unknown", c.change_id)
+                    }
+                    Told::NotHeld | Told::Nobody(_) => "toTell=nobody".to_string(),
+                };
+                match settle(deps, &owed, raw.clone(), &told).await {
+                    Ok(()) => continue,
+                    Err(e) => (e, whom),
+                }
             }
+            Err(e) => (e, "toTell=nobody".to_string()),
         };
-        if let Err(e) = done {
+        tracing::warn!(
+            did = %owed.did,
+            preview_id = %owed.preview_id,
+            error = %e,
+            "the notice of a revoked key is not opened and on record yet"
+        );
+        if let Err(e) = put_off(deps, &owed, raw, &whom, &e).await {
             tracing::warn!(
                 did = %owed.did,
                 preview_id = %owed.preview_id,
@@ -187,7 +203,14 @@ async fn settle(
         Told::NotHeld => {}
         Told::Nobody(why) => audit(deps, owed, "failure", &format!("toTell=nobody: {why}")).await?,
         Told::Opened(c) => {
-            let who = held_change::audience(stores(deps), c).await?;
+            let mut who = held_change::audience(stores(deps), c).await?;
+            for e in holder_record::unnamed_takers(deps.guard_stores(), &owed.did).await? {
+                let why = format!(
+                    "taken by someone with no access entry on record: {}",
+                    e.describe()
+                );
+                who.cannot.push(("unnamed".into(), why));
+            }
             let change = format!("change={}; ", c.change_id);
             for (entry, why) in &who.cannot {
                 let said =
@@ -210,7 +233,41 @@ async fn settle(
     role_keys::settle_revocation(deps.keys_ks, &owed.preview_id, raw).await
 }
 
-/// Keep an owed notice that could not be opened for the next attempt: on record
+/// Put an owed row that cannot be read on record, once while this VTA runs. At
+/// once: reading it again does not mend it, and it does not say since when it is
+/// owed.
+async fn audit_unread(deps: &AppendDeps<'_>, row: &str, why: &str) {
+    static ON_RECORD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let on_record = || ON_RECORD.lock().unwrap_or_else(PoisonError::into_inner);
+    if on_record().contains(row) {
+        return;
+    }
+    tracing::error!(
+        row,
+        why,
+        "a revocation services are still to be told of cannot be read"
+    );
+    let detail = format!("row={row}; toTell=unknown: the row cannot be read: {why}");
+    let audited = vta_audit::record_with_detail(
+        deps.audit,
+        TOLD_ACTION,
+        deps.config.vta_did.as_deref().unwrap_or("vta"),
+        None,
+        "failure",
+        Some("scheduled"),
+        None,
+        Some(&detail),
+    );
+    match audited.await {
+        Ok(()) => {
+            on_record().insert(row.to_string());
+        }
+        Err(e) => tracing::warn!(row, error = %e, "that was not audited; it is tried again"),
+    }
+}
+
+/// Keep an owed notice that could not be opened, or not put on record, for the
+/// next attempt; `whom` is what is known of whom it tells. It is on record
 /// once it has been held up for [`REPORT_AFTER_SECS`], and given up after
 /// [`LATE_ATTEMPTS`] more once a holder's time to answer is over, so not for one
 /// passing fault.
@@ -218,6 +275,7 @@ async fn put_off(
     deps: &AppendDeps<'_>,
     owed: &OwedRevocation,
     raw: Vec<u8>,
+    whom: &str,
     e: &AppError,
 ) -> Result<(), AppError> {
     let mut next = owed.clone();
@@ -225,11 +283,12 @@ async fn put_off(
     if waited > held_change::REVOCATION_WAITS_SECS {
         next.late_failures += 1;
         if next.late_failures >= LATE_ATTEMPTS {
-            return settle(deps, owed, raw, &Told::Nobody(format!("given up: {e}"))).await;
+            audit(deps, owed, "failure", &format!("{whom}: given up: {e}")).await?;
+            return role_keys::settle_revocation(deps.keys_ks, &owed.preview_id, raw).await;
         }
     }
     if !owed.delay_audited && waited >= REPORT_AFTER_SECS {
-        audit(deps, owed, "failure", &format!("toTell=nobody yet: {e}")).await?;
+        audit(deps, owed, "failure", &format!("{whom} yet: {e}")).await?;
         next.delay_audited = true;
     }
     if next != *owed {

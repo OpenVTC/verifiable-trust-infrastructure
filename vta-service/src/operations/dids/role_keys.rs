@@ -203,23 +203,28 @@ fn owed_revocation(plan: &Plan, did: &str, now: i64) -> Option<OwedRevocation> {
     })
 }
 
-/// Every [`OwedRevocation`], oldest first, with its row as read for
-/// [`settle_revocation`]. One that cannot be read is logged and left.
-pub async fn owed_revocations(
-    keys_ks: &KeyspaceHandle,
-) -> Result<Vec<(OwedRevocation, Vec<u8>)>, AppError> {
-    let mut out: Vec<(OwedRevocation, Vec<u8>)> = Vec::new();
+/// The [`OwedRevocation`]s kept.
+#[derive(Debug, Default)]
+pub struct Owed {
+    /// Oldest first, each with its row as read for [`settle_revocation`].
+    pub rows: Vec<(OwedRevocation, Vec<u8>)>,
+    /// The rows that cannot be read, by key, and why. They are left.
+    pub unread: Vec<(String, String)>,
+}
+
+/// Every [`OwedRevocation`].
+pub async fn owed_revocations(keys_ks: &KeyspaceHandle) -> Result<Owed, AppError> {
+    let mut out = Owed::default();
     for (key, raw) in keys_ks.prefix_iter_raw(REVOKED_PREFIX).await? {
         match serde_json::from_slice(&raw) {
-            Ok(owed) => out.push((owed, raw.to_vec())),
-            Err(e) => tracing::error!(
-                row = %String::from_utf8_lossy(&key),
-                error = %e,
-                "a revocation services are still to be told of cannot be read"
-            ),
+            Ok(owed) => out.rows.push((owed, raw.to_vec())),
+            Err(e) => out
+                .unread
+                .push((String::from_utf8_lossy(&key).into_owned(), e.to_string())),
         }
     }
-    out.sort_by(|(a, _), (b, _)| (a.at, &a.preview_id).cmp(&(b.at, &b.preview_id)));
+    out.rows
+        .sort_by(|(a, _), (b, _)| (a.at, &a.preview_id).cmp(&(b.at, &b.preview_id)));
     Ok(out)
 }
 
