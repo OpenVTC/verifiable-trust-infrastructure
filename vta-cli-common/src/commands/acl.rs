@@ -6,6 +6,7 @@ use ratatui::{
 use vta_sdk::acl::{ApproveScope, ContextDirection};
 use vta_sdk::client::{ChangeAclRoleRequest, SuspendedAclEntry};
 use vta_sdk::prelude::*;
+use vta_sdk::untrusted_text::sanitize_display;
 use vti_common::acl::{Role, act_scope_for};
 
 use crate::display::{
@@ -699,11 +700,11 @@ pub(crate) fn suspended_grant_error(e: &SuspendedAclEntry) -> String {
         "{} is suspended and confers nothing: the entry that wrote it, {}, is gone ({}; \
          VTI-ACL-075). Granting it again does not lift that. An administrator lifts it with \
          {}, until {}; after that the entry is removed and can be granted anew",
-        e.subject,
-        e.suspension.departed,
-        e.suspension.cause,
-        reestablish_command(crate::render::bin_name(), &e.subject),
-        e.suspension.withdraw_after
+        sanitize_display(&e.subject),
+        sanitize_display(&e.suspension.departed),
+        sanitize_display(&e.suspension.cause),
+        reestablish_command(crate::render::bin_name(), &sanitize_display(&e.subject)),
+        sanitize_display(&e.suspension.withdraw_after)
     )
 }
 
@@ -733,7 +734,7 @@ pub async fn cmd_acl_reestablish(
         )
         .into());
     };
-    eprint!("{}", describe_suspended(&entry));
+    crate::tell_err!("{}", describe_suspended(&entry).trim_end());
     let what = format!("re-establish the entry for {did}, with you as the one who vouches for it");
     if !crate::confirm::confirm_grant(&what, yes)? {
         eprintln!("Cancelled. Nothing was changed.");
@@ -786,11 +787,13 @@ fn describe_suspended(e: &SuspendedAclEntry) -> String {
         "Removed",
         format!("{}, unless re-established before", s.withdraw_after),
     ));
-    let mut out = format!("Suspended ACL entry {}\n", e.subject);
+    // One line for each value, whatever characters it contains.
+    let mut out = format!("Suspended ACL entry {}\n", sanitize_display(&e.subject));
     for (name, value) in lines {
-        out.push_str(&format!("  {:<14}{value}\n", format!("{name}:")));
+        let name = format!("{}:", sanitize_display(name));
+        out.push_str(&format!("  {name:<14}{}\n", sanitize_display(&value)));
     }
-    crate::render::terminal_text(&out)
+    out
 }
 
 /// An authority axis of AclEntry in words: `{"scope": "all"}` is `all`, a
@@ -2038,6 +2041,39 @@ mod rooms_tests {
             "`pnm acl re-establish did:key:zService`"
         );
         assert!(!reestablish_command("cnm", "did:key:zService").contains("acl re-"));
+    }
+
+    /// Each value of the entry is shown on one line, whatever characters it
+    /// contains.
+    #[test]
+    fn each_value_of_a_suspended_entry_is_shown_on_one_line() {
+        let value_of_lines = "first\nsecond\r\t\u{1b}[1m";
+        let lines = describe_suspended(&suspended_entry()).lines().count();
+        let mut e = suspended_entry();
+        e.subject = value_of_lines.into();
+        e.role = value_of_lines.into();
+        e.label = Some(value_of_lines.into());
+        e.act = serde_json::json!({ "scope": "contexts", "contexts": [value_of_lines] });
+        e.suspension.departed = value_of_lines.into();
+        e.suspension.cause = value_of_lines.into();
+        e.suspension.withdraw_after = value_of_lines.into();
+        for (_, other) in e.other.iter_mut() {
+            *other = value_of_lines.into();
+        }
+        e.other.remove("aLaterMember");
+        e.other
+            .insert(format!("later{value_of_lines}"), value_of_lines.into());
+
+        let shown = describe_suspended(&e);
+        assert_eq!(shown.lines().count(), lines, "{shown}");
+        assert!(
+            shown.contains(r"Label:        first\nsecond\r\t"),
+            "{shown}"
+        );
+        for c in ['\r', '\t', '\u{1b}'] {
+            assert!(!shown.contains(c), "{c:?} in {shown:?}");
+        }
+        assert_eq!(suspended_grant_error(&e).lines().count(), 1);
     }
 
     /// Everything the entry confers is shown before it is re-established, a
