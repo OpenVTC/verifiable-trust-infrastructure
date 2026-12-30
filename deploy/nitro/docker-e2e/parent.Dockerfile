@@ -1,6 +1,6 @@
 # enclave-proxy from this commit (its vsock protocol must match the enclave's), with the glibc shim.
 # Build context: deploy/nitro.
-FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS build
+FROM rust:1.101.0-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS build
 WORKDIR /src
 COPY enclave-proxy/Cargo.toml enclave-proxy/Cargo.lock ./
 COPY enclave-proxy/src src/
