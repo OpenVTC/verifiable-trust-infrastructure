@@ -2736,6 +2736,7 @@ async fn an_unfinished_change_answers_unavailable_never_an_incomplete_bundle() {
         let before = opened_by(&h, &holder, HOLDER).await;
         let ids: Vec<String> = leaving.iter().map(|k| vm(&did, k)).collect();
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        hold_plan(&h, &did, "plan-unfinished", "removeKey", ids[0]).await;
         mark_leaving(&h, &did, "plan-unfinished", &ids).await;
         for (auth, subject) in [(&holder, HOLDER), (&exporter, EXPORTER)] {
             let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
@@ -2772,23 +2773,74 @@ async fn a_key_a_revocation_is_removing_is_withheld_and_the_rest_released() {
     assert_eq!(got.keys().collect::<Vec<_>>(), vec![&vm(&did, "key-0")]);
 }
 
+/// A mark no plan owns — a revocation that lapsed, or marks a restore brought
+/// back without their plans — does not end by itself, so it stops nobody else:
+/// the marked key is withheld, the rest is released, and the operator is told
+/// what to do. Lifted, the key is released again.
+#[tokio::test]
+async fn an_orphaned_mark_withholds_its_key_and_releases_the_rest() {
+    use crate::operations::dids::{plans::PlanStore, role_keys::RETIRE_PENDING_PREFIX};
+    for readable in [true, false] {
+        let h = H::new().await;
+        let did = level1(&h, 1).await;
+        let holder = holder_of(&h, &did).await;
+        let key_id = vm(&did, "key-1");
+        let mark = format!("{RETIRE_PENDING_PREFIX}{key_id}");
+        if readable {
+            hold_revocation(&h, &did, &key_id).await;
+            mark_leaving(&h, &did, "plan-removal", &[&key_id]).await;
+            let plans = PlanStore::new(&h.state.dids_plans_ks);
+            assert!(plans.get("plan-removal").await.unwrap().is_some());
+            let rows = h.state.dids_plans_ks.prefix_iter_raw("").await.unwrap();
+            for (row, _) in rows {
+                h.state.dids_plans_ks.remove(row).await.unwrap();
+            }
+        } else {
+            let raw = b"{}".to_vec();
+            h.state.keys_ks.insert_raw(mark.clone(), raw).await.unwrap();
+        }
+        let got = states(&opened_by(&h, &holder, HOLDER).await);
+        assert_eq!(got.keys().collect::<Vec<_>>(), vec![&vm(&did, "key-0")]);
+        let rows = h.state.audit_ks.prefix_iter_raw("").await.unwrap();
+        let audited: String = rows
+            .iter()
+            .map(|(_, raw)| String::from_utf8_lossy(raw).into_owned())
+            .collect();
+        assert!(audited.contains("did.keys.retirementKept"), "{audited}");
+        assert!(
+            audited.contains(&format!("vta key-roles marks lift {key_id}")),
+            "{audited}"
+        );
+
+        h.state.keys_ks.remove(mark).await.unwrap();
+        assert_eq!(states(&opened_by(&h, &holder, HOLDER).await).len(), 2);
+    }
+}
+
 /// The plan `plan-removal`: a revocation of `key_id`.
 async fn hold_revocation(h: &H, did: &str, key_id: &str) {
+    hold_plan(h, did, "plan-removal", "revokeKey", key_id).await;
+}
+
+/// The plan `plan`, whose change does `op` to `key_id`.
+async fn hold_plan(h: &H, did: &str, plan: &str, op: &str, key_id: &str) {
     crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks)
         .preview_with_id(
             vta_key_roles::plan::PlanDraft {
                 type_uri: vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5.into(),
-                subject: vta_key_roles::plan::PlanSubject::Identity { did: did.to_string() },
+                subject: vta_key_roles::plan::PlanSubject::Identity {
+                    did: did.to_string(),
+                },
                 caller: "did:key:z6MkInitiator".into(),
                 roles: vec![vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole::Messaging],
                 assurance_level: vta_sdk::key_assurance::KeyAssuranceLevel::RoleSeparated,
                 request_digest: "sha256:revocation".into(),
                 base_version_id: None,
                 identity_keys: Vec::new(),
-                preview: json!({ "changes": [{ "op": "revokeKey", "verificationMethod": key_id }] }),
+                preview: json!({ "changes": [{ "op": op, "verificationMethod": key_id }] }),
                 pending_keys: Vec::new(),
             },
-            "plan-removal".into(),
+            plan.into(),
             None,
             crate::clock::now_secs(),
             3_600,
@@ -3236,15 +3288,8 @@ async fn vti_ctx_033_a_pending_messaging_retirement_past_overlap_is_not_withdraw
     bind_messaging(&h, &did, &key_id).await;
     let now = crate::clock::now_secs();
     schedule(&h, &did, &key_id, "predecessor", now - 600, now - 60).await;
-    crate::operations::dids::role_keys::mark_keys_pending_retirement(
-        &h.state.keys_ks,
-        "plan-removal",
-        &did,
-        &[key_id.as_str()],
-        now,
-    )
-    .await
-    .unwrap();
+    hold_plan(&h, &did, "plan-routine", "removeKey", &key_id).await;
+    mark_leaving(&h, &did, "plan-routine", &[&key_id]).await;
     let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
     let b = serve_v2(
         &h,
@@ -3259,6 +3304,7 @@ async fn vti_ctx_033_a_pending_messaging_retirement_past_overlap_is_not_withdraw
     // LOW-4): the key is withdrawn, and with every other key withdrawn the
     // DID answers `failedPrecondition`.
     hold_revocation(&h, &did, &key_id).await;
+    mark_leaving(&h, &did, "plan-removal", &[&key_id]).await;
     let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
     let b = serve_v2(
         &h,

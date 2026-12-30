@@ -427,6 +427,10 @@ pub fn spawn(
 /// The audit action of a pending retirement resolved without its plan.
 pub const MARK_RESOLVED_ACTION: &str = "did.keys.retirementResolved";
 
+/// The audit action of a key a release withholds because of a pending
+/// retirement whose plan is gone.
+pub const MARK_KEPT_ACTION: &str = "did.keys.retirementKept";
+
 /// What became of a pending retirement whose plan is gone
 /// ([`resolve_orphaned_marks`]).
 #[derive(Debug, Clone, PartialEq, Eq)]

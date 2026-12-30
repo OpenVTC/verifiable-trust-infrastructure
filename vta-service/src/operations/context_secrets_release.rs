@@ -1465,6 +1465,7 @@ async fn scan_keys(
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut fingerprint: Vec<String> = Vec::new();
     let mut leaving: Vec<String> = Vec::new();
+    let mut orphaned: Vec<String> = Vec::new();
     if doc.head.as_ref().is_some_and(|h| deactivated(&h.log)) {
         fingerprint.push("deactivated".into());
     }
@@ -1599,8 +1600,8 @@ async fn scan_keys(
         let held_removal = scheduled == Some(ScheduledState::Retired)
             && pending
             && messaging_of_this_identity
-            && !match pending_for_revocation(deps, &record.key_id).await {
-                Ok(revoking) => revoking,
+            && match pending_removal(deps, &record.key_id).await {
+                Ok(removal) => removal != Some(Removal::Revocation),
                 Err(_) => return Err(("marks-unreadable", record.key_id.clone())),
             };
         if scheduled == Some(ScheduledState::Retired) && !held_removal {
@@ -1617,10 +1618,13 @@ async fn scan_keys(
         if scheduled == Some(ScheduledState::Retiring) || pending {
             fingerprint.push(format!("{kid}|retiring|{}", record.public_key));
             if pending {
-                match pending_for_revocation(deps, &record.key_id).await {
+                match pending_removal(deps, &record.key_id).await {
                     // A revoked key is withheld whatever else is held.
-                    Ok(true) => {}
-                    Ok(false) => leaving.push(kid),
+                    Ok(Some(Removal::Revocation)) => {}
+                    Ok(Some(Removal::Orphaned)) => orphaned.push(record.key_id.clone()),
+                    // Gone since it was read: the change has just ended, and the
+                    // next request reads what it left.
+                    Ok(Some(Removal::Change) | None) => leaving.push(kid),
                     Err(_) => return Err(("marks-unreadable", record.key_id.clone())),
                 }
             }
@@ -1698,6 +1702,7 @@ async fn scan_keys(
         fingerprint: fingerprint.join("\n"),
         withdrawn_only: held_any && withdrawn_only,
         leaving,
+        orphaned,
     })
 }
 
@@ -1746,35 +1751,105 @@ struct KeyScan {
     /// The keys withheld only because an unfinished change, not a revocation,
     /// removes them.
     leaving: Vec<String>,
+    /// The records of keys withheld because of a mark no plan owns any more.
+    orphaned: Vec<String>,
 }
 
-/// Whether a plan whose entry revokes a key (`vta/dids/keys/revoke`, or any
-/// plan with a `revokeKey` change) holds `key_id`'s pending retirement: its
-/// removal records no decryption hold (VTI-KEY-236), so the key is withdrawn,
-/// not withheld. A plan already gone is not read as one; an unreadable mark
-/// or plan is an error.
+/// What a key's pending retirement stands for.
 #[cfg(feature = "webvh")]
-async fn pending_for_revocation(deps: &ExportDeps<'_>, key_id: &str) -> Result<bool, AppError> {
-    use crate::operations::dids::role_keys::{RETIRE_PENDING_PREFIX, RetirementMark};
-    let Some(raw) = deps
-        .keys_ks
-        .get_raw(format!("{RETIRE_PENDING_PREFIX}{key_id}"))
-        .await?
-    else {
-        return Ok(false);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// A plan that revokes a key (`vta/dids/keys/revoke`, or any plan with a
+    /// `revokeKey` change) holds it: its removal records no decryption hold
+    /// (VTI-KEY-236), so the key is withdrawn, not withheld.
+    Revocation,
+    /// Another change holds it, and ends it one way or the other.
+    Change,
+    /// No plan holds it: its plan lapsed, or a restore brought the mark back
+    /// without it. Nothing ends it but an operator, or the reconciler once the
+    /// document no longer lists the key
+    /// (`did_webvh::key_role_reconcile::resolve_orphaned_marks`).
+    Orphaned,
+}
+
+/// What holds `key_id`'s pending retirement, `None` when there is none. A
+/// mark this build cannot read names no plan, so nothing here ends it. A
+/// store that cannot be read is an error.
+#[cfg(feature = "webvh")]
+async fn pending_removal(deps: &ExportDeps<'_>, key_id: &str) -> Result<Option<Removal>, AppError> {
+    use crate::operations::dids::role_keys::{
+        RETIRE_PENDING_PREFIX, RetirementMark, WEBS_ROLE_ROTATION_PREFIX, is_compromise_plan,
     };
-    let mark: RetirementMark = serde_json::from_slice(&raw)?;
+    let row = format!("{RETIRE_PENDING_PREFIX}{key_id}");
+    let Some(raw) = deps.keys_ks.get_raw(row.clone()).await? else {
+        return Ok(None);
+    };
+    let Ok(mark) = serde_json::from_slice::<RetirementMark>(&raw) else {
+        return Ok(Some(Removal::Orphaned));
+    };
     let plans = crate::operations::dids::plans::PlanStore::new(deps.plans_ks);
+    let mut held = false;
     for owner in mark.owners() {
+        // Held by the rotation staged in the identity's record, not by a plan.
+        if owner.preview_id.starts_with(WEBS_ROLE_ROTATION_PREFIX) {
+            held = true;
+            continue;
+        }
         let plan = match plans.get(&owner.preview_id).await? {
             Some(p) => Some(p),
             None => plans.get_quarantined(&owner.preview_id).await?,
         };
-        if plan.is_some_and(|p| crate::operations::dids::role_keys::is_compromise_plan(&p)) {
-            return Ok(true);
+        if let Some(plan) = plan {
+            if is_compromise_plan(&plan) {
+                return Ok(Some(Removal::Revocation));
+            }
+            held = true;
         }
     }
-    Ok(false)
+    if held {
+        return Ok(Some(Removal::Change));
+    }
+    // A plan ends its mark and goes; read in between, it leaves no orphan.
+    Ok(match deps.keys_ks.get_raw(row).await? {
+        Some(now) if now == raw => Some(Removal::Orphaned),
+        Some(_) => Some(Removal::Change),
+        None => None,
+    })
+}
+
+/// Tell the operator that `key_id` of `did` is withheld from this release for
+/// good, and what ends it.
+#[cfg(feature = "webvh")]
+async fn alert_orphaned_mark(
+    deps: &ExportDeps<'_>,
+    refusal: &Refusal<'_>,
+    did: &str,
+    key_id: &str,
+) {
+    let detail = format!(
+        "withheld: a pending retirement whose change is gone holds the key; read the DID's \
+         published document: if it still lists the key and the key is not compromised, stop the \
+         VTA and run `vta key-roles marks lift {key_id} --reason <text>`, otherwise revoke \
+         or rotate the key"
+    );
+    tracing::error!(
+        security_alert = true,
+        did = %did,
+        context = %refusal.context_id,
+        key = %key_id,
+        "{detail}"
+    );
+    vta_audit::record_with_detail_best_effort(
+        deps.audit,
+        crate::operations::did_webvh::key_role_reconcile::MARK_KEPT_ACTION,
+        &refusal.auth.did,
+        Some(key_id),
+        "withheld",
+        Some(refusal.binding),
+        Some(refusal.context_id),
+        Some(&detail),
+    )
+    .await;
 }
 
 /// The DID's key state as [`scan_keys`] reads it, read again from the live
@@ -1887,6 +1962,7 @@ async fn read_did_keys(
         fingerprint,
         withdrawn_only,
         leaving,
+        orphaned,
     } = match scan_keys(deps, &did, &records, &doc, holder).await {
         Ok(scan) => scan,
         Err((condition, key)) => return Err(refusal.deny(condition, Some(&key)).await),
@@ -1949,6 +2025,9 @@ async fn read_did_keys(
         return Err(refusal
             .task(CHANGE_UNFINISHED, Some(&kid), Refused::Unavailable)
             .await);
+    }
+    for key_id in &orphaned {
+        alert_orphaned_mark(deps, refusal, &did, key_id).await;
     }
 
     // `notReleasable`: a key no caller may take (VTI-CTX-033 item 5).
