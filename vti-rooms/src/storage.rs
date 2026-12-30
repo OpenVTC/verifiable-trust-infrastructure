@@ -802,6 +802,113 @@ pub async fn migrate_room_keys(
     Ok(out)
 }
 
+/// A record [`repair_shared_versions`] gave a version of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Reversioned {
+    /// The room.
+    pub room_id: String,
+    /// The record's key.
+    pub key: String,
+    /// The version it shared with another record.
+    pub from: u64,
+    /// The version it has now.
+    pub to: u64,
+}
+
+/// What [`repair_shared_versions`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SharedVersionRepair {
+    /// Records given a version of their own.
+    pub moved: Vec<Reversioned>,
+    /// Records left as they were, missing from listings, as `(room, key, version)`: their
+    /// bodies do not say at which version they were sealed.
+    pub left: Vec<(String, String, u64)>,
+    /// Rooms it could not finish, each with why. The next run tries them again.
+    pub failed: Vec<String>,
+}
+
+/// Give every record that shares its version with another, and so is missing from the
+/// room's listings, a new version. A host that stopped between a record's write and the
+/// room's counter used that version twice. Each host runs this where it runs
+/// [`migrate_room_keys`]: at boot, and after a restore.
+///
+/// It is a change like a curation: only the record's version changes. Its body, the version
+/// its body was sealed at, and the times of record and room stay, since no member did
+/// anything. A member who asks for what is new since their last listing learns of the
+/// record. The new version is above every record, the room's counter and so its last prune.
+///
+/// A sealed body that does not record the version it was sealed at (one stored before that
+/// was kept) is left where it is: readers look for that version below the record's own, but
+/// only so far, and moving the record could put its body out of reach. It is still read by
+/// key, and writing it again lists it.
+///
+/// A mirror is left alone: its versions are the primary's to assign. The primary repairs
+/// its own copy, and the mirror's next pull brings the record at its new version. So is a
+/// room its owner archived, which nothing changes until it is unarchived.
+///
+/// Holds each room's record lock while it works on that room. Safe to stop and run again.
+pub async fn repair_shared_versions(
+    rooms: &KeyspaceHandle,
+    records: &KeyspaceHandle,
+    files: &crate::blobs::BlobHost,
+) -> Result<SharedVersionRepair, AppError> {
+    let mut out = SharedVersionRepair::default();
+    for key in rooms.prefix_keys(ROOMS_PREFIX).await? {
+        let Some(room_id) = key
+            .strip_prefix(ROOMS_PREFIX.as_bytes())
+            .and_then(|id| std::str::from_utf8(id).ok())
+        else {
+            continue;
+        };
+        let _lock = files.records_lock(room_id).await;
+        if let Err(e) = repair_room(rooms, records, room_id, &mut out).await {
+            out.failed.push(format!("{room_id}: {e}"));
+        }
+    }
+    Ok(out)
+}
+
+/// [`repair_shared_versions`] for one room, whose record lock the caller holds.
+async fn repair_room(
+    rooms: &KeyspaceHandle,
+    records: &KeyspaceHandle,
+    room_id: &str,
+    out: &mut SharedVersionRepair,
+) -> Result<(), AppError> {
+    let room = get_room(rooms, room_id).await?;
+    if room.is_mirror() || room.is_frozen() {
+        return Ok(());
+    }
+    let (unlisted, highest) = index::unlisted(records, room_id).await?;
+    let mut next = room.next_version.max(highest + 1);
+    for (from, key) in unlisted {
+        let Some((mut record, raw)) = get_record_with_bytes(records, room_id, &key).await? else {
+            continue;
+        };
+        if record.sealed.is_some() && record.sealed_version.is_none() {
+            out.left.push((room_id.to_string(), key, from));
+            continue;
+        }
+        // The counter first: a stop before the record is written leaves a gap, which costs
+        // nothing, and the record still unlisted for the next run.
+        let to = next;
+        next += 1;
+        take_version(rooms, room_id, to, room.updated_at).await?;
+        record.version = to;
+        // No old version row to remove: that row is the other record's, or gone.
+        write_record_if_unchanged(records, room_id, Some(raw), None, &record).await?;
+        out.moved.push(Reversioned {
+            room_id: room_id.to_string(),
+            key,
+            from,
+            to,
+        });
+    }
+    Ok(())
+}
+
 /// What [`purge_room_rows`] removed, by kind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PurgedRows {
