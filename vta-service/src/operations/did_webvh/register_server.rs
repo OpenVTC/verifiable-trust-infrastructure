@@ -275,6 +275,7 @@ pub async fn register_did_with_server(
             })?;
             let (response, account) = super::register_account_on_server(
                 deps,
+                auth,
                 vta_did_value,
                 &server,
                 domain,
@@ -290,6 +291,7 @@ pub async fn register_did_with_server(
         None => {
             let response = super::register_did_atomic_on_server(
                 deps,
+                auth,
                 vta_did_value,
                 &server,
                 &request_path,

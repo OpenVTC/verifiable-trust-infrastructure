@@ -1353,7 +1353,12 @@ When adding a flow, add it here and a line to the root index.
 - **Invariants to preserve**: authority is the room's own chain — `credentialWrite`, the
   room scope, a key the caller may name and the owner persona's `admin` grant
   (`HostCall::as_owner`), exactly as `revoke` — **never** delete-identifier or
-  context-admin authority over the room's DID (VTI-VTA-021), and nothing in
+  context-admin authority over the room's DID (VTI-VTA-021). That is for a data room,
+  known by the document in its first log entry (`operations::room_retirement_rights`):
+  any other DID, one a context acts as and the VTA's own ask for what a change to them
+  does, on every request with a step left, and the retry owner carries on only a record
+  whose `asked` covers what the DID asks for now. A new way to end a DID asks the same.
+  Nothing in
   `did_webvh::deactivation` checks who asks, so no other caller may reach it without
   deciding that itself. Order is the spec's: `noSigningKey`, `noAuthority`,
   `notDeactivatable` before anything is signed (a serverless log under pre-rotation is

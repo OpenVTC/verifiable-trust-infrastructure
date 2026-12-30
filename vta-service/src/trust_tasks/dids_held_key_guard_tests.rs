@@ -344,6 +344,28 @@ async fn vti_key_233_a_webvh_rotation_of_a_held_did_needs_the_acknowledgement() 
     refused_with(&b, holder_guard::Family::Webvh.would_strand_transport());
 }
 
+/// The VTA's own log is not guarded, also where the VTA is configured with that
+/// log's did:scid. A log of the same identity at another address is.
+#[tokio::test]
+async fn a_webvh_change_is_unguarded_for_the_own_log_alone() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    provisioned(&h, &did).await;
+    let id = vta_webvh::webvh_store::ScidIdentity::of(&did, true, true).unwrap();
+    vta_webvh::webvh_store::store_scid_identity(&h.state.webvh_ks, &id)
+        .await
+        .unwrap();
+    let scid = did.split(':').nth(2).unwrap();
+    let elsewhere = format!("did:webvh:{scid}:elsewhere.example");
+    let held = holder_guard::Family::Webvh.held_elsewhere();
+    for (own, guarded) in [(&did, false), (&id.scid_did, false), (&elsewhere, true)] {
+        h.state.config.write().await.vta_did = Some(own.clone());
+        let b = call_as(&h, &sa, ROTATE_KEYS, json!({ "did": did })).await;
+        assert_eq!(b.to_string().contains(held), guarded, "{own}: {b}");
+    }
+}
+
 /// VTI-KEY-233: `vta/webvh/dids/update` on a held DID is refused when its
 /// document drops a key, and only then; acknowledged, it is applied.
 #[tokio::test]

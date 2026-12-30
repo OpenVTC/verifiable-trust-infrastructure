@@ -108,6 +108,7 @@ use crate::error::AppError;
 use crate::keys::seeds::get_active_seed_id;
 use crate::keys::{self, KeyType as SdkKeyType, encode_private_multibase};
 use crate::operations::dids::holder_record::{self, Owner, other_owner};
+use crate::operations::key_authority::Change;
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
@@ -145,6 +146,9 @@ pub struct DeleteCascadeDeps<'a> {
     /// copies, so removing our record would destroy the only means of revoking
     /// them. See [`vta_keyspaces::DidDeleteEffect`].
     pub issued_credentials_ks: &'a KeyspaceHandle,
+    /// The secrets of internal keys, which go with their records. Those of
+    /// imported keys are in [`WebvhDeps::imported_ks`].
+    pub internal_ks: &'a KeyspaceHandle,
 }
 
 pub struct WebvhDeps<'a> {
@@ -234,6 +238,7 @@ impl<'a> WebvhDeps<'a> {
                 acl_ks: &s.acl_ks,
                 sessions_ks: &s.sessions_ks,
                 issued_credentials_ks: &s.issued_credentials_ks,
+                internal_ks: &s.internal_ks,
             }),
             audit: &s.audit_sink,
             key_engine: &s.key_engine,
@@ -267,6 +272,7 @@ impl<'a> WebvhDeps<'a> {
                 acl_ks: &s.acl_ks,
                 sessions_ks: &s.sessions_ks,
                 issued_credentials_ks: &s.issued_credentials_ks,
+                internal_ks: &s.internal_ks,
             }),
             audit: &s.audit_sink,
             key_engine: &s.key_engine,
@@ -1111,13 +1117,11 @@ pub(crate) async fn ensure_may_mint(
     acl_ks: Option<&KeyspaceHandle>,
     auth: &AuthClaims,
 ) -> Result<(), AppError> {
-    use vti_common::acl::{Capability, entry_has_capability, get_acl_entry, role_has_capability};
+    use vti_common::acl::{Capability, get_acl_entry};
 
     let may_mint = match acl_ks {
         Some(ks) => match get_acl_entry(ks, &auth.did).await {
-            Ok(Some(entry)) => entry_has_capability(&entry, Capability::KeyMint),
-            // No entry: the role decides, as it does at every other gate.
-            Ok(None) => role_has_capability(&auth.role, Capability::KeyMint),
+            Ok(entry) => auth.holds(entry.as_ref(), Capability::KeyMint),
             // A store error must not become a grant.
             Err(e) => {
                 tracing::error!(
@@ -1127,7 +1131,8 @@ pub(crate) async fn ensure_may_mint(
                 false
             }
         },
-        None => role_has_capability(&auth.role, Capability::KeyMint),
+        // No entries to read: only claims that stand without one.
+        None => auth.holds(None, Capability::KeyMint),
     };
     if may_mint {
         Ok(())
@@ -1278,6 +1283,68 @@ async fn require_importable(
     )))
 }
 
+/// Whether a DID made with `params` takes in a key the caller chose: a document
+/// or a log of the caller's lists what it likes, and whoever imported a key has
+/// it outside this VTA. Keys derived by the caller of this function are this
+/// VTA's own.
+async fn change_of_create(
+    keys_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    params: &CreateDidWebvhParams,
+) -> Result<Change, AppError> {
+    if params.did_document.is_some() || params.did_log.is_some() {
+        return Ok(Change::TakesIn);
+    }
+    for id in [&params.signing_key_id, &params.ka_key_id]
+        .into_iter()
+        .flatten()
+    {
+        // By the name the caller gave it, as the creation finds it.
+        let key = crate::operations::keys::load_record_in_caller_scope(keys_ks, auth, id).await?;
+        if key.origin == KeyOrigin::Imported {
+            return Ok(Change::TakesIn);
+        }
+    }
+    Ok(Change::Other)
+}
+
+/// Ask the caller for the rights to make a DID as `change` says, and to make it
+/// its context's.
+async fn require_rights_to_create(
+    contexts_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    params: &CreateDidWebvhParams,
+    change: Change,
+    of_a_service: bool,
+) -> Result<(), AppError> {
+    if change == Change::TakesIn {
+        crate::operations::key_authority::require(
+            auth,
+            Some(&params.context_id),
+            None,
+            change,
+            "a DID made with a key of the caller's",
+        )
+        .await?;
+    }
+    if params.set_primary
+        && let Some(ctx) = crate::contexts::get_context(contexts_ks, &params.context_id).await?
+        // A service that names its context's first DID is judged by
+        // `context_did_create_entry`; it names none for this VTA's own context.
+        && (!of_a_service || ctx.id == key_roles::OWN_IDENTITY_CONTEXT)
+    {
+        crate::operations::key_authority::require_context_did(
+            auth,
+            &ctx,
+            None,
+            change,
+            "a new DID for a context",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub async fn create_did_webvh(
     deps: &CreateDidWebvhDeps<'_>,
     auth: &AuthClaims,
@@ -1386,6 +1453,18 @@ pub async fn create_did_webvh(
             params.context_id
         )));
     }
+
+    // A key the caller chose stands for the new DID outside this VTA, as one put
+    // into a document later does (`operations::key_authority`).
+    let change = change_of_create(keys_ks, auth, &params).await?;
+    require_rights_to_create(
+        contexts_ks,
+        auth,
+        &params,
+        change,
+        did_create_entry.is_some(),
+    )
+    .await?;
 
     // Template is mutually exclusive with raw did_document / did_log — it
     // renders into did_document, so specifying both would ambiguously
@@ -1721,7 +1800,19 @@ pub async fn create_did_webvh(
     // made (`method_ids`).
     if let Some(record) = &template_record {
         let slots: Vec<&str> = key_slots.keys().map(String::as_str).collect();
-        method_ids::check_template(record, &params.template_vars, &slots, config, &ctx)?;
+        // A template names no other key, or the caller needs the rights for one:
+        // its variables are the caller's.
+        if method_ids::check_template(record, &params.template_vars, &slots, config, &ctx)? {
+            let change = Change::TakesIn;
+            require_rights_to_create(
+                contexts_ks,
+                auth,
+                &params,
+                change,
+                did_create_entry.is_some(),
+            )
+            .await?;
+        }
     }
 
     // Load or derive entity keys
@@ -2199,6 +2290,9 @@ pub async fn create_did_webvh(
         .chain(&ml_kem_key)
         .map(|k| (k.slot.clone(), k.public_multibase.clone()))
         .collect();
+    // Asked once, here: the host was asked for an address above, and nothing
+    // is recorded or published yet.
+    crate::auth::standing::recheck(auth).await?;
     // Read from the document as published, where every placeholder is
     // filled in, and each method that carries one of these keys must be one of
     // this DID's (`method_ids`): a record is stored under its id.
@@ -2856,6 +2950,14 @@ pub async fn delete_did_webvh_with(
     // local key cleanup of DIDs owned by other contexts on the same
     // VTA. Answered as NotFound, as `vta/webvh/dids/delete/1.0` declares.
     hide_unreachable(auth, &record.context_id, did)?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        Some(&record.did),
+        crate::operations::key_authority::Change::Other,
+        "a DID deletion",
+    )
+    .await?;
 
     // The entry of an access-control subject goes with its DID, so whoever
     // deletes the DID must be able to write the entry.
@@ -3034,7 +3136,20 @@ pub async fn delete_did_webvh_with(
             );
             continue;
         }
-        crate::operations::key_custody::delete_key_record(deps.keys_ks, &key_id).await?;
+        let secrets = crate::operations::keys::KeySecrets {
+            imported_ks: deps.imported_ks,
+            internal_ks: cascade.internal_ks,
+            engine: Some(deps.key_engine),
+        };
+        crate::operations::keys::delete_key_with_secret(
+            deps.keys_ks,
+            secrets,
+            deps.audit,
+            &auth.did,
+            &key_id,
+            channel,
+        )
+        .await?;
     }
 
     // Remove local DID record and log
@@ -3503,6 +3618,9 @@ const DID_DELETE_REACHES: &[(&str, vta_keyspaces::DidDeleteEffect)] = {
         // The DID's key records and its own log.
         (crate::keyspaces::KEYS, Cascade),
         (crate::keyspaces::WEBVH, Cascade),
+        // The stored secrets of its internal and imported keys.
+        (crate::keyspaces::INTERNAL_KEYS, Cascade),
+        (crate::keyspaces::IMPORTED_SECRETS, Cascade),
         // The authorization that named it, and the sessions already issued on it.
         (crate::keyspaces::ACL, Cascade),
         (crate::keyspaces::SESSIONS, Cascade),
@@ -3600,10 +3718,10 @@ mod tests {
             did: "did:key:z6MkCtxAAdmin".to_string(),
             role: Role::Admin,
             allowed_contexts: vec!["ctx-a".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
 
@@ -3626,10 +3744,10 @@ mod tests {
             did: "did:key:z6MkCtxBAdmin".to_string(),
             role: Role::Admin,
             allowed_contexts: vec!["ctx-b".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         hide_unreachable(&auth_b, &record.context_id, did)
@@ -3641,10 +3759,10 @@ mod tests {
             did: did.to_string(),
             role,
             allowed_contexts: vec!["acme".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         }
     }

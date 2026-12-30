@@ -1408,6 +1408,89 @@ async fn verify_vp_token_accepts_a_holder_bound_bbs_pseudonym() {
     );
 }
 
+/// The purpose the issuer signed under counts too: a presentation of a proof
+/// made for anything but `assertionMethod` is refused.
+#[cfg(feature = "bbs")]
+#[tokio::test]
+async fn verify_vp_token_refuses_a_bbs_proof_for_another_purpose() {
+    use affinidi_bbs as bbs;
+    use affinidi_data_integrity::bbs_2023_transform as tx;
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+
+    let issuer = "did:web:bbs-purpose.example";
+    let vm = format!("{issuer}#bbs-key-0");
+    let sk = bbs::keygen(b"vtc-purpose-key-material-32bytes", b"").unwrap();
+    let pk = bbs::sk_to_pk(&sk);
+    let key = affinidi_crypto::bls12381::g2_pub_to_did_key(&pk.to_bytes());
+    let doc = json!({
+        "id": issuer,
+        "verificationMethod": [{
+            "id": vm,
+            "type": "Multikey",
+            "controller": issuer,
+            "publicKeyMultibase": key.trim_start_matches("did:key:"),
+        }],
+        "assertionMethod": [vm],
+    });
+    let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    resolver
+        .add_did_document(issuer, serde_json::from_value(doc).unwrap())
+        .await;
+
+    let nonce = "vtc-challenge-xyz";
+    for (purpose, accepted) in [("assertionMethod", true), ("authentication", false)] {
+        let mut vc = json!({
+            "@context": [
+                "https://www.w3.org/ns/credentials/v2",
+                "https://www.w3.org/ns/credentials/examples/v2"
+            ],
+            "type": ["VerifiableCredential", "MembershipCredential"],
+            "issuer": issuer,
+            "validFrom": "2020-01-01T00:00:00Z",
+            "credentialSubject": { "id": "did:key:zApplicant", "memberLevel": "gold" }
+        });
+        let mut proof = json!({
+            "type": "DataIntegrityProof",
+            "cryptosuite": "bbs-2023",
+            "created": "2020-01-01T00:00:00Z",
+            "verificationMethod": vm,
+            "proofPurpose": purpose,
+            "@context": vc["@context"],
+        });
+        let value = tx::create_base_proof_value(
+            &vc,
+            &proof,
+            &["/@context", "/type", "/issuer", "/credentialSubject/id"],
+            &sk,
+            &pk,
+            b"vtc-bbs-test-hmac-key-32-bytes!!",
+        )
+        .unwrap();
+        proof.as_object_mut().unwrap().remove("@context");
+        proof["proofValue"] = json!(value);
+        vc["proof"] = proof;
+        let derived = tx::create_derived_proof(
+            &vc,
+            &["/credentialSubject/memberLevel"],
+            nonce.as_bytes(),
+            &pk,
+        )
+        .unwrap();
+
+        let outcome = verify_vp_token(
+            &json!({ "membership": derived }),
+            "did:web:vtc.example",
+            nonce,
+            Some(&resolver),
+            vti_rooms::clock::now(),
+        )
+        .await;
+        assert_eq!(outcome.is_ok(), accepted, "{purpose}: {:?}", outcome.err());
+    }
+}
+
 #[cfg(feature = "bbs")]
 #[tokio::test]
 async fn verify_vp_token_rejects_a_bbs_presentation_with_a_wrong_nonce() {

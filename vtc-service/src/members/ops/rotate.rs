@@ -406,6 +406,24 @@ pub(crate) async fn rotate_inner(
         ))
         .into());
     }
+    // A DID with a member record, a former member's included, cannot take this
+    // member's: refused before anything moves.
+    if get_member(&state.members_ks, &new_did).await?.is_some() {
+        return Err(AppError::Conflict(format!(
+            "newDid {new_did} already has a member record — refusing to clobber"
+        ))
+        .into());
+    }
+    // Nor one with a directory entry: the member's own card could not follow.
+    if crate::directory::cards::entry_of(state.directory.ks(), &new_did)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Conflict(format!(
+            "newDid {new_did} already has a directory entry — refusing to clobber"
+        ))
+        .into());
+    }
     crate::acl::moves::check_target(&state.acl_ks, &old_did, &new_did).await?;
     // The member's election tickets follow them (VTI-VOT-022), before anything
     // moves — and only once nothing is left that could refuse the move, so a
@@ -444,25 +462,15 @@ pub(crate) async fn rotate_inner(
         }
     }
 
-    // 8. Move the Member row. Same swap discipline. Skipped when no
-    // member row exists (member-less rotation is rare but legal).
-    if let Some(mut m) = get_member(&state.members_ks, &old_did).await? {
-        m.did = new_did.clone();
-        let member_moved = state
-            .members_ks
-            .swap(
-                format!("members:{}", old_did).into_bytes(),
-                format!("members:{}", new_did).into_bytes(),
-                &m,
-            )
-            .await?;
-        if !member_moved {
-            return Err(AppError::Conflict(format!(
-                "member row for newDid {} was created mid-rotation",
-                new_did
-            ))
-            .into());
-        }
+    // 8. Move the Member row. Skipped when no member row exists (member-less
+    // rotation is rare but legal).
+    if crate::members::storage::move_member(&state.members_ks, &old_did, &new_did).await?
+        == crate::members::storage::MemberMove::TargetExists
+    {
+        return Err(AppError::Conflict(format!(
+            "member row for newDid {new_did} was created mid-rotation"
+        ))
+        .into());
     }
 
     // Held until here, so nobody is removed under one DID and kept under the other.
@@ -512,6 +520,7 @@ pub(crate) async fn rotate_inner(
             }),
         )
         .await?;
+    crate::acl::moves::settle(&state.acl_ks, &old_did, &new_did).await?;
 
     info!(
         old_did = %old_did,

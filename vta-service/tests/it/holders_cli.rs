@@ -311,10 +311,10 @@ async fn a_recorded_owner_survives_a_backup_round_trip() {
         did: "did:key:z6MkAdmin".into(),
         role: vti_common::acl::Role::Admin,
         allowed_contexts: Vec::new(),
-        session_id: "backup".into(),
+        session_id: "internal:backup".into(),
         access_expires_at: 0,
         issued_at: 0,
-        amr: Vec::new(),
+        amr: vec!["internal".into()],
         acr: String::new(),
     };
     let envelope = {

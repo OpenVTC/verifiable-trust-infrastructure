@@ -311,6 +311,7 @@ async fn anonymous_seat(
     operation: Operation,
 ) -> Result<Value, vti_common::error::AppError> {
     let caller = crate::operations::pcs::Caller {
+        auth,
         did: &auth.did,
         channel: super::TRANSPORT_TRUST_TASK,
     };

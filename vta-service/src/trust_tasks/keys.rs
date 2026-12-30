@@ -1689,10 +1689,10 @@ mod key_export_tests {
             did: did.into(),
             role,
             allowed_contexts: vec!["acme".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         }
     }
@@ -1910,6 +1910,8 @@ mod import_wrapping_key_tests {
             did,
             role,
             allowed_contexts: vec![],
+            session_id: "internal:test".into(),
+            amr: vec!["internal".into()],
             ..Default::default()
         };
         let out = super::super::dispatch_trust_task_core(

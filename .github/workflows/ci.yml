@@ -1702,8 +1702,13 @@ jobs:
       # a secrets backend is *not* compiled in, so `--all-features` is the one
       # build where they cannot pass. That is the tests being right about the
       # feature, not a combination worth fixing.
-      - name: vta-sdk all-features (test)
-        run: cargo test -p vta-sdk --all-features --no-fail-fast
+      #
+      # The vault's BBS tests need `bbs`, which is off by default, and no other
+      # job runs them. Here because this step has built the BBS library already.
+      - name: vta-sdk all-features, vta-vault bbs (test)
+        run: |
+          cargo test -p vta-sdk --all-features --no-fail-fast
+          cargo test -p vta-vault --features bbs --no-fail-fast --lib
 
       # The fleet (`BAKE_CONFIG=false`) tenant-overlay path. `tenant-overlay` is
       # not a default feature of `vta-tee` and nothing in the default workspace

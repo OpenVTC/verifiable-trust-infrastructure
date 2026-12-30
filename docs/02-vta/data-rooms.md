@@ -1452,10 +1452,12 @@ community's ACL or a session.
   file of a few chunks used to exhaust, for everyone behind the same address. A
   `rooms/*` document is charged on what it proves:
   1. **Before anything is verified**, to its address's room ceiling
-     (limiter `room-address`). A document that then fails to verify, or that its
-     room does not authorize, costs that ceiling 25 more, so an address sending
-     documents nothing authorizes is held to about four a second once its burst
-     is spent.
+     (limiter `room-address`). A document whose signer no room here has authorized
+     from that address in the last hour is charged to the address's budget for
+     strangers instead, of the same size and with the same limiter name. If it then fails
+     to verify, or its room does not authorize it, it costs that budget 25 more. So
+     an address sending documents nothing authorizes is held to about four a second
+     once its burst is spent, and the members behind the same address go on.
   2. **Once the room has authorized it**, before the work, to the presenter's
      budget in that room (`room-presenter`) — or, for an upload or download
      chunk, once the presenter is shown to hold that transfer, to its transfer
@@ -2654,6 +2656,19 @@ because you may update or delete identifiers in the room's trust context, which
 retiring does not need. Nothing the room issued keeps working, at any host you
 name, and the room can never issue, sign or be updated again.
 
+Your VTA knows a data room by the document its DID was made with, the one the `room`
+template renders. Retiring any other DID is a change to that DID, and asks for what
+such a change does: `key-mint`, as an administrator of the DID's trust context
+(`permissionDenied`, and the answer says so). A room made without the template, or
+from another DID you already had, is one of those. So is a room whose DID a trust
+context acts as. Your VTA's own DID asks for an administrator of the whole VTA whose
+entry is not narrowed. If the DID has an access-control entry, you must be able to write
+that entry too, as to delete the DID. That is asked when you request the retirement: an
+entry the DID is given after that does not stop it. An approval does not stand in for any of this:
+whoever asks for the retirement holds it. A retirement that stopped part way asks again when you repeat
+it, and your VTA carries it on by itself only if whoever asked for it held this. Such
+a retirement recorded by an earlier version waits for a repeat by somebody who does.
+
 ```bash
 pnm rooms retire <room-did> --signing-key <room's key> \
     --host <host-did> [--host <mirror-did>]... [--reason "the deal closed"]
@@ -2711,7 +2726,8 @@ It asks first; without a terminal it refuses unless `--yes` is given. In order:
    its identifier or in its owner namespace, found by reading them all rather than
    by name — only once the list and the deactivation are kept, and their
    derivation paths are refused from then on, so no key of the room is derived
-   again. The identifier's record and log stay on your VTA: withdrawing them is an
+   again. A key of another context is that context's and is kept, whatever its name.
+   The identifier's record and log stay on your VTA: withdrawing them is an
    administrator's act.
 
 The answer is success whatever the deliveries did; each host is reported

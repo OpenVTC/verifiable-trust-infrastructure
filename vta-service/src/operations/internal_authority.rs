@@ -94,18 +94,43 @@ impl InternalAuthority {
         if context_id.is_empty() {
             return None;
         }
-        let actor = self.audit_actor();
-        Some(crate::auth::AuthClaims {
-            did: actor.clone(),
-            role: crate::acl::Role::Admin,
-            allowed_contexts: vec![context_id.to_string()],
-            // No session and no wire factor: the authority is this process.
-            session_id: actor,
-            access_expires_at: 0,
-            issued_at: 0,
-            amr: vec!["internal".to_string()],
-            acr: String::new(),
-        })
+        Some(claims_in(&self.audit_actor(), context_id))
+    }
+}
+
+/// The claims for a background step this VTA takes as `actor`: an administrator
+/// of `context_id` alone. The step has no caller whose entry could be read, and
+/// these claims say so ([`AuthClaims::is_internal_principal`]). Each file that
+/// makes them is listed in `tests/it/internal_claims_census.rs`.
+///
+/// [`AuthClaims::is_internal_principal`]: crate::auth::AuthClaims::is_internal_principal
+pub(crate) fn claims_in(actor: &str, context_id: &str) -> crate::auth::AuthClaims {
+    let mut claims = claims_everywhere(actor);
+    if context_id.is_empty() {
+        // An empty list would be every context: none instead.
+        claims.role = crate::acl::Role::Monitor;
+    } else {
+        claims.allowed_contexts = vec![context_id.to_string()];
+    }
+    claims
+}
+
+/// [`claims_in`] for a step over records of every context, or of none.
+pub(crate) fn claims_everywhere(actor: &str) -> crate::auth::AuthClaims {
+    crate::auth::AuthClaims {
+        did: actor.to_string(),
+        role: crate::acl::Role::Admin,
+        allowed_contexts: Vec::new(),
+        // No session and no wire factor: the authority is this process.
+        session_id: if actor.starts_with("internal:") {
+            actor.to_string()
+        } else {
+            format!("internal:{actor}")
+        },
+        access_expires_at: 0,
+        issued_at: 0,
+        amr: vec!["internal".to_string()],
+        acr: String::new(),
     }
 }
 
@@ -131,6 +156,18 @@ mod tests {
         assert!(claims.has_context_access("ops"));
         assert!(!claims.has_context_access("payroll"));
         assert!(!claims.is_super_admin());
+        assert!(claims.stands_without_entry());
+    }
+
+    #[test]
+    fn background_claims_keep_their_actor_and_never_widen() {
+        let scoped = super::claims_in("vta:step", "ops");
+        assert_eq!(scoped.did, "vta:step");
+        assert!(scoped.is_internal_principal());
+        assert!(scoped.has_context_access("ops") && !scoped.has_context_access("payroll"));
+        assert!(super::claims_everywhere("vta:step").is_super_admin());
+        let none = super::claims_in("vta:step", "");
+        assert!(none.require_admin().is_err() && !none.has_context_access("ops"));
     }
 
     #[test]

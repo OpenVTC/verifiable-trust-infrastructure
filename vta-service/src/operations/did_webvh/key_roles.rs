@@ -691,6 +691,18 @@ async fn preview(
     // The document's non-key members, before any key is minted, so a
     // template-variable mistake costs nothing.
     let non_key = render_non_key(deps, request, ctx, template)?;
+    // The keys are the VTA's; a controller other than the DID is not, and it
+    // may change the DID (`operations::key_authority`).
+    if super::method_ids::names_another_key(&non_key) {
+        crate::operations::key_authority::require(
+            auth,
+            Some(&ctx.id),
+            None,
+            crate::operations::key_authority::Change::TakesIn,
+            "a DID that has another controller",
+        )
+        .await?;
+    }
     // `vta/dids/create/1.5` item 8: the posture suite's keys beside the
     // layout's, for the channels the document has.
     let layout: Vec<(IdentityKeyRole, KeyType)> = requests
@@ -1274,6 +1286,11 @@ async fn apply(
         }
     };
 
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        plans.release(claimed).await?;
+        return Err(e.into());
+    }
+
     // R2.1: the remote effect first. A failure commits nothing, so the plan
     // goes back, approval and all, for the same request to try again; the
     // attempt is counted, so a lapse never destroys its keys before its host
@@ -1786,16 +1803,9 @@ pub async fn create_own_identity(
     }
 
     // The node itself, scoped to its own context: never a super-admin.
-    let auth = AuthClaims {
-        did: authority.actor().into(),
-        role: crate::acl::Role::Admin,
-        allowed_contexts: vec![OWN_IDENTITY_CONTEXT.into()],
-        session_id: authority.actor().into(),
-        access_expires_at: 0,
-        issued_at: 0,
-        amr: vec![authority.method().into()],
-        acr: String::new(),
-    };
+    let mut auth =
+        crate::operations::internal_authority::claims_in(authority.actor(), OWN_IDENTITY_CONTEXT);
+    auth.amr.push(authority.method().into());
     let level = KeyAssuranceLevel::RoleSeparated;
     let template = own_identity_template(&spec.services, spec.ml_kem, authority.actor())?;
     let applied = super::presentation::decide(
@@ -2385,6 +2395,12 @@ pub(crate) async fn create_provisioned_identity(
             return Err(AppError::Internal("the creation plan holds no entry".into()).into());
         }
     };
+
+    // The preview may have waited for the host.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        plans.release(claimed).await?;
+        return Err(e.into());
+    }
 
     // R2.1: the remote effect first. A failed publish leaves nothing
     // committed; the plan goes back, for a resubmission to claim. If it
