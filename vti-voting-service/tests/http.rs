@@ -628,7 +628,7 @@ async fn doc_at(
 }
 
 async fn signed_by(answer: &Value) -> String {
-    vti_common::auth::verify_trust_task_proof_value(
+    vti_common::auth::verify_trust_task_issuer(
         answer,
         &vti_common::auth::TrustTaskVmResolver::did_key_only(),
     )

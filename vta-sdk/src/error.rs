@@ -8,6 +8,15 @@ pub(crate) fn instant_text(t: std::time::SystemTime) -> String {
     affinidi_time::format_rfc3339(t).unwrap_or_else(|_| format!("{t:?}"))
 }
 
+/// `tsp: …; didcomm: …`, for [`VtaError::NotReached`].
+fn attempts_text(attempts: &[(crate::protocol::matching::Protocol, VtaError)]) -> String {
+    let each: Vec<String> = attempts
+        .iter()
+        .map(|(protocol, e)| format!("{protocol}: {e}"))
+        .collect();
+    each.join("; ")
+}
+
 /// Errors returned by VTA SDK client operations.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -122,6 +131,25 @@ pub enum VtaError {
     RepliesNotArriving {
         /// Reply timeouts in a row, this one included.
         consecutive_timeouts: u32,
+    },
+
+    /// None of the transports allowed brought the caller what it asked for, and
+    /// on at least one the VTA was not heard from.
+    ///
+    /// Raised by [`crate::integration`] when it steps from one transport to the
+    /// next. `attempts` holds each transport's own error, in the order tried.
+    /// The last may be a refusal, and is not to be read as the VTA's verdict on
+    /// the credential ([`Self::is_auth`] is `false`): a VTA may refuse over REST
+    /// what it answers over TSP or DIDComm, the release of private keys above
+    /// all. A refusal on the first transport the VTA was heard from is returned
+    /// as itself.
+    #[error(
+        "the VTA could not be used over any transport: {}",
+        attempts_text(attempts)
+    )]
+    NotReached {
+        /// Each transport tried, with its error.
+        attempts: Vec<(crate::protocol::matching::Protocol, VtaError)>,
     },
 
     /// Remote endpoint returned a DIDComm problem-report whose `code`
@@ -936,6 +964,11 @@ impl VtaError {
                 "The VTA's TSP mediator is unreachable or rejected the frame. Retry, or \
                  reach the VTA over another transport: `--transport didcomm` / \
                  `--transport rest`.",
+            ),
+            Self::NotReached { .. } => Some(
+                "Each transport's own error is in the message. Start with the first: a \
+                 later refusal may only mean that the VTA does not answer this request over \
+                 that transport.",
             ),
             Self::DeliveryRefused { .. } => Some(
                 "The mediator is up but does not accept messages for this recipient. If it \

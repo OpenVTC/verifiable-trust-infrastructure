@@ -47,20 +47,23 @@ async fn seed_admin_and_token(
         amr: vec!["did".into()],
         acr: String::new(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
     store_session(&ctx.sessions_ks, &session).await.unwrap();
 
-    let claims = ctx.jwt_keys.new_claims(
-        did.into(),
-        session_id.into(),
-        "admin".into(),
-        contexts,
-        900,
-        false,
-    );
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            did.into(),
+            session_id.into(),
+            "admin".into(),
+            contexts,
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     ctx.jwt_keys.encode(&claims).unwrap()
 }
 

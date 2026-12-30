@@ -32,7 +32,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{AclEntry, acl_key};
 use crate::error::AppError;
-use crate::store::{Batch, KeyspaceHandle};
+use crate::store::{Batch, BatchOutcome, KeyspaceHandle};
+
+/// How often a holder row is read again when another writer changed it.
+const HOLDER_WRITE_ATTEMPTS: usize = 8;
 
 /// The key head of a holder-of-record row.
 pub const SECRETS_HOLDER_PREFIX: &str = "acl-secrets-holder:";
@@ -68,6 +71,27 @@ pub struct SecretsHolder {
     pub subject: String,
     /// The DID whose keys were delivered.
     pub did: String,
+    /// When this entry first took delivery of the DID's keys, in epoch
+    /// seconds. Absent on a row written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_released_at: Option<u64>,
+    /// What the holder last proved it had loaded; absent until it proves
+    /// anything. A delivery proves nothing, and leaves this as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<ConfirmedKeys>,
+}
+
+/// The keys a holder of record last proved it holds (VTI-KEY-227): public
+/// identifiers only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmedKeys {
+    /// The key ids it proved possession of.
+    pub keys: Vec<String>,
+    /// The digest of the bundle it loaded them from.
+    pub bundle_digest: String,
+    /// When this node checked the proof, in epoch seconds.
+    pub at: u64,
 }
 
 impl SecretsHolder {
@@ -81,6 +105,8 @@ impl SecretsHolder {
             entry: entry.into(),
             subject: subject.into(),
             did: did.into(),
+            first_released_at: None,
+            confirmed: None,
         }
     }
 }
@@ -113,23 +139,89 @@ pub struct CapabilityRemoval {
 /// when the entry changed or went meanwhile; nothing is written, and the
 /// release is refused. Written before the keys leave (VTI-CTX-035). Changes
 /// the entry's holder generation in the same batch.
+///
+/// A row already there keeps its first release and what the holder last
+/// proved: a repeated delivery is neither a first one nor a proof. Read and
+/// written compare-and-set, so a proof recorded meanwhile is not lost.
 pub async fn mark_secrets_holder(
     acl: &KeyspaceHandle,
     holder: &SecretsHolder,
     entry_bytes: Vec<u8>,
 ) -> Result<bool, AppError> {
-    let mut batch = Batch::new();
-    batch.require_unchanged(acl_key(&holder.subject), entry_bytes);
-    batch.insert(holder_key(&holder.entry, &holder.did), holder)?;
-    batch.insert_raw(
-        generation_key(&holder.entry),
-        uuid::Uuid::new_v4().to_string().into_bytes(),
-    );
-    if !acl.apply_batch(batch).await?.is_applied() {
-        return Ok(false);
+    let key = holder_key(&holder.entry, &holder.did);
+    for _ in 0..HOLDER_WRITE_ATTEMPTS {
+        let previous = acl.get_raw(key.clone()).await?;
+        let mut row = holder.clone();
+        match &previous {
+            // An unreadable row is replaced: a delivery is about to happen,
+            // and it must be on record whatever the old row said.
+            Some(raw) => {
+                if let Ok(old) = serde_json::from_slice::<SecretsHolder>(raw) {
+                    row.first_released_at = old.first_released_at;
+                    row.confirmed = old.confirmed;
+                }
+            }
+            None => row.first_released_at = Some(super::now_epoch()),
+        }
+        let mut batch = Batch::new();
+        batch.require_unchanged(acl_key(&holder.subject), entry_bytes.clone());
+        match previous {
+            Some(raw) => batch.require_unchanged(key.clone(), raw),
+            None => batch.require_absent(key.clone()),
+        };
+        batch.insert(key.clone(), &row)?;
+        batch.insert_raw(
+            generation_key(&holder.entry),
+            uuid::Uuid::new_v4().to_string().into_bytes(),
+        );
+        match acl.apply_batch(batch).await? {
+            BatchOutcome::Applied => {
+                crate::integrity::reseal_if_active().await?; // P0.2a
+                return Ok(true);
+            }
+            // The entry itself changed: nothing is released on it.
+            BatchOutcome::Refused { check: 0 } => return Ok(false),
+            BatchOutcome::Refused { .. } => {}
+        }
     }
-    crate::integrity::reseal_if_active().await?; // P0.2a
-    Ok(true)
+    Err(AppError::Conflict(format!(
+        "the holder-of-record row of entry {} kept changing; try again",
+        holder.entry
+    )))
+}
+
+/// Record what the holder `entry` proved it holds of `did`'s keys. The caller
+/// has checked the proof. `Ok(false)`, writing nothing, when `entry` is not a
+/// holder of record of `did` (its row went with the entry or the capability,
+/// VTI-CTX-032): a proof never makes a holder. An older proof never replaces
+/// a newer one.
+pub async fn confirm_secrets_holder(
+    acl: &KeyspaceHandle,
+    did: &str,
+    entry: &str,
+    confirmed: &ConfirmedKeys,
+) -> Result<bool, AppError> {
+    let key = holder_key(entry, did);
+    for _ in 0..HOLDER_WRITE_ATTEMPTS {
+        let Some(raw) = acl.get_raw(key.clone()).await? else {
+            return Ok(false);
+        };
+        let mut row: SecretsHolder = serde_json::from_slice(&raw)?;
+        if row.confirmed.as_ref().is_some_and(|c| c.at > confirmed.at) {
+            return Ok(true);
+        }
+        row.confirmed = Some(confirmed.clone());
+        let mut batch = Batch::new();
+        batch.require_unchanged(key.clone(), raw);
+        batch.insert(key.clone(), &row)?;
+        if acl.apply_batch(batch).await?.is_applied() {
+            crate::integrity::reseal_if_active().await?;
+            return Ok(true);
+        }
+    }
+    Err(AppError::Conflict(format!(
+        "the holder-of-record row of entry {entry} kept changing; try again"
+    )))
 }
 
 /// Every holder-of-record row. An unreadable row is an error, never "no
@@ -333,7 +425,7 @@ pub(super) fn alert_withdrawn(w: &Withdrawal) {
 mod tests {
     use super::*;
     use crate::acl::{Capability, Role};
-    use crate::store::{BatchOutcome, Store};
+    use crate::store::Store;
 
     async fn acl() -> (Store, KeyspaceHandle, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -351,6 +443,86 @@ mod tests {
             .with_capabilities(vec![Capability::ContextSecretsRelease]);
         e.entry_id = Some("entry-1".into());
         e
+    }
+
+    /// A repeated delivery keeps the first release and the last proof; a proof
+    /// needs a row, never goes back in time, and goes with the row.
+    #[tokio::test]
+    async fn a_delivery_keeps_what_the_holder_proved() {
+        let (_store, ks, _dir) = acl().await;
+        let entry = holder_entry();
+        crate::acl::store_acl_entry(&ks, &entry).await.unwrap();
+        let bytes = || async {
+            crate::acl::get_acl_entry_with_bytes(&ks, &entry.did)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+        };
+        let did = "did:webvh:scid:example.org";
+        let proof = |at| ConfirmedKeys {
+            keys: vec![format!("{did}#key-1")],
+            bundle_digest: format!("digest-{at}"),
+            at,
+        };
+        assert!(
+            !confirm_secrets_holder(&ks, did, "entry-1", &proof(5))
+                .await
+                .unwrap(),
+            "a proof makes no holder"
+        );
+
+        let holder = SecretsHolder::new("entry-1", &entry.did, did);
+        assert!(
+            mark_secrets_holder(&ks, &holder, bytes().await)
+                .await
+                .unwrap()
+        );
+        let first = secrets_holders(&ks, did).await.unwrap().remove(0);
+        assert!(first.first_released_at.is_some());
+        assert_eq!(first.confirmed, None);
+
+        assert!(
+            confirm_secrets_holder(&ks, did, "entry-1", &proof(9))
+                .await
+                .unwrap()
+        );
+        assert!(
+            confirm_secrets_holder(&ks, did, "entry-1", &proof(7))
+                .await
+                .unwrap()
+        );
+        assert!(
+            mark_secrets_holder(&ks, &holder, bytes().await)
+                .await
+                .unwrap()
+        );
+        let row = secrets_holders(&ks, did).await.unwrap().remove(0);
+        assert_eq!(row.confirmed, Some(proof(9)));
+        assert_eq!(row.first_released_at, first.first_released_at);
+
+        assert!(
+            !mark_secrets_holder(&ks, &holder, b"another entry".to_vec())
+                .await
+                .unwrap(),
+            "an entry changed since the decision takes nothing"
+        );
+        remove_secrets_holders_of_entry(&ks, "entry-1")
+            .await
+            .unwrap();
+        assert!(
+            !confirm_secrets_holder(&ks, did, "entry-1", &proof(10))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// A row written before the proof was recorded still reads.
+    #[test]
+    fn an_older_row_reads() {
+        let row: SecretsHolder =
+            serde_json::from_str(r#"{"entry":"e","subject":"s","did":"d"}"#).unwrap();
+        assert_eq!(row, SecretsHolder::new("e", "s", "d"));
     }
 
     /// A delivery's mark landing between an entry write's scan and its commit

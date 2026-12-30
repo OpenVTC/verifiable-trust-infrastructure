@@ -87,17 +87,17 @@ struct BridgeInner {
 /// Which method id the bridge's document signer signs under.
 #[derive(Clone)]
 enum SignerIds {
-    /// One id, for the bridge's life: the offline CLI's, a test's.
-    Fixed(String),
+    /// The same ids for the bridge's life: the offline CLI's, a test's.
+    Fixed(Arc<crate::operations::own_identity::OwnKeyIds>),
     /// The running VTA's live own key ids, read at each signature.
     Live(crate::operations::own_identity::LiveOwnKeys),
 }
 
 impl SignerIds {
-    fn signing_vm_id(&self) -> Option<String> {
+    fn snapshot(&self) -> Arc<crate::operations::own_identity::OwnKeyIds> {
         match self {
-            Self::Fixed(id) => Some(id.clone()),
-            Self::Live(live) => live.signing_vm_id(),
+            Self::Fixed(ids) => ids.clone(),
+            Self::Live(live) => live.snapshot(),
         }
     }
 }
@@ -166,6 +166,10 @@ pub struct DIDCommBridge {
     /// on (VTI-KEY-125) — held for the next session to send
     /// ([`crate::held_replies`]).
     held_replies: crate::held_replies::HeldReplies,
+    /// Where it is kept which services accept a proof set
+    /// (`operations::proof_set_peers`). `None` until installed: then a
+    /// `hybrid` recipient is sent one proof.
+    proof_set_peers: std::sync::OnceLock<crate::store::KeyspaceHandle>,
 }
 
 impl DIDCommBridge {
@@ -180,7 +184,27 @@ impl DIDCommBridge {
             pretend_sender: RwLock::new(None),
             session_end: RwLock::new(None),
             held_replies: crate::held_replies::HeldReplies::default(),
+            proof_set_peers: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Install the `service_state` keyspace, which holds the services known to
+    /// accept a proof set. The first one installed stays.
+    pub fn set_proof_set_peers(&self, service_state_ks: crate::store::KeyspaceHandle) {
+        let _ = self.proof_set_peers.set(service_state_ks);
+    }
+
+    /// The ML-DSA key the installed signer can sign requests with too.
+    #[cfg(feature = "didcomm")]
+    pub(crate) fn own_ml_dsa_65(&self) -> Option<String> {
+        let signer = self.signer.read().unwrap_or_else(|p| p.into_inner());
+        let (_, ids) = signer.as_ref()?;
+        ids.snapshot().reply_pq.ml_dsa_65().map(str::to_string)
+    }
+
+    /// What [`Self::set_proof_set_peers`] installed.
+    pub(crate) fn proof_set_peers(&self) -> Option<&crate::store::KeyspaceHandle> {
+        self.proof_set_peers.get()
     }
 
     /// The replies held for the next mediator session
@@ -357,13 +381,35 @@ impl DIDCommBridge {
         )
         .await?;
         let vm_id = secret.id.clone();
+        let reply_pq = crate::self_keys::reply_pq_key(vta_did, webvh_ks, webs_ks).await;
         let (resolver, _handle) =
             affinidi_tdk::secrets_resolver::ThreadedSecretsResolver::new(None).await;
         {
             use affinidi_tdk::secrets_resolver::SecretsResolver as _;
             resolver.insert(secret).await;
+            // A hybrid VTA's ML-DSA key: a hybrid host refuses a request
+            // without its proof.
+            if reply_pq != crate::operations::own_identity::ReplyPqKey::None {
+                for secret in crate::server::load_own_pq_tsp_secrets(
+                    vta_did,
+                    &crate::self_keys::pq_tsp_keys(vta_did, webvh_ks, webs_ks).await,
+                    contexts_ks,
+                    keys_ks,
+                    engine,
+                    audit,
+                    "cli-did-management",
+                )
+                .await
+                {
+                    resolver.insert(secret).await;
+                }
+            }
         }
-        bridge.set_document_signer(Arc::new(resolver), vm_id);
+        bridge.set_fixed_document_signer(
+            Arc::new(resolver),
+            crate::operations::own_identity::OwnKeyIds::new(Some(vm_id), None, [])
+                .with_reply_pq(reply_pq),
+        );
         Ok(bridge)
     }
 
@@ -389,8 +435,21 @@ impl DIDCommBridge {
         resolver: Arc<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>,
         signing_vm_id: String,
     ) {
+        self.set_fixed_document_signer(
+            resolver,
+            crate::operations::own_identity::OwnKeyIds::new(Some(signing_vm_id), None, []),
+        );
+    }
+
+    /// [`Self::set_document_signer`] with the ML-DSA key its requests may also
+    /// need a proof by (`OwnKeyIds::reply_pq`).
+    fn set_fixed_document_signer(
+        &self,
+        resolver: Arc<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>,
+        ids: crate::operations::own_identity::OwnKeyIds,
+    ) {
         *self.signer.write().unwrap_or_else(|p| p.into_inner()) =
-            Some((resolver, SignerIds::Fixed(signing_vm_id)));
+            Some((resolver, SignerIds::Fixed(Arc::new(ids))));
     }
 
     /// Install the running VTA's operational signing key for
@@ -427,32 +486,45 @@ impl DIDCommBridge {
     /// `false` when no signer is installed or the signature will not attach; the
     /// caller must then not send the document, because the peer does not rely
     /// on the transport sender to identify its composer.
+    ///
+    /// One classical proof: no DID document is read here.
+    /// [`Self::sign_request_to_recipient`] reads the recipient's.
     pub async fn sign_outbound_request(&self, doc: &mut serde_json::Value) -> bool {
+        self.sign_with(None, doc).await
+    }
+
+    /// [`Self::sign_outbound_request`], with this VTA's ML-DSA proof too where
+    /// the document `resolver` has of the recipient asks for it
+    /// (`operations::request_proofs`).
+    pub(crate) async fn sign_request_to_recipient(
+        &self,
+        resolver: &affinidi_did_resolver_cache_sdk::DIDCacheClient,
+        doc: &mut serde_json::Value,
+    ) -> bool {
+        self.sign_with(Some(resolver), doc).await
+    }
+
+    async fn sign_with(
+        &self,
+        did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+        doc: &mut serde_json::Value,
+    ) -> bool {
         let signer = self
             .signer
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        // One read of the ids, for this signature.
-        let Some((resolver, Some(vm_id))) = signer.map(|(r, ids)| (r, ids.signing_vm_id())) else {
+        let Some((secrets, ids)) = signer else {
             tracing::warn!("no signing key installed; an outbound request cannot be signed");
             return false;
         };
-        let secret = match crate::operations::own_identity::own_secret(&*resolver, &vm_id).await {
-            Ok(Some(secret)) => secret,
-            Ok(None) => {
-                tracing::error!(%vm_id, "no resident secret for the signing key");
-                return false;
-            }
-            Err(refused) => {
-                tracing::error!(%vm_id, "{refused}");
-                return false;
-            }
-        };
-        crate::trust_tasks::sign_as_authentication(
-            &secret,
+        // One read of the ids, for this signature.
+        crate::trust_tasks::sign_request_with(
+            did_resolver,
+            self.proof_set_peers(),
+            &secrets,
+            &ids.snapshot(),
             doc,
-            vti_common::trust_task::envelope::EnvelopeRole::Request,
         )
         .await
     }

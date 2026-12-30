@@ -69,6 +69,7 @@ use crate::error::AppError;
 use crate::operations::dids::plans::{PlanStore, PreviewError};
 use crate::operations::dids::role_keys::{MintError, bindings_for, mint_pending};
 use crate::operations::dids::{self, DidStores};
+use crate::operations::key_authority;
 use crate::webvh_store;
 
 /// The audit action of an addition (CONVENTIONS §12).
@@ -404,6 +405,17 @@ async fn add(
             }
         )));
     }
+    if let Some(why) = key_authority::refusal(
+        auth,
+        Some(&context_id),
+        Some(did),
+        key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?
+    {
+        return Err(KeyRoleAddError::Denied(why));
+    }
     vta_key_roles::require_eligible(summary.method)?;
     if !matches!(summary.method, "webvh" | "scid:vh") {
         return Err(KeyRoleRefusal::MethodNotEligible {
@@ -418,6 +430,14 @@ async fn add(
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
         return Err(not_found(did));
     };
+    // Another owner's change to make (VTI-KEY-226): at the preview and again
+    // at the apply.
+    super::holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri)
+        .await
+        .map_err(AppError::from)?;
+    if let Some(why) = super::key_roles_held::busy(deps, &log_did, request.role).await? {
+        return Err(in_progress(why));
+    }
     // CONVENTIONS §3.1: never guessed, never repaired.
     let identity =
         vta_key_roles::check_key_role_identity(&head.document).map_err(KeyRoleRefusal::from)?;

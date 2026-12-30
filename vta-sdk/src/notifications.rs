@@ -30,7 +30,7 @@ use serde_json::Value;
 use trust_tasks_rs::TrustTask;
 use vti_specs::notifications::notify::v0_1 as notify;
 
-use crate::trust_task_proof::{TrustTaskVmResolver, verify_trust_task_proof_value};
+use crate::trust_task_proof::{TrustTaskVmResolver, verify_trust_task_issuer};
 use crate::trust_tasks::{TASK_NOTIFICATIONS_NOTIFY_0_1, TASK_NOTIFICATIONS_RELAY_0_1};
 
 /// The most relays one delivery may carry, counting its own outermost layer (VTI-NTF-042):
@@ -358,7 +358,7 @@ async fn check_layer(
             reason: "the document carries no proof".into(),
         });
     }
-    let signer = verify_trust_task_proof_value(layer, resolver)
+    let signer = verify_trust_task_issuer(layer, resolver)
         .await
         .map_err(|e| ChainError::Proof {
             layer: depth,

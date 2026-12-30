@@ -247,7 +247,7 @@ async fn a_template_provisions_as_did_webs(
     resolver
         .add_did_document(&did, serde_json::from_value(derived.clone()).unwrap())
         .await;
-    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_issuer(
         &received,
         &vta_sdk::trust_task_proof::TrustTaskVmResolver::new(resolver),
     )

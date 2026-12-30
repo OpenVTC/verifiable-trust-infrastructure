@@ -81,6 +81,7 @@ use crate::error::AppError;
 use crate::operations::dids::plans::{PlanStore, PreviewError};
 use crate::operations::dids::role_keys::mint_pending;
 use crate::operations::dids::{self, DidStores};
+use crate::operations::key_authority;
 use crate::webvh_store;
 
 /// The audit action of a raise (CONVENTIONS §12).
@@ -483,6 +484,17 @@ async fn upgrade(
             "raising the key assurance level of {did} needs the super-admin role"
         )));
     }
+    if let Some(why) = key_authority::refusal(
+        auth,
+        Some(&context_id),
+        Some(did),
+        key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?
+    {
+        return Err(KeyRoleUpgradeError::Denied(why));
+    }
     let profile = vta_key_roles::require_eligible(summary.method)?;
     if !matches!(summary.method, "webvh" | "scid:vh") {
         return Err(KeyRoleRefusal::MethodNotEligible {
@@ -523,6 +535,9 @@ async fn upgrade(
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
         return Err(not_found(did));
     };
+    // Another owner's change to make (VTI-KEY-226): at the preview and again
+    // at the apply.
+    holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri).await?;
     // A raise replaces every level-1 key in the entry that publishes the new
     // ones — the key-agreement key a holder outside this VTA decrypts with
     // included — so it strands that holder until it reloads (VTI-KEY-233,

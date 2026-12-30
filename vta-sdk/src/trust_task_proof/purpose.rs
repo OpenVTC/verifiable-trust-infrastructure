@@ -25,7 +25,15 @@
 //! 1. its `id` is the DID the method URI names;
 //! 2. the relationship `proofPurpose` names lists the method — by absolute DID
 //!    URL, by `#fragment` relative to the document id, or embedded;
-//! 3. the method's `controller` is that DID.
+//! 3. the method's `controller` is that DID;
+//! 4. the document does not mark the method as ended: it has no `revoked`,
+//!    whatever time that states, and no `expires` that has passed.
+//!
+//! Rule 4 is judged now, never by the proof's `created`, which whoever holds
+//! the key writes (VTI-KEY-135). A verifier with evidence of the issuance time
+//! that the signer cannot backdate (VTI-KEY-131) needs a check of its own: no
+//! caller has such evidence, and until its form is specified VTI-KEY-133
+//! refuses everything under a key revoked for compromise.
 //!
 //! `keyAgreement` is never a signing purpose; [`ProofPurpose::parse`] refuses
 //! it along with any unknown value. `did:key` has implicit relationships: its
@@ -281,9 +289,9 @@ pub trait PurposeVmResolver: Send + Sync {
         purpose: ProofPurpose,
     ) -> Result<Vec<KeyType>, DataIntegrityError>;
 
-    /// Drop any cached copy of `did`'s DID document, so the next resolution
-    /// fetches the current one (VTI-KEY-062). Returns whether anything was
-    /// dropped.
+    /// Replace or drop any cached copy of `did`'s DID document, so the next
+    /// resolution gives the current one or fails (VTI-KEY-062). Returns
+    /// whether a copy was replaced or dropped.
     ///
     /// A verifier whose verdict must hold against the identity's *current*
     /// document calls this before verifying: a cached document from before a
@@ -309,7 +317,7 @@ pub trait PurposeVmResolver: Send + Sync {
 
     /// Whether [`Self::refresh_document`] can bring this resolver's view of a
     /// network-resolved identity up to date: `true` for a resolver that
-    /// resolves documents over the network and evicts its cache on request,
+    /// resolves documents over the network and refreshes its cache on request,
     /// and for a wrapper over one.
     ///
     /// The default is `false`, so a resolver that predates the method reads
@@ -322,9 +330,9 @@ pub trait PurposeVmResolver: Send + Sync {
     /// [`Self::refresh_document`] honestly drops nothing.
     ///
     /// `true` is about this process's cache only: with a remote resolver
-    /// (`resolver_url`, the cache's network mode) an eviction clears only the
+    /// (`resolver_url`, the cache's network mode) a refresh reaches only the
     /// local copy, and the remote resolver keeps answering from its own until
-    /// that entry expires ([`crate::did_refresh::evict_for_fresh_resolve`]).
+    /// that entry expires ([`crate::did_refresh::refresh_or_drop`]).
     fn can_refresh(&self) -> bool {
         false
     }
@@ -332,8 +340,9 @@ pub trait PurposeVmResolver: Send + Sync {
 
 /// The key algorithms `doc` binds to `purpose` for `did`, each once: the
 /// methods listed under that relationship (by reference or embedded) whose
-/// controller is `did`. A method whose algorithm this build cannot read is
-/// left out — no requirement can be stated for a suite it does not implement.
+/// controller is `did` and which it does not mark as ended. A method whose
+/// algorithm this build cannot read is left out — no requirement can be stated
+/// for a suite it does not implement.
 pub fn published_key_types(doc: &Document, did: &str, purpose: ProofPurpose) -> Vec<KeyType> {
     let did = crate::did_scid::strip_src(did);
     let did = did.as_ref();
@@ -357,7 +366,7 @@ pub fn published_key_types(doc: &Document, did: &str, purpose: ProofPurpose) -> 
             _ => None,
         };
         let Some(method) = method else { continue };
-        if method.controller.as_str() != did {
+        if method.controller.as_str() != did || has_ended(&method) {
             continue;
         }
         let id = method.id.as_str().to_string();
@@ -511,8 +520,8 @@ fn relationship(doc: &Document, purpose: ProofPurpose) -> &[VerificationRelation
 }
 
 /// The verification method `vm` names in `doc`, provided `doc` is `did`'s
-/// document, the relationship `purpose` names lists the method, and the
-/// method's controller is `did`.
+/// document, the relationship `purpose` names lists the method, the method's
+/// controller is `did`, and the document does not mark it as ended.
 ///
 /// A did:scid `did` and `vm` may carry the `src` locator; they are matched by
 /// DID and fragment without it, since the identity's document lists its keys
@@ -581,7 +590,26 @@ pub fn authorised_method(
             "verificationMethod's controller is not the DID that names it".to_string(),
         ));
     }
+    if has_ended(&method) {
+        return Err(DataIntegrityError::Resolver(
+            "verificationMethod is revoked or expired in its DID document".to_string(),
+        ));
+    }
     Ok(method)
+}
+
+/// Whether the document marks `method` as revoked, or as expired by now. Any
+/// `revoked` counts, one that is not a time or still to come included; so does
+/// an `expires` that is not a time.
+///
+/// For a verifier that reads the document itself; [`authorised_method`]
+/// already refuses such a method.
+#[must_use]
+pub fn has_ended(method: &VerificationMethod) -> bool {
+    method.revoked.is_some()
+        || method.expires.as_deref().is_some_and(|at| {
+            affinidi_time::parse_rfc3339(at).map_or(true, |at| at <= affinidi_time::now())
+        })
 }
 
 #[cfg(test)]
@@ -708,6 +736,34 @@ mod tests {
         let d = doc(json!({ "id": DID, "authentication": [method(&vm(), DID)] }));
         authorised_method(&d, DID, &vm(), ProofPurpose::Authentication).expect("embedded");
         assert!(authorised_method(&d, DID, &vm(), ProofPurpose::AssertionMethod).is_err());
+    }
+
+    /// A method the document still lists, but marks as ended, signs nothing.
+    #[test]
+    fn a_method_marked_as_ended_is_refused() {
+        for (member, at, ended) in [
+            ("revoked", "2026-01-01T00:00:00Z", true),
+            ("revoked", "9999-01-01T00:00:00Z", true),
+            ("revoked", "not a time", true),
+            ("expires", "2026-01-01T00:00:00Z", true),
+            ("expires", "not a time", true),
+            ("expires", "9999-01-01T00:00:00Z", false),
+        ] {
+            let mut m = method(&vm(), DID);
+            m[member] = json!(at);
+            let d = doc(json!({ "id": DID, "verificationMethod": [m],
+                                 "assertionMethod": [m], "authentication": [vm()] }));
+            for p in [ProofPurpose::AssertionMethod, ProofPurpose::Authentication] {
+                let result = authorised_method(&d, DID, &vm(), p);
+                let refused = result.is_err_and(|e| e.to_string().contains("revoked or expired"));
+                assert_eq!(refused, ended, "{member} {at} {p}");
+            }
+            assert_eq!(
+                published_key_types(&d, DID, ProofPurpose::Authentication).is_empty(),
+                ended,
+                "{member} {at}"
+            );
+        }
     }
 
     #[test]

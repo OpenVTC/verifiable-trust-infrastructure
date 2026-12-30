@@ -135,6 +135,9 @@ impl VtcMembers {
             Ok(Ok(members)) => {
                 let (now, before) = self.cache.replace(&members, Instant::now());
                 self.denied.store(false, Ordering::Relaxed);
+                // The VTC answered. Without this, a provider taken out of
+                // rotation gets no sign-in that could clear the count.
+                self.failures.store(0, Ordering::Relaxed);
                 // Counts only: never a DID or a roster field in a log (note §9).
                 tracing::debug!(members = now, before, "member list refreshed");
                 true

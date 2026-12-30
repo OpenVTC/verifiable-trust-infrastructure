@@ -408,7 +408,7 @@ async fn verify_floor_authority(
     let room_id = member.room_id();
     let claim = vti_rooms_dtg::floor::read_prune(authority, room_id)?;
     let resolver = state.trust_task_vm_resolver();
-    let signer = vti_common::auth::verify_trust_task_proof_value(authority, &resolver)
+    let signer = vti_common::auth::verify_trust_task_issuer(authority, &resolver)
         .await
         .map_err(|e| AppError::Forbidden(format!("the prune request's proof: {e}")))?;
     if signer.split('#').next() != Some(claim.issuer.as_str()) {
@@ -970,7 +970,7 @@ pub(super) async fn send_as_member_typed(
     crate::operations::room_host::send_signed_room_task_typed(
         &state.room_groups_ks,
         &member.member,
-        &crate::operations::outbound::Outbound::from_app_state(state, resolver),
+        &crate::operations::outbound::Outbound::from_app_state(state, resolver, auth),
         host,
         document,
         &format!("{task}#response"),
@@ -1715,6 +1715,32 @@ async fn browse_at(
             listing.record_count,
             listing.head_version,
         );
+        // What is in a record is named only in an open room's listing. One this agent
+        // knows to be sealed has none, so the names are the host's own and are not passed on.
+        let named = listing.records.iter().any(|r| {
+            ["title", "description", "kind", "cleartext"]
+                .iter()
+                .any(|m| r.get(m).is_some_and(|v| !v.is_null()))
+        });
+        if named {
+            let refused = match crate::operations::room_act::is_known_sealed(
+                state,
+                &req.room_id,
+                Some(presenting.member.persona()),
+            )
+            .await
+            {
+                Ok(false) => None,
+                Ok(true) => Some(vti_common::error::AppError::Validation(format!(
+                    "room host `{}` answered in the clear for a sealed room",
+                    req.host
+                ))),
+                Err(e) => Some(e),
+            };
+            if let Some(e) = refused {
+                return app_error_to_reject(&doc, e);
+            }
+        }
         records.extend(listing.records);
 
         match listing.cursor {
@@ -1954,7 +1980,7 @@ async fn open_record(
     // predates `sealed.version` opens at neither, so earlier versions are searched — and the
     // answer says which opened, because the caller verifies the author's signed location
     // against it (rooms `_shared/0.1` `SealedRecordBody`).
-    let (plaintext, opened_at) = match room_groups::open_record_at(
+    let (plaintext, opened_at) = match room_groups::open_record_within(
         &state.room_groups_ks,
         &member,
         req.key.as_str(),
@@ -1963,6 +1989,7 @@ async fn open_record(
         req.sealed.nonce.as_str(),
         u32::try_from(u64::from(req.sealed.epoch)).unwrap_or(u32::MAX),
         room_groups::Search::Earlier,
+        &room_groups::SearchBudget::for_request(&auth.did),
     )
     .await
     {
@@ -2266,8 +2293,22 @@ fn open_refused(doc: &TrustTask<Value>, e: room_groups::OpenError) -> TrustTaskO
             message,
             Some(serde_json::json!({ "reason": "beyondChain", "earliestEpoch": earliest })),
         ),
+        room_groups::OpenError::Busy => open_busy(doc),
         room_groups::OpenError::App(e) => app_error_to_reject(doc, e),
     }
+}
+
+/// [`room_groups::OpenError::Busy`], as the framework's retryable refusal.
+pub(super) fn open_busy(doc: &TrustTask<Value>) -> TrustTaskOutcome {
+    super::helpers::reject_with(
+        doc,
+        trust_tasks_rs::RejectReason::Unavailable {
+            retry_after: Some(vta_sdk::tt_time::stamp(crate::clock::add(
+                crate::clock::now(),
+                std::time::Duration::from_secs(5),
+            ))),
+        },
+    )
 }
 
 /// A declared code, as the framework's extended form.
@@ -2338,6 +2379,8 @@ async fn verify_invitation(
         &keys,
     )
     .await?;
+    // Its issuers were looked up meanwhile.
+    crate::auth::standing::recheck(auth).await?;
     Ok(invitation)
 }
 

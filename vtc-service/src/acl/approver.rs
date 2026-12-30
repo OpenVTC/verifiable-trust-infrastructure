@@ -591,7 +591,7 @@ pub async fn verify_statement(
     }
     // `did:key` only, so the factor's key is a function of its identifier and
     // verifying it never fetches.
-    let signer = vti_common::auth::verify_trust_task_proof_value(
+    let signer = vti_common::auth::verify_trust_task_issuer(
         statement,
         &vti_common::auth::TrustTaskVmResolver::did_key_only(),
     )

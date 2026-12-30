@@ -449,6 +449,7 @@ pub async fn mint_recognised_session(
     // DID; passkey or VTA step-up is not part of the recognise
     // flow.
     let session_id = format!("xc-{}", Uuid::new_v4());
+    let token_id = Uuid::new_v4().to_string();
     let session = Session {
         session_id: session_id.clone(),
         did: verified.subject_did.clone(),
@@ -462,7 +463,7 @@ pub async fn mint_recognised_session(
         amr: vec!["did".to_string()],
         acr: "aal1".to_string(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some(token_id.clone()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
@@ -477,7 +478,8 @@ pub async fn mint_recognised_session(
             access_expiry,
             false,
         )
-        .with_aal(vec!["did".to_string()], "aal1");
+        .with_aal(vec!["did".to_string()], "aal1")
+        .with_jti(token_id);
     let access_expires_at = clock::from_unix_secs(claims.exp as i64).unwrap_or(UNIX_EPOCH);
     let access_token = jwt_keys.encode(&claims)?;
 

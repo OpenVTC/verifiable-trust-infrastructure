@@ -237,9 +237,10 @@ pub async fn run_acl_get(
     let cs = CliStore::open(&config).await?;
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
 
-    let entry = get_acl_entry(&acl_ks, &did)
-        .await?
-        .ok_or_else(|| format!("no ACL entry found for {did}"))?;
+    let Some(entry) = get_acl_entry(&acl_ks, &did).await? else {
+        let named = crate::operations::acl_move::named_offline(&acl_ks, &did).await?;
+        return Err(format!("no ACL entry found for {named}").into());
+    };
 
     print_entry_details(&entry);
     Ok(())
@@ -307,7 +308,7 @@ pub async fn run_acl_update(
     // while it is still those bytes (re-read and re-applied on a lost race),
     // so a change the running service made meanwhile is not overwritten.
     let mut before = None;
-    let (entry, ()) = vti_common::acl::modify_acl_entry(&acl_ks, &did, |entry| {
+    let updated = vti_common::acl::modify_acl_entry(&acl_ks, &did, |entry| {
         before = Some(entry.clone());
         if let Some(role) = &new_role {
             entry.role = role.clone();
@@ -354,8 +355,11 @@ pub async fn run_acl_update(
         )?;
         Ok(())
     })
-    .await?
-    .ok_or_else(|| format!("no ACL entry found for {did}"))?;
+    .await?;
+    let Some((entry, ())) = updated else {
+        let named = crate::operations::acl_move::named_offline(&acl_ks, &did).await?;
+        return Err(format!("no ACL entry found for {named}").into());
+    };
     let before = before.ok_or("the ACL entry was not read")?;
 
     // The undo puts back the entry as it was read, and only while the row is
@@ -388,9 +392,11 @@ pub async fn run_acl_delete(
     let cs = CliStore::open(&config).await?;
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
 
-    let (entry, bytes) = vti_common::acl::get_acl_entry_with_bytes(&acl_ks, &did)
-        .await?
-        .ok_or_else(|| format!("no ACL entry found for {did}"))?;
+    let Some((entry, bytes)) = vti_common::acl::get_acl_entry_with_bytes(&acl_ks, &did).await?
+    else {
+        let named = crate::operations::acl_move::named_offline(&acl_ks, &did).await?;
+        return Err(format!("no ACL entry found for {named}").into());
+    };
     // VTI-ACL-076: a removal states what becomes of the entries and grants the
     // entry wrote. Offline there is no adopter to name, so the one disposition
     // is suspension, and it is stated by flag.

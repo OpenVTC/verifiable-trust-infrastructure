@@ -8,11 +8,13 @@
 //!
 //! - `TSPTransport` advertised → a TSP session (the TSP leg of the one
 //!   mediator socket, for an identity that holds a secrets bundle).
-//! - Else `DIDCommMessaging` advertised → a DIDComm session.
+//! - Else `DIDCommMessaging` advertised → a DIDComm session. This is also the
+//!   fallback, with a warning logged, when the TSP session cannot be opened:
+//!   the two services may name different mediators.
 //! - Else → signed documents posted to the `VTCRest` endpoint, when one is
 //!   advertised (or given).
 //!
-//! A session that was advertised but could not be opened is an error, not a
+//! When no advertised session can be opened, that is an error, not a
 //! downgrade: the community said it speaks TSP or DIDComm, so answering it
 //! over HTTPS instead would be the bridge deciding the community's transport.
 //! `TransportChoice::Rest` is the operator's explicit way to do that for a
@@ -176,11 +178,56 @@ async fn advertised_by(vtc_did: &str) -> Result<Advertised, VtcError> {
     Ok(out)
 }
 
+/// Open the TSP session, else the DIDComm one; each is a mediator and the
+/// attempt to connect through it, which does not run unless it is reached.
+/// `Err` lists what failed, and is empty when there was nothing to try.
+///
+/// The warning leaves the error's text out: it can quote what the other side
+/// sent. Pinning TSP returns it to the caller instead.
+#[cfg(feature = "didcomm")]
+async fn first_session<T>(
+    vtc_did: &str,
+    tsp: Option<(&str, impl Future<Output = Result<T, VtcError>>)>,
+    didcomm: Option<(&str, impl Future<Output = Result<T, VtcError>>)>,
+) -> Result<T, Vec<String>> {
+    let mut failed = Vec::new();
+    let mut failed_tsp_mediator = None;
+    if let Some((mediator, session)) = tsp {
+        match session.await {
+            Ok(client) => return Ok(client),
+            Err(e) => {
+                failed.push(format!("TSP via {mediator}: {e}"));
+                failed_tsp_mediator = Some(mediator);
+            }
+        }
+    }
+    if let Some((mediator, session)) = didcomm {
+        match session.await {
+            Ok(client) => {
+                if let Some(tsp_mediator) = failed_tsp_mediator {
+                    tracing::warn!(
+                        vtc_did,
+                        tsp_mediator,
+                        didcomm_mediator = mediator,
+                        "the community advertises TSP but no TSP session could be opened; using \
+                         DIDComm instead (pin the TSP transport to see the error)"
+                    );
+                }
+                return Ok(client);
+            }
+            Err(e) => failed.push(format!("DIDComm via {mediator}: {e}")),
+        }
+    }
+    Err(failed)
+}
+
 #[cfg(feature = "didcomm")]
 impl VtcClient {
     /// Connect to the community `vtc_did` as `identity`, over the transport
     /// its DID document advertises: TSP, else DIDComm, else signed documents
-    /// over HTTPS — or the one `choice` pins.
+    /// over HTTPS — or the one `choice` pins. A TSP session that cannot be
+    /// opened falls back to an advertised DIDComm one, with a warning logged,
+    /// unless TSP is pinned.
     ///
     /// `rest_url` overrides the advertised `VTCRest` base; without either,
     /// HTTPS is not available. A session client holds a live mediator socket:
@@ -224,29 +271,31 @@ impl VtcClient {
             return https(&rest);
         }
 
-        let mut failed: Vec<String> = Vec::new();
-        if try_tsp && let Some(tsp) = &advertised.tsp_mediator {
-            match Self::session_tsp(
-                &signer,
-                &identity,
-                vtc_did,
-                tsp,
-                advertised.didcomm_mediator.as_deref(),
-                rest.as_deref(),
-            )
-            .await
-            {
-                Ok(client) => return Ok(client),
-                Err(e) => failed.push(format!("TSP via {tsp}: {e}")),
-            }
-        }
-        if try_didcomm && let Some(didcomm) = &advertised.didcomm_mediator {
-            match Self::session_didcomm(&signer, &identity, vtc_did, didcomm, rest.as_deref()).await
-            {
-                Ok(client) => return Ok(client),
-                Err(e) => failed.push(format!("DIDComm via {didcomm}: {e}")),
-            }
-        }
+        let didcomm_mediator = advertised.didcomm_mediator.as_deref();
+        let tsp = advertised
+            .tsp_mediator
+            .as_deref()
+            .filter(|_| try_tsp)
+            .map(|mediator| {
+                let session = Self::session_tsp(
+                    &signer,
+                    &identity,
+                    vtc_did,
+                    mediator,
+                    didcomm_mediator,
+                    rest.as_deref(),
+                );
+                (mediator, session)
+            });
+        let didcomm = didcomm_mediator.filter(|_| try_didcomm).map(|mediator| {
+            let session =
+                Self::session_didcomm(&signer, &identity, vtc_did, mediator, rest.as_deref());
+            (mediator, session)
+        });
+        let failed = match first_session(vtc_did, tsp, didcomm).await {
+            Ok(client) => return Ok(client),
+            Err(failed) => failed,
+        };
 
         let wanted = match choice {
             TransportChoice::Tsp => "TSP",
@@ -320,10 +369,9 @@ impl VtcClient {
                     )
                     .await
                     .map_err(session)?;
-                    if let Err(e) = documents.enable_tsp_trust_tasks(tsp_mediator) {
-                        documents.shutdown().await;
-                        return Err(session(e));
-                    }
+                    attach_tsp_leg(&mut documents, vtc_did, tsp_mediator)
+                        .await
+                        .map_err(session)?;
                     Ok(Self::over_session(
                         documents,
                         &bundle.did,
@@ -368,6 +416,53 @@ impl VtcClient {
             }
         }
     }
+}
+
+/// The TSP leg of a bundle identity's DIDComm session, as far as attaching it
+/// goes. A trait only so a test can record the order the steps run in without a
+/// mediator; the one real implementation is [`vta_sdk::client::VtaClient`].
+#[cfg(feature = "tsp")]
+trait TspLegSetup {
+    fn enable_tsp(&mut self, tsp_mediator: &str) -> Result<(), vta_sdk::error::VtaError>;
+    async fn relate_tsp(&self, vtc_did: &str) -> Result<(), vta_sdk::error::VtaError>;
+    async fn close(&self);
+}
+
+#[cfg(feature = "tsp")]
+impl TspLegSetup for vta_sdk::client::VtaClient {
+    fn enable_tsp(&mut self, tsp_mediator: &str) -> Result<(), vta_sdk::error::VtaError> {
+        self.enable_tsp_trust_tasks(tsp_mediator)
+    }
+    async fn relate_tsp(&self, vtc_did: &str) -> Result<(), vta_sdk::error::VtaError> {
+        self.relate_tsp_trust_task_leg(vtc_did).await
+    }
+    async fn close(&self) {
+        self.shutdown().await;
+    }
+}
+
+/// Put a bundle identity's Trust Tasks on TSP: attach the leg, then form the
+/// TSP relationship with the community before any frame is sent. The VTC drops
+/// an application message from a VID it holds no relationship with, so a leg
+/// without one fails every request with nothing to show for it.
+///
+/// A failure at either step closes the session and is returned, so a caller
+/// that falls back to DIDComm opens its own session with none left behind.
+#[cfg(feature = "tsp")]
+async fn attach_tsp_leg(
+    session: &mut impl TspLegSetup,
+    vtc_did: &str,
+    tsp_mediator: &str,
+) -> Result<(), vta_sdk::error::VtaError> {
+    if let Err(e) = session.enable_tsp(tsp_mediator) {
+        session.close().await;
+        return Err(e);
+    }
+    if let Err(e) = session.relate_tsp(vtc_did).await {
+        session.close().await;
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -432,5 +527,167 @@ mod tests {
             rest: Some("https://vtc.example.com/v1".into()),
         };
         assert_eq!(both.names(), "TSP, HTTPS");
+    }
+
+    /// A log writer a test can read back.
+    #[cfg(feature = "didcomm")]
+    #[derive(Clone, Default)]
+    struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    #[cfg(feature = "didcomm")]
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn a_tsp_session_that_cannot_be_opened_falls_back_to_didcomm_with_a_warning() {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        // The two services name different mediators, and only TSP's is down.
+        let session = first_session(
+            "did:webvh:vtc",
+            Some(("did:webvh:tsp-mediator", async {
+                Err(VtcError::Session("peer said: hunter2".into()))
+            })),
+            Some(("did:webvh:didcomm-mediator", async { Ok("didcomm") })),
+        )
+        .await;
+        assert_eq!(session, Ok("didcomm"));
+
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
+        for did in [
+            "did:webvh:vtc",
+            "did:webvh:tsp-mediator",
+            "did:webvh:didcomm-mediator",
+        ] {
+            assert!(logs.contains(did), "{logs}");
+        }
+        assert!(!logs.contains("hunter2"), "the error text leaked: {logs}");
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn a_tsp_session_that_opens_never_tries_didcomm() {
+        let session = first_session(
+            "did:webvh:vtc",
+            Some(("did:webvh:tsp-mediator", async { Ok("tsp") })),
+            Some(("did:webvh:didcomm-mediator", async {
+                panic!("DIDComm was tried although TSP opened")
+            })),
+        )
+        .await;
+        assert_eq!(session, Ok("tsp"));
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn both_failures_are_reported_when_no_session_opens() {
+        let failed = first_session::<()>(
+            "did:webvh:vtc",
+            Some(("did:webvh:tsp-mediator", async {
+                Err(VtcError::Session("no route".into()))
+            })),
+            Some(("did:webvh:didcomm-mediator", async {
+                Err(VtcError::Session("refused".into()))
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failed.len(), 2);
+        assert!(failed[0].contains("TSP via did:webvh:tsp-mediator"));
+        assert!(failed[1].contains("DIDComm via did:webvh:didcomm-mediator"));
+    }
+
+    /// Records what the TSP leg is asked to do, in order.
+    #[cfg(feature = "tsp")]
+    #[derive(Default)]
+    struct RecordingLeg {
+        calls: std::sync::Mutex<Vec<&'static str>>,
+        fail_enable: bool,
+        fail_relate: bool,
+    }
+
+    #[cfg(feature = "tsp")]
+    impl RecordingLeg {
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap().clone()
+        }
+        fn note(&self, what: &'static str) {
+            self.calls.lock().unwrap().push(what);
+        }
+    }
+
+    #[cfg(feature = "tsp")]
+    impl TspLegSetup for RecordingLeg {
+        fn enable_tsp(&mut self, _: &str) -> Result<(), vta_sdk::error::VtaError> {
+            self.note("enable");
+            if self.fail_enable {
+                return Err(vta_sdk::error::VtaError::Validation("enable".into()));
+            }
+            Ok(())
+        }
+        async fn relate_tsp(&self, _: &str) -> Result<(), vta_sdk::error::VtaError> {
+            self.note("relate");
+            if self.fail_relate {
+                return Err(vta_sdk::error::VtaError::TspTransport("relate".into()));
+            }
+            Ok(())
+        }
+        async fn close(&self) {
+            self.note("close");
+        }
+    }
+
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn a_bundle_relates_with_the_community_right_after_attaching_the_leg() {
+        let mut leg = RecordingLeg::default();
+        attach_tsp_leg(&mut leg, "did:webvh:vtc", "did:webvh:mediator")
+            .await
+            .unwrap();
+        // Attach, then relate, and nothing after: no frame can go out before
+        // the relationship exists, and the session stays open.
+        assert_eq!(leg.calls(), ["enable", "relate"]);
+    }
+
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn failing_to_relate_is_an_error_and_closes_the_session() {
+        let mut leg = RecordingLeg {
+            fail_relate: true,
+            ..Default::default()
+        };
+        let err = attach_tsp_leg(&mut leg, "did:webvh:vtc", "did:webvh:mediator")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, vta_sdk::error::VtaError::TspTransport(_)));
+        assert_eq!(leg.calls(), ["enable", "relate", "close"]);
+    }
+
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn failing_to_attach_the_leg_closes_the_session_without_relating() {
+        let mut leg = RecordingLeg {
+            fail_enable: true,
+            ..Default::default()
+        };
+        attach_tsp_leg(&mut leg, "did:webvh:vtc", "did:webvh:mediator")
+            .await
+            .unwrap_err();
+        assert_eq!(leg.calls(), ["enable", "close"]);
     }
 }

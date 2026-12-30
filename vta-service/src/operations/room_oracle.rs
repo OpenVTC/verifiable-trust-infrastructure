@@ -585,6 +585,7 @@ async fn leaf_expiry(
     requested_until: Option<SystemTime>,
 ) -> Result<(SystemTime, Option<SystemTime>, Option<u64>), AppError> {
     let entry = crate::acl::get_acl_entry(&state.acl_ks, &auth.did).await?;
+    crate::auth::standing::require_entry(auth, entry.as_ref())?;
     let room_until = entry
         .as_ref()
         .and_then(|e| e.presentation_room_until(room_id))

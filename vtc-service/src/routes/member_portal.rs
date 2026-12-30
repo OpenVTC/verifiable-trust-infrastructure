@@ -26,9 +26,7 @@ use trust_tasks_rs::TrustTask;
 use uuid::Uuid;
 use vta_sdk::protocols::auth::{AuthenticateResponse, ChallengeRequest, ChallengeResponse};
 use vtc_audit::{AuditEvent, MemberPasskeyData};
-use vti_common::auth::session::{
-    Session, SessionState, delete_session, now_epoch, store_refresh_index, store_session,
-};
+use vti_common::auth::session::{Session, SessionState, delete_session, now_epoch, start_session};
 use vti_passkey::store::{CeremonyFailure, finish_authentication, finish_registration};
 use vti_passkey::store::{
     PasskeyUser, get_all_passkeys, get_passkey_user_by_cred, get_passkey_user_by_did, get_pending,
@@ -837,7 +835,7 @@ pub async fn passkey_login_finish(
         false,
     )
     .await?;
-    store_session(
+    start_session(
         &state.member_sessions_ks,
         &Session {
             session_id: session_id.clone(),
@@ -856,12 +854,7 @@ pub async fn passkey_login_finish(
             session_pubkey_b58btc: None,
             not_after: None,
         },
-    )
-    .await?;
-    store_refresh_index(
-        &state.member_sessions_ks,
         &minted.refresh_token,
-        &session_id,
     )
     .await?;
     info!(did = %user.did, %session_id, "member portal sign-in (passkey)");

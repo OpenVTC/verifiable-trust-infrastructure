@@ -392,7 +392,7 @@ async fn send_watch(
     Ok(room_host::send_signed_room_task_typed(
         &state.room_groups_ks,
         &member,
-        &crate::operations::outbound::Outbound::from_app_state(state, resolver),
+        &crate::operations::outbound::Outbound::from_app_state(state, resolver, auth),
         host,
         completed.document,
         &format!("{type_uri}#response"),
@@ -759,7 +759,7 @@ pub(crate) async fn receive_document(state: &AppState, address: &str, sender: &s
             Ok(entry)
                 if entry
                     .as_ref()
-                    .is_none_or(|e| e.may_present_in(&watch.room_id)) => {}
+                    .is_some_and(|e| e.may_present_in(&watch.room_id)) => {}
             Ok(_) => {
                 tracing::debug!(
                     "a signal for a room the watch's caller is no longer scoped to — dropped"

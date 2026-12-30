@@ -254,6 +254,16 @@ mapped_role := "monitor"
     assert_eq!(session.did, subject);
     assert!(session.session_id.starts_with("xc-"));
     assert!(session.refresh_token.is_none(), "no refresh token");
+    // The token it was issued is the only one that speaks for it.
+    let claims = fix
+        .state
+        .jwt_keys
+        .as_ref()
+        .unwrap()
+        .decode(&resp.data.access_token)
+        .unwrap();
+    assert!(!claims.jti.is_empty());
+    assert_eq!(session.token_id.as_deref(), Some(claims.jti.as_str()));
     // Total sessions in the keyspace should also be 1.
     let all = list_sessions(&fix.state.sessions_ks).await.unwrap();
     assert_eq!(all.len(), 1);

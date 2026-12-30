@@ -486,8 +486,9 @@ fn moved_pushes(f: &Fixture) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// The window, and time for a loaded machine to sign and send what it held.
 async fn after_the_window() {
-    tokio::time::sleep(MOVED_COALESCE + Duration::from_millis(250)).await;
+    tokio::time::sleep(MOVED_COALESCE + Duration::from_secs(1)).await;
 }
 
 /// `moved` Producer items 1–2: only the member's other clients watching the room as that

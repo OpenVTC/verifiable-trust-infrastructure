@@ -404,7 +404,7 @@ pub(crate) async fn proven_by(doc: &Value, signer: &str, resolver: &TrustTaskVmR
         return false;
     }
     matches!(
-        vta_sdk::trust_task_proof::verify_trust_task_proof_value(doc, resolver).await,
+        vta_sdk::trust_task_proof::verify_trust_task_issuer(doc, resolver).await,
         Ok(who) if who == signer
     )
 }

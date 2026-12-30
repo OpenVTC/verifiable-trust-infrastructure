@@ -326,6 +326,8 @@ pub async fn get_config(
 ///
 /// Unknown and immutable keys are reported under `rejected`; everything else
 /// is applied. A patch that rejects every key writes nothing.
+///
+/// Changes both the running config and `config.toml`, or neither.
 pub async fn update_config(
     config: &Arc<RwLock<AppConfig>>,
     audit_sink: &crate::audit::SharedAuditSink,
@@ -375,8 +377,7 @@ pub async fn update_config(
         });
     }
 
-    let (contents, path, detail) = {
-        let mut config = config.write().await;
+    let detail = change_config(config, |config| {
         for (def, value) in &writes {
             match (def.key, value) {
                 ("vta_name", Parsed::Text(v)) => config.vta_name = Some(v.clone()),
@@ -413,16 +414,14 @@ pub async fn update_config(
                 applied.push(def.key.to_string());
             }
         }
-        let contents = config.to_runtime_toml()?;
         let mut changed: Vec<String> = writes
             .iter()
-            .map(|(def, _)| format!("{}={}", def.key, value_of(&config, def.key)))
+            .map(|(def, _)| format!("{}={}", def.key, value_of(config, def.key)))
             .collect();
         changed.sort();
-        (contents, config.config_path.clone(), changed.join(", "))
-    };
-
-    std::fs::write(&path, contents).map_err(AppError::Io)?;
+        Ok(changed.join(", "))
+    })
+    .await?;
 
     crate::audit::record_with_detail_best_effort(
         audit_sink,
@@ -451,9 +450,120 @@ pub async fn update_config(
     })
 }
 
+/// What a caller is told when the config file cannot be written before anything
+/// was done. The cause, which names the path, goes to the log.
+pub(crate) const CONFIG_FILE_REFUSED: &str = "this VTA cannot write its config file, so nothing \
+     was changed; the VTA's log says why";
+
+/// The same, from an operation that had already published the DID document.
+#[cfg(feature = "webvh")]
+pub(crate) const CONFIG_FILE_REFUSED_AFTER_PUBLISH: &str = "the DID document was published, but this VTA could not write its config file, so its own \
+     configuration is unchanged; the VTA's log says why";
+
+/// Change the running config and the config file together, or neither.
+///
+/// Every runtime write of `config.toml` goes through here. The change is made
+/// on a copy that goes live only once the file holds it, so nothing is in force
+/// that a restart would drop. The lock is held across the write, so two callers
+/// cannot each write a file without the other's change.
+pub(crate) async fn change_config<T>(
+    config: &RwLock<AppConfig>,
+    change: impl FnOnce(&mut AppConfig) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let mut live = config.write().await;
+    let mut next = live.clone();
+    let out = change(&mut next)?;
+    let contents = next.to_runtime_toml()?;
+    vta_config::write_config_file(&next.config_path, &contents).map_err(AppError::Io)?;
+    *live = next;
+    Ok(out)
+}
+
+/// Check that the config file can be rewritten, without changing it: for an
+/// operation that publishes something it cannot take back before it gets to
+/// [`change_config`]. A disk that fills up in between is not caught here.
+#[cfg(feature = "webvh")]
+pub(crate) async fn check_config_file(config: &RwLock<AppConfig>) -> Result<(), AppError> {
+    let config = config.read().await;
+    config.to_runtime_toml()?;
+    let path = &config.config_path;
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(_) => Ok(()),
+        // No file yet is fine where one can be made.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+            if dir.is_none_or(|dir| dir.is_dir()) {
+                Ok(())
+            } else {
+                Err(AppError::Io(e))
+            }
+        }
+        Err(e) => Err(AppError::Io(e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A patch the config file cannot take changes nothing: not the file, not
+    /// the running config, and no audit row says it did.
+    #[tokio::test]
+    async fn a_patch_that_cannot_be_written_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        config.write().await.config_path = dir.path().join("no-such-dir/config.toml");
+        let auth = crate::test_support::super_admin_claims();
+        let ts = crate::test_support::open_test_store().await;
+        let overrides = HashMap::from([("rate_limit_burst".to_string(), serde_json::json!(30))]);
+        let before = config.read().await.server.rate_limit_burst;
+        let out = update_config(&config, &ts.audit, &auth, overrides, "test").await;
+        assert!(matches!(out, Err(AppError::Io(_))), "{out:?}");
+        assert_eq!(config.read().await.server.rate_limit_burst, before);
+        assert!(
+            ts.audit_ks
+                .prefix_iter_raw("log:")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Two operations changing different settings at once both end up in the
+    /// file and in the running config.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn writers_at_the_same_time_keep_each_others_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let auth = crate::test_support::super_admin_claims();
+        let ts = crate::test_support::open_test_store().await;
+        for n in 1..=50u32 {
+            let patch = {
+                let (config, audit, auth) = (config.clone(), ts.audit.clone(), auth.clone());
+                let overrides =
+                    HashMap::from([("rate_limit_burst".to_string(), serde_json::json!(n))]);
+                tokio::spawn(async move {
+                    update_config(&config, &audit, &auth, overrides, "test").await
+                })
+            };
+            let retention = {
+                let (config, audit, auth) = (config.clone(), ts.audit.clone(), auth.clone());
+                tokio::spawn(async move {
+                    crate::operations::audit::update_retention(&config, &audit, &auth, n, "test")
+                        .await
+                })
+            };
+            patch.await.unwrap().unwrap();
+            retention.await.unwrap().unwrap();
+
+            let written = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+            let file: AppConfig = toml::from_str(&written).unwrap();
+            let live = config.read().await;
+            for c in [&file, &*live] {
+                assert_eq!((c.server.rate_limit_burst, c.audit.retention_days), (n, n));
+            }
+        }
+    }
 
     /// The registry is the authorization boundary, so the properties that
     /// matter are properties *of the table* — asserting them here means a new

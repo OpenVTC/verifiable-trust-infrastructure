@@ -65,12 +65,17 @@ use super::helpers::{
 
 /// Does `type_uri` belong to the pre-session auth family?
 pub(crate) fn owns(type_uri: &str) -> bool {
-    type_uri == vta_sdk::trust_tasks::TASK_AUTH_CHALLENGE_0_1
-        || type_uri == vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3
-        || type_uri == vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4
-        || type_uri == vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5
-        || type_uri == vta_sdk::trust_tasks::TASK_AUTH_REFRESH_0_2
+    PRE_SESSION_URIS.contains(&type_uri)
 }
+
+/// The tasks answered before a session exists.
+pub(crate) const PRE_SESSION_URIS: &[&str] = &[
+    vta_sdk::trust_tasks::TASK_AUTH_CHALLENGE_0_1,
+    vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
+    vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
+    vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5,
+    vta_sdk::trust_tasks::TASK_AUTH_REFRESH_0_2,
+];
 
 /// Dispatch a pre-session auth document. `body` is the raw envelope bytes,
 /// identical whichever transport carried them — none of this family's
@@ -255,6 +260,21 @@ async fn dispatch_authenticate(
             );
         }
     };
+    // As the spine holds every other document to: a valid proof by some other
+    // DID is not a proof by the issuer.
+    let Some(signer_did) = super::issuer_if_signer(&doc, &signer_did) else {
+        tracing::warn!(
+            issuer = ?doc.issuer,
+            signer = %signer_did,
+            "authenticate proof verifies, but not as the document's issuer"
+        );
+        return reject_with(
+            &doc,
+            RejectReason::ProofInvalid {
+                reason: "the proof verifies as a DID other than the document's issuer".to_string(),
+            },
+        );
+    };
     let payload = match AuthenticateRequest::parse(&doc.type_uri.to_string(), &doc.payload) {
         Ok(p) => p,
         Err(e) => {
@@ -284,14 +304,18 @@ async fn dispatch_authenticate(
              directly",
         );
     }
-    complete_authenticate(
+    let signed_in = complete_authenticate(
         state,
         &doc,
-        signer_did,
+        signer_did.clone(),
         payload.session_id,
         payload.challenge,
     )
-    .await
+    .await;
+    if signed_in.status.is_success() {
+        super::learn_from_request(state, &signer_did, received).await;
+    }
+    signed_in
 }
 
 /// The self-authentication path, once 0.3 has narrowed its payload shape: mint tokens for `signer_did` against the challenged
@@ -816,16 +840,18 @@ pub(super) async fn handle_whoami(
     };
     let (role, contexts) = (entry.role.clone(), entry.allowed_contexts.clone());
 
+    // The level the gates judge by: a lapsed step-up is not reported as live.
+    let (amr, acr) = session.aal_at(crate::auth::session::now_epoch());
     let mut session_info = json!({
         "id": auth.session_id,
         "subject": auth.did,
         "issuedAt": epoch_to_rfc3339(session.created_at),
         "expiresAt": epoch_to_rfc3339(auth.access_expires_at),
-        "amr": session.amr,
+        "amr": amr,
     });
     // `acr` is optional in the spec — include it only when the session has one.
-    if !session.acr.is_empty() {
-        session_info["acr"] = Value::String(session.acr.clone());
+    if !acr.is_empty() {
+        session_info["acr"] = Value::String(acr);
     }
 
     // Mirror the access token's scope representation (`ctx:<id>`), built by the

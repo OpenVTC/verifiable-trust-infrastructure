@@ -102,7 +102,8 @@ impl KeyEngine {
     ///
     /// Returns that one key's secret, never the seed. Which imported key a
     /// caller may have is the operation's question (its ACL or internal
-    /// authority over the record), asked before this; the engine only unwraps.
+    /// authority over the record), asked before this; the engine only unwraps,
+    /// and refuses a secret that is not the key the record of `key_id` names.
     pub async fn imported_secret(
         &self,
         imported_ks: &KeyspaceHandle,
@@ -110,13 +111,18 @@ impl KeyEngine {
         key_id: &str,
         key_type: &str,
     ) -> Result<Zeroizing<Vec<u8>>, vti_common::error::AppError> {
-        let seed = self
-            .load_seed(keys_ks, None)
-            .await
-            .map_err(|e| vti_common::error::AppError::Internal(format!("{e}")))?;
-        crate::imported::load_secret(imported_ks, keys_ks, &seed, key_id, key_type)
-            .await
-            .map(Zeroizing::new)
+        let record: crate::KeyRecord = keys_ks
+            .get(crate::store_key(key_id))
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
+        if record.key_type.to_string() != key_type {
+            return Err(AppError::Conflict(format!(
+                "key {key_id} is recorded as {}, not {key_type}",
+                record.key_type
+            )));
+        }
+        let seed = self.load_seed(keys_ks, None).await.map_err(internal)?;
+        crate::stored_secret::load_imported(imported_ks, keys_ks, &seed, &record).await
     }
 
     /// Sign `message` with an imported key, unwrapped under the active seed's
@@ -166,7 +172,9 @@ impl KeyEngine {
             .map_err(seed_load_error)
     }
 
-    /// Wrap an imported key's secret under the active seed's KEK and store it.
+    /// Wrap an imported key's secret under the active seed's KEK and store it,
+    /// where none is stored as `key_id` or the one there is the same
+    /// ([`crate::stored_secret::store_imported`]).
     pub async fn store_imported_secret(
         &self,
         imported_ks: &KeyspaceHandle,
@@ -177,7 +185,43 @@ impl KeyEngine {
     ) -> Result<(), AppError> {
         let seed_id = self.active_seed_id(keys_ks).await?;
         let seed = self.seed(keys_ks, seed_id).await?;
-        crate::imported::store_secret(imported_ks, keys_ks, &seed, key_id, key_type, secret).await
+        crate::stored_secret::store_imported(imported_ks, keys_ks, &seed, key_id, key_type, secret)
+            .await
+    }
+
+    /// [`crate::stored_secret::stored_as`] under the active seed.
+    pub async fn secret_stored_as(
+        &self,
+        imported_ks: &KeyspaceHandle,
+        internal_ks: &KeyspaceHandle,
+        keys_ks: &KeyspaceHandle,
+        record: &crate::KeyRecord,
+    ) -> Result<Option<String>, AppError> {
+        let seed = self.load_seed(keys_ks, None).await.map_err(internal)?;
+        crate::stored_secret::stored_as(imported_ks, internal_ks, keys_ks, &seed, record).await
+    }
+
+    /// [`crate::stored_secret::destroy`] under the active seed.
+    pub async fn destroy_secret(
+        &self,
+        imported_ks: &KeyspaceHandle,
+        internal_ks: &KeyspaceHandle,
+        keys_ks: &KeyspaceHandle,
+        record: &crate::KeyRecord,
+    ) -> Result<bool, AppError> {
+        let seed = self.load_seed(keys_ks, None).await.map_err(internal)?;
+        crate::stored_secret::destroy(imported_ks, internal_ks, keys_ks, &seed, record).await
+    }
+
+    /// [`crate::stored_secret::check`] under the active seed.
+    pub async fn check_secrets(
+        &self,
+        imported_ks: &KeyspaceHandle,
+        internal_ks: &KeyspaceHandle,
+        keys_ks: &KeyspaceHandle,
+    ) -> Result<Vec<crate::stored_secret::SecretFinding>, AppError> {
+        let seed = self.load_seed(keys_ks, None).await.map_err(internal)?;
+        crate::stored_secret::check(imported_ks, internal_ks, keys_ks, &seed).await
     }
 
     /// An imported or sealed secret, decrypted under seed generation

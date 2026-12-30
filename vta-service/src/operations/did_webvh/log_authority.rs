@@ -37,8 +37,21 @@ pub async fn log_authorized_by(
     webvh_ks: &KeyspaceHandle,
     public_key: &str,
 ) -> Result<Option<String>, AppError> {
+    Ok(logs_authorized_by(webvh_ks, public_key)
+        .await?
+        .into_iter()
+        .next())
+}
+
+/// Every `did:webvh` held here whose log names `public_key`, as
+/// [`log_authorized_by`] reads it.
+pub async fn logs_authorized_by(
+    webvh_ks: &KeyspaceHandle,
+    public_key: &str,
+) -> Result<Vec<String>, AppError> {
     let hash = Secret::base58_hash_string(public_key)
         .map_err(|e| AppError::Internal(format!("hash public key {public_key}: {e}")))?;
+    let mut dids = Vec::new();
     for (key, value) in webvh_ks.prefix_iter_raw(LOG_PREFIX).await? {
         let log = String::from_utf8_lossy(&value);
         if !log.contains(public_key) && !log.contains(hash.as_str()) {
@@ -48,10 +61,39 @@ pub async fn log_authorized_by(
             .trim_start_matches(LOG_PREFIX)
             .to_string();
         if log_names(&log, public_key, &hash) {
-            return Ok(Some(did));
+            dids.push(did);
         }
     }
-    Ok(None)
+    Ok(dids)
+}
+
+/// Every log kept, with its DID, whether or not a record of the DID remains.
+pub(crate) async fn logs(webvh_ks: &KeyspaceHandle) -> Result<Vec<(String, Vec<u8>)>, AppError> {
+    Ok(webvh_ks
+        .prefix_iter_raw(LOG_PREFIX)
+        .await?
+        .into_iter()
+        .filter_map(|(key, log)| {
+            let did = String::from_utf8_lossy(&key)
+                .strip_prefix(LOG_PREFIX)?
+                .to_string();
+            Some((did, log.to_vec()))
+        })
+        .collect())
+}
+
+/// The DIDs a log is kept for, whether or not a record of the DID remains.
+pub async fn logged_dids(webvh_ks: &KeyspaceHandle) -> Result<Vec<String>, AppError> {
+    Ok(webvh_ks
+        .prefix_iter_raw(LOG_PREFIX)
+        .await?
+        .into_iter()
+        .filter_map(|(key, _)| {
+            String::from_utf8_lossy(&key)
+                .strip_prefix(LOG_PREFIX)
+                .map(str::to_string)
+        })
+        .collect())
 }
 
 /// Whether some entry of `log` (JSON Lines) lists `public_key` in
@@ -83,6 +125,29 @@ mod tests {
 
     const KEY: &str = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
     const OTHER: &str = "z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+
+    /// A key may write several logs, and each DID is named.
+    #[tokio::test]
+    async fn every_log_a_key_authorizes_is_found() {
+        let ts = crate::test_support::open_test_store().await;
+        let log = |key: &str| {
+            json!({ "versionId": "1-Qm", "parameters": { "updateKeys": [key] }, "state": {} })
+                .to_string()
+        };
+        for (did, key) in [
+            ("did:webvh:QmA:a.example", KEY),
+            ("did:webvh:QmB:b.example", KEY),
+            ("did:webvh:QmC:c.example", OTHER),
+        ] {
+            crate::webvh_store::store_did_log(&ts.webvh_ks, did, &log(key))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            logs_authorized_by(&ts.webvh_ks, KEY).await.unwrap(),
+            ["did:webvh:QmA:a.example", "did:webvh:QmB:b.example"]
+        );
+    }
 
     fn entry(parameters: Value, state_key: &str) -> String {
         json!({

@@ -73,19 +73,22 @@ async fn holder_token(ctx: &TestAppContext, did: &str) -> String {
         amr: vec!["did".into()],
         acr: "aal1".into(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
     store_session(&ctx.sessions_ks, &session).await.unwrap();
-    let claims = ctx.jwt_keys.new_claims(
-        did.into(),
-        session_id.into(),
-        "application".into(),
-        vec!["wallet".into()],
-        900,
-        false,
-    );
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            did.into(),
+            session_id.into(),
+            "application".into(),
+            vec!["wallet".into()],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     ctx.jwt_keys.encode(&claims).unwrap()
 }
 

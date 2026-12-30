@@ -1255,29 +1255,39 @@ pub async fn disable_device(
 ) -> Result<Value, AppError> {
     auth.require_manage()?;
 
-    let found = find_manageable_device(acl_ks, auth, device_id, "device/disable").await?;
-    let did = found.did;
     let now = vta_sdk::tt_time::now_rfc3339_offset();
+    let mut retry = AclWriteRetry::privilege_reducing();
+    let (did, disabled_at) = loop {
+        let did = find_manageable_device(acl_ks, auth, device_id, "device/disable")
+            .await?
+            .did;
+        #[cfg(test)]
+        super::acl::write_hook::run().await;
 
-    // Sets `disabledAt` on the entry as it stands when the write lands, after
-    // checking again that it is this device and that the caller may manage it.
-    let (_, disabled_at) =
-        modify_acl_entry_with(acl_ks, &did, AclWriteRetry::privilege_reducing(), |entry| {
-            let binding = managed_binding(auth, entry, device_id, "device/disable")?;
-            if binding.disabled_at.is_none() {
-                binding.disabled_at = Some(now.clone());
-            }
-            let disabled_at = binding.disabled_at.clone().unwrap_or_else(|| now.clone());
-            // Disabling changes authorization-relevant state — bump the version so
-            // a concurrent ACL edit guarded by If-Match conflicts rather than
-            // racing.
-            entry.version = entry.version.saturating_add(1);
-            Ok(disabled_at)
-        })
-        .await?
-        .ok_or_else(|| {
-            AppError::NotFound(format!("device/disable — no device with id {device_id}"))
-        })?;
+        // Sets `disabledAt` on the entry as it stands when the write lands, after
+        // checking again that it is this device and that the caller may manage it.
+        let written =
+            modify_acl_entry_with(acl_ks, &did, AclWriteRetry::privilege_reducing(), |entry| {
+                let binding = managed_binding(auth, entry, device_id, "device/disable")?;
+                if binding.disabled_at.is_none() {
+                    binding.disabled_at = Some(now.clone());
+                }
+                let disabled_at = binding.disabled_at.clone().unwrap_or_else(|| now.clone());
+                // Disabling changes authorization-relevant state — bump the version so
+                // a concurrent ACL edit guarded by If-Match conflicts rather than
+                // racing.
+                entry.version = entry.version.saturating_add(1);
+                Ok(disabled_at)
+            })
+            .await?;
+        if let Some((_, disabled_at)) = written {
+            break (did, disabled_at);
+        }
+        // Its entry has moved or gone since it was found: look again.
+        if !retry.another() {
+            return Err(retry.exhausted(&did));
+        }
+    };
 
     info!(did = %did, device_id, "device disabled");
     audit::record_best_effort(
@@ -1312,32 +1322,42 @@ pub async fn wipe_device(
 ) -> Result<Value, AppError> {
     auth.require_manage()?;
 
-    let found = find_manageable_device(acl_ks, auth, device_id, "device/wipe").await?;
-    let did = found.did;
     let now = vta_sdk::tt_time::now_rfc3339_offset();
+    let mut retry = AclWriteRetry::privilege_reducing();
+    let (did, wiped_at) = loop {
+        let did = find_manageable_device(acl_ks, auth, device_id, "device/wipe")
+            .await?
+            .did;
+        #[cfg(test)]
+        super::acl::write_hook::run().await;
 
-    // Marks the binding on the entry as it stands when the write lands, after
-    // checking again that it is this device and that the caller may manage it.
-    let (_, wiped_at) =
-        modify_acl_entry_with(acl_ks, &did, AclWriteRetry::privilege_reducing(), |entry| {
-            let binding = managed_binding(auth, entry, device_id, "device/wipe")?;
-            if binding.wiped_at.is_none() {
-                binding.wiped_at = Some(now.clone());
-            }
-            // A wiped device must not authenticate — disable it too.
-            if binding.disabled_at.is_none() {
-                binding.disabled_at = Some(now.clone());
-            }
-            let wiped_at = binding.wiped_at.clone().unwrap_or_else(|| now.clone());
-            // Wiping changes authorization-relevant state — bump the version so a
-            // concurrent ACL edit guarded by If-Match conflicts rather than racing.
-            entry.version = entry.version.saturating_add(1);
-            Ok(wiped_at)
-        })
-        .await?
-        .ok_or_else(|| {
-            AppError::NotFound(format!("device/wipe — no device with id {device_id}"))
-        })?;
+        // Marks the binding on the entry as it stands when the write lands, after
+        // checking again that it is this device and that the caller may manage it.
+        let written =
+            modify_acl_entry_with(acl_ks, &did, AclWriteRetry::privilege_reducing(), |entry| {
+                let binding = managed_binding(auth, entry, device_id, "device/wipe")?;
+                if binding.wiped_at.is_none() {
+                    binding.wiped_at = Some(now.clone());
+                }
+                // A wiped device must not authenticate — disable it too.
+                if binding.disabled_at.is_none() {
+                    binding.disabled_at = Some(now.clone());
+                }
+                let wiped_at = binding.wiped_at.clone().unwrap_or_else(|| now.clone());
+                // Wiping changes authorization-relevant state — bump the version so a
+                // concurrent ACL edit guarded by If-Match conflicts rather than racing.
+                entry.version = entry.version.saturating_add(1);
+                Ok(wiped_at)
+            })
+            .await?;
+        if let Some((_, wiped_at)) = written {
+            break (did, wiped_at);
+        }
+        // Its entry has moved or gone since it was found: look again.
+        if !retry.another() {
+            return Err(retry.exhausted(&did));
+        }
+    };
 
     info!(did = %did, device_id, reason, scope, "device wiped");
     audit::record_best_effort(

@@ -383,6 +383,7 @@ vta acl delete <did> [--suspend-dependants]   # required when <did> wrote other 
 # Manage keys offline
 vta keys list [--context <id>] [--status active|revoked]
 vta keys secrets <key-id...> [--context <id>]
+vta keys check
 vta keys seeds
 vta keys rotate-seed [--mnemonic <phrase>]
 

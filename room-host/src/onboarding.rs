@@ -305,6 +305,15 @@ fn to_secrets(
     bundle
         .secrets
         .iter()
+        // No loader for MLKEM1024-P384 yet: skip it so one such entry does not
+        // fail the whole identity.
+        .filter(|entry| {
+            let skip = entry.key_type == vta_sdk::keys::KeyType::MlKem1024P384;
+            if skip {
+                tracing::warn!(key_id = %entry.key_id, "skipping an mlkem1024p384 secret: no loader yet");
+            }
+            !skip
+        })
         .map(|entry| {
             vta_sdk::did_key::secret_from_entry(entry)
                 .map_err(|e| anyhow::anyhow!("`{}` is not a usable key: {e}", entry.key_id))
@@ -332,6 +341,19 @@ pub struct VtaIdentity {
 mod tests {
     use super::*;
 
+    /// Keep the sessions these tests make in memory. The store is process-global, and a
+    /// build with the keyring in it (`session-keyring`, or another crate's `vta-sdk/keyring`)
+    /// has none until something installs one: `main` does, a test process does not. Without
+    /// it `enrol` fails there, and with the platform's own store a test would write to the
+    /// keychain of whoever runs it.
+    fn install_mock_keyring() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let store = keyring_core::mock::Store::new().expect("build mock keyring store");
+            keyring_core::set_default_store(store);
+        });
+    }
+
     /// One host, two VTAs, two sessions.
     ///
     /// A fixed session key would make enrolling with a second VTA overwrite the first — and
@@ -350,6 +372,7 @@ mod tests {
     /// a *different* one, because that would discard a grant already made against the first.
     #[test]
     fn enrolment_is_idempotent_while_it_waits() {
+        install_mock_keyring();
         let dir = tempfile::tempdir().unwrap();
         let vta = "did:webvh:QmScid:vta.example:agent";
 
@@ -362,6 +385,13 @@ mod tests {
             "a bootstrap identity dials out and is never dialled, so it needs no service \
              block: {ephemeral_did}"
         );
+
+        // The parked identity is kept: the next start connects with the one the operator was
+        // asked to grant.
+        assert!(matches!(
+            enrol(dir.path(), vta).expect("start again"),
+            Enrolment::Enrolled
+        ));
 
         // The instructions name the DID an operator has to paste, and the context they have
         // to choose. Asserted because a message that omits either is a support ticket.
@@ -483,5 +513,32 @@ mod tests {
         assert_eq!(secrets[1].id, format!("{did}#tsp-kem-0"));
         assert_eq!(secrets[1].get_key_type(), KeyType::MlKem768X25519);
         assert_eq!(secrets[1].get_public_keymultibase().unwrap(), published);
+    }
+
+    #[test]
+    fn an_mlkem1024p384_entry_does_not_fail_the_identity() {
+        use affinidi_secrets_resolver::secrets::Secret;
+        use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+
+        let did = "did:webvh:QmAbc:example.com:host";
+        let ed = Secret::generate_ed25519(None, Some(&[3u8; 32]));
+        let bundle = DidSecretsBundle {
+            did: did.to_string(),
+            secrets: vec![
+                SecretEntry {
+                    key_id: format!("{did}#key-0"),
+                    key_type: vta_sdk::keys::KeyType::Ed25519,
+                    private_key_multibase: ed.get_private_keymultibase().unwrap(),
+                },
+                SecretEntry {
+                    key_id: format!("{did}#kem-0"),
+                    key_type: vta_sdk::keys::KeyType::MlKem1024P384,
+                    private_key_multibase: multibase::encode(multibase::Base::Base64Url, [6u8; 32]),
+                },
+            ],
+        };
+        let secrets = to_secrets(&bundle).expect("the identity loads");
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0].id, format!("{did}#key-0"));
     }
 }

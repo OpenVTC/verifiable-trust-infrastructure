@@ -53,6 +53,57 @@ pub fn restrict_file_to_owner(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Replace the contents of `path`, putting back what it held when the write
+/// fails part way (a full disk). A file that was not there before is removed
+/// again.
+///
+/// In place rather than by rename: a config file may be a single bind mount,
+/// which cannot be renamed over, and its mode and owner stay as they are. A
+/// process killed during the write can therefore still leave a short file.
+pub fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    replace_file_with(path, |path| std::fs::write(path, contents))
+}
+
+fn replace_file_with(
+    path: &Path,
+    write: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let before = match std::fs::read(path) {
+        Ok(before) => Some(before),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    write(path).inspect_err(|_| {
+        let put_back = match before {
+            Some(before) => std::fs::write(path, before),
+            None => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        };
+        if let Err(e) = put_back {
+            tracing::error!(path = %path.display(), error = %e,
+                "the file could not be put back after a failed write");
+        }
+    })
+}
+
+/// The permission bits of `path` when group or others can read it. `None`
+/// when they cannot, when the mode cannot be read, and off Unix.
+pub fn mode_readable_by_others(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
+        (mode & 0o044 != 0).then_some(mode)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Restrict `path` (a file) to its owner, and fail unless it ends up so.
 ///
 /// For a secret-bearing file the process is about to *read*: the tightening
@@ -220,6 +271,27 @@ fn apply_windows_user_only_dacl(path: &Path) -> std::io::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_write_puts_the_old_contents_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let partial = |path: &Path| {
+            std::fs::write(path, "[mess")?;
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        };
+
+        replace_file_with(&path, partial).unwrap_err();
+        assert!(!path.exists());
+
+        std::fs::write(&path, "before").unwrap();
+        let err = replace_file_with(&path, partial).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+
+        replace_file(&path, b"after").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+    }
 
     #[test]
     fn restrict_file_sets_0600_on_unix() {

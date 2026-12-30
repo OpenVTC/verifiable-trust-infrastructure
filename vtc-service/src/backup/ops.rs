@@ -76,21 +76,13 @@ pub(crate) async fn import_inner(
     confirm: bool,
 ) -> Result<ImportResult, TaskError> {
     let store = create_secret_store(&*state.config.read().await)?;
-    let result = backup::import_backup(state, store.as_ref(), envelope, password, confirm).await?;
-    // Audit only a real restore — `confirm: false` is a preview (no writes).
-    if result.status == "imported"
-        && let Some(writer) = state.audit_writer.as_ref()
-    {
-        writer
-            .write(
-                actor_did,
-                None,
-                AuditEvent::BackupImported(BackupData {
-                    keyspace_count: result.counts.len() as u32,
-                    vtc_did: result.source_did.clone(),
-                }),
-            )
-            .await?;
-    }
-    Ok(result)
+    backup::import_backup_for(
+        state,
+        store.as_ref(),
+        envelope,
+        password,
+        confirm,
+        Some(actor_did),
+    )
+    .await
 }

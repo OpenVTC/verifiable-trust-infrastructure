@@ -194,6 +194,11 @@ pub const MEMORY: &str = "memory";
 /// each is a different leaf with different secrets. Rows a per-room build wrote
 /// (`room-group:<roomId>`, …) are moved under their member on first touch.
 ///
+/// `room-sealed/<roomId>` says that the room is sealed, for every member, from the founding
+/// of its group with the room's key. `room-sealed-for/<roomId>/<persona>` says so for that
+/// member alone, and stays when this VTA no longer holds a KeyPackage or a group of theirs.
+/// Neither holds a secret.
+///
 /// **This holds group secrets.** Whoever reads a row can decrypt every record
 /// the group could, up to its epoch — the same class of material as [`KEYS`],
 /// and it inherits the same protection: the KMS storage key in a TEE
@@ -1103,6 +1108,8 @@ pub const fn did_delete_effect(keyspace: &str) -> Option<DidDeleteEffect> {
         // ---- Removed with the DID ----------------------------------------
         // Its key records (`<did>#key-N`, `#pre-rotation-N`) and its own log.
         b"keys" | b"webvh" => Cascade,
+        // The stored secrets those records name.
+        b"internal_keys" | b"imported_secrets" => Cascade,
         // An ACL entry outliving its DID is the worst of the orphans: live
         // authority for an identity that can no longer be resolved or rotated.
         // The VTC learned this the expensive way (#1194, #1196). Sessions are
@@ -1120,9 +1127,6 @@ pub const fn did_delete_effect(keyspace: &str) -> Option<DidDeleteEffect> {
         b"issued_credentials" => Revoke,
 
         // ---- Should go with the DID; the cascade does not reach them -----
-        // Material of the DID's imported / internal keys. The cascade removes
-        // the key *records* only. (A context deletion takes both.)
-        b"internal_keys" | b"imported_secrets" => Orphaned,
         // A did:webs's own record. Deleting a did:webs (`vta/webs/dids/delete`)
         // deactivates it and keeps the record on purpose, with the final
         // stream: the specification requires it, as the only account of the

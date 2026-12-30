@@ -283,7 +283,7 @@ pub(super) async fn sign_payload_bytes(
 
     let signature_bytes = match record.origin {
         // The one place internal key material is used. It never leaves this
-        // call: `vta_keys::internal::sign` loads, signs, and zeroizes without
+        // call: `stored_secret::sign_internal` loads, signs, and zeroizes without
         // returning the secret to any caller.
         KeyOrigin::Internal => {
             let expected = signs_as(algorithm, &record.key_type);
@@ -293,7 +293,7 @@ pub(super) async fn sign_payload_bytes(
                     algorithm, record.key_type
                 )));
             }
-            vta_keys::internal::sign(internal_ks, key_id, payload).await?
+            vta_keys::stored_secret::sign_internal(internal_ks, &record, payload).await?
         }
         KeyOrigin::Imported => {
             if !signs_as(algorithm, &record.key_type) {
@@ -492,8 +492,8 @@ pub(crate) async fn ensure_may_sign_sshsig(
     auth: &AuthClaims,
 ) -> Result<(), AppError> {
     let entry = entry_for_capability_gate(acl_ks, auth, "keys/sign-sshsig", "sign-sshsig").await?;
-    if entry_or_role_has(entry.as_ref(), auth, Capability::SignSshsig)
-        || entry_or_role_has(entry.as_ref(), auth, Capability::Sign)
+    if auth.holds(entry.as_ref(), Capability::SignSshsig)
+        || auth.holds(entry.as_ref(), Capability::Sign)
     {
         return Ok(());
     }
@@ -643,7 +643,7 @@ pub(super) async fn ensure_may_protocol_sign(
     cap_name: &str,
 ) -> Result<(), AppError> {
     let entry = entry_for_capability_gate(acl_ks, auth, task, cap_name).await?;
-    if entry_or_role_has(entry.as_ref(), auth, cap) {
+    if auth.holds(entry.as_ref(), cap) {
         return Ok(());
     }
     Err(AppError::Forbidden(format!(
@@ -1165,6 +1165,7 @@ pub async fn sign_document(
     vocabulary: KeysVocabulary,
     suites: vta_signing::di::DocumentSuites,
     signer_did_max_chars: usize,
+    standing: &crate::operations::standing_documents::StandingGate<'_>,
     channel: &str,
 ) -> Result<SignedDocument, ProtocolSignRefusal> {
     use crate::operations::sign_formats::{
@@ -1194,6 +1195,17 @@ pub async fn sign_document(
     refuse_expired(document).map_err(FormatRefusal::InvalidArgument)?;
     // Items 3 – 4: the document alone.
     let signer = document_signer(document)?;
+    // A document that acts at this VTA as its signer is signed as another DID
+    // only for a caller with authority over that DID's entry.
+    crate::operations::standing_documents::require_authority_over_signer(
+        standing,
+        auth,
+        &signer,
+        document,
+        "keys/sign-document",
+        channel,
+    )
+    .await?;
     // Items 5 – 7: the key — in scope and active (item 5); a signer DID the
     // version's response can name (item 6, failedPrecondition, before any
     // signing: 4,096 characters at 0.5, 2,048 before); and
@@ -1283,6 +1295,7 @@ pub async fn sign_document(
                     "the document of {signer} could not be resolved: {e}"
                 ))
             })?;
+            crate::auth::standing::recheck(auth).await?;
             let doc = serde_json::to_value(&resolved.doc)
                 .map_err(|e| AppError::Internal(format!("resolved document: {e}")))?;
             signer_methods(&signer, &doc)
@@ -1308,6 +1321,7 @@ pub async fn sign_document(
     let Some(method) = keyed.iter().find(|m| m.purposes.contains(&purpose)) else {
         return Err(FormatRefusal::PurposeNotAuthorized(purpose).into());
     };
+    crate::operations::standing_documents::require_own_method(&signer, &method.id)?;
 
     // Item 10: the key's signature dates the proof, so the producer cannot
     // back- or forward-date it beyond the window.
@@ -1394,6 +1408,11 @@ pub async fn sign_document(
 /// confinement holds even for a super-admin: this oracle never signs as a key
 /// a record exists for. Every signature is audited with the path and a digest
 /// of what was signed (VTI-VTA-006).
+///
+/// The payload is bytes this VTA cannot inspect, so the signature is over
+/// `opaque_signing_input(payload)`, as `keys/sign` makes one: it answers no
+/// protocol's question. A Trust Task or a credential is signed with
+/// [`derive_and_sign_document`], which reads what it signs.
 #[allow(clippy::too_many_arguments)]
 pub async fn derive_and_sign(
     keys_ks: &KeyspaceHandle,
@@ -1409,7 +1428,7 @@ pub async fn derive_and_sign(
 ) -> Result<DeriveAndSignResultBody, AppError> {
     // The same `Sign` gate as the stored-key oracle: this signs caller-supplied
     // bytes too, and a super-admin narrowed without `sign` asked not to.
-    ensure_may_sign(acl_ks, auth, "keys/derive-and-sign").await?;
+    ensure_may_derive_and_sign(acl_ks, auth, "keys/derive-and-sign").await?;
     let signing_bytes = crate::operations::key_custody::derive_delegated_identity(
         keys_ks,
         engine,
@@ -1437,7 +1456,8 @@ pub async fn derive_and_sign(
         vta_signing::Signer::public_key(&signing_key).as_bytes(),
     );
 
-    let signature_bytes = signing_key.sign_message(payload);
+    let signature_bytes = signing_key
+        .sign_message(&vta_sdk::protocols::key_management::sign::opaque_signing_input(payload));
     let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&signature_bytes);
 
     info!(
@@ -1484,11 +1504,12 @@ pub async fn derive_and_sign_document(
     derivation_path: &str,
     mut document: serde_json::Value,
     proof_purpose: Option<&str>,
+    standing: &crate::operations::standing_documents::StandingGate<'_>,
     channel: &str,
 ) -> Result<DeriveAndSignDocumentResultBody, AppError> {
     // `Sign`, as for `derive_and_sign`: the document is the caller's, and any
     // JSON object is accepted, so this is a general signing request.
-    ensure_may_sign(acl_ks, auth, "keys/derive-and-sign-document").await?;
+    ensure_may_derive_and_sign(acl_ks, auth, "keys/derive-and-sign-document").await?;
     // Never a document the signing classification keeps to
     // `vault/sign-trust-task` or does not classify (see [`sign_document`]),
     // whatever key signs it.
@@ -1541,6 +1562,17 @@ pub async fn derive_and_sign_document(
     let mut secret = Secret::from_multibase(&priv_mb, None)
         .map_err(|e| AppError::Internal(format!("construct derived Secret: {e}")))?;
     secret.id = format!("{signer_did}#{pub_mb}");
+    // The same rule as [`sign_document`]'s, for the derived identity.
+    crate::operations::standing_documents::require_authority_over_signer(
+        standing,
+        auth,
+        &signer_did,
+        &document,
+        "keys/derive-and-sign-document",
+        channel,
+    )
+    .await?;
+    crate::operations::standing_documents::require_own_method(&signer_did, &secret.id)?;
 
     // JCS is presence-sensitive — sign the proof-less shape (verifiers strip
     // `proof` too).
@@ -1618,6 +1650,184 @@ pub(super) async fn record_delegated_signature(
         Some(&format!("{detail} sha256:{digest}")),
     )
     .await
+}
+
+/// What [`sign_raise_entry`] signs with: a level-1 identity's update key,
+/// held by its webvh handle rather than a key record.
+#[derive(Debug, Clone)]
+pub struct RaiseKey<'a> {
+    /// The identity's context, whose base path the key's derivation must lie
+    /// under (key custody rule 6).
+    pub context_id: &'a str,
+    /// The key's `publicKeyMultibase`.
+    pub public_key: &'a str,
+    /// Its derivation path, from the handle.
+    pub derivation_path: &'a str,
+    /// The seed generation it was derived from, from the handle.
+    pub seed_id: Option<u32>,
+}
+
+/// Sign `hash_data` — the `eddsa-jcs-2022` proof input of the one entry that
+/// raises `head.did` from key assurance level 1 to level 2, which the
+/// operation built — with the level-1 head's own update key (`vta/dids/upgrade`,
+/// CONVENTIONS §3.5).
+///
+/// The key is admitted by `key_custody::require_raise_key_use` as
+/// [`KeyUse::RaiseEntry`](vta_key_roles::key_use::KeyUse::RaiseEntry): bound to
+/// no role, the head at level 1, the head's own update authority, and never
+/// before — the admission is recorded once, so a second call for the same key
+/// is refused whatever became of the first signature. Only a super-admin
+/// raises an identity, and only through the raise's operation, which holds the
+/// identity's update lock. The key is derived through key custody, under the
+/// identity's context base, from a transient record that is never stored;
+/// the signature is made inside the derived key, and recorded as `keys.sign`
+/// with `detail` before it leaves (VTI-VTA-006).
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_raise_entry(
+    keys_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    plans_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    head: crate::operations::key_custody::RaiseHead<'_>,
+    key: &RaiseKey<'_>,
+    preview_id: &str,
+    hash_data: &[u8],
+    detail: &str,
+    channel: &str,
+) -> Result<Vec<u8>, AppError> {
+    if !auth.is_super_admin() {
+        return Err(AppError::Forbidden(
+            "only a super-admin raises an identity's key assurance level".into(),
+        ));
+    }
+    // The admission serves one entry: the raise of a claimed
+    // `vta/dids/upgrade` plan of this identity, on this head, that has not
+    // signed yet. Anything else asking for the level-1 key is refused before
+    // the key is admitted (#3238 review).
+    let plan = crate::operations::dids::plans::PlanStore::new(plans_ks)
+        .get(preview_id)
+        .await?;
+    let upgrade = |uri: &str| {
+        uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5
+    };
+    let fits = plan.as_ref().is_some_and(|p| {
+        matches!(&p.subject, vta_key_roles::plan::PlanSubject::Identity { did } if did == head.did)
+            && upgrade(&p.type_uri)
+            && matches!(p.state, vta_key_roles::plan::PlanState::Applying { .. })
+            && p.base_version_id.as_deref() == Some(head.version_id)
+            && p.prepared.is_none()
+    });
+    if !fits {
+        let reason = format!(
+            "no claimed vta/dids/upgrade plan {preview_id} of {} on {} awaits its raise",
+            head.did, head.version_id
+        );
+        tracing::error!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            did = head.did,
+            preview_id,
+            channel,
+            reason = %reason,
+            "a level-1 update key was asked to sign outside a raise",
+        );
+        audit::record_with_detail_best_effort(
+            audit,
+            crate::operations::key_custody::KEY_ROLE_USE_REFUSED_ACTION,
+            &auth.did,
+            Some(head.did),
+            "denied",
+            Some(channel),
+            Some(key.context_id),
+            Some(&format!(
+                "raiseEntry publicKey={}: {reason}",
+                key.public_key
+            )),
+        )
+        .await;
+        return Err(AppError::Forbidden(format!("key role: {reason}")));
+    }
+    crate::operations::key_custody::require_raise_key_use(
+        keys_ks,
+        plans_ks,
+        audit,
+        &auth.did,
+        head,
+        key.public_key,
+        preview_id,
+        channel,
+    )
+    .await?;
+    let key_id = format!("{}#raise-{}", head.did, key.public_key);
+    let now = crate::clock::now();
+    // Transient: names the handle's path for key custody, never stored.
+    let record = KeyRecord {
+        owner: None,
+        owner_handle: None,
+        key_id: key_id.clone(),
+        derivation_path: key.derivation_path.to_string(),
+        key_type: vta_sdk::keys::KeyType::Ed25519,
+        status: KeyStatus::Active,
+        public_key: key.public_key.to_string(),
+        label: None,
+        context_id: Some(key.context_id.to_string()),
+        seed_id: key.seed_id,
+        exportable: None,
+        origin: KeyOrigin::Derived,
+        purpose: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let derived = crate::operations::key_custody::derive_record_key(
+        contexts_ks,
+        keys_ks,
+        engine,
+        audit,
+        &auth.did,
+        &record,
+        channel,
+    )
+    .await?;
+    // The derived key must be the handle's key: a handle whose path derives
+    // another key would sign as something the head never named.
+    let derived_public = derived
+        .ed25519_secret()?
+        .get_public_keymultibase()
+        .map_err(|e| AppError::Internal(format!("read a derived key: {e}")))?;
+    if derived_public != key.public_key {
+        tracing::error!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            did = head.did,
+            public_key = key.public_key,
+            channel,
+            "a level-1 update key's handle derives another key; the raise is not signed",
+        );
+        return Err(AppError::Forbidden(format!(
+            "key role: the handle of {}'s update key derives another key",
+            head.did
+        )));
+    }
+    let signature = derived.sign_message(hash_data)?;
+    audit::record_with_detail_or_withhold(
+        audit,
+        "keys.sign",
+        &auth.did,
+        Some(&key_id),
+        "success",
+        Some(channel),
+        Some(key.context_id),
+        Some(detail),
+    )
+    .await?;
+    Ok(signature)
 }
 
 #[cfg(test)]
@@ -1719,6 +1929,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
+            h.stores(),
             &h.engine,
             &h.audit,
             &tenant,
@@ -1878,7 +2089,13 @@ mod tests {
             .decode(&result.signature)
             .unwrap();
         let sig = Signature::from_bytes(sig_bytes.as_slice().try_into().unwrap());
-        vk.verify(payload, &sig).expect("signature must verify");
+        vk.verify(
+            &vta_sdk::protocols::key_management::sign::opaque_signing_input(payload),
+            &sig,
+        )
+        .expect("signature must verify over the framed payload");
+        // And answers for nothing else.
+        assert!(vk.verify(payload, &sig).is_err());
 
         // Ephemeral: no key record was persisted.
         let listed = list_keys(
@@ -1930,6 +2147,7 @@ mod tests {
         let auth = h.super_admin_auth();
         let doc = serde_json::json!({
             "type": "https://trusttasks.org/spec/auth/authenticate/0.3",
+            "recipient": "did:web:member.example",
             "payload": { "challenge": "abc", "sessionId": "s1" },
         });
 
@@ -1943,6 +2161,7 @@ mod tests {
             "m/26'/9'/0'",
             doc.clone(),
             None,
+            &h.standing(),
             "test",
         )
         .await
@@ -1981,6 +2200,7 @@ mod tests {
             "m/26'/9'/0'",
             doc,
             None,
+            &h.standing(),
             "test",
         )
         .await
@@ -2003,6 +2223,7 @@ mod tests {
                 "m/26'/9'/0'",
                 serde_json::json!({"x": 1}),
                 None,
+                &h.standing(),
                 "test",
             )
             .await
@@ -2073,10 +2294,10 @@ mod tests {
             did: "did:key:z6MkScopedStaff".to_string(),
             role: Role::Admin,
             allowed_contexts: vec!["locked-ctx".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         let denied = sign_payload(
@@ -2206,10 +2427,10 @@ mod tests {
             did: caller_did.to_string(),
             role: Role::Application,
             allowed_contexts: vec!["test-ctx".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         let sign = |key_id: &'static str| {
@@ -2320,10 +2541,10 @@ mod tests {
             did: caller_did.to_string(),
             role: Role::Application,
             allowed_contexts: vec!["test-ctx".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         store_acl_entry(
@@ -2438,10 +2659,10 @@ mod tests {
             did: caller_did.to_string(),
             role: Role::Application,
             allowed_contexts: vec!["test-ctx".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         let denied = sign_payload(
@@ -2594,10 +2815,10 @@ mod tests {
             did: "did:key:z6MkDomainB".to_string(),
             role: Role::Admin,
             allowed_contexts: vec!["domain-b".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
 
@@ -2708,10 +2929,10 @@ mod tests {
             did: "did:key:z6MkScopedStaff".to_string(),
             role: Role::Admin,
             allowed_contexts: vec!["some-ctx".to_string()],
-            session_id: "test-session".into(),
+            session_id: "internal:test".into(),
             access_expires_at: 0,
             issued_at: 0,
-            amr: Vec::new(),
+            amr: vec!["internal".into()],
             acr: String::new(),
         };
         assert!(!scoped.is_super_admin());
@@ -2891,9 +3112,11 @@ mod tests {
             "m/26'/9'/0'",
             serde_json::json!({
                 "type": "https://trusttasks.org/spec/auth/authenticate/0.3",
+                "recipient": "did:web:member.example",
                 "payload": { "challenge": "abc", "sessionId": "s1" },
             }),
             None,
+            &h.standing(),
             "test",
         )
         .await
@@ -3027,6 +3250,7 @@ mod tests {
             "m/26'/9'/0'",
             serde_json::json!({ "a": 1 }),
             None,
+            &h.standing(),
             "test",
         )
         .await
@@ -3035,6 +3259,61 @@ mod tests {
             matches!(&err, AppError::Forbidden(m) if m.contains("sign capability")),
             "{err:?}"
         );
+    }
+
+    /// A path has no key id to compare with the filter, so the filter refuses it.
+    #[tokio::test]
+    async fn derive_and_sign_is_refused_to_an_entry_with_a_key_filter() {
+        let h = TestHarness::new().await;
+        let auth = h.super_admin_auth();
+        let mut entry =
+            vti_common::acl::AclEntry::new(&auth.did, auth.role.clone(), "did:key:zRoot");
+        // Whatever it lists, the path and nothing at all included.
+        for keys in [vec![], vec!["m/26'/9'/0'".to_string()]] {
+            entry.allowed_keys = Some(keys.into_iter().collect());
+            vti_common::acl::store_acl_entry(&h.acl_ks, &entry)
+                .await
+                .unwrap();
+
+            let err = derive_and_sign(
+                &h.keys_ks,
+                &h.acl_ks,
+                &h.engine,
+                &auth,
+                &h.audit,
+                &KeyType::Ed25519,
+                "m/26'/9'/0'",
+                b"hello",
+                &SignAlgorithm::EdDSA,
+                "test",
+            )
+            .await
+            .expect_err("a key filter");
+            assert!(
+                matches!(&err, AppError::Forbidden(m) if m.contains("limited to named keys")),
+                "{err:?}"
+            );
+
+            let err = derive_and_sign_document(
+                &h.keys_ks,
+                &h.acl_ks,
+                &h.engine,
+                &auth,
+                &h.audit,
+                &KeyType::Ed25519,
+                "m/26'/9'/0'",
+                serde_json::json!({ "a": 1 }),
+                None,
+                &h.standing(),
+                "test",
+            )
+            .await
+            .expect_err("a key filter");
+            assert!(
+                matches!(&err, AppError::Forbidden(m) if m.contains("limited to named keys")),
+                "{err:?}"
+            );
+        }
     }
 
     /// The signature verifies over the SSHSIG signed data — and over nothing
@@ -3797,182 +4076,4 @@ mod tests {
         assert!(!detail.contains("do-not-audit-me"), "{detail}");
         assert!(!detail.contains("POST"), "{detail}");
     }
-}
-
-/// What [`sign_raise_entry`] signs with: a level-1 identity's update key,
-/// held by its webvh handle rather than a key record.
-#[derive(Debug, Clone)]
-pub struct RaiseKey<'a> {
-    /// The identity's context, whose base path the key's derivation must lie
-    /// under (key custody rule 6).
-    pub context_id: &'a str,
-    /// The key's `publicKeyMultibase`.
-    pub public_key: &'a str,
-    /// Its derivation path, from the handle.
-    pub derivation_path: &'a str,
-    /// The seed generation it was derived from, from the handle.
-    pub seed_id: Option<u32>,
-}
-
-/// Sign `hash_data` — the `eddsa-jcs-2022` proof input of the one entry that
-/// raises `head.did` from key assurance level 1 to level 2, which the
-/// operation built — with the level-1 head's own update key (`vta/dids/upgrade`,
-/// CONVENTIONS §3.5).
-///
-/// The key is admitted by `key_custody::require_raise_key_use` as
-/// [`KeyUse::RaiseEntry`](vta_key_roles::key_use::KeyUse::RaiseEntry): bound to
-/// no role, the head at level 1, the head's own update authority, and never
-/// before — the admission is recorded once, so a second call for the same key
-/// is refused whatever became of the first signature. Only a super-admin
-/// raises an identity, and only through the raise's operation, which holds the
-/// identity's update lock. The key is derived through key custody, under the
-/// identity's context base, from a transient record that is never stored;
-/// the signature is made inside the derived key, and recorded as `keys.sign`
-/// with `detail` before it leaves (VTI-VTA-006).
-#[allow(clippy::too_many_arguments)]
-pub async fn sign_raise_entry(
-    keys_ks: &KeyspaceHandle,
-    contexts_ks: &KeyspaceHandle,
-    plans_ks: &KeyspaceHandle,
-    engine: &crate::keys::engine::KeyEngine,
-    audit: &vta_audit::SharedAuditSink,
-    auth: &AuthClaims,
-    head: crate::operations::key_custody::RaiseHead<'_>,
-    key: &RaiseKey<'_>,
-    preview_id: &str,
-    hash_data: &[u8],
-    detail: &str,
-    channel: &str,
-) -> Result<Vec<u8>, AppError> {
-    if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only a super-admin raises an identity's key assurance level".into(),
-        ));
-    }
-    // The admission serves one entry: the raise of a claimed
-    // `vta/dids/upgrade` plan of this identity, on this head, that has not
-    // signed yet. Anything else asking for the level-1 key is refused before
-    // the key is admitted (#3238 review).
-    let plan = crate::operations::dids::plans::PlanStore::new(plans_ks)
-        .get(preview_id)
-        .await?;
-    let upgrade = |uri: &str| {
-        uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
-            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
-            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
-            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5
-    };
-    let fits = plan.as_ref().is_some_and(|p| {
-        matches!(&p.subject, vta_key_roles::plan::PlanSubject::Identity { did } if did == head.did)
-            && upgrade(&p.type_uri)
-            && matches!(p.state, vta_key_roles::plan::PlanState::Applying { .. })
-            && p.base_version_id.as_deref() == Some(head.version_id)
-            && p.prepared.is_none()
-    });
-    if !fits {
-        let reason = format!(
-            "no claimed vta/dids/upgrade plan {preview_id} of {} on {} awaits its raise",
-            head.did, head.version_id
-        );
-        tracing::error!(
-            audit = true,
-            security_alert = true,
-            actor = %auth.did,
-            did = head.did,
-            preview_id,
-            channel,
-            reason = %reason,
-            "a level-1 update key was asked to sign outside a raise",
-        );
-        audit::record_with_detail_best_effort(
-            audit,
-            crate::operations::key_custody::KEY_ROLE_USE_REFUSED_ACTION,
-            &auth.did,
-            Some(head.did),
-            "denied",
-            Some(channel),
-            Some(key.context_id),
-            Some(&format!(
-                "raiseEntry publicKey={}: {reason}",
-                key.public_key
-            )),
-        )
-        .await;
-        return Err(AppError::Forbidden(format!("key role: {reason}")));
-    }
-    crate::operations::key_custody::require_raise_key_use(
-        keys_ks,
-        plans_ks,
-        audit,
-        &auth.did,
-        head,
-        key.public_key,
-        preview_id,
-        channel,
-    )
-    .await?;
-    let key_id = format!("{}#raise-{}", head.did, key.public_key);
-    let now = crate::clock::now();
-    // Transient: names the handle's path for key custody, never stored.
-    let record = KeyRecord {
-        owner: None,
-        owner_handle: None,
-        key_id: key_id.clone(),
-        derivation_path: key.derivation_path.to_string(),
-        key_type: vta_sdk::keys::KeyType::Ed25519,
-        status: KeyStatus::Active,
-        public_key: key.public_key.to_string(),
-        label: None,
-        context_id: Some(key.context_id.to_string()),
-        seed_id: key.seed_id,
-        exportable: None,
-        origin: KeyOrigin::Derived,
-        purpose: None,
-        created_at: now,
-        updated_at: now,
-    };
-    let derived = crate::operations::key_custody::derive_record_key(
-        contexts_ks,
-        keys_ks,
-        engine,
-        audit,
-        &auth.did,
-        &record,
-        channel,
-    )
-    .await?;
-    // The derived key must be the handle's key: a handle whose path derives
-    // another key would sign as something the head never named.
-    let derived_public = derived
-        .ed25519_secret()?
-        .get_public_keymultibase()
-        .map_err(|e| AppError::Internal(format!("read a derived key: {e}")))?;
-    if derived_public != key.public_key {
-        tracing::error!(
-            audit = true,
-            security_alert = true,
-            actor = %auth.did,
-            did = head.did,
-            public_key = key.public_key,
-            channel,
-            "a level-1 update key's handle derives another key; the raise is not signed",
-        );
-        return Err(AppError::Forbidden(format!(
-            "key role: the handle of {}'s update key derives another key",
-            head.did
-        )));
-    }
-    let signature = derived.sign_message(hash_data)?;
-    audit::record_with_detail_or_withhold(
-        audit,
-        "keys.sign",
-        &auth.did,
-        Some(&key_id),
-        "success",
-        Some(channel),
-        Some(key.context_id),
-        Some(detail),
-    )
-    .await?;
-    Ok(signature)
 }

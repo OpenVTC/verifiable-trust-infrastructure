@@ -55,6 +55,8 @@ pub(crate) const MESSAGE_PICKUP_STATUS_TYPE: &str = vti_common::inbox::PICKUP_ST
 pub struct VtaState {
     pub keys_ks: KeyspaceHandle,
     pub acl_ks: KeyspaceHandle,
+    /// Mirrored from `AppState`.
+    pub approvers: crate::operations::approvers::Approvers,
     /// Sessions keyspace — mirrored from `AppState` so intrinsic-sender
     /// (DIDComm/TSP) auth can resolve + elevate the caller's canonical
     /// DID-keyed session, exactly as the REST path does.
@@ -164,6 +166,7 @@ impl From<&VtaState> for crate::operations::provision_integration::ProvisionInte
         Self {
             keys_ks: state.keys_ks.clone(),
             acl_ks: state.acl_ks.clone(),
+            approvers: state.approvers.clone(),
             audit: std::sync::Arc::clone(&state.audit_sink),
             contexts_ks: state.contexts_ks.clone(),
             did_templates_ks: state.did_templates_ks.clone(),
@@ -197,6 +200,7 @@ impl From<&AppState> for VtaState {
         Self {
             keys_ks: state.keys_ks.clone(),
             acl_ks: state.acl_ks.clone(),
+            approvers: state.approvers.clone(),
             sessions_ks: state.sessions_ks.clone(),
             contexts_ks: state.contexts_ks.clone(),
             did_templates_ks: state.did_templates_ks.clone(),

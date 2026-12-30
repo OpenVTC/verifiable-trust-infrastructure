@@ -20,12 +20,15 @@ use super::options::{UpdateDidWebvhOptions, UpdateDidWebvhResult};
 use super::plan::UpdatePlan;
 use super::scid_alias;
 use super::state::{find_record_by_scid, state_from_jsonl, state_to_jsonl};
-use super::validate::{validate_document_for_update, validate_watchers, validate_witnesses};
+use super::validate::{
+    refuse_witnessed_log, refuse_witnesses, validate_document_for_update, validate_watchers,
+};
 use crate::audit;
 use crate::auth::AuthClaims;
 use crate::keys::paths::peek_path_counter;
 use crate::operations::did_webvh::concurrency::{DID_UPDATE_LOCKS, RecordSnapshot};
 use crate::operations::did_webvh::webvh_keys::{self, WebvhKeyHandle, WebvhKeyRole};
+use crate::operations::key_authority::{self, Change, Needs};
 use crate::webvh_store;
 
 /// Plan an update without performing it: run the real path up to — and not
@@ -60,6 +63,7 @@ pub async fn plan_did_webvh_update(
         PublishTarget::DidLog,
         &mut Commit::NotCommitted,
         None,
+        KeysFrom::Caller,
     )
     .await?
     {
@@ -94,6 +98,7 @@ pub async fn update_did_webvh(
         PublishTarget::DidLog,
         &mut Commit::NotCommitted,
         None,
+        KeysFrom::Caller,
     )
     .await?
     {
@@ -114,6 +119,15 @@ pub enum Commit {
     NotCommitted,
     /// The new log entry is the DID's local head, whatever failed after it.
     Committed,
+}
+
+/// Who chose the keys an update's document brings in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeysFrom {
+    /// The document is the caller's, and any key new to it is one it chose.
+    Caller,
+    /// This VTA generated them for the update (`rotate-keys`), and holds them.
+    ThisVta,
 }
 
 /// Work that must follow the local log write once that write has started,
@@ -147,7 +161,17 @@ pub async fn update_did_webvh_reporting_commit(
     vta_did: Option<&str>,
     channel: &str,
 ) -> Result<UpdateDidWebvhResult, (UpdateDidWebvhError, Commit)> {
-    update_did_webvh_tracked(deps, auth, scid, opts, vta_did, channel, None).await
+    update_did_webvh_tracked(
+        deps,
+        auth,
+        scid,
+        opts,
+        vta_did,
+        channel,
+        None,
+        KeysFrom::Caller,
+    )
+    .await
 }
 
 /// [`update_did_webvh`], reporting on failure whether the new entry was
@@ -163,6 +187,7 @@ pub(super) async fn update_did_webvh_tracked(
     vta_did: Option<&str>,
     channel: &str,
     on_commit: Option<OnCommit>,
+    keys_from: KeysFrom,
 ) -> Result<UpdateDidWebvhResult, (UpdateDidWebvhError, Commit)> {
     let mut commit = Commit::NotCommitted;
     match run_update(
@@ -176,6 +201,7 @@ pub(super) async fn update_did_webvh_tracked(
         PublishTarget::DidLog,
         &mut commit,
         on_commit,
+        keys_from,
     )
     .await
     {
@@ -453,6 +479,7 @@ pub async fn agent_name_op(
         },
         &mut Commit::NotCommitted,
         None,
+        KeysFrom::Caller,
     )
     .await?
     {
@@ -514,6 +541,32 @@ fn is_agent_name(v: &serde_json::Value, domain: &str, name: &str) -> bool {
     };
     let local = rest.split('/').next().unwrap_or("");
     host.eq_ignore_ascii_case(domain) && local == name
+}
+
+/// Ask `auth` for what a change to the DID of `record` `needs`: a plan records in
+/// `authorized` that they are missing, an update is refused.
+async fn judge_key_authority(
+    auth: &AuthClaims,
+    record: &vta_sdk::webvh::WebvhDidRecord,
+    mode: Mode,
+    needs: Needs,
+    authorized: &mut bool,
+) -> Result<(), UpdateDidWebvhError> {
+    if mode == Mode::Execute {
+        return key_authority::require(
+            auth,
+            Some(&record.context_id),
+            Some(&record.did),
+            needs.change,
+            "a change to a DID",
+        )
+        .await
+        .map_err(UpdateDidWebvhError::from_key_authority);
+    }
+    *authorized &= key_authority::holds(auth, needs)
+        .await
+        .map_err(UpdateDidWebvhError::from_key_authority)?;
+    Ok(())
 }
 
 /// Whether [`run_update`] stops at the last read or goes on to commit.
@@ -625,6 +678,17 @@ pub(super) async fn refuse_key_role_identity(
     record: &vta_sdk::webvh::WebvhDidRecord,
     channel: &str,
 ) -> Result<(), UpdateDidWebvhError> {
+    match crate::operations::dids::holder_record::refuse_other_owner(webvh_ks, &record.did).await {
+        Ok(()) => {}
+        Err(crate::error::AppError::Conflict(why)) => {
+            return Err(UpdateDidWebvhError::Conflict(why));
+        }
+        Err(e) => {
+            return Err(UpdateDidWebvhError::Persistence(format!(
+                "read the holder record: {e}"
+            )));
+        }
+    }
     let plans = crate::operations::dids::plans::PlanStore::new(plans_ks);
     if let Err(why) = crate::operations::did_webvh::key_role_append::refuse_in_flight(
         &plans,
@@ -704,6 +768,7 @@ async fn run_update(
     publish: PublishTarget,
     commit: &mut Commit,
     on_commit: Option<OnCommit>,
+    keys_from: KeysFrom,
 ) -> Result<Outcome, UpdateDidWebvhError> {
     // Re-bind the bundled deps to the historical local names so the (large) body
     // below is unchanged. All fields are `Copy` references — this copies the
@@ -722,6 +787,10 @@ async fn run_update(
     //    a key — a plan derives too, before any approval (VTI-B003).
     if let Some(n) = opts.pre_rotation_count {
         crate::operations::did_webvh::check_pre_rotation_count(n)
+            .map_err(UpdateDidWebvhError::InvalidParameter)?;
+    }
+    if let Some(ttl) = opts.ttl {
+        crate::operations::did_webvh::check_document_ttl(ttl)
             .map_err(UpdateDidWebvhError::InvalidParameter)?;
     }
     // 1. Resolve SCID → record. Snapshot the version-vector fields
@@ -836,7 +905,10 @@ async fn run_update(
     // context), so a requester that held neither on its own token passes here iff
     // an approver conferred them. This is what lets a purely unprivileged agent
     // execute a task an approver blessed.
-    let requester_authorized =
+    //
+    // And its entry must carry the rights to change a DID (`key_authority`): one
+    // narrowed without them is, like any other, a requester to be approved.
+    let mut requester_authorized =
         auth.require_admin().is_ok() && auth.has_context_access(&record.context_id);
     match mode {
         // A dry-run reveals only the public DID-document diff and reserves
@@ -858,6 +930,13 @@ async fn run_update(
         }
         Mode::Execute => {}
     }
+    let mut needs = Needs {
+        change: Change::Other,
+        own: key_authority::is_own(auth, &record.did)
+            .await
+            .map_err(UpdateDidWebvhError::from_key_authority)?,
+    };
+    judge_key_authority(auth, &record, mode, needs, &mut requester_authorized).await?;
 
     // 2a. Only a single-key (level-1) identity is this path's to change. A
     //     key-role identity's history is written by the key-role log append
@@ -918,7 +997,7 @@ async fn run_update(
         channel,
     };
     if let Some(ref w) = opts.witnesses {
-        validate_witnesses(w, did_resolver).await?;
+        refuse_witnesses(w)?;
     }
     if let Some(ref watch) = opts.watchers {
         validate_watchers(watch)?;
@@ -935,6 +1014,7 @@ async fn run_update(
     let last_state = state.log_entries().last().ok_or_else(|| {
         UpdateDidWebvhError::Library(format!("DID {} has no log entries", record.did))
     })?;
+    refuse_witnessed_log(&record.did, &state)?;
 
     // 4a. Optimistic-concurrency precondition. Check BEFORE key
     //     derivation / signing so a stale `get → edit → save` cycle
@@ -1130,6 +1210,43 @@ async fn run_update(
     // than this one — `next_version_time` clamps against it directly, making
     // no assumption about how the previous entry itself was stamped.
     let prior_version_time = last_state.log_entry.get_version_time();
+
+    // 4b-0. A document that brings in a key, a relationship or a controller
+    //     decides who authenticates as the DID. Where the DID is itself an
+    //     access-control subject here, that takes authority over its entry,
+    //     not over its context alone. In a plan as in the update it plans.
+    //     And it asks the caller for the right to give a key out.
+    if keys_from == KeysFrom::Caller
+        && let Some(doc) = &new_doc
+        && !crate::operations::subject_authority::brought_in(&prior_document, doc, &record.did)
+            .is_empty()
+    {
+        crate::operations::subject_authority::require_authority_over_did(
+            deps.subjects(),
+            audit,
+            auth,
+            &record.did,
+            "a new key in a DID document",
+            channel,
+        )
+        .await
+        .map_err(|e| {
+            UpdateDidWebvhError::SubjectAuthority(match e {
+                crate::error::AppError::Forbidden(message) => message,
+                other => other.to_string(),
+            })
+        })?;
+        needs.change = Change::TakesIn;
+        judge_key_authority(auth, &record, mode, needs, &mut requester_authorized).await?;
+    }
+
+    // A document that takes a key, or a use of one, from the DID gives nobody
+    // anything, and asks nothing more. It is recorded once it is made.
+    let ends_keys = keys_from == KeysFrom::Caller
+        && new_doc.as_ref().is_some_and(|doc| {
+            !crate::operations::subject_authority::brought_in(doc, &prior_document, &record.did)
+                .is_empty()
+        });
 
     // 4c. The did:scid alias (`vta/webvh/dids/update/1.1`, VTI-KEY-164/166).
     //
@@ -1756,8 +1873,20 @@ async fn run_update(
             path_counter_pin,
             subject_context: record.context_id.clone(),
             requester_authorized,
+            needs,
         }));
     }
+
+    // Asked once, here: the hosts were read above, and a change that is
+    // committed below is published whatever its caller loses.
+    crate::auth::standing::recheck(auth)
+        .await
+        .map_err(|e| match e {
+            crate::error::AppError::Forbidden(why) | crate::error::AppError::Unauthorized(why) => {
+                UpdateDidWebvhError::SubjectAuthority(why)
+            }
+            e => UpdateDidWebvhError::Persistence(format!("ask about the caller: {e}")),
+        })?;
 
     // 12. Persist new log + new key handles + updated record.
     let new_log_jsonl = state_to_jsonl(result.state())?;
@@ -1776,8 +1905,7 @@ async fn run_update(
             &record.context_id,
             *seed_id,
         );
-        keys_ks
-            .insert(crate::keys::store_key(&staging), &staged)
+        crate::keys::record_write::insert_new_key_record(keys_ks, &staged)
             .await
             .map_err(|e| {
                 UpdateDidWebvhError::Persistence(format!("stage the ML-KEM-1024 key: {e}"))
@@ -1840,6 +1968,26 @@ async fn run_update(
     // call — do not re-add per-caller refreshes at the protocol layer.
     super::super::refresh_resolver_doc_from_log(did_resolver, &record.did, &new_log_jsonl, channel)
         .await;
+
+    {
+        use crate::operations::subject_authority as subjects;
+        if ends_keys {
+            let judged = match deps.subjects() {
+                Some(of) => subjects::refused_entry_of(of, auth, &record.did).await,
+                None => Ok(None),
+            };
+            let door = "a key taken from a DID document";
+            subjects::note_ended(judged, auth, &record.did, door, channel, audit).await;
+        }
+        subjects::warn_of_keys_kept_elsewhere(
+            keys_ks,
+            &record.did,
+            &record.context_id,
+            Some(&prior_document),
+            new_log_entry.get_state(),
+        )
+        .await;
+    }
 
     if !derived_auth.is_empty() {
         install_derived_webvh_keys(

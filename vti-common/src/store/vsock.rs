@@ -1538,7 +1538,7 @@ mod tests {
 /// opcode", as the real proxy's dispatcher does). Every exactly-one test runs
 /// against both.
 #[cfg(test)]
-mod atomicity_tests {
+pub(crate) mod atomicity_tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
@@ -1582,6 +1582,11 @@ mod atomicity_tests {
         gate: Arc<tokio::sync::Notify>,
         /// Writes received and currently held.
         held: Arc<AtomicUsize>,
+    }
+
+    /// A keyspace behind a proxy of either generation, for tests elsewhere.
+    pub(crate) async fn keyspace(atomic: bool) -> crate::store::KeyspaceHandle {
+        crate::store::KeyspaceHandle::Vsock(FakeParent::new(atomic).handle().await)
     }
 
     impl FakeParent {

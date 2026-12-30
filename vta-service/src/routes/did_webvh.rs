@@ -12,7 +12,9 @@ use crate::server::AppState;
 /// `GET /did/{did}/log` — public, unauthenticated.
 ///
 /// Returns the raw `did.jsonl` bytes for a DID the VTA knows. 404 if
-/// unknown. Matches webvh's native design: DID logs are world-readable
+/// unknown, or if the stored log does not verify or was authorized with a key of
+/// another context than its record's (`vta did-mgmt dids check-logs` says
+/// which). Matches webvh's native design: DID logs are world-readable
 /// (security is cryptographic via signatures + SCID anchoring, not
 /// access-gated). Rate-limited per client IP by the router's `did-log`
 /// limiter; cacheable like the self-hosted log routes (`ETag` + short
@@ -39,7 +41,13 @@ pub async fn get_did_log_public_handler(
     Path(did): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response, AppError> {
-    let log = crate::webvh_store::get_did_log(&state.webvh_ks, &did).await?;
-    let log = log.ok_or_else(|| AppError::NotFound(format!("webvh DID log not found: {did}")))?;
+    let log = crate::operations::did_webvh::log_check::log_to_serve(
+        &state.webvh_ks,
+        &state.keys_ks,
+        &state.contexts_ks,
+        &did,
+    )
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("webvh DID log not found: {did}")))?;
     Ok(super::self_hosted_did::did_log_response(&headers, log))
 }

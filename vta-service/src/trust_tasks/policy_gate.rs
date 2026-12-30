@@ -635,12 +635,8 @@ pub(crate) fn never_waits_on_a_quorum(type_uri: &str) -> bool {
 pub(crate) async fn effective_approver_sets(
     state: &AppState,
 ) -> Result<std::collections::HashMap<String, Vec<String>>, AppError> {
-    let mut sets = state.config.read().await.policy.approver_sets.clone();
-    let model = crate::policy::approvals::load(&state.policy_ks).await?;
-    for (name, members) in &model.approver_sets {
-        sets.insert(name.clone(), members.clone());
-    }
-    Ok(sets)
+    let configured = state.config.read().await.policy.approver_sets.clone();
+    crate::operations::approvers::effective_sets(configured, &state.policy_ks).await
 }
 
 pub(crate) async fn approver_set_members(
@@ -793,7 +789,7 @@ async fn consent_gate(
                     reason: why,
                 }));
             }
-            if let Err(why) = super::planner::assert_plan_still_holds(
+            let current = match super::planner::assert_plan_still_holds(
                 state,
                 auth,
                 type_uri,
@@ -803,30 +799,33 @@ async fn consent_gate(
             )
             .await
             {
-                tracing::info!(
-                    consent_diag = true,
-                    type_uri,
-                    digest = %digest.chars().take(12).collect::<String>(),
-                    grant_state_pin = ?grant.state_pin,
-                    grant_guards = ?grant.guards,
-                    %why,
-                    "consent-diag: grant CONSUMED but the re-planned world no longer matches it \
-                     — re-raising consent. If this line repeats, THIS is the loop."
-                );
-                crate::audit::record_consent(
-                    &state.audit_sink,
-                    "consent.consumed",
-                    &auth.did,
-                    type_uri,
-                    "denied:plan_changed",
-                    Some(&format!("digest={digest}; {why}")),
-                )
-                .await;
-                return Some(GateReject::Reason(RejectReason::TaskFailed {
-                    reason: "auth:consent_stale".into(),
-                    details: Some(json!({ "explanation": why })),
-                }));
-            }
+                Ok(current) => current,
+                Err(why) => {
+                    tracing::info!(
+                        consent_diag = true,
+                        type_uri,
+                        digest = %digest.chars().take(12).collect::<String>(),
+                        grant_state_pin = ?grant.state_pin,
+                        grant_guards = ?grant.guards,
+                        %why,
+                        "consent-diag: grant CONSUMED but the re-planned world no longer matches it \
+                         — re-raising consent. If this line repeats, THIS is the loop."
+                    );
+                    crate::audit::record_consent(
+                        &state.audit_sink,
+                        "consent.consumed",
+                        &auth.did,
+                        type_uri,
+                        "denied:plan_changed",
+                        Some(&format!("digest={digest}; {why}")),
+                    )
+                    .await;
+                    return Some(GateReject::Reason(RejectReason::TaskFailed {
+                        reason: "auth:consent_stale".into(),
+                        details: Some(json!({ "explanation": why })),
+                    }));
+                }
+            };
             // The grant is authorized and the world still matches. If it carries
             // a delegation (approvers conferred a context the requester lacked),
             // hand it to the caller to widen `auth` for this one dispatch.
@@ -854,10 +853,11 @@ async fn consent_gate(
                 .collect();
             let conferred = super::task_consent::reconfirm_delegated_contexts(
                 state,
+                auth,
                 &still_valid,
                 grant.delegated_contexts.clone(),
+                current.and_then(|p| p.needs).unwrap_or_default(),
                 require.min_approvals,
-                now,
             )
             .await;
             if conferred.len() != grant.delegated_contexts.len() {
@@ -942,15 +942,9 @@ async fn consent_gate(
     // consent-approved-but-still-forbidden loop. Reject now, before minting a
     // doomed pending, with a message that names the context and the gap.
     if !requester_authorized && let Some(ctx) = subject_context.as_deref() {
-        let mut eligible = 0u32;
-        for member in &members {
-            if let Ok(Some(entry)) = crate::acl::get_acl_entry(&state.acl_ks, member).await
-                && crate::operations::acl::acl_entry_can_confer(&entry, ctx)
-                && vti_common::acl::entry_stands(&state.acl_ks, &entry, now).await
-            {
-                eligible += 1;
-            }
-        }
+        let needs = plan.as_ref().and_then(|p| p.needs).unwrap_or_default();
+        let eligible =
+            super::task_consent::count_able_to_confer(state, auth, &members, ctx, needs).await;
         if eligible < min_approvals {
             crate::audit::record_consent(
                 &state.audit_sink,
@@ -968,8 +962,16 @@ async fn consent_gate(
                 reason: format!(
                     "this task updates context `{ctx}`, which the requester is not authorized \
                          for and which consent cannot confer: {eligible} of the required \
-                         {min_approvals} member(s) of approver set `{}` hold approve authority \
-                         over `{ctx}`. Grant an approver approve-scope (or admin) over `{ctx}`, \
+                         {min_approvals} member(s) of approver set `{}` may confer it: a member \
+                         must hold approve authority over `{ctx}`, or administer it with the \
+                         rights the change needs, and be neither the requester nor an entry the \
+                         requester made or could write. A member with approve authority alone \
+                         also does not count where it made the requester's entry or could write \
+                         it, where one entry without those rights made both, or where the \
+                         administrator that made either entry was removed, also if another one \
+                         adopted them. After a removal, an administrator who holds the rights \
+                         vouches for both entries (`pnm acl update <did> --vouch`), or gives the \
+                         approver the rights. Grant an approver approve-scope (or admin) over `{ctx}`, \
                          or run this as a principal that already holds the context — otherwise \
                          the approval would succeed but the update would still be refused.",
                     require.approver_set

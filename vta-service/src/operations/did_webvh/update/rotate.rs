@@ -89,10 +89,11 @@ use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
 
 use super::errors::UpdateDidWebvhError;
 use super::options::{RotateDidWebvhKeysOptions, UpdateDidWebvhOptions, UpdateDidWebvhResult};
-use super::orchestrator::{Commit, OnCommit, update_did_webvh_tracked};
+use super::orchestrator::{Commit, KeysFrom, OnCommit, update_did_webvh_tracked};
 use super::state::{find_record_by_scid, state_from_jsonl};
 use crate::auth::AuthClaims;
 use crate::error::AppError;
+use crate::keys::record_write::{Expected, insert_new_key_record, replace_rotated_key};
 use crate::keys::store_key;
 use crate::operations::did_webvh::concurrency::DID_UPDATE_LOCKS;
 use crate::store::KeyspaceHandle;
@@ -145,6 +146,15 @@ pub async fn rotate_did_webvh_keys(
             record.context_id
         ))
     })?;
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        Some(&record.did),
+        crate::operations::key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await
+    .map_err(UpdateDidWebvhError::from_key_authority)?;
     // A key-role identity is refused here, before any key is minted, as well
     // as in the update it would end in: its keys change only through the
     // key-role tasks (VTI-KEY-113, VTI-KEY-180).
@@ -192,6 +202,9 @@ pub async fn rotate_did_webvh_keys(
     let last = state.log_entries().last().ok_or_else(|| {
         UpdateDidWebvhError::Library(format!("DID {} has no log entries", record.did))
     })?;
+    // Refused here, before any key is minted or staged, as well as in the
+    // update it would end in.
+    super::validate::refuse_witnessed_log(&record.did, &state)?;
     // Pinned for the append below: a concurrent update between this read and
     // the append is refused, so two rotations cannot both promote keys for the
     // same method ids.
@@ -289,13 +302,12 @@ pub async fn rotate_did_webvh_keys(
     let rotation_id = uuid::Uuid::new_v4();
     for r in &rotated {
         let id = staging_id(&r.vm_id, &rotation_id);
-        deps.keys_ks
-            .insert(
-                store_key(&id),
-                &new_record(r, &id, &record.context_id, seed_id, false),
-            )
-            .await
-            .map_err(|e| UpdateDidWebvhError::Persistence(format!("stage rotated key: {e}")))?;
+        insert_new_key_record(
+            deps.keys_ks,
+            &new_record(r, &id, &record.context_id, seed_id, false),
+        )
+        .await
+        .map_err(|e| UpdateDidWebvhError::Persistence(format!("stage rotated key: {e}")))?;
     }
 
     // 5. What must follow the commit, owned so it can outlive this request:
@@ -423,6 +435,7 @@ pub async fn rotate_did_webvh_keys(
         vta_did,
         channel,
         if deferred { None } else { finish_slot.take() },
+        KeysFrom::ThisVta,
     )
     .await;
     let result = match result {
@@ -1098,41 +1111,68 @@ async fn recover(
                 report.held.push(vm_id);
                 continue;
             }
+            #[cfg(test)]
+            if crate::operations::key_custody::test_hooks::should_fail("promote-staged", &vm_id) {
+                return Err(AppError::Internal(format!(
+                    "test: the record of {vm_id} cannot be promoted"
+                )));
+            }
             let active: Option<KeyRecord> = keys_ks.get(store_key(&vm_id)).await?;
             let already = active
                 .as_ref()
                 .is_some_and(|a| a.public_key == staged.public_key);
             if !already {
+                let mut retired_id = None;
                 if let Some(active) = &active {
-                    if active.context_id != staged.context_id {
+                    // The version the replaced key was last current at: the
+                    // entry before the run that publishes the staged key.
+                    let prior = history.iter().rposition(|(_, k)| !publishes(k));
+                    if active.context_id != staged.context_id
+                        || prior.is_some_and(|i| {
+                            history[i].1.as_deref().is_some_and(|k| {
+                                !crate::operations::did_webvh::method_ids::same_multikey(
+                                    k,
+                                    &active.public_key,
+                                )
+                            })
+                        })
+                    {
                         tracing::error!(
+                            security_alert = true,
                             vm_id = %vm_id,
                             "the active record of a method an interrupted rotation staged a \
-                             key for belongs to another context; leaving it for an operator"
+                             key for holds another key than the method had, or belongs to \
+                             another context; leaving it for an operator"
                         );
                         continue;
                     }
-                    // The version the replaced key was last current at: the
-                    // entry before the run that publishes the staged key.
-                    let first = history
-                        .iter()
-                        .rposition(|(_, k)| !publishes(k))
-                        .map(|i| i + 1)
-                        .unwrap_or(0);
-                    if let Some(prior) = first.checked_sub(1).map(|i| history[i].0) {
-                        let retired_id = format!("{vm_id}@{prior}");
-                        let mut retired = active.clone();
-                        retired.key_id = retired_id.clone();
-                        retired.status = KeyStatus::Revoked;
-                        retired.updated_at = crate::clock::now();
-                        keys_ks.insert(store_key(&retired_id), &retired).await?;
-                    }
+                    retired_id = prior.map(|i| format!("{vm_id}@{}", history[i].0));
                 }
                 let mut promoted = staged.clone();
                 promoted.key_id = vm_id.clone();
                 promoted.status = KeyStatus::Active;
                 promoted.updated_at = crate::clock::now();
-                keys_ks.insert(store_key(&vm_id), &promoted).await?;
+                match replace_rotated_key(
+                    keys_ks,
+                    active.as_ref().map(Expected::of),
+                    retired_id.as_deref(),
+                    &promoted,
+                    None,
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(AppError::Conflict(e)) => {
+                        tracing::error!(
+                            security_alert = true,
+                            vm_id = %vm_id, error = %e,
+                            "an interrupted rotation's key was not installed; leaving its \
+                             staging record for an operator"
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
                 if active.is_some() {
                     // Bounded too (#3286 review, L1): marks are by id, so a
                     // claim written on the method id since the staging — a
@@ -1165,16 +1205,14 @@ async fn recover(
             continue;
         } else if let Some(last) = history.iter().rposition(|(_, k)| publishes(k)) {
             let retired_id = format!("{vm_id}@{}", history[last].0);
-            if keys_ks
-                .get::<KeyRecord>(store_key(&retired_id))
-                .await?
-                .is_none()
-            {
-                let mut retired = staged.clone();
-                retired.key_id = retired_id.clone();
-                retired.status = KeyStatus::Revoked;
-                retired.updated_at = crate::clock::now();
-                keys_ks.insert(store_key(&retired_id), &retired).await?;
+            let mut retired = staged.clone();
+            retired.key_id = retired_id.clone();
+            retired.status = KeyStatus::Revoked;
+            retired.updated_at = crate::clock::now();
+            // One there already is this method's history, and stays.
+            match insert_new_key_record(keys_ks, &retired).await {
+                Ok(()) | Err(AppError::Conflict(_)) => {}
+                Err(e) => return Err(e),
             }
             keys_ks.remove(store_key(&staged.key_id)).await?;
             report.retired.push(retired_id);
@@ -1204,6 +1242,31 @@ async fn own_head_confirmed(
         .await?
         .as_deref()
         == Some(head))
+}
+
+/// Whether the head of this VTA's own log (`store_did`, the did:webvh log of a
+/// did:scid) is not confirmed on its host: where the head is a rotation, the
+/// keys in force are then still the ones it replaces. Not read from the
+/// pending mark, which is set only once a publish has failed: while one is in
+/// flight the log already lists the successors too. A store that cannot be
+/// read answers `false`, which keeps nothing extra.
+pub(crate) async fn own_head_unconfirmed(webvh_ks: &KeyspaceHandle, store_did: &str) -> bool {
+    let Ok(Some(log)) = webvh_store::get_did_log(webvh_ks, store_did).await else {
+        return false;
+    };
+    let head = state_from_jsonl(&log).ok().and_then(|state| {
+        state
+            .log_entries()
+            .last()
+            .map(|e| e.get_version_id().to_string())
+    });
+    match head {
+        Some(head) => matches!(
+            own_head_confirmed(webvh_ks, store_did, &head).await,
+            Ok(false)
+        ),
+        None => false,
+    }
 }
 
 /// Finish a rotation of this VTA's own hosted DID that is staged but not
@@ -2231,31 +2294,23 @@ async fn promote(
     context_id: &str,
     seed_id: u32,
 ) -> Result<(), UpdateDidWebvhError> {
-    let now = crate::clock::now();
     for r in rotated {
-        if let Some(previous) = &r.previous {
-            let retired_id = format!("{}@{prior_version_id}", r.vm_id);
-            let mut retired = previous.clone();
-            retired.key_id = retired_id.clone();
-            retired.status = KeyStatus::Revoked;
-            retired.updated_at = now;
-            keys_ks
-                .insert(store_key(&retired_id), &retired)
-                .await
-                .map_err(|e| UpdateDidWebvhError::Persistence(format!("retire key: {e}")))?;
-        }
-        keys_ks
-            .insert(
-                store_key(&r.vm_id),
-                &new_record(r, &r.vm_id, context_id, seed_id, true),
-            )
-            .await
-            .map_err(|e| UpdateDidWebvhError::Persistence(format!("install rotated key: {e}")))?;
+        replace_rotated_key(
+            keys_ks,
+            r.previous.as_ref().map(Expected::of),
+            Some(&format!("{}@{prior_version_id}", r.vm_id)),
+            &new_record(r, &r.vm_id, context_id, seed_id, true),
+            None,
+        )
+        .await
+        .map_err(|e| UpdateDidWebvhError::Persistence(format!("install rotated key: {e}")))?;
         if r.previous.is_some() {
             release_replaced_mark(keys_ks, &r.vm_id, None)
                 .await
                 .map_err(|e| UpdateDidWebvhError::Persistence(format!("release a mark: {e}")))?;
         }
+        // After the mark: a staging record left behind says it may still be
+        // held (`recover`).
         let _ = keys_ks
             .remove(store_key(&staging_id(&r.vm_id, rotation_id)))
             .await;

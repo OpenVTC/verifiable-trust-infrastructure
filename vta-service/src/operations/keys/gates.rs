@@ -6,9 +6,9 @@ use super::*;
 
 /// The caller's stored ACL entry, for a capability gate.
 ///
-/// `Ok(None)` means the caller has no entry and its role decides — the
-/// process-local synthesized identities (the offline CLI's `cli:<channel>`
-/// sentinel) and nothing else reach here without one. A store error **refuses**:
+/// `Ok(None)` means the caller has no entry: [`AuthClaims::holds`] then judges
+/// only the offline command line and the node's own steps by their role, and
+/// refuses everybody else. A store error **refuses**:
 /// an unreadable entry must not become a grant, and the caller is told only that
 /// the capability could not be confirmed while the operator gets the reason.
 pub(super) async fn entry_for_capability_gate(
@@ -29,19 +29,6 @@ pub(super) async fn entry_for_capability_gate(
                 auth.did
             ))
         })
-}
-
-/// Whether `entry` (or, with none, the caller's role) carries `cap` — the role's
-/// set narrowed by the entry's own list, as every capability gate reads it.
-pub(super) fn entry_or_role_has(
-    entry: Option<&vti_common::acl::AclEntry>,
-    auth: &AuthClaims,
-    cap: Capability,
-) -> bool {
-    match entry {
-        Some(entry) => vti_common::acl::entry_has_capability(entry, cap),
-        None => vti_common::acl::role_has_capability(&auth.role, cap),
-    }
 }
 
 /// The export gate: the caller must hold [`Capability::KeyExport`] (VTI-VTA-003).
@@ -68,7 +55,7 @@ pub(crate) async fn ensure_may_export(
     what: &str,
 ) -> Result<(), AppError> {
     let entry = entry_for_capability_gate(acl_ks, auth, what, "key-export").await?;
-    if entry_or_role_has(entry.as_ref(), auth, Capability::KeyExport) {
+    if auth.holds(entry.as_ref(), Capability::KeyExport) {
         return Ok(());
     }
     Err(AppError::Forbidden(format!(
@@ -90,23 +77,16 @@ pub(crate) async fn ensure_may_export(
 /// adds is that an operator who narrowed `sign` away from an entry gets the
 /// refusal they asked for — before, the role floor was the only check, and the
 /// narrowing was silently ignored on every transport.
-pub(crate) async fn ensure_may_sign(
-    acl_ks: &KeyspaceHandle,
-    auth: &AuthClaims,
-    what: &str,
-) -> Result<(), AppError> {
-    ensure_may_sign_caller(acl_ks, auth, what).await.map(drop)
-}
-
-/// [`ensure_may_sign`], returning the caller's row it read so the rest of a
-/// signature (gate 4) uses the same one instead of reading it again.
+///
+/// Returns the caller's row it read, so the rest of a signature (gate 4) uses
+/// the same one instead of reading it again.
 pub(super) async fn ensure_may_sign_caller(
     acl_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     what: &str,
 ) -> Result<CallerAcl, AppError> {
     let entry = entry_for_capability_gate(acl_ks, auth, what, "sign").await?;
-    if entry_or_role_has(entry.as_ref(), auth, Capability::Sign) {
+    if auth.holds(entry.as_ref(), Capability::Sign) {
         return Ok(CallerAcl(entry));
     }
     Err(AppError::Forbidden(format!(
@@ -115,24 +95,65 @@ pub(super) async fn ensure_may_sign_caller(
     )))
 }
 
+/// [`ensure_may_sign_caller`] for a key named by its derivation path. It has no key id,
+/// so whether an entry's key filter allows it cannot be told: a caller whose
+/// entry has a filter is refused, whatever the filter lists.
+pub(super) async fn ensure_may_derive_and_sign(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    what: &str,
+) -> Result<(), AppError> {
+    let caller = ensure_may_sign_caller(acl_ks, auth, what).await?;
+    // Without an entry, `ensure_may_sign_caller` passed only claims that stand
+    // without one.
+    match caller.0.map(|entry| entry.key_scope()) {
+        None | Some(vti_common::acl::KeyScope::AllInScope) => Ok(()),
+        Some(vti_common::acl::KeyScope::Keys(_)) => Err(AppError::Forbidden(format!(
+            "{what} denied: the entry of {} is limited to named keys, and a key derived for \
+             this request has no name to compare with them",
+            auth.did
+        ))),
+    }
+}
+
+/// Whether the key filter of `entry`, the caller's own, covers the stored key
+/// `key_id`, for a task that signs with a key the caller does not name.
+pub(crate) async fn require_key_of_entry(
+    keys_ks: &KeyspaceHandle,
+    entry: &vti_common::acl::AclEntry,
+    key_id: &str,
+) -> Result<(), AppError> {
+    let scope = entry.key_scope();
+    if matches!(scope, vti_common::acl::KeyScope::AllInScope) {
+        return Ok(());
+    }
+    let record: Option<KeyRecord> = keys_ks.get(keys::store_key(key_id)).await?;
+    if record.is_some_and(|record| scope.allows(vta_keys::owner::wire_name(&record))) {
+        return Ok(());
+    }
+    Err(AppError::Forbidden(format!(
+        "signing key {key_id} is not in the caller's allowed keys"
+    )))
+}
+
 /// The caller's own ACL row, read once per signature and shared by gate 0
-/// ([`ensure_may_sign`]) and gate 4 ([`require_key_in_caller_scope`]).
+/// ([`ensure_may_sign_caller`]) and gate 4 ([`require_key_in_caller_scope`]).
 ///
 /// Holding one means the read happened. There is no "not loaded yet" state for
 /// a gate to mistake for "no row", which is the trap an
 /// `Option<Option<AclEntry>>` sets: a caller passing `Some(None)` for a lookup
-/// it skipped would silently pass gate 4. Inside, `None` is a caller with no
-/// row, which gate 4 treats as nothing to narrow (see its docs).
+/// it skipped would silently pass gate 4. Inside, `None` is a caller that
+/// stands without a row, which gate 4 treats as nothing to narrow (see its docs).
 #[derive(Debug)]
 pub(super) struct CallerAcl(Option<vti_common::acl::AclEntry>);
 
 impl CallerAcl {
     /// Read the caller's row. Read errors propagate: a gate that cannot see
-    /// the row refuses rather than passes.
+    /// the row refuses rather than passes. So does a row that is gone.
     pub(super) async fn read(acl_ks: &KeyspaceHandle, auth: &AuthClaims) -> Result<Self, AppError> {
-        Ok(Self(
-            vti_common::acl::get_acl_entry(acl_ks, &auth.did).await?,
-        ))
+        let entry = vti_common::acl::get_acl_entry(acl_ks, &auth.did).await?;
+        crate::auth::standing::require_entry(auth, entry.as_ref())?;
+        Ok(Self(entry))
     }
 }
 
@@ -158,7 +179,7 @@ pub(crate) async fn ensure_may_mint_key(
     what: &str,
 ) -> Result<(), AppError> {
     let entry = entry_for_capability_gate(acl_ks, auth, what, "key-mint").await?;
-    if entry_or_role_has(entry.as_ref(), auth, Capability::KeyMint) {
+    if auth.holds(entry.as_ref(), Capability::KeyMint) {
         return Ok(());
     }
     Err(AppError::Forbidden(format!(
@@ -352,12 +373,11 @@ pub(crate) async fn require_key_nameable(
 /// VTC's `is_privilege_reduction` path exists to close for claims-borne
 /// authority).
 ///
-/// A caller with **no ACL row** passes: the only callers that reach here
-/// without one are process-local synthesized identities (the offline CLI's
-/// `cli:<channel>` sentinel), whose trust boundary is the OS, and a row
-/// deleted mid-session — for whom this preserves today's behaviour exactly
-/// (`None` on every existing row is byte-identical, and absence of a row
-/// carries no `allowed_keys` to enforce). The decode goes through
+/// A caller with **no ACL row** passes: the only ones that reach here without
+/// one are the offline command line and the node's own steps
+/// ([`AuthClaims::stands_without_entry`]). A row deleted since the request
+/// began is refused where the row is read, at gate 0 or in
+/// [`CallerAcl::read`]. The decode goes through
 /// [`AclEntry::key_scope`], never a bare emptiness test: `Some(∅)` means
 /// authorized on **no** keys, the opposite of `None`.
 ///
@@ -453,15 +473,18 @@ mod tests {
         let h = TestHarness::new().await;
         let record = mint_derived(&h, "k-persona").await;
         let auth = scoped_caller(&h, "did:key:zCtxAdmin", Role::Admin, vec![]).await;
-        let out = export(
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let asked = export(
             &h,
             &h.audit,
             &auth,
             "k-persona",
             ExportChannel::EndToEnd("didcomm"),
-        )
-        .await
-        .expect("an admin of the key's context holds key-export");
+        );
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        let out = with_dispatch(&state, ClaimsSource::Unbacked, &auth, Vec::new(), asked)
+            .await
+            .expect("an admin of the key's context holds key-export");
         assert_eq!(out.key_id, record.key_id);
     }
 

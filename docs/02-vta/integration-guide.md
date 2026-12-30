@@ -103,11 +103,10 @@ use vta_sdk::integration::{startup, VtaServiceConfig, SecretSource};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::init();
 
-    let config = VtaServiceConfig {
-        credential: load_credential()?,   // Load from env, file, or secret manager
-        context: "my-service".into(),
-        url_override: None,               // Use the URL embedded in the credential
-    };
+    let config = VtaServiceConfig::new(
+        load_credential()?,               // Load from env, file, or secret manager
+        "my-service",
+    );
 
     let cache = FileCache {
         path: "/var/lib/my-service/vta-secrets.cache".into(),
@@ -131,14 +130,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### What `startup()` Does
 
-1. **Authenticates** to the VTA using the credential bundle (lightweight REST
-   auth with automatic fallback to DIDComm session auth)
+1. **Connects** to the VTA over the first transport it answers on, in the order
+   TSP, DIDComm, REST (see below)
 2. **Fetches** the latest `DidSecretsBundle` from the VTA context
 3. **Caches** the bundle locally via your `SecretCache` implementation
 4. **Falls back** to the cached bundle if the VTA is unreachable
 
-On first run (no cache), the VTA must be reachable. On subsequent runs, the
+On first run (no cache), the VTA must be reachable, and the error says why it
+gave no keys. On subsequent runs, the
 service can start with cached secrets and refresh them later.
+
+### Which transports are used
+
+`startup()` and `authenticate()` read the VTA's DID document and try, in this
+order:
+
+| Transport | Used when |
+|---|---|
+| TSP | the `tsp` feature is on and the document has a `TSPTransport` service naming a mediator |
+| DIDComm | the document has a `DIDCommMessaging` service naming a mediator, or `context.mediator_did` is set |
+| REST | the credential or `auth.url_override` has a URL |
+
+When the VTA does not answer on one, the next is tried, and a warning with
+`event = "transport_downgrade"` is logged. `auth.timeout` (30 seconds by
+default) covers all of them together, and each gets an equal share of the time
+left. A refusal from the VTA is an answer: it is returned, not retried on
+another transport. When an earlier transport went unanswered, the error is
+`VtaError::NotReached` with each transport's own error: a VTA that releases keys
+only over TSP or DIDComm refuses over REST, and that refusal doesn't mean the
+credential is wrong.
+
+Setting `context.mediator_did` names the DIDComm mediator. It no longer makes
+DIDComm the first choice: a VTA that advertises TSP is tried over TSP first.
+
+**Whoever can silence the VTA's mediators can bring a service down to REST.** To
+prevent that, or when the VTA has no public REST API, set
+`context.transport_preference` to allow only the other two:
+
+```rust,ignore
+use vta_sdk::integration::TransportPreference;
+
+config.context.transport_preference = TransportPreference::Allow("tsp,didcomm".parse()?);
+```
+
+The VTA's REST API is then never called, and the credential does not need its
+URL. Resolving the VTA's DID may still contact the host the DID is published on,
+which is the VTA's own if it hosts its DID itself.
 
 ## Step 5: Use Keys for Signing
 
@@ -416,10 +453,19 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 > A `messaging` key in its **decryption hold** goes to the holder of record as
 > `state: retiring`, with its `holdUntil`, for decryption only (VTI-KEY-236,
 > VTI-CTX-033 item 4). A rotation's `messaging` predecessor after its switch
-> carries its planned hold (`overlapUntil` plus the cache horizon) until the
-> change removing it is published. That change records the key's `holdUntil`
-> — its publication time plus its own cache horizon — and the holders of
-> record at publication. Until that `holdUntil` the key is reported
+> carries its planned hold (`overlapUntil` plus the cache horizon and the
+> delivery wait) until the change removing it is published. That change records
+> the key's `holdUntil` — its publication time plus its own cache horizon and
+> the delivery wait — and the holders of record at publication. The delivery
+> wait covers messages still queued at a mediator: 7 days where the DID's
+> document names one for DIDComm or TSP, none where it does not. A mediator is
+> recognised by its DID as the service endpoint or by routing keys: one named
+> by a plain `https` address without routing keys cannot be told from the
+> service itself and gets **no** wait, so name mediators by DID. The cache
+> horizon is at least 24 hours and otherwise the document's `ttl`, which may be
+> set to at most 30 days. A longer one already published still counts in full:
+> `vta/webvh/dids/update` can shorten it on a single-key DID, but nothing can yet
+> on one with key roles. Until that `holdUntil` the key is reported
 > `retiring` (by `vta/dids/keys/retire/1.5` and `keys/list`) and goes only to
 > a holder named there; never after it, never to an
 > entry that became a holder later, and never under `key-export`. A key
@@ -676,7 +722,9 @@ pnm acl create --did <service-did> --role initiator --contexts gw \
   Only a did:webvh (or its did:scid presentation) that the VTA mints in that
   create, every key derived under the context's own base and key agreement
   on its own key: a create naming a signing or key-agreement key, a
-  document, a log or a template is refused.
+  document or a log is refused, and so is any template but the built-in
+  `context-signer-ml-dsa-87` without variables, which gives a context that
+  only signs an ML-DSA-87 key.
 
   A create through `vta/webvh/dids/create` makes a level-1 identity, which has
   no `messaging` key for `context-messaging-release` to release. A service that
@@ -869,7 +917,8 @@ complete API reference.
     └─────────┘   └────────────┘
 ```
 
-1. On startup, `vta_sdk::integration::startup()` authenticates and fetches secrets.
+1. On startup, `vta_sdk::integration::startup()` connects over TSP, DIDComm or REST and
+   fetches secrets.
 2. Fresh secrets are cached locally via your `SecretCache` implementation.
 3. If the VTA is unreachable, cached secrets are loaded instead.
 4. Your application uses the DID and keys for signing, DIDComm, or other operations.

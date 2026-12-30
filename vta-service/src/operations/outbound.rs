@@ -693,6 +693,15 @@ pub struct Outbound<'a> {
     endpoint_policy: vta_sdk::http::EndpointPolicy,
     /// Send over the Trust-Task HTTPS binding only ([`Outbound::rest_only`]).
     rest_only: bool,
+    /// Where a peer's reply teaches that it accepts proof sets
+    /// ([`super::proof_set_peers`]).
+    proof_set_peers: Option<crate::store::KeyspaceHandle>,
+    /// Whose request this is, asked about again once the peer is looked up
+    /// ([`crate::auth::standing::recheck`]). `None` where the caller of the
+    /// seam asks for itself ([`Outbound::asking_for`]).
+    auth: Option<&'a crate::auth::AuthClaims>,
+    /// The ML-DSA key this VTA can sign its own requests with too.
+    own_ml_dsa_65: Option<String>,
 }
 
 impl<'a> Outbound<'a> {
@@ -728,6 +737,15 @@ impl<'a> Outbound<'a> {
         self
     }
 
+    /// Whose request this is, for a seam made of parts ([`Self::from_parts`]):
+    /// asked about again once the peer is looked up. `None` where the caller of
+    /// the seam asks for itself.
+    #[must_use]
+    pub(crate) fn asking_for(mut self, auth: Option<&'a crate::auth::AuthClaims>) -> Self {
+        self.auth = auth;
+        self
+    }
+
     /// A seam assembled from borrowed parts rather than from an `AppState`.
     ///
     /// For a caller whose own dependencies were threaded to it — today that is
@@ -757,6 +775,15 @@ impl<'a> Outbound<'a> {
             https_base: None,
             endpoint_policy: vta_sdk::http::EndpointPolicy::process_default(),
             rest_only: false,
+            auth: None,
+            #[cfg(feature = "didcomm")]
+            proof_set_peers: bridge.proof_set_peers().cloned(),
+            #[cfg(not(feature = "didcomm"))]
+            proof_set_peers: None,
+            #[cfg(feature = "didcomm")]
+            own_ml_dsa_65: bridge.own_ml_dsa_65(),
+            #[cfg(not(feature = "didcomm"))]
+            own_ml_dsa_65: None,
         }
     }
 
@@ -773,6 +800,7 @@ impl<'a> Outbound<'a> {
     pub fn from_app_state(
         state: &'a crate::server::AppState,
         resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
+        auth: &'a crate::auth::AuthClaims,
     ) -> Self {
         Self {
             resolver,
@@ -783,8 +811,29 @@ impl<'a> Outbound<'a> {
             https_base: None,
             endpoint_policy: state.endpoint_policy,
             rest_only: false,
+            auth: Some(auth),
+            proof_set_peers: Some(state.service_state_ks.clone()),
+            own_ml_dsa_65: state
+                .own_keys
+                .snapshot()
+                .reply_pq
+                .ml_dsa_65()
+                .map(str::to_string),
         }
     }
+}
+
+/// Whether `reply` is a refusal of the request's proof.
+fn refuses_the_proof(reply: &Value) -> bool {
+    reply
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.starts_with("https://trusttasks.org/spec/trust-task-error/"))
+        && reply
+            .pointer("/payload/code")
+            .and_then(Value::as_str)
+            .and_then(|code| code.rsplit(':').next())
+            == Some("proofInvalid")
 }
 
 /// The largest reply [`send_rest_to`] reads from a peer. A reply carries at
@@ -1109,6 +1158,9 @@ impl Outbound<'_> {
                 "`{recipient}` does not resolve, so there is nothing to send to: {e}"
             ))
         })?;
+        if let Some(auth) = self.auth {
+            crate::auth::standing::recheck(auth).await?;
+        }
         let doc_value = serde_json::to_value(&resolved.doc)
             .map_err(|e| AppError::Internal(format!("serialise the peer's DID document: {e}")))?;
         let mut caps = ServiceCapabilities::from_did_document(&doc_value);
@@ -1142,6 +1194,13 @@ impl Outbound<'_> {
                 (e, _) => e,
             })?;
 
+        // Signed with one proof, by an identity that has a second to add.
+        let could_add_proof = document.get("proof").is_some_and(Value::is_object)
+            && self
+                .own_ml_dsa_65
+                .as_deref()
+                .and_then(|id| id.split('#').next())
+                .is_some_and(|did| document.get("issuer").and_then(Value::as_str) == Some(did));
         let reply = match protocol {
             Protocol::Rest => self.send_rest(recipient, &endpoint, &document).await?,
             // `endpoint` for TSP is the peer's advertised mediator DID (its
@@ -1168,6 +1227,27 @@ impl Outbound<'_> {
         };
 
         verify_reply(self.resolver, &reply, recipient, trust).await?;
+        // Only a reply that was verified teaches anything.
+        if trust == ReplyTrust::SignedByRecipient
+            && let Some(peers) = &self.proof_set_peers
+        {
+            super::proof_set_peers::learn_from_reply(peers, Some(self.resolver), recipient, &reply)
+                .await;
+            if !(could_add_proof
+                && refuses_the_proof(&reply)
+                && super::proof_set_peers::carries_hybrid_set(&reply)
+                && super::proof_set_peers::is_known(peers, recipient).await)
+            {
+                return Ok(reply);
+            }
+            // Not sent again here: the caller decides, and its request may
+            // have a new id or time to carry. Not a 5xx, which the SDK retries.
+            return Err(AppError::Conflict(format!(
+                "`{recipient}` refused this request's proof. Its refusal shows that it accepts \
+                 proof sets, which was not known when the request was signed with one proof; the \
+                 next request carries a set, so trying again may work"
+            )));
+        }
         Ok(reply)
     }
 
@@ -1336,9 +1416,18 @@ pub(crate) async fn verify_reply(
 
     // Over the reply as received, never a re-serialisation of `_doc` (VTI-45).
     let vm_resolver = vti_common::auth::TrustTaskVmResolver::from_optional(Some(resolver.clone()));
-    let signer = vti_common::auth::verify_trust_task_proof_value(reply, &vm_resolver)
+    let signer = vti_common::auth::verify_trust_task_reply(reply, &vm_resolver)
         .await
         .map_err(|e| match e {
+            vti_common::auth::DiProofError::NotIssuer { signer } if signer == recipient => {
+                AppError::Forbidden(format!(
+                    "the reply signed by `{recipient}` names another issuer, or none, so it is \
+                     not that party's answer"
+                ))
+            }
+            vti_common::auth::DiProofError::NotIssuer { signer } => {
+                AppError::Forbidden(foreign_signer_message(recipient, &signer))
+            }
             // Still a refusal, and deliberately not a 5xx: the SDK retries a
             // 5xx under the caller's idempotency key, which would re-send a
             // request the peer may already have applied. The reply is not
@@ -1370,13 +1459,18 @@ pub(crate) async fn verify_reply(
         })?;
 
     if signer != recipient {
-        return Err(AppError::Forbidden(format!(
-            "the reply claiming to come from `{recipient}` is signed by `{signer}`. The \
-             proof verifies, which means somebody really signed it — just not the party this \
-             agent asked"
+        return Err(AppError::Forbidden(foreign_signer_message(
+            recipient, &signer,
         )));
     }
     Ok(())
+}
+
+fn foreign_signer_message(recipient: &str, signer: &str) -> String {
+    format!(
+        "the reply claiming to come from `{recipient}` is signed by `{signer}`. The proof \
+         verifies, which means somebody really signed it — just not the party this agent asked"
+    )
 }
 
 /// Why an unsigned refusal from `recipient` was not believed.

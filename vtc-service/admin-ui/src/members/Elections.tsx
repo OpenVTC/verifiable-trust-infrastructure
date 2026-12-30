@@ -20,6 +20,7 @@ import { CircleAlert, TicketCheck, Vote } from "lucide-react";
 
 import { textReleaseWarning } from "@/lib/election-manifest";
 import { groupByBoard } from "@/lib/election-origin";
+import { partySaid, wording } from "@/lib/election-shown";
 
 import { listAllBoards } from "./boards-api";
 import { InstallWallet } from "./InstallWallet";
@@ -32,6 +33,7 @@ import {
   notifiedOnly,
   refusalKind,
   stageOf,
+  viewFault,
   walletElections,
   type PageElection,
   type PageElectionView,
@@ -357,6 +359,18 @@ function ElectionDetail({
     );
   }
   const e: PageElectionView = shown.data;
+  const fault = viewFault(e, electionId);
+  if (fault) {
+    return (
+      <div className="alert" role="alert">
+        <p className="alert-title">Your wallet&rsquo;s description of this election can&rsquo;t be relied on.</p>
+        <p>What it gave this page does not hold together: {fault}. Nothing of the election is shown here.</p>
+      </div>
+    );
+  }
+  // "This community" by the DID the roll names, never by what the community calls it.
+  const roll = e.disclosure.rollCredential;
+  const ownRoll = roll?.memberOf === hostDid;
   const held = listed.data?.elections.find((x) => x.electionId === electionId)?.ticketHeld ?? false;
   const stage = stageOf(e);
   const canTicket = !held && (stage === "ticketsOpen" || stage === "voting");
@@ -448,7 +462,10 @@ function ElectionDetail({
             <div>
               <dt>Ballot box</dt>
               <dd>
-                Run by {e.disclosure.ballotBoxOperator}; its board is {e.disclosure.boardVisibility}.
+                This community says it is <code>{e.disclosure.ballotBox}</code>, run by{" "}
+                {e.disclosure.ballotBoxOperator || "an operator it does not name"}
+                {e.disclosure.sameOperator === false ? ", which is not its own operator" : ""}, and that its board is{" "}
+                {e.disclosure.boardVisibility}.
               </dd>
             </div>
             <div>
@@ -461,7 +478,10 @@ function ElectionDetail({
             </div>
             <div>
               <dt>Changing your vote</dt>
-              <dd>{e.disclosure.revote === "replace" ? "A later vote replaces an earlier one." : "You can vote only once."}</dd>
+              <dd>
+                This community says that{" "}
+                {e.disclosure.revote === "replace" ? "a later vote replaces an earlier one." : "you can vote only once."}
+              </dd>
             </div>
             {e.ticketsIssued !== undefined && (
               <div>
@@ -477,18 +497,19 @@ function ElectionDetail({
               a written answer may identify who wrote it.
             </p>
           )}
-          {e.disclosure.rollCredential && (
+          {roll && (
             <p className="alert" role="note">
               <CircleAlert size={14} aria-hidden="true" /> Only holders of a membership credential issued by{" "}
-              {e.disclosure.rollCredential.memberOfName ?? <code>{e.disclosure.rollCredential.memberOf}</code>} take a
-              ticket. Taking one shows this community that you are a member of{" "}
-              {e.disclosure.rollCredential.memberOfKind === "thisCommunity" ? "it" : "that party"}.
+              {ownRoll && "this community, "}
+              <code>{roll.memberOf}</code>
+              {!ownRoll && partySaid(roll) ? `, which this community says ${partySaid(roll)},` : ownRoll ? "," : ""} take
+              a ticket. Taking one shows this community that you are a member of {ownRoll ? "it" : "that party"}.
             </p>
           )}
-          {e.disclosure.sameOperator && (
+          {e.disclosure.sameOperator !== false && (
             <p className="alert" role="note">
-              <CircleAlert size={14} aria-hidden="true" /> The same operator runs this community and its ballot box:
-              together they could link your ticket to your ballot.
+              <CircleAlert size={14} aria-hidden="true" /> The same operator runs this community and its ballot box,
+              or may: they could link your ticket to your ballot.
             </p>
           )}
           <p className="muted">
@@ -504,10 +525,10 @@ function ElectionDetail({
           <ol>
             {e.questions.map((q) => (
               <li key={q.key}>
-                <strong>{q.text ?? q.key}</strong>
+                <strong>{wording(q.text, q.key)}</strong>
                 {q.optional ? <span className="muted"> (optional)</span> : null}
                 {q.options.length > 0 && (
-                  <span className="muted"> — {q.options.map((o) => o.label ?? o.key).join(", ")}</span>
+                  <span className="muted"> — {q.options.map((o) => wording(o.label, o.key)).join(", ")}</span>
                 )}
               </li>
             ))}

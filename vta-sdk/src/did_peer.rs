@@ -168,7 +168,8 @@ pub fn mint_pq_client_peer(mediator_did: Option<&str>) -> Result<DidSecretsBundl
 /// bundle with [`crate::did_key::secrets_from_bundle`], which skips it, and
 /// sign with [`pq_client_holder_key`]. An ML-DSA-87 bundle is not accepted by
 /// `ClientIdentity::from_bundle`, the `VtaClient::connect_*_bundle`
-/// constructors or `SessionStore` (ML-DSA-65 only); use `HolderKey` directly.
+/// constructors or `SessionStore` (ML-DSA-65 only); use `HolderKey` directly, or
+/// `DetachedTrustTasks::from_holder_key`.
 pub fn mint_pq_client_peer_with(
     mediator_did: Option<&str>,
     level: PqSignatureLevel,
@@ -406,7 +407,7 @@ mod tests {
             .unwrap();
         let signed = serde_json::to_value(&doc).unwrap();
         let resolver = crate::trust_task_proof::TrustTaskVmResolver::did_key_only();
-        let signer = crate::trust_task_proof::verify_trust_task_proof_value(&signed, &resolver)
+        let signer = crate::trust_task_proof::verify_trust_task_issuer(&signed, &resolver)
             .await
             .unwrap();
         assert_eq!(signer, bundle.did);
@@ -639,7 +640,7 @@ mod tests {
             .collect();
         assert_eq!(suites, ["eddsa-jcs-2022", "mldsa65-jcs-2024"]);
         let resolver = crate::trust_task_proof::TrustTaskVmResolver::did_key_only();
-        let signer = crate::trust_task_proof::verify_trust_task_proof_value(&signed, &resolver)
+        let signer = crate::trust_task_proof::verify_trust_task_issuer(&signed, &resolver)
             .await
             .unwrap();
         assert_eq!(signer, bundle.did);
@@ -648,7 +649,7 @@ mod tests {
         let mut tampered = signed.clone();
         tampered["proof"][1]["proofValue"] = signed["proof"][0]["proofValue"].clone();
         assert!(
-            crate::trust_task_proof::verify_trust_task_proof_value(&tampered, &resolver)
+            crate::trust_task_proof::verify_trust_task_issuer(&tampered, &resolver)
                 .await
                 .is_err()
         );
@@ -761,7 +762,7 @@ mod tests {
         assert_eq!(suites, ["eddsa-jcs-2022", "mldsa87-jcs-2024"]);
         assert!(suites.iter().any(|c| c.starts_with("mldsa")));
         let resolver = crate::trust_task_proof::TrustTaskVmResolver::did_key_only();
-        let signer = crate::trust_task_proof::verify_trust_task_proof_value(&signed, &resolver)
+        let signer = crate::trust_task_proof::verify_trust_task_issuer(&signed, &resolver)
             .await
             .unwrap();
         assert_eq!(signer, bundle.did);
@@ -769,7 +770,7 @@ mod tests {
         let mut tampered = signed.clone();
         tampered["proof"][1]["proofValue"] = signed["proof"][0]["proofValue"].clone();
         assert!(
-            crate::trust_task_proof::verify_trust_task_proof_value(&tampered, &resolver)
+            crate::trust_task_proof::verify_trust_task_issuer(&tampered, &resolver)
                 .await
                 .is_err()
         );
@@ -795,7 +796,7 @@ mod tests {
         assert_eq!(signed["proof"][1]["cryptosuite"], "mldsa65-jcs-2024");
         let resolver = crate::trust_task_proof::TrustTaskVmResolver::did_key_only();
         assert!(
-            crate::trust_task_proof::verify_trust_task_proof_value(&signed, &resolver)
+            crate::trust_task_proof::verify_trust_task_issuer(&signed, &resolver)
                 .await
                 .is_err()
         );

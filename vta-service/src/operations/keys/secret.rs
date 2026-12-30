@@ -54,7 +54,9 @@ impl<'a> ExportChannel<'a> {
 /// 3. **scope** — the key's context, or super-admin for an unscoped key;
 /// 4. **never an internal key**, to anybody;
 /// 5. **never a key marked non-exportable**;
-/// 6. a **durable audit row**, written before the material is returned — see
+/// 6. **authority over each access-control subject the key acts for**
+///    ([`crate::operations::subject_authority`]), checked with scope;
+/// 7. a **durable audit row**, written before the material is returned — see
 ///    [`release_key_secret`].
 ///
 /// The transports are thin: `GET /keys/{id}/secret`, DIDComm `get-key-secret`
@@ -66,6 +68,7 @@ pub async fn get_key_secret(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
+    stores: crate::operations::persona::PersonaStores<'_>,
     engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
@@ -77,6 +80,7 @@ pub async fn get_key_secret(
         imported_ks,
         contexts_ks,
         acl_ks,
+        stores,
         engine,
         audit,
         auth,
@@ -97,6 +101,7 @@ pub async fn get_key_secret_in(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
+    stores: crate::operations::persona::PersonaStores<'_>,
     engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
@@ -109,6 +114,7 @@ pub async fn get_key_secret_in(
         imported_ks,
         contexts_ks,
         acl_ks,
+        stores,
         engine,
         audit,
         auth,
@@ -234,6 +240,7 @@ pub async fn export_key_secret(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
+    stores: crate::operations::persona::PersonaStores<'_>,
     engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
@@ -245,6 +252,7 @@ pub async fn export_key_secret(
         imported_ks,
         contexts_ks,
         acl_ks,
+        stores,
         engine,
         audit,
         auth,
@@ -263,6 +271,7 @@ pub async fn export_key_secret_in(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
+    stores: crate::operations::persona::PersonaStores<'_>,
     engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
@@ -282,6 +291,16 @@ pub async fn export_key_secret_in(
         )
         .into());
     }
+    let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    crate::operations::subject_authority::require_authority_over_key(
+        acl_ks,
+        stores,
+        audit,
+        auth,
+        &record,
+        channel.audit_channel(),
+    )
+    .await?;
     release_key_secret(
         keys_ks,
         imported_ks,
@@ -368,6 +387,7 @@ pub(crate) async fn release_under_key_export(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
+    stores: crate::operations::persona::PersonaStores<'_>,
     engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
@@ -377,6 +397,11 @@ pub(crate) async fn release_under_key_export(
     contexts: &crate::operations::key_custody::CustodyContexts,
 ) -> Result<GetKeySecretResultBody, KeyExportError> {
     ensure_may_export(acl_ks, auth, "vta/contexts/secrets").await?;
+    let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    crate::operations::subject_authority::require_authority_over_key(
+        acl_ks, stores, audit, auth, &record, channel,
+    )
+    .await?;
     release_key_secret(
         keys_ks,
         imported_ks,
@@ -1134,6 +1159,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
+            h.stores(),
             &h.engine,
             &h.audit,
             &h.super_admin_auth(),
@@ -1171,6 +1197,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
+            h.stores(),
             &h.engine,
             &h.audit,
             &h.super_admin_auth(),
@@ -1204,6 +1231,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
+            h.stores(),
             &h.engine,
             &h.audit,
             &h.super_admin_auth(),
@@ -1297,6 +1325,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
+            h.stores(),
             &h.engine,
             &h.audit,
             &h.super_admin_auth(),
@@ -1833,6 +1862,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
+            h.stores(),
             &h.engine,
             &h.audit,
             &h.super_admin_auth(),

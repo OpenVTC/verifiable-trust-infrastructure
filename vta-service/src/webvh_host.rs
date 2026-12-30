@@ -71,6 +71,8 @@ pub struct HostedDidEntry {
     pub did_id: Option<String>,
     pub domain: Option<String>,
     pub disabled: bool,
+    /// When the slot was reserved, by the host's clock.
+    pub created_at: std::time::SystemTime,
 }
 
 /// The agent-name registry entry the host keeps for a DID.
@@ -363,6 +365,8 @@ pub struct WebvhHostClient<'a> {
     https_base: Option<String>,
     #[cfg(feature = "tsp")]
     tsp: Option<crate::operations::outbound::TspSender>,
+    /// Whose request its tasks are ([`asking_for`](Self::asking_for)).
+    auth: Option<&'a crate::auth::AuthClaims>,
 }
 
 /// How [`WebvhHostClient::call`] may reach the host.
@@ -410,7 +414,17 @@ impl<'a> WebvhHostClient<'a> {
             https_base: reach.https_base,
             #[cfg(feature = "tsp")]
             tsp,
+            auth: None,
         })
+    }
+
+    /// Ask about `auth` again before each task is sent, once the host is looked
+    /// up ([`crate::auth::standing::recheck`]). For a request whose effect is at
+    /// the host; without it, the caller of this client asks for itself.
+    #[must_use]
+    pub(crate) fn asking_for(mut self, auth: &'a crate::auth::AuthClaims) -> Self {
+        self.auth = Some(auth);
+        self
     }
 
     /// [`for_server`](Self::for_server) with no TSP sender: for setup, the
@@ -467,7 +481,11 @@ impl<'a> WebvhHostClient<'a> {
             if let Some(map) = doc.as_object_mut() {
                 map.remove("issuer");
             }
-        } else if !self.bridge.sign_outbound_request(&mut doc).await {
+        } else if !self
+            .bridge
+            .sign_request_to_recipient(self.resolver, &mut doc)
+            .await
+        {
             return Err(AppError::Internal(
                 "could not sign the DID-management task with this VTA's operational key".into(),
             ));
@@ -479,7 +497,8 @@ impl<'a> WebvhHostClient<'a> {
             #[cfg(feature = "tsp")]
             self.tsp.clone(),
         )
-        .with_https_base(self.https_base.clone());
+        .with_https_base(self.https_base.clone())
+        .asking_for(self.auth);
         if reach != Reach::Advertised {
             outbound = outbound.rest_only();
         }
@@ -944,6 +963,7 @@ fn accumulate_did_page(
             did_id: r.did_id,
             domain: r.domain,
             disabled: r.disabled.unwrap_or(false),
+            created_at: r.created_at.system_time(),
         });
     }
     match response.next_cursor {

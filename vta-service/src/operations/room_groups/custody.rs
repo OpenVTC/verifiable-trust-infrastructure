@@ -612,7 +612,169 @@ pub(super) async fn record_removal(
         })
 }
 
-/// Discard everything this VTA holds for a room.
+/// Whether this VTA knows `room_id` to be of a sealed tier, for `persona`.
+///
+/// **For everybody**, from whoever holds the room's key: it was registered at a sealed tier,
+/// or its group was founded here ([`SEALED`]). **For one member**, from what is theirs: they
+/// hold its group, or a KeyPackage minted to join it with, used or not and expired or not,
+/// or have held either, or registered the room as sealed without holding its key
+/// ([`remember_sealed_for`]). A member the room invited can bring those about in an open
+/// room too, so they say nothing to another member; every member of a sealed room has their
+/// own. With no `persona`, any member's counts. Whose a row is, [`same_member`] decides.
+///
+/// Of the rows from before per-member keying, a KeyPackage names its member and counts for
+/// them; one that cannot be read, and a group, count for everybody. An open room has no group and nothing to join, and a tier never changes; `open`
+/// in the registration is not evidence against a group.
+///
+/// The KeyPackage counts because the Welcome that follows it travels through the room's
+/// host, who can hold it back: between the two the member has joined and no group is here.
+///
+/// Read in the order rows are replaced in (a KeyPackage by the group it joins, a row of the
+/// old layout by its member's, either by [`SEALED_FOR`]), so none is missed on its way.
+pub async fn known_sealed(
+    groups: &KeyspaceHandle,
+    room_id: &str,
+    persona: Option<&str>,
+) -> Result<bool, AppError> {
+    let read = |e| AppError::Internal(format!("read what is held for `{room_id}`: {e}"));
+    let registered = crate::operations::room_revocation::known_tier(groups, room_id).await?;
+    if registered.is_some_and(|tier| tier != "open") {
+        return Ok(true);
+    }
+    let counts = |whose: &str| persona.is_none_or(|p| same_member(p, whose));
+    for (old, kind) in [
+        (legacy::key_package(room_id), KEY_PACKAGE),
+        (legacy::group(room_id), GROUP),
+        (format!("{SEALED}/{room_id}"), SEALED_FOR),
+    ] {
+        if let Some(raw) = groups.get_raw(old).await.map_err(read)? {
+            let of_another = kind == KEY_PACKAGE
+                && serde_json::from_slice::<PendingKeyPackage>(&raw)
+                    .is_ok_and(|kp| !counts(kp.snapshot.member_did()));
+            if !of_another {
+                return Ok(true);
+            }
+        }
+        let prefix = format!("{kind}/{room_id}/");
+        let rows = groups
+            .prefix_keys(prefix.clone().into_bytes())
+            .await
+            .map_err(read)?;
+        let theirs = |key: &Vec<u8>| {
+            let whose = key.strip_prefix(prefix.as_bytes()).unwrap_or_default();
+            counts(&String::from_utf8_lossy(whose))
+        };
+        if rows.iter().any(theirs) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether what is held for one of these personas counts for the other: they are one DID.
+///
+/// A `did:webvh` and a `did:scid:vh:1` are compared by their log, which keeps its SCID on
+/// another host and in either form; any other DID as it is written, without a fragment. One
+/// that is not a DID in its plain spelling could be anybody, so it counts for everybody.
+fn same_member(a: &str, b: &str) -> bool {
+    match (Persona::of(a), Persona::of(b)) {
+        (Persona::Unclear, _) | (_, Persona::Unclear) => true,
+        (a, b) => a == b,
+    }
+}
+
+/// What [`same_member`] compares.
+#[derive(PartialEq, Eq)]
+enum Persona {
+    /// The SCID of its log.
+    Log(String),
+    /// Any other DID.
+    Did(String),
+    Unclear,
+}
+
+impl Persona {
+    fn of(did: &str) -> Self {
+        use vta_sdk::did_scid::{WEBVH_PREFIX, identity, scid_of};
+        if let Some(scid) = scid_of(did) {
+            return if scid.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                Self::Log(scid.to_string())
+            } else {
+                Self::Unclear
+            };
+        }
+        let did = identity(did);
+        let whole = did.splitn(3, ':').filter(|part| !part.is_empty()).count() == 3;
+        let of_a_log = did.starts_with(WEBVH_PREFIX) || did.starts_with("did:scid:vh:");
+        if whole && !of_a_log && crate::operations::room_act::is_plain_did(&did) {
+            Self::Did(did)
+        } else {
+            Self::Unclear
+        }
+    }
+}
+
+/// Whether a room this VTA knows to be sealed ([`known_sealed`]) has the same `did:webvh` log
+/// as `room_id`: its SCID, under another host or as a `did:scid:vh:1`. A log names one room.
+pub async fn known_sealed_log(
+    groups: &KeyspaceHandle,
+    room_id: &str,
+    persona: Option<&str>,
+) -> Result<bool, AppError> {
+    let Some(scid) = vta_sdk::did_scid::scid_of(room_id) else {
+        return Ok(false);
+    };
+    let read = |e| AppError::Internal(format!("read the rooms held: {e}"));
+    let mut rooms: Vec<String> = Vec::new();
+    for head in [
+        "room-kp:",
+        "room-kp/",
+        "room-group:",
+        "room-group/",
+        "room-sealed/",
+        "room-sealed-for/",
+        "room-tier/",
+    ] {
+        for key in groups.prefix_keys(head).await.map_err(read)? {
+            let key = String::from_utf8_lossy(&key);
+            let room = key.strip_prefix(head).unwrap_or_default();
+            let room = room.split('/').next().unwrap_or_default();
+            if vta_sdk::did_scid::scid_of(room) == Some(scid) && !rooms.iter().any(|r| r == room) {
+                rooms.push(room.to_string());
+            }
+        }
+    }
+    for room in rooms {
+        if known_sealed(groups, &room, persona).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Keep that `room_id` is sealed, for everybody ([`SEALED`]): said by whoever founds its group
+/// with the room's key.
+pub(super) async fn remember_sealed(
+    groups: &KeyspaceHandle,
+    room_id: &str,
+) -> Result<(), AppError> {
+    groups
+        .insert(format!("{SEALED}/{room_id}"), &true)
+        .await
+        .map_err(|e| AppError::Internal(format!("keep that `{room_id}` is sealed: {e}")))
+}
+
+/// Keep that the room is sealed for `member` alone ([`known_sealed`]): a KeyPackage or a
+/// group of theirs, before the row that shows it is removed, so a failure in between leaves
+/// both; or what a caller said of the room who does not hold its key.
+pub async fn remember_sealed_for(groups: &KeyspaceHandle, member: &Member) -> Result<(), AppError> {
+    groups
+        .insert(member.key(SEALED_FOR), &true)
+        .await
+        .map_err(|e| AppError::Internal(format!("keep that `{}` is sealed: {e}", member.room_id())))
+}
+
+/// Discard everything this VTA holds for a room, but that the room is sealed.
 ///
 /// The discard of the member's group state — the current group and every prior membership
 /// a removal ended ([`PRIOR`]) — and with it the member's personal label
@@ -626,6 +788,9 @@ pub(super) async fn record_removal(
 /// removed.
 pub async fn forget(groups: &KeyspaceHandle, member: &Member) -> Result<(), AppError> {
     let room_id = member.room_id();
+    if known_sealed(groups, room_id, Some(member.persona())).await? {
+        remember_sealed_for(groups, member).await?;
+    }
     groups
         .remove(member.key(GROUP))
         .await

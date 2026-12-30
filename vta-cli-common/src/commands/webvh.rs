@@ -233,6 +233,9 @@ pub async fn cmd_webvh_did_register_server(
     println!("  DID:        {}", result.did);
     println!("  Server:     {}", result.server_id);
     println!("  Log entries: {}", result.log_entry_count);
+    for warning in result.warnings() {
+        println!("  Warning: {warning}");
+    }
     println!();
     println!(
         "Future `pnm services …` mutations will auto-publish to `{}`.",
@@ -596,13 +599,13 @@ const POSTURE_APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_sec
 /// by default), and the SDK waits six minutes for it. Past this — the SDK's
 /// wait, its reconnect to collect a stranded reply, and a margin — the
 /// command stops rather than hang.
-const APPLY_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(450);
+pub(super) const APPLY_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(450);
 
 /// Await `apply` — one submission of a DID change — for at most `wait`.
 /// `Ok` with the VTA's answer, or `Err` with what the operator should do when
 /// none came: the change may have been published, so they check before
 /// running the command again.
-async fn await_apply<T>(
+pub(super) async fn await_apply<T>(
     did: &str,
     wait: std::time::Duration,
     apply: impl std::future::Future<Output = Result<T, VtaError>>,
@@ -651,7 +654,7 @@ const UPGRADE: &[&str] = &[
     vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3,
 ];
 
-struct ApprovalHold {
+pub(super) struct ApprovalHold {
     started: std::time::Instant,
     announced: bool,
     passkey_announced: bool,
@@ -661,7 +664,7 @@ struct ApprovalHold {
 }
 
 impl ApprovalHold {
-    fn new(approve: bool) -> Self {
+    pub(super) fn new(approve: bool) -> Self {
         Self {
             started: std::time::Instant::now(),
             announced: false,
@@ -673,13 +676,13 @@ impl ApprovalHold {
 
     /// Act on a step-up hold of the request — sent as one of `request_types`,
     /// the SDK's newest version or, at a VTA without it, the one before — the plan previewed as
-    /// `preview_id`. When the step-up is this client's own to answer with a
+    /// `preview_id` (for a task without a preview, its request's digest). When the step-up is this client's own to answer with a
     /// DID-signed approval — its `subject` is this client and it accepts
     /// `didSigned` — and its `boundTo` names the previewed plan, ask the human
     /// (or take `--approve`) and send the approval; otherwise wait. `Ok(true)`:
     /// resubmit the request now or after the wait. `Ok(false)`: the human
     /// declined; stop, nothing published.
-    async fn on_hold(
+    pub(super) async fn on_hold(
         &mut self,
         client: &VtaClient,
         step: &vta_sdk::next_step::NextStep,

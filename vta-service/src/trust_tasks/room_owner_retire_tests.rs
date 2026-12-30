@@ -19,11 +19,21 @@ struct Retiring {
 /// committed, and — when `admin` — the owner persona's `admin` grant and membership in the
 /// vault.
 async fn retiring(pre_rotation: u32, admin: bool) -> Retiring {
+    retiring_with(pre_rotation, admin, false).await
+}
+
+/// [`retiring`], the owner's key in the room's context, or in none.
+async fn retiring_with(pre_rotation: u32, admin: bool, owner_in_context: bool) -> Retiring {
     let (mut state, dir) = crate::test_support::build_signing_test_app_state().await;
-    let member = crate::test_support::seed_holder_key(&state, OWNER_KEY_PATH, None).await;
-    crate::contexts::create_context(&state.contexts_ks, "rooms", "Rooms")
+    let context = crate::contexts::create_context(&state.contexts_ks, "rooms", "Rooms")
         .await
         .expect("create context");
+    let member = if owner_in_context {
+        let path = format!("{}/900'", context.base_path);
+        crate::test_support::seed_holder_key(&state, &path, Some("rooms")).await
+    } else {
+        crate::test_support::seed_holder_key(&state, OWNER_KEY_PATH, None).await
+    };
 
     let vta_did = state.config.read().await.vta_did.clone().unwrap();
     let (host, host_doc) = start_host(vta_did).await;
@@ -36,72 +46,12 @@ async fn retiring(pre_rotation: u32, admin: bool) -> Retiring {
         .add_did_document(&host.did, serde_json::from_value(host_doc).unwrap())
         .await;
 
-    let created = {
-        let config = state.config.read().await.clone();
-        let deps =
-            crate::operations::did_webvh::CreateDidWebvhDeps::from_app_state(&state, &config, &resolver);
-        crate::operations::did_webvh::create_did_webvh(
-            &deps,
-            &crate::test_support::super_admin_claims(),
-            crate::operations::did_webvh::CreateDidWebvhParams {
-                context_id: "rooms".into(),
-                server_id: None,
-                url: Some("https://example.com/rooms/northwind/did.jsonl".into()),
-                path_mode: vta_sdk::protocols::did_management::create::WebvhPathMode::default(),
-                domain: None,
-                label: Some("room".into()),
-                portable: false,
-                add_mediator_service: false,
-                add_tsp_service: Some(false),
-                additional_services: None,
-                pre_rotation_count: pre_rotation,
-                did_document: None,
-                did_log: None,
-                set_primary: false,
-                pre_derived: None,
-                signing_key_id: None,
-                ka_key_id: None,
-                template: None,
-                template_context: None,
-                template_vars: Default::default(),
-                is_vta_identity: false,
-                did_method: None,
-                scid_also_known_as: None,
-            },
-            "test",
-        )
-        .await
-        .expect("mint the room's did:webvh")
-    };
+    let created = mint(&state, &resolver, "northwind", pre_rotation, Some("room")).await;
     state.did_resolver = Some(resolver);
     let room = created.did.clone();
 
     if admin {
-        let issuer = vti_rooms_dtg::test_support::Party::new();
-        let now = crate::clock::now();
-        let mut vac = DTGCredential::new_vac(
-            room.clone(),
-            dtg_credentials::IssuerScope::Public,
-            member.clone(),
-            room.clone(),
-            vec!["read".into(), "write".into(), "admin".into()],
-            now - std::time::Duration::from_mins(1),
-            now + crate::clock::days(30),
-        )
-        .unwrap()
-        .with_id("urn:uuid:vac-owner");
-        vac.sign(&issuer.secret, None).await.unwrap();
-        let mut vmc = DTGCredential::new_vmc(
-            room.clone(),
-            dtg_credentials::IssuerScope::Public,
-            member.clone(),
-            now - std::time::Duration::from_mins(1),
-            Some(now + crate::clock::days(30)),
-            false,
-        );
-        vmc.sign(&issuer.secret, None).await.unwrap();
-        vault(&state, AUTHORITY_TYPE, &room, &vac).await;
-        vault(&state, MEMBERSHIP_TYPE, &room, &vmc).await;
+        grant(&state, &room, &member).await;
     }
 
     Retiring {
@@ -114,11 +64,98 @@ async fn retiring(pre_rotation: u32, admin: bool) -> Retiring {
     }
 }
 
+/// A serverless `did:webvh` of this VTA in context `rooms`, a data room with the `room`
+/// template and a plain DID with none.
+async fn mint(
+    state: &AppState,
+    resolver: &affinidi_did_resolver_cache_sdk::DIDCacheClient,
+    path: &str,
+    pre_rotation: u32,
+    template: Option<&str>,
+) -> vta_sdk::protocols::did_management::create::CreateDidWebvhResultBody {
+    let template_vars = match template {
+        None => Default::default(),
+        Some(_) => serde_json::from_value(serde_json::json!({
+            "WEBVH_SERVER": "https://example.com",
+            "MEDIATOR_DID": "did:web:mediator.example.com",
+        }))
+        .unwrap(),
+    };
+    let config = state.config.read().await.clone();
+    let deps =
+        crate::operations::did_webvh::CreateDidWebvhDeps::from_app_state(state, &config, resolver);
+    crate::operations::did_webvh::create_did_webvh(
+        &deps,
+        &crate::test_support::super_admin_claims(),
+        crate::operations::did_webvh::CreateDidWebvhParams {
+            context_id: "rooms".into(),
+            server_id: None,
+            url: Some(format!("https://example.com/rooms/{path}/did.jsonl")),
+            path_mode: vta_sdk::protocols::did_management::create::WebvhPathMode::default(),
+            domain: None,
+            label: Some("room".into()),
+            portable: false,
+            add_mediator_service: false,
+            add_tsp_service: Some(false),
+            additional_services: None,
+            pre_rotation_count: pre_rotation,
+            did_document: None,
+            did_log: None,
+            set_primary: false,
+            pre_derived: None,
+            signing_key_id: None,
+            ka_key_id: None,
+            template: template.map(str::to_string),
+            template_context: None,
+            template_vars,
+            is_vta_identity: false,
+            did_method: None,
+            scid_also_known_as: None,
+        },
+        "test",
+    )
+    .await
+    .expect("mint the room's did:webvh")
+}
+
+/// `member` as the owner of `room`: its `admin` grant and membership in the vault.
+async fn grant(state: &AppState, room: &str, member: &str) {
+    let issuer = vti_rooms_dtg::test_support::Party::new();
+    let now = crate::clock::now();
+    let mut vac = DTGCredential::new_vac(
+        room.to_string(),
+        dtg_credentials::IssuerScope::Public,
+        member.to_string(),
+        room.to_string(),
+        vec!["read".into(), "write".into(), "admin".into()],
+        now - std::time::Duration::from_mins(1),
+        now + crate::clock::days(30),
+    )
+    .unwrap()
+    .with_id("urn:uuid:vac-owner");
+    vac.sign(&issuer.secret, None).await.unwrap();
+    let mut vmc = DTGCredential::new_vmc(
+        room.to_string(),
+        dtg_credentials::IssuerScope::Public,
+        member.to_string(),
+        now - std::time::Duration::from_mins(1),
+        Some(now + crate::clock::days(30)),
+        false,
+    );
+    vmc.sign(&issuer.secret, None).await.unwrap();
+    vault(state, AUTHORITY_TYPE, room, &vac).await;
+    vault(state, MEMBERSHIP_TYPE, room, &vmc).await;
+}
+
 async fn retire_with(r: &Retiring, key: &str) -> Value {
+    retire_as(r, &crate::test_support::super_admin_claims(), key).await
+}
+
+async fn retire_as(r: &Retiring, caller: &crate::auth::AuthClaims, key: &str) -> Value {
     body(
         crate::trust_tasks::room_owner_retire::handle_retire(
             &r.state,
-            &crate::test_support::super_admin_claims(),
+            caller,
             request(
                 vta_sdk::trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1,
                 serde_json::json!({
@@ -423,6 +460,7 @@ async fn rooms_owner_retire_0_1_a_recorded_retirement_refuses_and_resumes() {
             // Kept before retirements kept their hosts: only a repeat names them.
             hosts: Vec::new(),
             handed_off: Vec::new(),
+            asked: Default::default(),
         },
     )
     .await
@@ -518,7 +556,7 @@ async fn assert_list_verifies(r: &Retiring, document: &Value, list: &Value) {
 /// verifying it against that document accepts it, and the record keeps that method.
 #[tokio::test]
 async fn rooms_owner_retire_0_1_vti_vta_021_the_final_list_names_the_rooms_own_method() {
-    let r = retiring(0, true).await;
+    let r = owned(Kind::Plain).await;
     let document = held_document(&r).await;
     let method = assertion_method_of(&r, &document);
     assert!(
@@ -543,7 +581,7 @@ async fn rooms_owner_retire_0_1_vti_vta_021_the_final_list_names_the_rooms_own_m
 /// verifies against that document is accepted.
 #[tokio::test]
 async fn rooms_owner_revoke_0_2_names_the_rooms_own_method() {
-    let r = retiring(0, true).await;
+    let r = owned(Kind::Plain).await;
     let document = held_document(&r).await;
     let method = assertion_method_of(&r, &document);
     assert!(!method.ends_with("#key-1"), "{method}");
@@ -883,6 +921,7 @@ async fn begun_with(
         keys_retired: false,
         hosts,
         handed_off: Vec::new(),
+        asked: Default::default(),
     };
     let pass = room_retirement::begin(
         &r.state.room_groups_ks,
@@ -934,6 +973,7 @@ async fn rooms_owner_retire_0_1_vti_vta_021_the_room_keys_refuse_every_door_whil
         &r.state.imported_ks,
         &r.state.contexts_ks,
         &r.state.acl_ks,
+        crate::operations::persona::PersonaStores::from_state(&r.state),
         &r.state.key_engine,
         &r.state.audit_sink,
         &auth,
@@ -1489,6 +1529,7 @@ async fn begun_namespaced(r: &Retiring, name: &str, storage_id: &str) {
             keys_retired: false,
             hosts: vec![r.host.did.clone()],
             handed_off: Vec::new(),
+            asked: Default::default(),
         },
     )
     .await
@@ -1747,4 +1788,739 @@ async fn rooms_owner_retire_0_1_r2_1_details_name_an_earlier_host_left_undeliver
     assert_eq!(details[1]["host"], mirror.did);
     assert!(details.iter().all(|d| d["outcome"] == "unreachable"));
     crate::operations::room_revocation::test_faults::fail_retain(&r.room, false);
+}
+
+/// A key record `key_id` in `context`, otherwise as the room's signing key's.
+async fn named_for_the_room(r: &Retiring, key_id: &str, context: &str) {
+    let mut record = key_record(r, &r.room_key).await.unwrap();
+    record.key_id = key_id.into();
+    record.context_id = Some(context.into());
+    r.state
+        .keys_ks
+        .insert(crate::keys::store_key(key_id), &record)
+        .await
+        .unwrap();
+}
+
+async fn key_record(r: &Retiring, key_id: &str) -> Option<crate::keys::KeyRecord> {
+    r.state
+        .keys_ks
+        .get(crate::keys::store_key(key_id))
+        .await
+        .unwrap()
+}
+
+/// A key named for the room and kept in another context is that context's: retiring the room
+/// neither destroys it nor stops its use. One in the room's own context goes.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_keeps_a_key_of_another_context() {
+    let r = retiring(0, true).await;
+    let (theirs, ours) = (format!("{}#theirs", r.room), format!("{}#ours", r.room));
+    named_for_the_room(&r, &theirs, "elsewhere").await;
+    named_for_the_room(&r, &ours, "rooms").await;
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    assert!(key_record(&r, &ours).await.is_none());
+    assert!(
+        key_record(&r, &theirs).await.is_some(),
+        "another context's key was destroyed"
+    );
+    assert_eq!(
+        crate::operations::key_custody::key_out_of_force(&r.state.keys_ks, &theirs).await,
+        None
+    );
+    assert!(record(&r).await.unwrap().complete());
+}
+
+/// The room's keys sign for the access-control entry its DID may have: only one who could
+/// write that entry ends them.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_needs_authority_over_the_rooms_own_entry() {
+    use vti_common::acl::{AclEntry, store_acl_entry};
+    let r = retiring_with(0, true, true).await;
+    let owner = crate::test_support::admin_claims_for_context("rooms");
+    let entry = |did: &str, contexts: &[&str]| {
+        AclEntry::new(did, crate::acl::Role::Admin, "test")
+            .with_contexts(contexts.iter().map(|c| c.to_string()).collect())
+    };
+    let acl_ks = &r.state.acl_ks;
+    store_acl_entry(acl_ks, &entry(&owner.did, &["rooms"])).await.unwrap();
+    store_acl_entry(acl_ks, &entry(&r.room, &["rooms", "elsewhere"])).await.unwrap();
+    let out = retire_as(&r, &owner, &r.room_key).await;
+    assert_eq!(out["payload"]["code"], "permissionDenied", "{out}");
+    assert!(record(&r).await.is_none());
+    assert!(key_record(&r, &r.room_key).await.is_some());
+    assert!(r.host.state.lock().unwrap().lists.is_empty());
+
+    // The same caller, once the entry reaches no further than its own.
+    store_acl_entry(acl_ks, &entry(&r.room, &["rooms"])).await.unwrap();
+    let out = retire_as(&r, &owner, &r.room_key).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    assert!(key_record(&r, &r.room_key).await.is_none());
+}
+
+/// The secret of an internal or an imported key goes with its record; one of another
+/// context's key stays.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_key_125_destroys_the_stored_secrets_of_the_rooms_keys() {
+    let r = retiring(0, true).await;
+    let (inside, brought, theirs) = (
+        format!("{}#inside", r.room),
+        format!("{}#brought", r.room),
+        format!("{}#theirs", r.room),
+    );
+    crate::test_support::seed_stored_keys(&r.state, "rooms", &inside, &brought).await;
+    crate::test_support::seed_stored_keys(&r.state, "elsewhere", &theirs, "unrelated").await;
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    assert!(key_record(&r, &inside).await.is_none());
+    assert!(key_record(&r, &brought).await.is_none());
+    assert_eq!(
+        crate::test_support::stored_secrets(&r.state).await,
+        [format!("internal:{theirs}"), "secret:unrelated".to_string()]
+    );
+}
+
+/// A retirement stopped once the room is deactivated, its list and its entry kept.
+async fn deactivated(r: &Retiring) -> room_retirement::Retirement {
+    let (mut rec, pass) = begun(r).await;
+    let auth = crate::test_support::super_admin_claims();
+    crate::trust_tasks::room_owner_retire::sign_final_list(&r.state, Some(&auth), &mut rec, &pass)
+        .await
+        .unwrap_or_else(|_| panic!("the final list was not signed"));
+    let resolver = r.state.did_resolver.clone().unwrap();
+    crate::trust_tasks::room_owner_retire::deactivate_and_publish(
+        &r.state, &resolver, &auth.did, &mut rec, &pass,
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the room was not deactivated"));
+    rec
+}
+
+async fn retire_keys_with(
+    r: &Retiring,
+    engine: Option<&crate::keys::engine::KeyEngine>,
+) -> Result<(), vti_common::error::AppError> {
+    room_retirement::retire_keys(
+        crate::operations::persona::PersonaStores::from_state(&r.state),
+        crate::operations::keys::KeySecrets {
+            imported_ks: &r.state.imported_ks,
+            internal_ks: &r.state.internal_ks,
+            engine,
+        },
+        &r.state.audit_sink,
+        "did:key:zTest",
+        &r.room,
+        &r.room_key,
+    )
+    .await
+}
+
+/// The room's context stays known when its DID is deleted before the retirement is resumed:
+/// another context's key and its secret are kept, and stay usable.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_resumed_after_the_did_is_gone_keeps_another_contexts_keys() {
+    let r = retiring(0, true).await;
+    let (inside, brought) = (format!("{}#inside", r.room), format!("{}#brought", r.room));
+    crate::test_support::seed_stored_keys(&r.state, "elsewhere", &inside, &brought).await;
+    drop(deactivated(&r).await);
+    let resolver = r.state.did_resolver.as_ref().unwrap();
+    let deps = crate::operations::did_webvh::WebvhDeps::from_app_state(&r.state, resolver);
+    let operator = crate::test_support::super_admin_claims();
+    crate::operations::did_webvh::delete_did_webvh(&deps, &operator, &r.room, None, "test")
+        .await
+        .unwrap();
+    assert!(key_record(&r, &r.room_key).await.is_none());
+
+    sweep(&r).await;
+    assert!(record(&r).await.unwrap().keys_retired);
+    for theirs in [&inside, &brought] {
+        assert!(key_record(&r, theirs).await.is_some(), "{theirs} was destroyed");
+        let refusal =
+            crate::operations::key_custody::key_out_of_force(&r.state.keys_ks, theirs).await;
+        assert_eq!(refusal, None);
+    }
+    assert_eq!(
+        crate::test_support::stored_secrets(&r.state).await,
+        [format!("internal:{inside}"), format!("secret:{brought}")]
+    );
+}
+
+/// The room's keys are those of its DID's context and of its signing key's, and those of no
+/// context: none of them outlives the room.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_key_125_destroys_the_rooms_keys_in_every_context_of_its_own() {
+    let r = retiring(0, true).await;
+    drop(deactivated(&r).await);
+    // Its record says another context than its keys, as a repair of either may leave it.
+    let webvh_ks = &r.state.webvh_ks;
+    let mut did = crate::webvh_store::get_did(webvh_ks, &r.room).await.unwrap().unwrap();
+    did.context_id = "vault".into();
+    crate::webvh_store::store_did(webvh_ks, &did).await.unwrap();
+    let ours = ["with-the-signing-key", "with-the-did", "in-none"].map(|n| format!("{}#{n}", r.room));
+    named_for_the_room(&r, &ours[0], "rooms").await;
+    named_for_the_room(&r, &ours[1], "vault").await;
+    named_for_the_room(&r, &ours[2], "rooms").await;
+    let mut in_none = key_record(&r, &ours[2]).await.unwrap();
+    in_none.context_id = None;
+    let row = crate::keys::store_key(&ours[2]);
+    r.state.keys_ks.insert(row, &in_none).await.unwrap();
+
+    sweep(&r).await;
+    assert!(record(&r).await.unwrap().keys_retired);
+    for key in &ours {
+        assert!(key_record(&r, key).await.is_none(), "{key} outlived the room");
+    }
+}
+
+/// A key in the owner namespace of the room's DID, kept in another context, is that
+/// context's: it is kept, and it stays usable.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_keeps_a_namespace_key_of_another_context_usable() {
+    let r = retiring(0, true).await;
+    let handle = vta_keys::owner::ensure_handle(&r.state.keys_ks, &r.room, None)
+        .await
+        .unwrap();
+    let theirs = [vta_keys::owner::storage_id(&handle, "theirs"), "legacy".to_string()];
+    for id in &theirs {
+        named_for_the_room(&r, id, "elsewhere").await;
+        let mut record = key_record(&r, id).await.unwrap();
+        record.owner_handle = Some(handle.clone());
+        let row = crate::keys::store_key(id);
+        r.state.keys_ks.insert(row, &record).await.unwrap();
+    }
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    for id in &theirs {
+        assert!(key_record(&r, id).await.is_some());
+        let refusal = crate::operations::key_custody::key_out_of_force(&r.state.keys_ks, id).await;
+        assert_eq!(refusal, None, "{id}");
+    }
+}
+
+/// Where the room's mark cannot be read, no key is destroyed.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_destroys_nothing_under_a_mark_it_cannot_read() {
+    let r = retiring(0, true).await;
+    let theirs = format!("{}#theirs", r.room);
+    named_for_the_room(&r, &theirs, "elsewhere").await;
+    drop(deactivated(&r).await);
+    let mark = format!("{}did:{}", room_retirement::MARK_PREFIX, r.room);
+    r.state.keys_ks.insert_raw(mark, b"unreadable".to_vec()).await.unwrap();
+    assert!(retire_keys_with(&r, Some(&r.state.key_engine)).await.is_err());
+    assert!(key_record(&r, &theirs).await.is_some());
+    assert!(key_record(&r, &r.room_key).await.is_some());
+}
+
+/// While a stored secret cannot be told to be a key's, its record stays, and the retirement
+/// goes on when it can: the record is all that names the secret.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_key_125_destroys_a_secret_once_it_can_be_read() {
+    let r = retiring(0, true).await;
+    let (inside, brought) = (format!("{}#inside", r.room), format!("{}#brought", r.room));
+    crate::test_support::seed_stored_keys(&r.state, "rooms", &inside, &brought).await;
+    drop(deactivated(&r).await);
+    // No seed at hand, as when its store does not answer.
+    assert!(retire_keys_with(&r, None).await.is_err());
+    assert!(key_record(&r, &brought).await.is_some());
+    assert!(!record(&r).await.unwrap().keys_retired);
+
+    sweep(&r).await;
+    assert!(record(&r).await.unwrap().complete());
+    assert!(key_record(&r, &brought).await.is_none());
+    let left = crate::test_support::stored_secrets(&r.state).await;
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A key whose stored secret is missing, damaged, or perhaps another record's does not hold
+/// the retirement up: its record goes, and that its secret was not found is audited.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_completes_where_a_stored_secret_is_missing_or_damaged() {
+    let r = retiring(0, true).await;
+    let named = |n: &str| format!("{}#{n}", r.room);
+    let (missing_in, missing) = (named("missing-inside"), named("missing"));
+    let (damaged_in, damaged) = (named("damaged-inside"), named("damaged"));
+    let (renamed, brought) = (named("renamed"), named("brought"));
+    crate::test_support::seed_stored_keys(&r.state, "rooms", &missing_in, &missing).await;
+    crate::test_support::seed_stored_keys(&r.state, "rooms", &damaged_in, &damaged).await;
+    crate::test_support::seed_stored_keys(&r.state, "rooms", "old-name", &brought).await;
+    let (internal_ks, imported_ks) = (&r.state.internal_ks, &r.state.imported_ks);
+    let keys_ks = &r.state.keys_ks;
+    internal_ks.remove(format!("internal:{missing_in}")).await.unwrap();
+    imported_ks.remove(format!("secret:{missing}")).await.unwrap();
+    let garbage = || b"damaged".to_vec();
+    internal_ks.insert_raw(format!("internal:{damaged_in}"), garbage()).await.unwrap();
+    imported_ks.insert_raw(format!("secret:{damaged}"), garbage()).await.unwrap();
+    // Renamed by an earlier version, and the record that has its old name does not read.
+    let mut record = key_record(&r, "old-name").await.unwrap();
+    record.key_id = renamed.clone();
+    keys_ks.insert(crate::keys::store_key(&renamed), &record).await.unwrap();
+    keys_ks.insert_raw(crate::keys::store_key("old-name"), garbage()).await.unwrap();
+
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    let rows = r.state.audit_ks.prefix_iter_raw("").await.unwrap();
+    for key in [&missing_in, &missing, &damaged_in, &damaged, &renamed] {
+        assert!(key_record(&r, key).await.is_none(), "{key} is still there");
+        assert!(
+            rows.iter().map(|(_, row)| String::from_utf8_lossy(row)).any(|row| {
+                row.contains("key.secret_destroy") && row.contains("failure") && row.contains(key)
+            }),
+            "no alert for {key}"
+        );
+    }
+    assert!(key_record(&r, &brought).await.is_none());
+}
+
+/// A room as [`retiring`] makes it, its owner a persona in the room's own context, so that an
+/// administrator of that context acts as it.
+async fn owned_in_context() -> Retiring {
+    let mut r = retiring(0, false).await;
+    let context = crate::contexts::get_context(&r.state.contexts_ks, "rooms")
+        .await
+        .unwrap()
+        .unwrap();
+    let path = format!("{}/900'", context.base_path);
+    r.member = crate::test_support::seed_holder_key(&r.state, &path, Some("rooms")).await;
+    grant(&r.state, &r.room, &r.member).await;
+    r
+}
+
+/// The DIDs that ask for more than to be the room's owner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    /// Made without the `room` template.
+    Plain,
+    /// A data room that a context acts as.
+    OfAContext,
+    /// One that a context acts as under the `did:scid` form of its DID.
+    OfAContextByScid,
+    /// A data room that is this VTA's own DID.
+    Own,
+}
+
+async fn owned(kind: Kind) -> Retiring {
+    let mut r = owned_in_context().await;
+    match kind {
+        Kind::Plain => {
+            let resolver = r.state.did_resolver.clone().unwrap();
+            let created = mint(&r.state, &resolver, "plain", 0, None).await;
+            r.room = created.did;
+            r.room_key = created.signing_key_id;
+            grant(&r.state, &r.room, &r.member).await;
+        }
+        Kind::OfAContext | Kind::OfAContextByScid => {
+            let named = match kind {
+                Kind::OfAContext => r.room.clone(),
+                _ => vta_sdk::did_scid::scid_forms(&r.room).unwrap().0,
+            };
+            let mut context = crate::contexts::get_context(&r.state.contexts_ks, "rooms")
+                .await
+                .unwrap()
+                .unwrap();
+            context.did = Some(named);
+            crate::contexts::store_context(&r.state.contexts_ks, &context)
+                .await
+                .unwrap();
+        }
+        Kind::Own => r.state.config.write().await.vta_did = Some(r.room.clone()),
+    }
+    r
+}
+
+/// Retire as the administrator of `context`, or of the whole VTA, whose entry carries what the
+/// role does but for `without`.
+async fn retire_holding(
+    r: &Retiring,
+    context: Option<&str>,
+    without: &[vti_common::acl::Capability],
+) -> Value {
+    use crate::auth::standing::{ClaimsSource, with_dispatch};
+    let caller = administrator(r, context, without).await;
+    let doc = request(
+        vta_sdk::trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1,
+        serde_json::json!({
+            "roomId": r.room, "signingKeyId": r.room_key, "hosts": [r.host.did],
+        }),
+    );
+    let ask = crate::trust_tasks::room_owner_retire::handle_retire(&r.state, &caller, doc);
+    body(with_dispatch(&r.state, ClaimsSource::Entry, &caller, Vec::new(), ask).await)
+}
+
+/// The claims of that administrator, whose entry is stored.
+async fn administrator(
+    r: &Retiring,
+    context: Option<&str>,
+    without: &[vti_common::acl::Capability],
+) -> crate::auth::AuthClaims {
+    use vti_common::acl::{AclEntry, Role};
+    let did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    let contexts: Vec<String> = context.map(str::to_string).into_iter().collect();
+    let mut entry = AclEntry::new(did, Role::Admin, "test").with_contexts(contexts.clone());
+    if !without.is_empty() {
+        entry = entry.with_capabilities(
+            vti_common::acl::derived_capabilities_for_role(&Role::Admin)
+                .into_iter()
+                .filter(|c| !without.contains(c))
+                .collect(),
+        );
+    }
+    vti_common::acl::store_acl_entry(&r.state.acl_ks, &entry)
+        .await
+        .unwrap();
+    crate::auth::AuthClaims {
+        did: did.into(),
+        allowed_contexts: contexts,
+        session_id: "session".into(),
+        amr: vec!["did".into()],
+        ..crate::test_support::super_admin_claims()
+    }
+}
+
+fn answered(out: &Value) -> bool {
+    out["type"].as_str().unwrap().ends_with("#response")
+}
+
+/// Refused for what the caller may do, with `says` in the answer, and nothing done.
+async fn assert_refused(r: &Retiring, out: &Value, says: &str) {
+    assert_eq!(
+        out["payload"]["code"], "permissionDenied",
+        "{says}: {out}"
+    );
+    assert!(out.to_string().contains(says), "{says}: {out}");
+    assert_ne!(log_head(r).await["parameters"]["deactivated"], true);
+    assert!(r.host.state.lock().unwrap().lists.is_empty());
+}
+
+const NO_MINT: &[vti_common::acl::Capability] = &[
+    vti_common::acl::Capability::KeyMint,
+    vti_common::acl::Capability::KeyExport,
+];
+const NO_EXPORT: &[vti_common::acl::Capability] = &[vti_common::acl::Capability::KeyExport];
+
+/// VTI-VTA-021: a data room is its owner's to retire, with no right over the identifiers of
+/// its context.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_a_data_room_asks_for_no_key_mint() {
+    let r = owned_in_context().await;
+    let out = retire_holding(&r, Some("rooms"), NO_MINT).await;
+    assert!(answered(&out), "{out}");
+    assert_eq!(record(&r).await.unwrap().asked, Default::default());
+    assert_retired_once(&r).await;
+}
+
+/// A DID that is not recognised as a data room, and one that a context acts as, are retired
+/// with `key-mint`, and the answer says so.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_another_did_asks_for_key_mint() {
+    for (kind, says) in [
+        (Kind::Plain, "does not recognise as a data room"),
+        (Kind::OfAContext, "which is the DID of context `rooms`"),
+        (Kind::OfAContextByScid, "which is the DID of context `rooms`"),
+    ] {
+        let r = owned(kind).await;
+        let out = retire_holding(&r, Some("rooms"), NO_MINT).await;
+        assert_refused(&r, &out, says).await;
+        assert_refused(&r, &out, "key-mint").await;
+        assert!(record(&r).await.is_none(), "{kind:?}");
+        let out = retire_holding(&r, Some("rooms"), NO_EXPORT).await;
+        assert!(answered(&out), "{kind:?}: {out}");
+        assert_retired_once(&r).await;
+    }
+}
+
+/// This VTA's own DID is retired by an administrator of the whole VTA with every right only.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_the_own_did_asks_for_the_whole_vta() {
+    let r = owned(Kind::Own).await;
+    for (context, without) in [(Some("rooms"), NO_MINT), (Some("rooms"), &[]), (None, NO_EXPORT)] {
+        let out = retire_holding(&r, context, without).await;
+        assert_refused(&r, &out, "the VTA's own DID").await;
+        assert!(record(&r).await.is_none());
+    }
+    let out = retire_holding(&r, None, &[]).await;
+    assert!(answered(&out), "{out}");
+    assert_retired_once(&r).await;
+}
+
+/// A recorded retirement asks again when it is resumed, and the retry owner carries it on only
+/// where the record says that what the DID asks for was held.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_a_resumed_retirement_asks_again() {
+    use crate::operations::room_retirement_rights::Asked;
+    use crate::trust_tasks::room_list_delivery::Resumed;
+    for kind in [Kind::Plain, Kind::OfAContext, Kind::Own] {
+        for listed in [false, true] {
+            let r = owned(kind).await;
+            let (mut rec, pass) = begun(&r).await;
+            if listed {
+                crate::trust_tasks::room_owner_retire::sign_final_list(
+                    &r.state,
+                    Some(&crate::test_support::super_admin_claims()),
+                    &mut rec,
+                    &pass,
+                )
+                .await
+                .unwrap_or_else(|_| panic!("the final list was not signed"));
+            }
+            drop(pass);
+            let out = retire_holding(&r, Some("rooms"), NO_MINT).await;
+            assert_refused(&r, &out, "is not open to").await;
+            let swept = sweep(&r).await;
+            assert!(
+                matches!(&swept[0].1, Resumed::Unsignable { why } if why.contains("repeats the request")),
+                "{kind:?}: {swept:?}"
+            );
+            assert_eq!(record(&r).await.unwrap(), rec, "{kind:?}");
+            assert_ne!(log_head(&r).await["parameters"]["deactivated"], true);
+
+            // Held for less than it asks for now, still not; for as much, carried on.
+            rec.asked = match kind {
+                Kind::Own => Asked::OwnDid,
+                _ => Asked::KeyMint,
+            };
+            if kind == Kind::Own {
+                let less = room_retirement::Retirement {
+                    asked: Asked::KeyMint,
+                    ..rec.clone()
+                };
+                room_retirement::keep(&r.state.room_groups_ks, &less)
+                    .await
+                    .unwrap();
+                assert!(matches!(sweep(&r).await[0].1, Resumed::Unsignable { .. }));
+            }
+            room_retirement::keep(&r.state.room_groups_ks, &rec)
+                .await
+                .unwrap();
+            assert_eq!(sweep(&r).await[0].1, Resumed::Done, "{kind:?}");
+            assert_retired_once(&r).await;
+        }
+    }
+}
+
+/// A repeat by somebody who holds what the DID asks for carries a recorded retirement on.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_a_repeat_with_key_mint_carries_it_on() {
+    use crate::operations::room_retirement_rights::Asked;
+    let r = owned(Kind::Plain).await;
+    drop(begun(&r).await);
+    let out = retire_holding(&r, Some("rooms"), NO_EXPORT).await;
+    assert!(answered(&out), "{out}");
+    assert_eq!(record(&r).await.unwrap().asked, Asked::KeyMint);
+    assert_retired_once(&r).await;
+}
+
+/// A deactivation that is signed and not yet published goes out only where the record covers
+/// it, which a repeat by somebody who holds the right brings about.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_a_signed_deactivation_is_published_only_where_covered() {
+    use crate::operations::room_retirement_rights::{Asked, uncovered};
+    let r = owned(Kind::Plain).await;
+    assert!(answered(&retire_holding(&r, Some("rooms"), NO_EXPORT).await));
+    let mut rec = record(&r).await.unwrap();
+    rec.deactivation.as_mut().unwrap().serverless = false;
+    rec.asked = Asked::Owner;
+    room_retirement::keep(&r.state.room_groups_ks, &rec)
+        .await
+        .unwrap();
+    assert!(uncovered(&r.state, &rec).await.unwrap().is_some());
+
+    // Withheld, and said so as an alert.
+    let logged = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let logged = logged.clone();
+            move || logged.clone()
+        })
+        .with_ansi(false)
+        .finish();
+    {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut schedule = Default::default();
+        let sent = crate::trust_tasks::room_list_delivery::republish_due(
+            &r.state,
+            &mut schedule,
+            tokio::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert!(sent.is_empty());
+    }
+    let logged = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.lines().any(|l| l.contains("signed and not published")
+            && l.contains("security_alert=true")
+            && l.contains(&r.room)),
+        "{logged}"
+    );
+
+    // The step is left to do, so a repeat without the right is refused, not answered.
+    let out = retire_holding(&r, Some("rooms"), NO_MINT).await;
+    assert_eq!(out["payload"]["code"], "permissionDenied", "{out}");
+    assert_eq!(record(&r).await.unwrap().asked, Asked::Owner);
+    assert!(answered(&retire_holding(&r, Some("rooms"), NO_EXPORT).await));
+    let rec = record(&r).await.unwrap();
+    assert_eq!(rec.asked, Asked::KeyMint);
+    assert!(uncovered(&r.state, &rec).await.unwrap().is_none());
+    // Let go, and so answered from the record for anybody who may ask.
+    assert!(answered(&retire_holding(&r, Some("rooms"), NO_MINT).await));
+}
+
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A DID with an access-control entry is retired by one who could write that entry, as it is
+/// deleted: at the start, and when the retirement is resumed.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_a_dids_entry_counts_for_its_retirement() {
+    use vti_common::acl::{AclEntry, Role, store_acl_entry};
+    for kind in [Kind::Plain, Kind::OfAContext] {
+        for begun_already in [false, true] {
+            let r = owned(kind).await;
+            if begun_already {
+                drop(begun(&r).await);
+            }
+            store_acl_entry(&r.state.acl_ks, &AclEntry::new(&r.room, Role::Admin, "test"))
+                .await
+                .unwrap();
+            let out = retire_holding(&r, Some("rooms"), &[]).await;
+            assert_refused(&r, &out, "beyond administration of its context").await;
+            assert_eq!(record(&r).await.is_some(), begun_already, "{kind:?}");
+            let out = retire_holding(&r, None, &[]).await;
+            assert!(answered(&out), "{kind:?}: {out}");
+            assert_retired_once(&r).await;
+        }
+    }
+}
+
+/// An administrator may be made the owner of a context's DID by its own signatures: a grant
+/// signed with that DID's key and stored for its persona. The retirement still asks for the
+/// rights over the DID.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_an_owners_grant_is_not_the_right_over_the_did() {
+    use crate::auth::standing::{ClaimsSource, with_dispatch};
+    use vta_sdk::trust_tasks as tasks;
+    for kind in [Kind::Plain, Kind::OfAContext, Kind::Own] {
+        let mut r = owned(kind).await;
+        // No grant is held yet.
+        for (key, _) in r.state.vault_ks.prefix_iter_raw("").await.unwrap() {
+            r.state.vault_ks.remove(key).await.unwrap();
+        }
+        let context = crate::contexts::get_context(&r.state.contexts_ks, "rooms")
+            .await
+            .unwrap()
+            .unwrap();
+        let path = format!("{}/901'", context.base_path);
+        r.member = crate::test_support::seed_holder_key(&r.state, &path, Some("rooms")).await;
+        let own_document = held_document(&r).await;
+        r.state
+            .did_resolver
+            .as_mut()
+            .unwrap()
+            .add_did_document(&r.room, serde_json::from_value(own_document).unwrap())
+            .await;
+        let caller = administrator(&r, Some("rooms"), NO_MINT).await;
+        let until =
+            vta_sdk::tt_time::rfc3339_secs(crate::clock::now() + crate::clock::days(5)).unwrap();
+        for task in [
+            tasks::TASK_ROOMS_OWNER_ISSUE_AUTHORITY_0_2,
+            tasks::TASK_ROOMS_OWNER_ISSUE_MEMBERSHIP_0_1,
+        ] {
+            let mut ask = serde_json::json!({ "roomId": r.room, "signingKeyId": r.room_key,
+                "subject": r.member, "validUntil": until });
+            let authority = task == tasks::TASK_ROOMS_OWNER_ISSUE_AUTHORITY_0_2;
+            if authority {
+                ask["actions"] = serde_json::json!(["read", "write", "admin"]);
+            }
+            let doc = request(task, ask);
+            let issued = with_dispatch(&r.state, ClaimsSource::Entry, &caller, Vec::new(), async {
+                use crate::trust_tasks::room_owner;
+                match authority {
+                    true => room_owner::handle_issue_authority(&r.state, &caller, doc).await,
+                    false => room_owner::handle_issue_membership(&r.state, &caller, doc).await,
+                }
+            });
+            let issued = body(issued.await);
+            assert!(answered(&issued), "{kind:?}: {issued}");
+            let mut unsigned: Value =
+                serde_json::from_str(issued["payload"]["credential"].as_str().unwrap()).unwrap();
+            unsigned.as_object_mut().unwrap().remove("proof");
+            let sign = crate::trust_tasks::keys::handle_sign_document(
+                &r.state,
+                &caller,
+                request(
+                    tasks::TASK_KEYS_SIGN_DOCUMENT_0_6,
+                    serde_json::json!({ "keyId": r.room_key, "document": unsigned }),
+                ),
+            );
+            let signed =
+                body(with_dispatch(&r.state, ClaimsSource::Entry, &caller, Vec::new(), sign).await);
+            assert!(answered(&signed), "{kind:?}: {signed}");
+            let keep = crate::trust_tasks::cred_vault::handle_receive(
+                &r.state,
+                &caller,
+                request(
+                    tasks::TASK_VAULT_CREDENTIALS_RECEIVE_0_1,
+                    serde_json::json!({ "contextId": "rooms",
+                        "credential": signed["payload"]["document"] }),
+                ),
+            );
+            let kept = body(with_dispatch(&r.state, ClaimsSource::Entry, &caller, Vec::new(), keep).await);
+            assert!(answered(&kept), "{kind:?}: {kept}");
+        }
+        let out = retire_holding(&r, Some("rooms"), NO_MINT).await;
+        assert_refused(&r, &out, "is not open to").await;
+        assert!(record(&r).await.is_none(), "{kind:?}");
+    }
+}
+
+/// The words of a record kept before it said what was asked: nothing more.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_an_earlier_record_reads_as_asking_nothing_more() {
+    let r = owned_in_context().await;
+    let (rec, _pass) = begun(&r).await;
+    let kept = serde_json::to_value(&rec).unwrap();
+    assert!(kept.get("asked").is_none(), "{kept}");
+    let read: room_retirement::Retirement = serde_json::from_value(kept).unwrap();
+    assert_eq!(read.asked, Default::default());
+}
+
+/// A room whose DID was deleted before its retirement ended has no document left to change:
+/// what is left is done without a caller. The deletion asked for the rights itself.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_a_deleted_did_asks_for_nothing_more() {
+    let r = retiring(0, true).await;
+    assert!(answered(&retire(&r).await));
+    let mut rec = record(&r).await.unwrap();
+    rec.keys_retired = false;
+    room_retirement::keep(&r.state.room_groups_ks, &rec)
+        .await
+        .unwrap();
+    crate::operations::did_webvh::delete_did_webvh(
+        &crate::operations::did_webvh::WebvhDeps::from_app_state(
+            &r.state,
+            r.state.did_resolver.as_ref().unwrap(),
+        ),
+        &crate::test_support::super_admin_claims(),
+        &r.room,
+        None,
+        "test",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sweep(&r).await[0].1,
+        crate::trust_tasks::room_list_delivery::Resumed::Done
+    );
+    assert!(record(&r).await.unwrap().complete());
 }

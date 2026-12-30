@@ -41,7 +41,7 @@ use vti_common::store::KeyspaceHandle;
 use zeroize::Zeroize;
 
 /// Row prefix inside the `vta_keyspaces::INTERNAL_KEYS` keyspace.
-const SECRET_PREFIX: &str = "internal:";
+pub(crate) const SECRET_PREFIX: &str = "internal:";
 
 /// A stored internal key's private material plus the type needed to use it.
 #[derive(Serialize, Deserialize)]
@@ -165,22 +165,41 @@ pub(crate) async fn load_for_signing(
     Ok((record.key_type, record.secret))
 }
 
-/// Sign `payload` with an internal key, returning the raw signature.
+/// The key type and secret of a stored row, `None` where it is no such row.
+pub(crate) fn decode(blob: &[u8]) -> Option<(KeyType, zeroize::Zeroizing<Vec<u8>>)> {
+    let stored: StoredInternalSecret = serde_json::from_slice(blob).ok()?;
+    Some((stored.key_type, zeroize::Zeroizing::new(stored.secret)))
+}
+
+/// Sign `payload` with whatever internal secret is stored as `key_id`,
+/// returning the raw signature.
 ///
-/// The only way internal key material is used. The bytes are zeroized before
-/// return on every path, including the error ones.
+/// Where a key record names the key, sign with
+/// [`crate::stored_secret::sign_internal`]: it refuses a secret that is not the
+/// record's. The bytes are zeroized before return on every path, including the
+/// error ones.
 pub async fn sign(
     internal_ks: &KeyspaceHandle,
     key_id: &str,
     payload: &[u8],
 ) -> Result<Vec<u8>, AppError> {
     let (key_type, mut secret) = load_for_signing(internal_ks, key_id).await?;
+    let result = sign_with(&key_type, &secret, payload);
+    secret.zeroize();
+    result
+}
 
-    let result = match key_type {
-        KeyType::Ed25519 => vta_signing::SigningSecret::ed25519_from_slice(&secret)
+/// Sign `payload` with `secret`, an internal key of type `key_type`.
+pub(crate) fn sign_with(
+    key_type: &KeyType,
+    secret: &[u8],
+    payload: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    match key_type {
+        KeyType::Ed25519 => vta_signing::SigningSecret::ed25519_from_slice(secret)
             .map_err(|e| AppError::Internal(format!("internal Ed25519 key: {e}")))
             .map(|k| k.sign_message(payload)),
-        KeyType::P256 => vta_signing::SigningSecret::p256_from_slice(&secret)
+        KeyType::P256 => vta_signing::SigningSecret::p256_from_slice(secret)
             .map_err(|e| AppError::Internal(format!("internal P-256 key: {e}")))
             .map(|k| k.sign_message(payload)),
         KeyType::X25519 => Err(AppError::Internal(
@@ -193,10 +212,7 @@ pub async fn sign(
         other => Err(AppError::Internal(format!(
             "an internal key of type {other} should never have been stored"
         ))),
-    };
-
-    secret.zeroize();
-    result
+    }
 }
 
 /// Delete an internal key.

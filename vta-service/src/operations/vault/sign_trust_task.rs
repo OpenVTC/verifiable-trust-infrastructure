@@ -20,6 +20,7 @@ use serde_json::Value;
 use vti_common::auth::ProofPurpose;
 use vti_common::vault::VaultSecret;
 
+use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::store::KeyspaceHandle;
 
@@ -124,6 +125,8 @@ pub async fn sign_envelope(
     engine: &crate::keys::engine::KeyEngine,
     persona: crate::operations::persona::PersonaStores<'_>,
     entry_context_id: &str,
+    caller: &AuthClaims,
+    standing: &crate::operations::standing_documents::StandingGate<'_>,
     secret: &VaultSecret,
     unsigned_envelope: &Value,
 ) -> Result<SignedEnvelope, SignTrustTaskError> {
@@ -135,6 +138,8 @@ pub async fn sign_envelope(
         engine,
         persona,
         entry_context_id,
+        caller,
+        standing,
         secret,
         unsigned_envelope,
         ApprovalUserVerification::NotTaken,
@@ -159,6 +164,8 @@ pub async fn sign_envelope_with_uv(
     engine: &crate::keys::engine::KeyEngine,
     persona: crate::operations::persona::PersonaStores<'_>,
     entry_context_id: &str,
+    caller: &AuthClaims,
+    standing: &crate::operations::standing_documents::StandingGate<'_>,
     secret: &VaultSecret,
     unsigned_envelope: &Value,
     approval_uv: ApprovalUserVerification<'_>,
@@ -294,6 +301,19 @@ pub async fn sign_envelope_with_uv(
         }
     }
 
+    // A document that acts at this VTA as the entry's principal is signed only
+    // for a caller with authority over that principal's access-control entry:
+    // the vault entry says whose key signs, not who may act as it here.
+    crate::operations::standing_documents::require_authority_over_signer(
+        standing,
+        caller,
+        &principal_did,
+        unsigned_envelope,
+        "vault/sign-trust-task",
+        "vault-sign-trust-task",
+    )
+    .await?;
+
     // A key-role identity publishes a different key for each purpose
     // (VTI-KEY-072): its `operational` key under `authentication`, its
     // `attestation` key under `assertionMethod`. An entry stores one key id, so
@@ -312,6 +332,10 @@ pub async fn sign_envelope_with_uv(
     };
     let chosen =
         super::entry_signing_key(persona, &principal_did, &signing_key_id, relationship).await?;
+    crate::operations::standing_documents::require_own_method(
+        &principal_did,
+        &chosen.verification_method,
+    )?;
 
     // Custody first (rule 7): a key outside the entry's context is refused,
     // audited, whatever the purpose.

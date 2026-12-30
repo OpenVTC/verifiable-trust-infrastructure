@@ -163,6 +163,7 @@ impl Fixture {
             webs_ks: &self.ts.webs_ks,
             did_templates_ks: Some(&self.ts.did_templates_ks),
             acl_ks: Some(&self.ts.acl_ks),
+            approvers: Some(&self.ts.approvers),
             audit: &self.audit,
             key_engine: &self.key_engine,
             config: &self.config,
@@ -1543,6 +1544,83 @@ async fn a_resumed_commit_keeps_a_revocation_of_the_next_key() {
     );
 }
 
+/// An access-control subject is ended by one who could write its entry, or by
+/// itself; nothing is published for anyone else.
+#[tokio::test]
+async fn a_subjects_did_webs_is_deleted_with_authority_over_its_entry() {
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let c = created(&f, &host).await;
+    let published = host.publications();
+    let give = |contexts: Vec<String>| {
+        let entry = crate::acl::AclEntry::new(&c.did, crate::acl::Role::Admin, "test")
+            .with_contexts(contexts);
+        let acl_ks = f.ts.acl_ks.clone();
+        async move { crate::acl::store_acl_entry(&acl_ks, &entry).await.unwrap() }
+    };
+    let deps = f.deps();
+    let acme = admin_claims_for_context("acme");
+    crate::acl::store_acl_entry(
+        &f.ts.acl_ks,
+        &crate::acl::AclEntry::new(&acme.did, crate::acl::Role::Admin, "test")
+            .with_contexts(vec!["acme".into()]),
+    )
+    .await
+    .unwrap();
+    let delete = || delete_did_webs(&deps, &acme, &c.did, None, &host, "test");
+    for contexts in [vec![], vec!["elsewhere".into()]] {
+        give(contexts).await;
+        let err = delete().await.expect_err("not its to end");
+        assert!(matches!(err, WebsError::App(AppError::Forbidden(_))));
+        assert_eq!(host.publications(), published);
+        assert!(!record(&f, &c.did).await.deactivated);
+    }
+    give(vec!["acme".into()]).await;
+    assert!(delete().await.expect("deleted").deactivated);
+}
+
+/// A record keeps its present document alone; what the ones before it listed is
+/// kept beside it, and stays when the record goes with its context.
+#[tokio::test]
+async fn what_a_did_webs_listed_before_is_kept() {
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let c = created(&f, &host).await;
+    let first = webs_store::document_of(&record(&f, &c.did).await).unwrap();
+    rotate_did_webs_keys(
+        &f.deps(),
+        &admin_claims_for_context("acme"),
+        &c.did,
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect("rotated");
+    let now = webs_store::document_of(&record(&f, &c.did).await).unwrap();
+    let stated = || async {
+        let mut all = vta_support::ties::Stated::default();
+        for tie in vta_support::ties::all(&f.ts.webs_ks).await.unwrap() {
+            assert_eq!((&tie.did, tie.context.as_deref()), (&c.did, Some("acme")));
+            all.merge(&tie.stated);
+        }
+        all
+    };
+    let mut both = vta_support::ties::Stated::default();
+    both.add_document(&first);
+    let before = both.keys.len();
+    both.add_document(&now);
+    assert!(both.keys.len() > before, "the rotation lists another key");
+    for _ in 0..2 {
+        let kept = stated().await;
+        assert!(both.keys.iter().all(|key| kept.keys.contains(key)));
+        assert!(!kept.unreadable);
+        webs_store::purge_context(&f.ts.webs_ks, "acme")
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_deletion_deactivates_removes_the_slot_and_keeps_the_record() {
     let f = Fixture::new().await;
@@ -1608,8 +1686,19 @@ async fn a_deletion_deactivates_removes_the_slot_and_keeps_the_record() {
 
 // ── Personas ──────────────────────────────────────────────────────────────
 
+fn standing(f: &Fixture) -> crate::operations::standing_documents::StandingGate<'_> {
+    crate::operations::standing_documents::StandingGate::new(
+        f.config.vta_did.clone(),
+        &f.ts.contexts_ks,
+        &f.ts.acl_ks,
+        &f.audit,
+        persona_stores(f),
+    )
+}
+
 fn persona_stores(f: &Fixture) -> crate::operations::persona::PersonaStores<'_> {
     crate::operations::persona::PersonaStores {
+        approvers: Some(&f.ts.approvers),
         keys_ks: &f.ts.keys_ks,
         #[cfg(feature = "webvh")]
         webvh_ks: &f.ts.webvh_ks,
@@ -2128,6 +2217,7 @@ async fn a_did_webs_persona_sends_and_receives_didcomm_through_its_mediator() {
         crate::keys::engine::KeyEngine::new(Arc::new(PlaintextSeedStore::new(&f.ts.data_dir)));
     let bundle = crate::operations::export::build_did_secrets_bundle(
         &crate::operations::export::ExportDeps {
+            approvers: Some(&f.ts.approvers),
             keys_ks: &f.ts.keys_ks,
             contexts_ks: &f.ts.contexts_ks,
             imported_ks: &f.ts.imported_ks,
@@ -2451,6 +2541,7 @@ async fn sign_document_with(
         crate::operations::keys::KeysVocabulary::Shared0_4,
         vta_signing::di::DocumentSuites::From0_4,
         crate::operations::keys::SIGNER_DID_MAX_CHARS,
+        &standing(f),
         "test",
     )
     .await
@@ -3332,6 +3423,8 @@ async fn a_vault_entry_follows_a_level_one_did_webs_rotation() {
             &f.key_engine,
             persona_stores(&f),
             "acme",
+            &crate::test_support::super_admin_claims(),
+            &standing(&f),
             &entry.secret,
             &envelope,
         )

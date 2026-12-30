@@ -46,7 +46,8 @@ pub struct UpdateDidWebvhBody {
     pub pre_rotation_count: Option<u32>,
     /// New witness configuration as raw JSON (matches the library's
     /// `Witnesses` enum on the wire). The vta-service handler
-    /// deserializes into the typed shape.
+    /// deserializes into the typed shape, and refuses one that names a
+    /// witness: the VTA does not yet collect witness proofs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub witnesses: Option<Value>,
     /// New watcher URLs. `None` = keep current; `Some(vec![])` disables.

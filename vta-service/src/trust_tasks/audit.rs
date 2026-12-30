@@ -131,13 +131,42 @@ pub(super) async fn handle_update_retention(
     .await
     {
         Ok(body) => success_response(&doc, body),
-        Err(e) => app_error_to_reject(&doc, e),
+        Err(e) => super::config::config_write_error_to_reject(&doc, e),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A retention period the config file cannot take is refused as that, and
+    /// is not in force: no later prune uses it, and no row says it was set.
+    #[tokio::test]
+    async fn a_retention_the_config_file_cannot_take_is_refused_as_such() {
+        let (state, dir) = crate::test_support::build_signing_test_app_state().await;
+        let before = {
+            let mut config = state.config.write().await;
+            config.config_path = dir.path().join("no-such-dir/config.toml");
+            config.audit.retention_days
+        };
+        let doc = TrustTask::new(
+            format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            vta_sdk::trust_tasks::TASK_AUDIT_UPDATE_RETENTION_1_0
+                .parse()
+                .unwrap(),
+            serde_json::json!({ "retentionDays": before + 1 }),
+        );
+        let auth = crate::test_support::super_admin_claims();
+        let out = handle_update_retention(&state, &auth, doc).await;
+        let body: Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(body["payload"]["code"], "taskFailed", "{body}");
+        let message = body["payload"]["message"].as_str().unwrap();
+        assert!(message.contains("nothing was changed"), "{message}");
+        assert!(!message.contains("no-such-dir"), "{message}");
+        assert_eq!(state.config.read().await.audit.retention_days, before);
+        let rows = state.audit_ks.prefix_iter_raw("log:").await.unwrap();
+        assert!(rows.is_empty());
+    }
     use vta_sdk::protocols::audit_management::list::{
         AuditEnvelope, AuditLogEntry, ListAuditLogsResultBody,
     };

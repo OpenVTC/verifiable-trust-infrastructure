@@ -196,7 +196,7 @@ pub(crate) async fn verify_received_trust_task_proof(
     state: &AppState,
     received: &Value,
 ) -> Result<String, AppError> {
-    vti_trust_task_server::verify::verify_received_proof(&state.trust_task_vm_resolver(), received)
+    vti_trust_task_server::verify::verify_received_issuer(&state.trust_task_vm_resolver(), received)
         .await
 }
 

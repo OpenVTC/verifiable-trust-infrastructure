@@ -328,7 +328,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
     let resolver = vti_common::auth::TrustTaskVmResolver::did_key_only();
     let resolver = &resolver;
     let proven = vti_voting::steps::ProvenRequests::prove(&entries, |r| async move {
-        vti_common::auth::verify_trust_task_proof_value(&r, resolver)
+        vti_common::auth::verify_trust_task_issuer(&r, resolver)
             .await
             .ok()
     })

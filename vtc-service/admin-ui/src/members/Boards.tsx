@@ -55,6 +55,7 @@ import { DirectoryError } from "./directory-api";
 import { electionHref } from "./Elections";
 import { Crumbs } from "./member-card";
 import { declinedInWallet, walletElections } from "./wallet-elections";
+import { wording } from "@/lib/election-shown";
 import { formatDate, formatDateTime, parseTime } from "@/lib/format";
 import { messageOf } from "@/lib/messages";
 
@@ -705,7 +706,7 @@ function IdeaPanel({
               <dl className="facts">
                 <div>
                   <dt>Question</dt>
-                  <dd>{q.text ?? q.key}</dd>
+                  <dd>{wording(q.text, q.key)}</dd>
                 </div>
                 <div>
                   <dt>Ballots</dt>
@@ -758,7 +759,7 @@ function Results({ counts, labels }: { counts?: Record<string, number>; labels?:
   const total = Object.values(counts).reduce((a, b) => a + b, 0) || 1;
   const optionLabel = (key: string) => {
     const opts = (labels as { options?: { key: string; label?: string }[] } | undefined)?.options;
-    return opts?.find((o) => o.key === key)?.label ?? key;
+    return wording(opts?.find((o) => o.key === key)?.label, key);
   };
   return (
     <div className="bd-results">
@@ -1060,7 +1061,7 @@ function ProposeDialog({ board, onClose, onDone }: { board: Board; onClose: () =
         )}
         <div className="bd-template">
           <strong>When a facilitator accepts it, an election opens for this idea</strong>
-          {q && <span>Question: “{q.text ?? q.key}”</span>}
+          {q && <span>Question: “{wording(q.text, q.key)}”</span>}
           <span>Votes close {when(board.voting.closesAt)}. Not binding.</span>
         </div>
         <Disclosure />

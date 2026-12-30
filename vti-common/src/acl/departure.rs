@@ -871,6 +871,7 @@ where
     // The departing entry goes — unless only its `service-owner` did.
     if departure.kind != DepartureKind::ServiceOwnerRemoved {
         batch.remove(acl_key(&departing.did));
+        batch.remove(super::moved_at_key(&departing.did));
     }
     match &departure.kind {
         DepartureKind::Revocation { revoked_by, .. } => {

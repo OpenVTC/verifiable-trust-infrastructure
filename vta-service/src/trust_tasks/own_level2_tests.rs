@@ -337,6 +337,48 @@ async fn a_level_two_vta_issues_proof_sets_a_level_two_verifier_accepts() {
     assert!(format!("{err:?}").contains("VTI-KEY-222"), "{err:?}");
 }
 
+/// A super-admin whose entry names other keys than the VTA's attestation keys is
+/// told that, and not to restore a capability it holds.
+#[tokio::test]
+async fn a_level_two_vta_says_when_the_callers_key_filter_refuses_a_credential() {
+    let h = H::booted().await;
+    let auth = AuthClaims {
+        acr: "aal2".into(),
+        ..crate::test_support::super_admin_claims()
+    };
+    let entry = crate::acl::AclEntry::new(&auth.did, crate::acl::Role::Admin, "test");
+    for (entry, says, never) in [
+        (
+            entry.clone().with_allowed_keys(Some(Default::default())),
+            "not in the caller's allowed keys",
+            "capabilit",
+        ),
+        (
+            entry.with_capabilities(vec![vti_common::acl::Capability::Sign]),
+            "--capabilities-all",
+            "allowed keys",
+        ),
+    ] {
+        crate::acl::store_acl_entry(&h.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        let out = crate::trust_tasks::credentials::handle_issue(
+            &h.state,
+            &auth,
+            doc_with(
+                &auth.did,
+                vta_sdk::trust_tasks::TASK_VTA_CREDENTIALS_ISSUE_0_2,
+                json!({ "holder": "did:key:z6MkHolderOfALevelTwoCredential",
+                    "claims": { "role": "member" }, "validitySeconds": 3600u64 }),
+            ),
+        )
+        .await;
+        let body = String::from_utf8(out.body.to_vec()).unwrap();
+        assert!(!out.status.is_success(), "{body}");
+        assert!(body.contains(says) && !body.contains(never), "{body}");
+    }
+}
+
 /// VTI-VTA-009, VTI-KEY-080: a level-2 VTA whose document binds no
 /// `attestation` key issues no credential — `vta/credentials/issue` goes
 /// through the attestation door and is refused as `noAttestationKey`, never
@@ -675,23 +717,38 @@ mod hybrid_replies {
                     did: did.clone(),
                     role: Role::Admin,
                     allowed_contexts: Vec::new(),
-                    session_id: "sess".into(),
+                    session_id: "internal:test".into(),
                     access_expires_at: 0,
                     issued_at: 0,
-                    amr: vec![],
+                    amr: vec!["internal".into()],
                     acr: "aal2".into(),
                 },
                 key: vta_sdk::trust_task_sign::HolderKey::from_did_key(&did, seed).unwrap(),
             }
         }
 
+        /// One asking on its own stored entry, as setup writes it for the
+        /// first administrator: nothing narrowed, nothing granted.
+        async fn first_of(state: &AppState) -> Self {
+            let mut admin = Self::new();
+            admin.auth.session_id = "a-session".into();
+            admin.auth.amr = vec!["did".into()];
+            let entry = AclEntry::new(&admin.auth.did, Role::Admin, "cli:bootstrap-admin");
+            crate::acl::store_acl_entry(&state.acl_ks, &entry)
+                .await
+                .unwrap();
+            admin
+        }
+
         async fn posture(&self, state: &AppState, payload: Value) -> Value {
-            let out = crate::trust_tasks::dids_posture::handle_posture_set(
+            use crate::auth::standing::{ClaimsSource, with_dispatch};
+            let asked = crate::trust_tasks::dids_posture::handle_posture_set(
                 state,
                 &self.auth,
                 doc_with(&self.auth.did, POSTURE, payload),
-            )
-            .await;
+            );
+            let out =
+                with_dispatch(state, ClaimsSource::Unbacked, &self.auth, Vec::new(), asked).await;
             serde_json::from_slice(&out.body).unwrap()
         }
 
@@ -804,7 +861,8 @@ mod hybrid_replies {
         }
 
         /// The booted level-2 VTA moved to `hybrid` through
-        /// `vta/dids/posture/set` alone: no switch, no restart.
+        /// `vta/dids/posture/set` alone, asked by its first administrator: no
+        /// switch, no restart.
         async fn raised_in_place() -> (Self, String) {
             let mut h = Self::booted().await;
             let reply: Value = serde_json::from_slice(&signed_now(&h.state).await.body).unwrap();
@@ -815,7 +873,8 @@ mod hybrid_replies {
             assert_eq!(reply["proof"]["verificationMethod"], json!(h.operational()));
 
             h.state.config.write().await.crypto.pq_hybrid_didcomm = true;
-            Admin::new()
+            Admin::first_of(&h.state)
+                .await
                 .set_posture(&h.state, json!({ "did": h.did, "posture": "hybrid" }))
                 .await;
             let operational = h.operational();
@@ -1183,6 +1242,323 @@ mod hybrid_replies {
         assert_dual_signed(&doc, &h.operational(), &ml_dsa);
     }
 
+    /// A hybrid VTA's request carries both proofs to a recipient that is `pq`,
+    /// or `hybrid` and known to accept them, and one classical proof to any
+    /// other, one whose document cannot be read included: at every door it
+    /// signs a request or an approval prompt.
+    #[tokio::test]
+    async fn a_hybrid_vtas_request_carries_both_proofs_where_the_recipient_needs_them() {
+        const HYBRID: &str = "did:web:hybrid.example";
+        const UNKNOWN: &str = "did:web:not-seen-yet.example";
+        const PQ: &str = "did:web:pq.example";
+        const CLASSICAL: &str = "did:web:classical.example";
+        let (mut h, ml_dsa) = H::hybrid().await;
+        // Without this VTA's own document: its store has it.
+        let resolver = crate::operations::request_proofs::tests::resolver_with(&[
+            (HYBRID, Some("hybrid")),
+            (UNKNOWN, Some("hybrid")),
+            (PQ, Some("pq")),
+            (CLASSICAL, None),
+        ])
+        .await;
+        h.state.did_resolver = Some(resolver.clone());
+        let set = json!({ "proof": [
+            { "cryptosuite": "eddsa-jcs-2022" },
+            { "cryptosuite": "mldsa65-jcs-2024" },
+        ]});
+        assert!(
+            crate::operations::proof_set_peers::learn(
+                &h.state.service_state_ks,
+                Some(&resolver),
+                HYBRID,
+                &set
+            )
+            .await
+        );
+        let request = |recipient: Option<&str>| {
+            let mut doc = json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                "type": "https://example.org/t",
+                "issuer": h.did,
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                "payload": {},
+            });
+            if let Some(recipient) = recipient {
+                doc["recipient"] = json!(recipient);
+            }
+            doc
+        };
+        let check = |doc: &Value, both: bool| {
+            if both {
+                assert_dual_signed(doc, &h.operational(), &ml_dsa);
+            } else {
+                assert_eq!(doc["proof"]["cryptosuite"], "eddsa-jcs-2022", "{doc}");
+                assert_eq!(doc["proof"]["verificationMethod"], h.operational(), "{doc}");
+                assert_eq!(doc["proof"]["proofPurpose"], "authentication", "{doc}");
+            }
+        };
+        let prompt = |recipient: Option<&'static str>| {
+            let (state, did) = (h.state.clone(), h.did.clone());
+            let mut doc = request(recipient);
+            async move {
+                let classical = load_operational_secret(&state, &did, "test").await.unwrap();
+                let keys = own_prompt_keys(&state, classical, recipient).await.unwrap();
+                assert!(sign_prompt_with(&keys, &mut doc).await);
+                doc
+            }
+        };
+        for (recipient, both) in [
+            (HYBRID, true),
+            (UNKNOWN, false),
+            (PQ, true),
+            (CLASSICAL, false),
+            (
+                "did:key:z6MkiToqovww7vYtxm1xNM15u9JzqzUFZ1k7s7MazYJUyAxv",
+                false,
+            ),
+            ("did:web:nowhere.invalid", false),
+        ] {
+            let mut doc = request(Some(recipient));
+            assert!(sign_outbound_request(&h.state, &mut doc).await);
+            check(&doc, both);
+            #[cfg(any(feature = "didcomm", feature = "tsp"))]
+            {
+                let bridge = crate::didcomm_bridge::DIDCommBridge::placeholder();
+                bridge.set_live_document_signer(
+                    h.state.secrets_resolver.clone().unwrap(),
+                    h.state.own_keys.clone(),
+                );
+                bridge.set_proof_set_peers(h.state.service_state_ks.clone());
+                let mut doc = request(Some(recipient));
+                assert!(bridge.sign_request_to_recipient(&resolver, &mut doc).await);
+                check(&doc, both);
+            }
+            check(&prompt(Some(recipient)).await, both);
+        }
+        // Any of several approvers may answer: no recipient, one proof.
+        check(&prompt(None).await, false);
+
+        // The ML-DSA key gone: what needs it is not signed, the rest is.
+        let secret = h.held(&ml_dsa).await.expect("held");
+        crate::operations::own_identity::retire_own_material(&secret);
+        let mut doc = request(Some(HYBRID));
+        assert!(!sign_outbound_request(&h.state, &mut doc).await);
+        assert!(doc.get("proof").is_none(), "{doc}");
+        let mut doc = request(Some(CLASSICAL));
+        assert!(sign_outbound_request(&h.state, &mut doc).await);
+        check(&doc, false);
+    }
+
+    /// A document from `h` to itself: `h` stands for the service too, the one
+    /// hybrid identity these tests hold keys of.
+    fn to_itself(h: &H, type_uri: &str, payload: Value) -> Value {
+        json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": type_uri,
+            "issuer": h.did,
+            "recipient": h.did,
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+            "payload": payload,
+        })
+    }
+
+    /// `h` with a resolver that has its document, where nothing is known of it.
+    async fn hybrid_and_resolvable() -> (H, String) {
+        let (mut h, ml_dsa) = H::hybrid().await;
+        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        // Without its services: the test's own endpoint answers for it.
+        let mut doc = h.doc.clone();
+        doc["service"] = json!([]);
+        resolver
+            .add_did_document(&h.did, serde_json::from_value(doc).unwrap())
+            .await;
+        h.state.did_resolver = Some(resolver);
+        h.state.endpoint_policy = vta_sdk::http::EndpointPolicy::private_allowed();
+        (h, ml_dsa)
+    }
+
+    /// A hybrid service this VTA does not know refuses its one proof. The
+    /// refusal, signed with a set, teaches that the service accepts one: the
+    /// caller hears that trying again may work, nothing is sent again by
+    /// itself, and the next request carries a set. A later reply with one
+    /// proof leaves that as it is.
+    #[tokio::test]
+    async fn a_refusal_signed_with_a_set_teaches_that_the_service_accepts_one() {
+        use crate::error::AppError;
+        use crate::operations::outbound::{Outbound, ReplyTrust};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (h, ml_dsa) = hybrid_and_resolvable().await;
+        let secrets = h.state.secrets_resolver.clone().unwrap();
+        let both = own_keys_of(&secrets, &h.state.own_keys.snapshot())
+            .await
+            .unwrap()
+            .unwrap_or_else(|_| panic!("the keys load"));
+        let answer = async |keys: &[affinidi_secrets_resolver::secrets::Secret],
+                            type_uri: &str,
+                            payload: Value| {
+            let server = MockServer::start().await;
+            let mut reply = to_itself(&h, type_uri, payload);
+            reply["threadId"] = json!("urn:uuid:the-request");
+            assert!(sign_as_authentication_with(keys, &mut reply, EnvelopeRole::Response).await);
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&reply))
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        };
+        let own = crate::operations::internal_authority::claims_everywhere("internal:test");
+        let send = async |server: &MockServer, doc: Value| {
+            Outbound::from_app_state(&h.state, h.state.did_resolver.as_ref().unwrap(), &own)
+                .with_https_base(Some(server.uri()))
+                .rest_only()
+                .send(&h.did, doc, ReplyTrust::SignedByRecipient)
+                .await
+        };
+        let request = async || {
+            let mut doc = to_itself(&h, "https://example.org/spec/vta/test/0.1", json!({}));
+            assert!(sign_outbound_request(&h.state, &mut doc).await);
+            doc
+        };
+        const ERROR: &str = "https://trusttasks.org/spec/trust-task-error/0.5";
+        let invalid = json!({ "code": "proofInvalid", "message": "no" });
+
+        // By another identity, which has no proof to add: the refusal stands.
+        let mut other = request().await;
+        other["issuer"] = json!("did:web:persona.example");
+        let server = answer(&both, ERROR, invalid.clone()).await;
+        let reply = send(&server, other).await.unwrap();
+        assert_eq!(reply["payload"]["code"], "proofInvalid");
+        assert!(
+            crate::operations::proof_set_peers::forget(&h.state.service_state_ks, &h.did)
+                .await
+                .unwrap(),
+            "learned all the same"
+        );
+
+        let first = request().await;
+        assert_eq!(first["proof"]["cryptosuite"], "eddsa-jcs-2022", "{first}");
+        let server = answer(&both, ERROR, invalid.clone()).await;
+        let refused = send(&server, first).await.unwrap_err();
+        assert!(matches!(&refused, AppError::Conflict(m) if m.contains("trying again may work")));
+
+        let second = request().await;
+        assert_dual_signed(&second, &h.operational(), &ml_dsa);
+        // Refused with a set on it: that is the service's answer, as before.
+        let server = answer(&both, ERROR, invalid).await;
+        let reply = send(&server, second).await.unwrap();
+        assert_eq!(reply["payload"]["code"], "proofInvalid");
+
+        let server = answer(
+            &both[..1],
+            "https://example.org/spec/vta/test/0.1#response",
+            json!({}),
+        )
+        .await;
+        send(&server, request().await).await.unwrap();
+        assert_dual_signed(&request().await, &h.operational(), &ml_dsa);
+    }
+
+    /// A caller that signs its request with a set accepts one. Only a caller in
+    /// the ACL is remembered, and only for a set that verified.
+    #[tokio::test]
+    async fn a_callers_proof_set_teaches_only_of_a_caller_in_the_acl() {
+        use crate::operations::proof_set_peers::{is_known, list};
+        let (h, _) = hybrid_and_resolvable().await;
+        let ks = &h.state.service_state_ks;
+        let auth = AuthClaims {
+            did: h.did.clone(),
+            ..crate::test_support::super_admin_claims()
+        };
+        let secrets = h.state.secrets_resolver.clone().unwrap();
+        let both = own_keys_of(&secrets, &h.state.own_keys.snapshot())
+            .await
+            .unwrap()
+            .unwrap_or_else(|_| panic!("the keys load"));
+        let request = async || {
+            let mut doc = to_itself(&h, vta_sdk::trust_tasks::TASK_ACL_LIST_0_4, json!({}));
+            assert!(sign_as_authentication_with(&both, &mut doc, EnvelopeRole::Request).await);
+            doc
+        };
+        crate::acl::delete_acl_entry(&h.state.acl_ks, &h.did)
+            .await
+            .ok();
+        h.through_spine(&auth, &request().await).await;
+        assert!(list(ks).await.unwrap().0.is_empty(), "not in the ACL");
+
+        crate::acl::store_acl_entry(
+            &h.state.acl_ks,
+            &crate::acl::AclEntry::new(h.did.clone(), crate::acl::Role::Admin, "test"),
+        )
+        .await
+        .unwrap();
+        let mut forged = request().await;
+        forged["payload"] = json!({ "changed": true });
+        h.through_spine(&auth, &forged).await;
+        assert!(list(ks).await.unwrap().0.is_empty(), "it does not verify");
+        h.through_spine(&auth, &request().await).await;
+        assert!(is_known(ks, &h.did).await);
+    }
+
+    /// What this VTA's own document asks for decides before any recipient's: a
+    /// `pq` VTA's requests and prompts always carry both proofs, and one whose
+    /// own document cannot be read signs neither with one classical proof. No
+    /// resolver is configured here: the own document comes from the store.
+    #[tokio::test]
+    async fn a_vtas_own_document_decides_its_requests_before_the_recipients_do() {
+        use crate::operations::own_identity::ReplyPqKey;
+        let (mut h, ml_dsa) = H::hybrid().await;
+        h.state.did_resolver = None;
+        let document = |h: &H| {
+            json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                "type": "https://example.org/t",
+                "issuer": h.did,
+                "recipient": "did:web:classical.example",
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                "payload": {},
+            })
+        };
+        let recipients = [Some("did:web:classical.example"), None];
+
+        h.state
+            .own_keys
+            .set_reply_pq(ReplyPqKey::MlDsa65Always(ml_dsa.clone()));
+        let mut doc = document(&h);
+        assert!(sign_outbound_request(&h.state, &mut doc).await);
+        assert_dual_signed(&doc, &h.operational(), &ml_dsa);
+        let classical = load_operational_secret(&h.state, &h.did, "test")
+            .await
+            .unwrap();
+        let keys = own_prompt_keys_each(&h.state, classical.clone(), &recipients)
+            .await
+            .unwrap();
+        assert_eq!(keys.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2]);
+
+        // Read from the store, as boot and a switch read it.
+        crate::webvh_store::store_did_log(&h.state.webvh_ks, &h.did, "not a log")
+            .await
+            .unwrap();
+        crate::operations::own_key_switch::refresh_reply_pq(
+            &h.did,
+            &crate::server::own_key_stores(&h.state),
+            &h.state.own_keys,
+        )
+        .await;
+        assert_eq!(h.state.own_keys.snapshot().reply_pq, ReplyPqKey::Unreadable);
+        let mut doc = document(&h);
+        assert!(!sign_outbound_request(&h.state, &mut doc).await);
+        assert!(doc.get("proof").is_none(), "{doc}");
+        assert!(
+            own_prompt_keys_each(&h.state, classical, &recipients)
+                .await
+                .is_err()
+        );
+    }
+
     /// The in-place raise alone — `vta/dids/posture/set`, no switch and no
     /// restart — makes the very next reply carry the ML-DSA proof, or withhold
     /// a success while the key is not yet held: never one classical proof from
@@ -1284,20 +1660,23 @@ mod hybrid_replies {
     #[tokio::test]
     async fn a_document_moving_between_load_and_store_reloads_and_retires_no_new_key() {
         use crate::operations::own_key_switch::{
-            BETWEEN_LOAD_AND_STORE, clear_owed, mark_owed, switch_to_own_document,
+            between_load_and_store, clear_owed, mark_owed, switch_to_own_document,
         };
         let mut h = H::booted().await;
         h.state.config.write().await.crypto.pq_hybrid_didcomm = true;
         mark_owed(&h.did);
         let (state, did) = (h.state.clone(), h.did.clone());
-        *BETWEEN_LOAD_AND_STORE.lock().unwrap() = Some(Box::pin(async move {
-            // A posture change is refused while a switch is owed; the race
-            // is with one not owed (an own rotation's switch).
-            clear_owed(&did);
-            Admin::new()
-                .set_posture(&state, json!({ "did": did, "posture": "hybrid" }))
-                .await;
-        }));
+        between_load_and_store().insert(
+            h.did.clone(),
+            Box::pin(async move {
+                // A posture change is refused while a switch is owed; the race
+                // is with one not owed (an own rotation's switch).
+                clear_owed(&did);
+                Admin::new()
+                    .set_posture(&state, json!({ "did": did, "posture": "hybrid" }))
+                    .await;
+            }),
+        );
         let switched = switch_to_own_document(
             &h.did,
             &crate::server::own_key_stores(&h.state),
@@ -1307,7 +1686,7 @@ mod hybrid_replies {
         .await
         .expect("loaded again and switched");
         assert!(
-            BETWEEN_LOAD_AND_STORE.lock().unwrap().is_none(),
+            !between_load_and_store().contains_key(&h.did),
             "the raise ran"
         );
         h.doc = H::document_of(&h.state, &h.did).await;
@@ -1358,7 +1737,7 @@ mod hybrid_replies {
     /// and its store: it loads again and switches, and the session is ended.
     #[tokio::test]
     async fn an_own_rotation_switch_racing_a_raise_ends_the_replaced_keys_session() {
-        use crate::operations::own_key_switch::{BETWEEN_LOAD_AND_STORE, switch_after_replace};
+        use crate::operations::own_key_switch::{between_load_and_store, switch_after_replace};
         let h = H::booted().await;
         h.state.config.write().await.crypto.pq_hybrid_didcomm = true;
         // Owed, so the switch runs though the ids are unchanged. A posture
@@ -1366,12 +1745,15 @@ mod hybrid_replies {
         // the race is with a switch that is not owed.
         crate::operations::own_key_switch::mark_owed(&h.did);
         let (state, did) = (h.state.clone(), h.did.clone());
-        *BETWEEN_LOAD_AND_STORE.lock().unwrap() = Some(Box::pin(async move {
-            crate::operations::own_key_switch::clear_owed(&did);
-            Admin::new()
-                .set_posture(&state, json!({ "did": did, "posture": "hybrid" }))
-                .await;
-        }));
+        between_load_and_store().insert(
+            h.did.clone(),
+            Box::pin(async move {
+                crate::operations::own_key_switch::clear_owed(&did);
+                Admin::new()
+                    .set_posture(&state, json!({ "did": did, "posture": "hybrid" }))
+                    .await;
+            }),
+        );
         let holders = Counting(&h.state, std::sync::atomic::AtomicUsize::new(0));
         let out = switch_after_replace(
             &h.did,
@@ -1400,14 +1782,17 @@ mod hybrid_replies {
     /// session a replaced key authenticated never outlives it.
     #[tokio::test]
     async fn a_failed_switch_after_a_replace_ends_the_replaced_keys_session() {
-        use crate::operations::own_key_switch::{BETWEEN_LOAD_AND_STORE, switch_after_replace};
+        use crate::operations::own_key_switch::{between_load_and_store, switch_after_replace};
         let h = H::booted().await;
         let (ks, did) = (h.state.webvh_ks.clone(), h.did.clone());
-        *BETWEEN_LOAD_AND_STORE.lock().unwrap() = Some(Box::pin(async move {
-            crate::webvh_store::store_did_log(&ks, &did, "not a log")
-                .await
-                .unwrap();
-        }));
+        between_load_and_store().insert(
+            h.did.clone(),
+            Box::pin(async move {
+                crate::webvh_store::store_did_log(&ks, &did, "not a log")
+                    .await
+                    .unwrap();
+            }),
+        );
         crate::operations::own_key_switch::mark_owed(&h.did);
         let holders = Counting(&h.state, std::sync::atomic::AtomicUsize::new(0));
         let out = switch_after_replace(
@@ -1463,6 +1848,308 @@ mod hybrid_replies {
         .await;
         assert!(out.is_err(), "{out:?}");
         assert!(crate::operations::own_key_switch::switch_owed(&h.did));
+    }
+
+    /// The own keys of a hybrid VTA by kind, and fresh material of the same
+    /// kind under the same id.
+    fn stale_of_every_kind(
+        h: &H,
+    ) -> Vec<(String, affinidi_tdk::secrets_resolver::secrets::Secret)> {
+        use affinidi_tdk::secrets_resolver::secrets::Secret;
+        use vta_sdk::keys::KeyType;
+        h.doc["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| {
+                let id = m["id"].as_str().unwrap().to_string();
+                if !h.ids("authentication").contains(&id) && !h.ids("keyAgreement").contains(&id) {
+                    return None;
+                }
+                let kind = KeyType::from_public_multibase(m["publicKeyMultibase"].as_str()?)?;
+                let mut stale = match kind {
+                    KeyType::Ed25519 => Secret::generate_ed25519(None, None),
+                    KeyType::X25519 => Secret::generate_x25519(None, None).unwrap(),
+                    KeyType::MlDsa65 => Secret::generate_ml_dsa_65(None, None),
+                    KeyType::MlKem1024 => Secret::generate_ml_kem_1024(None, None),
+                    KeyType::MlKem768X25519 => Secret::generate_mlkem768_x25519(None, None),
+                    other => panic!("an own key of an unexpected kind: {other}"),
+                };
+                stale.id = id.clone();
+                Some((id, stale))
+            })
+            .collect()
+    }
+
+    /// Run a switch that fails with the own document readable: the record of
+    /// one key it lists (`ml_dsa`) cannot be read. The record is put back.
+    async fn fail_a_switch(h: &H, ml_dsa: &str) {
+        let record = crate::self_keys::pq_tsp_keys(&h.did, Some(&h.state.webvh_ks), None)
+            .await
+            .into_iter()
+            .find(|k| k.vm_id == ml_dsa)
+            .expect("the ML-DSA key is a TSP key")
+            .record_id;
+        let key = crate::keys::store_key(&record);
+        let kept = h.state.keys_ks.get_raw(key.clone()).await.unwrap().unwrap();
+        h.state
+            .keys_ks
+            .insert_raw(key.clone(), b"not a record".to_vec())
+            .await
+            .unwrap();
+        crate::operations::own_key_switch::mark_owed(&h.did);
+        crate::operations::own_key_switch::switch_to_own_document(
+            &h.did,
+            &crate::server::own_key_stores(&h.state),
+            &h.state,
+            "test",
+        )
+        .await
+        .expect_err("a listed key cannot be loaded");
+        h.state.keys_ks.insert_raw(key, kept).await.unwrap();
+    }
+
+    /// #3524, VTI-KEY-125: a failed switch withdraws a secret held under an id
+    /// the document lists when the document lists other material there, for
+    /// every kind of own key; and every key it lists as held stays in force.
+    #[tokio::test]
+    async fn a_failed_switch_withdraws_a_listed_id_holding_other_material() {
+        use crate::operations::own_identity::{own_secret_retired, replace_own_secrets};
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let (h, ml_dsa) = H::hybrid().await;
+        let kinds = stale_of_every_kind(&h);
+        assert_eq!(kinds.len(), 5, "one of each kind: {}", h.doc);
+        let mut survived = Vec::new();
+        for (id, stale) in &kinds {
+            let genuine = h.held(id).await.expect("held");
+            assert_eq!(genuine.get_key_type(), stale.get_key_type(), "{id}");
+            for resolver in crate::operations::own_identity::OwnSecretHolders::holders(&h.state) {
+                resolver.insert(stale.clone()).await;
+            }
+
+            fail_a_switch(&h, &ml_dsa).await;
+
+            let kind = stale.get_key_type();
+            if h.held(id).await.is_some() || !own_secret_retired(stale) {
+                survived.push(kind);
+                continue;
+            }
+            assert!(
+                !own_secret_retired(&genuine),
+                "{kind:?}: the listed key is not"
+            );
+            assert!(!h.state.own_keys.snapshot().held.contains(id), "{id}");
+            for (other, _) in kinds.iter().filter(|(other, _)| other != id) {
+                assert!(
+                    h.held(other).await.is_some(),
+                    "{other} is listed as held, and was withdrawn with {kind:?}"
+                );
+            }
+            // As it was, for the next kind.
+            replace_own_secrets(&h.state, &[], &[genuine], false).await;
+        }
+        assert!(survived.is_empty(), "held under a listed id: {survived:?}");
+    }
+
+    /// #3524: while an own rotation is not confirmed on its host, the stored
+    /// document lists the successor and the host still serves the key held.
+    /// A switch that fails then keeps that key, which completes the rotation;
+    /// once the head is confirmed, it is withdrawn.
+    #[tokio::test]
+    async fn a_failed_switch_keeps_the_key_an_unconfirmed_rotation_replaces() {
+        use crate::operations::did_webvh::set_own_rotation_pending;
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let (h, ml_dsa) = H::hybrid().await;
+        let ks = &h.state.webvh_ks;
+        let id = h.operational();
+        let (_, held) = stale_of_every_kind(&h)
+            .into_iter()
+            .find(|(k, _)| *k == id)
+            .unwrap();
+        // The state an unconfirmed in-place rotation leaves: the document
+        // lists another key under the id than the one held and recorded.
+        for resolver in crate::operations::own_identity::OwnSecretHolders::holders(&h.state) {
+            resolver.insert(held.clone()).await;
+        }
+        let key = crate::keys::store_key(&id);
+        let mut record: crate::keys::KeyRecord =
+            h.state.keys_ks.get(key.clone()).await.unwrap().unwrap();
+        record.public_key = held.get_public_keymultibase().unwrap();
+        h.state.keys_ks.insert(key, &record).await.unwrap();
+        let mut did = crate::webvh_store::get_did(ks, &h.did)
+            .await
+            .unwrap()
+            .unwrap();
+        did.server_id = "host".into();
+        crate::webvh_store::store_did(ks, &did).await.unwrap();
+        crate::webvh_store::set_published_version(ks, &h.did, "0-earlier")
+            .await
+            .unwrap();
+        set_own_rotation_pending(&h.did, true);
+
+        fail_a_switch(&h, &ml_dsa).await;
+        assert!(h.held(&id).await.is_some(), "the key in force stays held");
+        assert!(!crate::operations::own_identity::own_secret_retired(&held));
+
+        let log = crate::webvh_store::get_did_log(ks, &h.did)
+            .await
+            .unwrap()
+            .unwrap();
+        let head: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        crate::webvh_store::set_published_version(ks, &h.did, head["versionId"].as_str().unwrap())
+            .await
+            .unwrap();
+        fail_a_switch(&h, &ml_dsa).await;
+        assert!(h.held(&id).await.is_none(), "the head is served: withdrawn");
+        set_own_rotation_pending(&h.did, false);
+    }
+
+    /// The state a published in-place rotation of the own key `id` leaves
+    /// when its records were not promoted: the document lists the successor,
+    /// whose record is still a staging one, and the replaced key is held under
+    /// the id and in its active record. The replaced key.
+    async fn leave_unpromoted(h: &H, id: &str) -> affinidi_tdk::secrets_resolver::secrets::Secret {
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let key = crate::keys::store_key(id);
+        let successor: crate::keys::KeyRecord =
+            h.state.keys_ks.get(key.clone()).await.unwrap().unwrap();
+        let mut staged = successor.clone();
+        staged.key_id = format!("{id}@rotating-{}", uuid::Uuid::new_v4());
+        staged.status = vta_sdk::keys::KeyStatus::Revoked;
+        h.state
+            .keys_ks
+            .insert(crate::keys::store_key(&staged.key_id), &staged)
+            .await
+            .unwrap();
+        let mut replaced = successor;
+        replaced.derivation_path = format!("{}/9'", replaced.derivation_path);
+        let derived = crate::operations::key_custody::derive_record_key(
+            &h.state.contexts_ks,
+            &h.state.keys_ks,
+            &h.state.key_engine,
+            &h.state.audit_sink,
+            "test",
+            &replaced,
+            "test",
+        )
+        .await
+        .unwrap();
+        let mut secret = match replaced.key_type {
+            vta_sdk::keys::KeyType::Ed25519 => derived.ed25519_secret().unwrap(),
+            vta_sdk::keys::KeyType::X25519 => derived.x25519_secret().unwrap(),
+            ref other => panic!("not a key this rotates: {other}"),
+        };
+        secret.id = id.to_string();
+        replaced.public_key = secret.get_public_keymultibase().unwrap();
+        h.state.keys_ks.insert(key, &replaced).await.unwrap();
+        for resolver in crate::operations::own_identity::OwnSecretHolders::holders(&h.state) {
+            resolver.insert(secret.clone()).await;
+        }
+        secret
+    }
+
+    /// The raw public key held under `id`, if any.
+    async fn held_key(h: &H, id: &str) -> Option<Vec<u8>> {
+        h.held(id).await.map(|s| s.get_public_bytes().to_vec())
+    }
+
+    /// VTI-KEY-125: an owed switch installs no key the served document does
+    /// not list, though the key's record is active: the rotation that replaced
+    /// it is published and its records are not promoted yet.
+    #[tokio::test]
+    async fn a_switch_loads_no_key_a_published_rotation_replaced() {
+        use crate::operations::own_key_switch::{mark_owed, switch_owed, switch_to_own_document};
+        let (h, _) = H::hybrid().await;
+        let id = h.operational();
+        let replaced = leave_unpromoted(&h, &id).await;
+        crate::operations::did_webvh::set_own_rotation_pending(&h.did, true);
+        mark_owed(&h.did);
+        let out = switch_to_own_document(
+            &h.did,
+            &crate::server::own_key_stores(&h.state),
+            &h.state,
+            "test",
+        )
+        .await;
+        assert_ne!(
+            held_key(&h, &id).await.as_deref(),
+            Some(replaced.get_public_bytes()),
+            "the replaced key is held: {out:?}"
+        );
+        assert!(out.is_err() && switch_owed(&h.did), "{out:?}");
+
+        // The retry promotes the successor's record, then holds it.
+        crate::server::retry_own_key_switch(&h.state, &h.did)
+            .await
+            .expect("the retry completes the rotation");
+        assert_eq!(held_key(&h, &id).await, Some(h.public_key(&id)));
+        assert!(!switch_owed(&h.did));
+        assert!(!crate::operations::did_webvh::own_rotation_pending(&h.did));
+    }
+
+    /// While the host does not serve the rotation yet — its publish in flight,
+    /// or failed and pending — an owed switch loads the key the host serves,
+    /// though the stored document already lists its successor.
+    #[tokio::test]
+    async fn a_switch_loads_the_key_an_unconfirmed_rotation_replaces() {
+        use crate::operations::did_webvh::set_own_rotation_pending;
+        use crate::operations::own_key_switch::{mark_owed, switch_owed};
+        let (h, _) = H::hybrid().await;
+        let ks = &h.state.webvh_ks;
+        let id = h.operational();
+        let replaced = leave_unpromoted(&h, &id).await;
+        let mut did = crate::webvh_store::get_did(ks, &h.did)
+            .await
+            .unwrap()
+            .unwrap();
+        did.server_id = "host".into();
+        crate::webvh_store::store_did(ks, &did).await.unwrap();
+        crate::webvh_store::set_published_version(ks, &h.did, "0-earlier")
+            .await
+            .unwrap();
+        for pending in [false, true] {
+            set_own_rotation_pending(&h.did, pending);
+            mark_owed(&h.did);
+            crate::server::retry_own_key_switch(&h.state, &h.did)
+                .await
+                .unwrap_or_else(|e| panic!("pending {pending}: {e}"));
+            assert_eq!(
+                held_key(&h, &id).await.as_deref(),
+                Some(replaced.get_public_bytes())
+            );
+            assert!(!switch_owed(&h.did));
+        }
+        set_own_rotation_pending(&h.did, false);
+    }
+
+    /// A completion that promoted one record and failed on the next leaves
+    /// the first key's successor recorded and not held. The completion that
+    /// finishes the rotation holds both.
+    #[tokio::test]
+    async fn a_rotation_completed_in_two_attempts_holds_every_successor() {
+        let (h, _) = H::hybrid().await;
+        let mut ids = [h.operational(), h.messaging()];
+        ids.sort();
+        for id in &ids {
+            leave_unpromoted(&h, id).await;
+        }
+        crate::operations::did_webvh::set_own_rotation_pending(&h.did, true);
+        crate::operations::key_custody::test_hooks::fail("promote-staged", &ids[1]);
+        assert!(
+            crate::server::complete_pending_own_rotation(&h.state)
+                .await
+                .is_some(),
+            "the second record is not promoted"
+        );
+        assert!(
+            crate::server::complete_pending_own_rotation(&h.state)
+                .await
+                .is_none()
+        );
+        for id in &ids {
+            assert_eq!(held_key(&h, id).await, Some(h.public_key(id)), "{id}");
+        }
+        assert!(!crate::operations::did_webvh::own_rotation_pending(&h.did));
     }
 
     /// A change to the own document committed by a path other than the apply

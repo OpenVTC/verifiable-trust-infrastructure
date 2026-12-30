@@ -107,6 +107,17 @@ pub struct UpdateAclParams {
     /// for an identity the entry already carries keeps its stored writer, one
     /// for an identity it does not carry takes the writing party.
     pub attestation_grants: Option<Vec<vti_common::acl::AttestationGrant>>,
+    /// Whether the caller stated everything the entry may do but its role, which
+    /// no update carries: `act`, `keys`, `capabilities`, `approve` and
+    /// `purposes`. Such an update that changes none of it vouches for the entry
+    /// ([`vti_common::acl::AclEntry::vouched`]).
+    pub states_all: bool,
+}
+
+fn digest_of(entry: &AclEntry) -> Result<String, AppError> {
+    entry
+        .authority_digest()
+        .map_err(|e| AppError::Internal(format!("an ACL entry could not be digested: {e}")))
 }
 
 impl UpdateAclParams {
@@ -129,6 +140,7 @@ impl UpdateAclParams {
             presentation_lifetime_secs: None,
             purposes: None,
             attestation_grants: None,
+            states_all: false,
         }
     }
 }
@@ -398,13 +410,24 @@ async fn caller_entry_with_bytes(
         {
             Err(vti_common::acl::writer_gone(&auth.did))
         }
-        Some((entry, bytes)) => Ok((entry, Some(bytes))),
+        Some((entry, bytes)) => {
+            crate::auth::standing::require_unchanged(auth, &entry)?;
+            Ok((entry, Some(bytes)))
+        }
         None => Err(AppError::Forbidden(format!(
             "{} has no ACL entry of its own, so there is no authority to bound this change by \
              (VTI-ACL-001, VTI-ACL-053)",
             auth.did
         ))),
     }
+}
+
+/// Refuse a caller whose own entry no longer says what its claims do.
+pub(crate) async fn require_caller_unchanged(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+) -> Result<(), AppError> {
+    caller_entry_with_bytes(acl_ks, auth).await.map(|_| ())
 }
 
 /// Refuse a change to the caller's own entry (VTI-ACL-052).
@@ -560,7 +583,7 @@ pub fn validate_claim_by(
 ///   it, nor one that never expires;
 /// - **approve scope** — every context granted must be one the caller could
 ///   itself confer in: by its own approve scope, or by administrative standing
-///   there (the predicate the consent gate uses, [`acl_entry_can_confer`]).
+///   there with the rights an approval carries (`operations::key_authority`).
 ///
 /// Without this a narrowed administrator widens itself in one step: it cannot
 /// edit its own entry, but it can create one for another DID it controls,
@@ -809,24 +832,40 @@ fn validate_within_caller(
         )));
     }
 
-    if let ApproveScope::Contexts(cs) = &target.approve_scope {
-        // The caller as it acts now: the token's role and contexts, with the
-        // row's approve scope.
-        let acting = AclEntry {
-            role: auth.role.clone(),
-            allowed_contexts: auth.allowed_contexts.clone(),
-            ..caller.clone()
-        };
-        let cannot: Vec<&String> = cs
-            .iter()
-            .filter(|c| !acl_entry_can_confer(&acting, c))
-            .collect();
-        if !cannot.is_empty() {
-            return Err(AppError::Forbidden(format!(
-                "you cannot confer approve authority in {cannot:?}: you neither approve nor \
-                 administer there yourself (VTI-ACL-042)"
-            )));
+    // Approve authority carries any change to a context's DIDs and keys, so an
+    // administrator gives it only with the rights to make one; `all` is asked
+    // for an unrestricted role already ([`validate_approve_scope_grant`]).
+    let administers = || {
+        use super::key_authority::{Change, lacks};
+        lacks(auth, Some(caller), Change::TakesIn).is_none()
+    };
+    // The caller as it acts now: the token's role and contexts, with the
+    // row's approve scope.
+    let acting = AclEntry {
+        role: auth.role.clone(),
+        allowed_contexts: auth.allowed_contexts.clone(),
+        ..caller.clone()
+    };
+    let cannot = match &target.approve_scope {
+        ApproveScope::None => Vec::new(),
+        ApproveScope::All if caller.approve_scope == ApproveScope::All || administers() => {
+            Vec::new()
         }
+        ApproveScope::All => vec!["all contexts"],
+        ApproveScope::Contexts(cs) => cs
+            .iter()
+            .filter(|c| {
+                !(caller.approve_scope.covers(c)
+                    || acl_entry_can_confer(&acting, c) && administers())
+            })
+            .map(String::as_str)
+            .collect(),
+    };
+    if !cannot.is_empty() {
+        return Err(AppError::Forbidden(format!(
+            "you cannot confer approve authority in {cannot:?}: you neither approve there \
+             yourself nor administer it with key-export and key-mint (VTI-ACL-042)"
+        )));
     }
     Ok(())
 }
@@ -904,7 +943,7 @@ pub async fn rotate_claim_onto(
         &auth.did,
         &entry.did,
         channel,
-        vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, expected, &entry).await,
+        super::acl_move::move_entry(acl_ks, &auth.did, expected, &entry, now_epoch()).await,
     )
     .await;
     let refusal = match outcome {
@@ -1030,6 +1069,7 @@ async fn prepare_claim_rotation(
             auth.did
         )));
     }
+    crate::auth::standing::require_unchanged(auth, &me)?;
     if successor.did == auth.did {
         return Err(AppError::Validation(
             "a claim rotation's successor must be a different subject".into(),
@@ -1040,6 +1080,14 @@ async fn prepare_claim_rotation(
         keys_ks,
         audit,
         &auth.did,
+        &successor.did,
+        channel,
+    )
+    .await?;
+    super::acl_subject::refuse_a_key_of_another_context(
+        keys_ks,
+        audit,
+        auth,
         &successor.did,
         channel,
     )
@@ -1174,8 +1222,7 @@ pub async fn caller_has_capability(
     cap: Capability,
 ) -> bool {
     match get_acl_entry(acl_ks, &auth.did).await {
-        Ok(Some(entry)) => vti_common::acl::entry_has_capability(&entry, cap),
-        Ok(None) => vti_common::acl::role_has_capability(&auth.role, cap),
+        Ok(entry) => auth.holds(entry.as_ref(), cap),
         Err(e) => {
             tracing::error!(
                 error = %e, did = %auth.did, capability = ?cap,
@@ -1372,9 +1419,19 @@ pub async fn create_acl(
             "ACL entry already exists for DID: {did}"
         )));
     }
+    super::acl_move::require_free(acl_ks, auth, did).await?;
+    // One whose keys cannot be read could be any key, and holds back the
+    // release of keys in contexts the caller may have nothing to do with.
+    if !super::context_secrets_release::subject_decodes(did) {
+        return Err(AppError::Validation(format!(
+            "`{did}` cannot be decoded, so nobody can sign in as it. Give a `did:peer:4` in its \
+             long form, and check any other for a missing part"
+        )));
+    }
     // An entry's subject is a credential of its own, never a DID document's
     // key the VTA holds (VTI-KEY-021). Audited when refused.
     super::acl_subject::refuse_a_did_documents_key(keys_ks, audit, &auth.did, did, channel).await?;
+    super::acl_subject::refuse_a_key_of_another_context(keys_ks, audit, auth, did, channel).await?;
 
     let entry = AclEntry::new(did, role, auth.did.clone())
         .with_label(label)
@@ -1659,11 +1716,13 @@ async fn update_acl_as(
     // checked writes nothing. In-process writers of this entry take turns.
     let _lock = vti_common::acl::lock_acl_entry(did).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
-    let (entry, purposes_narrowed, landed_over) = loop {
+    let (entry, purposes_narrowed, landed_over, vouched) = loop {
         let params = params.clone();
-        let (mut entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
+        let Some((mut entry, expected)) =
+            vti_common::acl::get_acl_entry_with_bytes(acl_ks, did).await?
+        else {
+            return Err(super::acl_move::not_found(acl_ks, auth, did).await);
+        };
 
         if !is_acl_entry_visible(auth, &entry) {
             return Err(not_manageable(auth, &entry, did, "update"));
@@ -1908,6 +1967,26 @@ async fn update_acl_as(
             entry.entry_id = Some(vti_common::acl::new_entry_id());
         }
 
+        // The caller states all this entry may do, and changes none of it: it
+        // vouches for the entry, where its own stored entry holds the rights.
+        let mut vouched = false;
+        if params.states_all
+            && let Some(by_entry) = me.entry_id.clone()
+        {
+            let authority = digest_of(&entry)?;
+            if authority == digest_of(&before)?
+                && could_write(&me, &entry, now_epoch())
+                && super::key_authority::may_vouch(&me)
+            {
+                entry.vouched = Some(vti_common::acl::Vouched {
+                    by_entry,
+                    authority,
+                    at: now_epoch(),
+                });
+                vouched = true;
+            }
+        }
+
         // An update is a policy change, so it moves the version (and the
         // entry's `etag`) as the other policy writers do.
         entry.version = entry.version.saturating_add(1);
@@ -1924,7 +2003,7 @@ async fn update_acl_as(
         )
         .await?
         {
-            break (entry, purposes_narrowed, before);
+            break (entry, purposes_narrowed, before, vouched);
         }
         if !retry.another() {
             return Err(retry.exhausted(did));
@@ -1970,6 +2049,20 @@ async fn update_acl_as(
         detail.as_deref(),
     )
     .await;
+    if vouched {
+        info!(channel, did = %did, by = %auth.did, "ACL entry vouched for");
+        audit::record_with_detail_best_effort(
+            audit,
+            "acl.vouch",
+            &auth.did,
+            Some(did),
+            "success",
+            Some(channel),
+            None,
+            params.reason.as_deref(),
+        )
+        .await;
+    }
     audit_context_secrets_release_change(
         acl_ks,
         audit,
@@ -2197,9 +2290,11 @@ async fn change_role_as(
     let _lock = vti_common::acl::lock_acl_entry(subject).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
     let entry = loop {
-        let (mut entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, subject)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {subject}")))?;
+        let Some((mut entry, expected)) =
+            vti_common::acl::get_acl_entry_with_bytes(acl_ks, subject).await?
+        else {
+            return Err(super::acl_move::not_found(acl_ks, auth, subject).await);
+        };
 
         if !is_acl_entry_visible(auth, &entry) {
             return Err(not_manageable(auth, &entry, subject, "change-role"));
@@ -2469,6 +2564,33 @@ pub(crate) fn could_write(adopter: &AclEntry, dependant: &AclEntry, now: u64) ->
         && validate_entry_write(&claims_of(adopter), adopter, dependant, Some(root)).is_ok()
 }
 
+/// Whether `auth` could itself write `entry` now, as it stands: the caller's own
+/// stored entry, its standing, and [`could_write`]. A grant of
+/// `sign-attestation` the entry carries is written only by a party that holds
+/// the capability for its identity (VTI-ACL-112); here that is an unrestricted
+/// administrator holding it. The local CLI principal, which has no entry,
+/// writes any.
+pub(crate) async fn caller_could_write(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    entry: &AclEntry,
+) -> Result<bool, AppError> {
+    if auth.is_local_cli_principal() {
+        return Ok(true);
+    }
+    let now = now_epoch();
+    let (me, _) = match caller_entry_with_bytes(acl_ks, auth).await {
+        Ok(me) => me,
+        // No entry, or one that confers nothing now.
+        Err(AppError::Forbidden(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(could_write(&me, entry, now)
+        && (entry.attestation_grants.is_empty()
+            || super::attestation_grants::holds_sign_attestation(&me, true, None, now))
+        && adopter_stands(acl_ks, &me, now).await?)
+}
+
 /// Whether a named adopter stands at `now` beyond its own row: its writer has
 /// not departed, and, where it is a sub-service, its service owner stands
 /// (VTI-ACL-075, VTI-CTX-042). Fails closed.
@@ -2649,9 +2771,11 @@ pub async fn revoke_entry(
     let _lock = vti_common::acl::lock_acl_entry(did).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
     let (removed_entry_id, removed_service, outcomes) = loop {
-        let (entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
+        let Some((entry, expected)) =
+            vti_common::acl::get_acl_entry_with_bytes(acl_ks, did).await?
+        else {
+            return Err(super::acl_move::not_found(acl_ks, auth, did).await.into());
+        };
         if !is_acl_entry_visible(auth, &entry) {
             return Err(not_manageable(auth, &entry, did, "delete").into());
         }
@@ -2885,6 +3009,10 @@ pub async fn swap_acl_to(
     vta_did: &str,
     channel: &str,
 ) -> Result<CreateAclResultBody, AppError> {
+    // How often the entry has moved comes first, before anything is resolved
+    // or recorded; the move below asks again.
+    super::acl_move::require_may_move(acl_ks, &auth.did, now_epoch()).await?;
+
     // Resolve the *claimed* new DID so we can verify the proof was made by a
     // key in its document. The claim is untrusted until `verify` succeeds.
     let pres = AclSwapPresentation::new(presentation);
@@ -2895,6 +3023,8 @@ pub async fn swap_acl_to(
         .resolve(&claimed)
         .await
         .map_err(|e| AppError::Validation(format!("resolve new DID {claimed}: {e}")))?;
+    // The look-up may take a while; the caller may have lost its access since.
+    crate::auth::standing::recheck(auth).await?;
     let doc = serde_json::to_value(&resolved.doc)?;
 
     let now = now_epoch();
@@ -2920,6 +3050,8 @@ pub async fn swap_acl_to(
     // key the VTA holds (VTI-KEY-021), even though the caller proved it holds
     // it — an exported verification method proves just as well.
     super::acl_subject::refuse_a_did_documents_key(keys_ks, audit, &auth.did, &new_did, channel)
+        .await?;
+    super::acl_subject::refuse_a_key_of_another_context(keys_ks, audit, auth, &new_did, channel)
         .await?;
 
     // The caller's own entry is what gets moved — and only while it is live.
@@ -2969,13 +3101,15 @@ pub async fn swap_acl_to(
     // the new DID still has none. Two writes let a concurrent rotation, revoke
     // or update land between the read and the move — a revoked entry was
     // re-created under the new DID, or two rotations both moved it.
+    #[cfg(test)]
+    write_hook::run().await;
     match audit_revoked_refusal(
         audit,
         "acl.swap",
         &auth.did,
         &new_did,
         channel,
-        vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, old_bytes, &entry).await,
+        super::acl_move::move_entry(acl_ks, &auth.did, old_bytes, &entry, now).await,
     )
     .await?
     {
@@ -3323,6 +3457,16 @@ mod tests {
 
     /// Admin with no context restriction — `is_super_admin` is exactly that
     /// pair, which is the whole subject of #746.
+    /// `auth` for a step that asks about it again, outside a dispatch.
+    fn stands_alone(auth: &AuthClaims) -> AuthClaims {
+        AuthClaims {
+            did: auth.did.clone(),
+            role: auth.role.clone(),
+            allowed_contexts: auth.allowed_contexts.clone(),
+            ..crate::operations::internal_authority::claims_everywhere("internal:test")
+        }
+    }
+
     fn super_admin(did: &str) -> AuthClaims {
         ctx_admin(did, &[])
     }
@@ -3918,6 +4062,7 @@ mod tests {
         seed_caller(&acl_ks, &admin).await;
 
         let set = |caps: Option<Vec<Capability>>| UpdateAclParams {
+            states_all: false,
             attestation_grants: None,
             allowed_keys: None,
             role: None,
@@ -4009,6 +4154,7 @@ mod tests {
             &seeded(&acl_ks, super_admin("did:key:zRoot")).await,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4052,6 +4198,7 @@ mod tests {
         let admin = super_admin("did:key:zRoot");
         seed_caller(&acl_ks, &admin).await;
         let set = |scope| UpdateAclParams {
+            states_all: false,
             attestation_grants: None,
             allowed_keys: None,
             role: None,
@@ -4149,6 +4296,7 @@ mod tests {
         seed_caller(&acl_ks, &admin).await;
 
         let set = |replacement| UpdateAclParams {
+            states_all: false,
             attestation_grants: None,
             role: None,
             label: None,
@@ -4277,6 +4425,7 @@ mod tests {
             &admin,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4307,6 +4456,7 @@ mod tests {
             &admin,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4356,6 +4506,7 @@ mod tests {
             &ctx_admin_a,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4389,6 +4540,7 @@ mod tests {
             &ctx_admin_a,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4432,6 +4584,7 @@ mod tests {
             &caller,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4479,6 +4632,7 @@ mod tests {
             &caller,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -4523,6 +4677,7 @@ mod tests {
             &caller,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -5181,6 +5336,7 @@ mod tests {
             &seeded(&acl_ks, ctx_admin("did:key:zScoped", &["ctx-work"])).await,
             "did:key:zPuppet",
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 capabilities: Some(vec![Capability::PersonaHolder]),
                 allowed_keys: None,
@@ -5434,6 +5590,7 @@ mod tests {
             &caller,
             target,
             UpdateAclParams {
+                states_all: false,
                 attestation_grants: None,
                 allowed_keys: None,
                 role: None,
@@ -5483,6 +5640,7 @@ mod tests {
 
     fn no_change() -> UpdateAclParams {
         UpdateAclParams {
+            states_all: false,
             attestation_grants: None,
             role: None,
             label: None,
@@ -6040,7 +6198,7 @@ mod tests {
             &acl_ks,
             &audit,
             &keys_ks_of(&_store),
-            &auth,
+            &stands_alone(&auth),
             &pres,
             &resolver,
             vta_did,
@@ -6330,8 +6488,11 @@ mod tests {
         let delete = |auth: AuthClaims| {
             let state = state.clone();
             async move {
-                crate::operations::contexts::delete_context(
-                    &crate::operations::keyspaces_from_app_state(&state),
+                let ks = crate::operations::keyspaces_from_app_state(&state);
+                #[cfg(feature = "hcp")]
+                let hcp = crate::operations::contexts::hcp_guard_for_tests(&state);
+                let deletion = crate::operations::contexts::delete_context(
+                    &ks,
                     &auth,
                     "ctx-x",
                     true,
@@ -6339,9 +6500,10 @@ mod tests {
                     #[cfg(feature = "webvh")]
                     None,
                     #[cfg(feature = "hcp")]
-                    &crate::operations::contexts::hcp_guard_for_tests(&state),
-                )
-                .await
+                    &hcp,
+                );
+                use crate::auth::standing::{ClaimsSource, with_dispatch};
+                with_dispatch(&state, ClaimsSource::Unbacked, &auth, Vec::new(), deletion).await
             }
         };
         let err = delete(super_admin(writer)).await.expect_err("refused");
@@ -6459,7 +6621,7 @@ mod tests {
             &acl_ks,
             &audit,
             &keys_ks_of(&_store),
-            &auth,
+            &stands_alone(&auth),
             &pres,
             Some("did:key:zSomebodyElse"),
             &resolver,
@@ -6519,7 +6681,14 @@ mod tests {
                 tokio::spawn(async move {
                     barrier.wait().await;
                     swap_acl(
-                        &acl_ks, &audit, &keys_ks, &auth, &pres, &resolver, vta_did, "test",
+                        &acl_ks,
+                        &audit,
+                        &keys_ks,
+                        &stands_alone(&auth),
+                        &pres,
+                        &resolver,
+                        vta_did,
+                        "test",
                     )
                     .await
                 })

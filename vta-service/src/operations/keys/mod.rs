@@ -3,6 +3,7 @@
 //! - `records` — create, import, read, list, rename, revoke;
 //! - `gates` — the capability gates (`ensure_may_*`, `require_key_nameable`);
 //! - `secret` — releasing a private key (export, internal use, exportability);
+//! - `stored` — the stored secrets of imported and internal keys;
 //! - `sign` — the signing oracle.
 //!
 //! Everything is re-exported here, so `crate::operations::keys::…` paths are
@@ -44,6 +45,7 @@ pub mod owners;
 mod records;
 mod secret;
 mod sign;
+mod stored;
 #[cfg(test)]
 mod test_support;
 
@@ -51,3 +53,4 @@ pub(crate) use gates::*;
 pub use records::*;
 pub use secret::*;
 pub use sign::*;
+pub use stored::*;

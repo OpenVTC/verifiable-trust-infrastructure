@@ -12,6 +12,7 @@ use super::{
     DidTemplate, RESERVED_VARS, SCHEMA_VERSION_MAX, SCHEMA_VERSION_MIN, TemplateError,
     render::walk_placeholders,
 };
+use crate::keys::QuantumPosture;
 
 pub(super) fn validate(tpl: &DidTemplate) -> Result<(), TemplateError> {
     check_schema_version(tpl)?;
@@ -173,10 +174,13 @@ fn check_key_slots(tpl: &DidTemplate) -> Result<(), TemplateError> {
             // ML-KEM-1024 only in a second key-agreement slot: the `ka` slot
             // stays X25519, so a classical sender still has a key to use.
             let usable = match spec.purpose {
-                super::KeyPurpose::Signing => !matches!(
-                    key_type,
-                    crate::keys::KeyType::X25519 | crate::keys::KeyType::MlKem1024
-                ),
+                // Only what signs. `posture` and this match have no wildcard,
+                // so a new key type must be classified before it can be named.
+                super::KeyPurpose::Signing => match key_type.posture() {
+                    QuantumPosture::ClassicalSigning | QuantumPosture::PostQuantumSigning => true,
+                    QuantumPosture::ClassicalKeyAgreement
+                    | QuantumPosture::PostQuantumKeyAgreement => false,
+                },
                 super::KeyPurpose::KeyAgreement => match key_type {
                     crate::keys::KeyType::X25519 => true,
                     crate::keys::KeyType::MlKem1024 => slot != super::SLOT_KA,

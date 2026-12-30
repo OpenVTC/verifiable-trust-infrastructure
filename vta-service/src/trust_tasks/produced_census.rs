@@ -289,7 +289,15 @@ const RENDERED_TO_A_HUMAN: &[(&str, &str)] = &[(
 /// transport identity, so a proof over a document naming neither party can be
 /// lifted and replayed at a different approver. A signature over an unaddressed
 /// document is a weaker thing than it looks.
-const SIGNING_MARKERS: &[&str] = &["DataIntegrityProof::sign", "\"issuer\"", "\"recipient\""];
+///
+/// The signature is `trust_tasks::sign_prompt_with`'s, one proof or the proof
+/// set the approver needs. The marker includes the test of its answer: `false`
+/// means the document carries no proof and must not be sent.
+const SIGNING_MARKERS: &[&str] = &[
+    "if !super::sign_prompt_with(",
+    "\"issuer\"",
+    "\"recipient\"",
+];
 
 /// A prompt a person is asked to approve must be signed, and addressed.
 ///

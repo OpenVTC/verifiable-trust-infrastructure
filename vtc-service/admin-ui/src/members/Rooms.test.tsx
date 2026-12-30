@@ -78,7 +78,7 @@ function fakeWallet(over: Partial<WalletRooms> = {}): WalletRooms & { calls: { m
         verification: {},
       }),
       putNote: rec("putNote", { key: "k2", version: 3 }),
-      getFile: rec("getFile", { file: { name: "terms.pdf", size: 3 }, author: MEMBER, version: 2, blob: new Blob(["abc"]) }),
+      getFile: rec("getFile", { file: { name: "terms.pdf", size: 3 }, author: MEMBER, signed: true, version: 2, blob: new Blob(["abc"]) }),
       putFile: rec("putFile", { key: "k3", version: 4, size: 3 }),
     },
     over,
@@ -1179,7 +1179,7 @@ function walletServing(
       getFile ??
       vi.fn(async ({ key }: { key: string }) => {
         const r = records.find((x) => x.key === key)!;
-        return { file: r.file, author: MEMBER, version: r.version, blob: new Blob([bytes(key)]) };
+        return { file: r.file, author: MEMBER, signed: true, version: r.version, blob: new Blob([bytes(key)]) };
       }),
   });
 }
@@ -1220,6 +1220,28 @@ describe("room file previews", () => {
     expect(created).toHaveLength(1);
     expect(wallet.getFile).toHaveBeenCalledTimes(1);
     expect(wallet.getFile).toHaveBeenCalledWith({ hostDid: HOST, roomId: ROOM, key: "k1" });
+  });
+
+  // The record view and the download are two reads: the sentence about the bytes
+  // is the download's, whatever the view was told.
+  it.each([
+    [true, "its author signed"],
+    [false, "its record states"],
+    [undefined, "its record states"],
+  ])("a download whose signed is %s is said to match the digest %s", async (signed, said) => {
+    const record = fileRecord("k1", { name: "design.png", size: PNG.length, mediaType: "image/png" });
+    const wallet = walletServing([record], () => PNG, vi.fn(async () => ({
+      file: record.file,
+      author: MEMBER,
+      ...(signed === undefined ? {} : { signed }),
+      version: record.version,
+      blob: new Blob([PNG]),
+    })));
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open design.png" }));
+    const line = await screen.findByText(/Every byte matches the digest/);
+    expect(line.textContent).toContain(`the digest ${said}.`);
   });
 
   it("a record labelled image/png whose bytes are HTML is never drawn as a picture or as markup", async () => {
@@ -1297,7 +1319,7 @@ describe("room file previews", () => {
       await new Promise<void>((r) => release.push(r));
       inFlight--;
       const r = records.find((x) => x.key === key)!;
-      return { file: r.file, author: MEMBER, version: r.version, blob: new Blob([PNG]) };
+      return { file: r.file, author: MEMBER, signed: true, version: r.version, blob: new Blob([PNG]) };
     });
     const wallet = walletServing(records, () => PNG, getFile);
     (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };

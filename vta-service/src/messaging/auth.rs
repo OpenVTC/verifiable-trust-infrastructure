@@ -202,6 +202,25 @@ pub(crate) async fn resolve_trust_task_sender(
     }
 }
 
+/// Whether [`resolve_trust_task_sender`] admits `uri` from a sender with no
+/// access-control entry, a ceremony task aside (the signing classification
+/// gates those).
+#[cfg(test)]
+pub(crate) fn admits_without_entry(uri: &str) -> bool {
+    use crate::trust_tasks as t;
+    let admits = t::is_public_task(uri)
+        || t::notifications::is_counterparty_task(uri)
+        || t::room_changed::is_counterparty_task(uri)
+        || t::credential_exchange::is_counterparty_task(uri);
+    #[cfg(feature = "webvh")]
+    let admits = admits || t::hosting_account::is_counterparty_task(uri);
+    #[cfg(feature = "hcp")]
+    let admits =
+        admits || t::hcp::is_context_client_task(uri) || t::hcp::is_context_client_discovery(uri);
+    // Without HCP, discovery is asked by a sender with an entry alone.
+    admits || uri.contains("/trust-task-discovery/")
+}
+
 /// Resolve an envelope-authenticated sender DID into unified `AuthClaims`.
 ///
 /// This is the DID-based core shared by every intrinsic-sender transport

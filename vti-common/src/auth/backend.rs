@@ -244,6 +244,62 @@ pub trait SessionStore: Send + Sync + 'static {
         session_id: &str,
     ) -> Result<(), Self::Error>;
 
+    /// Store the session a login made, which issues `refresh_token`, in place
+    /// of any session under the same id.
+    ///
+    /// A refresh with the replaced session's token must never see the new
+    /// session while its own token still counts as current, or it is given the
+    /// new session's tokens.
+    ///
+    /// **The default implementation is not atomic.** It records the token
+    /// first and writes the row after, so such a refresh is refused. A backend
+    /// that can write both together should override it;
+    /// `KeyspaceSessionStore` does.
+    async fn start_session(
+        &self,
+        session: &Session,
+        refresh_token: &str,
+    ) -> Result<(), Self::Error> {
+        self.store_refresh_index(refresh_token, &session.session_id)
+            .await?;
+        self.store_session(session).await
+    }
+
+    /// Replace the session `read` with `rotated`, which issues
+    /// `new_refresh_token`, while the stored session is still `read` and
+    /// [`Self::current_refresh_hash`] still answers `read_current`.
+    ///
+    /// `/auth/refresh` judges the session it read, waits on the ACL lookup
+    /// and on minting, and writes with this, so a session ended meanwhile
+    /// stays ended and one changed meanwhile keeps the change. `Ok(false)`
+    /// means the session has gone or changed and nothing was written; the
+    /// handler then reads and judges it again.
+    ///
+    /// **The default implementation is not atomic.** It compares and then
+    /// writes the row and the refresh index, which leaves a change landing
+    /// between those calls undetected. A backend whose store has a conditional
+    /// write (or a lock every session writer takes) should override it, and
+    /// write the row and the index together; `KeyspaceSessionStore` does.
+    async fn rotate_session(
+        &self,
+        read: &Session,
+        read_current: Option<&str>,
+        rotated: &Session,
+        new_refresh_token: &str,
+    ) -> Result<bool, Self::Error> {
+        if self.get_session(&read.session_id).await?.as_ref() != Some(read)
+            || self
+                .current_refresh_hash(&read.session_id)
+                .await?
+                .as_deref()
+                != read_current
+        {
+            return Ok(false);
+        }
+        self.start_session(rotated, new_refresh_token).await?;
+        Ok(true)
+    }
+
     /// Atomically claim-and-delete the `refresh_token → session_id`
     /// reverse-index. Cross-replica safe (Redis GETDEL / DynamoDB
     /// DeleteItem ReturnValues=ALL_OLD / fjall mutex). Exactly one
@@ -365,12 +421,12 @@ pub trait SessionStore: Send + Sync + 'static {
     /// is precisely the thing an idle timeout exists to prevent.
     ///
     /// The default is a read-modify-write, which is **not** atomic
-    /// against a concurrent session mutation: a racing write can lose
-    /// the `last_seen` bump. That is the safe direction to lose in — a
-    /// dropped bump expires a session early, never late — and it
-    /// follows the [`Self::count_pending_challenges`] precedent of a
-    /// correct-but-unoptimised default. A backend with a
-    /// compare-and-set or partial-update primitive should override.
+    /// against a concurrent session mutation: it writes back the whole
+    /// row it read, so a session deleted or changed between the two is
+    /// restored as it was. It is correct only where nothing else writes
+    /// the session at the same time. A backend that serves concurrent
+    /// requests must override it to advance `last_seen` on the row as
+    /// stored; `KeyspaceSessionStore` does.
     ///
     /// A missing session is `Ok(())`, not an error: the row may have
     /// been swept or revoked between authentication and this call, and
@@ -449,6 +505,40 @@ pub trait AuthBackend: Send + Sync + 'static {
         // session's `token_id` so a freshly-minted token supersedes the prior.
         jti: &str,
     ) -> Result<String, Self::Error>;
+
+    /// [`Self::mint_access_token`] for a token that expires at `expires_at`
+    /// (epoch seconds), the end its session row and the response state.
+    ///
+    /// The default passes on the seconds left until then, and a minter that
+    /// adds them to a later clock reading ends the token up to a second late.
+    /// A backend that can set the expiry itself should override this.
+    #[allow(clippy::too_many_arguments)]
+    async fn mint_access_token_until(
+        &self,
+        subject: &str,
+        session_id: &str,
+        role: &Self::Role,
+        contexts: &[String],
+        amr: &[String],
+        acr: &str,
+        tee_attested: bool,
+        expires_at: u64,
+        jti: &str,
+    ) -> Result<String, Self::Error> {
+        let ttl_secs = expires_at.saturating_sub(crate::auth::session::now_epoch());
+        self.mint_access_token(
+            subject,
+            session_id,
+            role,
+            contexts,
+            amr,
+            acr,
+            tee_attested,
+            ttl_secs,
+            jti,
+        )
+        .await
+    }
 
     // -------- Policy hooks --------
 

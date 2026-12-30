@@ -282,7 +282,7 @@ pub async fn ask(
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Asked::Unreachable("this VTA has no DID resolver".into());
     };
-    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver);
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver, auth);
     let doc =
         crate::operations::room_host::build_room_task(ty, &m.community, &m.identifier, payload);
     let signed = match crate::operations::room_act::sign_as(state, auth, &m.identifier, doc).await {
@@ -316,13 +316,7 @@ pub async fn ask(
 /// identifier's key lives in, as the calendar's own background read does.
 #[must_use]
 pub fn acting_as(ctx: &str) -> AuthClaims {
-    AuthClaims {
-        did: "internal:calendar-agenda".into(),
-        role: vti_common::acl::Role::Admin,
-        allowed_contexts: vec![ctx.to_string()],
-        session_id: "internal:calendar-agenda".into(),
-        ..Default::default()
-    }
+    crate::operations::internal_authority::claims_in("internal:calendar-agenda", ctx)
 }
 
 /// Read each agenda session of `ctx` again (VTI-CAL-084): its time, its status, its seat. A

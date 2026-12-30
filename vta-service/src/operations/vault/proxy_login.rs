@@ -81,6 +81,7 @@ pub(crate) async fn proxy_login(
     target: Option<SiteTarget>,
     nonce: Option<String>,
     ttl_hint: Option<u32>,
+    still_allowed: impl Future<Output = Result<(), AppError>>,
 ) -> Result<ProxyLoginOutput, ProxyLoginError> {
     // Driver dispatch. Each arm produces a `SessionBlob` (+ session_id +
     // expires_at); the shared tail below authcrypts + persists.
@@ -174,6 +175,9 @@ pub(crate) async fn proxy_login(
         session_body,
     )
     .await?;
+
+    // Sealing resolved the holder's DID, and its entry may have changed since.
+    still_allowed.await?;
 
     // Same lastUsedAt update as release — server-managed metadata, NOT a
     // version bump.

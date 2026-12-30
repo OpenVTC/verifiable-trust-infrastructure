@@ -297,6 +297,9 @@ pub async fn run_acl_remove(config_path: Option<PathBuf>, did: String) -> CliRes
     };
     if !present {
         println!("No ACL entry for {did} — nothing to remove.");
+        if let Some(now) = crate::acl::moves::moved_to(&acl_ks, &did).await? {
+            println!("The entry it had has moved to a new key and is now {now}.");
+        }
         return Ok(());
     }
     // A departure (VTI-ACL-074): what the entry wrote is suspended in the

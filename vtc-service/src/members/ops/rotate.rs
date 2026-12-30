@@ -299,6 +299,11 @@ pub(crate) async fn rotate_inner(
         .into());
     }
 
+    // 1a. An entry that is suspended, or whose reduction is undecided, keeps its
+    //     DID: refused before anything is looked up or consumed, and asked again
+    //     at the move.
+    drop(crate::acl::ops::hold_for_move(state, &vta_sdk::did_scid::identity(&old_did)).await?);
+
     // 2. Method detection. M2.15.1 ships did:key; M2.15.2
     //    extends to did:webvh via a resolver walk.
     let method = method_of(&new_did)?;
@@ -377,9 +382,8 @@ pub(crate) async fn rotate_inner(
         .into());
     }
 
-    // 6a. The member's election tickets follow them (VTI-VOT-022), before anything moves and
-    //     with issuance held until the rotation is done.
-    let _tickets = state.elections.carry_tickets(&old_did, &new_did).await?;
+    // 6a. No election ticket is issued until the rotation is done (VTI-VOT-022).
+    let issuance = state.elections.hold_issuance().await;
 
     // 7. Move the ACL row. `KeyspaceHandle::swap` commits the
     // insert-new + remove-old pair as one write batch — one journal
@@ -387,20 +391,63 @@ pub(crate) async fn rotate_inner(
     // sequential store/delete pattern had a window where a crash or
     // a competing handler could observe both rows live and treat
     // the rotated member as having two valid identities.
-    let mut acl = get_acl_entry(&state.acl_ks, &old_did)
+    // The entry is read, and moved only as read, while nothing that decides
+    // about it can change (`hold_for_move`).
+    let hold = crate::acl::ops::hold_for_move(state, &old_did).await?;
+    let (mut acl, expected) = crate::acl::get_acl_entry_with_bytes(&state.acl_ks, &old_did)
         .await?
         .ok_or_else(|| {
             AppError::Internal(format!("ACL row for {} disappeared mid-rotation", old_did))
         })?;
+    // Asked again now that no entry can be created.
+    if get_acl_entry(&state.acl_ks, &new_did).await?.is_some() {
+        return Err(AppError::Conflict(format!(
+            "ACL row for newDid {new_did} was created mid-rotation"
+        ))
+        .into());
+    }
+    // A DID with a member record, a former member's included, cannot take this
+    // member's: refused before anything moves.
+    if get_member(&state.members_ks, &new_did).await?.is_some() {
+        return Err(AppError::Conflict(format!(
+            "newDid {new_did} already has a member record — refusing to clobber"
+        ))
+        .into());
+    }
+    // Nor one with a directory entry: the member's own card could not follow.
+    if crate::directory::cards::entry_of(state.directory.ks(), &new_did)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Conflict(format!(
+            "newDid {new_did} already has a directory entry — refusing to clobber"
+        ))
+        .into());
+    }
+    crate::acl::moves::check_target(&state.acl_ks, &old_did, &new_did).await?;
+    // The member's election tickets follow them (VTI-VOT-022), before anything
+    // moves — and only once nothing is left that could refuse the move, so a
+    // refused one leaves none with the new DID.
+    state
+        .elections
+        .carry_tickets_held(&issuance, &old_did, &new_did)
+        .await?;
     acl.did = new_did.clone();
     // One batch with the entry's authority and grant-holder index rows, so a
     // rotated administrator is never missing from them (#2602).
-    match crate::acl::move_acl_entry(&state.acl_ks, &old_did, None, &acl).await? {
+    match crate::acl::move_acl_entry(&state.acl_ks, &old_did, Some(expected), &acl).await? {
         vti_common::store::MoveOutcome::Moved => {}
         vti_common::store::MoveOutcome::SourceMissing => {
             return Err(AppError::Conflict(format!(
                 "ACL row for {} was removed mid-rotation",
                 old_did
+            ))
+            .into());
+        }
+        vti_common::store::MoveOutcome::SourceChanged => {
+            return Err(AppError::Conflict(format!(
+                "the ACL row for {old_did} changed mid-rotation; nothing was moved — start the \
+                 rotation again"
             ))
             .into());
         }
@@ -415,26 +462,19 @@ pub(crate) async fn rotate_inner(
         }
     }
 
-    // 8. Move the Member row. Same swap discipline. Skipped when no
-    // member row exists (member-less rotation is rare but legal).
-    if let Some(mut m) = get_member(&state.members_ks, &old_did).await? {
-        m.did = new_did.clone();
-        let member_moved = state
-            .members_ks
-            .swap(
-                format!("members:{}", old_did).into_bytes(),
-                format!("members:{}", new_did).into_bytes(),
-                &m,
-            )
-            .await?;
-        if !member_moved {
-            return Err(AppError::Conflict(format!(
-                "member row for newDid {} was created mid-rotation",
-                new_did
-            ))
-            .into());
-        }
+    // 8. Move the Member row. Skipped when no member row exists (member-less
+    // rotation is rare but legal).
+    if crate::members::storage::move_member(&state.members_ks, &old_did, &new_did).await?
+        == crate::members::storage::MemberMove::TargetExists
+    {
+        return Err(AppError::Conflict(format!(
+            "member row for newDid {new_did} was created mid-rotation"
+        ))
+        .into());
     }
+
+    // Held until here, so nobody is removed under one DID and kept under the other.
+    drop(hold);
 
     // 8a. The directory card follows, keeping its entry identifier: everything
     // that refers to the entry is unaffected (VTI-DIR-122).
@@ -480,6 +520,7 @@ pub(crate) async fn rotate_inner(
             }),
         )
         .await?;
+    crate::acl::moves::settle(&state.acl_ks, &old_did, &new_did).await?;
 
     info!(
         old_did = %old_did,

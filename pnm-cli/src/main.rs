@@ -14,6 +14,11 @@
 //!   4. Resolve the active VTA + (if needed) authenticate.
 //!   5. Run the post-auth dispatch.
 
+// The dispatch nests every subcommand's future, and the messaging console's
+// reaches a query depth of 130 on the oldest compiler we support (1.95): two
+// more than the default limit. Newer compilers stay below it.
+#![recursion_limit = "256"]
+
 mod auth;
 mod bootstrap;
 mod bootstrap_claim;
@@ -412,6 +417,9 @@ async fn main() {
         Commands::DidMgmt {
             command: cli::DidMgmtCommands::AgentNames { command },
         } => commands::agent_names::run(&client, command).await,
+        Commands::DidMgmt {
+            command: cli::DidMgmtCommands::KeyChanges { command },
+        } => commands::key_changes::run(&client, command).await,
         Commands::DidMgmt { command } => commands::webvh::run(&client, command.into()).await,
         Commands::Webs { command } => commands::webs::run(&client, command).await,
         Commands::Audit { command } => commands::audit::run(&client, command).await,
@@ -713,6 +721,34 @@ mod tests {
                 "--layout {bad} should not parse"
             );
         }
+    }
+
+    /// `did-mgmt key-changes`: each command parses, and a gate or role the VTA
+    /// does not know is refused before anything is sent.
+    #[test]
+    fn key_changes_commands_parse() {
+        const DID: &str = "did:webvh:x:h.example";
+        let base = ["pnm", "did-mgmt", "key-changes"];
+        let parses = |words: &[&str]| Cli::try_parse_from(base.iter().chain(words)).is_ok();
+        assert!(parses(&["rotate", "--did", DID, "messaging"]));
+        assert!(parses(&["list", "--all"]));
+        assert!(parses(&["abort", "--did", DID, "urn:uuid:c", "-y"]));
+        let advance = |gate| {
+            [
+                "advance",
+                "--did",
+                DID,
+                "urn:uuid:c",
+                gate,
+                "--holder",
+                "did:key:z",
+                "--reason",
+                "by hand",
+            ]
+        };
+        assert!(parses(&advance("loaded")));
+        assert!(!parses(&advance("published")));
+        assert!(!parses(&["rotate", "--did", DID, "update"]));
     }
 
     /// `dids posture --acknowledge-holder-break`, off unless given.

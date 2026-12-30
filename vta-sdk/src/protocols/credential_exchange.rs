@@ -155,7 +155,7 @@ pub struct PresentBody {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingPresentationSummary {
-    /// Approval handle (the verifier's DIDComm thread id).
+    /// Approval handle, made by the VTA from the deferred query.
     pub id: String,
     /// The verifier that asked. The approved presentation binds to this audience.
     pub verifier_did: String,

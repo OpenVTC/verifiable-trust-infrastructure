@@ -7,7 +7,7 @@ use vti_specs::voting::election::{register::v0_4::Manifest, ticket_count::v0_1 a
 
 use crate::{
     election::Election,
-    rule_set::{RuleSet, asks_text},
+    rule_set::{RuleSet, text_threshold},
     rules::digest_from_multibase,
 };
 
@@ -141,6 +141,19 @@ impl Withheld {
 /// # Errors
 /// The reason, in the order `voting/trustees/decrypt/0.2` gives its refusals.
 pub fn may_disclose(rules: &RuleSet, manifest: &Manifest, crowd: &Crowd) -> Result<(), Withheld> {
+    may_disclose_to(rules, text_threshold(manifest), crowd)
+}
+
+/// [`may_disclose`] for a party that no longer has the manifest, such as a trustee asked to
+/// decrypt: `text_threshold` is what [`crate::rule_set::text_threshold`] gave when it had.
+///
+/// # Errors
+/// As [`may_disclose`].
+pub fn may_disclose_to(
+    rules: &RuleSet,
+    text_threshold: Option<u64>,
+    crowd: &Crowd,
+) -> Result<(), Withheld> {
     match crowd.voting {
         Voting::NotClosed => return Err(Withheld::NotClosed),
         Voting::Cancelled => return Err(Withheld::Cancelled),
@@ -154,8 +167,9 @@ pub fn may_disclose(rules: &RuleSet, manifest: &Manifest, crowd: &Crowd) -> Resu
     if issued < floor {
         return Err(Withheld::BelowCrowdFloor { issued, floor });
     }
-    let threshold = manifest.text_release_threshold.get();
-    if asks_text(manifest) && crowd.distinct_tags < threshold {
+    if let Some(threshold) = text_threshold
+        && crowd.distinct_tags < threshold
+    {
         return Err(Withheld::BelowTextThreshold {
             tags: crowd.distinct_tags,
             threshold,

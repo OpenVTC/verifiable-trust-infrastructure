@@ -7,6 +7,7 @@
 //! | `gitNs.breakGlass.review` | a break-glass is recorded unratified | `git-ns/right/ratify` | `git-ns/right/revoke` |
 //! | `member.join.review` | a join request is referred for review (`admission: review`) | `vtc/join-requests/decide` `approved` | `… rejected` |
 //! | `vetting.withdrawal.review` | a withdrawn vetting statement leaves a current membership resting on it (`needsReview`) | keep the member | `vtc/members/admin-remove` |
+//! | `vetting.vetter.review` | the sweep revokes an automatic vetter grant because no record is left of how its member was admitted | `vtc/vetting/vetters/grant` | nothing: the grant stays revoked |
 //! | `events.report.review` | a member reports a community event (`vtc/events/report`, VTI-EVT-081), one item per event while open | cancel the event | dismiss the reports |
 //! | `elections.ballotBox.review` | an election's ballot box needs an administrator: its registration unanswered for a day or refused, the box not answering for the registered election for a day, or the box no longer holding the election when the community cannot register it again by itself (`crate::elections::store::box_trouble`), one item per election and trouble | ask the ballot box again (a refused registration is delivered again); stays open while it still fails | dismiss (never raised again for that trouble) |
 //! | `rooms.didRetirement.review` | a removed community room is not yet retired by the community's VTA, which refused `rooms/owner/retire/0.1` or could not be asked for more than a day (#3179), one item per room DID | ask the VTA again (`rooms/owner/retire/0.1`); stays open on a refusal | dismiss (never raised again for that DID) |
@@ -84,6 +85,7 @@ pub(crate) fn type_uri(act: Act) -> &'static str {
         Act::BreakGlassReview => summary::BREAK_GLASS_REVIEW_URI,
         Act::JoinReview => summary::JOIN_REVIEW_URI,
         Act::VettingReview => summary::VETTING_REVIEW_URI,
+        Act::VetterReview => summary::VETTER_REVIEW_URI,
         Act::EventReportReview => summary::EVENT_REPORT_REVIEW_URI,
         Act::RoomDidRetirementReview => summary::ROOM_DID_RETIREMENT_REVIEW_URI,
         Act::ElectionBallotBoxReview => summary::ELECTION_BALLOT_BOX_REVIEW_URI,
@@ -335,6 +337,21 @@ async fn resolution(state: &AppState, rec: &ActionRecord) -> Result<Resolution, 
                 _ => Resolution::Gone(format!("{member} is no longer a member")),
             }
         }
+        Act::VetterReview => {
+            use crate::vetting::vetters;
+            let member = s("member");
+            let by_hand = vetters::live_grant(state, &member, clock::now())
+                .await?
+                .is_some_and(|g| !g.auto_granted);
+            match crate::members::storage::get_member(&state.members_ks, &member).await? {
+                Some(m) if m.removed_at.is_none() && by_hand => Resolution::Decided {
+                    approved: true,
+                    by: None,
+                },
+                Some(m) if m.removed_at.is_none() => Resolution::Pending,
+                _ => Resolution::Gone(format!("{member} is no longer a member")),
+            }
+        }
         Act::EventReportReview => {
             use crate::community_events as ce;
             let id = s("eventId");
@@ -476,7 +493,7 @@ pub(super) async fn decide(
                     latest.closed_message = reason.filter(|r| !r.trim().is_empty());
                 }
                 latest.result = Some(result);
-                if (latest.act == Act::VettingReview
+                if (matches!(latest.act, Act::VettingReview | Act::VetterReview)
                     || (matches!(
                         latest.act,
                         Act::RoomDidRetirementReview | Act::ElectionBallotBoxReview
@@ -484,7 +501,7 @@ pub(super) async fn decide(
                     && let Some(key) = latest.queue_key.as_deref()
                 {
                     // Decided here: never raised again for this withdrawal and
-                    // this member, for this room DID once dismissed, or for this
+                    // this member, for this vetter grant, for this room DID once dismissed, or for this
                     // election's trouble once dismissed.
                     state
                         .admin_actions_ks
@@ -650,6 +667,19 @@ async fn execute(
             .map_err(|e| e.to_string())?;
             serde_json::to_value(crate::members::ops::remove::RemoveResponse::from(outcome))
                 .map_err(|e| e.to_string())
+        }
+        Act::VetterReview => {
+            let member = p["member"].as_str().unwrap_or_default().to_string();
+            if !approve {
+                return Ok(json!({ "member": member, "granted": false }));
+            }
+            // `vtc/vetting/vetters/grant`, as the decider, with every check it makes.
+            let body = serde_json::from_value(json!({ "memberDid": member }))
+                .map_err(|e| format!("the grant could not be formed: {e}"))?;
+            let grant = crate::vetting::vetters::grant(state, decider, &body)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(grant.response).map_err(|e| e.to_string())
         }
         Act::EventReportReview => {
             let id = p["eventId"].as_str().unwrap_or_default().to_string();
@@ -1163,21 +1193,28 @@ async fn try_raise_vetting_reviews(
     state: &AppState,
     open: Option<&std::collections::HashSet<String>>,
 ) -> Result<(), AppError> {
-    use crate::vetting::ops::{RevocationReviewState, revocation_rows};
+    use crate::vetting::ops::{RevocationReviewState, revocation_rows_with_names};
     let community = community_did(state).await;
-    for row in revocation_rows(state).await? {
+    for (row, names) in revocation_rows_with_names(state).await? {
         if row.review_state != RevocationReviewState::NeedsReview {
             continue;
         }
         for member in &row.affected_members {
             let key = vetting_key(&row.issuer, &row.statement_id, member);
-            if open.is_some_and(|o| o.contains(&key))
-                || state
+            if open.is_some_and(|o| o.contains(&key)) {
+                continue;
+            }
+            // Decided for good, under whichever DID the member had then.
+            let mut decided = false;
+            for name in names.get(member).into_iter().flatten() {
+                let key = vetting_key(&row.issuer, &row.statement_id, name);
+                decided |= state
                     .admin_actions_ks
                     .get_raw(done_key(&key))
                     .await?
-                    .is_some()
-            {
+                    .is_some();
+            }
+            if decided {
                 continue;
             }
             let act = Act::VettingReview;
@@ -1208,6 +1245,45 @@ async fn try_raise_vetting_reviews(
         }
     }
     Ok(())
+}
+
+// ─── vetter review ───────────────────────────────────────────────────────
+
+/// The sweep revokes `member`'s automatic vetter grant `grant` because nothing
+/// on record says how they were admitted: ask an administrator. Asked at every
+/// sweep until one has decided, so a question that could not be stored is not
+/// lost; one that is open is not asked twice.
+pub(crate) async fn raise_vetter_review(
+    state: &AppState,
+    member: &crate::members::Member,
+    grant: Uuid,
+) -> Result<(), AppError> {
+    let act = Act::VetterReview;
+    let key = format!("vetter:{grant}");
+    let done = state.admin_actions_ks.get_raw(done_key(&key)).await?;
+    if done.is_some() {
+        return Ok(());
+    }
+    raise(
+        state,
+        QueueSpec {
+            act,
+            key,
+            requester: community_did(state).await,
+            subject: member.did.clone(),
+            stake: act.default_stake(),
+            payload: json!({
+                "member": member.did,
+                "joinedAt": rfc3339(clock::unix_secs(member.joined_at).max(0) as u64),
+            }),
+            summary: format!(
+                "Name {} a vetter again or leave the grant revoked",
+                member.did
+            ),
+        },
+    )
+    .await
+    .map(|_| ())
 }
 
 // ─── the sweeper's share ─────────────────────────────────────────────────

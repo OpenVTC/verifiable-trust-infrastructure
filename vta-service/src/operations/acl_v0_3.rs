@@ -1255,10 +1255,13 @@ pub async fn update(
     attestation: Option<&AttestationGrantWriter<'_>>,
     channel: &str,
 ) -> Result<Value, V03Error> {
-    let stored = get_acl_entry(acl_ks, &body.subject)
+    let Some(stored) = get_acl_entry(acl_ks, &body.subject)
         .await?
         .filter(|e| is_acl_entry_auditable(auth, e))
-        .ok_or_else(|| V03Error::NotFound(body.subject.clone()))?;
+    else {
+        let named = super::acl_move::named(acl_ks, auth, &body.subject).await?;
+        return Err(V03Error::NotFound(named));
+    };
     if let Some(purposes) = &body.purposes {
         purposes_within_caller(acl_ks, auth, purposes).await?;
     }
@@ -1308,6 +1311,11 @@ pub async fn update(
     }
 
     let params = UpdateAclParams {
+        states_all: body.act.is_some()
+            && body.keys.is_some()
+            && body.capabilities.is_some()
+            && body.approve.is_some()
+            && body.purposes.is_some(),
         attestation_grants,
         role: None,
         label: body.label.clone().map(|l| l.unwrap_or_default()),
@@ -1431,10 +1439,13 @@ pub async fn revoke(
     reason: Option<String>,
     channel: &str,
 ) -> Result<Value, V03Error> {
-    let stored = get_acl_entry(acl_ks, subject)
+    let Some(stored) = get_acl_entry(acl_ks, subject)
         .await?
         .filter(|e| is_acl_entry_auditable(auth, e))
-        .ok_or_else(|| V03Error::NotFound(subject.to_string()))?;
+    else {
+        let named = super::acl_move::named(acl_ks, auth, subject).await?;
+        return Err(V03Error::NotFound(named));
+    };
     match revocation {
         Revocation::Entry => {
             v1::delete_acl(acl_ks, audit, auth, subject, channel).await?;

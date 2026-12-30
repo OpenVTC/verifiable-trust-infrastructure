@@ -48,10 +48,10 @@ fn auth_as(did: &str, role: Role, contexts: &[&str]) -> AuthClaims {
         did: did.to_string(),
         role,
         allowed_contexts: contexts.iter().map(|c| c.to_string()).collect(),
-        session_id: "sess".into(),
+        session_id: "internal:test".into(),
         access_expires_at: 0,
         issued_at: 0,
-        amr: vec![],
+        amr: vec!["internal".into()],
         acr: String::new(),
     }
 }
@@ -1609,7 +1609,7 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
     // staging names the successor's key — marks are by id — so it stays when
     // the recovery installs the successor; the earlier claim goes.
     let mut replaced = successor.clone();
-    replaced.public_key = "z6MkTheReplacedMaterialStillInstalled".into();
+    replaced.public_key = old_pk.clone();
     h.state
         .keys_ks
         .insert(crate::keys::store_key(&vm_id), &replaced)
@@ -2977,6 +2977,8 @@ mod own_identity {
             &h.state.key_engine,
             crate::operations::persona::PersonaStores::from_state(&h.state),
             &entry.entry.context_id,
+            &crate::test_support::super_admin_claims(),
+            &crate::operations::standing_documents::StandingGate::from_state(&h.state).await,
             &entry.secret,
             &envelope,
         )

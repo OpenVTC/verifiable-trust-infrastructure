@@ -2,6 +2,241 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.62.0...vtc-service-v0.63.0) — 2026-12-30
+
+
+### Fixed
+
+- Hold DID and key changes, passkeys and rooms to the rights of the entry ([#3606](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3606))
+
+* fix(vta-sdk): refuse a key its DID document marks as revoked or expired
+
+  A key that a DID document marks as `revoked`, or gives an `expires` that has
+  passed, verifies no proof (VTI-KEY-127), whatever `created` the proof states
+  (VTI-KEY-135). `authorised_method` refuses it although the document lists it
+  under the proof's purpose. This is a security fix.
+
+  Any `revoked` counts, one still to come or not a time included, and so does
+  an `expires` that is not a time. Such a key does not count among
+  the algorithms an identity publishes either (VTI-KEY-222).
+
+- **vtc-service**: Accept a BBS issuer's did:key again ([#3595](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3595))
+
+The bbs-2023 verifier checked the issuer's did:key method with the shared
+  check, which decodes only the keys Data Integrity signs with, so every
+  presentation from a did:key issuer was refused. The BBS path checks the
+  method itself: the did:key's own key, and a BLS12-381 G2 key.
+
+  CI builds the vetting-pcs and voting tests with bbs too, so its tests run.
+
+
+
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.61.0...vtc-service-v0.62.0) — 2026-12-29
+
+
+### Fixed
+
+- **vtc-service**: An access entry moves to a new key at most twice in ten minutes
+
+`acl/swap-key` and `vtc/members/rotate` count together. A further move is
+  refused, and the refusal says when the entry can move again. The times go along
+  with the entry; an entry without any has never moved.
+
+  An entry keeps the last 64 DIDs it had. While it exists:
+
+  - a removal or a change that names one of them is refused as "not found", and
+    a caller who may read the entry is told the DID it has now;
+  - no other entry is made at one of them or moved to it. The entry itself may
+    move back.
+
+  An older DID is a DID like any other. When the entry is removed, so is what was
+  kept about its moves.
+
+  The member record follows the entry before anything else decides about either.
+
+- **vtc-service**: An access entry moves to a new key only as it stands
+
+- `acl/swap-key` and `vtc/members/rotate` move the entry as it is stored when it
+    moves, after the new DID was looked up.
+  - An entry that is suspended, or whose reduction isn't decided yet, keeps its DID
+    until the reduction takes effect or is cancelled.
+  - A change planned on an entry that has since moved or gone is refused, and can be
+    sent again.
+
+- **rooms**: Decide whether a room is sealed from what its members hold
+
+- A VTA that holds keys for a room signs no cleartext write to it, and `pnm`
+    takes no cleartext answer for it. Open rooms are read and written as before.
+  - A room's group is founded only with the room's own key.
+  - The clients show text from a room, its host or a community as plain text.
+  - The console says whether the author signed a downloaded file's digest.
+
+  Update the VTA before `pnm` and the browser plugin: with an older VTA they
+  refuse files of open rooms.
+
+- **vtc-service**: Issue no election ticket until a restore has completed
+
+- From the start of a backup import until one completes, the community issues no
+    ticket and creates no election (VTI-VOT-022).
+  - An interrupted import is completed on the host with
+    `vtc admin import-backup <FILE>`, with the service stopped.
+  - The import keeps a copy of config.toml until it is complete.
+
+- **elections**: Show an election by its manifest
+
+The command lines and the console show an election's questions, options, ballot
+  box and rules from the manifest a ballot is bound to, and refuse an answer that
+  contradicts it (VTI-VOT-011, VTI-VOT-090). The member portal does not have the
+  manifest, so it shows how an election is run as what the community says.
+
+  `pnm elections vote` shows the answers by their wording and asks before it sends
+  anything. With `--yes`, `--json` or without a terminal it needs
+  `--manifest-digest`.
+
+- **vtc-service**: Config.toml holds only what belongs in the file
+
+- A value from an environment variable is not written to the file, and the file
+    keeps its own.
+  - The VTC warns at start when a variable and the file both hold a secret, and
+    when others can read a file that holds one. It does not change the file's mode.
+  - `vtc keys refresh` requires a bundle it can store.
+
+- **auth**: A session answers only to its own token and subject
+
+- An access token is accepted only for the subject of its session, and only
+    while it is the token that session issued.
+  - A login, and a refresh, store the session together with its token.
+  - The assurance level is read from the session. A step-up counts only while its
+    window is open.
+  - A signed sign-in document must name its signer as the issuer.
+  - A signed Trust Task is verified as its issuer's by default. The check that
+    returns only the signer has a name that says so; the old name is deprecated.
+
+- **cnm**: Answer the step-up a backup import needs ([#3572](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3572))
+
+A restore needs a passkey step-up bound to the uploaded backup. The VTC
+  refused without passing that request on, cnm could not have answered it, and
+  each run uploaded another backup, so `cnm backup import` never completed.
+
+  The refusal now carries the request. cnm uploads once, previews, asks for the
+  step-up and restores the same upload; where other administrators have to
+  approve, it names the action that waits for them. vtc-client gains
+  `upload_backup` and `finalize_backup_import`.
+
+
+
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.60.0...vtc-service-v0.61.0) — 2026-12-27
+
+
+### Added
+
+- **vta-service**: Voters and trustees take part in voting/election/register/0.5 elections ([#3554](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3554))
+
+
+## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.59.0...vtc-service-v0.60.0) — 2026-12-27
+
+
+### Added
+
+- **voting**: An auditor verifies a register/0.5 election for itself, whatever its end ([#3535](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3535))
+- Receipts only to senders with standing, on messaging-sdk 0.60, affinidi-tdk 0.62 and delivery 0.4 (VTI-TRN-061) ([#3516](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3516))
+
+Prerequisite for VTI-KEY-152 (signed-anoncrypt senders), split out by decision: this PR moves the stack and installs the receipt policy; KEY-152 builds on it.
+
+  ## What
+
+  `affinidi-messaging-delivery` 0.4 sends **no** delivery receipt until the node installs a `ReceiptPolicy` (VTI-TRN-061: a receipt goes only to a transport-authenticated sender holding an ACL entry or a relationship of the kind VTI-NTF-030 / NTF-034 counts, charged to its VTI-TRN-029 bound; allow-all is forbidden). Every messaging service now installs one.
+
+  | Service | Policy | Standing |
+  |---|---|---|
+  | VTA main session, collector persona sessions, watch addresses | `messaging::receipt_policy::VtaReceiptPolicy` | live ACL entry by the sign-in rule (disabled/wiped device: none); membership or relationship credential in force, any context; `[notifications] accept_from`. **Not** `accept_any`. |
+  | VTC | `notifications::inbox::VtcReceiptPolicy` | the NTF-034 policy: live ACL entry, acknowledged network membership, relationship in force with the community DID |
+  | vta-sdk `DIDCommSession` | `PeerReceiptPolicy` | the peer node the session is for, compared as an identity |
+  | VTA transient handshake | none | its only peer is the VTA itself |
+
+  Budget (VTI-TRN-029): a sender with a live ACL entry, or (VTA) one named in `accept_from`, is answered without any lookup charge. The credential or relationship lookup for any other sender is charged to the bound of senders without standing *before* the lookup. A standing found that way is remembered for 60 s (`vti_common::standing_cache`, positive answers only, 4,096 parties at most), so a community pushing to a member's VTA is not charged to that shared bound on every receipt and strangers asking for receipts cannot starve it. The receipt itself is charged to the sender's own share. A refused charge declines the receipt.
+
+- **acl**: A removal that is not a revocation suspends under removed, never revoked (VTI-ACL-078) ([#3529](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3529))
+
+* build(vti-specs-core): pin acl/show 0.6, acl/list 0.7, acl/revoke 0.5 and acl/suspended/list 0.2
+
+  The AclEntry 0.6 versions (trustoverip/dtgwg-trust-tasks-tf#1685), fetched
+  from the published registry with `trust-tasks update` for these slugs only,
+  beside the versions already pinned. AclEntry 0.6 adds the suspension causes
+  `removed` and `authorityRemoved` (acl/_shared/0.6 CONVENTIONS §15 item 8).
+  The registry marks the older acl/list, acl/revoke, acl/show,
+  acl/suspended/list and acl/swap-key bundles superseded; those bundles are
+  refreshed in place.
+
+  acl/swap-key/0.4 is not pinned: it extends 0.3, which this VTA does not
+  serve (a single-use, audience-bound object or string `linkProof`, the
+  `claimLapsed` refusal), and serving it would claim those.
+
+
+
+### Security
+
+- **vtc-client**: Verify the proof on every HTTPS reply ([#3488](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3488))
+
+## What and why
+
+  HTTPS replies were not verified before this change. `VtcClient` posted a signed Trust Task document to `{base}/trust-tasks` and believed whatever came back: a body with no proof, a proof by another DID, or a genuine answer to a different request was parsed and used. Anyone able to answer on the wire (a TLS-terminating proxy, a hostile or misdirected endpoint, a replay) could forge a community's answer, including the refusals the client reads as "not found" or "not supported". The DIDComm and TSP session paths were not affected: `VtaClient` already verifies the reply proof there. Until this lands, do not use VTC admission over HTTPS for a real community.
+
+  Every document posted over HTTPS now has its reply checked before it is read:
+
+  - a proof must be present (absent, null or empty is refused);
+  - every proof member must use `eddsa-jcs-2022`, `mldsa44-jcs-2024`, `mldsa65-jcs-2024` or `mldsa87-jcs-2024` (the four `vta-mobile-core`'s `REPLY_CRYPTOSUITES` accepts; which one a signer must carry for its posture stays the SDK's rule), purpose `authentication`, and a verification method belonging to the community DID the client was built with. This runs before any DID is resolved, so a server cannot make the client resolve a DID of its choosing;
+  - `threadId` must equal the id of the document sent (a genuine answer to another request is refused);
+  - the proof, or every member of a set, must verify against the key the method resolves to, via `vta_sdk::trust_task_proof::verify_trust_task_proof_value` (no new cryptography; the SDK's proof-set, key-purpose and post-quantum-posture rules apply), and the proven signer must be the community DID.
+
+  `eddsa-jcs-2022` alone and a hybrid set with ML-DSA-44, -65 or -87 are accepted. Everything else fails closed with the new `VtcError::UnverifiedReply { vtc_did, status, reason }`, `reason` being a `ReplyRefusal` (Unsigned, Malformed, UnsupportedSuite, WrongPurpose, WrongSigner, BadProof, KeyUnavailable, NotThisRequest, NotADocument). A 2xx reply, and any refusal that carries a proof, is held to the same rule, so a forged refusal cannot steer a fallback. A non-2xx reply with no proof (a proxy's 502 page, the VTC's own unsigned rate-limit `429` or `client_address` `403` / `400`, which it cannot sign before admission) is the new `VtcError::HttpStatus { status, body: UnsignedBody }`: the status is believed, and the body is kept for display only (escaped, bounded, no accessor), so no refusal reader (`task_error`, `step_up_request`, `is_unsupported_type`, cnm's `declared_code`) can take a code from it. `verify_https_reply` returns a verified type (`HttpsReply::Verified(VerifiedReply)` or `HttpsReply::NonDocumentFailure`), constructed nowhere else, and every HTTPS call site reads the answer's payload from it rather than re-parsing the text. `cnm storage`'s step-down from ML-KEM-1024 / X-Wing sealing to v1 X25519 now branches on the verified refusal document's `payload.code` (`task_error`), never on a substring of a body. The check is wired into every HTTPS call site: `post_document`, git-ns (its one-off signer comparison, on one path only, is replaced), elections, wallet sign-in `oob_post`, and the room posts.
+
+  New public API: `VtcError::UnverifiedReply`, `VtcError::HttpStatus` (with `UnsignedBody` and `VtcError::http_status()`), `ReplyRefusal`, `ACCEPTED_SUITES`, `VtcClient::with_reply_resolver` (default is the SDK's shared resolver), and, behind the `test-support` feature, `vtc_client::test_support::FakeVtc` (a community that signs replies; no production code uses it). `VtcError` and `ReplyRefusal` are `#[non_exhaustive]`.
+
+  Behaviour change for callers: a community that answers HTTPS without a proof is now refused. That includes a VTC that is not yet provisioned, which answers unsigned: it is now refused over HTTPS. In `room-host`, a mirror pull now needs the primary's DID and a primary that signs its answers (the primary already signs when it has an identity); a mirror configured with no `primary_did` refuses the pull with a message naming the setting, instead of checking against a placeholder DID.
+
+  Not covered, left for follow-ups: a room read refused `429` is retried on its status and `Retry-After` before the body is verified (`rooms/mod.rs`, `room_task` / `send_signed_room_document`); nothing in the body is read, the retry is bounded (5 attempts, at most 30 s each), and the final answer is verified as usual. Also the role the signing key holds (VTI-KEY-087/088; the SDK exposes it only for approvals), the `member/sign-in/config` GET (no proof exists on it) and the challenge-response in `connect()`. `VtaClient`'s own REST path does not check `threadId`; separate change.
+
+  Tests (fake community signs its replies): good Ed25519 accepted; good hybrid accepted; tampered body, signer by another DID, no proof, answer to another request, tampered ML-DSA-44 member, tampered Ed25519 member of a set, unsupported suite and wrong purpose each refused. Written first and run red against a stub (11 passed, 12 failed), then green: `vtc-client` 92 passed (95 with `--features tsp`); `vtc-service` live pairs (real VTC router, real client, 6 test files) 27 passed; `room-host` 114 + 5, `vtc-mcp` 62, `vta-cli-common` 306, `cnm-cli` 161, all passed after their fakes were made to sign. Doc tests pass. Clippy `--workspace --all-targets -D warnings` and `cargo fmt --check` are clean; the CI scripts pass.
+
+  Not run: `cargo nextest`, `cargo deny`, `machete`, `semver-checks`, shellcheck/actionlint, `check-branch-rules.py`, the whole-workspace test run. The `vti-oidc-provider` tests ran in CI's `Test (workspace)`.
+
+
+  ## Requirements
+
+  VTI-KEY-022 (key purpose binding), VTI-KEY-106 (replies signed with the authentication key). VTI-KEY-087/088 (role by level) not checked here, see above.
+
+  ## Backport
+
+  none for now; a maintainer should decide whether the supported releases need it, since it is a security fix.
+
+  ## Checklist
+
+  - [x] Targets `main` (or is a backport / `release-direct` PR into `release/<name>`)
+  - [x] No `version =` edits in any `Cargo.toml`
+  - [x] Tests cover the change; `cargo fmt` and `cargo clippy --all-targets -- -D warnings` are clean
+
+  ## Review fixes (maintainer)
+
+  - Merged `origin/main`; the `vti-oidc-provider` dev-dependency on `vtc-client` now says `0.74` like its normal one, so `cargo metadata --locked` resolves.
+  - `ACCEPTED_SUITES` is a `&[&str]` of the four suites above; tests sign Ed25519 + ML-DSA-65 and Ed25519 + ML-DSA-87 sets and both verify.
+  - `vtc_client::test_support::FakeVtc` now signs with `vta-signing` (no hand-rolled or second signing stack), and gains `hybrid_ml_dsa_65` / `hybrid_ml_dsa_87`; `seal` signs any JSON object.
+  - An unsigned `400 {"error":"unsupportedType"}` is never read as a code (now `HttpStatus`, see the second round below); tests in `vtc-client` and in `cnm-cli` (`storage`) show neither that body nor a plain-text `unsupportedType` steps the seal down, and the community's own signed `unsupportedType` still does.
+  - Typestate: `verify_https_reply` returns `HttpsReply`; `post_document`, `elections`, `git_ns`, `signin` (`oob_post`) and `rooms` read through `VerifiedReply`.
+
+
+  ## Review fixes, second round (maintainer)
+
+  - **The VTC's own throttle reads as a 429 again.** Its rate-limit body (and its `client_address` 403 / 400) is unsigned JSON, because the VTC refuses before admission. `verify_https_reply` now returns a non-2xx reply with no proof (not JSON, or JSON without a `proof`) as `HttpsReply::NonDocumentFailure`, which becomes the new `VtcError::HttpStatus { status, body: UnsignedBody }`. `UnsignedBody` has no accessor, and its `Display` is escaped and bounded to 200 characters, so `refusal_document` / `task_error` / `step_up_request` / `is_unsupported_type` never see it. A non-2xx reply that does carry a proof is still held to it (another signer, a bad proof or another request's answer is still `UnverifiedReply`). `VtcError::http_status()` gives either variant's status. cnm's rate-limit and super-admin messages, the vetting guidance, `vtc-mcp`'s `httpError` and health signal, and the OIDC provider's 403 classification read `HttpStatus` too. Tests: an unsigned 429 JSON body gives cnm's throttle message, and an unsigned 400 `{"error":"unsupportedType"}` still steps nothing down.
+  - **Parked is matched by type, not text.** `cnm rooms` decided "scheduled, exit 0" by checking whether the error text contained `sent for approval as action`. That text can come from a body someone else wrote, and the genuine case never reached it: `git_ns_send_signed` returned a `trust-task-next-step` payload as though it were the answer. git-ns now returns a verified next-step as `VtcError::Parked` over both HTTPS and a session. cnm's `explain` / `change` keep it typed, and `is_parked` downcasts to `VtcError::Parked`. `cnm storage credentials set` handles a parked set the same way and still exits 0. Tests: a signed next-step over HTTPS is `Parked`, and a failure whose text or body contains the phrase is not parked. Side effect: a parked `cnm git …` change now exits non-zero with "sent for approval as action …" instead of printing the next-step payload as a result.
+  - The wallet sign-in config GET (unsigned by design) returns a non-2xx as `HttpStatus`, not as `Http` with a parseable body.
+  - `ReplyRefusal`'s `UnsupportedSuite`, `WrongPurpose`, `WrongSigner` and `BadProof` show the reply-supplied string with `{:?}`, and every such string is cut to 200 characters when the refusal is built.
+  - `test_support` module docs: test-only, never enable in production, fixed public seeds.
+  - New `verify_https_reply`-level test: an unsigned 2xx JSON body is refused (`UnverifiedReply { reason: Unsigned }`).
+  - Room-host mirrors now require `primary_did` (`room-host/src/mirror.rs:156`). A mirror configured without it refuses to pull.
+
+
+
 ## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.58.0...vtc-service-v0.59.0) — 2026-12-26
 
 

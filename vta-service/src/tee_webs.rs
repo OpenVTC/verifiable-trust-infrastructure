@@ -136,6 +136,7 @@ async fn mint(
                 webs_ks: &webs_ks,
                 did_templates_ks: None,
                 acl_ks: None,
+                approvers: None,
                 audit: &audit,
                 key_engine: &key_engine,
                 config,

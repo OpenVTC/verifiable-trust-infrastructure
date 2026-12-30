@@ -688,9 +688,9 @@ async fn claims_follow_the_rules_for_every_client_configuration() {
     let mut subs = std::collections::BTreeSet::new();
     for c in &configs {
         let person = op.st.person(c, &groups, &subject_key);
-        let claims = op
-            .st
-            .id_token_claims(c, &person, now_epoch(), Some("n"), now_epoch());
+        let claims =
+            op.st
+                .id_token_claims(c, &person, now_epoch(), Some("n"), now_epoch(), u64::MAX);
         let mut info = json!({ "sub": person.sub });
         op::add_profile_claims(&mut info, &person);
         let who = &c.client_id;

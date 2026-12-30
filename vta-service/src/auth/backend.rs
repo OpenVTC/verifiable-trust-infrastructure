@@ -97,14 +97,40 @@ impl AuthBackend for VtaAuthBackend {
         ttl_secs: u64,
         jti: &str,
     ) -> Result<String, Self::Error> {
+        self.mint_access_token_until(
+            subject,
+            session_id,
+            role,
+            contexts,
+            amr,
+            acr,
+            tee_attested,
+            crate::auth::session::now_epoch().saturating_add(ttl_secs),
+            jti,
+        )
+        .await
+    }
+
+    async fn mint_access_token_until(
+        &self,
+        subject: &str,
+        session_id: &str,
+        role: &Self::Role,
+        contexts: &[String],
+        amr: &[String],
+        acr: &str,
+        tee_attested: bool,
+        expires_at: u64,
+        jti: &str,
+    ) -> Result<String, Self::Error> {
         let claims = self
             .jwt_keys
-            .new_claims(
+            .new_claims_until(
                 subject.to_string(),
                 session_id.to_string(),
                 role.to_string(),
                 contexts.to_vec(),
-                ttl_secs,
+                expires_at,
                 tee_attested,
             )
             .with_aal(amr.to_vec(), acr.to_string())
@@ -214,9 +240,10 @@ impl AuthBackend for VtaAuthBackend {
 ///
 /// One rule for both doors: sign-in (`check_acl`) and every bearer request
 /// after it (`AuthState::current_authority`), so a revoke, a narrowing, an
-/// expiry or a disabled device binds the next request and not only the next
-/// sign-in (VTI-ACL-001, VTI-ACL-004). One read of the entry, so role,
-/// contexts and device state come from the same version of it.
+/// expiry or a disabled device binds every request that starts after it and not
+/// only the next sign-in (VTI-ACL-001, VTI-ACL-004); [`super::standing`] asks
+/// again for one already under way. One read of the entry, so role, contexts and
+/// device state come from the same version of it.
 pub(crate) async fn current_authority(
     acl_ks: &vti_common::store::KeyspaceHandle,
     did: &str,
@@ -259,7 +286,7 @@ pub(crate) async fn current_authority(
 /// Entries without a `DeviceBinding` (ordinary DIDs) and entries whose device is
 /// active return `Ok(())`. This is what makes `device/disable` and `device/wipe`
 /// real kill switches rather than list-only cosmetics.
-fn device_access_gate(entry: &vti_common::acl::AclEntry) -> Result<(), AppError> {
+pub(super) fn device_access_gate(entry: &vti_common::acl::AclEntry) -> Result<(), AppError> {
     if let Some(binding) = entry.device.as_ref() {
         if binding.wiped_at.is_some() {
             return Err(AppError::Forbidden("device has been wiped".into()));

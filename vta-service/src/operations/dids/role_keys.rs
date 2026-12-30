@@ -135,8 +135,10 @@ pub struct DecryptionHold {
     pub published_at: i64,
     /// Unix seconds: the end of the hold, the removing entry's cache horizon
     /// (`published_at` plus [`vta_key_roles::rotate::horizon_secs`] of the
-    /// document it published; CONVENTIONS §10.1). From then on the key is
-    /// `retired` and refused for every use, decryption included.
+    /// document it published; CONVENTIONS §10.1) plus the delivery wait, the
+    /// time a message sent at that horizon can still wait at a mediator
+    /// ([`vta_key_roles::rotate::delivery_wait_secs`]; §8). From then on the
+    /// key is `retired` and refused for every use, decryption included.
     pub hold_until: i64,
     /// The `entryId`s of the identity's holders of record when the entry was
     /// published: the only parties the key is released to during the hold
@@ -182,8 +184,8 @@ pub async fn decryption_hold(
 
 /// What a removed `messaging` key's hold is recorded from (VTI-KEY-236 item
 /// 1), as the publisher of the change knows it **before** it publishes: the
-/// identity's holders of record and the validity period of the document in
-/// force. Snapshot into the plan's [`HOLD_HOLDERS_PREFIX`] row by
+/// identity's holders of record, and the validity period and delivery wait of
+/// the document in force. Snapshot into the plan's [`HOLD_HOLDERS_PREFIX`] row by
 /// [`snapshot_holders`] before the entry is held for publication, so the
 /// activation — by the request or, hours later, by the reconciler — names the
 /// holders as they were at publication, never an entry that became one since.
@@ -191,6 +193,7 @@ pub async fn decryption_hold(
 pub struct RemovalHolds {
     holders: Vec<String>,
     ttl: Option<u32>,
+    delivery_wait: i64,
 }
 
 /// The prefix of a plan's holder snapshot in the `keys` keyspace:
@@ -218,6 +221,15 @@ pub struct HolderSnapshot {
     /// The `ttl` in force at the head the entry follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u32>,
+    /// Seconds: the delivery wait of the document the entry follows and the
+    /// one it publishes, whichever is longer (CONVENTIONS §8). A row written
+    /// before this member existed reads as an unknown expiry.
+    #[serde(default = "unknown_delivery_wait")]
+    pub delivery_wait_secs: i64,
+}
+
+fn unknown_delivery_wait() -> i64 {
+    vta_key_roles::rotate::UNKNOWN_DELIVERY_WAIT_SECS
 }
 
 /// Snapshot `holds` for `plan`, before its entry is held for publication
@@ -248,6 +260,11 @@ pub async fn snapshot_holders(
             did: did.to_string(),
             holders: holds.holders.clone(),
             ttl: holds.ttl,
+            delivery_wait_secs: holds
+                .delivery_wait
+                .max(vta_key_roles::rotate::delivery_wait_secs([plan
+                    .preview
+                    .get("document")])),
         },
     )?;
     // Not applied: a snapshot of an earlier attempt stands.
@@ -307,13 +324,14 @@ pub async fn sweep_holds(
 
 impl RemovalHolds {
     /// The holders of record of `did` (any DID naming the same identity), as
-    /// the ACL keyspace lists them now, and `ttl`, the `ttl` in force at the
-    /// head. Read before the entry is held for publication; an unreadable
+    /// the ACL keyspace lists them now, `ttl`, the `ttl` in force at the head,
+    /// and the delivery wait of `document`, the head's own. Read before the entry is held for publication; an unreadable
     /// holder row is an error, and nothing is published.
     pub async fn read(
         acl_ks: &KeyspaceHandle,
         did: &str,
         ttl: Option<u32>,
+        document: &serde_json::Value,
     ) -> Result<Self, AppError> {
         let mut holders: Vec<String> = vti_common::acl::list_secrets_holders(acl_ks)
             .await?
@@ -325,7 +343,11 @@ impl RemovalHolds {
             .collect();
         holders.sort();
         holders.dedup();
-        Ok(Self { holders, ttl })
+        Ok(Self {
+            holders,
+            ttl,
+            delivery_wait: vta_key_roles::rotate::delivery_wait_secs([Some(document)]),
+        })
     }
 
     /// The holders this was read with.
@@ -1301,6 +1323,38 @@ pub async fn plan_has_bound_keys(
     Ok(false)
 }
 
+/// The keys bound by the plan `preview_id` that were only ever staged for a
+/// holder ([`stage_for_holder`]): published by no version, or destroyed since.
+/// `None` where one of its keys is anything else, or cannot be read: the plan
+/// was applied. The keys are not the plan's to destroy; the pass over the
+/// delivered rotations does (`did_webvh::key_roles_held`).
+pub async fn only_staged_by(
+    keys_ks: &KeyspaceHandle,
+    preview_id: &str,
+) -> Result<Option<Vec<String>>, AppError> {
+    let mut staged = Vec::new();
+    for (_, raw) in keys_ks.prefix_iter_raw(BINDING_PREFIX).await? {
+        let Ok(b) = serde_json::from_slice::<RoleBinding>(&raw) else {
+            return Ok(None);
+        };
+        if b.preview_id != preview_id {
+            continue;
+        }
+        let unpublished = match schedule(keys_ks, &b.key_id).await? {
+            Some(s) => s.is_unpublished(),
+            None => keys_ks
+                .get::<KeyRecord>(crate::keys::store_key(&b.key_id))
+                .await?
+                .is_some_and(|r| r.status == KeyStatus::Revoked),
+        };
+        if !unpublished {
+            return Ok(None);
+        }
+        staged.push(b.key_id);
+    }
+    Ok(Some(staged))
+}
+
 /// What [`activate_and_complete`] could not do.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -1445,6 +1499,29 @@ async fn activation_batch(
                 if existing.derivation_path == record.derivation_path
                     && existing.public_key == record.public_key
                     && b.preview_id == plan.preview_id => {}
+            // A successor staged when its rotation was approved and delivered
+            // to its holder ([`stage_for_holder`]): published by this plan.
+            (Some(existing), Some(b))
+                if existing.derivation_path == record.derivation_path
+                    && existing.public_key == record.public_key
+                    && existing.status == KeyStatus::Active
+                    && b.did == did
+                    && b.role == key.role
+                    && key.switch.is_some() =>
+            {
+                let rows = publish_staged(
+                    keys_ks,
+                    &plan,
+                    key,
+                    &record.key_id,
+                    &b.preview_id,
+                    did,
+                    now,
+                    &mut batch,
+                )
+                .await?;
+                scheduled.extend(rows);
+            }
             _ => return Err(ActivateError::AlreadyRecorded(record.key_id)),
         }
         key_ids.push(record.key_id);
@@ -1540,7 +1617,7 @@ async fn activation_batch(
         let mut retired = record;
         // A `messaging` key a holder of record holds is not retired by the
         // entry that removes it: it is `retiring` until that entry's cache
-        // horizon, released to the holders alone, for decryption only
+        // horizon and the delivery wait after it, released to the holders alone, for decryption only
         // (VTI-KEY-236, CONVENTIONS §8). Its record goes out of force here as
         // every removed key's does; the hold row, in this batch, is what the
         // one door that honours it reads.
@@ -1560,7 +1637,9 @@ async fn activation_batch(
                 public_key: retired.public_key.clone(),
                 preview_id: plan.preview_id.clone(),
                 published_at,
-                hold_until: published_at.saturating_add(vta_key_roles::rotate::horizon_secs(ttl)),
+                hold_until: published_at
+                    .saturating_add(vta_key_roles::rotate::horizon_secs(ttl))
+                    .saturating_add(snapshot.delivery_wait_secs.max(0)),
                 holders: snapshot.holders.clone(),
             };
             let row = hold_key(&retired.key_id);
@@ -1575,7 +1654,7 @@ async fn activation_batch(
                 hold_until = hold.hold_until,
                 holders = hold.holders.len(),
                 "a removed messaging key is held for its holders of record, for decryption only, \
-                 until the removing entry's cache horizon"
+                 until no message sent to it can still arrive"
             );
         }
         retired.status = KeyStatus::Revoked;
@@ -1606,6 +1685,129 @@ async fn activation_batch(
     Ok((batch, key_ids, revoked_foreign))
 }
 
+/// Record the successors of the claimed `plan`, unpublished, so the service
+/// that holds the role can be given them (CONVENTIONS §22.3 item 1): their key
+/// records, custodian records and an unpublished schedule row, in one batch.
+/// They are used for nothing here, in no document, and released to a holder of
+/// record alone. The update successor is not one of them: the entry that
+/// publishes the keys commits a fresh one.
+///
+/// Doing it again finds the rows it wrote.
+pub async fn stage_for_holder(
+    keys_ks: &KeyspaceHandle,
+    plan: &Plan,
+    did: &str,
+) -> Result<Vec<KeyRecord>, ActivateError> {
+    let level = KeyAssuranceLevel::from_number(u64::from(plan.assurance_level))
+        .ok_or_else(|| ActivateError::Unrecordable("an unknown assurance level".into()))?;
+    let now = crate::clock::now();
+    let mut batch = Batch::new();
+    let mut out = Vec::new();
+    for key in &plan.pending_keys {
+        let Some(switch) = &key.switch else { continue };
+        let (record, bound) = records_for(plan, key, did, level, now)?;
+        let record_key = crate::keys::store_key(&record.key_id);
+        let binding_row = binding_key(&record.key_id);
+        let schedule_row = schedule_key(&record.key_id);
+        match (
+            keys_ks.get::<KeyRecord>(record_key.clone()).await?,
+            binding(keys_ks, &record.key_id).await?,
+        ) {
+            (None, None) => {
+                let row = KeySchedule::unpublished(
+                    &record.key_id,
+                    did,
+                    &key.role,
+                    &plan.preview_id,
+                    switch,
+                    &plan.caller,
+                );
+                batch.require_absent(record_key.clone());
+                batch.require_absent(binding_row.clone());
+                batch.require_absent(schedule_row.clone());
+                batch.insert(record_key, &record)?;
+                batch.insert(binding_row, &bound)?;
+                batch.insert(schedule_row, &row)?;
+            }
+            (Some(existing), Some(b))
+                if existing.derivation_path == record.derivation_path
+                    && existing.public_key == record.public_key
+                    && existing.status == KeyStatus::Active
+                    && b.preview_id == plan.preview_id => {}
+            _ => return Err(ActivateError::AlreadyRecorded(record.key_id)),
+        }
+        out.push(record);
+    }
+    if out.is_empty() {
+        return Err(ActivateError::Unrecordable(
+            "a rotation with no successor to deliver".into(),
+        ));
+    }
+    if !batch.is_empty() && !keys_ks.apply_batch(batch).await?.is_applied() {
+        return Err(ActivateError::AlreadyRecorded(
+            "a key of this plan was recorded concurrently".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Every successor that is staged and published by no version.
+pub async fn unpublished_successors(
+    keys_ks: &KeyspaceHandle,
+) -> Result<Vec<KeySchedule>, AppError> {
+    Ok(keys_ks
+        .prefix_iter_raw(SCHEDULE_PREFIX)
+        .await?
+        .into_iter()
+        // One that cannot be read keeps refusing its key; `auto_retire_due`
+        // warns of it.
+        .filter_map(|(_, raw)| serde_json::from_slice::<KeySchedule>(&raw).ok())
+        .filter(KeySchedule::is_unpublished)
+        .collect())
+}
+
+/// Put the unpublished successor `staged` out of force for good: its record is
+/// revoked and its place in the rotation goes, in one batch, so it is used for
+/// nothing and released to nobody again (CONVENTIONS §22.8, *Ending* item 2).
+/// Its record is kept, which refuses its path to every later key. Refused
+/// where a version published it meanwhile.
+pub async fn destroy_unpublished(
+    keys_ks: &KeyspaceHandle,
+    staged: &KeySchedule,
+) -> Result<(), AppError> {
+    let row = schedule_key(&staged.key_id);
+    let record_key = crate::keys::store_key(&staged.key_id);
+    let changed = || {
+        AppError::Conflict(format!(
+            "the unpublished key {} changed while it was being destroyed",
+            staged.key_id
+        ))
+    };
+    let Some(raw) = keys_ks.get_raw(row.clone()).await? else {
+        return Ok(());
+    };
+    if serde_json::from_slice::<KeySchedule>(&raw).ok().as_ref() != Some(staged)
+        || !staged.is_unpublished()
+    {
+        return Err(changed());
+    }
+    let mut batch = Batch::new();
+    batch.require_unchanged(row.clone(), raw);
+    batch.remove(row);
+    if let Some(raw) = keys_ks.get_raw(record_key.clone()).await? {
+        let mut record: KeyRecord = serde_json::from_slice(&raw).map_err(AppError::from)?;
+        record.status = KeyStatus::Revoked;
+        record.updated_at = crate::clock::now();
+        batch.require_unchanged(record_key.clone(), raw);
+        batch.insert(record_key, &record)?;
+    }
+    if keys_ks.apply_batch(batch).await?.is_applied() {
+        Ok(())
+    } else {
+        Err(changed())
+    }
+}
+
 /// Write, in `batch`, both sides of a planned rotation's switch (CONVENTIONS
 /// §10.2): the successor `successor_id` is staged until the switch, and the
 /// predecessor it replaces is retiring from it. The switch is fixed now, at
@@ -1627,6 +1829,96 @@ async fn schedule_switch(
     now: SystemTime,
     batch: &mut Batch,
 ) -> Result<[KeySchedule; 2], ActivateError> {
+    let successor_row = schedule_key(successor_id);
+    batch.require_absent(successor_row);
+    let published_at = crate::clock::unix_secs(now);
+    let switch_at = switch.effective_activation(published_at);
+    write_switch(
+        keys_ks,
+        plan,
+        key,
+        successor_id,
+        &plan.preview_id,
+        switch,
+        did,
+        (
+            published_at,
+            switch_at,
+            switch.effective_overlap_until(switch_at),
+        ),
+        batch,
+    )
+    .await
+}
+
+/// [`schedule_switch`] for a successor whose rotation `rotation_id` staged it
+/// before: its unpublished row gets the times this publication gives it. A row
+/// already published by this plan, by an attempt that failed to complete it,
+/// is left. Anything else is refused: the key is not one waiting to be
+/// published.
+#[allow(clippy::too_many_arguments)]
+async fn publish_staged(
+    keys_ks: &KeyspaceHandle,
+    plan: &Plan,
+    key: &PendingKey,
+    successor_id: &str,
+    rotation_id: &str,
+    did: &str,
+    now: SystemTime,
+    batch: &mut Batch,
+) -> Result<Vec<KeySchedule>, ActivateError> {
+    let not_staged = || ActivateError::AlreadyRecorded(successor_id.to_string());
+    let switch = key.switch.as_ref().ok_or_else(not_staged)?;
+    let row = schedule_key(successor_id);
+    let raw = keys_ks.get_raw(row.clone()).await?.ok_or_else(not_staged)?;
+    let staged: KeySchedule = serde_json::from_slice(&raw).map_err(AppError::from)?;
+    if staged.did != did || staged.rotation_id != rotation_id {
+        return Err(not_staged());
+    }
+    if !staged.is_unpublished() {
+        let same = prepared_version_id(plan).as_deref() == Some(&staged.started_in_version_id);
+        return if same {
+            Ok(Vec::new())
+        } else {
+            Err(not_staged())
+        };
+    }
+    batch.require_unchanged(row, raw);
+    let published_at = crate::clock::unix_secs(now);
+    let switch_at = switch.effective_activation(published_at);
+    Ok(write_switch(
+        keys_ks,
+        plan,
+        key,
+        successor_id,
+        rotation_id,
+        switch,
+        did,
+        (
+            published_at,
+            switch_at,
+            switch.moved_overlap_until(switch_at),
+        ),
+        batch,
+    )
+    .await?
+    .into())
+}
+
+/// Write both rows of a switch; the caller has put its condition on the
+/// successor's in `batch`.
+#[allow(clippy::too_many_arguments)]
+async fn write_switch(
+    keys_ks: &KeyspaceHandle,
+    plan: &Plan,
+    key: &PendingKey,
+    successor_id: &str,
+    rotation_id: &str,
+    switch: &vta_key_roles::rotate::Switch,
+    did: &str,
+    (published_at, switch_at, overlap_until): (i64, i64, i64),
+    batch: &mut Batch,
+) -> Result<[KeySchedule; 2], ActivateError> {
     let role = key.role.clone();
     match binding(keys_ks, &switch.replaces).await? {
         Some(b) if b.did == did && b.role == role => {}
@@ -1645,19 +1937,17 @@ async fn schedule_switch(
         .ok_or_else(|| {
             ActivateError::Unrecordable("a rotation activated with no published entry".into())
         })?;
-    let published_at = crate::clock::unix_secs(now);
-    let switch_at = switch.effective_activation(published_at);
     let side = |key_id: &str, side: ScheduleSide, counterpart: &str| KeySchedule {
         key_id: key_id.to_string(),
         did: did.to_string(),
         role: role.clone(),
-        rotation_id: plan.preview_id.clone(),
+        rotation_id: rotation_id.to_string(),
         side,
         counterpart: counterpart.to_string(),
         started_in_version_id: version.to_string(),
         cache_horizon_at: published_at.saturating_add(switch.horizon_secs),
         switch_at,
-        overlap_until: switch.effective_overlap_until(switch_at),
+        overlap_until,
         auto_retire: switch.auto_retire,
         // The authority the VTA retires the predecessor on at `overlapUntil`
         // (CONVENTIONS §7, §12; `key_roles_auto_retire`).
@@ -1665,7 +1955,6 @@ async fn schedule_switch(
     };
     let successor_row = schedule_key(successor_id);
     let successor = side(successor_id, ScheduleSide::Successor, &switch.replaces);
-    batch.require_absent(successor_row.clone());
     batch.insert(successor_row, &successor)?;
     let predecessor_row = schedule_key(&switch.replaces);
     match keys_ks.get_raw(predecessor_row.clone()).await? {

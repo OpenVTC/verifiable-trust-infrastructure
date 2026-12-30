@@ -103,7 +103,7 @@ async fn authed(ctx: &TestAppContext, role: &str, allowed_contexts: &[&str]) -> 
         amr: vec!["did".to_string()],
         acr: "aal1".to_string(),
         acr_expires_at: None,
-        token_id: None,
+        token_id: Some("test-jti".into()),
         session_pubkey_b58btc: None,
         not_after: None,
     };
@@ -113,7 +113,8 @@ async fn authed(ctx: &TestAppContext, role: &str, allowed_contexts: &[&str]) -> 
     ctx.set_acl_authority(&did, role, contexts.clone()).await;
     let claims = ctx
         .jwt_keys
-        .new_claims(did, session_id, role.to_string(), contexts, 900, false);
+        .new_claims(did, session_id, role.to_string(), contexts, 900, false)
+        .with_jti("test-jti");
     ctx.jwt_keys.encode(&claims).unwrap()
 }
 

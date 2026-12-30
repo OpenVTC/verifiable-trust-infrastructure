@@ -46,6 +46,7 @@ use vta_keys::seed_store::SeedStore;
 use vta_keys::seeds::{SeedRecord, get_active_seed_id, save_seed_record, set_active_seed_id};
 use vta_support::restore_stage::{self, StageMeta};
 use vta_support::seal::SealRecord;
+use vta_support::ties;
 use vti_common::auth::AuthClaims;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -118,14 +119,13 @@ async fn dump_rows(ks: &KeyspaceHandle) -> Result<Vec<(Vec<u8>, Vec<u8>)>, AppEr
 /// and `chunkedTrustTask` Trust Tasks), so no transport can skip it.
 ///
 /// Reads the caller's ACL entry, so a super-admin narrowed without
-/// `key-export` is refused; with no entry the role decides; a store error
-/// refuses.
+/// `key-export` is refused, and so is a caller whose entry is gone; the
+/// offline command line is judged by its role; a store error refuses.
 async fn require_key_export(target: &BackupTarget<'_>, auth: &AuthClaims) -> Result<(), AppError> {
-    use vti_common::acl::{Capability, entry_has_capability, get_acl_entry, role_has_capability};
+    use vti_common::acl::{Capability, get_acl_entry};
     let acl_ks = target.keyspace(vta_keyspaces::ACL)?;
     let may = match get_acl_entry(&acl_ks, &auth.did).await {
-        Ok(Some(entry)) => entry_has_capability(&entry, Capability::KeyExport),
-        Ok(None) => role_has_capability(&auth.role, Capability::KeyExport),
+        Ok(entry) => auth.holds(entry.as_ref(), Capability::KeyExport),
         Err(e) => {
             tracing::error!(error = %e, did = %auth.did, "could not read the ACL entry for the backup key-export check; refusing");
             false
@@ -155,6 +155,8 @@ pub async fn export_backup(
     vta_sdk::protocols::backup_management::validate_backup_password(password)
         .map_err(AppError::Validation)?;
 
+    // Before the first row is read: what is created meanwhile may be missing.
+    let created_at = affinidi_time::now();
     let seed_bytes = seed_store
         .get()
         .await
@@ -205,6 +207,7 @@ pub async fn export_backup(
     }
 
     let payload = BackupPayload {
+        created_at: Some(created_at),
         active_seed_hex,
         active_seed_id,
         jwt_signing_key: config.auth.jwt_signing_key.clone(),
@@ -571,6 +574,7 @@ pub async fn stage_import(
             .as_deref()
             .map(restore_stage::sha256_hex),
         anchor: prepared.anchor.clone(),
+        ties: ties::carried(&req.target.tied()?).await?,
     };
     let result = import_result(
         &payload,
@@ -1235,6 +1239,7 @@ pub(crate) mod tests {
 
     fn v2_payload() -> BackupPayload {
         BackupPayload {
+            created_at: None,
             active_seed_hex: hex::encode([42u8; 32]),
             active_seed_id: 1,
             seed_records: vec![],

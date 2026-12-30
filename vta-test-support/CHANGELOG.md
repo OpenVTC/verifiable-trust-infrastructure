@@ -2,6 +2,89 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.35.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.34.0...vta-test-support-v0.35.0) — 2026-12-30
+
+
+### Added
+
+- **vta-service**: Do not retire slots newer than the restored backup ([#3600](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3600))
+
+* feat(vta-service): keep a record of who holds and who owns each DID's keys
+
+  A key change can only wait for a service if the VTA knows which service holds the keys. The VTA recorded that a DID's keys had left it, not to whom.
+
+  - Record the credential each release went to, beside the ACL's own rows, which now also keep when keys were first released and what the holder last proved.
+  - Record which party changes a DID's keys. While that is another VTA or a service, every change here is refused with vta/dids:notOwner.
+  - Add 'vta holders list', 'clear' and 'set-owner', offline and audited, to look at the record and correct it.
+
+  A build from before this one ignores a recorded owner. did:webs identities are not covered yet.
+
+
+
+## [0.34.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.33.0...vta-test-support-v0.34.0) — 2026-12-29
+
+
+### Added
+
+- **vta-service**: Keep a record of who holds and who owns each DID's keys ([#3575](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3575))
+
+* feat(vta-service): keep a record of who holds and who owns each DID's keys
+
+  A key change can only wait for a service if the VTA knows which service holds the keys. The VTA recorded that a DID's keys had left it, not to whom.
+
+  - Record the credential each release went to, beside the ACL's own rows, which now also keep when keys were first released and what the holder last proved.
+  - Record which party changes a DID's keys. While that is another VTA or a service, every change here is refused with vta/dids:notOwner.
+  - Add 'vta holders list', 'clear' and 'set-owner', offline and audited, to look at the record and correct it.
+
+  A build from before this one ignores a recorded owner. did:webs identities are not covered yet.
+
+
+
+### Fixed
+
+- **auth**: A session answers only to its own token and subject
+
+- An access token is accepted only for the subject of its session, and only
+    while it is the token that session issued.
+  - A login, and a refresh, store the session together with its token.
+  - The assurance level is read from the session. A step-up counts only while its
+    window is open.
+  - A signed sign-in document must name its signer as the issuer.
+  - A signed Trust Task is verified as its issuer's by default. The check that
+    returns only the signer has a name that says so; the old name is deprecated.
+
+
+
+## [0.33.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.32.0...vta-test-support-v0.33.0) — 2026-12-27
+
+### Changed
+
+- No functional change. Moves to the new versions of the workspace crates it depends on.
+
+## [0.32.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.31.0...vta-test-support-v0.32.0) — 2026-12-27
+
+
+### Added
+
+- Receipts only to senders with standing, on messaging-sdk 0.60, affinidi-tdk 0.62 and delivery 0.4 (VTI-TRN-061) ([#3516](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3516))
+
+Prerequisite for VTI-KEY-152 (signed-anoncrypt senders), split out by decision: this PR moves the stack and installs the receipt policy; KEY-152 builds on it.
+
+  ## What
+
+  `affinidi-messaging-delivery` 0.4 sends **no** delivery receipt until the node installs a `ReceiptPolicy` (VTI-TRN-061: a receipt goes only to a transport-authenticated sender holding an ACL entry or a relationship of the kind VTI-NTF-030 / NTF-034 counts, charged to its VTI-TRN-029 bound; allow-all is forbidden). Every messaging service now installs one.
+
+  | Service | Policy | Standing |
+  |---|---|---|
+  | VTA main session, collector persona sessions, watch addresses | `messaging::receipt_policy::VtaReceiptPolicy` | live ACL entry by the sign-in rule (disabled/wiped device: none); membership or relationship credential in force, any context; `[notifications] accept_from`. **Not** `accept_any`. |
+  | VTC | `notifications::inbox::VtcReceiptPolicy` | the NTF-034 policy: live ACL entry, acknowledged network membership, relationship in force with the community DID |
+  | vta-sdk `DIDCommSession` | `PeerReceiptPolicy` | the peer node the session is for, compared as an identity |
+  | VTA transient handshake | none | its only peer is the VTA itself |
+
+  Budget (VTI-TRN-029): a sender with a live ACL entry, or (VTA) one named in `accept_from`, is answered without any lookup charge. The credential or relationship lookup for any other sender is charged to the bound of senders without standing *before* the lookup. A standing found that way is remembered for 60 s (`vti_common::standing_cache`, positive answers only, 4,096 parties at most), so a community pushing to a member's VTA is not charged to that shared bound on every receipt and strangers asking for receipts cannot starve it. The receipt itself is charged to the sender's own share. A refused charge declines the receipt.
+
+
+
 ## [0.31.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.30.0...vta-test-support-v0.31.0) — 2026-12-26
 
 

@@ -14,7 +14,7 @@ consumer gets the new shape on the next create. No redeploy.
 
 - **Data, not code.** An operator can ship a new agent kind by dropping a JSON
   file, no recompile. The built-ins (`ai-agent`, `didcomm-mediator`,
-  `push-gateway`, `trust-registry`, `vta-admin`, `vtc-host`, `vtc-host-classical`, `dtg-witness`, `ballot-box`, `did-host-http-didcomm`,
+  `push-gateway`, `trust-registry`, `vta-admin`, `vtc-host`, `vtc-host-classical`, `dtg-witness`, `ballot-box`, `context-signer-ml-dsa-87`, `did-host-http-didcomm`,
   `did-host-http`, `did-host-didcomm`, `did-host-http-tsp`, `did-host-tsp`)
   are baseline shapes, not the only shapes.
 - **Method-agnostic.** Same format works for `did:webvh`, `did:web`, or
@@ -150,6 +150,12 @@ Anchor: one P-256 key as a `JsonWebKey2020` `publicKeyJwk` under
 non-portable. Mint it serverless at the identifier-registry slot URL swiyu's
 API assigned, then upload the log to that slot; swiyu wallets do not accept a
 self-hosted log. See `docs/05-design-notes/oid4vp-wallet-verifier.md`.
+
+The built-in **`context-signer-ml-dsa-87`** is the did:webvh of a trust context
+that only signs: one ML-DSA-87 key under `authentication` and
+`assertionMethod`, the Ed25519 update key unpublished, no `keyAgreement` and no
+services. It takes no variables, and is the one template a service holding
+`context-did-create` may name (VTI-CTX-043).
 
 ### No sealed-transfer key
 
@@ -364,7 +370,9 @@ template without explicit scope is **context → global → builtin**:
     key-agreement key, and **no service**: nothing delivers messages to a group
     yet, and group messaging adds one by a DID update. It takes no name,
     description or label, so resolving the DID says nothing about the group.
-    Requires `WEBVH_SERVER`; optional `WITNESSES`. The community's VTA mints and
+    Requires `WEBVH_SERVER`. A `WITNESSES` value is refused by any template
+    whose document does not use it: witnesses aren't supported yet. The
+    community's VTA mints and
     holds it; the group's DID issues its members' membership credentials under
     an authorization credential the community issues it.
   - `vtc-host-classical` — `vtc-host` without its post-quantum `pq-signing`

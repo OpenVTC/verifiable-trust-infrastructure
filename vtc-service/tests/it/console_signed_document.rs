@@ -90,7 +90,7 @@ async fn re_addressing_the_document_breaks_the_proof() {
 #[tokio::test]
 async fn vti_45_the_console_document_verifies_as_received() {
     let received: Value = serde_json::from_str(FIXTURE).expect("the fixture is JSON");
-    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_issuer(
         &received,
         &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
     )

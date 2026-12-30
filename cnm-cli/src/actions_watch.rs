@@ -209,7 +209,11 @@ async fn once(
                 message,
             )));
         }
-        eprintln!("{YELLOW}refused ({status} {code}) {message}{RESET}");
+        eprintln!(
+            "{YELLOW}refused ({status} {}) {}{RESET}",
+            crate::git::terminal_safe(&code),
+            crate::git::terminal_safe(message)
+        );
         return Ok(false);
     }
 

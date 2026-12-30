@@ -36,6 +36,7 @@ pub mod task {
 
     pub const CREATE: &str = <super::create::Payload as Payload>::TYPE_URI;
     pub const LIST: &str = <super::list::Payload as Payload>::TYPE_URI;
+    #[allow(deprecated)] // superseded by 0.8, which a community from before it does not serve
     pub const SHOW: &str = <super::show::Payload as Payload>::TYPE_URI;
     pub const CLOSE: &str = <super::close::Payload as Payload>::TYPE_URI;
     pub const CANCEL: &str = <super::cancel::Payload as Payload>::TYPE_URI;
@@ -97,11 +98,28 @@ impl VtcClient {
     /// # Errors
     /// `electionUnknown` for an election the caller may not see; `indeterminate` (retryable)
     /// when a check the community makes could not be completed; the VTC's refusal otherwise.
+    #[allow(deprecated)] // superseded by 0.8, which a community from before it does not serve
     pub async fn elections_show(
         &self,
         election_id: &str,
         key: &HolderKey,
     ) -> Result<show::Response, VtcError> {
+        let payload = checked::<show::Payload>(json!({ "electionId": election_id }))?;
+        self.acl_task(task::SHOW, payload, key, show::ERROR_CODES)
+            .await
+    }
+
+    /// [`Self::elections_show`], with the answer as received: the manifest keeps the JSON its
+    /// digest is taken over, for [`crate::election_disclosure::holds_together`].
+    ///
+    /// # Errors
+    /// As [`Self::elections_show`].
+    #[allow(deprecated)] // superseded by 0.8, which a community from before it does not serve
+    pub async fn elections_show_json(
+        &self,
+        election_id: &str,
+        key: &HolderKey,
+    ) -> Result<Value, VtcError> {
         let payload = checked::<show::Payload>(json!({ "electionId": election_id }))?;
         self.acl_task(task::SHOW, payload, key, show::ERROR_CODES)
             .await
@@ -266,6 +284,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)] // show/0.7 is what this client sends
     fn requests_out_of_schema_are_refused_before_sending() {
         assert!(checked::<list::Payload>(json!({ "state": "voting" })).is_ok());
         assert!(checked::<list::Payload>(json!({ "state": "nonsense" })).is_err());

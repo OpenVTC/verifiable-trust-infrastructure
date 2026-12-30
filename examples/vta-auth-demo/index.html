@@ -40,7 +40,7 @@
 
   <section class="enrol card">
     <h2>3. Enrol a passkey VM</h2>
-    <p class="hint">Adds a WebAuthn passkey as a <code>verificationMethod</code> on a WebVH-managed DID. Requires an admin JWT (from Step 2). The browser drives <code>navigator.credentials.create</code>; the VTA publishes the new VM via a WebVH LogEntry.</p>
+    <p class="hint">Adds a WebAuthn passkey as a <code>verificationMethod</code> on a WebVH-managed DID. Requires an admin JWT (from Step 2). The VTA's own page opens in a popup and runs the ceremony; the VTA publishes the new VM via a WebVH LogEntry.</p>
     <label>
       Target DID
       <input id="enrolDid" type="text" placeholder="did:webvh:example.com:alice">
@@ -57,14 +57,13 @@
 
   <section class="passkey card">
     <h2>4. Passkey login</h2>
-    <p class="hint">Once a DID has a passkey VM (from Step 3 or already enrolled), use it to obtain a JWT directly — no DIDComm round-trip.</p>
+    <p class="hint">Once a DID has a passkey VM (from Step 3 or already enrolled), use it to obtain a JWT directly — no DIDComm round-trip. The VTA's own page opens in a popup.</p>
     <label>
       DID
       <input id="loginDid" type="text" placeholder="did:webvh:example.com:alice">
     </label>
     <div class="row">
-      <button id="loginStart">Start (request challenge)</button>
-      <button id="loginFinish" disabled>Finish (sign + send assertion)</button>
+      <button id="loginStart">Sign in</button>
     </div>
     <pre id="loginOutput" class="output"></pre>
   </section>

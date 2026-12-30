@@ -121,7 +121,14 @@ async fn serve_canonical(state: &AppState, headers: &HeaderMap, request_path: &s
     if request_path != expected_path {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match crate::webvh_store::get_did_log(&state.webvh_ks, &vta_did).await {
+    let log = crate::operations::did_webvh::log_check::log_to_serve(
+        &state.webvh_ks,
+        &state.keys_ks,
+        &state.contexts_ks,
+        &vta_did,
+    )
+    .await;
+    match log {
         Ok(Some(log)) => did_log_response(headers, log),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
@@ -250,7 +257,7 @@ mod tests {
         let (app, ctx) = crate::test_support::build_test_app().await;
         ctx.config.write().await.vta_did = vta_did.map(str::to_string);
         if let Some((did, log)) = seed {
-            crate::webvh_store::store_did_log(&ctx.webvh_ks, did, log)
+            crate::operations::did_webvh::log_check::store_as_verified(&ctx.webvh_ks, did, log)
                 .await
                 .expect("seed did log");
         }

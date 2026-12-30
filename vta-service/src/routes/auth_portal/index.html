@@ -162,13 +162,11 @@
       return out;
     }
 
-    function hexToBytes(hex) {
-      if (hex.length % 2 !== 0) throw new Error("hex string has odd length");
-      const out = new Uint8Array(hex.length / 2);
-      for (let i = 0; i < out.length; i++) {
-        out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-      }
-      return out;
+    // The verification method an enrolment made for this credential:
+    // `<did>#passkey-<base64url(sha256(credential id))>`.
+    async function passkeyMethod(did, rawId) {
+      const hash = await crypto.subtle.digest("SHA-256", rawId);
+      return `${did}#passkey-${b64urlEncode(new Uint8Array(hash))}`;
     }
 
     // ─── ES256 → multikey ─────────────────────────────────────────────
@@ -199,10 +197,11 @@
 
     function p256AttestationToMultikey(response) {
       const spki = new Uint8Array(response.getPublicKey());
-      if (spki.length < 66) {
+      // The key ends with a BIT STRING: `03 42 00`, then the point `04 X Y`.
+      if (spki.length < 68) {
         throw new Error(`SPKI too short for P-256 (${spki.length} bytes)`);
       }
-      const tail = spki.slice(spki.length - 66);
+      const tail = spki.slice(spki.length - 68);
       if (tail[0] !== 0x03 || tail[1] !== 0x42 || tail[2] !== 0x00 || tail[3] !== 0x04) {
         throw new Error("SPKI tail doesn't match P-256 BIT STRING shape");
       }
@@ -277,9 +276,11 @@
       }));
       const assertion = await navigator.credentials.get({
         publicKey: {
-          challenge: hexToBytes(start.challenge),
+          // The VTA checks the characters of the challenge as it sent them.
+          challenge: new TextEncoder().encode(start.challenge),
           allowCredentials,
-          userVerification: "preferred",
+          // The VTA refuses an assertion without it.
+          userVerification: "required",
           timeout: 60_000,
         },
       });
@@ -295,15 +296,15 @@
           authenticatorData: b64urlEncode(new Uint8Array(assertion.response.authenticatorData)),
           clientDataJSON: b64urlEncode(new Uint8Array(assertion.response.clientDataJSON)),
           signature: b64urlEncode(new Uint8Array(assertion.response.signature)),
-          verificationMethod: "",
+          verificationMethod: await passkeyMethod(targetDid, assertion.rawId),
         }),
       });
 
       done({
-        jwt: finish.data.accessToken,
-        sessionId: finish.sessionId,
+        jwt: finish.tokens.accessToken,
+        sessionId: finish.session.id,
         did: targetDid,
-        accessExpiresAt: finish.data.accessExpiresAt,
+        accessExpiresAt: Math.floor(Date.now() / 1000) + finish.tokens.expiresIn,
       });
     }
 
@@ -339,7 +340,8 @@
           pubKeyCredParams: [{ type: "public-key", alg: -7 }], // ES256
           timeout: ceremony.timeoutMs || 60_000,
           authenticatorSelection: {
-            userVerification: "preferred",
+            // Signing in needs it, so take no passkey that cannot do it.
+            userVerification: "required",
             residentKey: "preferred",
           },
           // The VTA's conveyance preference (`[webauthn.attestation]

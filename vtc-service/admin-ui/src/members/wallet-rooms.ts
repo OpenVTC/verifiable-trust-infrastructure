@@ -329,6 +329,9 @@ export interface WalletRooms {
   }): Promise<{
     file: { name: string; mediaType?: string; size: number };
     author: string;
+    /** Whether `author` signed the digest these bytes matched. False in an open room, where the
+     *  digest is the record's word; a wallet that does not say is taken as false. */
+    signed?: boolean;
     version: number;
     title?: string;
     blob: Blob;

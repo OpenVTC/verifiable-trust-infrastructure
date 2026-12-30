@@ -182,6 +182,7 @@ pub async fn run_create_did_webvh(
     };
 
     let deps = operations::did_webvh::CreateDidWebvhDeps {
+        approvers: None,
         keys_ks: &keys_ks,
         imported_ks: &imported_ks,
         contexts_ks: &contexts_ks,
@@ -292,11 +293,21 @@ pub async fn run_create_did_webvh(
         // as every transport. The CLI's synthesized super-admin has no ACL
         // entry, so its role (admin) supplies `key-export`.
         let acl_ks = store.keyspace(crate::keyspaces::ACL)?;
+        #[cfg(feature = "webs")]
+        let webs_ks = store.keyspace(crate::keyspaces::WEBS)?;
         let signing_secret = crate::operations::keys::get_key_secret(
             &keys_ks,
             &imported_ks,
             &contexts_ks,
             &acl_ks,
+            crate::operations::persona::PersonaStores {
+                approvers: None,
+                keys_ks: &keys_ks,
+                #[cfg(feature = "webvh")]
+                webvh_ks: &webvh_ks,
+                #[cfg(feature = "webs")]
+                webs_ks: &webs_ks,
+            },
             &key_engine,
             &audit,
             &auth,
@@ -318,6 +329,14 @@ pub async fn run_create_did_webvh(
                 &imported_ks,
                 &contexts_ks,
                 &acl_ks,
+                crate::operations::persona::PersonaStores {
+                    approvers: None,
+                    keys_ks: &keys_ks,
+                    #[cfg(feature = "webvh")]
+                    webvh_ks: &webvh_ks,
+                    #[cfg(feature = "webs")]
+                    webs_ks: &webs_ks,
+                },
                 &key_engine,
                 &audit,
                 &auth,
@@ -821,12 +840,23 @@ mod tests {
             .expect("DID id");
         let key_id = format!("{did}#key-0");
 
+        let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).unwrap();
+        #[cfg(feature = "webs")]
+        let webs_ks = store.keyspace(crate::keyspaces::WEBS).unwrap();
         let acl_ks = store.keyspace(crate::keyspaces::ACL).unwrap();
         let secret = crate::operations::keys::get_key_secret(
             &keys_ks,
             &imported_ks,
             &contexts_ks,
             &acl_ks,
+            crate::operations::persona::PersonaStores {
+                approvers: None,
+                keys_ks: &keys_ks,
+                #[cfg(feature = "webvh")]
+                webvh_ks: &webvh_ks,
+                #[cfg(feature = "webs")]
+                webs_ks: &webs_ks,
+            },
             &key_engine,
             &audit,
             &auth,
@@ -943,6 +973,7 @@ mod tests {
         let no_bridge: Arc<crate::didcomm_bridge::DIDCommBridge> =
             Arc::new(crate::didcomm_bridge::DIDCommBridge::placeholder());
         let deps = operations::did_webvh::CreateDidWebvhDeps {
+            approvers: None,
             keys_ks: &keys_ks,
             imported_ks: &imported_ks,
             contexts_ks: &contexts_ks,
@@ -992,12 +1023,22 @@ mod tests {
         .await
         .expect("create_did_webvh");
 
+        #[cfg(feature = "webs")]
+        let webs_ks = store.keyspace(crate::keyspaces::WEBS).unwrap();
         // What the store will serve for `#key-0`.
         let secret = crate::operations::keys::get_key_secret(
             &keys_ks,
             &imported_ks,
             &contexts_ks,
             &store.keyspace(crate::keyspaces::ACL).unwrap(),
+            crate::operations::persona::PersonaStores {
+                approvers: None,
+                keys_ks: &keys_ks,
+                #[cfg(feature = "webvh")]
+                webvh_ks: &webvh_ks,
+                #[cfg(feature = "webs")]
+                webs_ks: &webs_ks,
+            },
             &crate::keys::engine::KeyEngine::new(Arc::from(create_seed_store(&config).unwrap())),
             &audit,
             &cli_super_admin(),
@@ -1061,6 +1102,7 @@ mod tests {
         let no_bridge: Arc<crate::didcomm_bridge::DIDCommBridge> =
             Arc::new(crate::didcomm_bridge::DIDCommBridge::placeholder());
         let deps = operations::did_webvh::CreateDidWebvhDeps {
+            approvers: None,
             keys_ks: &keys_ks,
             imported_ks: &imported_ks,
             contexts_ks: &contexts_ks,

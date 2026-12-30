@@ -2461,6 +2461,7 @@ impl AppConfig {
             )));
         }
 
+        crate::backup::config_copy::check(&path)?;
         let contents = std::fs::read_to_string(&path).map_err(AppError::Io)?;
         // Through `serde_ignored`, so a key the schema does not recognise is
         // recorded instead of silently dropped (Keyring VTI-06).
@@ -2573,7 +2574,7 @@ impl AppConfig {
         }
 
         // Secrets env var overrides
-        if let Ok(secret) = std::env::var("VTC_SECRETS_SECRET") {
+        if let Some(secret) = SecretVar::KeyBundle.value() {
             config.secrets.secret = Some(secret);
         }
         if let Ok(name) = std::env::var("VTC_SECRETS_AWS_SECRET_NAME") {
@@ -2631,7 +2632,7 @@ impl AppConfig {
                 AppError::Config(format!("invalid VTC_AUTH_SESSION_CLEANUP_INTERVAL: {e}"))
             })?;
         }
-        if let Ok(key) = std::env::var("VTC_AUTH_JWT_SIGNING_KEY") {
+        if let Some(key) = SecretVar::JwtSigningKey.value() {
             config.auth.jwt_signing_key = Some(key);
         }
         // Empty clears a `[geoip] database` set in the file.
@@ -2675,13 +2676,172 @@ impl AppConfig {
         }
     }
 
+    /// Write this configuration to [`Self::config_path`].
+    ///
+    /// A secret a variable supplies ([`SecretVar`]) is a runtime value: it is
+    /// never written, and the file keeps whatever it held for it. The variable
+    /// overrides the file at the next start in any case.
     pub fn save(&self) -> Result<(), AppError> {
         self.validate_routing_and_cors()?;
-        let contents = toml::to_string_pretty(self)
-            .map_err(|e| AppError::Config(format!("failed to serialize config: {e}")))?;
-        std::fs::write(&self.config_path, contents).map_err(AppError::Io)?;
-        Ok(())
+        let contents = self.to_file_toml(&SecretVar::values())?;
+        vti_common::secure_file::replace_file(&self.config_path, contents.as_bytes())
+            .map_err(AppError::Io)
     }
+
+    fn to_file_toml(&self, supplied: &[(SecretVar, String)]) -> Result<String, AppError> {
+        let mut persisted = self.clone();
+        if !supplied.is_empty() {
+            let file = read_table(&self.config_path)?;
+            for (var, _) in supplied {
+                *var.field(&mut persisted) = var.in_file(&file);
+            }
+        }
+        toml::to_string_pretty(&persisted)
+            .map_err(|e| AppError::Config(format!("failed to serialize config: {e}")))
+    }
+
+    /// Warn about each secret a variable supplies that the file holds as well,
+    /// and about a file that holds any secret and is not its owner's alone.
+    /// It never prints a value. Call after the tracing subscriber is
+    /// installed, like [`Self::warn_unknown_keys`].
+    pub fn warn_secrets_also_in_file(&self) {
+        match read_table(&self.config_path) {
+            Ok(file) => {
+                for warning in secrets_also_in_file(&self.config_path, &file, &SecretVar::values())
+                {
+                    tracing::warn!("{warning}");
+                }
+                if let Some(warning) = secrets_readable_by_others(&self.config_path, &file) {
+                    tracing::warn!("{warning}");
+                }
+            }
+            Err(e) => tracing::warn!("the config file could not be checked for secrets: {e}"),
+        }
+    }
+}
+
+/// A secret field an environment variable can supply. The two are the only
+/// secrets [`AppConfig::load`] takes from outside the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretVar {
+    JwtSigningKey,
+    KeyBundle,
+}
+
+impl SecretVar {
+    pub const ALL: [Self; 2] = [Self::JwtSigningKey, Self::KeyBundle];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::JwtSigningKey => "VTC_AUTH_JWT_SIGNING_KEY",
+            Self::KeyBundle => "VTC_SECRETS_SECRET",
+        }
+    }
+
+    /// The value the variable holds, when it is set.
+    pub fn value(self) -> Option<String> {
+        std::env::var(self.name()).ok()
+    }
+
+    fn values() -> Vec<(Self, String)> {
+        Self::ALL
+            .into_iter()
+            .filter_map(|var| Some((var, var.value()?)))
+            .collect()
+    }
+
+    fn toml_path(self) -> (&'static str, &'static str) {
+        match self {
+            Self::JwtSigningKey => ("auth", "jwt_signing_key"),
+            Self::KeyBundle => ("secrets", "secret"),
+        }
+    }
+
+    fn field(self, config: &mut AppConfig) -> &mut Option<String> {
+        match self {
+            Self::JwtSigningKey => &mut config.auth.jwt_signing_key,
+            Self::KeyBundle => &mut config.secrets.secret,
+        }
+    }
+
+    fn in_file(self, file: &toml::Table) -> Option<String> {
+        let (table, key) = self.toml_path();
+        file.get(table)?.get(key)?.as_str().map(str::to_owned)
+    }
+}
+
+/// The config file as it is on disk; empty when there is none.
+fn read_table(path: &std::path::Path) -> Result<toml::Table, AppError> {
+    match std::fs::read_to_string(path) {
+        // The parser's message quotes the line it stopped at, which may be a
+        // secret, so it is not repeated.
+        Ok(contents) => contents
+            .parse()
+            .map_err(|_| AppError::Config(format!("{} does not parse", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(e) => Err(AppError::Io(e)),
+    }
+}
+
+fn secrets_also_in_file(
+    path: &std::path::Path,
+    file: &toml::Table,
+    supplied: &[(SecretVar, String)],
+) -> Vec<String> {
+    supplied
+        .iter()
+        .filter_map(|(var, value)| {
+            let held = var.in_file(file).filter(|held| !held.is_empty())?;
+            let (table, key) = var.toml_path();
+            let which = if held == *value {
+                "the same value"
+            } else {
+                "a different value, unused while the variable is set"
+            };
+            Some(format!(
+                "{name} supplies [{table}] {key}, and {path} holds {which}. Remove that line \
+                 from the file, and replace the key if anyone else could read the file or a \
+                 backup of it (docs/03-vtc/non-interactive-setup.md, \"Secrets from the \
+                 environment\")",
+                name = var.name(),
+                path = path.display(),
+            ))
+        })
+        .collect()
+}
+
+/// Every setting whose value is a secret.
+const SECRET_SETTINGS: [(&str, &str); 4] = [
+    ("auth", "jwt_signing_key"),
+    ("secrets", "secret"),
+    ("secrets", "vault_token"),
+    ("secrets", "vault_approle_secret_id"),
+];
+
+/// The warning for a config file that holds a secret and that group or others
+/// can read. The mode is left alone: it may be deliberate, such as a mounted
+/// file read through a group.
+fn secrets_readable_by_others(path: &std::path::Path, file: &toml::Table) -> Option<String> {
+    let held: Vec<String> = SECRET_SETTINGS
+        .iter()
+        .filter(|(table, key)| {
+            file.get(*table)
+                .and_then(|t| t.get(*key)?.as_str())
+                .is_some_and(|value| !value.is_empty())
+        })
+        .map(|(table, key)| format!("[{table}] {key}"))
+        .collect();
+    if held.is_empty() {
+        return None;
+    }
+    let mode = vti_common::secure_file::mode_readable_by_others(path)?;
+    Some(format!(
+        "{path} holds {held} and can be read by group or others (mode {mode:o}). Restrict it to \
+         the account the VTC runs as (chmod 600), and replace the secrets if anyone else could \
+         have read it (docs/03-vtc/non-interactive-setup.md, \"Secrets from the environment\")",
+        path = path.display(),
+        held = held.join(", "),
+    ))
 }
 
 /// The operator-facing warning for one unrecognised config key.
@@ -3102,6 +3262,54 @@ mod tests {
             !serialized.contains("require_declared_proof"),
             "a retired key must not be re-emitted: {serialized}"
         );
+    }
+
+    /// The start-up warning names the variable and the setting, never a value.
+    #[test]
+    fn a_secret_held_in_the_file_as_well_is_named_without_its_value() {
+        let path = std::path::Path::new("config.toml");
+        let supplied = [(SecretVar::JwtSigningKey, "from-env".to_string())];
+        let warnings = |file: &str| secrets_also_in_file(path, &file.parse().unwrap(), &supplied);
+
+        assert!(warnings("[secrets]\nsecret = \"aabb\"\n").is_empty());
+        for (held, which) in [
+            ("from-env", "the same value"),
+            ("older", "a different value"),
+        ] {
+            let found = warnings(&format!("[auth]\njwt_signing_key = \"{held}\"\n"));
+            assert_eq!(found.len(), 1);
+            assert!(found[0].contains("VTC_AUTH_JWT_SIGNING_KEY"), "{found:?}");
+            assert!(found[0].contains(which), "{found:?}");
+            assert!(!found[0].contains(held), "{found:?}");
+        }
+    }
+
+    /// The start-up warning is for a file that holds a secret and that group or
+    /// others can read; it names the settings, never a value.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_in_a_file_others_can_read_is_named_without_its_value() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let warning = |contents: &str, mode: u32| {
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            secrets_readable_by_others(&path, &read_table(&path).unwrap())
+        };
+
+        for (table, key) in SECRET_SETTINGS {
+            let file = format!("[{table}]\n{key} = \"a-value\"\n");
+            assert_eq!(warning(&file, 0o600), None);
+            for mode in [0o640, 0o604] {
+                let found = warning(&file, mode).expect("a warning");
+                assert!(found.contains(&format!("[{table}] {key}")), "{found}");
+                assert!(found.contains(&format!("{mode:o}")), "{found}");
+                assert!(!found.contains("a-value"), "{found}");
+            }
+        }
+        assert_eq!(warning("[auth]\njwt_signing_key = \"\"\n", 0o644), None);
+        assert_eq!(warning("vtc_name = \"open\"\n", 0o644), None);
     }
 
     /// Write `contents` to a `config.toml` in a fresh tempdir and run it

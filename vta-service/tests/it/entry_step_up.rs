@@ -77,21 +77,24 @@ async fn session_token(ctx: &TestAppContext, did: &str, session_id: &str) -> Str
             amr: vec!["did".into()],
             acr: "aal1".into(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         },
     )
     .await
     .unwrap();
-    let claims = ctx.jwt_keys.new_claims(
-        did.to_string(),
-        session_id.into(),
-        "admin".into(),
-        vec![],
-        900,
-        false,
-    );
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            did.to_string(),
+            session_id.into(),
+            "admin".into(),
+            vec![],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     ctx.jwt_keys.encode(&claims).unwrap()
 }
 

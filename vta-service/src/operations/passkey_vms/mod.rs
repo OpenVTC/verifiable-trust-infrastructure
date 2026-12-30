@@ -65,7 +65,10 @@ use vti_passkey::{
 };
 
 use crate::auth::AuthClaims;
-use crate::operations::did_webvh::{UpdateDidWebvhOptions, update_did_webvh};
+use crate::error::AppError;
+use crate::operations::did_webvh::{UpdateDidWebvhError, UpdateDidWebvhOptions, update_did_webvh};
+use crate::operations::key_authority::Change;
+use crate::operations::passkey_login::fragment_for_credential;
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 
@@ -188,25 +191,46 @@ fn user_handle_for_did(did: &str) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
-/// VM fragment derivation: `passkey-<base64url(sha256(credential_id))>`.
-fn fragment_for_credential(credential_id: &[u8]) -> String {
-    let hash = Sha256::digest(credential_id);
-    format!("passkey-{}", b64u(&hash))
-}
-
 // ---------------------------------------------------------------------------
 // start_enrollment
 // ---------------------------------------------------------------------------
 
+/// Ask for the rights a passkey's change to a DID needs
+/// (`operations::key_authority`).
+async fn require_key_authority(
+    auth: &AuthClaims,
+    record: &vta_sdk::webvh::WebvhDidRecord,
+    change: Change,
+    what: &str,
+) -> Result<(), PasskeyVmError> {
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        Some(&record.did),
+        change,
+        what,
+    )
+    .await
+    .map_err(|e| match e {
+        AppError::Forbidden(message) => PasskeyVmError::SubjectAuthority(message),
+        other => PasskeyVmError::Internal(other.to_string()),
+    })
+}
+
 /// Mint a WebAuthn registration challenge tied to `did`. Caller
-/// must have `admin` role on the DID's context.
+/// must have `admin` role on the DID's context, and authority over the DID's
+/// own access-control entry where it has one.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_enrollment(
     webvh_ks: &KeyspaceHandle,
     passkey_vms_ks: &KeyspaceHandle,
+    subjects: crate::operations::subject_authority::Subjects<'_>,
+    audit: &vta_audit::SharedAuditSink,
     config: &crate::config::AppConfig,
     auth: &AuthClaims,
     did: &str,
     label: Option<String>,
+    channel: &str,
 ) -> Result<EnrollPasskeyChallengeResponse, PasskeyVmError> {
     let public_url = require_public_url(config)?;
     let webauthn = build_webauthn(public_url)
@@ -221,6 +245,23 @@ pub async fn start_enrollment(
         .map_err(|e| PasskeyVmError::PermissionDenied(format!("admin required: {e}")))?;
     auth.require_context(&record.context_id)
         .map_err(|_| PasskeyVmError::DidNotFound)?;
+    require_key_authority(auth, &record, Change::TakesIn, "passkey enrolment").await?;
+    // A passkey authenticates as the DID, so enrolling one for an
+    // access-control subject takes authority over its entry. The update that
+    // publishes the passkey checks again.
+    crate::operations::subject_authority::require_authority_over_did(
+        Some(subjects),
+        audit,
+        auth,
+        &record.did,
+        "passkey enrolment",
+        channel,
+    )
+    .await
+    .map_err(|e| match e {
+        AppError::Forbidden(message) => PasskeyVmError::SubjectAuthority(message),
+        other => PasskeyVmError::Internal(other.to_string()),
+    })?;
 
     // Stable per-DID user handle; opaque to the wallet.
     let user_handle = user_handle_for_did(did);
@@ -304,6 +345,7 @@ pub async fn finish_enrollment(
         .map_err(|e| PasskeyVmError::PermissionDenied(format!("admin required: {e}")))?;
     auth.require_context(&record.context_id)
         .map_err(|_| PasskeyVmError::DidNotFound)?;
+    require_key_authority(auth, &record, Change::TakesIn, "passkey enrolment").await?;
 
     // 1. Take ceremony state (atomic).
     let taken = take_ceremony(passkey_vms_ks, &body.ceremony_id).await?;
@@ -367,7 +409,14 @@ pub async fn finish_enrollment(
         own_pq_hybrid: None,
         refuse_unasked_xwing: false,
     };
-    let result = update_did_webvh(deps, auth, &record.scid, opts, vta_did, channel).await?;
+    let result = update_did_webvh(deps, auth, &record.scid, opts, vta_did, channel)
+        .await
+        .map_err(|e| match e {
+            UpdateDidWebvhError::SubjectAuthority(message) => {
+                PasskeyVmError::SubjectAuthority(message)
+            }
+            other => other.into(),
+        })?;
 
     // 6a. What the registration established about the authenticator's
     //     attestation — kept beside the VM, never in the DID document (it
@@ -698,6 +747,7 @@ pub async fn revoke_passkey(
         .map_err(|e| PasskeyVmError::PermissionDenied(format!("admin required: {e}")))?;
     auth.require_context(&record.context_id)
         .map_err(|_| PasskeyVmError::DidNotFound)?;
+    require_key_authority(auth, &record, Change::Other, "a passkey's removal").await?;
 
     if !fragment.starts_with("passkey-") {
         return Err(PasskeyVmError::DidNotFound);

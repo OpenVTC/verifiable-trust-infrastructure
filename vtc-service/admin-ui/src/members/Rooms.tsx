@@ -1177,10 +1177,11 @@ function FileBox({
           {errorText(error)}
         </p>
       )}
-      {/* An open room's record is not signed by its author: there the digest is the record's word. */}
+      {/* An open room's record is not signed by its author: there the digest is the record's word.
+          What was matched is the download's to say, not the record view's: they are two reads. */}
       {got.data ? (
         <p className="muted small">
-          ✓ Every byte matches the digest {rec.sealed ? "its author signed" : "its record states"}. Its type is the
+          ✓ Every byte matches the digest {got.data.signed === true ? "its author signed" : "its record states"}. Its type is the
           author&rsquo;s word for it — open it with that in mind.
         </p>
       ) : (

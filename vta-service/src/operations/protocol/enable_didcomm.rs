@@ -42,9 +42,13 @@ use crate::messaging::handshake::{
     HandshakeError, HandshakeOptions, ListenerProver, mediator_handshake,
 };
 use crate::messaging::registry::{MediatorBinding, RegistryError};
+use crate::operations::config::{
+    CONFIG_FILE_REFUSED, CONFIG_FILE_REFUSED_AFTER_PUBLISH, change_config, check_config_file,
+};
 use crate::operations::did_webvh::UpdateDidWebvhError;
 use crate::operations::protocol::document::{DocumentPatchError, with_didcomm_service};
 use crate::operations::protocol::preconditions::VtaDocBacking;
+use crate::operations::protocol::service_lifecycle::config_file_failure;
 use crate::operations::protocol::{OpContext, PROTOCOL_LOCK, ServiceOpDeps};
 use crate::store::KeyspaceHandle;
 
@@ -147,6 +151,12 @@ pub async fn enable_didcomm(
     let (vta_did, backing, current_doc) =
         read_preconditions(deps.config, deps.webvh_ks, deps.webs_ks).await?;
 
+    // Before the mediator or the DID document is touched: a config file that
+    // cannot take the change refuses the enable with nothing to undo.
+    check_config_file(deps.config).await.map_err(|e| {
+        EnableDidcommError::ConfigPersistence(config_file_failure(&e, CONFIG_FILE_REFUSED))
+    })?;
+
     // Step 1–5: handshake (with --force gating step 2–5). On failure
     // this returns before any LogEntry is published — atomicity
     // guarantee.
@@ -197,9 +207,11 @@ pub async fn enable_didcomm(
     //   * `messaging.mediator_did` / `mediator_url` to disk — that's operator
     //     config (the endpoint to register with), not runtime state, so it
     //     belongs in config.toml.
-    crate::operations::protocol::runtime_state::set_didcomm_enabled(deps.service_state_ks, true)
-        .await
-        .map_err(|e| EnableDidcommError::ConfigPersistence(format!("runtime state: {e}")))?;
+    //
+    // The file goes first. DIDComm switched on without a mediator would survive
+    // a restart; a mediator with DIDComm still off is only unused. Stopped after
+    // either step, DIDComm is off here while the document advertises it, and
+    // enabling again completes it.
     persist_didcomm_enabled(
         deps.config,
         &resolved.mediator_did,
@@ -207,6 +219,15 @@ pub async fn enable_didcomm(
         params.setup_acl,
     )
     .await?;
+    if let Err(e) =
+        crate::operations::protocol::runtime_state::set_didcomm_enabled(deps.service_state_ks, true)
+            .await
+    {
+        deps.config.write().await.services.didcomm = false;
+        return Err(EnableDidcommError::ConfigPersistence(format!(
+            "runtime state: {e}"
+        )));
+    }
 
     // Register the mediator as active. The caller (the route layer)
     // is responsible for opening the upstream listener if it isn't
@@ -269,8 +290,7 @@ async fn persist_didcomm_enabled(
     mediator_endpoint: &str,
     setup_acl: bool,
 ) -> Result<(), EnableDidcommError> {
-    let (contents, path) = {
-        let mut cfg = config.write().await;
+    change_config(config, |cfg| {
         cfg.services.didcomm = true;
         cfg.messaging = Some(MessagingConfig {
             mediator_url: mediator_endpoint.to_string(),
@@ -282,15 +302,15 @@ async fn persist_didcomm_enabled(
                 .as_ref()
                 .is_some_and(|m| m.drain_inbox_on_start),
         });
-        let contents = cfg
-            .to_runtime_toml()
-            .map_err(|e| EnableDidcommError::ConfigPersistence(e.to_string()))?;
-        let path = cfg.config_path.clone();
-        (contents, path)
-    };
-    std::fs::write(&path, contents)
-        .map_err(|e| EnableDidcommError::ConfigPersistence(e.to_string()))?;
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| {
+        EnableDidcommError::ConfigPersistence(config_file_failure(
+            &e,
+            CONFIG_FILE_REFUSED_AFTER_PUBLISH,
+        ))
+    })
 }
 
 #[cfg(test)]

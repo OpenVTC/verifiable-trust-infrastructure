@@ -532,16 +532,11 @@ pub async fn update_retention(
         ));
     }
 
-    let (result, contents, path) = {
-        let mut config = config.write().await;
+    super::config::change_config(config, |config| {
         config.audit.retention_days = retention_days;
-        let result = RetentionResultBody { retention_days };
-        let contents = config.to_runtime_toml()?;
-        let path = config.config_path.clone();
-        (result, contents, path)
-    };
-
-    std::fs::write(&path, contents).map_err(AppError::Io)?;
+        Ok(())
+    })
+    .await?;
     tracing::info!(channel, retention_days, "audit retention updated");
     audit!(
         "audit.retention_update",
@@ -559,7 +554,7 @@ pub async fn update_retention(
         None,
     )
     .await;
-    Ok(result)
+    Ok(RetentionResultBody { retention_days })
 }
 
 #[cfg(test)]

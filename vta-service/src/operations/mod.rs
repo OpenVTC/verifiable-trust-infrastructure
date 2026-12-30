@@ -1,5 +1,7 @@
 pub mod acl;
+
 pub mod acl_departure;
+pub mod acl_move;
 pub(crate) mod acl_service;
 pub mod acl_subject;
 pub mod acl_v0_3;
@@ -11,6 +13,8 @@ pub mod acl_v0_3;
 /// [`memory`] — clearing an agent's memory must stay safe, which it cannot be
 /// if account state lives there.
 pub mod app_state;
+mod approver_independence;
+pub mod approvers;
 #[cfg(feature = "tee")]
 pub mod attestation;
 pub mod attestation_grants;
@@ -88,7 +92,10 @@ pub mod internal_authority;
 /// Answering a person's invitation: the invitee's side (`vta/events/invited/*`,
 /// VTI-PEV-032 – 036).
 pub mod invited_events;
+pub(crate) mod key_authority;
 pub mod key_custody;
+#[cfg(feature = "webvh")]
+pub mod key_record_check;
 pub mod keys;
 pub mod memory;
 pub mod notifications;
@@ -122,6 +129,7 @@ pub mod policy;
 /// Find-a-time: the VTA answering a community's scheduling polls for its principal, from the
 /// principal's calendar (VTI-CAL-062 – 066).
 pub mod poll_answering;
+pub mod proof_set_peers;
 /// DIDComm protocol management: enable/disable/migrate operations that
 /// patch the VTA's own DID document service array. See
 /// `docs/05-design-notes/didcomm-protocol-management.md`.
@@ -133,6 +141,7 @@ pub mod protocol;
 /// `create_did_webvh`.
 #[cfg(feature = "webvh")]
 pub mod provision_integration;
+pub(crate) mod request_proofs;
 pub mod room_act;
 pub mod room_anchor;
 pub mod room_groups;
@@ -148,6 +157,7 @@ pub mod room_oracle;
 /// `curate` or `admin` signs, and every check a reader applies before showing one.
 pub mod room_profile;
 pub(crate) mod room_retirement;
+pub(crate) mod room_retirement_rights;
 pub mod room_revocation;
 pub mod seeds;
 /// Sending a document as one of the principal's identifiers (VTI-TRN-023, 024).
@@ -161,7 +171,14 @@ pub mod sign_formats;
 /// every door (VTI-KEY-089, `vault/sign-trust-task/0.4` item 7a).
 pub(crate) mod signing_classification;
 #[cfg(test)]
+mod signing_decision_census;
+#[cfg(test)]
 mod signing_door_census;
+/// Which caller may have a document signed that acts at this VTA as another
+/// DID: one rule, applied by every signing door.
+pub(crate) mod standing_documents;
+pub(crate) mod subject_authority;
+pub(crate) mod subject_exposure;
 /// Replacing a `remoteApprover` UV key with the phone's remotely-asked approval.
 pub mod uv_key_change;
 /// The guess limit behind a `vtaPin` user-verification key.

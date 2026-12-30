@@ -99,19 +99,25 @@ pub(super) async fn refuse_retired_room(
     if let Err(e) = retiring {
         return Err(app_error_to_reject(doc, e));
     }
-    let uri = doc.type_uri.to_string();
     let message = format!("this agent will not act for room `{room_id}`: it holds no key for it");
+    Err(refuse_signing_key(doc, message))
+}
+
+/// Refuse for want of a key this agent will sign as the room with: the task's own
+/// `noSigningKey` where it declares one, `permissionDenied` otherwise.
+fn refuse_signing_key(doc: &TrustTask<Value>, message: String) -> TrustTaskOutcome {
+    let uri = doc.type_uri.to_string();
     let declared = vti_specs::schema_index::error_codes_for(&uri)
         .into_iter()
         .flatten()
         .find(|c| c.local() == "noSigningKey")
         .copied();
-    Err(match declared {
+    match declared {
         Some(code) => {
             super::helpers::reject_with_code(doc, super::room_group::declared(code), message, None)
         }
         None => app_error_to_reject(doc, vti_common::error::AppError::Forbidden(message)),
-    })
+    }
 }
 
 /// Give the credential an `id` before signing.
@@ -147,6 +153,9 @@ async fn issue(
                 serde_json::json!({ "credential": serialised, "credentialId": id }),
             )
         }
+        // One answer whatever the cause, which is in the log under the id the message
+        // carries: it may be a policy or another context's key.
+        Err(vti_common::error::AppError::Forbidden(message)) => refuse_signing_key(doc, message),
         Err(e) => app_error_to_reject(doc, e),
     }
 }
@@ -645,6 +654,44 @@ pub(super) async fn handle_register_v0_3(
     register_at(state, auth, doc).await
 }
 
+/// Record the `tier` the caller registered `member`'s room at: the room's own, where the
+/// caller holds its signing key, and never `open` over a sealed one, since a tier does not
+/// change; else that the room is sealed for `member`, when it is.
+async fn record_tier_as(
+    state: &AppState,
+    auth: &AuthClaims,
+    member: &crate::operations::room_groups::Member,
+    tier: &str,
+) -> Result<(), vti_common::error::AppError> {
+    use crate::operations::{persona, room_groups, room_revocation};
+    let groups = &state.room_groups_ks;
+    let room_id = member.room_id();
+    let stores = persona::PersonaStores::from_state(state);
+    // As founding the room's group does, down to the caller's own key list.
+    let holds_the_room = match persona::persona_signing_key(stores, auth, room_id).await? {
+        Some(key) => crate::operations::keys::require_key_nameable(
+            &state.keys_ks,
+            &state.acl_ks,
+            auth,
+            &key.key_id,
+        )
+        .await
+        .is_ok(),
+        None => false,
+    };
+    if holds_the_room {
+        let held = room_revocation::known_tier(groups, room_id).await?;
+        if tier == "open" && held.is_some_and(|t| t != "open") {
+            return Ok(());
+        }
+        room_revocation::record_tier(groups, room_id, tier).await
+    } else if tier != "open" {
+        room_groups::remember_sealed_for(groups, member).await
+    } else {
+        Ok(())
+    }
+}
+
 /// Whether a host's refusal says it does not serve the task asked — the framework's
 /// `unsupportedType` / `unsupportedVersion` — rather than refusing the room.
 fn is_unsupported(code: &str) -> bool {
@@ -762,7 +809,7 @@ async fn register_at(
         Ok(m) => m,
         Err(e) => return app_error_to_reject(&doc, e),
     };
-    let outbound = crate::operations::outbound::Outbound::from_app_state(state, &resolver);
+    let outbound = crate::operations::outbound::Outbound::from_app_state(state, &resolver, auth);
     let (outbound, member, host, owner_key, owner_did) =
         (&outbound, &member, &req.host, &owner_key, &owner_did);
     let send = |task: &'static str, body: Value| async move {
@@ -831,17 +878,15 @@ async fn register_at(
         }
     };
 
-    // What `rooms/owner/revoke` item 2 means by knowing the tier "from registering the
+    // What the caller says the tier is stands for the room only from a caller who holds the
+    // room's key: the host is one they named, so its answer proves nothing. From anybody
+    // else a sealed tier binds the owner they registered as, and nothing is recorded of the
+    // room. What `rooms/owner/revoke` item 2 means by knowing the tier "from registering the
     // room": a later withdrawal naming a party is checked against it without asking a host.
     if let Some(tier) = serde_json::to_value(req.visibility)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
-        && let Err(e) = crate::operations::room_revocation::record_tier(
-            &state.room_groups_ks,
-            &req.room_id,
-            &tier,
-        )
-        .await
+        && let Err(e) = record_tier_as(state, auth, member, &tier).await
     {
         tracing::warn!(room = %req.room_id, error = %e, "could not record the room's tier");
     }

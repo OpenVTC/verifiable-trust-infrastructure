@@ -3366,9 +3366,9 @@ pub async fn send_trust_ping(
     // the ATM is what makes the teardown below real: an unregistered profile's
     // websocket survives `graceful_shutdown` and keeps reconnecting for the life
     // of the process (#830).
-    crate::connect_teardown::settle(client_did).await;
+    crate::connect_teardown::settle(client_did, Some(mediator_did)).await;
     let hub = crate::session_hub::SessionHub::new().await?;
-    let hub_teardown = hub.arm_shutdown(client_did);
+    let hub_teardown = hub.arm_shutdown(client_did, mediator_did);
 
     // Run the probe to completion, then tear down on EVERY path. An early `?`
     // here used to return while the ATM's websocket transport kept running and
@@ -3428,25 +3428,35 @@ pub async fn resolve_mediator_did_with_resolver(
     vta_did: &str,
     resolver: &DIDCacheClient,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    advertised_mediators(vta_did, resolver)
+        .await
+        .map(|(_tsp, didcomm)| didcomm)
+}
+
+/// The mediator DIDs a VTA's document names for TSP (`TSPTransport`) and for
+/// DIDComm (`DIDCommMessaging`), in that order. An endpoint that is not a DID
+/// is not a mediator to route through, so it is left out.
+pub(crate) async fn advertised_mediators(
+    vta_did: &str,
+    resolver: &DIDCacheClient,
+) -> Result<(Option<String>, Option<String>), Box<dyn std::error::Error>> {
+    use crate::protocol::matching::{DIDCOMM_SERVICE_TYPE, TSP_SERVICE_TYPE};
+
     let resolved = resolver
         .resolve(vta_did)
         .await
         .map_err(|e| format!("DID resolution failed: {e}"))?;
-
-    for svc in &resolved.doc.service {
-        if svc.type_.iter().any(|t| t == "DIDCommMessaging")
-            && let Some(did) = svc
-                .service_endpoint
-                .get_uris()
-                .into_iter()
-                .map(|u| u.trim_matches('"').to_string())
-                .find(|u| u.starts_with("did:"))
-        {
-            return Ok(Some(did));
-        }
-    }
-
-    Ok(None)
+    let mediator = |service_type: &str| {
+        resolved
+            .doc
+            .service
+            .iter()
+            .filter(|svc| svc.type_.iter().any(|t| t == service_type))
+            .flat_map(|svc| svc.service_endpoint.get_uris())
+            .map(|uri| uri.trim_matches('"').to_string())
+            .find(|uri| uri.starts_with("did:"))
+    };
+    Ok((mediator(TSP_SERVICE_TYPE), mediator(DIDCOMM_SERVICE_TYPE)))
 }
 
 /// A reusable DIDComm session for sending multiple trust-pings through
@@ -3481,9 +3491,9 @@ impl TrustPingSession {
         secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        crate::connect_teardown::settle(client_did).await;
+        crate::connect_teardown::settle(client_did, Some(mediator_did)).await;
         let hub = crate::session_hub::SessionHub::new().await?;
-        let hub_teardown = hub.arm_shutdown(client_did);
+        let hub_teardown = hub.arm_shutdown(client_did, mediator_did);
         // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
         // and one held across an await would make this future non-`Send`.
         let outcome = Self::attach(
@@ -3708,9 +3718,9 @@ impl TspPingSession {
         secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        crate::connect_teardown::settle(client_did).await;
+        crate::connect_teardown::settle(client_did, Some(mediator_did)).await;
         let hub = crate::session_hub::SessionHub::new().await?;
-        let hub_teardown = hub.arm_shutdown(client_did);
+        let hub_teardown = hub.arm_shutdown(client_did, mediator_did);
         // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
         // and one held across an await would make this future non-`Send`.
         let outcome = Self::attach(
@@ -4049,7 +4059,7 @@ impl TspSession {
         let ids = self.identity.secret_ids.clone();
         let generation = self.identity.generation;
         let exclusive = self.ownership == crate::session_hub::HubOwnership::Exclusive;
-        crate::connect_teardown::Teardown::arm(&self.identity.did, "TSP session", async move {
+        crate::connect_teardown::Teardown::arm(self.identity.route(), "TSP session", async move {
             hub.detach(&did, &ids, generation).await;
             if exclusive {
                 hub.shutdown().await;
@@ -4091,9 +4101,9 @@ impl TspSession {
         secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        crate::connect_teardown::settle(client_did).await;
+        crate::connect_teardown::settle(client_did, Some(mediator_did)).await;
         let hub = crate::session_hub::SessionHub::new().await?;
-        let hub_teardown = hub.arm_shutdown(client_did);
+        let hub_teardown = hub.arm_shutdown(client_did, mediator_did);
         // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
         // and one held across an await would make this future non-`Send`.
         let outcome = Self::attach(
@@ -5579,7 +5589,7 @@ mod tests {
         let signed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(signed["proof"].as_array().map(Vec::len), Some(2));
         let resolver = crate::trust_task_proof::TrustTaskVmResolver::did_key_only();
-        let signer = crate::trust_task_proof::verify_trust_task_proof_value(&signed, &resolver)
+        let signer = crate::trust_task_proof::verify_trust_task_issuer(&signed, &resolver)
             .await
             .unwrap();
         assert_eq!(signer, bundle.did);
@@ -5640,7 +5650,7 @@ mod tests {
             ]
         );
         let resolver = crate::trust_task_proof::TrustTaskVmResolver::did_key_only();
-        let signer = crate::trust_task_proof::verify_trust_task_proof_value(&signed, &resolver)
+        let signer = crate::trust_task_proof::verify_trust_task_issuer(&signed, &resolver)
             .await
             .unwrap();
         assert_eq!(signer, bundle.did);

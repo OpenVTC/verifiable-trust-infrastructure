@@ -201,6 +201,7 @@ async fn run_first_enable_handshake(
         &vta_did,
         Some(&state.webvh_ks),
         Some(&state.webs_ks),
+        Some((&state.keys_ks, &state.contexts_ks)),
     )
     .await;
 

@@ -42,7 +42,7 @@ ARG CARGO_CHEF_VERSION=0.1.78
 # -----------------------------------------------------------------------------
 # Stage 1: toolchain + cargo-chef (shared base for planner and builder)
 # -----------------------------------------------------------------------------
-FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS chef
+FROM rust:1.101.0-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS chef
 ARG CARGO_CHEF_VERSION
 RUN cargo install cargo-chef --locked --version ${CARGO_CHEF_VERSION}
 WORKDIR /build
@@ -127,8 +127,10 @@ USER vta
 EXPOSE 8100
 VOLUME ["/var/lib/vta"]
 
+# `/livez`, not `/health`: only it fails once the store is poisoned, which a
+# restart cures (docs/04-reference/health-probes.md).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD wget -qO- http://localhost:8100/health || exit 1
+    CMD wget -qO- http://localhost:8100/livez || exit 1
 
 ENTRYPOINT ["/usr/local/bin/vta"]
 CMD ["--config", "/etc/vta/config.toml"]

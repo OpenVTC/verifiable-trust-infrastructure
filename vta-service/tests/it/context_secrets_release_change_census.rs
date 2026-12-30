@@ -164,6 +164,13 @@ const WRITERS: &[(&str, &str, Rule)] = &[
         ),
     ),
     (
+        "vta-service/src/operations/acl_move.rs",
+        "move_entry",
+        Exempt(
+            "writes the entry its caller prepared; each caller is a writer listed here of its own",
+        ),
+    ),
+    (
         "vta-service/src/operations/acl.rs",
         "swap_acl_to",
         Exempt(
@@ -247,6 +254,7 @@ const WRITES: &[&str] = &[
     "store_acl_entry(",
     "create_acl_entry_if_absent(",
     "move_acl_entry_if_unchanged(",
+    "move_acl_entry_if_unchanged_with(",
     "replace_acl_entry_if_unchanged(",
     "update_acl_entry_versioned(",
     "modify_acl_entry(",
@@ -258,6 +266,8 @@ const WRITES: &[&str] = &[
     "depart_acl_entry_if_unchanged(",
     "reestablish_if_unchanged(",
     "withdraw_due_grants_if_unchanged(",
+    // `operations::acl_move`'s, which its callers move an entry through.
+    "move_entry(",
 ];
 
 /// Crates whose production code writes ACL entries, relative to the workspace.

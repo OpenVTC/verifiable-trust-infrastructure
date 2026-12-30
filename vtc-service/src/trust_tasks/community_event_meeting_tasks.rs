@@ -693,6 +693,12 @@ mod registrar {
                 CreateError::BallotBoxRefused { code, message } => {
                     Refusal::Election { code, message }
                 }
+                CreateError::BallotBoxUnanswered(why) => Refusal::Election {
+                    code: "ballotBoxUnavailable".into(),
+                    message: format!(
+                        "the ballot box could not be asked whether it holds this vote: {why}"
+                    ),
+                },
                 CreateError::App(e) => Refusal::App(e),
             }
         }

@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use vta_sdk::provision_client::EphemeralSetupKey;
-use vta_sdk::trust_task_proof::{TrustTaskVmResolver, verify_trust_task_proof_value};
+use vta_sdk::trust_task_proof::{TrustTaskVmResolver, verify_trust_task_issuer};
 use vta_sdk::trust_task_sign::{HolderKey, build_signed};
 
 use super::*;
@@ -75,7 +75,7 @@ async fn signed_reply(identity: &IdentityContext, sender: &str, doc: &Value) -> 
     assert_eq!(reply["issuer"], identity.did(), "{reply:#}");
     assert_eq!(reply["recipient"], sender, "{reply:#}");
     assert_eq!(reply["threadId"], doc["id"], "{reply:#}");
-    let signer = verify_trust_task_proof_value(&reply, &resolver())
+    let signer = verify_trust_task_issuer(&reply, &resolver())
         .await
         .unwrap_or_else(|e| panic!("the reply's proof must verify: {e}\n{reply:#}"));
     assert_eq!(

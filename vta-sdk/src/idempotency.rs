@@ -117,7 +117,10 @@ pub fn is_transient(e: &VtaError) -> bool {
         | VtaError::TspTransport(_)
         | VtaError::Network(_)
         | VtaError::Server { .. }
-        | VtaError::Unavailable { .. } => true,
+        | VtaError::Unavailable { .. }
+        // Nothing but the connect was asked, and an unanswered transport may
+        // answer next time.
+        | VtaError::NotReached { .. } => true,
         VtaError::RateLimited { retry_after, .. } => {
             wait_until(*retry_after).is_none_or(|d| d <= MAX_RETRY_AFTER)
         }

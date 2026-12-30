@@ -102,7 +102,7 @@ async fn mint_session(fix: &Fixture, audience: &str) -> String {
             amr: Vec::new(),
             acr: String::new(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         },
@@ -117,14 +117,16 @@ async fn mint_session(fix: &Fixture, audience: &str) -> String {
     } else {
         Arc::new(JwtKeys::from_ed25519_bytes(&[0x42u8; 32], audience).unwrap())
     };
-    let claims = keys.new_claims(
-        ADMIN_DID.to_string(),
-        session_id,
-        "admin".to_string(),
-        vec![],
-        900,
-        false,
-    );
+    let claims = keys
+        .new_claims(
+            ADMIN_DID.to_string(),
+            session_id,
+            "admin".to_string(),
+            vec![],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
     keys.encode(&claims).expect("encode")
 }
 
@@ -296,6 +298,48 @@ async fn bearer_mutation_bypasses_csrf() {
         !body.contains("CsrfFailed"),
         "bearer POST must bypass CSRF, got: {body}"
     );
+}
+
+/// A session that issued no token admits none.
+#[tokio::test]
+async fn a_session_that_issued_no_token_admits_none() {
+    let fix = build_fixture().await;
+    let token = mint_session(&fix, "VTC").await;
+    let bearer = [("Authorization", format!("Bearer {token}"))];
+    let (status, body) = probe(&fix._vtc, &bearer).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let session_id = fix.jwt_keys.decode(&token).unwrap().session_id;
+    vti_common::auth::session::update_session_with(&fix.state.sessions_ks, &session_id, |s| {
+        s.token_id = None;
+        true
+    })
+    .await
+    .unwrap();
+    let (status, body) = probe(&fix._vtc, &bearer).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+/// A token authenticates only as its session's own subject, presented as a
+/// bearer or as the cookie.
+#[tokio::test]
+async fn a_token_naming_a_subject_its_session_does_not_is_refused() {
+    let fix = build_fixture().await;
+    let own = mint_session(&fix, "VTC").await;
+    let mut claims = fix.jwt_keys.decode(&own).expect("decode");
+    claims.sub = "did:key:z6MkAnotherSubject".into();
+    let differs = fix.jwt_keys.encode(&claims).expect("encode");
+
+    for (token, want) in [(own, StatusCode::OK), (differs, StatusCode::UNAUTHORIZED)] {
+        for header in [
+            ("Authorization", format!("Bearer {token}")),
+            ("Cookie", format!("{ADMIN_SESSION_COOKIE}={token}")),
+        ] {
+            let name = header.0;
+            let (status, body) = probe(&fix._vtc, &[header]).await;
+            assert_eq!(status, want, "{name}: {body}");
+        }
+    }
 }
 
 fn tt_error_code(doc: &serde_json::Value) -> &str {

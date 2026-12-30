@@ -37,8 +37,9 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "vta-service/src/operations/credentials.rs",
         ".signing.",
-        2,
-        "load_vta_issuer_signer: the level-1 issuer key; at level 2 or 3 issue_credential goes \
+        3,
+        "load_vta_issuer_signer, and the caller's key filter judged for the same key: the \
+         level-1 issuer key; at level 2 or 3 issue_credential goes \
          through the door, and the loader refuses an attestation key",
     ),
     (

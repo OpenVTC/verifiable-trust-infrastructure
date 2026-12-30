@@ -25,7 +25,10 @@
 //!    instead of silently dropping to `aal1`.
 //! 7. Re-look-up ACL role (propagates revocation).
 //! 8. Rewrite the session in place with a new access token and
-//!    refresh token. The `session_id` is **kept**, not regenerated —
+//!    refresh token, only while it is still the session read in step 2
+//!    ([`SessionStore::rotate_session`]). One that changed meanwhile goes
+//!    through steps 2 to 8 again as it now stands; one that ended is
+//!    refused. The `session_id` is **kept**, not regenerated —
 //!    it is the DID-keyed canonical handle, and every tombstone in a
 //!    chain points at it, which is what lets a replay of an older
 //!    token still find and revoke the live session. The row is
@@ -74,6 +77,16 @@ use crate::auth::session::{
     RefreshTombstone, Session, SessionState, TombstoneCause, now_epoch, refresh_token_hash,
 };
 
+/// How many times a refresh judges a session again because it changed while
+/// the refresh ran. An attempt is lost only to another write to the same
+/// session; the bound only stops an endless stream of them.
+const REFRESH_ATTEMPTS: usize = 64;
+
+/// The refusal once [`REFRESH_ATTEMPTS`] are spent.
+fn kept_changing() -> AuthError {
+    AuthError::Internal("the session kept changing while it was being refreshed".to_string())
+}
+
 /// Process a `/auth/refresh` request.
 pub async fn handle_refresh<B: AuthBackend>(
     backend: &B,
@@ -93,15 +106,43 @@ pub async fn handle_refresh<B: AuthBackend>(
         return handle_unclaimed_refresh(backend, &input).await;
     };
 
-    // ---- 2. Load session ----
+    // The claim is spent once, whatever follows; the session is judged as
+    // often as it changes underneath. So an unrelated write (an activity
+    // touch) costs the client nothing, and an end or a withdrawn elevation is
+    // seen rather than overwritten.
+    let mut issued_at_claim: Option<Option<String>> = None;
+    for _ in 0..REFRESH_ATTEMPTS {
+        // ---- 2. Load session ----
 
-    let old_session = backend
-        .sessions()
-        .get_session(&session_id)
-        .await
-        .map_err(|e| AuthError::Internal(format!("get_session failed: {e:?}")))?
-        .ok_or(AuthError::SessionNotFound)?;
+        let session = backend
+            .sessions()
+            .get_session(&session_id)
+            .await
+            .map_err(|e| AuthError::Internal(format!("get_session failed: {e:?}")))?
+            .ok_or(AuthError::SessionNotFound)?;
+        // A row that issues another refresh token than it did at the first
+        // read was replaced by a login, whatever step 2a finds recorded as
+        // current in a store that does not write the two together.
+        let replaced = *issued_at_claim.get_or_insert_with(|| session.refresh_token.clone())
+            != session.refresh_token;
+        if let Some(response) = rotate(backend, &input, session, replaced).await? {
+            return Ok(response);
+        }
+    }
+    Err(kept_changing().into())
+}
 
+/// Steps 2a to 10 of [`handle_refresh`], on the session as just read.
+/// `replaced` says a login has replaced it since the token was claimed.
+///
+/// `Ok(None)`, with nothing written or reported, when the session changed or
+/// ended before the rotation could be stored.
+async fn rotate<B: AuthBackend>(
+    backend: &B,
+    input: &RefreshInput,
+    old_session: Session,
+    replaced: bool,
+) -> Result<Option<AuthenticateResponse>, B::Error> {
     // ---- 2a. The claimed token must be the one the session issues ----
     //
     // Claiming the index proves only that the token was issued here at some
@@ -117,16 +158,15 @@ pub async fn handle_refresh<B: AuthBackend>(
     // can put an older token back into it. The row is used only for sessions
     // issued before the record existed.
     let presented_hash = refresh_token_hash(&input.refresh_token);
-    let current_hash = match backend
+    let recorded_hash = backend
         .sessions()
-        .current_refresh_hash(&session_id)
+        .current_refresh_hash(&old_session.session_id)
         .await
-        .map_err(|e| AuthError::Internal(format!("current_refresh_hash failed: {e:?}")))?
-    {
-        Some(hash) => Some(hash),
-        None => old_session.refresh_token.as_deref().map(refresh_token_hash),
-    };
-    if current_hash.as_deref() != Some(presented_hash.as_str()) {
+        .map_err(|e| AuthError::Internal(format!("current_refresh_hash failed: {e:?}")))?;
+    let current_hash = recorded_hash
+        .clone()
+        .or_else(|| old_session.refresh_token.as_deref().map(refresh_token_hash));
+    if replaced || current_hash.as_deref() != Some(presented_hash.as_str()) {
         let now = now_epoch();
         // The claim above already removed its index entry, so the token is
         // dead either way; the tombstone is what lets a later replay be
@@ -279,7 +319,7 @@ pub async fn handle_refresh<B: AuthBackend>(
     let access_expires_at = now.saturating_add(access_ttl);
 
     let access_token = backend
-        .mint_access_token(
+        .mint_access_token_until(
             &old_session.did,
             &new_session_id,
             &role_resolution.role,
@@ -287,7 +327,7 @@ pub async fn handle_refresh<B: AuthBackend>(
             &amr,
             &acr,
             old_session.tee_attested,
-            access_ttl,
+            access_expires_at,
             &new_token_id,
         )
         .await?;
@@ -327,16 +367,20 @@ pub async fn handle_refresh<B: AuthBackend>(
         not_after: old_session.not_after,
     };
 
-    backend
+    let written = backend
         .sessions()
-        .store_session(&new_session)
+        .rotate_session(
+            &old_session,
+            recorded_hash.as_deref(),
+            &new_session,
+            &new_refresh_token,
+        )
         .await
-        .map_err(|e| AuthError::Internal(format!("store_session failed: {e:?}")))?;
-    backend
-        .sessions()
-        .store_refresh_index(&new_refresh_token, &new_session_id)
-        .await
-        .map_err(|e| AuthError::Internal(format!("store_refresh_index failed: {e:?}")))?;
+        .map_err(|e| AuthError::Internal(format!("rotate_session failed: {e:?}")))?;
+    if !written {
+        // The tokens minted above are dropped unsent; no row names them.
+        return Ok(None);
+    }
 
     // ---- 9. Tombstone the spent token ----
     //
@@ -385,7 +429,7 @@ pub async fn handle_refresh<B: AuthBackend>(
 
     // ---- 10. Canonical response ----
 
-    Ok(AuthenticateResponse {
+    Ok(Some(AuthenticateResponse {
         session: WireSession {
             id: new_session_id,
             subject: old_session.did,
@@ -408,7 +452,7 @@ pub async fn handle_refresh<B: AuthBackend>(
                 .map(|c| format!("ctx:{c}"))
                 .collect(),
         },
-    })
+    }))
 }
 
 /// The access-token TTL a refresh issues: acr-dependent (M2 — `aal2`
@@ -462,16 +506,34 @@ async fn handle_unclaimed_refresh<B: AuthBackend>(
         return Err(AuthError::RefreshTokenInvalid.into());
     };
 
-    let session = backend
-        .sessions()
-        .get_session(&tombstone.session_id)
-        .await
-        .map_err(|e| AuthError::Internal(format!("get_session failed: {e:?}")))?;
+    // Judged again, like a rotation, when the session changes before the replay
+    // is answered.
+    for _ in 0..REFRESH_ATTEMPTS {
+        let session = backend
+            .sessions()
+            .get_session(&tombstone.session_id)
+            .await
+            .map_err(|e| AuthError::Internal(format!("get_session failed: {e:?}")))?;
+        if let Some(response) = judge_retired(backend, input, &tombstone, session).await? {
+            return Ok(response);
+        }
+    }
+    Err(kept_changing().into())
+}
 
+/// [`handle_unclaimed_refresh`] for a token this node issued and retired, on
+/// the session as just read. `Ok(None)` when the session changed before a
+/// replay of its rotation could be answered.
+async fn judge_retired<B: AuthBackend>(
+    backend: &B,
+    input: &RefreshInput,
+    tombstone: &RefreshTombstone,
+    session: Option<Session>,
+) -> Result<Option<AuthenticateResponse>, B::Error> {
     let now = now_epoch();
 
     if let Some(session) = session.as_ref()
-        && is_innocent_retry(session, &tombstone, now, backend.refresh_reuse_grace())
+        && is_innocent_retry(session, tombstone, now, backend.refresh_reuse_grace())
     {
         // Bind the signer even here. The token is the credential, so
         // this can only ever reject a caller who already holds it —
@@ -625,12 +687,14 @@ fn is_innocent_retry(
 /// concerned, and a client that somehow received both can use either.
 ///
 /// The ACL is re-checked exactly as on the rotation path, so a DID
-/// revoked in between is refused here too.
+/// revoked in between is refused here too. `Ok(None)` when `session` is no
+/// longer the stored session once the token is minted: it may have ended, or
+/// lost the elevation the token carries.
 async fn replay_rotation<B: AuthBackend>(
     backend: &B,
     session: &Session,
     now: u64,
-) -> Result<AuthenticateResponse, B::Error> {
+) -> Result<Option<AuthenticateResponse>, B::Error> {
     // A retry cannot outlive the session's absolute end any more than the
     // rotation it replays could.
     if session.past_end(now) {
@@ -654,7 +718,7 @@ async fn replay_rotation<B: AuthBackend>(
     };
 
     let access_token = backend
-        .mint_access_token(
+        .mint_access_token_until(
             &session.did,
             &session.session_id,
             &role_resolution.role,
@@ -662,10 +726,19 @@ async fn replay_rotation<B: AuthBackend>(
             &amr,
             &acr,
             session.tee_attested,
-            access_ttl,
+            access_expires_at,
             &token_id,
         )
         .await?;
+
+    let stored = backend
+        .sessions()
+        .get_session(&session.session_id)
+        .await
+        .map_err(|e| AuthError::Internal(format!("get_session failed: {e:?}")))?;
+    if stored.as_ref() != Some(session) {
+        return Ok(None);
+    }
 
     // An access token was issued, so the refresh is audited like any
     // other (VTI-SES-041). The session id does not change on rotation
@@ -678,7 +751,7 @@ async fn replay_rotation<B: AuthBackend>(
         acr: &acr,
     });
 
-    Ok(AuthenticateResponse {
+    Ok(Some(AuthenticateResponse {
         session: WireSession {
             id: session.session_id.clone(),
             subject: session.did.clone(),
@@ -704,13 +777,14 @@ async fn replay_rotation<B: AuthBackend>(
                 .map(|c| format!("ctx:{c}"))
                 .collect(),
         },
-    })
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::backend::{RoleResolution, SessionStore};
+    use crate::auth::handlers::KeyspaceSessionStore;
     use crate::error::AppError;
     use async_trait::async_trait;
     use std::collections::HashMap;
@@ -826,6 +900,10 @@ mod tests {
         /// test can assert that a superseded replay raised the *lower*
         /// signal and did **not** raise a reuse alert.
         superseded: Arc<Mutex<Vec<String>>>,
+        /// How long the ACL lookup takes.
+        acl_delay: std::time::Duration,
+        /// When each access token minted expires.
+        minted_until: Mutex<Vec<u64>>,
     }
 
     #[async_trait]
@@ -856,7 +934,36 @@ mod tests {
             Ok(format!("access:{jti}"))
         }
 
+        #[allow(clippy::too_many_arguments)]
+        async fn mint_access_token_until(
+            &self,
+            subject: &str,
+            session_id: &str,
+            role: &String,
+            contexts: &[String],
+            amr: &[String],
+            acr: &str,
+            tee_attested: bool,
+            expires_at: u64,
+            jti: &str,
+        ) -> Result<String, AppError> {
+            self.minted_until.lock().unwrap().push(expires_at);
+            self.mint_access_token(
+                subject,
+                session_id,
+                role,
+                contexts,
+                amr,
+                acr,
+                tee_attested,
+                0,
+                jti,
+            )
+            .await
+        }
+
         async fn check_acl(&self, _did: &str) -> Result<RoleResolution<String>, AppError> {
+            tokio::time::sleep(self.acl_delay).await;
             Ok(RoleResolution::new("reader".to_string()))
         }
 
@@ -923,10 +1030,8 @@ mod tests {
 
     async fn logged_in(grace: u64) -> (MockBackend<MemStore>, String) {
         let b = MockBackend {
-            store: MemStore::default(),
             grace,
-            alerts: Arc::new(Mutex::new(Vec::new())),
-            superseded: Arc::new(Mutex::new(Vec::new())),
+            ..backend(MemStore::default())
         };
         let token = seed(&b.store).await;
         (b, token)
@@ -1333,12 +1438,7 @@ mod tests {
             // store_refresh_tombstone / get_refresh_tombstone: defaults.
         }
 
-        let b = MockBackend {
-            store: NoTombstones::default(),
-            grace: 30,
-            alerts: Arc::new(Mutex::new(Vec::new())),
-            superseded: Arc::new(Mutex::new(Vec::new())),
-        };
+        let b = backend(NoTombstones::default());
         let first = seed(&b.store).await;
 
         // Rotation still works and still spends the presented token.
@@ -1407,12 +1507,7 @@ mod tests {
             }
         }
 
-        let b = MockBackend {
-            store: FailingTombstones::default(),
-            grace: 30,
-            alerts: Arc::new(Mutex::new(Vec::new())),
-            superseded: Arc::new(Mutex::new(Vec::new())),
-        };
+        let b = backend(FailingTombstones::default());
         let first = seed(&b.store).await;
 
         let second = handle_refresh(&b, input(&first))
@@ -1501,5 +1596,682 @@ mod tests {
 
         assert_eq!(resp.tokens.refresh_expires_in, Some(b.refresh_token_ttl()));
         assert_eq!(resp.tokens.expires_in, b.access_token_ttl());
+    }
+
+    // ── A session that changes while the refresh runs ───────────────
+
+    /// What another request does to the session.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Change {
+        /// A sign-out or a revocation.
+        End,
+        WithdrawElevation,
+        /// An activity touch: unrelated to what the refresh writes.
+        Touch,
+        /// The row of a login, in a store that writes the index after it.
+        LoginRow,
+    }
+
+    /// A store in which `change` lands right after the refresh has read the
+    /// session for the first time.
+    struct Interrupted<S> {
+        inner: S,
+        change: Mutex<Option<Change>>,
+    }
+
+    impl<S: SessionStore<Error = AppError>> Interrupted<S> {
+        async fn apply(&self, change: Change) {
+            let mut s = self.inner.get_session(DID).await.unwrap().unwrap();
+            match change {
+                Change::End => return self.inner.delete_session(DID).await.unwrap(),
+                Change::WithdrawElevation => assert!(s.clear_non_passkey_elevation()),
+                Change::Touch => s.last_seen += 120,
+                Change::LoginRow => {
+                    s.refresh_token = Some("login-token".into());
+                    s.token_id = Some("login-jti".into());
+                }
+            }
+            self.inner.store_session(&s).await.unwrap();
+        }
+    }
+
+    #[async_trait]
+    impl<S: SessionStore<Error = AppError>> SessionStore for Interrupted<S> {
+        type Error = AppError;
+        async fn store_session(&self, s: &Session) -> Result<(), AppError> {
+            self.inner.store_session(s).await
+        }
+        async fn get_session(&self, id: &str) -> Result<Option<Session>, AppError> {
+            let read = self.inner.get_session(id).await?;
+            let change = self.change.lock().unwrap().take();
+            if let Some(change) = change {
+                self.apply(change).await;
+            }
+            Ok(read)
+        }
+        async fn delete_session(&self, id: &str) -> Result<(), AppError> {
+            self.inner.delete_session(id).await
+        }
+        async fn store_refresh_index(&self, t: &str, id: &str) -> Result<(), AppError> {
+            self.inner.store_refresh_index(t, id).await
+        }
+        async fn rotate_session(
+            &self,
+            read: &Session,
+            read_current: Option<&str>,
+            rotated: &Session,
+            token: &str,
+        ) -> Result<bool, AppError> {
+            self.inner
+                .rotate_session(read, read_current, rotated, token)
+                .await
+        }
+        async fn take_session_id_by_refresh(&self, t: &str) -> Result<Option<String>, AppError> {
+            self.inner.take_session_id_by_refresh(t).await
+        }
+        async fn current_refresh_hash(&self, id: &str) -> Result<Option<String>, AppError> {
+            self.inner.current_refresh_hash(id).await
+        }
+        async fn count_pending_challenges(&self, did: &str) -> Result<usize, AppError> {
+            self.inner.count_pending_challenges(did).await
+        }
+        async fn store_refresh_tombstone(
+            &self,
+            token: &str,
+            tombstone: &RefreshTombstone,
+        ) -> Result<(), AppError> {
+            self.inner.store_refresh_tombstone(token, tombstone).await
+        }
+        async fn get_refresh_tombstone(
+            &self,
+            token: &str,
+        ) -> Result<Option<RefreshTombstone>, AppError> {
+            self.inner.get_refresh_tombstone(token).await
+        }
+    }
+
+    /// The store VTA and VTC use, over a real keyspace.
+    fn keyspace() -> (tempfile::TempDir, KeyspaceSessionStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&crate::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap();
+        let ks = store.keyspace("sessions").unwrap();
+        (dir, KeyspaceSessionStore::new(ks))
+    }
+
+    fn backend<S: SessionStore<Error = AppError>>(store: S) -> MockBackend<S> {
+        MockBackend {
+            store,
+            grace: 30,
+            alerts: Arc::new(Mutex::new(Vec::new())),
+            superseded: Arc::new(Mutex::new(Vec::new())),
+            acl_delay: std::time::Duration::ZERO,
+            minted_until: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A session with a live step-up, not yet interrupted.
+    async fn elevated<S: SessionStore<Error = AppError>>(
+        inner: S,
+    ) -> (MockBackend<Interrupted<S>>, String) {
+        let token = seed(&inner).await;
+        let mut s = inner.get_session(DID).await.unwrap().unwrap();
+        s.acr = "aal2".into();
+        s.amr = vec!["did".into(), "did-signed".into()];
+        s.acr_expires_at = Some(now_epoch() + 900);
+        inner.store_session(&s).await.unwrap();
+        let b = backend(Interrupted {
+            inner,
+            change: Mutex::new(None),
+        });
+        (b, token)
+    }
+
+    async fn row<S: SessionStore<Error = AppError>>(b: &MockBackend<S>) -> Option<Session> {
+        b.store.get_session(DID).await.unwrap()
+    }
+
+    /// A refresh the change interrupts, on the store given.
+    async fn a_refresh_respects_a_change_made_meanwhile<S: SessionStore<Error = AppError>>(
+        make: impl Fn() -> S,
+    ) {
+        for change in [Change::End, Change::WithdrawElevation, Change::Touch] {
+            let (b, first) = elevated(make()).await;
+            let before = row(&b).await.unwrap();
+            *b.store.change.lock().unwrap() = Some(change);
+
+            let answer = handle_refresh(&b, input(&first)).await;
+            let after = row(&b).await;
+            if change == Change::End {
+                assert!(answer.is_err(), "an ended session is not refreshed");
+                assert!(after.is_none(), "and is not written back");
+                assert_eq!(b.store.current_refresh_hash(DID).await.unwrap(), None);
+                assert!(handle_refresh(&b, input(&first)).await.is_err());
+                assert!(row(&b).await.is_none());
+                continue;
+            }
+
+            // The client keeps its session: the token it presented is spent,
+            // the one it was given works.
+            let answer = answer.unwrap_or_else(|e| panic!("{change:?}: {e:?}"));
+            let after = after.unwrap();
+            let next = answer.tokens.refresh_token.unwrap();
+            assert_eq!(after.refresh_token.as_deref(), Some(next.as_str()));
+            match change {
+                Change::WithdrawElevation => {
+                    assert_eq!(answer.session.acr, "aal1", "the withdrawal stands");
+                    assert_eq!(after.acr, "aal1");
+                    assert!(!after.elevation_active(now_epoch()));
+                }
+                _ => {
+                    assert_eq!(answer.session.acr, "aal2");
+                    assert_eq!(after.last_seen, before.last_seen + 120);
+                }
+            }
+            handle_refresh(&b, input(&next)).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_respects_a_change_made_meanwhile_in_any_store() {
+        a_refresh_respects_a_change_made_meanwhile(MemStore::default).await;
+    }
+
+    #[tokio::test]
+    async fn a_refresh_respects_a_change_made_meanwhile_in_the_keyspace() {
+        let dirs = Mutex::new(Vec::new());
+        a_refresh_respects_a_change_made_meanwhile(|| {
+            let (dir, store) = keyspace();
+            dirs.lock().unwrap().push(dir);
+            store
+        })
+        .await;
+    }
+
+    /// A login replaces the session while the old token is being refreshed.
+    /// Even in a store that writes its row before recording its token as
+    /// current, the old token loses.
+    #[tokio::test]
+    async fn a_refresh_does_not_overwrite_a_login_made_meanwhile() {
+        let (_dir, store) = keyspace();
+        let (b, first) = elevated(store).await;
+        *b.store.change.lock().unwrap() = Some(Change::LoginRow);
+
+        assert_refused(&handle_refresh(&b, input(&first)).await.unwrap_err());
+
+        let after = row(&b).await.unwrap();
+        assert_eq!(after.token_id.as_deref(), Some("login-jti"));
+        assert_eq!(superseded_alerts(&b), [DID]);
+        // The login's second write; its client is unaffected.
+        b.store
+            .store_refresh_index("login-token", DID)
+            .await
+            .unwrap();
+        handle_refresh(&b, input("login-token")).await.unwrap();
+    }
+
+    /// The replay of a lost response re-reads the session too: it answers for
+    /// the session as it stands when the token is handed out.
+    #[tokio::test]
+    async fn a_replayed_rotation_respects_a_change_made_meanwhile() {
+        for change in [Change::End, Change::WithdrawElevation, Change::Touch] {
+            let (_dir, store) = keyspace();
+            let (b, first) = elevated(store).await;
+            let lost = handle_refresh(&b, input(&first)).await.unwrap();
+            *b.store.change.lock().unwrap() = Some(change);
+
+            let answer = handle_refresh(&b, input(&first)).await;
+            match change {
+                Change::End => {
+                    assert_refused(&answer.unwrap_err());
+                    assert!(row(&b).await.is_none());
+                }
+                _ => {
+                    let answer = answer.unwrap();
+                    assert_eq!(answer.tokens.refresh_token, lost.tokens.refresh_token);
+                    let acr = if change == Change::Touch {
+                        "aal2"
+                    } else {
+                        "aal1"
+                    };
+                    assert_eq!(answer.session.acr, acr, "{change:?}");
+                    assert!(alerts(&b).is_empty());
+                }
+            }
+        }
+    }
+
+    /// Many refreshes with one token still make one rotation: whoever is
+    /// answered at all is given the same successor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refreshes_at_once_make_one_rotation() {
+        for _ in 0..4 {
+            let (_dir, store) = keyspace();
+            let b = Arc::new(backend(store));
+            let first = seed(&b.store).await;
+            let mut calls = tokio::task::JoinSet::new();
+            for _ in 0..6 {
+                let (b, first) = (b.clone(), first.clone());
+                calls.spawn(async move { handle_refresh(&*b, input(&first)).await });
+            }
+            let mut issued = std::collections::BTreeSet::new();
+            while let Some(done) = calls.join_next().await {
+                if let Ok(r) = done.unwrap() {
+                    issued.insert(r.tokens.refresh_token.unwrap());
+                }
+            }
+            assert_eq!(issued.len(), 1, "one rotation, one successor");
+            assert_eq!(row(&b).await.unwrap().refresh_token, issued.pop_first());
+        }
+    }
+
+    /// However a sign-out and a refresh interleave, the session is over and
+    /// no token given out in the race works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sign_out_during_a_refresh_is_final() {
+        let (_dir, store) = keyspace();
+        let b = Arc::new(backend(store));
+        for _ in 0..40 {
+            let first = seed(&b.store).await;
+            let refresh = tokio::spawn({
+                let (b, first) = (b.clone(), first.clone());
+                async move { handle_refresh(&*b, input(&first)).await }
+            });
+            b.store.delete_session(DID).await.unwrap();
+            let answer = refresh.await.unwrap();
+
+            assert!(row(&b).await.is_none(), "the session stays ended");
+            assert_eq!(b.store.current_refresh_hash(DID).await.unwrap(), None);
+            if let Ok(r) = answer {
+                let next = r.tokens.refresh_token.unwrap();
+                assert!(handle_refresh(&*b, input(&next)).await.is_err());
+                assert!(row(&b).await.is_none());
+            }
+        }
+    }
+
+    /// The stored rotation is all or nothing.
+    #[tokio::test]
+    async fn a_rotation_of_a_changed_session_writes_nothing() {
+        let (_dir, store) = keyspace();
+        seed(&store).await;
+        let read = store.get_session(DID).await.unwrap().unwrap();
+        let mut rotated = read.clone();
+        rotated.refresh_token = Some("next".into());
+        let current = Some(refresh_token_hash("refresh-0"));
+        let current = current.as_deref();
+        let mut touched = read.clone();
+        touched.last_seen += 120;
+        store.store_session(&touched).await.unwrap();
+
+        assert!(
+            !store
+                .rotate_session(&read, current, &rotated, "next")
+                .await
+                .unwrap()
+        );
+        assert!(store.get_session(DID).await.unwrap().unwrap() == touched);
+        assert_eq!(
+            store.current_refresh_hash(DID).await.unwrap(),
+            Some(refresh_token_hash("refresh-0"))
+        );
+        assert_eq!(
+            store.take_session_id_by_refresh("next").await.unwrap(),
+            None
+        );
+
+        store.delete_session(DID).await.unwrap();
+        assert!(
+            !store
+                .rotate_session(&read, current, &rotated, "next")
+                .await
+                .unwrap()
+        );
+        assert!(store.get_session(DID).await.unwrap().is_none());
+        assert_eq!(store.current_refresh_hash(DID).await.unwrap(), None);
+        assert_eq!(
+            store.take_session_id_by_refresh("next").await.unwrap(),
+            None
+        );
+    }
+
+    /// Nor does one of a session whose current token is another by now.
+    #[tokio::test]
+    async fn a_rotation_after_another_token_became_current_writes_nothing() {
+        async fn refused<S: SessionStore<Error = AppError>>(store: S, read_current: Option<&str>) {
+            seed(&store).await;
+            let read = store.get_session(DID).await.unwrap().unwrap();
+            let mut rotated = read.clone();
+            rotated.refresh_token = Some("next".into());
+            store.store_refresh_index("other", DID).await.unwrap();
+
+            let written = store
+                .rotate_session(&read, read_current, &rotated, "next")
+                .await
+                .unwrap();
+            assert!(!written);
+            assert!(store.get_session(DID).await.unwrap().unwrap() == read);
+            assert_eq!(
+                store.current_refresh_hash(DID).await.unwrap(),
+                Some(refresh_token_hash("other"))
+            );
+        }
+        let hash = refresh_token_hash("refresh-0");
+        for read_current in [Some(hash.as_str()), None] {
+            refused(MemStore::default(), read_current).await;
+            let (_dir, store) = keyspace();
+            refused(store, read_current).await;
+        }
+    }
+
+    /// One write of a login.
+    #[derive(Clone)]
+    enum LoginWrite {
+        /// A row of the login's batch.
+        Raw(crate::store::KeyspaceHandle, crate::store::Write),
+        /// The two writes of the trait's default `start_session`.
+        Index,
+        Row,
+    }
+
+    /// The `aal2` session a login makes of [`DID`]'s.
+    fn login_session() -> Session {
+        let now = now_epoch();
+        Session {
+            session_id: DID.to_string(),
+            did: DID.to_string(),
+            challenge: String::new(),
+            state: SessionState::Authenticated,
+            created_at: now,
+            last_seen: now,
+            refresh_token: Some("login-token".to_string()),
+            refresh_expires_at: Some(now + 86_400),
+            tee_attested: false,
+            amr: vec!["did".to_string(), "passkey".to_string()],
+            acr: "aal2".to_string(),
+            acr_expires_at: None,
+            token_id: Some("login-jti".to_string()),
+            session_pubkey_b58btc: None,
+            not_after: None,
+        }
+    }
+
+    /// A store in which each write of a login lands before the numbered call
+    /// a refresh makes.
+    struct LoginMeanwhile<S> {
+        inner: S,
+        calls: std::sync::atomic::AtomicUsize,
+        writes: Mutex<std::collections::VecDeque<(usize, LoginWrite)>>,
+        started: std::sync::atomic::AtomicBool,
+        /// A batch holds its keys until it is done, so a rotation waits for
+        /// the rest of one that has begun.
+        batch: bool,
+    }
+
+    impl<S: SessionStore<Error = AppError>> LoginMeanwhile<S> {
+        fn new(inner: S, writes: Vec<(usize, LoginWrite)>, batch: bool) -> Self {
+            Self {
+                inner,
+                calls: Default::default(),
+                writes: Mutex::new(writes.into()),
+                started: Default::default(),
+                batch,
+            }
+        }
+
+        async fn write_before(&self, call: usize) {
+            use std::sync::atomic::Ordering::SeqCst;
+            loop {
+                let next = {
+                    let mut writes = self.writes.lock().unwrap();
+                    match writes.front() {
+                        Some((at, _)) if *at <= call => writes.pop_front(),
+                        _ => None,
+                    }
+                };
+                let Some((_, write)) = next else { return };
+                self.started.store(true, SeqCst);
+                match write {
+                    LoginWrite::Raw(ks, crate::store::Write::Put(key, value)) => {
+                        ks.insert_raw(key, value).await.unwrap()
+                    }
+                    LoginWrite::Raw(..) => unreachable!("a login removes nothing"),
+                    LoginWrite::Index => self
+                        .inner
+                        .store_refresh_index("login-token", DID)
+                        .await
+                        .unwrap(),
+                    LoginWrite::Row => self.inner.store_session(&login_session()).await.unwrap(),
+                }
+            }
+        }
+
+        async fn call(&self) {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.write_before(self.calls.fetch_add(1, SeqCst)).await;
+        }
+    }
+
+    #[async_trait]
+    impl<S: SessionStore<Error = AppError>> SessionStore for LoginMeanwhile<S> {
+        type Error = AppError;
+        async fn store_session(&self, s: &Session) -> Result<(), AppError> {
+            self.inner.store_session(s).await
+        }
+        async fn get_session(&self, id: &str) -> Result<Option<Session>, AppError> {
+            self.call().await;
+            self.inner.get_session(id).await
+        }
+        async fn delete_session(&self, id: &str) -> Result<(), AppError> {
+            self.call().await;
+            self.inner.delete_session(id).await
+        }
+        async fn store_refresh_index(&self, t: &str, id: &str) -> Result<(), AppError> {
+            self.inner.store_refresh_index(t, id).await
+        }
+        async fn rotate_session(
+            &self,
+            read: &Session,
+            read_current: Option<&str>,
+            rotated: &Session,
+            token: &str,
+        ) -> Result<bool, AppError> {
+            self.call().await;
+            if self.batch && self.started.load(std::sync::atomic::Ordering::SeqCst) {
+                self.write_before(usize::MAX).await;
+            }
+            self.inner
+                .rotate_session(read, read_current, rotated, token)
+                .await
+        }
+        async fn take_session_id_by_refresh(&self, t: &str) -> Result<Option<String>, AppError> {
+            self.call().await;
+            self.inner.take_session_id_by_refresh(t).await
+        }
+        async fn current_refresh_hash(&self, id: &str) -> Result<Option<String>, AppError> {
+            self.call().await;
+            self.inner.current_refresh_hash(id).await
+        }
+        async fn count_pending_challenges(&self, did: &str) -> Result<usize, AppError> {
+            self.inner.count_pending_challenges(did).await
+        }
+        async fn store_refresh_tombstone(
+            &self,
+            token: &str,
+            tombstone: &RefreshTombstone,
+        ) -> Result<(), AppError> {
+            self.call().await;
+            self.inner.store_refresh_tombstone(token, tombstone).await
+        }
+        async fn get_refresh_tombstone(
+            &self,
+            token: &str,
+        ) -> Result<Option<RefreshTombstone>, AppError> {
+            self.inner.get_refresh_tombstone(token).await
+        }
+    }
+
+    /// More calls than a refresh makes of the store, with a login in its way.
+    const REFRESH_CALLS: usize = 9;
+
+    /// A refresh with the old session's token, while a login's `writes` land.
+    async fn login_during_a_refresh<S: SessionStore<Error = AppError>>(
+        inner: S,
+        writes: Vec<(usize, LoginWrite)>,
+        batch: bool,
+        name: &str,
+    ) {
+        let case = format!(
+            "{name}, before calls {:?}",
+            writes.iter().map(|(at, _)| at).collect::<Vec<_>>()
+        );
+        let first = seed(&inner).await;
+        let b = backend(LoginMeanwhile::new(inner, writes, batch));
+        let answer = handle_refresh(&b, input(&first)).await;
+        let calls = b.store.calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(calls < REFRESH_CALLS, "{case}: {calls} calls");
+        b.store.write_before(usize::MAX).await;
+
+        let session = row(&b).await.unwrap();
+        assert_eq!(session.token_id.as_deref(), Some("login-jti"), "{case}");
+        // Answered at all, it was before the login, as the session then was.
+        // Presenting that token again would be reuse, which ends the session.
+        let dead = match answer {
+            Ok(answer) => {
+                assert_eq!(answer.session.acr, "aal1", "{case}");
+                answer.tokens.refresh_token.unwrap()
+            }
+            Err(_) => first,
+        };
+        assert!(handle_refresh(&b, input(&dead)).await.is_err(), "{case}");
+        let login = handle_refresh(&b, input("login-token"))
+            .await
+            .unwrap_or_else(|e| panic!("{case}: the login's client: {e:?}"));
+        assert_eq!(login.session.acr, "aal2", "{case}");
+        assert!(alerts(&b).is_empty(), "{case}");
+    }
+
+    /// A login is over the old session's token wherever it lands in a refresh
+    /// with that token: neither gets the other's session.
+    #[tokio::test]
+    async fn a_login_at_any_point_of_a_refresh_wins() {
+        let (_dir, local) = keyspace();
+        #[allow(unused_mut)]
+        let mut stores = vec![("local", local.handle().clone(), true)];
+        #[cfg(feature = "vsock-store")]
+        {
+            use crate::store::vsock::atomicity_tests::keyspace;
+            stores.push(("vsock", keyspace(true).await, true));
+            stores.push(("vsock, old proxy", keyspace(false).await, false));
+        }
+        for (name, ks, atomic) in stores {
+            let mut batch = crate::store::Batch::new();
+            crate::auth::session::stage_issuing_session(
+                &mut batch,
+                &login_session(),
+                "login-token",
+            )
+            .unwrap();
+            let writes: Vec<_> = batch
+                .writes
+                .into_iter()
+                .map(|w| LoginWrite::Raw(ks.clone(), w))
+                .collect();
+            assert_eq!(writes.len(), 3);
+            for a in 0..=REFRESH_CALLS {
+                for b in a..=REFRESH_CALLS {
+                    for c in b..=REFRESH_CALLS {
+                        // An atomic batch lands at one point.
+                        if atomic && c != a {
+                            continue;
+                        }
+                        for prefix in ["session:", "refresh", "rotated:"] {
+                            for (key, _) in ks.prefix_iter_raw(prefix).await.unwrap() {
+                                ks.remove(key).await.unwrap();
+                            }
+                        }
+                        let at = [a, b, c].into_iter().zip(writes.clone()).collect();
+                        let store = KeyspaceSessionStore::new(ks.clone());
+                        login_during_a_refresh(store, at, true, name).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The trait's own `start_session` records the token before it writes the
+    /// row, the order the next test lets a refresh into.
+    #[tokio::test]
+    async fn the_default_start_session_records_the_token_first() {
+        #[derive(Default)]
+        struct Order(Mutex<Vec<&'static str>>);
+
+        #[async_trait]
+        impl SessionStore for Order {
+            type Error = AppError;
+            async fn store_session(&self, _: &Session) -> Result<(), AppError> {
+                self.0.lock().unwrap().push("row");
+                Ok(())
+            }
+            async fn store_refresh_index(&self, _: &str, _: &str) -> Result<(), AppError> {
+                self.0.lock().unwrap().push("token");
+                Ok(())
+            }
+            async fn get_session(&self, _: &str) -> Result<Option<Session>, AppError> {
+                unreachable!()
+            }
+            async fn delete_session(&self, _: &str) -> Result<(), AppError> {
+                unreachable!()
+            }
+            async fn take_session_id_by_refresh(
+                &self,
+                _: &str,
+            ) -> Result<Option<String>, AppError> {
+                unreachable!()
+            }
+            async fn count_pending_challenges(&self, _: &str) -> Result<usize, AppError> {
+                unreachable!()
+            }
+        }
+
+        let store = Order::default();
+        store
+            .start_session(&login_session(), "login-token")
+            .await
+            .unwrap();
+        assert_eq!(*store.0.lock().unwrap(), ["token", "row"]);
+    }
+
+    /// The same with the trait's own `start_session` and `rotate_session`.
+    #[tokio::test]
+    async fn a_login_at_any_point_of_a_refresh_wins_in_any_store() {
+        for a in 0..=REFRESH_CALLS {
+            for b in a..=REFRESH_CALLS {
+                let at = vec![(a, LoginWrite::Index), (b, LoginWrite::Row)];
+                login_during_a_refresh(MemStore::default(), at, false, "default").await;
+            }
+        }
+    }
+
+    /// The access token ends when its session row and the response say, however
+    /// long the refresh took between reading the clock and minting.
+    #[tokio::test]
+    async fn an_access_token_ends_with_its_session() {
+        let (mut b, first) = logged_in(30).await;
+        b.acl_delay = std::time::Duration::from_millis(1100);
+        let not_after = now_epoch() + 30;
+        let mut s = row(&b).await.unwrap();
+        s.not_after = Some(not_after);
+        b.store.store_session(&s).await.unwrap();
+
+        // The rotation, then the replay of its lost answer.
+        for _ in 0..2 {
+            let answer = handle_refresh(&b, input(&first)).await.unwrap();
+            let minted = b.minted_until.lock().unwrap().pop().unwrap();
+            assert_eq!(answer.session.expires_at, epoch_to_rfc3339(minted));
+            assert_eq!(minted, not_after);
+        }
     }
 }

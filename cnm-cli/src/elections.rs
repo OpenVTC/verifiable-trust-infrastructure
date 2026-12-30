@@ -18,6 +18,9 @@
 //! The rest travel as `cnm access` does ([`vtc_target::connect_for_tasks`]), signed with this
 //! profile's own key. Members take tickets and vote through their own VTA, never through here.
 
+// What another party wrote reaches the terminal through `tell!` and `tell_err!` alone.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -27,8 +30,10 @@ use trust_tasks_rs::validate::ValidatedPayload;
 use vta_cli_common::render::{
     BOLD, DIM, GREEN, RED, RESET, YELLOW, bin_name, is_json_output, print_json,
 };
+use vta_cli_common::{tell, tell_err};
 use vta_sdk::session::TransportChoice;
 use vtc_client::VtcError;
+use vtc_client::election_disclosure::{self, plain, plain_json};
 use vtc_client::elections::{certify, create};
 
 use crate::vtc::{self as vtc_target, Connected, VtcTarget};
@@ -261,7 +266,11 @@ pub fn run_manifest(command: ManifestCommands, community: &str) -> CliResult {
             );
             let text = format!("{}\n", serde_json::to_string_pretty(&m)?);
             let Some(path) = out else {
-                print!("{text}");
+                // This program's own file, to redirect or copy: as written.
+                #[allow(clippy::print_stdout)]
+                {
+                    print!("{text}");
+                }
                 return Ok(());
             };
             if path.exists() && !force {
@@ -278,8 +287,8 @@ pub fn run_manifest(command: ManifestCommands, community: &str) -> CliResult {
                     &json!({ "written": path.display().to_string() }),
                 )?);
             }
-            println!("{GREEN}wrote{RESET} {}", path.display());
-            println!(
+            tell!("{GREEN}wrote{RESET} {}", path.display());
+            tell!(
                 "  {DIM}set the question, the schedule and who votes; then{RESET}\n  \
                  {bin} elections manifest check {p}\n  {bin} elections create {p}",
                 p = path.display()
@@ -298,17 +307,17 @@ pub fn run_manifest(command: ManifestCommands, community: &str) -> CliResult {
             }
             match outcome {
                 Ok(digest) => {
-                    println!(
+                    tell!(
                         "{GREEN}ok{RESET} {BOLD}{}{RESET} — manifest {digest}",
                         m["electionId"].as_str().unwrap_or_default()
                     );
                     if let Some(warning) = low_text_release(&m) {
-                        println!("  {YELLOW}{warning}{RESET}");
+                        tell!("  {YELLOW}{warning}{RESET}");
                     }
                     if let Some(note) = credential_roll_note(&m, community) {
-                        println!("  {YELLOW}{note}{RESET}");
+                        tell!("  {YELLOW}{note}{RESET}");
                     }
-                    println!(
+                    tell!(
                         "  {DIM}on create the community also checks that the ballot box is one it \
                          trusts and that the identifier is unused{RESET}"
                     );
@@ -358,13 +367,13 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
             if !is_json_output()
                 && let Some(warning) = low_text_release(&manifest)
             {
-                eprintln!("{YELLOW}{warning}{RESET}");
+                tell_err!("{YELLOW}{warning}{RESET}");
             }
             if !is_json_output()
                 && let Some(note) =
                     credential_roll_note(&manifest, manifest["community"].as_str().unwrap_or(""))
             {
-                eprintln!("{YELLOW}{note}{RESET}");
+                tell_err!("{YELLOW}{note}{RESET}");
             }
             let id = manifest["electionId"]
                 .as_str()
@@ -382,12 +391,12 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
                 return Ok(print_json(&created)?);
             }
             let state = created.state.to_string();
-            println!(
+            tell!(
                 "{GREEN}created{RESET} {BOLD}{id}{RESET} — {state} (manifest {})",
                 created.manifest_digest.as_str()
             );
             if state == "pendingRegistration" {
-                println!(
+                tell!(
                     "  {DIM}the ballot box has not answered yet; the community keeps delivering the \
                      registration, and no ticket is issued until it is registered{RESET}"
                 );
@@ -403,7 +412,7 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
                 return Ok(print_json(&listed)?);
             }
             if listed.ballot_boxes.is_empty() {
-                println!(
+                tell!(
                     "{DIM}no trusted ballot boxes: the host operator adds one under \
                      [voting] trusted_ballot_boxes{RESET}"
                 );
@@ -414,10 +423,10 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
                 } else {
                     String::new()
                 };
-                println!(
+                tell!(
                     "{BOLD}{}{RESET}  {}{same}",
-                    b.did.as_str(),
-                    b.operator.as_str()
+                    plain(&b.did),
+                    plain(&b.operator)
                 );
             }
             Ok(())
@@ -440,17 +449,17 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
                 return Ok(print_json(&all)?);
             }
             if all.is_empty() {
-                println!("{DIM}no elections{RESET}");
+                tell!("{DIM}no elections{RESET}");
             }
             for e in &all {
-                let title = e.title.as_ref().map(|t| t.to_string()).unwrap_or_default();
+                let title = e.title.as_ref().map(|t| plain(t)).unwrap_or_default();
                 // To an elections manager only (list/0.6 item 7).
                 let attention = e
                     .ballot_box_attention
                     .as_ref()
                     .map(|r| format!("  {RED}ballot box: {r}{RESET}"))
                     .unwrap_or_default();
-                println!(
+                tell!(
                     "{BOLD}{}{RESET}  {}  {} → {}{}{attention}  {DIM}{title}{RESET}",
                     e.election_id.as_str(),
                     e.state,
@@ -469,99 +478,19 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
             if is_json_output() {
                 return Ok(print_json(&t)?);
             }
-            let v = serde_json::to_value(&t)?;
-            println!("{BOLD}{election_id}{RESET}  tombstone (its board was deleted)");
-            println!(
-                "  manifest     {}",
-                v["manifestDigest"].as_str().unwrap_or_default()
-            );
-            println!(
-                "  ballot box   {}",
-                v["ballotBox"].as_str().unwrap_or_default()
-            );
-            println!(
-                "  deleted      {}",
-                v["deletedAt"].as_str().unwrap_or_default()
-            );
-            println!(
-                "  removed      {}",
-                v["removeAt"].as_str().unwrap_or("never — kept for ever")
-            );
-            let heads = v["checkpoints"].as_array().cloned().unwrap_or_default();
-            println!("  heads kept   {}", heads.len());
-            for h in heads {
-                println!(
-                    "    {}  size {}  root {}",
-                    h["head"]["issuedAt"].as_str().unwrap_or_default(),
-                    h["head"]["treeSize"],
-                    h["head"]["rootHash"].as_str().unwrap_or_default()
-                );
-            }
+            print_tombstone(&election_id, &serde_json::to_value(&t)?);
             Ok(())
         }
         ElectionsCommands::Show { election_id } => {
-            let shown = c
-                .elections_show(&election_id, &key)
+            let v = c
+                .elections_show_json(&election_id, &key)
                 .await
                 .map_err(|e| refusal(vtc, e, &election_id, None))?;
+            election_disclosure::holds_together(&v, &election_id, c.vtc_did())?;
             if is_json_output() {
-                return Ok(print_json(&shown)?);
+                return Ok(print_json(&v)?);
             }
-            let v = serde_json::to_value(&shown)?;
-            println!(
-                "{BOLD}{election_id}{RESET}  {}",
-                v["state"].as_str().unwrap_or_default()
-            );
-            println!(
-                "  manifest     {}",
-                v["manifestDigest"].as_str().unwrap_or_default()
-            );
-            println!(
-                "  ballot box   {} ({}{})",
-                v["disclosure"]["ballotBox"].as_str().unwrap_or_default(),
-                v["disclosure"]["ballotBoxOperator"]
-                    .as_str()
-                    .unwrap_or_default(),
-                if v["disclosure"]["sameOperator"] == true {
-                    ", run by this community's operator"
-                } else {
-                    ""
-                }
-            );
-            println!(
-                "  voting       {} → {}",
-                v["manifest"]["votingOpensAt"].as_str().unwrap_or_default(),
-                v["manifest"]["votingClosesAt"].as_str().unwrap_or_default()
-            );
-            if let Some(r) = v["disclosure"].get("rollCredential") {
-                println!(
-                    "  roll         holders of a membership credential for {} ({}{})",
-                    r["memberOf"].as_str().unwrap_or_default(),
-                    r["memberOfKind"].as_str().unwrap_or_default(),
-                    r["memberOfName"]
-                        .as_str()
-                        .map(|n| format!(", {n}"))
-                        .unwrap_or_default()
-                );
-            }
-            if let Some(n) = v["ticketsIssued"].as_u64() {
-                // VTI-VOT-028: under a credential roll there is no roll size to state.
-                println!("  tickets      {n} issued");
-            }
-            println!(
-                "  checkpoints  {}",
-                v["checkpoints"].as_array().map_or(0, Vec::len)
-            );
-            // To an elections manager only (show/0.7 items 9 – 10, VTI-VOT-051).
-            if let Some(b) = v.get("ballotBox") {
-                print_ballot_box(b);
-            }
-            if v.get("certified").is_some() {
-                println!(
-                    "  {GREEN}certified{RESET} {}",
-                    v["certified"]["certifiedAt"].as_str().unwrap_or_default()
-                );
-            }
+            print_election(&election_id, &v);
             Ok(())
         }
         ElectionsCommands::Close {
@@ -575,7 +504,7 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
             if is_json_output() {
                 return Ok(print_json(&closed)?);
             }
-            println!("{GREEN}closed{RESET} {election_id} — {}", closed.state);
+            tell!("{GREEN}closed{RESET} {election_id} — {}", closed.state);
             Ok(())
         }
         ElectionsCommands::Cancel {
@@ -589,7 +518,7 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
             if is_json_output() {
                 return Ok(print_json(&cancelled)?);
             }
-            println!(
+            tell!(
                 "{GREEN}cancelled{RESET} {election_id} — {}",
                 cancelled.state
             );
@@ -610,13 +539,14 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
             if is_json_output() {
                 return Ok(print_json(&certified)?);
             }
-            let v = serde_json::to_value(&certified)?;
-            println!(
+            let v = plain_json(&serde_json::to_value(&certified)?);
+            tell!(
                 "{GREEN}certified{RESET} {election_id}: {} ballots counted, board of {} entries",
-                v["result"]["ballotsCounted"], v["head"]["treeSize"]
+                v["result"]["ballotsCounted"],
+                v["head"]["treeSize"]
             );
             for q in v["result"]["questions"].as_array().into_iter().flatten() {
-                println!(
+                tell!(
                     "  {BOLD}{}{RESET}  {}",
                     q["question"].as_str().unwrap_or_default(),
                     q
@@ -624,6 +554,94 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
             }
             Ok(())
         }
+    }
+}
+
+/// What the community keeps of an election on a deleted board.
+fn print_tombstone(election_id: &str, v: &Value) {
+    let v = &plain_json(v);
+    tell!("{BOLD}{election_id}{RESET}  tombstone (its board was deleted)");
+    tell!(
+        "  manifest     {}",
+        v["manifestDigest"].as_str().unwrap_or_default()
+    );
+    tell!(
+        "  ballot box   {}",
+        v["ballotBox"].as_str().unwrap_or_default()
+    );
+    tell!(
+        "  deleted      {}",
+        v["deletedAt"].as_str().unwrap_or_default()
+    );
+    tell!(
+        "  removed      {}",
+        v["removeAt"].as_str().unwrap_or("never — kept for ever")
+    );
+    let heads = v["checkpoints"].as_array().cloned().unwrap_or_default();
+    tell!("  heads kept   {}", heads.len());
+    for h in heads {
+        tell!(
+            "    {}  size {}  root {}",
+            h["head"]["issuedAt"].as_str().unwrap_or_default(),
+            h["head"]["treeSize"],
+            h["head"]["rootHash"].as_str().unwrap_or_default()
+        );
+    }
+}
+
+/// An election that [`election_disclosure::holds_together`].
+fn print_election(election_id: &str, v: &Value) {
+    let v = &plain_json(v);
+    tell!(
+        "{BOLD}{election_id}{RESET}  {}",
+        v["state"].as_str().unwrap_or_default()
+    );
+    tell!(
+        "  manifest     {}",
+        v["manifestDigest"].as_str().unwrap_or_default()
+    );
+    tell!(
+        "  ballot box   {}",
+        plain(v["manifest"]["ballotBox"].as_str().unwrap_or_default())
+    );
+    let (operator, another) = election_disclosure::operator(&v["disclosure"]);
+    tell!(
+        "  run by       the community says {}{}",
+        plain(operator),
+        if another {
+            ", which is not its own operator"
+        } else {
+            ", which is or may be its own operator"
+        }
+    );
+    tell!(
+        "  voting       {} → {}",
+        v["manifest"]["votingOpensAt"].as_str().unwrap_or_default(),
+        v["manifest"]["votingClosesAt"].as_str().unwrap_or_default()
+    );
+    if let Some(party) = election_disclosure::roll_party_words(&v["manifest"], &v["disclosure"]) {
+        tell!(
+            "  roll         holders of a membership credential issued by {}",
+            plain(&party)
+        );
+    }
+    if let Some(n) = v["ticketsIssued"].as_u64() {
+        // VTI-VOT-028: under a credential roll there is no roll size to state.
+        tell!("  tickets      {n} issued");
+    }
+    tell!(
+        "  checkpoints  {}",
+        v["checkpoints"].as_array().map_or(0, Vec::len)
+    );
+    // To an elections manager only (show/0.7 items 9 – 10, VTI-VOT-051).
+    if let Some(b) = v.get("ballotBox") {
+        print_ballot_box(b);
+    }
+    if v.get("certified").is_some() {
+        tell!(
+            "  {GREEN}certified{RESET} {}",
+            v["certified"]["certifiedAt"].as_str().unwrap_or_default()
+        );
     }
 }
 
@@ -683,6 +701,7 @@ fn refusal(
     ballot_box: Option<&str>,
 ) -> Box<dyn std::error::Error> {
     if let VtcError::Parked { action_id, message } = &err {
+        let (action_id, message) = (plain(action_id), plain(message));
         return format!(
             "{message}\n  A binding election takes another administrator's consent. Nothing more \
              to send: it is created when the approval lands. Follow it with `{bin} actions show \
@@ -691,7 +710,7 @@ fn refusal(
         )
         .into();
     }
-    let text = err.to_string();
+    let text = plain(&err.to_string());
     if let Some(fix) = declared_code(&err).and_then(|c| suggested_fix(c, election_id, ballot_box)) {
         return format!("{fix}\n({text})").into();
     }
@@ -711,11 +730,11 @@ fn refusal(
 fn print_ballot_box(b: &Value) {
     let at = |k: &str| b[k].as_str().map(str::to_string);
     match at("lastAnsweredAt") {
-        Some(t) => println!("  box answered {t}"),
-        None => println!("  box answered {DIM}never{RESET}"),
+        Some(t) => tell!("  box answered {t}"),
+        None => tell!("  box answered {DIM}never{RESET}"),
     }
     if let Some(since) = at("failingSince") {
-        println!(
+        tell!(
             "  {YELLOW}unanswered{RESET}   since {since}, {} request(s){}",
             b["failures"].as_u64().unwrap_or_default(),
             at("lastError")
@@ -724,16 +743,16 @@ fn print_ballot_box(b: &Value) {
         );
     }
     if let Some(since) = at("electionUnknownSince") {
-        println!("  {RED}box lost it{RESET}  answers electionUnknown since {since}");
+        tell!("  {RED}box lost it{RESET}  answers electionUnknown since {since}");
     }
     if let Some(t) = at("probedAt") {
-        println!("  box probed   {t}");
+        tell!("  box probed   {t}");
     }
     let Some(a) = b.get("attention") else {
         return;
     };
     let reason = a["reason"].as_str().unwrap_or_default();
-    println!("  {RED}needs an administrator{RESET}: {reason}");
+    tell!("  {RED}needs an administrator{RESET}: {reason}");
     let hint = match reason {
         "registrationRefused" => format!(
             "the ballot box refused the registration ({}{}); fix its configuration for this \
@@ -752,8 +771,8 @@ fn print_ballot_box(b: &Value) {
               mediator; approve the action item to ask it again now"
             .into(),
     };
-    println!("    {DIM}{hint}{RESET}");
-    println!("    {DIM}cnm actions list{RESET}");
+    tell!("    {DIM}{hint}{RESET}");
+    tell!("    {DIM}cnm actions list{RESET}");
 }
 
 #[cfg(test)]
@@ -774,6 +793,28 @@ mod tests {
         let fix = suggested_fix(code, "agm", Some("did:web:ballots.example")).unwrap();
         assert!(fix.contains("[[voting.trusted_ballot_boxes]]"), "{fix}");
         assert!(fix.contains("did = \"did:web:ballots.example\""), "{fix}");
+    }
+
+    #[test]
+    fn no_string_of_an_answer_reaches_the_terminal_as_more_than_text() {
+        use vta_cli_common::test_support::shows_only_text;
+        let at = "2027-03-04T10:20:30Z";
+        let election = json!({
+            "electionId": "agm", "state": "tallied", "manifestDigest": "zD",
+            "manifest": { "community": "did:web:c", "ballotBox": "did:web:b",
+                "votingOpensAt": at, "votingClosesAt": at,
+                "roll": { "rule": "credential", "memberOf": "did:web:p" } },
+            "disclosure": { "ballotBoxOperator": "Ballots Ltd", "sameOperator": false,
+                "rollCredential": { "memberOfName": "Party", "memberOfKind": "memberParty" } },
+            "certified": { "certifiedAt": at },
+            "ballotBox": { "lastAnsweredAt": at, "failingSince": at, "lastError": "timeout",
+                "electionUnknownSince": at, "probedAt": at, "attention": {
+                    "reason": "registrationRefused", "code": "notAllowed", "message": "no" } },
+        });
+        shows_only_text(&election, |v| print_election("agm", v));
+        let kept = json!({ "manifestDigest": "zD", "ballotBox": "did:web:b", "deletedAt": at,
+            "removeAt": at, "checkpoints": [{ "head": { "issuedAt": at, "rootHash": "zR" } }] });
+        shows_only_text(&kept, |v| print_tombstone("agm", v));
     }
 
     const COMMUNITY: &str = "did:webvh:QmCommunity:community.example";

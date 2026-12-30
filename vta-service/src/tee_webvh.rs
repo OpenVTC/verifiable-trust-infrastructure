@@ -347,6 +347,7 @@ async fn mint(
     .map_err(|e| AppError::Internal(format!("build a DID resolver: {e}")))?;
     let no_bridge = Arc::new(crate::didcomm_bridge::DIDCommBridge::placeholder());
     let deps = crate::operations::did_webvh::CreateDidWebvhDeps {
+        approvers: None,
         keys_ks,
         imported_ks: &imported_ks,
         contexts_ks,
@@ -596,6 +597,8 @@ mod tests {
         let bridge = Arc::new(crate::didcomm_bridge::DIDCommBridge::placeholder());
         let audit = vta_audit::shared_keyspace_sink(fx.keyspace(crate::keyspaces::AUDIT));
         let deps = WebvhDeps {
+            approvers: None,
+            acl_ks: None,
             keys_ks: &fx.keyspace(crate::keyspaces::KEYS),
             imported_ks: &fx.keyspace(crate::keyspaces::IMPORTED_SECRETS),
             contexts_ks: &fx.keyspace(crate::keyspaces::CONTEXTS),

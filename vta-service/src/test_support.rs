@@ -60,6 +60,8 @@ pub struct TestStore {
     pub did_templates_ks: KeyspaceHandle,
     pub keys_ks: KeyspaceHandle,
     pub acl_ks: KeyspaceHandle,
+    /// No configured set; the store's own row.
+    pub approvers: crate::operations::approvers::Approvers,
     pub audit_ks: KeyspaceHandle,
     /// The sink over [`Self::audit_ks`] — tests that *write* audit rows take
     /// this, tests that read them back take the keyspace.
@@ -112,6 +114,7 @@ pub async fn open_test_store() -> TestStore {
             .expect("did_templates ks"),
         keys_ks: store.keyspace(crate::keyspaces::KEYS).expect("keys ks"),
         acl_ks: store.keyspace(crate::keyspaces::ACL).expect("acl ks"),
+        approvers: stored_approvers(&store),
         audit_ks: store.keyspace(crate::keyspaces::AUDIT).expect("audit ks"),
         audit: vta_audit::shared_keyspace_sink(
             store.keyspace(crate::keyspaces::AUDIT).expect("audit ks"),
@@ -144,6 +147,14 @@ pub async fn open_test_store() -> TestStore {
         _store: store,
         data_dir,
     }
+}
+
+/// The approver sets of `store`'s own row, none configured.
+pub fn stored_approvers(store: &Store) -> crate::operations::approvers::Approvers {
+    crate::operations::approvers::Approvers::new(
+        Default::default(),
+        store.keyspace(crate::keyspaces::POLICY).expect("policy ks"),
+    )
 }
 
 /// A minimal `AppConfig` suitable for in-memory tests. All external
@@ -194,6 +205,7 @@ pub fn test_app_config(data_dir: PathBuf) -> AppConfig {
 /// full happy path is needed.
 pub fn test_deps(ts: &TestStore) -> ProvisionIntegrationDeps {
     ProvisionIntegrationDeps {
+        approvers: ts.approvers.clone(),
         keys_ks: ts.keys_ks.clone(),
         acl_ks: ts.acl_ks.clone(),
         audit: vta_audit::shared_keyspace_sink(ts.audit_ks.clone()),
@@ -377,10 +389,10 @@ pub fn super_admin_claims() -> AuthClaims {
         did: test_admin_did().0,
         role: Role::Admin,
         allowed_contexts: Vec::new(),
-        session_id: "test-session".into(),
+        session_id: "internal:test".into(),
         access_expires_at: 0,
         issued_at: 0,
-        amr: Vec::new(),
+        amr: vec!["internal".into()],
         acr: String::new(),
     }
 }
@@ -646,6 +658,7 @@ pub async fn bootstrap_test_vta(ts: &TestStore) -> (String, ProvisionIntegration
     .expect("DID resolver");
 
     let deps = ProvisionIntegrationDeps {
+        approvers: ts.approvers.clone(),
         keys_ks: ts.keys_ks.clone(),
         acl_ks: ts.acl_ks.clone(),
         audit: vta_audit::shared_keyspace_sink(ts.audit_ks.clone()),
@@ -706,31 +719,52 @@ pub async fn build_signing_test_app_state() -> (crate::server::AppState, tempfil
 pub async fn build_signing_test_app_state_with_sink(
     audit_sink: Option<vta_audit::SharedAuditSink>,
 ) -> (crate::server::AppState, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = open_signing_test_store(dir.path());
+    let state = build_signing_test_app_state_on(&store, dir.path(), audit_sink).await;
+    (state, dir)
+}
+
+/// A new store in `dir`, as [`build_signing_test_app_state_on`] takes it:
+/// every keyspace there and empty.
+pub fn open_signing_test_store(dir: &std::path::Path) -> vti_common::store::Store {
+    vti_common::store::test_fixture::open_with_keyspaces(dir, crate::keyspaces::ALL)
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS)
+}
+
+/// As [`build_signing_test_app_state_with_sink`], over a `store` the caller
+/// opened, whose keyspaces must be empty, and with its other files (the seed)
+/// in `data_dir`.
+///
+/// For the audit-coverage census, which builds one state per dispatched task:
+/// opening a store writes and reads several files for every keyspace, and was
+/// nearly all of that census's time.
+pub async fn build_signing_test_app_state_on(
+    store: &vti_common::store::Store,
+    data_dir: &std::path::Path,
+    audit_sink: Option<vta_audit::SharedAuditSink>,
+) -> crate::server::AppState {
     use crate::server::{AppStateParts, build_app_state};
     use tokio::sync::watch;
 
     init_jwt_provider();
-    let dir = tempfile::tempdir().expect("temp dir");
-    let store =
-        vti_common::store::test_fixture::open_with_keyspaces(dir.path(), crate::keyspaces::ALL)
-            .expect("open store")
-            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
 
     // Provision the VTA's `{vta_did}#key-0` VC-issuance key into the keystore
     // and point the config at the resulting self-resolving did:key.
     let keys_ks = store.keyspace(crate::keyspaces::KEYS).expect("keys ks");
     let (vta_did, seed_store, _own_signer) =
-        provision_vta_signing_identity(&keys_ks, dir.path(), None).await;
+        provision_vta_signing_identity(&keys_ks, data_dir, None).await;
     let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> = seed_store;
 
-    let mut config = test_app_config(dir.path().to_path_buf());
+    let mut config = test_app_config(data_dir.to_path_buf());
     config.vta_did = Some(vta_did);
     config.public_url = Some("https://vta.test".into());
 
     let (restart_tx, _rx) = watch::channel(false);
     let state = build_app_state(
         config,
-        &store,
+        store,
         seed_store,
         None,
         restart_tx,
@@ -757,7 +791,7 @@ pub async fn build_signing_test_app_state_with_sink(
     {
         seed_acl_entry(&state.acl_ks, &admin.did, admin.role, Vec::new()).await;
     }
-    (state, dir)
+    state
 }
 
 /// The context [`bootstrap_provisionable_test_vta`] registers and the one a
@@ -1062,21 +1096,24 @@ impl TestAppContext {
             amr: Vec::new(),
             acr: String::new(),
             acr_expires_at: None,
-            token_id: None,
+            token_id: Some("test-jti".into()),
             session_pubkey_b58btc: None,
             not_after: None,
         };
         store_session(&self.sessions_ks, &session)
             .await
             .expect("store session");
-        let claims = self.jwt_keys.new_claims(
-            did.to_string(),
-            session_id,
-            role.to_string(),
-            contexts,
-            900,
-            false,
-        );
+        let claims = self
+            .jwt_keys
+            .new_claims(
+                did.to_string(),
+                session_id,
+                role.to_string(),
+                contexts,
+                900,
+                false,
+            )
+            .with_jti("test-jti");
         self.jwt_keys.encode(&claims).expect("encode jwt")
     }
 }
@@ -1312,6 +1349,76 @@ pub async fn build_provisionable_test_app() -> (axum::Router, TestAppContext) {
 #[derive(Clone)]
 struct PreseededDidResolver {
     docs: Arc<std::collections::HashMap<String, affinidi_tdk::did_common::Document>>,
+    hold: Option<Arc<ResolutionHold>>,
+}
+
+/// Holds the first resolution of one pre-seeded DID that misses the cache
+/// ([`build_test_app_holding`]). It blocks the resolving
+/// thread, so a test that uses it needs a multi-thread runtime.
+#[derive(Debug)]
+pub struct ResolutionHold {
+    did: String,
+    stage: std::sync::Mutex<HoldStage>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HoldStage {
+    Waiting,
+    Reached,
+    Released,
+}
+
+impl ResolutionHold {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    pub fn new(did: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            did: did.into(),
+            stage: std::sync::Mutex::new(HoldStage::Waiting),
+            changed: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Returns once the DID is being resolved.
+    pub async fn reached(self: &Arc<Self>) {
+        let hold = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let stage = hold.stage.lock().expect("hold lock");
+            let (stage, _) = hold
+                .changed
+                .wait_timeout_while(stage, Self::LIMIT, |s| *s == HoldStage::Waiting)
+                .expect("hold lock");
+            assert_ne!(*stage, HoldStage::Waiting, "{} was not resolved", hold.did);
+        })
+        .await
+        .expect("the resolution is reached");
+    }
+
+    /// Let the resolution go on, and every later one pass.
+    pub fn release(&self) {
+        *self.stage.lock().expect("hold lock") = HoldStage::Released;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self, did: &str) {
+        if did != self.did {
+            return;
+        }
+        let mut stage = self.stage.lock().expect("hold lock");
+        if *stage != HoldStage::Waiting {
+            return;
+        }
+        *stage = HoldStage::Reached;
+        self.changed.notify_all();
+        tokio::task::block_in_place(|| {
+            drop(
+                self.changed
+                    .wait_timeout_while(stage, Self::LIMIT, |s| *s != HoldStage::Released)
+                    .expect("hold lock"),
+            );
+        });
+    }
 }
 
 impl affinidi_did_resolver_cache_sdk::Resolver for PreseededDidResolver {
@@ -1323,6 +1430,9 @@ impl affinidi_did_resolver_cache_sdk::Resolver for PreseededDidResolver {
         &self,
         did: &affinidi_tdk::did_common::DID,
     ) -> affinidi_did_resolver_cache_sdk::Resolution {
+        if let Some(hold) = &self.hold {
+            hold.pass(&did.to_string());
+        }
         self.docs.get(&did.to_string()).cloned().map(Ok)
     }
 }
@@ -1342,7 +1452,16 @@ impl Drop for RemoveDirOnDrop {
 pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestAppContext) {
     // Boxed: the builder's future is large, and a wrapper awaiting it inline
     // would carry it on the caller's stack a second time.
-    Box::pin(build_test_app_sealed_with(opts, None)).await
+    Box::pin(build_test_app_sealed_with(opts, None, None)).await
+}
+
+/// [`build_test_app_with`], where the resolution of one pre-seeded DID waits for
+/// the test.
+pub async fn build_test_app_holding(
+    opts: TestAppOptions,
+    hold: Arc<ResolutionHold>,
+) -> (axum::Router, TestAppContext) {
+    Box::pin(build_test_app_sealed_with(opts, None, Some(hold))).await
 }
 
 /// [`build_test_app`] over a store sealed under `storage_key` before any
@@ -1352,6 +1471,7 @@ pub async fn build_sealed_test_app(storage_key: [u8; 32]) -> (axum::Router, Test
     Box::pin(build_test_app_sealed_with(
         TestAppOptions::default(),
         Some(storage_key),
+        None,
     ))
     .await
 }
@@ -1359,6 +1479,7 @@ pub async fn build_sealed_test_app(storage_key: [u8; 32]) -> (axum::Router, Test
 async fn build_test_app_sealed_with(
     opts: TestAppOptions,
     storage_key: Option<[u8; 32]>,
+    hold: Option<Arc<ResolutionHold>>,
 ) -> (axum::Router, TestAppContext) {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
@@ -1565,6 +1686,7 @@ async fn build_test_app_sealed_with(
                             method,
                             Box::new(PreseededDidResolver {
                                 docs: preseeded_docs.clone(),
+                                hold: hold.clone(),
                             }),
                         )
                         .expect("prepend the preseeded-doc resolver for a fresh test method");
@@ -1604,7 +1726,12 @@ async fn build_test_app_sealed_with(
 
     let policy_ks = store.keyspace(crate::keyspaces::POLICY).unwrap();
     let memory_locks = crate::operations::app_state::NamespaceLocks::default();
+    let approvers = crate::operations::approvers::Approvers::new(
+        config.read().await.policy.approver_sets.clone(),
+        policy_ks.clone(),
+    );
     let state = crate::server::AppState {
+        approvers,
         // The chained sink, as `build_app_state` installs in production: a test
         // VTA that writes a flat, keyless trail cannot show what a real one
         // records — the chain, or the commitments that stand in for personal
@@ -2015,6 +2142,16 @@ impl SoftAuthenticator {
         }
     }
 
+    /// The fragment an enrolment of this credential gives its verification
+    /// method. Computed here, not taken from the code under test.
+    pub fn enrolled_fragment(&self) -> String {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(&self.credential_id);
+        let hash = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash);
+        format!("passkey-{hash}")
+    }
+
     /// Complete a registration for `challenge` (base64url, as the challenge
     /// response carries it).
     pub fn register(&self, rp_id: &str, origin: &str, challenge: &str) -> SoftRegistration {
@@ -2339,6 +2476,73 @@ pub async fn seed_holder_key(
     did
 }
 
+/// Keep an internal key as `internal` and an imported one as `imported` in
+/// `context`, each with its stored secret.
+pub async fn seed_stored_keys(
+    state: &crate::server::AppState,
+    context: &str,
+    internal: &str,
+    imported: &str,
+) {
+    use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
+    let inside = vta_keys::internal::generate(&state.internal_ks, internal, KeyType::Ed25519)
+        .await
+        .expect("an internal key");
+    let secret: [u8; 32] = *uuid::Uuid::new_v4()
+        .as_bytes()
+        .repeat(2)
+        .first_chunk()
+        .unwrap();
+    let seed = state.key_engine.instance_seed_store().get().await.unwrap();
+    vta_keys::imported::store_secret(
+        &state.imported_ks,
+        &state.keys_ks,
+        &seed.expect("an active seed"),
+        imported,
+        &KeyType::Ed25519.to_string(),
+        &secret,
+    )
+    .await
+    .expect("an imported secret");
+    let brought = ed25519_dalek::SigningKey::from_bytes(&secret).verifying_key();
+    for (key_id, origin, public) in [
+        (internal, KeyOrigin::Internal, inside),
+        (imported, KeyOrigin::Imported, brought.to_bytes().to_vec()),
+    ] {
+        let record = KeyRecord {
+            owner: None,
+            owner_handle: None,
+            key_id: key_id.into(),
+            derivation_path: String::new(),
+            key_type: KeyType::Ed25519,
+            status: KeyStatus::Active,
+            public_key: crate::keys::encode_public_multibase(&KeyType::Ed25519, &public),
+            label: None,
+            context_id: Some(context.into()),
+            seed_id: None,
+            exportable: None,
+            origin,
+            purpose: None,
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
+        };
+        let row = crate::keys::store_key(key_id);
+        state.keys_ks.insert(row, &record).await.unwrap();
+    }
+}
+
+/// The names of every stored secret of an internal or imported key, in order.
+pub async fn stored_secrets(state: &crate::server::AppState) -> Vec<String> {
+    let mut names = Vec::new();
+    for ks in [&state.internal_ks, &state.imported_ks] {
+        for (name, _) in ks.prefix_iter_raw("").await.unwrap() {
+            names.push(String::from_utf8(name).unwrap());
+        }
+    }
+    names.sort();
+    names
+}
+
 /// Make `member` (a holder key this VTA manages — [`seed_holder_key`]) a member
 /// of the room `room_did`: an authority credential conferring `actions` and a
 /// membership credential, both issued and signed by the room with
@@ -2468,4 +2672,26 @@ pub fn did_over_4096() -> String {
             did
         })
         .clone()
+}
+
+/// Give the running service's resolver the documents a start gives it
+/// ([`crate::server::preload_self_did_document`]).
+#[cfg(feature = "webvh")]
+pub async fn preload_as_at_start(state: &crate::server::AppState) {
+    let vta_did = state
+        .config
+        .read()
+        .await
+        .vta_did
+        .clone()
+        .expect("a VTA DID");
+    let mut resolver = state.did_resolver.clone().expect("a resolver");
+    crate::server::preload_self_did_document(
+        &mut resolver,
+        &vta_did,
+        Some(&state.webvh_ks),
+        Some(&state.webs_ks),
+        Some((&state.keys_ks, &state.contexts_ks)),
+    )
+    .await;
 }

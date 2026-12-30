@@ -286,7 +286,7 @@ impl Poll {
         let status = res.status();
         let body = res.into_body().collect().await.unwrap().to_bytes();
         let answer: Value = serde_json::from_slice(&body).unwrap();
-        let by = vti_common::auth::verify_trust_task_proof_value(&answer, &resolver())
+        let by = vti_common::auth::verify_trust_task_issuer(&answer, &resolver())
             .await
             .expect("every answer is signed");
         assert_eq!(by, self.box_did);
@@ -358,7 +358,7 @@ impl Poll {
         let entries = self.entries().await;
         let resolver = &resolver();
         let proven = ProvenRequests::prove(&entries, |r| async move {
-            vti_common::auth::verify_trust_task_proof_value(&r, resolver)
+            vti_common::auth::verify_trust_task_issuer(&r, resolver)
                 .await
                 .ok()
         })
@@ -1140,7 +1140,7 @@ async fn an_encrypted_election_is_decrypted_only_once_its_tickets_are_counted() 
     let entries = p.entries().await;
     let verify = &resolver();
     let proven = ProvenRequests::prove(&entries, |r| async move {
-        vti_common::auth::verify_trust_task_proof_value(&r, verify)
+        vti_common::auth::verify_trust_task_issuer(&r, verify)
             .await
             .ok()
     })

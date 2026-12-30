@@ -44,8 +44,8 @@ pub use crate::did_key::secret_from_key_response;
 // Integration (feature-gated)
 #[cfg(feature = "integration")]
 pub use crate::integration::{
-    SecretCache, SecretSource, StartupResult, VtaIntegrationError, VtaServiceConfig, authenticate,
-    startup,
+    AllowedTransports, SecretCache, SecretSource, StartupResult, TransportPreference,
+    VtaIntegrationError, VtaServiceConfig, authenticate, startup,
 };
 
 // Protocols — commonly used request/response bodies

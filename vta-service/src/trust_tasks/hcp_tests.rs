@@ -7393,3 +7393,102 @@ fn a_removal_notice_goes_at_0_1_unless_it_names_a_longer_did() {
         )
     );
 }
+
+/// A document acts for the party that delivered it: one signed as the
+/// Management Client and delivered by another DID is refused, whichever `hcp/*`
+/// task it is and whichever transport carried it.
+#[tokio::test]
+async fn hcp_4_2_a_document_is_refused_from_any_sender_but_its_signer() {
+    let vta = vta().await;
+    let keyring_entry = keyring_creates(&vta).await;
+    let requests = [
+        (uris::TASK_HCP_GRANTS_LIST_0_1, json!({})),
+        (uris::TASK_HCP_AUDIT_READ_0_1, json!({})),
+        (uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1, json!({})),
+        (uris::TASK_HCP_DIRECTIVES_LIST_0_1, json!({})),
+        (uris::TASK_HCP_RULES_LIST_0_1, json!({})),
+        (uris::TASK_HCP_CONTEXT_SOURCES_GET_0_1, json!({})),
+        (uris::TASK_HCP_EXPORT_0_1, json!({})),
+        (uris::TASK_HCP_ENTRIES_CREATE_0_1, entry(None)),
+        (
+            uris::TASK_HCP_ENTRIES_GET_0_3,
+            json!({ "entryId": keyring_entry }),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+            json!({ "entryId": keyring_entry }),
+        ),
+        (
+            uris::TASK_HCP_IMPORT_0_1,
+            json!({ "format": "hcp-json", "data": {} }),
+        ),
+    ];
+    let claims = crate::auth::AuthClaims {
+        did: did(READER),
+        role: crate::acl::Role::Reader,
+        ..crate::test_support::super_admin_claims()
+    };
+    for (uri, payload) in requests {
+        for binding in ["didcomm", "tsp"] {
+            let doc = document(&vta, ADMIN, uri, payload.clone(), None);
+            let reply = over(&vta, binding, READER, &bytes(&doc)).await;
+            assert_eq!(
+                code(&reply),
+                Some("identityMismatch"),
+                "{uri} over {binding}: {reply}"
+            );
+        }
+        let doc = document(&vta, ADMIN, uri, payload.clone(), None);
+        let outcome = transport::with_binding(
+            "https",
+            dispatch_trust_task_core(
+                &vta.state,
+                &claims,
+                &bytes(&doc),
+                TransportConfidentiality::HopByHop,
+            ),
+        )
+        .await;
+        assert!(!outcome.status.is_success(), "{uri} over https");
+        let reply: Value = serde_json::from_slice(&outcome.body).unwrap();
+        // `malformedRequest` where the payload is refused before the sender is.
+        assert!(
+            matches!(code(&reply), Some("identityMismatch" | "malformedRequest")),
+            "{uri} over https: {reply}"
+        );
+    }
+    // The same request from the Management Client itself is answered.
+    let doc = document(&vta, ADMIN, uris::TASK_HCP_GRANTS_LIST_0_1, json!({}), None);
+    let reply = didcomm(&vta, ADMIN, &doc).await;
+    assert!(code(&reply).is_none(), "{reply}");
+}
+
+/// The rule over every task served, not the `hcp/*` ones alone: over a
+/// messaging transport by its sender, over HTTPS by its session, and with no
+/// session at all.
+#[tokio::test]
+async fn every_served_task_is_refused_from_any_sender_but_its_signer() {
+    let vta = vta().await;
+    let claims = crate::auth::AuthClaims {
+        did: did(READER),
+        ..crate::test_support::super_admin_claims()
+    };
+    for uri in dispatched_uris() {
+        let doc = document(&vta, ADMIN, uri, json!({}), None);
+        let refused = bind_document_to_sender(&vta.state, &did(READER), &bytes(&doc)).await;
+        assert!(
+            matches!(refused, Err(RejectReason::IdentityMismatch(_))),
+            "{uri} over a messaging transport"
+        );
+        for auth in [&claims, &anonymous_claims()] {
+            let outcome = dispatch_trust_task_core(
+                &vta.state,
+                auth,
+                &bytes(&document(&vta, ADMIN, uri, json!({}), None)),
+                TransportConfidentiality::HopByHop,
+            )
+            .await;
+            assert!(!outcome.status.is_success(), "{uri} over https");
+        }
+    }
+}

@@ -78,9 +78,7 @@ use serde_json::Value;
 use trust_tasks_rs::TrustTask;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vtc_audit::{AuditEvent, MemberWalletSignInData};
-use vti_common::auth::session::{
-    Session, SessionState, now_epoch, store_refresh_index, store_session,
-};
+use vti_common::auth::session::{Session, SessionState, now_epoch, start_session};
 use vti_common::store::KeyspaceHandle;
 use vti_oob_server::types::StepProof;
 use vti_oob_server::{
@@ -581,7 +579,7 @@ async fn mint_session(
     .await?;
     let refresh_expires_at = minted.refresh_expires_at;
     let access_expires_at = minted.access_expires_at;
-    store_session(
+    start_session(
         &state.member_sessions_ks,
         &Session {
             session_id: session_id.clone(),
@@ -600,12 +598,7 @@ async fn mint_session(
             session_pubkey_b58btc: oob::did_key_multikey(session_key).map(str::to_string),
             not_after: Some(not_after),
         },
-    )
-    .await?;
-    store_refresh_index(
-        &state.member_sessions_ks,
         &minted.refresh_token,
-        &session_id,
     )
     .await?;
     let now = now_epoch();

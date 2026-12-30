@@ -115,7 +115,7 @@ pub async fn mint_session_tokens_until<B: AuthBackend>(
     let access_expires_at = now.saturating_add(access_ttl);
 
     let access_token = backend
-        .mint_access_token(
+        .mint_access_token_until(
             did,
             session_id,
             role,
@@ -123,7 +123,7 @@ pub async fn mint_session_tokens_until<B: AuthBackend>(
             amr,
             acr,
             tee_attested,
-            access_ttl,
+            access_expires_at,
             &token_id,
         )
         .await?;

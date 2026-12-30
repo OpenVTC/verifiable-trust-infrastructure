@@ -1,6 +1,9 @@
 //! The owner's group commands: create, add, remove, renew, revoke.
 
 use super::*;
+// What a host, a community or another member wrote is in what is printed here, so none of
+// it goes to the terminal as it came. JSON goes out through `render::print_json`.
+use crate::terminal_println as println;
 
 /// `rooms owner group-create` — found a sealed room's group in this VTA, with the owner
 /// as its only member (`rooms/owner/group/create/0.1`).

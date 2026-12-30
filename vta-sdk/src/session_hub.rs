@@ -71,6 +71,8 @@ use affinidi_tdk::secrets_resolver::secrets::Secret;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
+use crate::connect_teardown::Route;
+
 /// A shared TDK + ATM that any number of identities attach to.
 ///
 /// Construct one per process with [`new`](Self::new), hand it to the `*_on`
@@ -109,6 +111,8 @@ pub struct SessionHub {
 struct Claim {
     /// Which attach made it.
     generation: u64,
+    /// The mediator the attach goes through.
+    mediator_did: String,
     /// Its detach, once started: every detach of this attach awaits the one
     /// task (see [`SessionHub::detach`]).
     detaching: Option<tokio::sync::watch::Receiver<()>>,
@@ -330,8 +334,11 @@ impl SessionHub {
 
         // A cancelled connect for this DID may still be tearing down on this
         // hub (or on a private one, holding the mediator's socket for the DID):
-        // let it finish before claiming (see `connect_teardown`).
-        crate::connect_teardown::settle(did).await;
+        // let it finish before claiming (see `connect_teardown`). A claim on
+        // this hub is per DID, whatever its mediator; elsewhere only the
+        // mediator's own limit matters.
+        let claimed_here = self.attached.lock().await.contains_key(did);
+        crate::connect_teardown::settle(did, (!claimed_here).then_some(mediator_did)).await;
 
         // Claim the DID *first*, in one locked step, then release the lock for
         // the slow part. `insert` returning false means someone else holds the
@@ -363,6 +370,7 @@ impl SessionHub {
                 did.to_string(),
                 Claim {
                     generation,
+                    mediator_did: mediator_did.to_string(),
                     detaching: None,
                     secret_ids: secret_ids.clone(),
                     registering: true,
@@ -371,7 +379,7 @@ impl SessionHub {
         }
         // From here the claim, the secrets and the profile are this attach's:
         // if the future is dropped before it returns, release them.
-        let teardown = self.arm_detach(did, &secret_ids, generation);
+        let teardown = self.arm_detach(Route::new(did, mediator_did), &secret_ids, generation);
 
         for secret in secrets {
             self.tdk().secrets_resolver().insert(secret).await;
@@ -398,6 +406,7 @@ impl SessionHub {
             hub: Arc::clone(self),
             profile,
             did: did.to_string(),
+            mediator_did: mediator_did.to_string(),
             secret_ids,
             generation,
         };
@@ -451,7 +460,7 @@ impl SessionHub {
         );
         let running = crate::connect_teardown::spawn_recorded(
             &tokio::runtime::Handle::current(),
-            &identity.did,
+            identity.route(),
             async move {
                 let state = profile.connection_state().await;
                 if let Err(e) = profile.stop_websocket().await {
@@ -554,18 +563,18 @@ impl SessionHub {
     }
 
     /// A [`Teardown`](crate::connect_teardown::Teardown) that detaches the
-    /// attach of `did` made as `generation` if a connect holding it is
+    /// attach on `route` made as `generation` if a connect holding it is
     /// cancelled.
     pub(crate) fn arm_detach(
         self: &Arc<Self>,
-        did: &str,
+        route: Route,
         secret_ids: &[String],
         generation: u64,
     ) -> crate::connect_teardown::Teardown {
         let hub = Arc::clone(self);
-        let owned_did = did.to_string();
+        let owned_did = route.did.clone();
         let ids = secret_ids.to_vec();
-        crate::connect_teardown::Teardown::arm(did, "identity", async move {
+        crate::connect_teardown::Teardown::arm(route, "identity", async move {
             hub.detach(&owned_did, &ids, generation).await;
         })
     }
@@ -573,11 +582,19 @@ impl SessionHub {
     /// A [`Teardown`](crate::connect_teardown::Teardown) that shuts this hub
     /// down if the connect that built it for `did` is cancelled — a private
     /// hub's ATM tasks and every socket on it.
-    pub(crate) fn arm_shutdown(self: &Arc<Self>, did: &str) -> crate::connect_teardown::Teardown {
+    pub(crate) fn arm_shutdown(
+        self: &Arc<Self>,
+        did: &str,
+        mediator_did: &str,
+    ) -> crate::connect_teardown::Teardown {
         let hub = Arc::clone(self);
-        crate::connect_teardown::Teardown::arm(did, "private hub", async move {
-            hub.shutdown().await;
-        })
+        crate::connect_teardown::Teardown::arm(
+            Route::new(did, mediator_did),
+            "private hub",
+            async move {
+                hub.shutdown().await;
+            },
+        )
     }
 
     /// Shut the hub down: stop every remaining identity's websocket and stop the
@@ -605,10 +622,16 @@ impl SessionHub {
                 Some(running) => running.clone(),
                 None => {
                     self.shut.store(true, Ordering::Release);
-                    let dids: Vec<String> = self.attached.lock().await.keys().cloned().collect();
+                    let routes: Vec<Route> = self
+                        .attached
+                        .lock()
+                        .await
+                        .iter()
+                        .map(|(did, claim)| Route::new(did, &claim.mediator_did))
+                        .collect();
                     let running = crate::connect_teardown::spawn_recorded_under(
                         &tokio::runtime::Handle::current(),
-                        &dids,
+                        &routes,
                         shut_down_hub(
                             Arc::clone(&self.atm),
                             Arc::clone(&self.tdk),
@@ -645,7 +668,7 @@ fn start_detach(
     }
     let running = crate::connect_teardown::spawn_recorded(
         &tokio::runtime::Handle::current(),
-        did,
+        Route::new(did, &claim.mediator_did),
         detach_attach(
             Arc::clone(atm),
             Arc::clone(tdk),
@@ -782,6 +805,8 @@ pub(crate) struct AttachedIdentity {
     pub(crate) hub: Arc<SessionHub>,
     pub(crate) profile: Arc<ATMProfile>,
     pub(crate) did: String,
+    /// The mediator it is attached through.
+    pub(crate) mediator_did: String,
     /// Ids of the secrets this identity inserted into the shared resolver.
     pub(crate) secret_ids: Vec<String>,
     /// The generation of the hub's claim this attach made.
@@ -800,6 +825,11 @@ impl std::fmt::Debug for AttachedIdentity {
 }
 
 impl AttachedIdentity {
+    /// What a teardown of this identity is recorded under.
+    pub(crate) fn route(&self) -> Route {
+        Route::new(&self.did, &self.mediator_did)
+    }
+
     /// Detach this identity from its hub. Idempotent.
     pub(crate) async fn detach(&self) {
         self.hub
@@ -811,7 +841,7 @@ impl AttachedIdentity {
     /// hands the session over.
     pub(crate) fn arm_teardown(&self) -> crate::connect_teardown::Teardown {
         self.hub
-            .arm_detach(&self.did, &self.secret_ids, self.generation)
+            .arm_detach(self.route(), &self.secret_ids, self.generation)
     }
 }
 
@@ -1354,7 +1384,7 @@ pub(crate) mod tests {
         .await;
         // The slow mediator completes the upgrade a while after the cancel.
         mediator.release_after(HELD);
-        crate::connect_teardown::settle(&did).await;
+        crate::connect_teardown::settle(&did, None).await;
 
         mediator
             .until("the first socket to close", CLOSE_SEEN, |m| {
@@ -1415,7 +1445,7 @@ pub(crate) mod tests {
             didcomm_connect(&hub, &did, secrets, &mediator),
         )
         .await;
-        crate::connect_teardown::settle(&did).await;
+        crate::connect_teardown::settle(&did, None).await;
 
         mediator
             .until("the authentication connection to close", CLOSE_SEEN, |m| {
@@ -1449,7 +1479,7 @@ pub(crate) mod tests {
         )
         .await;
         mediator.release_after(HELD);
-        crate::connect_teardown::settle(&did).await;
+        crate::connect_teardown::settle(&did, None).await;
         mediator
             .until("the socket to close", CLOSE_SEEN, |m| m.ws_open() == 0)
             .await;
@@ -1503,7 +1533,7 @@ pub(crate) mod tests {
             tokio::time::timeout(std::time::Duration::from_millis(200), identity.detach()).await;
         // The connect's teardown, still armed, fires.
         drop(identity.arm_teardown());
-        crate::connect_teardown::settle(&did).await;
+        crate::connect_teardown::settle(&did, None).await;
 
         mediator
             .until("the socket to close", CLOSE_SEEN, |m| m.ws_open() == 0)
@@ -1611,7 +1641,7 @@ pub(crate) mod tests {
         mediator.release_after(HELD);
 
         let _ = tokio::time::timeout(std::time::Duration::from_millis(100), hub.shutdown()).await;
-        crate::connect_teardown::settle(&did).await;
+        crate::connect_teardown::settle(&did, None).await;
         mediator
             .until("the socket to close", CLOSE_SEEN, |m| m.ws_open() == 0)
             .await;
@@ -1775,7 +1805,7 @@ pub(crate) mod tests {
         attaching.abort();
         assert!(attaching.await.is_err(), "the attach was cancelled");
         drop(held);
-        crate::connect_teardown::settle(&did).await;
+        crate::connect_teardown::settle(&did, None).await;
 
         assert!(hub.identities().await.is_empty(), "no claim remains");
         assert!(
@@ -1885,7 +1915,7 @@ pub(crate) mod tests {
             crate::session::TspSession::connect_with_secrets_on(&hub, &did, secrets, &mediator.did),
         )
         .await;
-        crate::connect_teardown::settle(&did).await;
+        crate::connect_teardown::settle(&did, None).await;
         assert!(hub.identities().await.is_empty(), "the claim is released");
         assert!(hub.atm().find_profile(&did).await.is_none());
         let (_, secrets) = identity(0x33);
@@ -1919,7 +1949,7 @@ pub(crate) mod tests {
 
         // The first attach's teardown, arriving late.
         drop(first.arm_teardown());
-        crate::connect_teardown::settle(&did).await;
+        crate::connect_teardown::settle(&did, None).await;
         first.detach().await;
 
         assert_eq!(

@@ -2,6 +2,9 @@
 //! address of the client's own.
 
 use super::*;
+// What a host, a community or another member wrote is in what is printed here, so none of
+// it goes to the terminal as it came. JSON goes out through `render::print_json`.
+use crate::{terminal_eprintln as eprintln, terminal_println as println};
 
 /// What `rooms watch` asks for when the VTA watches (`rooms/keys/watch/0.1`).
 #[derive(Debug, Clone)]
@@ -294,7 +297,10 @@ pub(super) fn print_live_signal(frame: &str, member: &str, host: &str, vta_did: 
         return;
     }
     if crate::render::is_json_output() {
-        println!("{}", serde_json::to_string(&signal).unwrap_or_default());
+        println!(
+            "{}",
+            crate::render::json_for_terminal(&serde_json::to_string(&signal).unwrap_or_default())
+        );
     } else {
         println!(
             "{}  room {} is at version {}",

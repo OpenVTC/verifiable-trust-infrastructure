@@ -344,6 +344,10 @@ pub struct VtaClient {
     /// identity yet fails at the VTA with a message naming the missing member,
     /// rather than at construction with one that does not.
     pub(super) identity: Option<std::sync::Arc<ClientIdentity>>,
+    /// Signs in place of the identity's own key, for a key a
+    /// [`ClientIdentity`] cannot hold
+    /// ([`DetachedTrustTasks::from_holder_key`](detached::DetachedTrustTasks::from_holder_key)).
+    pub(super) holder: Option<std::sync::Arc<crate::trust_task_sign::HolderKey>>,
     /// Resolver for verifying reply proofs, built on first use and shared by
     /// clones — a `DIDCacheClient` *is* a cache, so one per client is right and
     /// one per call would defeat it.
@@ -484,7 +488,8 @@ pub use crate::did_templates::{
 // into the submodule path.
 mod types;
 pub use dids::{
-    DidListFilter, DidListing, PostureRequest, UNREADABLE_DIDS_EXT, UnreadableDid, UpgradeRequest,
+    DidListFilter, DidListing, PostureRequest, RotateRoleRequest, UNREADABLE_DIDS_EXT,
+    UnreadableDid, UpgradeRequest,
 };
 pub use types::*;
 
@@ -661,6 +666,7 @@ impl VtaClient {
             #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: None,
+            holder: None,
             transport: Transport::Rest {
                 client: crate::http::rest_client(),
                 base_url: base_url.trim_end_matches('/').to_string(),
@@ -715,6 +721,7 @@ impl VtaClient {
             #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: Some(std::sync::Arc::new(identity)),
+            holder: None,
             transport: Transport::Rest {
                 client: http,
                 base_url,
@@ -854,6 +861,7 @@ impl VtaClient {
             #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: identity.map(std::sync::Arc::new),
+            holder: None,
             transport: Transport::DIDComm {
                 session,
                 rest_client,
@@ -1311,6 +1319,7 @@ impl VtaClient {
             #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: identity.map(std::sync::Arc::new),
+            holder: None,
             transport: Transport::Tsp {
                 session: std::sync::Arc::new(session),
                 vta_did: vta_did.to_string(),
@@ -2978,7 +2987,7 @@ impl VtaClient {
             crate::trust_task_proof::TrustTaskVmResolver::from_optional(resolver.clone());
         // Over the reply as received, never a re-serialisation of `parsed`
         // (VTI-45).
-        let signer = crate::trust_task_proof::verify_trust_task_proof_value(doc, &vm_resolver)
+        let signer = crate::trust_task_proof::verify_trust_task_reply(doc, &vm_resolver)
             .await
             .map_err(|e| match e {
                 crate::trust_task_proof::DiProofError::ResolverFailed(_) => {
@@ -2990,6 +2999,17 @@ impl VtaClient {
                         identity.vta_did
                     ))
                 }
+                crate::trust_task_proof::DiProofError::NotIssuer { signer }
+                    if signer == identity.vta_did =>
+                {
+                    VtaError::Protocol(format!(
+                        "the reply signed by `{signer}` names another issuer, or none, so it is \
+                         not that agent's answer"
+                    ))
+                }
+                crate::trust_task_proof::DiProofError::NotIssuer { signer } => {
+                    VtaError::Protocol(Self::foreign_signer_message(&identity.vta_did, &signer))
+                }
                 other => VtaError::Protocol(format!(
                     "the reply from `{}` is unsigned or its proof does not verify ({other}). An \
                      unsigned answer is bytes, not evidence — every specification that requires \
@@ -2999,14 +3019,20 @@ impl VtaClient {
             })?;
 
         if signer != identity.vta_did {
-            return Err(VtaError::Protocol(format!(
-                "the reply claiming to come from `{}` is signed by `{signer}`. The proof \
-                 verifies, which means somebody really signed it — just not the agent this \
-                 client is talking to",
-                identity.vta_did
+            return Err(VtaError::Protocol(Self::foreign_signer_message(
+                &identity.vta_did,
+                &signer,
             )));
         }
         Ok(())
+    }
+
+    fn foreign_signer_message(vta_did: &str, signer: &str) -> String {
+        format!(
+            "the reply claiming to come from `{vta_did}` is signed by `{signer}`. The proof \
+             verifies, which means somebody really signed it — just not the agent this client \
+             is talking to"
+        )
     }
 
     /// Whether `reply` answers `request`, checked on the documents as
@@ -5431,9 +5457,14 @@ impl VtaClient {
             .map_err(|e| {
             VtaError::Protocol(format!("could not build a Trust Task document: {e}"))
         })?;
-        let key = identity
-            .holder_key()
-            .map_err(|e| VtaError::Protocol(format!("this client cannot sign: {e}")))?;
+        let key = match &self.holder {
+            Some(holder) => std::sync::Arc::clone(holder),
+            None => std::sync::Arc::new(
+                identity
+                    .holder_key()
+                    .map_err(|e| VtaError::Protocol(format!("this client cannot sign: {e}")))?,
+            ),
+        };
         crate::trust_task_sign::sign_in_place_with(&mut typed, &key)
             .await
             .map_err(|e| {

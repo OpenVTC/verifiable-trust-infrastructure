@@ -181,6 +181,21 @@ pub async fn generate_config_attestation(
 /// concurrent one, and this keeps the refusal from racing the audit row.
 static MNEMONIC_EXPORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Whether the caller may have the root seed. It is the export of every key
+/// this VTA holds: the capability any other export needs (VTI-VTA-003), and,
+/// as for a backup, authority over every subject whose key that is.
+pub async fn require_root_seed(
+    state: &crate::server::AppState,
+    auth: &crate::auth::AuthClaims,
+    channel: &str,
+) -> Result<(), AppError> {
+    const DOOR: &str = "attestation/mnemonic-export";
+    auth.require_super_admin()?;
+    crate::operations::keys::ensure_may_export(&state.acl_ks, auth, DOOR).await?;
+    crate::operations::subject_authority::require_authority_over_all(state, auth, DOOR, channel)
+        .await
+}
+
 /// Release the TEE VTA's BIP-39 mnemonic **sealed** to the requester
 /// (`spec/vta/attestation/mnemonic-export/1.1`, and `1.2` sealed v2 to the
 /// requester's `kemKey`): super admin holding
@@ -210,11 +225,7 @@ pub async fn export_mnemonic_sealed(
         SeedMnemonicBundle, armor, bundle_digest, generate_ed25519_keypair, seal_payload_to,
     };
 
-    auth.require_super_admin()?;
-    // The root seed is the export of every key this VTA holds: the same
-    // capability as any other export (VTI-VTA-003), not only the role.
-    crate::operations::keys::ensure_may_export(&state.acl_ks, auth, "attestation/mnemonic-export")
-        .await?;
+    require_root_seed(state, auth, channel).await?;
 
     if req.version != 1 {
         return Err(AppError::Validation(format!(
@@ -340,5 +351,29 @@ mod tests {
             48,
             "SHA-384 digest is 48 bytes"
         );
+    }
+
+    /// The root seed is every subject's keys: an administrator whose own entry
+    /// is narrowed is not given it.
+    #[tokio::test]
+    async fn the_root_seed_needs_an_administrator_not_narrowed() {
+        use vti_common::acl::{AclEntry, Role, store_acl_entry};
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let auth = crate::test_support::super_admin_claims();
+        let entry = AclEntry::new(auth.did.clone(), Role::Admin, "test");
+        let mut filtered = entry.clone();
+        filtered.allowed_keys = Some(["k".to_string()].into());
+        let expiring = entry
+            .clone()
+            .with_expires_at(Some(vti_common::auth::session::now_epoch() + 3600));
+        for (entry, released) in [(filtered, false), (expiring, false), (entry, true)] {
+            store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+            assert_eq!(
+                super::require_root_seed(&state, &auth, "test")
+                    .await
+                    .is_ok(),
+                released
+            );
+        }
     }
 }

@@ -289,6 +289,7 @@ pub async fn join(
         if unproven {
             return Err(JoinError::AlreadyJoined);
         }
+        remember_sealed_for(groups, member).await?;
         groups
             .remove(member.key(KEY_PACKAGE))
             .await
@@ -459,6 +460,9 @@ pub enum CreateGroupError {
 /// earlier, holds the key schedule every sealed record of the room depends on;
 /// founding over it would leave those records unopenable by this member, and
 /// the member's commits unreadable by everyone else.
+///
+/// The caller holds the room's key, so the room is kept as a sealed one for every member
+/// this VTA serves ([`known_sealed`]), before the group is.
 pub async fn create_group(
     groups: &KeyspaceHandle,
     member: &Member,
@@ -477,6 +481,9 @@ pub async fn create_group(
         .map_err(|e| CreateGroupError::App(AppError::Internal(format!("found the group: {e}"))))?;
     // The room epoch is the MLS epoch plus one, as `SealedRoom::room_epoch` has it.
     let epoch = u32::try_from(group.epoch() + 1).unwrap_or(u32::MAX);
+    remember_sealed(groups, room_id)
+        .await
+        .map_err(CreateGroupError::App)?;
     store(groups, member, &group, Vec::new(), now)
         .await
         .map_err(CreateGroupError::App)?;

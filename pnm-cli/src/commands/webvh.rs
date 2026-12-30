@@ -269,12 +269,94 @@ async fn cmd_reconcile(
         return Ok(());
     }
 
-    if !report.host_only.is_empty() {
+    let theirs = report.other_owner_slots();
+    let held = report.held_here_slots();
+    let (kept, rest): (Vec<_>, Vec<_>) = report
+        .host_only
+        .iter()
+        .partition(|e| theirs.iter().any(|t| t.slot_id == e.slot_id));
+    let (ours, orphans): (Vec<_>, Vec<_>) = rest
+        .into_iter()
+        .partition(|e| held.iter().any(|h| h.slot_id == e.slot_id));
+    let after = report.after_backup_slots();
+    let (newer, orphans): (Vec<_>, Vec<_>) = orphans
+        .into_iter()
+        .partition(|e| after.iter().any(|a| a.slot_id == e.slot_id));
+    if !kept.is_empty() {
+        println!(
+            "On the host and another party's — {}, not orphans:",
+            kept.len()
+        );
+        for t in &theirs {
+            let how = if t.named_by_host { "" } else { "may be " };
+            println!("  {:<20} {how}{}  (owned by {})", t.slot_id, t.did, t.owner);
+        }
+        println!("\n  Leave them: removing one would take the DID away from its owner.");
+        if !ours.is_empty() || !newer.is_empty() || !orphans.is_empty() {
+            println!();
+        }
+    }
+    if !ours.is_empty() {
+        println!(
+            "On the host and held by this VTA, but not as `{server_id}`'s — {}, not orphans:",
+            ours.len()
+        );
+        for h in &held {
+            let on = match &h.server_id {
+                Some(server) => format!("recorded on `{server}`"),
+                None => "recorded on no server".into(),
+            };
+            println!("  {:<20} {}  ({on})", h.slot_id, h.did);
+        }
+        println!(
+            "\n  One recorded on no server was detached by a restore, or never registered:\n  \
+             `pnm did-mgmt dids register --did <did> --server {server_id}` attaches it\n  \
+             again. One recorded on another server is a copy; if it is left over,\n  \
+             remove it at the host."
+        );
+        if !newer.is_empty() || !orphans.is_empty() {
+            println!();
+        }
+    }
+    if !newer.is_empty() {
+        let backup = after
+            .iter()
+            .find_map(|a| a.backup_at.as_deref())
+            .map_or_else(
+                || "which does not say when it was made".into(),
+                |at| format!("made at {at}"),
+            );
+        println!(
+            "On the host, and possibly newer than the backup this VTA was restored from\n\
+             ({backup}) — {}, not known to be orphans:",
+            newer.len()
+        );
+        for e in &newer {
+            let did = e.did.as_deref().unwrap_or("(slot never published)");
+            let created = after
+                .iter()
+                .find(|a| a.slot_id == e.slot_id)
+                .map_or("", |a| a.created_at.as_str());
+            println!("  {:<20} {did}  (reserved {created})", e.slot_id);
+        }
+        println!(
+            "\n  This VTA would have no record of a DID created since the backup, and somebody\n  \
+             may be using it. Record who, on the VTA's host with the VTA stopped:\n  \
+             `vta holders set-owner <did> --vta|--service <did> --reason <text>`. When every\n  \
+             slot is accounted for, `vta did-mgmt servers end-restore-protection --reason\n  \
+             <text>` lets the rest be removed as orphans. In an enclave neither command\n  \
+             runs: remove a slot nobody uses at the server."
+        );
+        if !orphans.is_empty() {
+            println!();
+        }
+    }
+    if !orphans.is_empty() {
         println!(
             "On the host but NOT in this VTA — {} orphan(s):",
-            report.host_only.len()
+            orphans.len()
         );
-        for e in &report.host_only {
+        for e in &orphans {
             let did = e.did.as_deref().unwrap_or("(slot never published)");
             let domain = e
                 .domain
@@ -285,10 +367,9 @@ async fn cmd_reconcile(
             println!("  {:<20} {did}{domain}{disabled}", e.slot_id);
         }
         println!(
-            "\n  This VTA holds no update key for these, so nothing can sign a new\n  \
-             version of them. That is what a delete leaves behind when the host\n  \
-             call fails. Remove them on the host, or re-create them here if the\n  \
-             DID is still wanted."
+            "\n  This VTA has no record of these. A delete whose host call failed leaves\n  \
+             one behind. Make sure that nobody uses the DID before you remove one: a\n  \
+             removal cannot be undone."
         );
     }
 

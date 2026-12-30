@@ -387,8 +387,8 @@ What it does:
    store and the operator publishes it wherever (S3, nginx, GitHub
    Pages) later.
 5. Mints the long-term admin DID if `adminTemplate` is set.
-6. Writes the admin ACL row.
-7. Issues a `VtaAuthorizationCredential` signed with the VTA's key.
+6. Issues a `VtaAuthorizationCredential` signed with the VTA's key.
+7. Writes the admin ACL row.
 8. HPKE-seals a `TemplateBootstrapPayload` (integration keys, admin
    keys, webvh log, VTA trust bundle, VC) to the VP holder's X25519
    derivation.

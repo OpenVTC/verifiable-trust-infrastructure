@@ -23,7 +23,7 @@ use vta_sdk::sealed_transfer::{
     generate_ed25519_keypair, open_bundle,
 };
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, SecretVar};
 use crate::keys::seed_store::create_secret_store;
 use crate::setup::VtcKeyBundle;
 use crate::setup::refresh::{Refresh, successor_bundle};
@@ -93,6 +93,17 @@ pub async fn run_refresh(
     bundle_path: PathBuf,
     digest: String,
 ) -> CliResult {
+    // The new bundle could not be kept: the variable is not this command's to
+    // change, and it overrides whatever the file is given.
+    if SecretVar::KeyBundle.value().is_some() {
+        return Err(format!(
+            "{name} supplies this VTC's key bundle, which this command cannot replace. Move the \
+             bundle into a secret-store backend, unset {name}, and run this again; the pending \
+             request still works.",
+            name = SecretVar::KeyBundle.name()
+        )
+        .into());
+    }
     let mut config = AppConfig::load(config_path)?;
     let did = config
         .vtc_did
