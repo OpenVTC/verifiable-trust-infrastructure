@@ -85,6 +85,14 @@ impl BallotBoxChannel for InProcessBox {
             },
         })
     }
+
+    async fn sign(&self, _: &str, _: &str, _: &Value) -> Result<Value, LinkError> {
+        unreachable!("no election here is under a crowd floor")
+    }
+
+    async fn send_signed(&self, _: &str, _: &Value) -> Result<BoxAnswer, LinkError> {
+        unreachable!("no election here is under a crowd floor")
+    }
 }
 
 async fn community(bx: Arc<InProcessBox>) -> TestVtc {
@@ -98,6 +106,7 @@ async fn community(bx: Arc<InProcessBox>) -> TestVtc {
                     operator: "Independent Ballots Ltd".into(),
                     same_operator: false,
                 }],
+                ..Default::default()
             },
             bx,
         )

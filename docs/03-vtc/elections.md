@@ -27,6 +27,11 @@ ballot and never learns whose it is. Linking a voter to a ballot needs the two t
    same_operator = false
    ```
 
+   `[voting] crowd_floor` (default 10, never less) is the fewest parties an election created
+   under `create/0.6` may be put to, unless it is a small group vote — see
+   [The crowd floor](#the-crowd-floor). A version of the service from before this setting does
+   not start with it: take the line out before you go back to one.
+
    `operator` and `same_operator` are shown to every member before they take a ticket
    (`Disclosure`, VTI-VOT-090): the separation above is only as good as the two operators'
    independence, so members are told when one party runs both. The list is host configuration:
@@ -37,20 +42,20 @@ ballot and never learns whose it is. Linking a voter to a ballot needs the two t
 3. Grant `vtc.elections.manage` to whoever runs elections. Community administrators hold it.
 
 The community talks to the ballot box over **TSP, then DIDComm**, signed as itself
-(VTI-VOT-005). It needs its signing key, a DID resolver and messaging up; until then a created
-election stays `pendingRegistration` and is delivered as soon as they are.
+(VTI-VOT-005). It needs its signing key, a DID resolver and messaging up; until then no election
+can be created, because the ballot box is asked first.
 
 ## Running one
 
 | Step | Task | Who |
 |---|---|---|
 | Read the trusted ballot boxes | `vtc/elections/ballot-boxes/list/0.1` | `vtc.elections.manage` |
-| Create from a manifest | `vtc/elections/create/0.5` (0.4 and 0.3 still served) | `vtc.elections.manage` |
-| Read | `vtc/elections/list/0.5` (0.3 still served), `vtc/elections/show/0.6` (0.3 and 0.2 still served) | managers see all; anyone else an election whose roll admits them now — see [Credential rolls](#credential-rolls) for an election put to a member party |
+| Create from a manifest | `vtc/elections/create/0.6`, under a crowd floor (0.5, 0.4 and 0.3 still served, without one) | `vtc.elections.manage` |
+| Read | `vtc/elections/list/0.6` (0.5 and 0.3 still served), `vtc/elections/show/0.9` (0.8, 0.7, 0.6, 0.3 and 0.2 still served) | managers see all; anyone else an election whose roll admits them now — see [Credential rolls](#credential-rolls) for an election put to a member party |
 | Take a ticket | `vtc/elections/tickets/issue/0.3` (0.1 still served) | a party the roll admits, once per election — normally through their VTA (`vta/pcs/voter/register`) |
 | Close early | `vtc/elections/close/0.1` | `vtc.elections.manage`, only where the manifest allows it |
 | Cancel | `vtc/elections/cancel/0.1` | `vtc.elections.manage` |
-| Certify the result | `vtc/elections/certify/0.1` | `vtc.elections.manage`, once the ballot box has tallied |
+| Certify the result | `vtc/elections/certify/0.2` (0.1 still served, for an election without a crowd floor) | `vtc.elections.manage`, once the ballot box has tallied |
 
 Casting is between the member's VTA and the ballot box (`vta/pcs/vote`, then
 `voting/ballot/cast` over HTTPS, the one sessionless door). The community never sees it.
@@ -260,17 +265,77 @@ The manifest must be valid as the ballot box would judge it, this community's ow
 trusted ballot box, and use an identifier the community has not used. A sealed or
 tallied-encrypted manifest names its trustees (`trustees.dids`, `threshold`): at least two, the
 threshold at least two, and neither the community nor the ballot box among them; it allows no
-running totals, and a tallied-encrypted one asks choice questions only (VTI-VOT-061 – 064). The ballot box is asked
-whether it already holds the election, and nothing is created until it answers
-([after a restore](backup-restore.md#elections-stop-issuing-tickets)). It is then recorded and registered **remote first**:
+running totals, and a tallied-encrypted one asks choice questions only (VTI-VOT-061 – 064).
+
+The ballot box is then asked whether it already holds the election. It answers a repeated
+registration as a success, so without asking, a community restored from a backup would create
+afresh an election whose tickets it had issued and lost the record of. If it cannot be asked,
+nothing is created (`unavailable`; `electionRefused` with `ballotBoxUnavailable` for a board's idea
+or a motion): try again once it answers. If it holds this same election, the community takes it back with no more
+tickets issued: see [backup and restore](backup-restore.md#elections-stop-issuing-tickets). If it
+holds another one under the identifier, or this one after it ended, the creation is refused.
+
+A new election is recorded and registered **remote first**:
 `registered` only once the ballot box said so; refused at once means nothing is kept
 (`ballotBoxRefused`); no answer leaves it `pendingRegistration`, and the community's own sweeper
 is the one retry owner, with a capped backoff. No ticket is issued before registration.
 
+### The crowd floor
+
+An election created under `create/0.6` is held to a **crowd floor** for as long as it runs: with
+fewer than that many tickets issued, a result would show how particular people voted. The
+version it was created under decides, and is recorded with the election before anything is sent
+to the ballot box; nothing changes it afterwards.
+
+- **At creation** the community counts who the roll admits now. Fewer than `[voting] crowd_floor`
+  is refused `belowCrowdFloor`, naming the floor.
+- **A small group vote** (`"smallGroup": true`) is for 2 or more parties and fewer than the
+  floor. How each of them voted can be worked out from the result: it is **not secret**, and
+  anyone asked to consent to one is told so. Asked for where the roll is large enough for an
+  ordinary election, or admits fewer than 2, it is refused `smallGroupNotAllowed`. A roll naming
+  a party outside the community cannot be counted: the answer says so
+  (`ext["org.openvtc.elections"]`).
+- **A roll naming one of the community's own groups** with fewer members than the floor is created,
+  and the answer and the consent both say that nothing of the election is disclosed unless that
+  many tickets are issued (VTI-VOT-067; `belowCrowdFloor` in the same `ext`).
+- **Until voting opens** they are counted again each minute. If too few remain, the managers get
+  an [action-list](admin-access.md) item at once; an hour before voting opens the community
+  cancels the election if there are still too few (VTI-VOT-066). If the community was not running
+  in that hour, they are counted when it is back, no ticket is issued before that, and too few of
+  them cancels it even though voting has opened. Not after a restore from a backup: the member list
+  is then an older one, so a vote that has opened is left to a manager. Nobody is counted under a
+  credential roll.
+- **After voting closes** the community keeps a head of the closed board, then states to the
+  ballot box how many tickets it issued (`voting/election/ticket-count/0.1`), once: the number is
+  kept before it is sent, and no other is ever stated. The ballot box discloses nothing before
+  it has it, and nothing ever if it is below the floor; such an election cannot be certified.
+  A count the ballot box refuses is an action-list item, and approving sends the same one again.
+- **After a restore from a backup** the count may be too low, and it cannot be corrected once
+  stated. It waits for a manager to agree to the number: see
+  [backup and restore](backup-restore.md).
+- **The ballot box** is given the manifest without its text where the board is private
+  (VTI-VOT-014). It must serve `voting/election/register/0.5`: a ballot box that does not refuses
+  the creation, and an older version is never tried.
+- **Reading it** takes `vtc/elections/show/0.8` or later, and a ticket `tickets/issue/0.3`; an
+  older version is refused `unsupportedVersion`, naming the one to use. A small group vote needs
+  `vtc/elections/show/0.9`, whose answer says that its votes are not secret
+  (`disclosure.ballotSecrecy: false`). An earlier election that names more than 10,000 listed
+  parties, or more than 64 auditors, is read at `show/0.7`.
+
+Elections created under an earlier version, the ones boards and meetings open among them, have
+no crowd floor. That departs from the specification: see
+[where voting departs from it](../05-design-notes/voting-divergences.md).
+
+**After an upgrade**, an election an earlier build recorded and never heard registered is not
+simply delivered. The ballot box is asked whether it holds it; if it does, the election goes on.
+If not, a manager is asked: approving registers it under the settings it was created with;
+cancel it and create it again for the crowd floor.
+
 ### When written answers are released
 
 A text question's answers are disclosed only once `textReleaseThreshold` ballots are counted,
-and never in a count taken while voting is open (VTI-VOT-065). The threshold may be anything
+and never in a count taken while voting is open (VTI-VOT-065). Under a crowd floor, too few
+ballots for that withhold the whole election, its other questions included. The threshold may be anything
 from 1; 10 or more is advised, and the console's builder starts at 10. A written answer can
 identify its author by what it says or how it is phrased, and the fewer ballots released
 together, the easier that is. So below 10:
@@ -350,7 +415,7 @@ credential's issuer, never the presentation or the credential (VTI-CRD-042).
 **The member party is notified** (VTI-NTF-060, VTI-NTF-061). Once the ballot box has registered
 an election under a roll naming a member party, the community sends that party — and nobody else —
 a `notifications/notify/0.1` of the kind `election`: the community, the election's identifier,
-`vtc/elections/show/0.6` to open it, the party as audience and the voting period, nothing else of
+`vtc/elections/show/0.9` to open it, the party as audience and the voting period, nothing else of
 the election. If the election is cancelled or closed before voting closes, a higher revision
 withdraws it. The election sweeper sends both, through the durable member push; whether the party
 passes it on to its members is the party's decision ([Notifications](../02-vta/notifications.md)).
@@ -458,6 +523,11 @@ An administrator holding `vtc.elections.manage` is asked through the action list
 | the box refused a registration on a later delivery | deliver it again (after fixing what it refused, such as the community's DID in the service's `[communities] allowed`) | it is registered, or cancelled |
 | the box has not answered for a registered election for a day | ask it now | it answers |
 | the box no longer holds an election the community cannot register again | ask it now (after restoring its `journal/`) | it answers for the election |
+| fewer than the crowd floor may vote, before voting opens | count again now | enough may vote, or the election is cancelled |
+| the same, in a vote that was open before a restore from a backup | let the vote go on | enough may vote, or voting closes |
+| the box refused the ticket count | send the same count again; for `alreadyCounted` this changes nothing | the box takes it |
+| voting is over and a restore left the ticket count in doubt | state the number shown, for good | the election is cancelled |
+| the box holds no registration of an election from before an upgrade | register it as it was created | it is cancelled |
 
 Declining dismisses the item for that trouble. A new outage or refusal raises a new item. The
 item names the usual causes: the voting service not running with its configuration, not

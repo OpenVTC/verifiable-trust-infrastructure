@@ -67,7 +67,7 @@ pub async fn get(state: &AppState, election_id: &str) -> Result<Option<PartyNoti
 }
 
 /// The `notifications/notify/0.1` payload for `notice` (VTI-NTF-060): the community as holder,
-/// the election's identifier, `vtc/elections/show/0.6` to open it, the party as audience, the
+/// the election's identifier, `vtc/elections/show/0.9` to open it, the party as audience, the
 /// voting period — and nothing else of the election.
 #[must_use]
 pub fn payload(community: &str, rec: &ElectionRecord, notice: &PartyNotice) -> Value {

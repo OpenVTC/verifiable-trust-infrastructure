@@ -9,7 +9,7 @@
 //! | `vetting.withdrawal.review` | a withdrawn vetting statement leaves a current membership resting on it (`needsReview`) | keep the member | `vtc/members/admin-remove` |
 //! | `vetting.vetter.review` | the sweep revokes an automatic vetter grant because no record is left of how its member was admitted | `vtc/vetting/vetters/grant` | nothing: the grant stays revoked |
 //! | `events.report.review` | a member reports a community event (`vtc/events/report`, VTI-EVT-081), one item per event while open | cancel the event | dismiss the reports |
-//! | `elections.ballotBox.review` | an election's ballot box needs an administrator: its registration unanswered for a day or refused, the box not answering for the registered election for a day, or the box no longer holding the election when the community cannot register it again by itself (`crate::elections::store::box_trouble`), one item per election and trouble | ask the ballot box again (a refused registration is delivered again); stays open while it still fails | dismiss (never raised again for that trouble) |
+//! | `elections.ballotBox.review` | an election's ballot box needs an administrator: its registration unanswered for a day or refused, the box not answering for the registered election for a day, or the box no longer holding the election when the community cannot register it again by itself (`crate::elections::store::box_trouble`); or the crowd floor does (`box_troubles`): too few parties may vote, the ballot box refused the ticket count, a restore from a backup leaves the count or an open vote in doubt, or an election from before an upgrade was never registered; one item per election and trouble | ask the ballot box again (a refused registration is delivered again), count the eligible parties again, let a vote open since before a restore go on, send the same count again, state the count held since a restore, or register the older election as it was created; stays open while it still fails | dismiss (never raised again for that trouble) |
 //! | `rooms.didRetirement.review` | a removed community room is not yet retired by the community's VTA, which refused `rooms/owner/retire/0.1` or could not be asked for more than a day (#3179), one item per room DID | ask the VTA again (`rooms/owner/retire/0.1`); stays open on a refusal | dismiss (never raised again for that DID) |
 //!
 //! No wire task changes. Each item's `typeUri` names a **record type** — never
@@ -373,19 +373,26 @@ async fn resolution(state: &AppState, rec: &ActionRecord) -> Result<Resolution, 
             let id = s("electionId");
             match es::get(state.elections.ks(), &id).await? {
                 None => Resolution::Gone("the election no longer exists".into()),
-                Some(e) => match es::box_trouble(&e, clock::now()) {
-                    // The ballot box answers again, or the election ended: nothing to look at.
-                    None => Resolution::Decided {
-                        approved: true,
-                        by: None,
-                    },
-                    Some(t) if rec.queue_key.as_deref() == Some(&election_box_key(&id, &t)) => {
+                Some(e) => {
+                    let troubles = es::box_troubles(&e, clock::now());
+                    let stands = troubles
+                        .iter()
+                        .any(|t| rec.queue_key.as_deref() == Some(&election_box_key(&id, t)));
+                    if stands {
                         Resolution::Pending
+                    } else if troubles.is_empty() {
+                        // The ballot box answers again, or the election ended: nothing to look
+                        // at.
+                        Resolution::Decided {
+                            approved: true,
+                            by: None,
+                        }
+                    } else {
+                        Resolution::Gone(
+                            "the election's trouble changed; a new item says what it is now".into(),
+                        )
                     }
-                    Some(_) => Resolution::Gone(
-                        "the ballot box's trouble changed; a new item says what it is now".into(),
-                    ),
-                },
+                }
             }
         }
         Act::RoomDidRetirementReview => match state.community_rooms.room(&s("roomId")).await? {
@@ -726,7 +733,14 @@ async fn execute(
             }
             #[cfg(feature = "voting")]
             {
-                crate::elections::ops::ask_box_again(state, &id, clock::now()).await
+                // What is agreed to is this item's trouble, whatever else is wrong by now.
+                let prefix = format!("electionBox:{id}|");
+                let episode = rec
+                    .queue_key
+                    .as_deref()
+                    .and_then(|k| k.strip_prefix(prefix.as_str()))
+                    .unwrap_or_default();
+                crate::elections::ops::ask_box_again(state, &id, episode, clock::now()).await
             }
             #[cfg(not(feature = "voting"))]
             {
@@ -850,6 +864,111 @@ fn election_box_spec(
                  its `journal/` and approve to ask again. Otherwise cancel the election and create \
                  it again; any ballot cast on the lost board is gone with it."
                     .to_string(),
+            )
+        }
+        T::HeldFromBefore { since } => {
+            payload["since"] = json!(at(*since));
+            (
+                "it holds no registration of the election, which was created before this \
+                 community was upgraded. The newer elections have a crowd floor and disclose \
+                 nothing of a vote too small to hide a ballot in; this one was created without \
+                 either, and its settings are not changed."
+                    .to_string(),
+                "Here, approving registers it under the older settings it was created with. To \
+                 hold it under the newer ones, cancel it and create it again."
+                    .to_string(),
+            )
+        }
+        T::BelowCrowdFloor {
+            since,
+            eligible,
+            crowd_floor,
+            cancel_at: None,
+        } => {
+            payload["since"] = json!(at(*since));
+            (
+                format!(
+                    "nothing is wrong with it, but this community was restored from a backup \
+                     while voting was open, and only {eligible} in the restored member list may \
+                     vote in the election, whose crowd floor is {crowd_floor}. Members who joined \
+                     after the backup was taken are missing from that list."
+                ),
+                format!(
+                    "The community does not cancel a vote that has opened because of a restore. \
+                     Here, approving lets it go on; declining dismisses this item, and it goes on \
+                     as well. It issues no more tickets, and with fewer than {crowd_floor} tickets \
+                     nothing of it is ever disclosed. To hold the vote for everyone, cancel the \
+                     election and create it again under another identifier."
+                ),
+            )
+        }
+        T::BelowCrowdFloor {
+            since,
+            eligible,
+            crowd_floor,
+            cancel_at: Some(cancel_at),
+        } => {
+            payload["since"] = json!(at(*since));
+            (
+                format!(
+                    "nothing is wrong with it, but only {eligible} may vote in the election, and \
+                     its crowd floor is {crowd_floor}: below that a ballot could be traced to \
+                     whoever cast it."
+                ),
+                format!(
+                    "The community cancels the election at {} unless enough may vote by then \
+                     (VTI-VOT-066). Here, approving counts them again now; declining dismisses \
+                     this item, and the election is still cancelled then if they are too few. A \
+                     vote for fewer than 10 can be created as a small group vote, whose votes are \
+                     not secret.",
+                    at(*cancel_at)
+                ),
+            )
+        }
+        T::TicketCountRefused {
+            code,
+            message,
+            tickets_issued,
+        } => {
+            payload["code"] = json!(code);
+            payload["message"] = json!(message);
+            (
+                format!(
+                    "voting has closed and it refused the community's count of the tickets it \
+                     issued, {tickets_issued} ({code}). Until it takes the count, nothing of the \
+                     election is disclosed and there is no result."
+                ),
+                "Here, approving sends the same count again; the community never states another. \
+                 If the ballot box already holds a different one (`alreadyCounted`), for instance \
+                 after this community was restored from a backup, sending it again changes \
+                 nothing: the election can never be certified, and the vote has to be held again \
+                 under another identifier."
+                    .to_string(),
+            )
+        }
+        T::CountAfterRestore {
+            since,
+            tickets_issued,
+            crowd_floor,
+        } => {
+            payload["since"] = json!(at(*since));
+            payload["ticketsIssued"] = json!(tickets_issued);
+            (
+                format!(
+                    "nothing is wrong with it, but voting has closed and the community has not \
+                     told it how many tickets were issued. This community was restored from a \
+                     backup taken before voting closed. It holds {tickets_issued}, and any issued \
+                     after the backup are missing from that. Until it is told, nothing of the \
+                     election is disclosed and there is no result."
+                ),
+                format!(
+                    "Here, approving states {tickets_issued}, for good: the ballot box takes one \
+                     count and it is never corrected. Approve only if no ticket was issued after \
+                     the backup was taken. If the number is too low, the election may never be \
+                     certified, and below {crowd_floor} nothing of it is ever disclosed. If you \
+                     cannot tell, leave this item open. Declining dismisses it: no count is ever \
+                     stated, so there is never a result, and the vote has to be held again."
+                ),
             )
         }
     };
@@ -1335,9 +1454,10 @@ pub(crate) async fn reconcile(state: &AppState) -> Result<(), AppError> {
     }
     let now = clock::now();
     for rec in crate::elections::store::all(state.elections.ks()).await? {
-        if let Some(trouble) = crate::elections::store::box_trouble(&rec, now)
-            && !open.contains(&election_box_key(&rec.election_id, &trouble))
-        {
+        for trouble in crate::elections::store::box_troubles(&rec, now) {
+            if open.contains(&election_box_key(&rec.election_id, &trouble)) {
+                continue;
+            }
             // One election's failure leaves the others' items still raised.
             if let Err(e) = raise_election_box(state, &rec, &trouble).await {
                 tracing::warn!(election = %rec.election_id, error = %e,

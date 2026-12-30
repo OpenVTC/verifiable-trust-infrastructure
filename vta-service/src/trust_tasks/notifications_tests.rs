@@ -61,7 +61,7 @@ fn notification(id: &str, revision: u64, status: &str, relayable: bool) -> Value
         "subject": {
             "heldBy": did_for_seed(COMMUNITY).0,
             "id": "board-2027",
-            "openWith": "https://trusttasks.org/spec/vtc/elections/show/0.6",
+            "openWith": "https://trusttasks.org/spec/vtc/elections/show/0.9",
         },
         "audience": did_for_seed(PARTNER).0,
         "status": status,

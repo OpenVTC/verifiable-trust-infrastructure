@@ -325,6 +325,30 @@ pub fn check_registration(
     Ok((crowd, m))
 }
 
+/// A manifest as received, checked as a community checks one it is asked to create with a crowd
+/// floor (`vtc/elections/create/0.6`): the current shape, [`check_registration`]'s rules under a
+/// deployment whose floor is `deployment_floor`, and voting not already closed at `now`. Returns the
+/// rules the election would run under, and its manifest as [`read_manifest`] reads it.
+///
+/// Everything a community checks that needs nothing but the manifest and the clock, as
+/// [`rules::check_new_manifest`] is for the versions before. The caller validates `manifest`
+/// against the schema first.
+///
+/// # Errors
+/// As [`check_registration`]; [`RuleError::InvalidManifest`] also for one whose voting has already
+/// closed.
+pub fn check_new_election(
+    manifest: &Value,
+    deployment_floor: u64,
+    now: std::time::SystemTime,
+) -> Result<(CrowdRules, Manifest), RuleError> {
+    rules::require_current_manifest(manifest)?;
+    let floor = CrowdRules::for_deployment(manifest, deployment_floor)?.crowd_floor();
+    let (crowd, m) = check_registration(manifest, floor, None)?;
+    rules::check_not_closed(&m, now)?;
+    Ok((crowd, m))
+}
+
 /// Whether the manifest asks a text question, so that its `textReleaseThreshold` applies.
 pub(crate) fn asks_text(m: &Manifest) -> bool {
     m.questions

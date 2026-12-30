@@ -52,6 +52,18 @@ pub trait BallotBoxChannel: Send + Sync {
         type_uri: &str,
         payload: &Value,
     ) -> Result<BoxAnswer, LinkError>;
+
+    /// `payload` as a signed `type_uri` request to `ballot_box`, not sent: for a request that is
+    /// kept before it is first sent, so the very same one can be sent again.
+    async fn sign(
+        &self,
+        ballot_box: &str,
+        type_uri: &str,
+        payload: &Value,
+    ) -> Result<Value, LinkError>;
+
+    /// Send a request [`Self::sign`] made, exactly as it is, and wait for its answer.
+    async fn send_signed(&self, ballot_box: &str, request: &Value) -> Result<BoxAnswer, LinkError>;
 }
 
 /// [`BallotBoxChannel`] over this VTC's messaging.
@@ -70,18 +82,43 @@ impl BallotBoxChannel for BallotBoxLink {
         let reply = self
             .peers
             .exchange(ballot_box, type_uri, payload, REPLY_TIMEOUT)
-            .await
-            .map_err(|e| match e {
-                PeerError::Transient(m) => LinkError::Unavailable(m),
-                PeerError::NoMatchingProtocol(m) => LinkError::NoMatchingProtocol(m),
-            })?;
-        let document = serde_json::to_value(&reply).unwrap_or(Value::Null);
-        Ok(classify(
-            &reply.type_uri.to_string(),
-            reply.payload,
-            document,
-        ))
+            .await?;
+        Ok(answer_of(reply))
     }
+
+    async fn sign(
+        &self,
+        ballot_box: &str,
+        type_uri: &str,
+        payload: &Value,
+    ) -> Result<Value, LinkError> {
+        let doc = self.peers.sign(ballot_box, type_uri, payload).await?;
+        serde_json::to_value(&doc).map_err(|e| LinkError::Unavailable(format!("serialize: {e}")))
+    }
+
+    async fn send_signed(&self, ballot_box: &str, request: &Value) -> Result<BoxAnswer, LinkError> {
+        let doc = serde_json::from_value(request.clone())
+            .map_err(|e| LinkError::Unavailable(format!("a kept request does not read: {e}")))?;
+        let reply = self
+            .peers
+            .exchange_signed(ballot_box, &doc, REPLY_TIMEOUT)
+            .await?;
+        Ok(answer_of(reply))
+    }
+}
+
+impl From<PeerError> for LinkError {
+    fn from(e: PeerError) -> Self {
+        match e {
+            PeerError::Transient(m) => Self::Unavailable(m),
+            PeerError::NoMatchingProtocol(m) => Self::NoMatchingProtocol(m),
+        }
+    }
+}
+
+fn answer_of(reply: trust_tasks_rs::TrustTask<Value>) -> BoxAnswer {
+    let document = serde_json::to_value(&reply).unwrap_or(Value::Null);
+    classify(&reply.type_uri.to_string(), reply.payload, document)
 }
 
 /// A reply document as an answer: a `#response` is success, anything else (a

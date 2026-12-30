@@ -5727,6 +5727,18 @@ fn witnesses() -> Vec<Witness> {
             "vti_vot_026_a_foreign_untrusted_did_is_refused_at_create"
         ),
         witness!(
+            s::elections::create::v0_6::error_codes::BELOW_CROWD_FLOOR,
+            crate::trust_tasks::election_tasks::CREATE_ERR_BELOW_CROWD_FLOOR,
+            "election_tasks/crowd.rs",
+            "vti_vot_066_067_the_eligible_parties_decide_what_may_be_created"
+        ),
+        witness!(
+            s::elections::create::v0_6::error_codes::SMALL_GROUP_NOT_ALLOWED,
+            crate::trust_tasks::election_tasks::CREATE_ERR_SMALL_GROUP_NOT_ALLOWED,
+            "election_tasks/crowd.rs",
+            "vti_vot_066_067_the_eligible_parties_decide_what_may_be_created"
+        ),
+        witness!(
             s::elections::tickets::issue::v0_3::error_codes::PRESENTATION_REQUIRED,
             crate::trust_tasks::election_tasks::ISSUE_ERR_PRESENTATION_REQUIRED,
             "election_tasks.rs",

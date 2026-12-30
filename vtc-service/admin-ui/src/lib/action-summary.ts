@@ -175,6 +175,8 @@ export const PINNED_TEMPLATE_DIGESTS: Readonly<Record<string, string>> = Object.
     "zQmR79wDEhh2mEJLRAbTgWiYWgtEby8xcwzEQFQQJ63mqZs",
   [pinKey("election.binding.create", `${SPEC}/vtc/elections/create/0.5`)]:
     "zQmVDaP58EusQDuDEKJ9TU289EvDHpbQwdYbzZhZoF5BSEE",
+  [pinKey("election.binding.create", `${SPEC}/vtc/elections/create/0.6`)]:
+    "zQmPhCB9cFvVwaEUCotnGDyxyAPZTQhwabsrYi7CGwWYqvk",
   // Widening a member-directory field (VTI-DIR-024).
   [pinKey("directory.field.widen", `${SPEC}/vtc/directory/fields/update/0.1`)]:
     "zQmafxMMkTfH4kb9QgoUQEJtUs4tuZFvqM8nxhjEawj6vYZ",

@@ -666,7 +666,7 @@ mod registrar {
 
     use super::Refusal;
     use crate::elections::gate::Acting;
-    use crate::elections::ops::{self as eops, CheckedManifest, CreateError};
+    use crate::elections::ops::{self as eops, CheckedManifest, CreateError, CreateUnder};
     use crate::server::AppState;
 
     impl From<CreateError> for Refusal {
@@ -691,6 +691,10 @@ mod registrar {
                     code: "electionExists".into(),
                     message: "an election with this identifier exists".into(),
                 },
+                // Asked only of an election under a crowd floor, which a motion's is not.
+                CreateError::BelowCrowdFloor { .. } | CreateError::SmallGroupNotAllowed { .. } => {
+                    Refusal::Template("the community's crowd floor does not allow it".into())
+                }
                 CreateError::BallotBoxRefused { code, message } => {
                     Refusal::Election { code, message }
                 }
@@ -716,7 +720,7 @@ mod registrar {
         manifest: &Value,
         now: SystemTime,
     ) -> Result<CheckedManifest, Refusal> {
-        Ok(eops::check_create(state, acting, manifest, now).await?)
+        Ok(eops::check_create(state, acting, manifest, CreateUnder::Earlier, now).await?)
     }
 
     /// Create the checked election, as `vtc/elections/create` would — never parked, since it is
@@ -729,14 +733,15 @@ mod registrar {
         checked: CheckedManifest,
         now: SystemTime,
     ) -> Result<(), Refusal> {
-        let rec = eops::create(state, acting, requester, manifest, checked, None, now).await?;
+        let rec = eops::create(state, acting, requester, manifest, checked, None, now)
+            .await?
+            .rec;
         if let Some(writer) = state.audit_writer.as_ref() {
             let event = AuditEvent::ElectionChanged(ElectionChangedData {
                 election_id: rec.election_id.clone(),
                 change: "created".into(),
                 manifest_digest: Some(rec.manifest_digest.clone()),
                 binding: Some(false),
-                action_id: None,
                 ballot_box_answer: Some(
                     if rec.is_registered() {
                         "success"
@@ -745,12 +750,7 @@ mod registrar {
                     }
                     .into(),
                 ),
-                roll_member_of: None,
-                reason: None,
-                head_tree_size: None,
-                head_root_hash: None,
-                result_digest: None,
-                attestation_issuers: Vec::new(),
+                ..ElectionChangedData::default()
             });
             writer
                 .write(requester, None, event)

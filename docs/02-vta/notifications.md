@@ -119,7 +119,7 @@ registered the election, and withdraws the notification (a higher revision, `sta
 withdrawn`) if the election is cancelled or closed before voting closes (VTI-NTF-060/061): the
 community's own list never shows such an election to the party's members, and the community
 holds no record of them. The notification names the community (`heldBy`), the `electionId`,
-`vtc/elections/show/0.6`, the party (`audience`) and the voting period, and nothing else.
+`vtc/elections/show/0.9`, the party (`audience`) and the voting period, and nothing else.
 
 At the VTC the notice is recorded before it is sent and the election sweeper is its only
 sender, through the durable member push (`docs/03-vtc/elections.md`).

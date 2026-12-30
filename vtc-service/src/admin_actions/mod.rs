@@ -4456,9 +4456,10 @@ pub(crate) async fn sign_requests(
         Act::ElectionBallotBoxReview => (
             "electionBallotBoxReview",
             json!({ "electionId": rec.subject }),
-            "Approving asks the election's ballot box again now (a refused registration is \
-             delivered again); declining dismisses this item, and the community keeps asking by \
-             itself.",
+            "Approving tries again now what the item names: the election's ballot box is asked \
+             again (a refused registration is delivered again), the eligible parties are counted \
+             again, or an election from before an upgrade is registered as it was created. \
+             Declining dismisses this item, and the community keeps asking by itself.",
         ),
         Act::DirectAdmission => (
             "memberAdmission",

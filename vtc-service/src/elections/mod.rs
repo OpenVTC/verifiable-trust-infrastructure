@@ -21,6 +21,8 @@
 //! records ([`store`]) and the link are always built: the action list pins a parked binding
 //! election to its record, whatever the build.
 
+#[cfg(feature = "voting")]
+pub mod crowd;
 pub mod gate;
 pub mod link;
 pub mod store;
@@ -43,18 +45,57 @@ use serde::{Deserialize, Serialize};
 use crate::store::KeyspaceHandle;
 
 /// `[voting]` in `config.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VotingConfig {
     /// The voting services this community will register an election with (VTI-VOT-082). Host
     /// configuration: a change is a config edit and a restart, never a task.
     #[serde(default)]
     pub trusted_ballot_boxes: Vec<TrustedBallotBox>,
+    /// The crowd floor of every election created under `vtc/elections/create/0.6` that is not a
+    /// small group vote: the least number of parties that must be eligible, and of tickets that
+    /// must be issued, for anything of it ever to be disclosed (VTI-CRD-053, VTI-VOT-066). At
+    /// least 10; a lower one is refused when the configuration is read.
+    #[serde(
+        default = "default_crowd_floor",
+        deserialize_with = "crowd_floor_in_range"
+    )]
+    pub crowd_floor: u64,
+}
+
+/// The least crowd floor a deployment may state, and the default (VTI-CRD-053).
+pub const DEFAULT_CROWD_FLOOR: u64 = 10;
+/// The highest `voting/election/register/0.5` carries.
+const HIGHEST_CROWD_FLOOR: u64 = 1_000_000;
+
+fn default_crowd_floor() -> u64 {
+    DEFAULT_CROWD_FLOOR
+}
+
+fn crowd_floor_in_range<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let floor = u64::deserialize(d)?;
+    if (DEFAULT_CROWD_FLOOR..=HIGHEST_CROWD_FLOOR).contains(&floor) {
+        return Ok(floor);
+    }
+    Err(serde::de::Error::custom(format!(
+        "[voting] crowd_floor is {floor}; it is {DEFAULT_CROWD_FLOOR} to {HIGHEST_CROWD_FLOOR} \
+         (VTI-CRD-053). A vote among fewer people is created as a small group vote, not by \
+         lowering the floor"
+    )))
+}
+
+impl Default for VotingConfig {
+    fn default() -> Self {
+        Self {
+            trusted_ballot_boxes: Vec::new(),
+            crowd_floor: DEFAULT_CROWD_FLOOR,
+        }
+    }
 }
 
 impl VotingConfig {
     pub fn is_empty(&self) -> bool {
-        self.trusted_ballot_boxes.is_empty()
+        *self == Self::default()
     }
 
     /// The trusted ballot box `did`, compared verbatim.
@@ -134,13 +175,16 @@ impl Elections {
 
     /// After a restore, close ticket issuance for good on every election that could have issued
     /// a ticket since the backup was taken: one whose registration has opened and whose voting
-    /// has not closed, by a clock up to [`RESTORE_CLOCK_MARGIN`] off. One the backup holds as
-    /// refused by its ballot box may have been registered since, and is closed too. The ticket
-    /// records of that gap are not in the backup, so their holders would be issued a second
-    /// ticket and could cast twice (VTI-VOT-022). An election whose registration has not opened
-    /// issued nothing in the gap and stays as it was. Runs whether or not this build serves
-    /// elections: a later one that does must not issue either. Durable when it returns. Returns
-    /// the elections closed.
+    /// had not closed when it was taken, by a clock up to [`RESTORE_CLOCK_MARGIN`] off. The ticket
+    /// records of that gap are not in the backup, so their holders would be issued a second ticket
+    /// and could cast twice (VTI-VOT-022). An election whose registration has not opened issued
+    /// nothing in the gap and stays as it was.
+    /// Neither did one the backup holds as closed or counted. The restored count of the others may
+    /// be too low, so it is not stated to the ballot box until a manager agrees to it
+    /// ([`store::BoxTrouble::CountAfterRestore`]). An election the backup holds as refused by its
+    /// ballot box may have been registered in the gap too, and is closed like the others. Runs
+    /// whether or not this build serves elections: a later one that does must not issue either.
+    /// Durable when it returns. Returns the elections closed.
     ///
     /// # Errors
     /// A store failure; the elections closed before it stay closed.
@@ -159,10 +203,16 @@ impl Elections {
             ) && !rec.issuance_stopped
                 && rec.issuance_closed_by_restore.is_none()
                 && may_have_opened(&rec, now)
-                && now < rec.voting_closes + RESTORE_CLOCK_MARGIN;
+                // Closed since the backup: nothing more is issued, but its count is still to come.
+                && (now < rec.voting_closes + RESTORE_CLOCK_MARGIN
+                    || (rec.crowd_floor().is_some() && rec.ticket_count.is_none()));
             if issuing {
+                // Exact from here on, since no ticket is issued after this: it is what the manager
+                // is shown.
+                let issued = store::tickets_issued(ks, &rec).await?;
                 store::update(ks, &rec.election_id, |cur| {
                     cur.issuance_closed_by_restore = Some(now);
+                    cur.tickets_issued = issued;
                 })
                 .await?;
                 closed.push(rec.election_id);
@@ -237,4 +287,22 @@ const RESTORE_CLOCK_MARGIN: std::time::Duration = std::time::Duration::from_secs
 /// Whether a ticket may have been issued for `rec` before `now` by a clock ahead of this one.
 pub(crate) fn may_have_opened(rec: &store::ElectionRecord, now: SystemTime) -> bool {
     now + RESTORE_CLOCK_MARGIN >= rec.registration_opens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vti_crd_053_a_crowd_floor_below_ten_is_refused_when_the_configuration_is_read() {
+        let read = |t: &str| toml::from_str::<VotingConfig>(t);
+        assert_eq!(read("").unwrap().crowd_floor, 10);
+        assert!(read("").unwrap().is_empty());
+        assert_eq!(read("crowd_floor = 25").unwrap().crowd_floor, 25);
+        assert!(!read("crowd_floor = 25").unwrap().is_empty());
+        for bad in [0, 2, 9, 1_000_001] {
+            let why = read(&format!("crowd_floor = {bad}")).unwrap_err();
+            assert!(why.to_string().contains("VTI-CRD-053"), "{why}");
+        }
+    }
 }

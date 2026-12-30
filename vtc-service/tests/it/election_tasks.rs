@@ -28,9 +28,12 @@ use vti_voting::{
     election::{Election, ElectionId},
     rules::{digest_from_multibase, digest_multibase},
     scheme::VotingParams,
-    service::{BallotBox, Caller, ElectionVersion},
+    service::{BallotBox, Caller, ElectionVersion, TaskVersion},
     voter::{Ticket, Voter},
 };
+
+/// Elections under a crowd floor (`create/0.6`).
+mod crowd;
 
 use crate::common::signed::{admin, call, party_with_role, payload, post, signed_to};
 
@@ -100,8 +103,9 @@ fn ballot_box_accepted_ids() -> (
     (dir, store, ks)
 }
 
-/// The current version of each `vtc/elections/*` task: create at 0.5 and show at 0.7 (the
-/// voting/_shared/0.4 manifest), list at 0.6, tickets/issue at 0.3, the rest at 0.1.
+/// The version of each `vtc/elections/*` task an election without a crowd floor is run at:
+/// create at 0.5 and show at 0.7 (the voting/_shared/0.4 manifest), list at 0.6, tickets/issue
+/// at 0.3, the rest at 0.1.
 fn uri(task: &str) -> String {
     let version = match task {
         "create" => "0.5",
@@ -134,6 +138,8 @@ enum Tamper {
     /// The trustees' dealings served without their proofs — as a dealing the ballot box made in
     /// a trustee's name would have to be, since it cannot sign as one.
     UnsignedStep,
+    /// A committed ballot revealed as another, the head recomputed over it.
+    Reveal,
 }
 
 /// The real ballot box, in process.
@@ -141,6 +147,8 @@ struct InProcessBox {
     bb: Mutex<BallotBox>,
     up: AtomicBool,
     refuse: AtomicBool,
+    /// Refuse `voting/election/register` alone.
+    refuse_registration: AtomicBool,
     /// Seconds the box's clock runs ahead of the test's.
     ahead: AtomicI64,
     tamper: Mutex<Tamper>,
@@ -154,14 +162,22 @@ struct InProcessBox {
     registered_at: Mutex<Vec<String>>,
     /// Answer everything but `voting/election/register`, which is lost on its way.
     lose_registration: AtomicBool,
-    /// Refuse `voting/election/register` alone.
-    refuse_registration: AtomicBool,
     /// Act on `voting/election/close` and `voting/election/cancel`, and lose the answer.
     lose_end_answer: AtomicBool,
     /// Hold every `voting/election/close` that arrives until this is notified.
     hold_close: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// How many `voting/election/close` requests arrived.
     closes: AtomicI64,
+    /// Every request sent, as `<slug>/<version>`, in order.
+    asked: Mutex<Vec<String>>,
+    /// Every `voting/election/ticket-count` document that arrived.
+    counts: Mutex<Vec<Value>>,
+    /// Take the ticket count, and lose the answer.
+    lose_count_answer: AtomicBool,
+    /// Lose the answer to every `voting/election/show`.
+    lose_show: AtomicBool,
+    /// Hold every request of this task that arrives until this is notified.
+    hold: Mutex<Option<(&'static str, Arc<tokio::sync::Notify>)>>,
     /// The next `voting/election/show` answers only once this is notified.
     hold_show: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// How many `voting/election/show` requests arrived.
@@ -176,16 +192,21 @@ impl InProcessBox {
             bb: Mutex::new(BallotBox::new(BOX)),
             up: AtomicBool::new(true),
             refuse: AtomicBool::new(false),
+            refuse_registration: AtomicBool::new(false),
             ahead: AtomicI64::new(0),
             tamper: Mutex::new(Tamper::None),
             signer: Mutex::new(None),
             register_0_2_only: AtomicBool::new(false),
             registered_at: Mutex::new(Vec::new()),
             lose_registration: AtomicBool::new(false),
-            refuse_registration: AtomicBool::new(false),
             lose_end_answer: AtomicBool::new(false),
             hold_close: Mutex::new(None),
             closes: AtomicI64::new(0),
+            asked: Mutex::new(Vec::new()),
+            counts: Mutex::new(Vec::new()),
+            lose_count_answer: AtomicBool::new(false),
+            lose_show: AtomicBool::new(false),
+            hold: Mutex::new(None),
             hold_show: Mutex::new(None),
             shows: AtomicI64::new(0),
             bare_unknown: AtomicBool::new(false),
@@ -213,13 +234,26 @@ impl InProcessBox {
             .expect("the ballot box admits the cast");
     }
 
+    /// How many requests of `task` (`<slug>/<version>`) arrived.
+    fn asked_for(&self, task: &str) -> usize {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().filter(|t| *t == task).count()
+    }
+
     /// Every entry, tampered as set, and the root over them.
-    fn entries(&self, bb: &mut BallotBox, sel: &Value, now: SystemTime) -> Vec<Value> {
+    fn entries(
+        &self,
+        bb: &mut BallotBox,
+        at: TaskVersion,
+        sel: &Value,
+        now: SystemTime,
+    ) -> Vec<Value> {
         let mut read = sel.clone();
         read["from"] = json!(0);
         read["limit"] = json!(1000);
         let all = bb
-            .board_read(
+            .board_read_at(
+                at,
                 Caller::Did(sel["community"].as_str().unwrap_or_default()),
                 &read,
                 now,
@@ -237,6 +271,12 @@ impl InProcessBox {
         {
             let choice = &mut cast["cast"]["ballot"]["answers"][0]["choice"][0];
             *choice = json!(if choice == "alice" { "bob" } else { "alice" });
+        }
+        if tamper == Tamper::Reveal
+            && let Some(e) = entries.iter_mut().find(|e| e["kind"] == "revealedCast")
+        {
+            let text = e.to_string().replace("alice", "bob");
+            *e = serde_json::from_str(&text).unwrap();
         }
         if tamper == Tamper::UnsignedStep {
             for e in entries.iter_mut().filter(|e| {
@@ -278,6 +318,7 @@ impl BallotBoxChannel for InProcessBox {
             .strip_prefix(SPEC)
             .and_then(|t| t.rsplit_once('/'))
             .expect("a voting task");
+        self.asked.lock().unwrap().push(format!("{slug}/{version}"));
         if slug == "voting/election/register" {
             self.registered_at.lock().unwrap().push(version.to_string());
             if version != "0.2" && self.register_0_2_only.load(Ordering::SeqCst) {
@@ -289,6 +330,15 @@ impl BallotBoxChannel for InProcessBox {
             if self.lose_registration.load(Ordering::SeqCst) {
                 return Err(LinkError::Unavailable("lost for the test".into()));
             }
+        }
+        let hold = self.hold.lock().unwrap().clone();
+        if let Some((task, hold)) = hold
+            && task == slug
+        {
+            hold.notified().await;
+        }
+        if slug == "voting/election/show" && self.lose_show.load(Ordering::SeqCst) {
+            return Err(LinkError::Unavailable("lost for the test".into()));
         }
         if slug == "voting/election/close" {
             self.closes.fetch_add(1, Ordering::SeqCst);
@@ -331,66 +381,74 @@ impl BallotBoxChannel for InProcessBox {
         };
         let now = self.now();
         let tamper = *self.tamper.lock().unwrap();
-        let out = {
-            let mut bb = self.bb.lock().unwrap();
-            match slug {
-                "voting/election/register" => bb.register_at(
-                    match version {
-                        "0.2" => ElectionVersion::V0_2,
-                        "0.3" => ElectionVersion::V0_3,
-                        _ => ElectionVersion::V0_4,
-                    },
-                    signer,
-                    payload,
-                    now,
-                ),
-                "voting/trustees/authorize" => {
-                    bb.trustees_authorize(signer, authorization.as_ref().unwrap(), now)
-                }
-                "voting/election/close" => bb.close(signer, payload, now),
-                "voting/election/show" => bb.show_at(
-                    match version {
-                        "0.2" => ElectionVersion::V0_2,
-                        "0.3" => ElectionVersion::V0_3,
-                        _ => ElectionVersion::V0_4,
-                    },
-                    Caller::Did(signer),
-                    payload,
-                    now,
-                ),
-                "voting/election/cancel" => bb.cancel(signer, payload, now),
-                "voting/board/head" => {
-                    bb.board_head(Caller::Did(signer), payload, now)
+        // Each task as its own version answers it (`service::TaskVersion`).
+        let at = match (slug, version) {
+            ("voting/board/read", "0.3") => TaskVersion::V0_5,
+            ("voting/board/read", _) => TaskVersion::Earlier,
+            (_, "0.2") => TaskVersion::V0_5,
+            _ => TaskVersion::Earlier,
+        };
+        let out =
+            {
+                let mut bb = self.bb.lock().unwrap();
+                match slug {
+                    "voting/election/register" => bb.register_at(
+                        match version {
+                            "0.2" => ElectionVersion::V0_2,
+                            "0.3" => ElectionVersion::V0_3,
+                            "0.4" => ElectionVersion::V0_4,
+                            _ => ElectionVersion::V0_5,
+                        },
+                        signer,
+                        payload,
+                        now,
+                    ),
+                    "voting/trustees/authorize" => {
+                        bb.trustees_authorize(signer, authorization.as_ref().unwrap(), now)
+                    }
+                    "voting/election/close" => bb.close_at(at, signer, payload, now),
+                    "voting/election/show" => bb.show_at(
+                        match version {
+                            "0.2" => ElectionVersion::V0_2,
+                            "0.3" => ElectionVersion::V0_3,
+                            "0.4" => ElectionVersion::V0_4,
+                            _ => ElectionVersion::V0_5,
+                        },
+                        Caller::Did(signer),
+                        payload,
+                        now,
+                    ),
+                    "voting/election/cancel" => bb.cancel(signer, payload, now),
+                    "voting/board/head" => bb
+                        .board_head_at(at, Caller::Did(signer), payload, now)
                         .map(|mut h| {
-                            if tamper == Tamper::ForgeCast {
+                            if matches!(tamper, Tamper::ForgeCast | Tamper::Reveal) {
                                 h["head"]["rootHash"] =
-                                    json!(root_of(&self.entries(&mut bb, payload, now)));
+                                    json!(root_of(&self.entries(&mut bb, at, payload, now)));
                             }
                             h
-                        })
-                }
-                "voting/board/read" => {
-                    bb.board_read(Caller::Did(signer), payload, now)
+                        }),
+                    "voting/board/read" => bb
+                        .board_read_at(at, Caller::Did(signer), payload, now)
                         .map(|mut r| {
-                            let entries = self.entries(&mut bb, payload, now);
+                            let entries = self.entries(&mut bb, at, payload, now);
                             for page_entry in r["entries"].as_array_mut().unwrap() {
                                 let i = page_entry["index"].as_u64().unwrap() as usize;
                                 page_entry["entry"] = entries[i].clone();
                             }
                             r
-                        })
+                        }),
+                    "voting/result/show" => bb
+                        .result_at(at, Caller::Did(signer), payload, now)
+                        .map(|mut r| {
+                            if tamper == Tamper::Result {
+                                r["result"]["questions"][0]["choice"]["alice"] = json!(99);
+                            }
+                            r
+                        }),
+                    other => panic!("the community sent {other}"),
                 }
-                "voting/result/show" => {
-                    bb.result(Caller::Did(signer), payload, now).map(|mut r| {
-                        if tamper == Tamper::Result {
-                            r["result"]["questions"][0]["choice"]["alice"] = json!(99);
-                        }
-                        r
-                    })
-                }
-                other => panic!("the community sent {other}"),
-            }
-        };
+            };
         if matches!(slug, "voting/election/close" | "voting/election/cancel")
             && self.lose_end_answer.load(Ordering::SeqCst)
         {
@@ -411,20 +469,74 @@ impl BallotBoxChannel for InProcessBox {
                 message: "bare".into(),
             });
         }
-        Ok(match out {
-            Ok(p) => BoxAnswer::Success {
-                document: json!({ "type": format!("{type_uri}#response"), "payload": p }),
-                payload: p,
+        Ok(answered(slug, type_uri, out))
+    }
+
+    async fn sign(
+        &self,
+        ballot_box: &str,
+        type_uri: &str,
+        payload: &Value,
+    ) -> Result<Value, LinkError> {
+        let mut doc = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": type_uri,
+            "issuer": payload["community"],
+            "recipient": ballot_box,
+            "issuedAt": stamp(SystemTime::now()),
+            "payload": payload,
+        });
+        let key = self.signer.lock().unwrap().clone();
+        if let Some(key) = key {
+            key.sign_operational_doc(&mut doc).await.unwrap();
+        }
+        Ok(doc)
+    }
+
+    async fn send_signed(&self, ballot_box: &str, request: &Value) -> Result<BoxAnswer, LinkError> {
+        assert_eq!(ballot_box, BOX);
+        if !self.up.load(Ordering::SeqCst) {
+            return Err(LinkError::Unavailable("down".into()));
+        }
+        let type_uri = request["type"].as_str().unwrap();
+        assert_eq!(
+            type_uri,
+            format!("{SPEC}voting/election/ticket-count/0.1"),
+            "only the ticket count is signed before it is sent"
+        );
+        self.counts.lock().unwrap().push(request.clone());
+        let now = self.now();
+        let out =
+            self.bb
+                .lock()
+                .unwrap()
+                .ticket_count(request["issuer"].as_str().unwrap(), request, now);
+        if self.lose_count_answer.load(Ordering::SeqCst) {
+            return Err(LinkError::Unavailable("no reply".into()));
+        }
+        Ok(answered("voting/election/ticket-count", type_uri, out))
+    }
+}
+
+/// What the ballot box answered, as the link reads it.
+fn answered(
+    slug: &str,
+    type_uri: &str,
+    out: Result<Value, vti_voting::service::Failure>,
+) -> BoxAnswer {
+    match out {
+        Ok(p) => BoxAnswer::Success {
+            document: json!({ "type": format!("{type_uri}#response"), "payload": p }),
+            payload: p,
+        },
+        Err(f) => BoxAnswer::Refused {
+            code: if f.standard {
+                f.local.to_string()
+            } else {
+                format!("{slug}:{}", f.local)
             },
-            Err(f) => BoxAnswer::Refused {
-                code: if f.standard {
-                    f.local.to_string()
-                } else {
-                    format!("{slug}:{}", f.local)
-                },
-                message: f.reason,
-            },
-        })
+            message: f.reason,
+        },
     }
 }
 
@@ -439,6 +551,7 @@ async fn community(bx: Arc<InProcessBox>) -> TestVtc {
                     operator: "Independent Ballots Ltd".into(),
                     same_operator: false,
                 }],
+                ..Default::default()
             },
             bx,
         )
@@ -467,6 +580,7 @@ async fn keyed_community(bx: Arc<InProcessBox>) -> (TestVtc, String) {
                     operator: "Independent Ballots Ltd".into(),
                     same_operator: false,
                 }],
+                ..Default::default()
             },
             bx,
         )
@@ -536,7 +650,11 @@ async fn read_election(tv: &TestVtc, reader: &Party, id: &str) -> Ballot {
 async fn read_election_of(tv: &TestVtc, reader: &Party, id: &str, community: &str) -> Ballot {
     let (status, shown) = call(tv, reader, &uri("show"), json!({ "electionId": id })).await;
     assert_eq!(status, StatusCode::OK, "{shown}");
-    let shown = payload(&shown);
+    ballot_of(payload(&shown), id, community)
+}
+
+/// What a voter's agent needs of an election, from what `show` answered.
+fn ballot_of(shown: &Value, id: &str, community: &str) -> Ballot {
     let hvk =
         vti_vetting_pcs::scheme::dec(shown["parameters"]["votingKey"].as_str().unwrap()).unwrap();
     let digest = shown["manifestDigest"].as_str().unwrap().to_string();
@@ -940,11 +1058,19 @@ async fn a_restore_closes_ticket_issuance_on_an_election_that_was_issuing() {
     later["votingClosesAt"] = json!(stamp(now + clock::days(3)));
     let (status, doc) = create(&tv, &chair, later.clone()).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
-    // By a clock a few minutes ahead of this one, its registration has opened.
+    // By this host's clock its tickets open in a minute, and the other's voting closed one ago: by
+    // the clock of the host that was backed up, both may have been issuing.
     later["electionId"] = json!("soon");
-    later["registrationOpensAt"] = json!(stamp(now + clock::minutes(3)));
+    later["registrationOpensAt"] = json!(stamp(now + clock::minutes(1)));
     let (status, doc) = create(&tv, &chair, later).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
+    let (status, doc) = create(&tv, &chair, manifest("just-closed", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    vtc_service::elections::store::update(tv.state.elections.ks(), "just-closed", |rec| {
+        rec.voting_closes = now - clock::minutes(1);
+    })
+    .await
+    .unwrap();
 
     let b = read_election(&tv, &alice, "agm").await;
     take_ticket(&tv, &alice, &b).await;
@@ -981,6 +1107,10 @@ async fn a_restore_closes_ticket_issuance_on_an_election_that_was_issuing() {
         .unwrap()
         .unwrap();
     assert_eq!(later.issuance_closed_by_restore, None);
+    for id in ["soon", "just-closed"] {
+        let rec = vtc_service::elections::store::get(ks, id).await.unwrap();
+        assert!(rec.unwrap().issuance_closed_by_restore.is_some(), "{id}");
+    }
 }
 
 /// `who` asks for a ticket under fresh keys, as a member's agent that lost its own would.
@@ -2272,6 +2402,7 @@ async fn an_open_election_runs_against_a_real_ballot_box_over_a_mediator() {
             operator: "E2E Ballots".into(),
             same_operator: false,
         }],
+        ..Default::default()
     };
     let tv = &h.vtc;
     let chair = admin(tv).await;
@@ -2378,14 +2509,87 @@ async fn an_open_election_runs_against_a_real_ballot_box_over_a_mediator() {
 /// on it, counted once, and the community never saw it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_votes_from_pnm_through_their_own_vta() {
+    a_member_votes_from_pnm(Rules::Earlier).await;
+}
+
+/// The same, for an election held to a crowd floor: `pnm` and the VTA read it at `show/0.9`, the
+/// ballot box is told how many tickets were issued over the mediator, in a request this
+/// community signed, and only then is there a result to certify (VTI-VOT-066, VTI-VOT-072).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vti_vot_066_a_member_votes_from_pnm_in_an_election_under_a_crowd_floor() {
+    a_member_votes_from_pnm(Rules::CrowdFloor).await;
+}
+
+/// The same, for a small group vote of two: whoever reads it is told that it is not secret, no
+/// ticket is taken until the member confirms that they accept it, and its published result says
+/// what it is (VTI-VOT-067).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vti_vot_067_two_members_hold_a_small_group_vote_from_pnm() {
+    a_member_votes_from_pnm(Rules::SmallGroup).await;
+}
+
+/// What the election of [`a_member_votes_from_pnm`] is created under.
+#[derive(Clone, Copy, PartialEq)]
+enum Rules {
+    Earlier,
+    CrowdFloor,
+    SmallGroup,
+}
+
+/// One of `pnm`'s commands. Made by a function of its own and kept on the heap: the futures are
+/// large, and those of several together in one test's frame outgrow its stack.
+type Command<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<(), Box<dyn std::error::Error>>> + 'a>>;
+
+fn pnm_ticket<'a>(
+    client: &'a vta_sdk::client::VtaClient,
+    target: vta_cli_common::commands::elections::VoteTarget<'a>,
+    id: &'a str,
+    confirmation: vta_cli_common::commands::elections::SmallGroupConfirmation<'a>,
+) -> Command<'a> {
+    use vta_cli_common::commands::elections::{Presenting, cmd_ticket_confirming};
+    let none = Presenting::default();
+    Box::pin(cmd_ticket_confirming(
+        client,
+        target,
+        id,
+        none,
+        confirmation,
+    ))
+}
+
+fn pnm_show<'a>(
+    client: &'a vta_sdk::client::VtaClient,
+    target: vta_cli_common::commands::elections::VoteTarget<'a>,
+    id: &'a str,
+) -> Command<'a> {
+    Box::pin(vta_cli_common::commands::elections::cmd_show(
+        client, target, id,
+    ))
+}
+
+fn pnm_vote<'a>(
+    client: &'a vta_sdk::client::VtaClient,
+    target: vta_cli_common::commands::elections::VoteTarget<'a>,
+    id: &'a str,
+    answers: &'a [String],
+    now: bool,
+    by: vta_cli_common::commands::elections_confirm::VoteConfirmation<'a>,
+) -> Command<'a> {
+    use vta_cli_common::commands::elections::{SmallGroupConfirmation, cmd_vote_confirming};
+    let asked = SmallGroupConfirmation::never();
+    Box::pin(cmd_vote_confirming(
+        client, target, id, answers, None, now, true, asked, by,
+    ))
+}
+
+async fn a_member_votes_from_pnm(rules: Rules) {
     use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
     use affinidi_tdk::dids::{
         DID, KeyType, OneOrMany, PeerKeyRole, PeerService, PeerServiceEndpoint,
         PeerServiceEndpointLong,
     };
-    use vta_cli_common::commands::elections::{
-        SmallGroupConfirmation, VoteTarget, cmd_ticket, cmd_vote_confirming,
-    };
+    use vta_cli_common::commands::elections::{SmallGroupConfirmation, VoteTarget};
     use vta_cli_common::commands::elections_confirm::{Ask, VoteConfirmation};
     use vta_sdk::client::{CreateContextRequest, CreateKeyRequest};
     use vta_sdk::keys::KeyType as VtaKeyType;
@@ -2398,6 +2602,8 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     };
 
     const CTX: &str = "member";
+    let crowd_floor = rules != Rules::Earlier;
+    let small_group = rules == Rules::SmallGroup;
 
     // The member's VTA, holding the member's key.
     let vta = MockVta::start_provisionable().await;
@@ -2506,24 +2712,40 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
             operator: "E2E Ballots".into(),
             same_operator: false,
         }],
+        ..Default::default()
     };
     let tv = &h.vtc;
     let chair = admin(tv).await;
+    let mut others = Vec::new();
+    if crowd_floor {
+        for _ in 0..if small_group { 1 } else { 9 } {
+            others.push(member(tv).await);
+        }
+    }
+    let task = |task: &str| match (task, crowd_floor) {
+        ("create", true) => format!("{SPEC}vtc/elections/create/0.6"),
+        ("show", true) => format!("{SPEC}vtc/elections/show/0.9"),
+        ("certify", true) => format!("{SPEC}vtc/elections/certify/0.2"),
+        _ => uri(task),
+    };
     let mut m = manifest("e2e-member", false);
     m["community"] = json!(community);
     m["ballotBox"] = json!(box_did);
     m["board"]["auditors"] = json!([]);
     m["questions"][0]["options"][0]["label"] = json!("Alice");
-    let opens = SystemTime::now() + clock::seconds(8);
+    let opens = SystemTime::now() + clock::seconds(if crowd_floor { 15 } else { 8 });
     m["votingOpensAt"] = json!(stamp(opens));
-    let (status, doc) = create(tv, &chair, m).await;
+    if small_group {
+        m["smallGroup"] = json!(true);
+    }
+    let (status, doc) = call(tv, &chair, &task("create"), json!({ "manifest": m })).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let (_, shown) = call(
             tv,
             &chair,
-            &uri("show"),
+            &task("show"),
             json!({ "electionId": "e2e-member" }),
         )
         .await;
@@ -2547,6 +2769,32 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
         context: CTX,
     };
 
+    if small_group {
+        // Told before anything else that it is not secret, by the community...
+        let read = json!({ "electionId": "e2e-member" });
+        let (_, shown) = call(tv, &others[0], &task("show"), read).await;
+        assert_eq!(payload(&shown)["crowdFloor"], 2, "{shown}");
+        assert_eq!(payload(&shown)["disclosure"]["ballotSecrecy"], false);
+        let rules = vtc_client::election_rules::ElectionRules::shown(
+            payload(&shown),
+            "e2e-member",
+            &community,
+        )
+        .unwrap();
+        assert!(rules.small_group());
+        let warning = vtc_client::election_rules::small_group_warning(&payload(&shown)["manifest"]);
+        assert!(warning[0].contains("NOT SECRET"), "{warning:?}");
+        pnm_show(&client, target(), "e2e-member")
+            .await
+            .unwrap_or_else(|e| panic!("pnm elections show: {e}"));
+        // ... and nothing is taken until they accept it.
+        let never = SmallGroupConfirmation::never();
+        let ticket = pnm_ticket(&client, target(), "e2e-member", never).await;
+        let refused = ticket.expect_err("a ticket nobody confirmed").to_string();
+        assert!(refused.contains("--confirm-small-group-vote"), "{refused}");
+        assert_eq!(record(tv, "e2e-member").await.tickets_issued, 0);
+    }
+
     // What the member read, and the same election shown later with another label.
     let ks = tv.state.elections.ks();
     let registered = vtc_service::elections::store::get(ks, "e2e-member")
@@ -2555,8 +2803,14 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
         .unwrap();
     let mut relabelled = registered.clone();
     relabelled.manifest["questions"][0]["options"][0]["label"] = json!("Bob");
+    // Under 0.5 the digest is taken over the manifest without its texts (VTI-VOT-014).
+    let digested = if crowd_floor {
+        vti_voting::rule_set::project(&relabelled.manifest).unwrap()
+    } else {
+        relabelled.manifest.clone()
+    };
     relabelled.manifest_digest =
-        digest_multibase(&vti_voting::rules::manifest_digest(&relabelled.manifest).unwrap());
+        digest_multibase(&vti_voting::rules::manifest_digest(&digested).unwrap());
     let mut misstated = relabelled.clone();
     misstated.manifest_digest = registered.manifest_digest.clone();
     // Only what it asks changes: the community's count of tickets and the rest stay.
@@ -2572,26 +2826,16 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
         let (client, target) = (&client, target());
         async move {
             let answers = ["chair=alice".to_string()];
-            Box::pin(cmd_vote_confirming(
-                client,
-                target,
-                "e2e-member",
-                &answers,
-                None,
-                now,
-                true,
-                SmallGroupConfirmation::never(),
-                by,
-            ))
-            .await
-            .map_err(|e| e.to_string())
+            pnm_vote(client, target, "e2e-member", &answers, now, by)
+                .await
+                .map_err(|e| e.to_string())
         }
     };
     let tickets = || async {
         let shown = call(
             tv,
             &chair,
-            &uri("show"),
+            &task("show"),
             json!({ "electionId": "e2e-member" }),
         )
         .await;
@@ -2626,23 +2870,30 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     assert_eq!(tickets().await, 0);
 
     // 1. The ticket, through the member's VTA, blind.
-    cmd_ticket(&client, target(), "e2e-member")
+    let confirmed = SmallGroupConfirmation::from_flag(small_group.then_some("e2e-member"));
+    pnm_ticket(&client, target(), "e2e-member", confirmed)
         .await
         .unwrap_or_else(|e| panic!("pnm elections ticket: {e}"));
     let (_, listed) = call(
         tv,
         &chair,
-        &uri("show"),
+        &task("show"),
         json!({ "electionId": "e2e-member" }),
     )
     .await;
     assert_eq!(payload(&listed)["ticketsIssued"], 1, "{listed}");
+    if crowd_floor {
+        let b = ballot_of(payload(&listed), "e2e-member", &community);
+        for other in &others {
+            take_ticket(tv, other, &b).await;
+        }
+    }
 
     // 2. Once voting opens, the vote: built in the VTA, cast at the ballot box's HTTPS door.
     let wait = clock::millis_between(opens, SystemTime::now()).max(0) as u64 + 1_000;
     tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-    //    Not in another election than the ticket was taken for, which the VTA holds it to even
-    //    under the digest it now has; and not without a yes.
+    //    Not in another election than the ticket was taken for, which `pnm` and the VTA hold it to
+    //    even under the digest it now has; and not without a yes.
     show_as(relabelled.clone()).await;
     let e = vote(false, naming_now()).await.unwrap_err();
     assert!(e.contains("another manifest"), "{e}");
@@ -2666,10 +2917,27 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{doc}");
+    if crowd_floor {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now())
+                .await
+                .unwrap();
+            let count = record(tv, "e2e-member").await.ticket_count;
+            if count.as_ref().is_some_and(|c| c.accepted_at.is_some()) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the ballot box never took the count: {count:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
     let (status, doc) = call(
         tv,
         &chair,
-        &uri("certify"),
+        &task("certify"),
         json!({ "electionId": "e2e-member", "auditAttestations": [] }),
     )
     .await;
@@ -2679,6 +2947,16 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
         payload(&doc)["result"]["questions"][0]["choice"],
         json!({ "alice": 1, "bob": 0 })
     );
+    if small_group {
+        // Certified as what it is, and read by the members with the same disclosure.
+        assert_eq!(payload(&doc)["smallGroup"], true, "{doc}");
+        let read = json!({ "electionId": "e2e-member" });
+        let (_, shown) = call(tv, &others[0], &task("show"), read).await;
+        let result = &payload(&shown)["certified"]["result"];
+        assert_eq!(result["ballotsCounted"], 1, "{shown}");
+        assert_eq!(payload(&shown)["manifest"]["smallGroup"], true);
+        assert_eq!(payload(&shown)["disclosure"]["ballotSecrecy"], false);
+    }
 
     let _ = stop.send(true);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(15), session).await;
@@ -2732,6 +3010,7 @@ async fn credential_community(bx: Arc<InProcessBox>) -> (TestVtc, Party) {
                     operator: "Independent Ballots Ltd".into(),
                     same_operator: false,
                 }],
+                ..Default::default()
             },
             bx,
         )
@@ -3233,14 +3512,8 @@ async fn vti_vot_018_an_outage_is_the_same_indeterminate_for_an_existing_and_a_m
     );
 }
 
-/// VTI-VOT-029: a roll naming a group the community has since deleted is shown only to
-/// managers, and every claim is refused — `rollUntrusted` to a manager, `electionUnknown` to
-/// anyone else. The group's DID is never read as a party outside the community.
-#[tokio::test]
-async fn vti_vot_029_a_deleted_groups_election_is_shown_to_managers_only() {
-    let (tv, me) = credential_community(InProcessBox::new()).await;
-    let chair = admin(&tv).await;
-    let alice = member(&tv).await;
+/// A group of the community's, which issues credentials and has `one` as its only member.
+async fn group_of_one(tv: &TestVtc, one: &Party) -> Party {
     let ks = tv.state.directory.ks();
     let group = Party::new();
     let slot = vtc_service::status_list::with_locked(
@@ -3269,7 +3542,7 @@ async fn vti_vot_029_a_deleted_groups_election_is_shown_to_managers_only() {
     vtc_service::groups::put(ks, &g).await.unwrap();
     let card = vtc_service::directory::cards::ensure(
         ks,
-        &alice.did,
+        &one.did,
         &vtc_service::directory::model::Settings::default(),
         None,
     )
@@ -3289,7 +3562,19 @@ async fn vti_vot_029_a_deleted_groups_election_is_shown_to_managers_only() {
     )
     .await
     .unwrap();
+    group
+}
 
+/// VTI-VOT-029: a roll naming a group the community has since deleted is shown only to
+/// managers, and every claim is refused — `rollUntrusted` to a manager, `electionUnknown` to
+/// anyone else. The group's DID is never read as a party outside the community.
+#[tokio::test]
+async fn vti_vot_029_a_deleted_groups_election_is_shown_to_managers_only() {
+    let (tv, me) = credential_community(InProcessBox::new()).await;
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let ks = tv.state.directory.ks();
+    let group = group_of_one(&tv, &alice).await;
     let (status, doc) = create(
         &tv,
         &chair,

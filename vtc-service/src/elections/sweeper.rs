@@ -7,6 +7,9 @@
 //! - **Checkpoints** (show item 5): a board head kept when voting opens, every
 //!   [`CHECKPOINT_EVERY`] while it is open, and once it has closed, so certification can hold the
 //!   final board to each.
+//! - **The crowd floor** ([`crowd`], create/0.6 items 13 – 14): who may vote is counted until
+//!   voting opens, and the tickets issued are stated to the ballot box after it closes.
+//! - **Registrations from before an upgrade** ([`crowd::ask_before_registering`]).
 //! - **The ballot box's health**: what each head request (and, before voting opens, a probe every
 //!   [`ops::PROBE_EVERY`]) heard from the box is kept on the record (`store::BoxContact`). A box
 //!   that answers `electionUnknown` before anything can have been cast or kept is sent the
@@ -31,6 +34,7 @@ use std::time::SystemTime;
 use tracing::{info, warn};
 use vtc_audit::{AuditEvent, ElectionChangedData};
 
+use super::crowd;
 use super::gate::Acting;
 use super::ops::{self, Delivered};
 use super::store::{self, Standing};
@@ -132,7 +136,6 @@ async fn settle(
     rec: store::ElectionRecord,
     now: SystemTime,
 ) -> Result<(), AppError> {
-    let ks = state.elections.ks();
     // A close or cancellation its board's closing asked for and the ballot box has not yet
     // answered: this pass is its one retry owner (VTI-BRD-006).
     if let Some(p) = rec.pending_end.as_ref().filter(|p| p.next_at <= now) {
@@ -143,14 +146,27 @@ async fn settle(
                     store::EndKind::Close => "closedEarly",
                     store::EndKind::Cancel => "cancelled",
                 };
-                info!(election = %id, change, "an end its board's closing asked for was answered");
-                audit(state, &id, change, "success".into()).await;
+                info!(election = %id, change, "an end asked for earlier was answered");
+                audit_because(state, &id, change, Some("success".into()), Some(reason)).await;
             }
             ops::EndAttempt::Pending | ops::EndAttempt::Settled => {}
         }
         return Ok(());
     }
+    // Before anything else, a registration's delivery included: an election that may not open is
+    // cancelled, not registered.
+    if crowd::watch(state, acting, &rec, now).await? {
+        return Ok(());
+    }
     match rec.standing {
+        // Left by a build that recorded no rules: asked about, never delivered.
+        Standing::PendingRegistration
+            if rec.rules.is_none()
+                && !rec.issuance_stopped
+                && rec.delivery.as_ref().is_some_and(|d| d.next_at <= now) =>
+        {
+            crowd::ask_before_registering(state, &rec, now).await?;
+        }
         Standing::PendingRegistration
             if !rec.issuance_stopped && rec.delivery.as_ref().is_some_and(|d| d.next_at <= now) =>
         {
@@ -158,18 +174,15 @@ async fn settle(
             let (answer, refused) = match ops::deliver_registration(state, acting, rec, now).await?
             {
                 Delivered::Registered(_) => ("success".to_string(), false),
-                Delivered::Pending(_) => return Ok(()),
+                Delivered::Pending(_) | Delivered::Superseded(_) => return Ok(()),
                 Delivered::Refused { rec, code, message } => {
                     let refusal = store::BoxRefusal {
                         code: code.clone(),
                         message,
                     };
-                    store::update(ks, &rec.election_id, |cur| {
-                        cur.standing = Standing::RegistrationRefused;
-                        cur.refusal = Some(refusal);
-                        cur.delivery = None;
-                    })
-                    .await?;
+                    if !ops::record_refusal(state, &rec.election_id, refusal).await? {
+                        return Ok(());
+                    }
                     (code, true)
                 }
             };
@@ -214,6 +227,11 @@ async fn settle(
             // it is held.
             if !closed && rec.election_key.is_none() && rec.manifest.get("trustees").is_some() {
                 ops::read_election_key(state, acting, &rec.election_id).await;
+            }
+            // Once a head of the closed board is held, the community states how many tickets it
+            // issued: nothing is disclosed before the ballot box has that.
+            if closed && rec.crowd_floor().is_some() {
+                crowd::state_ticket_count(state, acting, &rec.election_id, now).await?;
             }
             // Once voting has closed, the community authorizes exactly the decryption the board
             // calls for (CONVENTIONS §9.7).
@@ -271,6 +289,17 @@ async fn discard_pre_credentials(state: &AppState, election_id: &str) -> Result<
 }
 
 pub(super) async fn audit(state: &AppState, election_id: &str, change: &str, answer: String) {
+    audit_because(state, election_id, change, Some(answer), None).await;
+}
+
+/// [`audit`], with why the community did it.
+pub(super) async fn audit_because(
+    state: &AppState,
+    election_id: &str,
+    change: &str,
+    answer: Option<String>,
+    reason: Option<String>,
+) {
     let Some(writer) = state.audit_writer.as_ref() else {
         return;
     };
@@ -278,16 +307,9 @@ pub(super) async fn audit(state: &AppState, election_id: &str, change: &str, ans
     let event = AuditEvent::ElectionChanged(ElectionChangedData {
         election_id: election_id.to_string(),
         change: change.to_string(),
-        manifest_digest: None,
-        binding: None,
-        action_id: None,
-        ballot_box_answer: Some(answer),
-        roll_member_of: None,
-        reason: None,
-        head_tree_size: None,
-        head_root_hash: None,
-        result_digest: None,
-        attestation_issuers: Vec::new(),
+        ballot_box_answer: answer,
+        reason,
+        ..ElectionChangedData::default()
     });
     if let Err(e) = writer.write(&community, None, event).await {
         warn!(election = election_id, error = %e, "could not audit a registration's answer");
