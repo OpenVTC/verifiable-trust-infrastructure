@@ -1212,6 +1212,9 @@ enum WebvhCommands {
         no_watchers: bool,
         #[arg(long)]
         label: Option<String>,
+        /// Do not ask. A change is shown and then made; that includes the hybrid
+        /// DIDComm profile of a level-2 identity, which otherwise takes typing the
+        /// DID, since senders cannot reach a receiver that has not loaded the key.
         #[arg(long)]
         no_confirm: bool,
     },
@@ -1387,6 +1390,9 @@ enum DidMgmtDidCommands {
         no_watchers: bool,
         #[arg(long)]
         label: Option<String>,
+        /// Do not ask. A change is shown and then made; that includes the hybrid
+        /// DIDComm profile of a level-2 identity, which otherwise takes typing the
+        /// DID, since senders cannot reach a receiver that has not loaded the key.
         #[arg(long)]
         no_confirm: bool,
     },

@@ -69,6 +69,9 @@ pub const DID_KEYS_PREVIEW_ACTION: &str = "did.keys.preview";
 
 const CHANNEL: &str = "trust-task";
 
+/// The offline command's channel, as its other changes are audited.
+const OFFLINE_CHANNEL: &str = "vta-cli-offline";
+
 const NOT_FOUND: &str = "vta/dids:notFound";
 const VERSION_CONFLICT: &str = "vta/dids:versionConflict";
 const PREVIEW_STALE: &str = "vta/dids:previewStale";
@@ -104,6 +107,18 @@ pub enum KeyRoleUpdateError {
     /// Anything else, mapped as every operation's errors are.
     App(AppError),
 }
+
+impl std::fmt::Display for KeyRoleUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused { code, message, .. } => write!(f, "{code}: {message}"),
+            Self::Denied(why) => f.write_str(why),
+            Self::App(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for KeyRoleUpdateError {}
 
 impl From<AppError> for KeyRoleUpdateError {
     fn from(e: AppError) -> Self {
@@ -169,8 +184,20 @@ pub async fn update_key_role_identity(
     type_uri: &str,
     raw: &Value,
 ) -> Result<KeyRoleUpdate, KeyRoleUpdateError> {
+    update_from(deps, stores, auth, type_uri, raw, CHANNEL).await
+}
+
+/// [`update_key_role_identity`] for a request that came over `channel`.
+async fn update_from(
+    deps: &AppendDeps<'_>,
+    stores: DidStores<'_>,
+    auth: &AuthClaims,
+    type_uri: &str,
+    raw: &Value,
+    channel: &'static str,
+) -> Result<KeyRoleUpdate, KeyRoleUpdateError> {
     let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
-    let outcome = update(deps, stores, auth, type_uri, did, raw).await;
+    let outcome = update(deps, stores, auth, type_uri, did, raw, channel).await;
     let (result, detail) = match &outcome {
         Ok(KeyRoleUpdate::Applied(r)) => (
             "success",
@@ -195,7 +222,7 @@ pub async fn update_key_role_identity(
         &auth.did,
         Some(did),
         result,
-        Some(CHANNEL),
+        Some(channel),
         None,
         Some(&detail),
     )
@@ -205,6 +232,10 @@ pub async fn update_key_role_identity(
 
 /// The request, read.
 struct Request<'a> {
+    /// [`CHANNEL`], or [`OFFLINE_CHANNEL`]: the operator on the VTA's own host
+    /// ([`OfflineProfile`]), whom neither the held-key guard nor a step-up can
+    /// ask, the VTA being stopped.
+    channel: &'static str,
     raw: &'a Value,
     type_uri: &'a str,
     did: &'a str,
@@ -221,6 +252,7 @@ async fn update(
     type_uri: &str,
     did: &str,
     raw: &Value,
+    channel: &'static str,
 ) -> Result<KeyRoleUpdate, KeyRoleUpdateError> {
     // §7: held and reachable, or `notFound` — the two answered alike.
     let Some(summary) = dids::get(stores, auth, did).await? else {
@@ -288,9 +320,11 @@ async fn update(
         ));
     }
 
-    let request = read_request(raw, type_uri, did, profile)?;
+    let request = read_request(raw, type_uri, did, profile, channel)?;
     let applying = request.preview_id.filter(|_| !request.dry_run);
-    refuse_profile_of_held(deps, auth, &request, &log_did, &head.document).await?;
+    if !request.offline() {
+        refuse_profile_of_held(deps, auth, &request, &log_did, &head.document).await?;
+    }
     if let Some(preview_id) = applying {
         // The checks below were made against the base version when the plan
         // was previewed, and the plan binds this request to that version
@@ -393,12 +427,179 @@ async fn refuse_profile_of_held(
     Ok(())
 }
 
+impl Request<'_> {
+    fn offline(&self) -> bool {
+        self.channel == OFFLINE_CHANNEL
+    }
+}
+
+/// A change of a key-role identity's hybrid post-quantum DIDComm profile, made
+/// offline (`vta did-mgmt dids edit`) and previewed: the one way to advertise it
+/// on the mediator this VTA connects through ([`refuse_profile_of_held`]).
+///
+/// It is the online update with two checks left to the operator, who can open
+/// the stopped VTA's store and is shown the preview: that the holder has the
+/// key, and the step-up (VTI-KEY-180). Nothing but the profile changes.
+#[derive(Debug)]
+pub struct OfflineProfile {
+    raw: Value,
+    advertise: bool,
+    receivers: String,
+    /// `IdentityChangePreview`, for the operator.
+    pub preview: Value,
+}
+
+const OFFLINE_TYPE_URI: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_2;
+
+impl OfflineProfile {
+    /// Preview having `did` advertise the profile, or cease to.
+    pub async fn preview(
+        deps: &AppendDeps<'_>,
+        stores: DidStores<'_>,
+        auth: &AuthClaims,
+        did: &str,
+        advertise: bool,
+        expected_version_id: Option<&str>,
+    ) -> Result<Self, KeyRoleUpdateError> {
+        if !auth.is_local_cli_principal() {
+            return Err(KeyRoleUpdateError::Denied(
+                "only the offline command changes a DID this way".into(),
+            ));
+        }
+        let Some(head) = read_head(deps.webvh_ks, did).await? else {
+            return Err(not_found(did));
+        };
+        if super::key_roles_rotate::is_own_identity(deps, did, did).await? {
+            return Err(AppError::Validation(format!(
+                "{did} is this VTA's own DID; it advertises the hybrid profile by itself, while \
+                 `[crypto] pq_hybrid_didcomm` is on and it holds the key"
+            ))
+            .into());
+        }
+        let mut receivers = String::new();
+        if advertise {
+            use vta_sdk::keys::{KeyStatus, KeyType};
+            let held: Vec<String> = dids::role_keys::bindings_for(deps.keys_ks, did)
+                .await?
+                .into_iter()
+                .filter_map(|(_, record)| record)
+                .filter(|r| r.key_type == KeyType::MlKem1024 && r.status == KeyStatus::Active)
+                .map(|r| r.public_key)
+                .collect();
+            receivers = super::hybrid_receivers(&head.document, did, &held)
+                .map_err(|e| AppError::Validation(e.to_string()))?;
+        }
+        let mut document = head.document.clone();
+        if !vta_sdk::did_templates::set_pq_hybrid_accept(&mut document, advertise) {
+            return Err(AppError::Validation(format!(
+                "{did} {} the hybrid profile already",
+                if advertise {
+                    "advertises"
+                } else {
+                    "does not advertise"
+                }
+            ))
+            .into());
+        }
+        let mut raw = json!({
+            "did": did,
+            "document": document,
+            "expectedVersionId": expected_version_id.unwrap_or(&head.version_id),
+        });
+        let asked =
+            update_from(deps, stores, auth, OFFLINE_TYPE_URI, &raw, OFFLINE_CHANNEL).await?;
+        let KeyRoleUpdate::Previewed { mut response, .. } = asked else {
+            return Err(AppError::Internal("a preview was applied".into()).into());
+        };
+        let preview = response["preview"].take();
+        raw["previewId"] = preview["previewId"].clone();
+        Ok(Self {
+            raw,
+            advertise,
+            receivers,
+            preview,
+        })
+    }
+
+    /// What the change has senders do, and what breaks if the operator is wrong
+    /// about the receivers: shown before the confirmation.
+    pub fn consequence(&self) -> String {
+        let did = self.raw["did"].as_str().unwrap_or_default();
+        if !self.advertise {
+            return format!(
+                "Senders stop sealing DIDComm messages to {did} to its ML-KEM-1024 key and pack \
+                 them classically again, each once it has read the new document."
+            );
+        }
+        format!(
+            "Once a sender has read the new document, it seals its DIDComm messages to {did} to \
+             the ML-KEM-1024 key in it. They arrive at: {}. If what runs there has not loaded that \
+             key, or is a version that cannot open the hybrid envelope, it can open none of these \
+             messages. On the mediator this VTA connects through that means: nothing sent through \
+             it over DIDComm arrives, neither for this VTA nor for anyone else who uses it, until \
+             the profile is taken back in this same way (`pqHybridDidcomm: false`) and the senders \
+             have read that. TSP and REST are not affected. This VTA has seen no proof that the \
+             mediator has the key.",
+            self.receivers
+        )
+    }
+
+    /// Apply it; the applied response. Advertising is not done without its
+    /// audit row.
+    pub async fn apply(
+        &self,
+        deps: &AppendDeps<'_>,
+        stores: DidStores<'_>,
+        auth: &AuthClaims,
+    ) -> Result<Value, KeyRoleUpdateError> {
+        if self.advertise {
+            vta_audit::record_with_detail_or_withhold(
+                deps.audit,
+                "did.webvh.pq_hybrid_vouched",
+                &auth.did,
+                self.raw["did"].as_str(),
+                "pending",
+                Some(OFFLINE_CHANNEL),
+                None,
+                Some(&format!(
+                    "previewId={}: the operator vouched that the receivers of this DID's DIDComm \
+                     hold its ML-KEM-1024 key and accept the hybrid envelope; service endpoints: \
+                     [{}]; the outcome is the did.update row of this preview",
+                    self.preview_id(),
+                    self.receivers
+                )),
+            )
+            .await?;
+        }
+        let raw = &self.raw;
+        match update_from(deps, stores, auth, OFFLINE_TYPE_URI, raw, OFFLINE_CHANNEL).await? {
+            KeyRoleUpdate::Applied(response) => Ok(response),
+            other => Err(AppError::Internal(format!("not applied: {other:?}")).into()),
+        }
+    }
+
+    /// Whether its entry is signed and waits for the DID's host: the running
+    /// VTA publishes it by itself (`key_role_reconcile`).
+    pub async fn waits(&self, deps: &AppendDeps<'_>, auth: &AuthClaims) -> Result<bool, AppError> {
+        let digest = request_digest(OFFLINE_TYPE_URI, &self.raw)
+            .map_err(|e| AppError::Internal(format!("request digest: {e}")))?;
+        PlanStore::new(deps.plans_ks)
+            .holds_signed_entry_of(self.preview_id(), OFFLINE_TYPE_URI, &auth.did, &digest)
+            .await
+    }
+
+    fn preview_id(&self) -> &str {
+        self.raw["previewId"].as_str().unwrap_or_default()
+    }
+}
+
 /// Read the payload's members, and the change they ask for.
 fn read_request<'a>(
     raw: &'a Value,
     type_uri: &'a str,
     did: &'a str,
     profile: &vta_key_roles::MethodProfile,
+    channel: &'static str,
 ) -> Result<Request<'a>, KeyRoleUpdateError> {
     let s = |k: &str| raw.get(k).and_then(Value::as_str);
     let params = raw.get("methodParameters");
@@ -433,6 +634,7 @@ fn read_request<'a>(
         document: raw.get("document").cloned(),
     };
     Ok(Request {
+        channel,
         raw,
         type_uri,
         did,
@@ -584,7 +786,7 @@ async fn preview(
         &auth.did,
         Some(did),
         "success",
-        Some(CHANNEL),
+        Some(request.channel),
         Some(context_id),
         Some(&format!(
             "task={} previewId={preview_id} baseVersionId={} reveals={} commits={commitment}",
@@ -614,7 +816,7 @@ async fn apply(
         preview_id,
         request_digest: &digest,
         head_version_id: &head.version_id,
-        step_up: requires_bound_step_up(KeyChange::Update, level),
+        step_up: !request.offline() && requires_bound_step_up(KeyChange::Update, level),
         authority: key_role_append::EntryAuthority::RoleKey,
     };
     // The entry publishes the plan's own document, the one the approver was
@@ -628,7 +830,8 @@ async fn apply(
             "the plan holds no document to publish".into(),
         )),
     };
-    let outcome = key_role_append::claim_and_append(deps, auth, args, change, CHANNEL).await;
+    let outcome =
+        key_role_append::claim_and_append(deps, auth, args, change, request.channel).await;
     let appended = match outcome {
         Ok(ApplyOutcome::AwaitingStepUp(plan)) => return Ok(KeyRoleUpdate::AwaitingStepUp(plan)),
         Ok(ApplyOutcome::Applied { appended, .. }) => appended,

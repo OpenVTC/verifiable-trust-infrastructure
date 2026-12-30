@@ -815,6 +815,44 @@ pub async fn run_edit_did(
         prompt_webvh_params(edited, Some(&pre_rotation_status))?
     };
 
+    if let Some(advertise) = body.pq_hybrid_didcomm
+        && is_key_role_identity(&webvh_ks, &did).await?
+    {
+        refuse_beside_the_profile(&did, &body)?;
+        let deps = operations::did_webvh::key_role_append::AppendDeps {
+            keys_ks: &keys_ks,
+            imported_ks: &imported_ks,
+            internal_ks: &cs.keyspace(crate::keyspaces::INTERNAL_KEYS)?,
+            contexts_ks: &contexts_ks,
+            acl_ks: &cs.keyspace(crate::keyspaces::ACL)?,
+            webvh_ks: &webvh_ks,
+            plans_ks: &plans_ks,
+            vault_ks: &cs.keyspace(crate::keyspaces::VAULT)?,
+            collection_ks: &cs.keyspace(crate::keyspaces::COLLECTION)?,
+            audit_ks: &audit_ks,
+            audit: &audit,
+            key_engine: &crate::keys::engine::KeyEngine::new(seed_store.clone()),
+            config: &config,
+            did_resolver: &did_resolver,
+            didcomm_bridge: &didcomm_bridge,
+            own_keys: None,
+            #[cfg(feature = "tsp")]
+            tsp: None,
+        };
+        let stores = operations::dids::DidStores {
+            keys_ks: &keys_ks,
+            contexts_ks: &contexts_ks,
+            webvh_ks: &webvh_ks,
+            webs_ks: &cs.keyspace(crate::keyspaces::WEBS)?,
+        };
+        let expected = body.expected_version_id.as_deref();
+        let done =
+            edit_key_role_profile(&deps, stores, &did, advertise, expected, no_confirm).await;
+        // Also after an error: a signed entry that waits for its host is kept.
+        cs.persist().await?;
+        return done;
+    }
+
     // `confirm_publish` needs the body, but building `opts` below moves out of
     // it — and the confirmation has to come after the plan, since the plan is
     // what the operator is confirming.
@@ -954,6 +992,113 @@ pub async fn run_edit_did(
     eprintln!("  Update keys:     {}", result.update_keys_count);
     eprintln!("  Pre-rotation:    {}", result.pre_rotation_key_count);
     Ok(())
+}
+
+/// Whether `did`, held here, is a key-role identity (level 2 or 3).
+async fn is_key_role_identity(
+    webvh_ks: &crate::store::KeyspaceHandle,
+    did: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let head = operations::did_webvh::key_role_append::read_head(webvh_ks, did).await?;
+    Ok(head.is_some_and(|h| vta_key_roles::check_key_role_identity(&h.document).is_ok()))
+}
+
+/// Of a key-role identity, this command changes the hybrid profile alone.
+fn refuse_beside_the_profile(
+    did: &str,
+    body: &vta_sdk::protocols::did_management::update::UpdateDidWebvhBody,
+) -> Result<(), String> {
+    let mut asked = serde_json::to_value(body).map_err(|e| e.to_string())?;
+    let asked = asked.as_object_mut().ok_or("the update is not an object")?;
+    asked.retain(|name, v| {
+        // The acknowledgement is for the online path; here the operator confirms.
+        let read = [
+            "pqHybridDidcomm",
+            "expectedVersionId",
+            "acknowledgeHolderBreak",
+        ];
+        !v.is_null() && !read.contains(&name.as_str())
+    });
+    if asked.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<&str> = asked.keys().map(String::as_str).collect();
+    Err(format!(
+        "{did} is a key-role identity (level 2): offline, only `pqHybridDidcomm` can be changed, \
+         and on its own. Leave out: {}. Other changes are made while the VTA runs",
+        names.join(", ")
+    ))
+}
+
+/// Have the key-role identity `did` advertise the hybrid post-quantum DIDComm
+/// profile, or cease to, once the operator has read what that does to senders.
+async fn edit_key_role_profile(
+    deps: &operations::did_webvh::key_role_append::AppendDeps<'_>,
+    stores: operations::dids::DidStores<'_>,
+    did: &str,
+    advertise: bool,
+    expected_version_id: Option<&str>,
+    no_confirm: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use operations::did_webvh::key_roles_update::OfflineProfile;
+    let auth = cli_super_admin();
+    let change =
+        OfflineProfile::preview(deps, stores, &auth, did, advertise, expected_version_id).await?;
+    eprintln!("\nPlanned change to {did}:");
+    eprintln!(
+        "  Version: a new entry after {}",
+        change.preview["baseVersionId"].as_str().unwrap_or("?")
+    );
+    eprintln!(
+        "  • {} the hybrid post-quantum DIDComm profile",
+        if advertise {
+            "advertises"
+        } else {
+            "no longer advertises"
+        }
+    );
+    eprintln!("  • the update key rotates\n");
+    eprintln!("{}\n", change.consequence());
+    if !no_confirm {
+        let typed: String = dialoguer::Input::new()
+            .with_prompt("Type the DID to go on (--no-confirm skips this)")
+            .allow_empty(true)
+            .interact_text()?;
+        if !confirms(&typed, did) {
+            return Err("not confirmed: that is not the DID. Nothing was changed".into());
+        }
+    }
+    match change.apply(deps, stores, &auth).await {
+        Ok(applied) => {
+            eprintln!("DID updated.");
+            eprintln!("  DID:             {did}");
+            eprintln!(
+                "  New version ID:  {}",
+                applied["newVersionId"].as_str().unwrap_or("?")
+            );
+            if applied["publication"]["selfPublish"] == true {
+                eprintln!(
+                    "  No registered hosting server has this DID: put its new did.jsonl on your \
+                     web server (`vta did-mgmt dids get-log`)."
+                );
+            }
+            Ok(())
+        }
+        Err(_) if change.waits(deps, &auth).await? => Err(format!(
+            "The new entry of {did} is signed and kept, but its hosting server has not confirmed \
+             it. Start the VTA: once it reaches the server it publishes the entry by itself, \
+             a few minutes after its start. Do not make this change again. It is done when the \
+             DID's published document has the change."
+        )
+        .into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether what the operator typed names `did`: exactly, but for the space
+/// around it.
+fn confirms(typed: &str, did: &str) -> bool {
+    typed.trim() == did
 }
 
 /// What to tell the operator when the offline edit wrote the new entry but the
@@ -1119,6 +1264,25 @@ mod tests {
                 note: None,
             }),
         }
+    }
+
+    #[test]
+    fn only_the_did_itself_confirms_an_offline_profile() {
+        let did = "did:webvh:QmVtc:dids.example:mediator";
+        assert!(confirms(&format!(" {did}\n"), did));
+        for typed in ["", "y", "yes", "did:webvh:QmVtc:dids.example"] {
+            assert!(!confirms(typed, did), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn the_profile_is_the_only_offline_change_of_a_key_role_identity() {
+        let body = |v| serde_json::from_value(v).unwrap();
+        let alone = serde_json::json!({ "pqHybridDidcomm": true, "expectedVersionId": "2-x" });
+        assert!(refuse_beside_the_profile("did:x", &body(alone)).is_ok());
+        let more = serde_json::json!({ "pqHybridDidcomm": true, "ttl": 60, "document": {} });
+        let why = refuse_beside_the_profile("did:x", &body(more)).unwrap_err();
+        assert!(why.contains("document, ttl"), "{why}");
     }
 
     #[test]

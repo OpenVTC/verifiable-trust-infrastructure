@@ -67,13 +67,13 @@ pub use servers::{
 pub use update::{
     AgentNameVerb, Commit, DID_NOT_REACHABLE, OwnPqHybrid, RotateDidWebvhKeysOptions,
     StagedRotationRecovery, UpdateDidWebvhError, UpdateDidWebvhOptions, UpdateDidWebvhResult,
-    UpdatePlan, agent_name_op, any_own_rotation_pending, check_agent_name, list_agent_names,
-    own_recovery_failed, own_rotation_pending, plan_did_webvh_update, recover_staged_rotations,
-    resolve_webvh_did, rotate_did_webvh_keys, set_own_rotation_pending, state_from_jsonl_pub,
-    update_did_webvh, update_did_webvh_reporting_commit,
+    UpdatePlan, agent_name_op, any_own_rotation_pending, check_agent_name, is_own_log,
+    list_agent_names, own_recovery_failed, own_rotation_pending, plan_did_webvh_update,
+    recover_staged_rotations, resolve_webvh_did, rotate_did_webvh_keys, set_own_rotation_pending,
+    state_from_jsonl_pub, update_did_webvh, update_did_webvh_reporting_commit,
 };
-pub(crate) use update::{held_rotation_of, is_own_log, own_head_unconfirmed};
-pub(crate) use update::{ml_kem_1024_report, publishes_xwing_key_agreement};
+pub(crate) use update::{held_rotation_of, own_head_unconfirmed};
+pub(crate) use update::{hybrid_receivers, ml_kem_1024_report, publishes_xwing_key_agreement};
 /// Deactivating a single-key identity (VTI-KEY-064), for `rooms/owner/retire`.
 pub mod deactivation {
     pub(crate) use super::update::{DeactivateFailure, deactivate_classified};

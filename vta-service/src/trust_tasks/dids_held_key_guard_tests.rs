@@ -1913,3 +1913,195 @@ mod holder_records {
         assert_eq!(shown(r), [moved_to]);
     }
 }
+
+/// A level-2 (key-role) identity as the mediator this VTA connects through: the
+/// hybrid profile, which `vta/dids/update` refuses there, is made offline
+/// (`vta did-mgmt dids edit`).
+#[cfg(feature = "cli-synthesis")]
+mod offline_profile {
+    use super::*;
+    use crate::operations::did_webvh::key_role_append::AppendDeps;
+    use crate::operations::did_webvh::key_role_reconcile::{Reconciled, reconcile_stalled};
+    use crate::operations::did_webvh::key_roles_update::OfflineProfile;
+    use crate::operations::dids::DidStores;
+
+    const ADD_1_4: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.4";
+    const UPDATE_1_2: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_2;
+    const VOUCHED: &str = "did.webvh.pq_hybrid_vouched";
+
+    fn cli() -> AuthClaims {
+        AuthClaims::unsafe_local_cli_super_admin("webvh")
+    }
+
+    fn deps<'a>(h: &'a H, config: &'a crate::config::AppConfig) -> AppendDeps<'a> {
+        AppendDeps::from_app_state(&h.state, config, h.state.did_resolver.as_ref().unwrap())
+    }
+
+    async fn preview(h: &H, did: &str, on: bool) -> Result<OfflineProfile, String> {
+        let config = h.state.config.read().await.clone();
+        let stores = DidStores::from_state(&h.state);
+        OfflineProfile::preview(&deps(h, &config), stores, &cli(), did, on, None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn apply(h: &H, change: &OfflineProfile) -> Result<Value, String> {
+        let config = h.state.config.read().await.clone();
+        let stores = DidStores::from_state(&h.state);
+        let done = change.apply(&deps(h, &config), stores, &cli()).await;
+        done.map_err(|e| e.to_string())
+    }
+
+    async fn update(h: &H, sa: &Caller, payload: Value) -> Value {
+        let doc = doc_with(&sa.auth.did, UPDATE_1_2, payload);
+        body(&crate::trust_tasks::dids_update::handle_update(&h.state, &sa.auth, doc).await)
+    }
+
+    async fn add_ml_kem(h: &H, sa: &Caller, did: &str) {
+        let add = json!({ "did": did, "role": "messaging", "keyType": "mlkem1024" });
+        h.through(sa, acknowledged(add), |p| async move {
+            let doc = doc_with(&sa.auth.did, ADD_1_4, p);
+            body(&crate::trust_tasks::dids_keys_add::handle_keys_add(&h.state, &sa.auth, doc).await)
+        })
+        .await;
+    }
+
+    async fn advertises(h: &H, did: &str) -> bool {
+        holder_guard::advertises_pq_hybrid(&h.head(did).await.document)
+    }
+
+    /// Step by step from level 1: raised, made the mediator, the key listed online
+    /// with the acknowledgement, the profile refused online and advertised offline
+    /// — and taken back the same way.
+    #[tokio::test]
+    async fn vti_key_231_a_level_two_mediator_gets_the_profile_from_level_one_and_back() {
+        let h = H::new().await;
+        let sa = Caller::super_admin();
+        let did = h.level_one().await;
+        let mut document = h.head(&did).await.document;
+        document["service"] = json!([didcomm_service(&did)]);
+        let with_service = json!({ "did": did, "document": document });
+        let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, with_service).await;
+        assert!(b["payload"]["code"].is_null(), "{b}");
+        h.raise(&sa, &did).await;
+        transport(&h, &did).await;
+
+        // Nothing to advertise it with yet, and then listed, which is allowed online.
+        let why = preview(&h, &did, true).await.unwrap_err();
+        assert!(why.contains("lists no ML-KEM-1024"), "{why}");
+        add_ml_kem(&h, &sa, &did).await;
+        assert!(!advertises(&h, &did).await);
+
+        // Online it is refused, whatever is acknowledged, naming the offline command.
+        let at = h.head(&did).await.version_id;
+        let mut hybrid = h.head(&did).await.document;
+        assert!(vta_sdk::did_templates::set_pq_hybrid_accept(
+            &mut hybrid,
+            true
+        ));
+        let online = json!({ "did": did, "document": hybrid });
+        let b = update(&h, &sa, acknowledged(online)).await;
+        assert!(message(&b).contains("vta did-mgmt dids edit"), "{b}");
+
+        // Offline: the preview changes nothing, and says what breaks for senders.
+        let change = preview(&h, &did, true).await.unwrap();
+        let said = change.consequence();
+        for part in [
+            did.as_str(),
+            "https://m.example",
+            "none of these",
+            "no proof",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert_eq!(h.head(&did).await.version_id, at);
+        assert!(!h.audit_text().await.contains(VOUCHED));
+
+        let done = apply(&h, &change).await.unwrap();
+        assert_eq!(done["newVersionId"], h.head(&did).await.version_id);
+        assert!(advertises(&h, &did).await);
+        let audit = h.audit_text().await;
+        assert_eq!(audit.matches(VOUCHED).count(), 1, "{audit}");
+        assert!(audit.contains("vta-cli-offline"), "{audit}");
+        // The plan is spent, and the profile is there already.
+        assert!(apply(&h, &change).await.is_err());
+        assert!(preview(&h, &did, true).await.is_err());
+
+        let back = preview(&h, &did, false).await.unwrap();
+        assert!(back.consequence().contains("classically"));
+        apply(&h, &back).await.unwrap();
+        assert!(!advertises(&h, &did).await);
+        assert_eq!(h.audit_text().await.matches(VOUCHED).count(), 1);
+        // Only the profile went: the key is still listed.
+        let document = h.head(&did).await.document;
+        assert_eq!(
+            vta_sdk::did_templates::ml_kem_key_agreement_ids(&document).len(),
+            1
+        );
+    }
+
+    /// Only the offline command's own principal may, and never for the VTA's own DID.
+    #[tokio::test]
+    async fn the_offline_profile_is_the_local_operators_alone() {
+        let h = H::new().await;
+        let sa = Caller::super_admin();
+        let (did, at) = h.create(&sa).await;
+        let config = h.state.config.read().await.clone();
+        let stores = DidStores::from_state(&h.state);
+        let by_admin =
+            OfflineProfile::preview(&deps(&h, &config), stores, &sa.auth, &did, true, None).await;
+        assert!(by_admin.is_err());
+        h.state.config.write().await.vta_did = Some(did.clone());
+        let why = preview(&h, &did, true).await.unwrap_err();
+        assert!(why.contains("own DID"), "{why}");
+        assert_eq!(h.head(&did).await.version_id, at);
+    }
+
+    /// The host could not be reached offline: the signed entry waits, and the VTA
+    /// publishes that very entry after its start.
+    #[tokio::test]
+    async fn the_vta_publishes_the_waiting_entry_after_its_start() {
+        let mut h = H::new().await;
+        let host = super::super::retire::hosted(&mut h).await;
+        let sa = Caller::super_admin();
+        let did = super::super::retire::create_hosted(&h, &sa).await;
+        let mut document = h.head(&did).await.document;
+        document["service"]
+            .as_array_mut()
+            .unwrap()
+            .push(didcomm_service(&did));
+        let with_service = json!({ "did": did, "document": document });
+        let sa_ref = &sa;
+        h.through(&sa, with_service, |p| update(&h, sa_ref, p))
+            .await;
+        transport(&h, &did).await;
+        add_ml_kem(&h, &sa, &did).await;
+        let before = h.head(&did).await;
+
+        let change = preview(&h, &did, true).await.unwrap();
+        host.fail_next_publishes(1);
+        apply(&h, &change).await.unwrap_err();
+        let config = h.state.config.read().await.clone();
+        assert!(change.waits(&deps(&h, &config), &cli()).await.unwrap());
+        let served = || host.served_version(&before.record.mnemonic);
+        assert_eq!(served().as_deref(), Some(before.version_id.as_str()));
+        assert!(!advertises(&h, &did).await);
+        let preview_id = change.preview["previewId"].as_str().unwrap().to_string();
+        let plan = h.plans().get(&preview_id).await.unwrap().unwrap();
+        let entry = plan.prepared.expect("the signed entry")["versionId"].clone();
+
+        // What the VTA runs shortly after its start and then every minute, once the
+        // offline command's hold on the plan has lapsed.
+        let later = || affinidi_time::unix_seconds(crate::clock::now()) + 600;
+        let done = reconcile_stalled(&deps(&h, &config), &later).await.unwrap();
+        let version_id = entry.as_str().unwrap().to_string();
+        assert_eq!(
+            done,
+            vec![(preview_id, Reconciled::Completed { version_id })]
+        );
+        assert_eq!(served().as_deref(), entry.as_str());
+        assert_eq!(h.head(&did).await.version_id, entry);
+        assert!(advertises(&h, &did).await);
+        assert!(!change.waits(&deps(&h, &config), &cli()).await.unwrap());
+    }
+}

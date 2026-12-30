@@ -270,10 +270,16 @@ vta did-mgmt dids edit --did <mediator-did> --options-file update.json
   leaves it out and names it.
 - *The DID is not on a hosting server you registered:* put the new `did.jsonl` on
   your web server yourself (`vta did-mgmt dids get-log`).
-- *The mediator's DID is a key-role identity* (level 2): the offline command does
-  not take one, and `vta/dids/update` refuses the profile there. An ML-KEM-1024 key
-  can be added with `vta/dids/keys/add` and the acknowledgement; there is no way to
-  advertise the profile yet.
+- *The mediator's DID is a key-role identity* (level 2): add the ML-KEM-1024 key with
+  `vta/dids/keys/add` and the acknowledgement. The same offline command then
+  advertises the profile, or takes it back (`{ "pqHybridDidcomm": false }`), and
+  changes nothing else of such a DID. It says what senders cannot reach if the
+  mediator has not loaded the key, and goes on when you type the DID (or with
+  `--no-confirm`). If the hosting server cannot be reached, the signed entry waits
+  and the VTA publishes it by itself after its start.
+- *Still without a way on this mediator:* raising its DID to level 2 while the VTA
+  already connects through it, and retiring a key of it. Raise the DID before the
+  VTA uses it as its mediator.
 
 A key change of any other kind to that mediator, a removed or replaced key or one
 taken out of a relationship, is offline in the same way, with the keys delivered

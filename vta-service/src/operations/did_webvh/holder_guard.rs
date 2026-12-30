@@ -400,7 +400,8 @@ const OFFLINE: &str = "There is no online path: stop the VTA and make the change
      --recipient <request.json>`, installed at the holder), then restart. The offline command \
      for this change is not yet available";
 
-/// [`OFFLINE`] for `vta/webvh/dids/update`, which has its offline command.
+/// [`OFFLINE`] for `vta/webvh/dids/update`, and `vta/dids/update` (refused only
+/// for the hybrid profile), which have their offline command.
 const OFFLINE_UPDATE: &str = "There is no online path: stop the VTA and make the change with \
      `vta did-mgmt dids edit --did <did> --options-file <update.json>`. Go on only when that \
      ended without an error. Where the change is to keys, re-deliver them to the holder (`vta \
@@ -442,7 +443,8 @@ pub async fn check(
         })
     };
     if held.is_transport() && !matches!(brk, Break::Listed { .. }) {
-        let offline = match type_uri.contains("/vta/webvh/dids/update/") {
+        let updates = ["/vta/webvh/dids/update/", "/vta/dids/update/"];
+        let offline = match updates.iter().any(|t| type_uri.contains(t)) {
             true => OFFLINE_UPDATE,
             false => OFFLINE,
         };
