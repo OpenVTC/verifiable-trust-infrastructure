@@ -174,7 +174,7 @@ pub async fn seal_for_recipient(
     payload: &SealedPayloadV1,
 ) -> Result<SealedOutput, Box<dyn std::error::Error>> {
     if let Some(warning) = classical_seal_warning(&recipient.recipient, payload) {
-        eprintln!("{warning}");
+        crate::tell_err!("{warning}");
     }
     let (_producer_seed, producer_pk) = generate_ed25519_keypair();
     let producer_did = affinidi_crypto::did_key::ed25519_pub_to_did_key(&producer_pk);
@@ -487,6 +487,34 @@ mod tests {
             "z1234567890",
             "did:key:z6MkVTA",
         )))
+    }
+
+    /// Whoever seals post-quantum keys to a classical request reads the warning.
+    #[test]
+    fn sealing_post_quantum_keys_to_a_classical_request_tells_the_operator() {
+        use vta_sdk::{did_secrets::SecretEntry, keys::KeyType};
+        let (_, client_pk) = generate_ed25519_keypair();
+        let client_did = affinidi_crypto::did_key::ed25519_pub_to_did_key(&client_pk);
+        let recipient =
+            SealedRecipient::from_inline(&client_did, &"ab".repeat(16)).expect("recipient");
+        let payload =
+            SealedPayloadV1::DidSecrets(Box::new(vta_sdk::did_secrets::DidSecretsBundle {
+                did: "did:web:a".into(),
+                secrets: vec![SecretEntry {
+                    key_id: "did:web:a#pq".into(),
+                    key_type: KeyType::MlKem1024,
+                    private_key_multibase: "z".into(),
+                }],
+            }));
+        let told = crate::render::overheard(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(seal_for_recipient(&recipient, &payload))
+                .expect("sealed");
+        });
+        assert!(told.contains("classical seal"), "{told:?}");
+        assert!(told.contains("did:web:a#pq"), "{told:?}");
     }
 
     /// Post-quantum keys sealed to a classical request are named; nothing is

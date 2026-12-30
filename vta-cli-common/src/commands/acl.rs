@@ -1179,18 +1179,23 @@ pub async fn cmd_acl_delete(
     // What is about to go, so the confirmation is about a thing, not a string.
     // A suspended entry is absent to `get_acl`, and can be deleted too.
     match client.get_acl(did).await {
-        Ok(entry) => eprintln!(
+        Ok(entry) => crate::tell_err!(
             "ACL entry {did}: role {}, contexts [{}]{}",
-            entry.role,
-            entry.allowed_contexts.join(", "),
+            sanitize_display(&entry.role),
+            sanitize_display(&entry.allowed_contexts.join(", ")),
             entry
                 .label
                 .as_deref()
-                .map(|l| format!(", label \"{l}\""))
+                .map(|l| format!(", label \"{}\"", sanitize_display(l)))
                 .unwrap_or_default()
         ),
         Err(absent) => match client.suspended_acl_entry(did).await {
-            Ok(Some(entry)) => eprint!("{}", describe_suspended(&entry)),
+            Ok(Some(entry)) => crate::tell_err!(
+                "{}Deleting revokes this DID here: it cannot be granted again in this scope. To \
+                 give it its access back, use {}.",
+                describe_suspended(&entry),
+                reestablish_command(crate::render::bin_name(), did)
+            ),
             _ => return Err(absent.into()),
         },
     }

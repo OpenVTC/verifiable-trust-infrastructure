@@ -1185,9 +1185,9 @@ async fn a_setup_key_without_a_claim_window_leaves_no_context_behind() {
     }
 }
 
-/// `pnm acl delete` of a suspended entry removes it, as of any other; of a DID
-/// without an entry it is refused.
-#[tokio::test]
+/// `pnm acl delete` of a suspended entry removes it, as of any other, and says
+/// first what that means for the DID; of a DID without an entry it is refused.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_suspended_entry_is_deleted_by_the_command() {
     use vta_cli_common::commands::acl::cmd_acl_delete;
     use vta_sdk::protocols::acl_management::revoke::RevokeDisposition;
@@ -1206,9 +1206,16 @@ async fn a_suspended_entry_is_deleted_by_the_command() {
         .expect("the writer is removed");
     assert!(admin.suspended_acl_entry(subject).await.unwrap().is_some());
 
-    cmd_acl_delete(&admin, subject, None, None, true)
-        .await
-        .expect("deleted");
+    let told = tokio::task::block_in_place(|| {
+        vta_cli_common::render::overheard(|| {
+            tokio::runtime::Handle::current()
+                .block_on(cmd_acl_delete(&admin, subject, None, None, true))
+                .expect("deleted")
+        })
+    });
+    assert!(told.contains("Suspended ACL entry"), "{told}");
+    assert!(told.contains("cannot be granted again"), "{told}");
+    assert!(told.contains("re-establish"), "{told}");
     assert_eq!(admin.suspended_acl_entry(subject).await.unwrap(), None);
     let again = cmd_acl_delete(&admin, subject, None, None, true).await;
     assert!(again.is_err());
