@@ -7,19 +7,41 @@ Notable changes to the published crates. Generated from conventional commits by
 
 ### Fixed
 
-- Check what joins and personhood rest on, ask again after waits, and print others' text plainly ([#3626](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3626))
+- **vtc-client,cnm-cli,vtc-mcp,vtc-service**: Check an action's description against the released ones
 
-* fix(vtc-service): a witness credential counts toward a join criterion only on the host's verdict
+A client takes the digest of the description it received and compares it with
+  those of the released descriptions. One that it does not know is named as such:
+  the client asks for an upgrade, shows the payload as it is and does not approve.
+  `cnm` can still decline, and prints the whole payload under every summary.
 
-  A `witnessed/1` statement counts on the host's full verdict: a trusted
-  witness, a completed session, an edge held here. On every path it is known by
-  its predicate, and so is it for the cap on witness statements in one
-  presentation. A wallet session carries no outcome evidence, so such a
-  credential answers no query there and counts toward no criterion, evidence
-  recorded earlier included.
+  A test in vtc-service holds the client's list to the templates it renders.
+- **vtc**: Keep policy names and approval titles to one line of plain text
 
-  Other statements count as before.
+- `policy/upsert` refuses a name with control characters, line breaks, text
+    direction marks or characters that show nothing, at submission and when an
+    approved change runs. Letters of any script and emoji are allowed. Stored
+    policies keep working and can still be activated.
+  - The title and effect of an action are filled in one pass and shown as plain
+    text by vtc-client, vtc-mcp and the console, for names stored before.
+  - The effect in a consent request marks such a character with U+FFFD.
+- **cli**: Print text from others as plain text
 
+pnm, cnm, vta and vtc print through one filter. The crate roots define
+  `println!` and its kin, and clippy refuses the standard ones, so a new command
+  uses the filter without asking for it.
+
+  - The screens on which somebody approves or confirms, those of the offline
+    commands too, also clean each value (`shown`, `shown_json`) and are printed
+    with `tell!`, which marks the rows a long line goes on in. A row is measured
+    so that it fits terminals that draw a ligature or an emoji with a modifier as
+    separate characters.
+  - `vta_sdk::untrusted_text` holds the one list of characters, with the line and
+    paragraph separators and the characters that show nothing or look blank.
+    Running text keeps the two joiners and the emoji selector.
+  - JSON on stdout stays valid JSON, one-line events and starter files included.
+    A DID log or a calendar file is written to a file or a pipe as it is.
+  - `shown` cuts a value after 8192 characters and says how many more there are.
+    Names in the questions of the prompt library have at most 60.
 
 
 ### Security
@@ -82,7 +104,6 @@ Notable changes to the published crates. Generated from conventional commits by
   (primary_did) and a primary that signs its answers; a mirror told of no
   primary DID now refuses the pull with a message naming the setting
   rather than checking against a placeholder.
-
 
 
 ## [0.78.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.77.0...vtc-client-v0.78.0) — 2026-12-30

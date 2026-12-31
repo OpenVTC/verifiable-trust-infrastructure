@@ -7,19 +7,25 @@ Notable changes to the published crates. Generated from conventional commits by
 
 ### Fixed
 
-- Check what joins and personhood rest on, ask again after waits, and print others' text plainly ([#3626](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3626))
+- **vta-hcp**: A revision keeps what the person changed while a credential was checked
 
-* fix(vtc-service): a witness credential counts toward a join criterion only on the host's verdict
+An entry is compared as a whole once the credential of a revision is verified.
+  If the person changed it meanwhile, a new category or narrower purposes for
+  example, the revision is refused with `hcp:versionConflict` and nothing is
+  changed; the client reads the entry again and sends its revision once more.
+  The grant is asked about the categories the entry has by then, so that a
+  standing rule on a new one counts.
+- **vta-hcp**: Ask about the sender and the grant again once a credential is verified
 
-  A `witnessed/1` statement counts on the host's full verdict: a trusted
-  witness, a completed session, an edge held here. On every path it is known by
-  its predicate, and so is it for the cap on witness statements in one
-  presentation. A wallet session carries no outcome evidence, so such a
-  credential answers no query there and counts toward no criterion, evidence
-  recorded earlier included.
+An entry that carries a credential waits for the credential's issuer and for
+  who serves its status. Before it is recorded and stored, its sender is asked
+  about again, and so is the grant: held, not ended, with the access it was
+  checked with, and no standing rule against it. A Management Client must still
+  be on the list. An entry without a credential waits for nobody and is written
+  as before.
 
-  Other statements count as before.
-
+  The spine says how the sender stands with the new `HcpCtx::with_standing`;
+  without it a write that has to ask is refused.
 
 
 ## [0.27.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.26.0...vta-hcp-v0.27.0) — 2026-12-30
