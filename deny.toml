@@ -321,7 +321,7 @@ skip = [
   # `vti-vetting-pcs` and `vti-voting` because arkworks takes its traits
   # (dependabot.yml has the detail); 0.9 comes from
   # governor, metrics-util and tungstenite 0.29. getrandom
-  # 0.2 is ring's, jsonwebtoken's and `vti-rooms`' wasm32 shim; 0.3 is
+  # 0.2 is ring's and jsonwebtoken's; 0.3 is
   # jsonschema's, tempfile's and governor's.
   { crate = "rand:<0.10", reason = "via ark-std, cnm-cli, num-bigint-dig, pgp, …" },
   { crate = "rand_chacha:<0.10", reason = "via rand, vti-vetting-pcs, vti-voting, …" },
