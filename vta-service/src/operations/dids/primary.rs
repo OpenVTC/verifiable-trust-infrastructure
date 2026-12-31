@@ -123,7 +123,9 @@ pub const CONTEXT_DID_CREATE_DENIED_ACTION: &str = "context.did_create_denied";
 
 /// VTI-CTX-043: may `auth`, an entry that names `context-did-create`, make the
 /// identity this create mints `context_id`'s primary DID without being an
-/// administrator?
+/// administrator? What the entry must meet is [`context_did_create_grant`]; here
+/// a context that has a primary DID already is refused too, because this create
+/// would replace it.
 ///
 /// `Ok(None)`: the entry does not name the capability, so VTI-CTX-028 decides
 /// alone ([`require_primary_authority`]). `Ok(Some(entry_id))`: it may, and
@@ -148,6 +150,51 @@ pub const CONTEXT_DID_CREATE_DENIED_ACTION: &str = "context.did_create_denied";
 pub async fn context_did_create_entry(
     acl_ks: &vti_common::store::KeyspaceHandle,
     contexts_ks: &vti_common::store::KeyspaceHandle,
+    auth: &crate::auth::AuthClaims,
+    audit_sink: &vta_audit::SharedAuditSink,
+    context_id: &str,
+    method: &str,
+    mints_every_key: bool,
+    channel: &str,
+) -> Result<Option<String>, AppError> {
+    let granted = context_did_create_grant(
+        acl_ks,
+        auth,
+        audit_sink,
+        context_id,
+        method,
+        mints_every_key,
+        channel,
+    )
+    .await?;
+    let Some(entry_id) = granted else {
+        return Ok(None);
+    };
+    let refuse =
+        |why: &'static str| did_create_refused(auth, audit_sink, context_id, method, channel, why);
+    // A context that already has a primary DID: changing it is administrative.
+    match crate::contexts::get_context(contexts_ks, context_id).await {
+        Ok(Some(ctx)) if ctx.did.is_none() => Ok(Some(entry_id)),
+        Ok(Some(_)) => Err(refuse(
+            "the context already has a primary DID; changing it is an act of \
+             administrative authority (VTI-CTX-028, VTI-CTX-043)",
+        )
+        .await),
+        Ok(None) => Err(AppError::NotFound(format!(
+            "context not found: {context_id}"
+        ))),
+        Err(_) => Err(refuse("the context record could not be read").await),
+    }
+}
+
+/// [`context_did_create_entry`] without the state of the context: the entry, the
+/// service it belongs to, its reach, and what the create mints. For a creation
+/// that is no use of the grant once the context has a primary DID, and is then
+/// approved as any other. Its caller reads the context once and asks this only
+/// where it has none: a second look could find one set in between, and refuse
+/// what is allowed with an approval.
+pub(crate) async fn context_did_create_grant(
+    acl_ks: &vti_common::store::KeyspaceHandle,
     auth: &crate::auth::AuthClaims,
     audit_sink: &vta_audit::SharedAuditSink,
     context_id: &str,
@@ -226,23 +273,6 @@ pub async fn context_did_create_entry(
              and 3)",
         )
         .await);
-    }
-    // A context that already has a primary DID: changing it is administrative.
-    match crate::contexts::get_context(contexts_ks, context_id).await {
-        Ok(Some(ctx)) if ctx.did.is_none() => {}
-        Ok(Some(_)) => {
-            return Err(refuse(
-                "the context already has a primary DID; changing it is an act of \
-                 administrative authority (VTI-CTX-028, VTI-CTX-043)",
-            )
-            .await);
-        }
-        Ok(None) => {
-            return Err(AppError::NotFound(format!(
-                "context not found: {context_id}"
-            )));
-        }
-        Err(_) => return Err(refuse("the context record could not be read").await),
     }
     Ok(Some(entry_id))
 }

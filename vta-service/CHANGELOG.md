@@ -2,6 +2,282 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.117.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.116.0...vta-service-v0.117.0) — 2026-12-31
+
+
+### Added
+
+- **vta**: Convert the PINs set with browser plugin 0.2.0 at start
+
+Browser plugin 0.2.0, the one of release VTI Fig, enrolled the PBKDF2 output
+  of a PIN as its verifier. The VTA now checks a signature against a public key,
+  so after an update such a PIN was refused as wrong, and could not be changed.
+
+  At start, before anything is served, the VTA replaces such a verifier with the
+  public key derived from it. The same PIN then works with a current plugin, and
+  nobody has to do anything. The guess count and any lock stay, and the old
+  proof is still never accepted. Each conversion is recorded in the audit trail
+  as `device.uv-pin.converted`, and the log gives the number.
+
+  Only a verifier with the 16 bytes of salt that plugin 0.2.0 used, and that
+  cannot be a public key, is converted. About one old verifier in sixteen can also
+  be read as a public key. It stays as it is, is recorded once as
+  `device.uv-pin.undecided`, and a wrong-PIN refusal then says what to do: connect
+  the browser again, set a PIN, and disable the old device with
+  `pnm device disable <id>`. To avoid this, update the plugin first and sign in
+  once with the PIN before you update the VTA.
+
+  A backup, a disk copy or a snapshot made before the conversion still holds the
+  old value. Change the PIN if somebody may have read such a copy. Do not go back
+  to a VTA of release VTI Fig afterwards: it cannot check a converted PIN that was
+  set with 0.2.0.
+- **keys**: Warn when an SSHSIG signature rests on the general sign right alone ([#3622](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3622))
+- **vta-service**: Let a service create its context's level-2 did:webvh ([#3558](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3558))
+- **vta-service**: Let a service create a context DID that signs with ML-DSA-87 ([#3605](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3605))
+
+A service holding `context-did-create` (VTI-CTX-043) could give its context
+  an Ed25519 did:webvh only: every template was refused, and a template is how
+  the VTA is asked for another key algorithm.
+
+  - New built-in template `context-signer-ml-dsa-87`: one ML-DSA-87 key under
+    `authentication` and `assertionMethod`. The Ed25519 update key stays in the
+    log only.
+  - Such a service may name this template only, without variables. A stored
+    template of the same name is refused, and the template checked is the one
+    rendered. The VTA still derives every key.
+  - The `vta/webvh/dids/create/1.2` reply no longer carries `additionalKeyIds`,
+    which its schema forbids.
+
+
+### Build & CI
+
+- **deps**: Bump rust-toolchain from 1.100.1 to 1.101.0 ([#3539](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3539))
+
+* build(deps): bump rust-toolchain from 1.100.1 to 1.101.0
+
+  Bumps [rust-toolchain](https://github.com/rust-lang/rust) from 1.100.1 to 1.101.0.
+  - [Release notes](https://github.com/rust-lang/rust/releases)
+  - [Changelog](https://github.com/rust-lang/rust/blob/main/RELEASES.md)
+  - [Commits](https://github.com/rust-lang/rust/compare/1.100.1...1.101.0)
+
+  ---
+  updated-dependencies:
+  - dependency-name: rust-toolchain
+    dependency-version: 1.101.0
+    dependency-type: direct:production
+    update-type: version-update:semver-minor
+  ...
+
+
+### Chore
+
+- **deps**: Move to affinidi-messaging-sdk 0.62, affinidi-tdk 0.64 and trust-tasks-rs 0.49 ([#3624](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3624))
+
+
+### Fixed
+
+- **vta**: The list of issued credentials is a reading that discloses metadata
+
+It names who holds what this agent issued, as its specification declares. Its
+  answer is given only to a caller whose access is as it was.
+- **vta**: A hosting server registered while another was looked up keeps its id
+
+The id is looked at again once the server's DID is resolved, and the
+  registration is refused with a conflict if it was taken meanwhile.
+
+  More steps that ask about the caller again after a wait have a test: an answer
+  with free times, what is asked of a community, a room's epoch chain and its
+  backfill, and a did:webs that came into a context being deleted.
+- **vta**: What was changed while a calendar's other party was asked stands
+
+- A calendar connector completed or updated keeps the choices made meanwhile.
+    One removed meanwhile is not brought back: its new credential is not kept,
+    and a Google grant is revoked.
+  - An answer the principal gives to a request for free times stops the agent,
+    also when the agent was asking the host at that moment. A choice turned off
+    meanwhile is obeyed, for polls as well.
+  - A session taken off the agenda while it is read again stays off, and a
+    reminder fired meanwhile stays fired.
+- **vta-hcp**: A revision keeps what the person changed while a credential was checked
+
+An entry is compared as a whole once the credential of a revision is verified.
+  If the person changed it meanwhile, a new category or narrower purposes for
+  example, the revision is refused with `hcp:versionConflict` and nothing is
+  changed; the client reads the entry again and sends its revision once more.
+  The grant is asked about the categories the entry has by then, so that a
+  standing rule on a new one counts.
+- **vta**: Ask about the caller once more before an answer leaves
+
+A task that only reads is asked about in one place, the dispatcher, just before
+  its answer leaves, whatever its handler waited for. A task that acts keeps its
+  own question before it acts, and an answer to work that is done says so. Where
+  such a task stopped because its caller's access changed, the answer is
+  `permissionDenied` and keeps what the handler reported.
+
+  Rooms are read and browsed, their history and floor kept, a notification kept,
+  the agenda changed and a request for free times answered only after the last
+  wait is over and the caller is asked about again. Once a seat is reserved its
+  item is recorded. A context is deleted with the DIDs and sub-contexts whose
+  hosts were looked up, and refused with a conflict where they changed meanwhile.
+
+  The census of waits also covers vta-hcp, sending to another party, a delivery's
+  proof and the look-up of a room's log and authorities, with those who go on with
+  the answer.
+- **vta-hcp**: Ask about the sender and the grant again once a credential is verified
+
+An entry that carries a credential waits for the credential's issuer and for
+  who serves its status. Before it is recorded and stored, its sender is asked
+  about again, and so is the grant: held, not ended, with the access it was
+  checked with, and no standing rule against it. A Management Client must still
+  be on the list. An entry without a credential waits for nobody and is written
+  as before.
+
+  The spine says how the sender stands with the new `HcpCtx::with_standing`;
+  without it a write that has to ask is refused.
+- **vta-service**: Ask about the caller again once another party has answered
+
+A request that waited for another party goes on only while its caller has the
+  access it had.
+
+  - Rooms: reading, browsing, backfilling and catching up, and a room's profile.
+  - Witnessing: before a step is signed and before its credential is stored.
+  - Calendar: before a receipt is kept, and once a host has answered for an
+    invited identifier.
+  - The census of such waits also finds a document's proof being verified, and
+    an answer to what is sent as an identifier or to a room's host.
+
+  BREAKING CHANGE: `operations::calendar::deposit_receipt` and
+  `deposit_host_receipt` take the caller as well.
+- **vta-service**: Hold a context's deletion to the entries that act in it by then
+
+Once the hosts of its DIDs are looked up, the deletion reads again what it would
+  remove, and asks again what an unclaimed bootstrap entry may do to other
+  subjects (VTI-ACL-053).
+- **cli**: Mark every line break that a value brings, on a terminal alone
+
+The print macros count the line breaks of their format string. If a finished
+  line has more, a value brought one: each further line begins with a bar. Text of
+  several lines of our own is built with `own_text!`.
+
+  - What goes to a file or a pipe is the text as it is. Each of stdout and stderr
+    is looked at by itself. A log is cleaned wherever it goes, and has no colours.
+  - A signing request, a policy module, an event log and a DID log are written
+    without the mark on a terminal as well, since a person copies them. So are the
+    commands of `vta room-floors`.
+  - The services report the error that ends them to their log. The exit code stays
+    1.
+  - The SDK refuses a bundled DID log if any entry names witnesses, in whatever
+    form.
+  - A test over the sources lists each place that goes around the macros, with its
+    reason.
+
+  BREAKING CHANGE: `vta_cli_common::commands::acl::format_entry_attestation_grants`
+  is gone.
+- **cli**: Keep a value in a listing on its line
+
+The line-based listings of pnm, cnm, vta and vtc, the status of the services and
+  the set-up dialogues show each name, label, DID and description on one line.
+  Tables and JSON are unchanged. A report of an error keeps no colours, and its
+  further lines begin with a bar.
+- **cli**: Say first what `bootstrap open` verified
+
+`pnm bootstrap open` and `vta bootstrap open` share one check and say its result
+  before the contents of the bundle.
+
+  - With a pinned VTA DID, the bundle's producer has to be that VTA, and its
+    signature has to verify under the sealed-transfer key of the VTA's DID
+    document. A bundle that is refused, also with `--out`, is not shown.
+  - `verify_template_bootstrap` of `vta-sdk` works the VTA's DID document out from
+    its DID: it replays the did:webvh log that the bundle carries, and derives the
+    document of a did:key. It refuses a DID method whose document cannot be
+    checked offline.
+  - Where the producer cannot be checked offline, as for a did:key VTA or a DID
+    with witnesses, the commands say so, and only the checked digest vouches for
+    the bundle. Without the digest there is a warning first and nothing is called
+    verified.
+  - `cnm bootstrap open` says first when a bundle's credential or digest was not
+    checked, and names a digest to install with only if it was checked.
+
+  The documentation says what an offline check covers.
+- **cli**: Print text from others as plain text
+
+pnm, cnm, vta and vtc print through one filter. The crate roots define
+  `println!` and its kin, and clippy refuses the standard ones, so a new command
+  uses the filter without asking for it.
+
+  - The screens on which somebody approves or confirms, those of the offline
+    commands too, also clean each value (`shown`, `shown_json`) and are printed
+    with `tell!`, which marks the rows a long line goes on in. A row is measured
+    so that it fits terminals that draw a ligature or an emoji with a modifier as
+    separate characters.
+  - `vta_sdk::untrusted_text` holds the one list of characters, with the line and
+    paragraph separators and the characters that show nothing or look blank.
+    Running text keeps the two joiners and the emoji selector.
+  - JSON on stdout stays valid JSON, one-line events and starter files included.
+    A DID log or a calendar file is written to a file or a pipe as it is.
+  - `shown` cuts a value after 8192 characters and says how many more there are.
+    Names in the questions of the prompt library have at most 60.
+- **vta**: An import asks for its caller again before it is staged
+
+An import refused to its caller replaces no stage of an earlier one.
+- **vta**: A restart is a boot where a restore is staged
+
+Only a boot applies or discards a staged restore, also one whose import failed.
+- **vta**: A restore that failed is not applied by the next boot
+
+A restore is staged, sealed under the restored seed, before that seed is put
+  in place. The stage goes with an import that failed. It stays where the seed
+  store may have taken the seed: the store is read back after an error, and if it
+  holds the restored seed the import has succeeded. If not, the error says that
+  the restore is applied should the seed be in place after all. A boot under any
+  other seed discards the stage, as before.
+
+  - An import is refused while a committed restore waits for its boot, while a
+    stage is there that the import's own seed does not open, and into a VTA whose
+    seed store cannot be read. The same backup can be imported again without a
+    restart.
+  - A new stage replaces an earlier one in a single write, so a write that fails
+    leaves one of the two whole.
+  - A restored seed that is in place already is not written again.
+
+  `RestoreCommitter::before_commit` is new and has a default that keeps the stage.
+- **vta**: A caller's entry is handed on once its bundle is sealed
+
+A holder that provisions with a new administrator DID hands its own entry on to
+  that DID. The bundle is sealed, and the request's nonce spent, before the entry
+  is handed on; nothing that can fail comes after that. A holder whose key is
+  below the suite this VTA seals to is refused before a key is made for it. An
+  expiring entry that cannot roll over is refused before the seal, so its request
+  can be sent again.
+
+  The guide describes the steps in this order.
+- Reprovision a DID with more than one version, and two fixes of the client ([#3621](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3621))
+- **vta**: Finish a change its host serves, and answer unavailable until then ([#3620](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3620))
+- **vta**: Repair a room epoch floor that keeps a member from reading ([#3619](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3619))
+- **vta-service**: See an ML-DSA signer key published as a JWK ([#3570](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3570))
+
+* fix(vta-service): see an ML-DSA signer key published as a JWK
+
+  `vta/contexts/secrets/2.0` and `credentials/issue/0.5` require an ML-DSA proof
+  from a signer whose DID document lists ML-DSA keys under `authentication`. The
+  check read only `publicKeyMultibase`, so a key published as a `publicKeyJwk`
+  (RFC 9964) was missed, and a request signed with Ed25519 alone was accepted.
+
+  The key is now read as the proof verifier reads it: the multibase form, or
+  without one the JWK.
+
+- **vta-service**: Accept a post-quantum request signed as a proof set ([#3568](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3568))
+
+When the signer's DID document lists ML-DSA keys under `authentication`,
+  `vta/contexts/secrets/2.0` and `credentials/issue/0.5` require one of them to
+  have made "the proof itself, or one proof of a proof set". The VTA accepted
+  only a single proof, so a client signing with Ed25519 and ML-DSA together, as
+  `vta-sdk` does, was refused `permissionDenied`.
+
+  Any proof of the set may now be the ML-DSA one. Every proof in the set is
+  still verified first, and must be the same signer's.
+
+
 ## [0.116.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.115.0...vta-service-v0.116.0) — 2026-12-30
 
 

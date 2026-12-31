@@ -1578,7 +1578,8 @@ pub async fn unsent_removal_notices(
 }
 
 /// Settle the removal notice on `thread_id` from `sender`'s answer: an
-/// acknowledgement, or a non-retryable refusal. Honoured only from the key
+/// acknowledgement, or a non-retryable refusal. Of two answers the first one
+/// recorded stands. Honoured only from the key
 /// it went to; `true` when it answered a notice of this provider (the
 /// caller consumes it), whoever sent it.
 pub async fn removal_notice_answered(
@@ -1587,23 +1588,31 @@ pub async fn removal_notice_answered(
     sender: &Vid,
     acknowledged: bool,
 ) -> Result<bool, HcpError> {
-    let Some(mut delivery) = stores.removal_notice(thread_id).await? else {
+    let Some(read) = stores.removal_notice_for_update(thread_id).await? else {
         return Ok(false);
     };
-    if &delivery.recipient != sender {
+    if &read.record.recipient != sender {
         tracing::warn!(
             thread = thread_id,
             "a removal notice answer from a key it was not sent to; ignored"
         );
         return Ok(true);
     }
-    if delivery.state == RemovalNoticeState::Pending {
-        delivery.state = if acknowledged {
+    if read.record.state == RemovalNoticeState::Pending {
+        let mut settled = read.record.clone();
+        settled.state = if acknowledged {
             RemovalNoticeState::Acknowledged
         } else {
             RemovalNoticeState::Refused
         };
-        stores.put_removal_notice(&delivery).await?;
+        // Nothing but an answer or the sweep writes a pending delivery again,
+        // so where it changed since it was read, it is settled already.
+        if !stores.replace_removal_notice(&read, &settled).await? {
+            tracing::info!(
+                thread = thread_id,
+                "a removal notice answer after another one settled it; ignored"
+            );
+        }
     }
     Ok(true)
 }

@@ -59,8 +59,8 @@ async fn a_did_key_session_moves_onto_a_pq_did_peer_and_keeps_its_authority() {
 struct SharedBackend(Arc<Mutex<HashMap<String, String>>>);
 
 impl SessionBackend for SharedBackend {
-    fn load(&self, key: &str) -> Option<String> {
-        self.0.lock().unwrap().get(key).cloned()
+    fn load(&self, key: &str) -> Option<zeroize::Zeroizing<String>> {
+        self.0.lock().unwrap().get(key).cloned().map(Into::into)
     }
     fn save(&self, key: &str, value: &str) -> Result<(), Box<dyn std::error::Error>> {
         self.0.lock().unwrap().insert(key.into(), value.into());

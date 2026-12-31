@@ -212,6 +212,9 @@ pub(super) async fn handle_keys_revoke(
     if applying && !matches!(outcome, Ok(KeyRoleRevoke::AwaitingStepUp(_))) {
         state.collection.kick();
     }
+    if matches!(outcome, Ok(KeyRoleRevoke::Applied(_))) {
+        super::held_changes::tell_revoked_soon(state).await;
+    }
     match outcome {
         Ok(KeyRoleRevoke::Previewed { response, held }) => match conform(&doc, response) {
             Ok(r) if held => hold_with_preview(&doc, r),

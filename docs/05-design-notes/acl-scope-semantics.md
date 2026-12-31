@@ -238,10 +238,8 @@ resolved, each as its own reviewed change rather than folded into the refactor:
   context it does not administer. Behaviour is otherwise unchanged: the scoped
   and unrestricted cases decide exactly as before.
 
-- **The admin path in `delegated_any_approver_covers`** used exact membership
-  where the approve-scope path beside it used ancestry; the admin path is
-  ancestry-aware too now, matching the ACL-gate rule in
-  `hierarchical-contexts.md`.
+- **`delegated_any_approver_covers`** is gone, with the prompts that any of
+  several approvers could answer: no VTA created one any more.
 
 ## Remaining work
 

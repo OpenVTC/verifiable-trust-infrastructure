@@ -584,7 +584,7 @@ Management Client's own reads still return it.
   Each recipient gets a signed document on its own `threadId`, pushed until
   answered (TSP before DIDComm, the reconnect resend) for at most 24 hours;
   its delivery is a `mcnotice:<threadId>` row in `hcp_holds`, settled by that
-  key's empty `#response` or non-retryable `trust-task-error`, and swept an
+  key's empty `#response` or signed, non-retryable `trust-task-error`, and swept an
   hour after it gives up (`operations::hcp::sweep_holds`). Best effort: the
   change is recorded first, and a notice that cannot be signed or queued is
   logged and audited (`management_client.notice`, `notQueued`), never
@@ -1309,8 +1309,8 @@ notice (HCP 6.2.2, 6.2.3).
   not that the client accepted the notice. The notice counts as delivered when
   the client's acknowledgement (the empty `#response`, its proof RECOMMENDED)
   arrives, from any attempt; the VTA then records `revocation.notified`. A
-  non-retryable error from the client ends delivery as abandoned, as does the
-  24-hour limit, and the VTA records `revocation.notified` with that outcome
+  non-retryable error the client signed ends delivery as abandoned, as does the
+  24-hour limit (an error without its proof is logged and ends nothing), and the VTA records `revocation.notified` with that outcome
   and meets HCP 6.2.4's duties. The event's `data` carries `outcome`,
   `attempts` and `lastUseUntil`, the latest `useUntil` disclosed under the
   grant (HCP 8.2, 6.2.4), so a person's app reads this grant's notice outcome

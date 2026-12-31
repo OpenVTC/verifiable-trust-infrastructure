@@ -2765,6 +2765,7 @@ async fn did_template_reads_fall_back_to_the_newest_version_served() {
 
 /// A VTA that serves neither `rooms/keys/list/0.4` nor 0.3 is asked at 0.2, with the same
 /// request, and its answer read as 0.4's without `readMarker`.
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 #[tokio::test]
 async fn room_list_falls_back_to_0_2_at_a_vta_without_0_3() {
     let server = MockServer::start().await;
@@ -2807,6 +2808,7 @@ async fn room_list_falls_back_to_0_2_at_a_vta_without_0_3() {
 }
 
 /// `rooms/keys/act/0.10` only: answered there, and never asked at an older version.
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 #[tokio::test]
 #[allow(deprecated)] // the SDK sends act 0.10 until it moves to 0.11
 async fn room_act_goes_at_0_10_only() {
@@ -2849,6 +2851,7 @@ async fn room_act_goes_at_0_10_only() {
 
 /// A VTA that does not serve `rooms/keys/act/0.10` is reported as such, for a room request
 /// and for a reply to a community's offer alike: nothing older is asked.
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 #[tokio::test]
 async fn room_act_never_falls_back_to_a_superseded_version() {
     let server = MockServer::start().await;
@@ -2888,6 +2891,7 @@ async fn room_act_never_falls_back_to_a_superseded_version() {
 /// The owner's group tasks go at their current version, and at the one trust-tasks-tf
 /// #1552 superseded — the same task with 2,048-character DIDs — of a VTA without it; never
 /// further back. A VTA serving neither is reported as such.
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 #[tokio::test]
 async fn room_group_tasks_never_fall_back_to_a_superseded_version() {
     let server = MockServer::start().await;
@@ -2960,6 +2964,7 @@ async fn room_group_tasks_never_fall_back_to_a_superseded_version() {
 
 /// An `earlierRemovalRefused` is the VTA's answer: it reaches the caller typed, with its
 /// `details`.
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 #[tokio::test]
 async fn an_earlier_removal_refused_is_final_and_never_falls_back() {
     let server = MockServer::start().await;
@@ -3026,6 +3031,7 @@ async fn an_earlier_removal_refused_is_final_and_never_falls_back() {
 
 /// `rooms/owner/register/0.2` only: a VTA that does not serve it is reported as such and
 /// never asked at 0.1.
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 #[tokio::test]
 async fn room_owner_register_never_falls_back_to_0_1() {
     let server = MockServer::start().await;
@@ -3062,6 +3068,7 @@ async fn room_owner_register_never_falls_back_to_0_1() {
 
 /// `include_personal` is the request's `includePersonal`, and only when asked; the list
 /// is asked at 0.4 (trust-tasks-tf #1552).
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 #[tokio::test]
 async fn room_list_asks_for_labels_only_when_told() {
     let server = MockServer::start().await;

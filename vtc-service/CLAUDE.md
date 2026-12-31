@@ -744,7 +744,7 @@ When adding a flow, add it here and a line to the root index.
   reduction nobody but requester and subject could approve; lands after
   `acl.removal_cooling_off`, cancellable by the requester only) and
   `acknowledge` items (each offline ACL write, VTI-VTC-023, record type
-  `vtc/operator/offline-write/0.2`).
+  `vtc/operator/offline-write/0.3`).
 - **Invariants to preserve**: an approval is a `task-consent/decision` signed
   by the approver's **own DID** (wallet or `cnm`), never a console key;
   `webauthn` / `approverSigned` evidence rides beside it, never instead. The

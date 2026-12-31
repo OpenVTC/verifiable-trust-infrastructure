@@ -46,13 +46,15 @@ and TSP session transports were always verified.
 
 A `did:key` identity signs with itself. Over HTTPS, a secrets bundle signs with
 the key its own DID document names
-(`DidSecretsBundle::trust_task_signing_key_for`): the first key listed under `authentication` or, at
-key level 2 or 3, the first bound to `operational` (VTI-KEY-087). The document's
+(`DidSecretsBundle::trust_task_signing_key_for`): the first key listed under
+`authentication` or, at key level 2 or 3, bound to `operational` (VTI-KEY-087)
+that the bundle holds as an Ed25519 key. A listed key it does not hold is passed
+over, so a bundle works while a rotation lists the old key and the new. The document's
 order decides, never a key's name (`#key-0`) or its place in the bundle.
 `SessionIdentity::holder_key` resolves the DID to read that; `holder_key_in`
-takes the document from the caller. A bundle that does not hold that key is
-`VtcError::Signing`, even if it holds another the document lists: the client
-refuses rather than guess. The persona's DID must therefore be resolvable by the
+takes the document from the caller. A bundle that holds none of those keys is
+`VtcError::Signing`: the client refuses rather than sign with a key the document
+does not list for it. The persona's DID must therefore be resolvable by the
 process.
 
 The TSP and DIDComm session transports do not follow this rule yet: they sign
