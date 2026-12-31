@@ -2,6 +2,29 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.70.5](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.70.4...vti-common-v0.70.5) — 2026-12-31
+
+
+### Fixed
+
+- **cli**: Mark every line break that a value brings, on a terminal alone
+
+The print macros count the line breaks of their format string. If a finished
+  line has more, a value brought one: each further line begins with a bar. Text of
+  several lines of our own is built with `own_text!`.
+
+  - What goes to a file or a pipe is the text as it is. Each of stdout and stderr
+    is looked at by itself. A log is cleaned wherever it goes, and has no colours.
+  - A signing request, a policy module, an event log and a DID log are written
+    without the mark on a terminal as well, since a person copies them.
+  - The services report the error that ends them to their log. The exit code stays
+    1.
+  - The SDK refuses a bundled DID log if any entry names witnesses, in whatever
+    form.
+  - A test over the sources lists each place that goes around the macros, with its
+    reason.
+
+
 ## [0.70.4](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.70.3...vti-common-v0.70.4) — 2026-12-30
 
 

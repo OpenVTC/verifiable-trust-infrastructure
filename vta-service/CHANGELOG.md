@@ -2,6 +2,148 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.87.8](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.87.7...vta-service-v0.87.8) — 2026-12-31
+
+
+### Fixed
+
+- **vta**: The list of issued credentials is a reading that discloses metadata
+
+It names who holds what this agent issued, as its specification declares. Its
+  answer is given only to a caller whose access is as it was.
+- **vta**: A hosting server registered while another was looked up keeps its id
+
+The id is looked at again once the server's DID is resolved, and the
+  registration is refused with a conflict if it was taken meanwhile.
+
+  The deletion of a context has a test for a did:webs that came into it while
+  the hosts were looked up.
+- **vta**: Ask about the caller once more before an answer leaves
+
+A task that only reads is asked about in one place, the dispatcher, just before
+  its answer leaves, whatever its handler waited for. A task that acts keeps its
+  own question before it acts, and an answer to work that is done says so. Where
+  such a task stopped because its caller's access changed, the answer is
+  `permissionDenied` and keeps what the handler reported.
+
+  Rooms are read and browsed, and a notification is kept, only after the last wait
+  is over and the caller is asked about again. A context is deleted with the DIDs
+  and sub-contexts whose hosts were looked up, and refused with a conflict where
+  they changed meanwhile.
+
+  The census of waits also covers sending to another party, a delivery's proof and
+  the look-up of a room's log.
+- **vta-service**: Ask about the caller again once another party has answered
+
+A request that waited for another party goes on only while its caller has the
+  access it had.
+
+  - Rooms: reading, browsing, backfilling and catching up, and a room's profile.
+  - Witnessing: before a step is signed and before its credential is stored.
+  - The census of such waits also finds a document's proof being verified, and
+    an answer from a room's host.
+- **cli**: Mark every line break that a value brings, on a terminal alone
+
+The print macros count the line breaks of their format string. If a finished
+  line has more, a value brought one: each further line begins with a bar. Text of
+  several lines of our own is built with `own_text!`.
+
+  - What goes to a file or a pipe is the text as it is. Each of stdout and stderr
+    is looked at by itself. A log is cleaned wherever it goes, and has no colours.
+  - A signing request, a policy module, an event log and a DID log are written
+    without the mark on a terminal as well, since a person copies them.
+  - The services report the error that ends them to their log. The exit code stays
+    1.
+  - The SDK refuses a bundled DID log if any entry names witnesses, in whatever
+    form.
+  - A test over the sources lists each place that goes around the macros, with its
+    reason.
+- **cli**: Print every line of pnm, cnm, vta and vtc as plain text
+
+The print macros of the programs go through one filter. The line-based listings,
+  the status of the services and the set-up dialogues show each name, label, DID
+  and description on one line. A report of an error keeps no colours, and its
+  further lines begin with a bar.
+
+  JSON keeps its values; DID logs, QR codes and generated files are written as
+  they are.
+- **cli**: Say first what `bootstrap open` verified
+
+`pnm bootstrap open` and `vta bootstrap open` check a bundle and say the result
+  before the contents of the bundle.
+
+  - With a pinned VTA DID, the bundle's producer has to be that VTA, and its
+    signature has to verify under the sealed-transfer key of the VTA's DID
+    document. A bundle that is refused, also with `--out`, is not shown.
+  - `verify_template_bootstrap` of `vta-sdk` works the VTA's DID document out from
+    its DID: it replays the did:webvh log that the bundle carries, and derives the
+    document of a did:key. It refuses a DID method whose document cannot be
+    checked offline.
+  - Where the producer cannot be checked offline, as for a did:key VTA or a DID
+    with witnesses, the commands say so, and only the checked digest vouches for
+    the bundle. Without the digest there is a warning first and nothing is called
+    verified.
+  - `cnm bootstrap open` says first when a bundle's credential or digest was not
+    checked, and names a digest to install with only if it was checked.
+
+  The administrators listed before `vta bootstrap-admin`, and the DID that a backup
+  names, are shown each on its own line. A row is measured so that it fits
+  terminals that draw a ligature or an emoji with a modifier as separate
+  characters.
+
+  The documentation says what an offline check covers.
+- **cli**: Show approvals and confirmations as plain text
+
+- The approval, consent, disclosure, deletion, key choice, backup and step-up
+    screens of pnm and cnm, and those of the offline commands of vta and vtc, show
+    each value as plain text, and mark the rows a long line goes on in.
+  - `policy/upsert` refuses a name with control characters, line breaks or text
+    direction marks, at submission and when an approved change runs. Stored
+    policies keep working and can still be activated.
+  - The title and effect of an action are filled in one pass and shown as plain
+    text by vtc-client, vtc-mcp and the console, for names stored before. The
+    effect in a consent request marks such a character with U+FFFD.
+
+  No public function is added or changed.
+- **vta**: An import asks for its caller again before it is staged
+
+An import refused to its caller replaces no stage of an earlier one.
+- **vta**: A restart is a boot where a restore is staged
+
+Only a boot applies or discards a staged restore, also one whose import failed.
+- **vta**: A restore that failed is not applied by the next boot
+
+A restore is staged, sealed under the restored seed, before that seed is put
+  in place. The stage goes with an import that failed. It stays where the seed
+  store may have taken the seed: the store is read back after an error, and if it
+  holds the restored seed the import has succeeded. If not, the error says that
+  the restore is applied should the seed be in place after all. A boot under any
+  other seed discards the stage, as before.
+
+  - An import is refused while a committed restore waits for its boot, while a
+    stage is there that the import's own seed does not open, and into a VTA whose
+    seed store cannot be read. The same backup can be imported again without a
+    restart.
+  - A new stage replaces an earlier one in a single write, so a write that fails
+    leaves one of the two whole.
+  - A restored seed that is in place already is not written again.
+
+  `RestoreCommitter::before_commit` is new and has a default that keeps the stage.
+- **vta**: A caller's entry is handed on once its bundle is sealed
+
+A holder that provisions with a new administrator DID hands its own entry on to
+  that DID. The bundle is sealed, and the request's nonce spent, before the entry
+  is handed on; nothing that can fail comes after that. A holder whose key is
+  below the suite this VTA seals to is refused before a key is made for it. An
+  expiring entry that cannot roll over is refused before the seal, so its request
+  can be sent again.
+
+  A VTA whose own identity is a key-role did:webs signs the authorization
+  credential before that too.
+
+  The guide describes the steps in this order.
+
+
 ## [0.87.7](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.87.6...vta-service-v0.87.7) — 2026-12-30
 
 
