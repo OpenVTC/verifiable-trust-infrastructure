@@ -4,6 +4,7 @@ mod config;
 mod detect;
 mod flusher;
 mod http_forward;
+mod poison;
 #[allow(dead_code)] // Protocol functions used by vsock client (different crate)
 mod protocol;
 mod resolve;
@@ -253,7 +254,7 @@ async fn main() {
 
     let imds = tokio::spawn(channels::run_imds(config.vsock_imds_port));
 
-    let storage = tokio::spawn(storage::run_storage(
+    let mut storage = tokio::spawn(storage::run_storage(
         config.vsock_storage_port,
         config.storage_data_dir.clone(),
     ));
@@ -289,9 +290,17 @@ async fn main() {
 
     info!("all proxy channels started — press Ctrl+C to stop");
 
-    // Wait for shutdown signal
-    tokio::signal::ctrl_c().await.ok();
-    info!("shutting down");
+    // Wait for a shutdown signal. The storage channel ends only if it could
+    // not start, and without it the enclave has no store: exit with an error,
+    // as after a poisoned database (see `poison`), so that a restart that
+    // finds the disk still failing is followed by another.
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => info!("shutting down"),
+        _ = &mut storage => {
+            error!("the storage channel could not start; exiting");
+            std::process::exit(1);
+        }
+    }
 
     // Cancel all tasks
     inbound.abort();

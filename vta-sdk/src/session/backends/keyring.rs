@@ -13,7 +13,7 @@ pub(crate) struct KeyringBackend {
 }
 
 impl SessionBackend for KeyringBackend {
-    fn load(&self, key: &str) -> Option<String> {
+    fn load(&self, key: &str) -> Option<zeroize::Zeroizing<String>> {
         let entry = match keyring_core::Entry::new(&self.service_name, key) {
             Ok(e) => e,
             Err(e) => {
@@ -22,7 +22,7 @@ impl SessionBackend for KeyringBackend {
             }
         };
         match entry.get_password() {
-            Ok(v) => Some(v),
+            Ok(v) => Some(v.into()),
             Err(keyring_core::Error::NoEntry) => None,
             Err(e) => {
                 tracing::warn!("keyring read error for '{key}': {e}");

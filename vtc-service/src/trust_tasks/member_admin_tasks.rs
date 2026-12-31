@@ -1001,6 +1001,34 @@ mod members_admin_tests {
         assert_eq!(acl.updated_by.as_deref(), Some(fix.admin.did.as_str()));
     }
 
+    /// `label: null` clears the label, as the specification says; an update
+    /// that does not mention it leaves it alone.
+    #[tokio::test]
+    async fn a_null_label_clears_it_and_an_absent_one_does_not() {
+        let fix = fixture().await;
+        for (payload, expected) in [
+            (json!({ "did": TARGET, "label": "Ada" }), Some("Ada")),
+            (
+                json!({ "did": TARGET, "departurePreference": "purge" }),
+                Some("Ada"),
+            ),
+            (json!({ "did": TARGET, "label": null }), None),
+        ] {
+            let doc = signed(&fix.admin, MEMBER_UPDATE_TYPE, payload.clone()).await;
+            let out = dispatch(&fix.vtc, &doc).await;
+            assert!(
+                out.status.is_success(),
+                "{}",
+                String::from_utf8_lossy(&out.body)
+            );
+            let acl = get_acl_entry(&fix.vtc.state.acl_ks, TARGET)
+                .await
+                .expect("read ACL")
+                .expect("row");
+            assert_eq!(acl.label.as_deref(), expected, "{payload}");
+        }
+    }
+
     /// An **omitted** `extensions` leaves the member's own extensions alone.
     ///
     /// The generated payload types `extensions` as a plain map with `default`,

@@ -169,7 +169,7 @@ const ACL_REVOKE_V0_2: &str = "https://trusttasks.org/spec/acl/revoke/0.2";
 const ACL_REVOKE_V0_4: &str = crate::trust_tasks::ACL_REVOKE_V0_4_TYPE;
 /// `acl/revoke/0.5` — 0.4 on AclEntry 0.6.
 const ACL_REVOKE_V0_5: &str = crate::trust_tasks::ACL_REVOKE_V0_5_TYPE;
-/// `vtc/operator/offline-write/0.2` — the record type an operator's offline
+/// `vtc/operator/offline-write/0.3` — the record type an operator's offline
 /// write is named by (VTI-VTC-023). Never sent; see
 /// [`super::OPERATOR_OFFLINE_WRITE_URI`].
 const OFFLINE_WRITE: &str = super::OPERATOR_OFFLINE_WRITE_URI;
@@ -1522,7 +1522,7 @@ pub const PINNED: &[(&str, &str, &str)] = &[
     (
         KIND_OPERATOR_WRITE,
         OFFLINE_WRITE,
-        "zQmaFWSdUF1Ais5qw1yGuSM6oxkarq9VQ4ZKd52ikKXiRcR",
+        "zQmW1XdJcCdwM5caRgmG8ACMPNRREm8XF3krrheoCRYAnmD",
     ),
     (
         KIND_OPERATOR_WRITE,

@@ -220,7 +220,7 @@ pub(super) async fn handle_get(
 
 /// What `vta/contexts/secrets` reads, every version: the key, context, ACL
 /// and DID-log keyspaces, the audit sink and the key engine.
-pub(super) fn export_deps(state: &AppState) -> operations::export::ExportDeps<'_> {
+pub(crate) fn export_deps(state: &AppState) -> operations::export::ExportDeps<'_> {
     operations::export::ExportDeps {
         approvers: Some(&state.approvers),
         keys_ks: &state.keys_ks,

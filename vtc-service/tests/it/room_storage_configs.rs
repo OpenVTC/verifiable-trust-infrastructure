@@ -1550,3 +1550,31 @@ async fn the_room_list_says_whether_room_files_are_on() {
     let listed = send(&off, &a, LIST, json!({})).await;
     assert_eq!(listed["payload"]["items"], json!([]), "{listed}");
 }
+
+/// Two records left at one version are told apart where the VTC starts and after a backup
+/// import, and both are listed.
+#[tokio::test]
+async fn records_that_share_a_version_are_given_one_each() {
+    let fix = fixture().await;
+    let id = hosted_room(&fix).await;
+    let state = &fix.vtc.state;
+    for key in ["a", "b"] {
+        let record = json!({ "key": key, "version": 1, "epoch": null, "status": "active",
+            "cleartext": { "body": key }, "updatedAt": 1 });
+        let at = vti_rooms::storage::record_storage_key(&id, key);
+        state.room_records_ks.insert(at, &record).await.unwrap();
+    }
+    vtc_service::rooms::migrate_room_keys(state, "a test")
+        .await
+        .unwrap();
+    let page =
+        vti_rooms::storage::list_records_page(&state.room_records_ks, &id, None, None, None, None)
+            .await
+            .unwrap();
+    let listed: Vec<_> = page
+        .records
+        .iter()
+        .map(|r| (r.key.as_str(), r.version))
+        .collect();
+    assert_eq!(listed, [("a", 2), ("b", 3)]);
+}
