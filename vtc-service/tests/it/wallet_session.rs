@@ -885,6 +885,71 @@ async fn an_answer_past_the_credential_limit_is_refused_unread() {
     }
 }
 
+/// The limit counts credentials, however an answer nests them: in a map inside
+/// an entry, and in one Data Integrity presentation there.
+#[tokio::test]
+async fn nested_credentials_count_toward_the_limit() {
+    use crate::common::signed::data_integrity_vp;
+    use vti_rooms_dtg::test_support::Party;
+    let client_id = format!("decentralized_identifier:{TEST_VERIFIER_DID}");
+    let (issuer, holder) = (Party::new(), Party::new());
+    for wrapped in [false, true] {
+        for (times, reason) in [(32, "queryNotSatisfied"), (33, "presentationInvalid")] {
+            let f = fixture().await;
+            let (_, body) =
+                start_session(&f, &APPLICANT_SEED, json!({ "criterion": f.digest })).await;
+            let session_id = body["payload"]["sessionId"].as_str().unwrap().to_string();
+            let (_, _, bytes) = get_request_object(&f, &session_id).await;
+            let request = decode_segment(&String::from_utf8(bytes).unwrap(), 1);
+            let nonce = request["nonce"].as_str().unwrap();
+            // Each verifies, and is not what was asked for.
+            let entry = if wrapped {
+                let subject = json!({ "id": holder.did });
+                let mut vp =
+                    data_integrity_vp(&issuer, &holder, "Other", &subject, nonce, &client_id).await;
+                let vc = vp["verifiableCredential"][0].clone();
+                vp.as_object_mut().unwrap().remove("proof");
+                vp["verifiableCredential"] = json!(vec![vc; times]);
+                json!({ "x": holder_signed(vp, &holder, nonce, &client_id).await })
+            } else {
+                let (_, vp) =
+                    presentation("https://example.org/credentials/other", &client_id, nonce);
+                json!({ "x": vec![vp; times] })
+            };
+            let form = encrypted_response(
+                &request,
+                &json!({ "vp_token": { "residence": [entry] }, "state": request["state"] }),
+            );
+            let (code, _) = post_response(&f, &session_id, form).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{wrapped} {times}");
+            let (_, body) = session_status(&f, &APPLICANT_SEED, &session_id).await;
+            assert_eq!(body["payload"]["reason"], reason, "{wrapped} {times}");
+        }
+    }
+}
+
+/// `vp` with its holder's proof, bound to `nonce` and `aud`.
+async fn holder_signed(
+    mut vp: Value,
+    holder: &vti_rooms_dtg::test_support::Party,
+    nonce: &str,
+    aud: &str,
+) -> Value {
+    use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+    let proof = DataIntegrityProof::sign(
+        &vp,
+        &holder.secret,
+        SignOptions::new()
+            .with_proof_purpose("authentication")
+            .with_challenge(nonce)
+            .with_domain(aud.to_string()),
+    )
+    .await
+    .unwrap();
+    vp["proof"] = serde_json::to_value(proof).unwrap();
+    vp
+}
+
 /// Every code `wallet-session/start/0.1` declares, in the circumstance it
 /// names.
 #[tokio::test]

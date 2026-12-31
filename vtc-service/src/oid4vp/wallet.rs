@@ -496,8 +496,16 @@ async fn verify_answer(
 
     // 2a. No more credentials than a submitted presentation may carry, counted
     //     before anything one of them names is fetched.
-    crate::join::refuse_excess_credentials(response.vp_token.values().flatten())
-        .map_err(|e| invalid("vp_token", &e))?;
+    //     Unpacked as the verifier unpacks them: a presentation may be a map of
+    //     several.
+    let mut carried = Vec::new();
+    for presentation in response.vp_token.values().flatten() {
+        carried.extend(
+            crate::credentials::exchange::flatten_vp_token(presentation)
+                .map_err(|e| invalid("vp_token", &e))?,
+        );
+    }
+    crate::join::refuse_excess_credentials(carried).map_err(|e| invalid("vp_token", &e))?;
 
     // 3. Each presentation, bound to this session's nonce and client_id.
     let mut verified = Vec::new();
