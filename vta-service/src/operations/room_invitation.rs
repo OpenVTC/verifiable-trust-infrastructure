@@ -30,7 +30,11 @@
 //!
 //! Dropping any one of them leaves a way in. The order is deliberate too: the cheap
 //! structural checks come before the signature verification, which comes before the storage
-//! read, so a malformed or irrelevant credential costs nothing.
+//! reads, so a malformed or irrelevant credential costs nothing. The subject (3) is asked
+//! about only once the credential is known to be the room's: until then what it says about
+//! its subject is anybody's claim, and `rooms/keys/key-package/0.2` refuses an invitation
+//! that does not verify (`notInvited`) before one the caller may not act on
+//! (`permissionDenied`). [`Refused`] keeps the two apart.
 //!
 //! Check 4 was absent until it was found by porting this module to a browser and writing a
 //! test per clause rather than one "a bad invitation is refused" case — which passes with
@@ -63,63 +67,71 @@ impl VerifiedInvitation {
     }
 }
 
+/// Why [`verify`] refused an invitation, for each task to answer with the code its own
+/// specification declares.
+#[derive(Debug, thiserror::Error)]
+pub enum Refused {
+    /// It is not a valid invitation from this room: another room's, forged, altered, outside
+    /// its window, or unreadable. A fresh invitation is the remedy.
+    #[error("{0}")]
+    NotInvited(String),
+    /// It is the room's, and names a party the caller may not act as.
+    #[error("{0}")]
+    NotTheSubject(String),
+    /// It could not be judged: a store failed, or the room's DID could not be looked up.
+    #[error(transparent)]
+    App(#[from] AppError),
+}
+
 /// Verify an invitation for `room_id` whose subject `is_ours` accepts.
 ///
 /// `is_ours` answers whether the named subject is a party this agent holds and the caller
 /// may act as — in service, a persona ([`crate::operations::persona::persona_signing_key`]).
-/// It is asked after the cheap structural checks and before the signature, and a `false`
-/// reads the same whether the subject is unknown here or held for somebody else.
+/// It is asked last, of an invitation the room is known to have issued, and a `false` reads
+/// the same whether the subject is unknown here or held for somebody else.
 ///
 /// `keys` resolves the issuer's verification method. Failing to resolve is a refusal, never
 /// a pass: a VTA that treated an unresolvable issuer as "probably fine" would have stopped
-/// checking signatures.
+/// checking signatures. A DID that could not be looked up is [`Refused::App`], since that
+/// says nothing about the invitation.
 pub async fn verify(
     encoded: &str,
     room_id: &str,
     is_ours: impl AsyncFnOnce(&str) -> Result<bool, AppError>,
     keys: &dyn VerificationKeys,
-) -> Result<VerifiedInvitation, AppError> {
+) -> Result<VerifiedInvitation, Refused> {
     let credential: DTGCredential = decode(encoded)?;
 
     if !matches!(credential.type_(), DTGCredentialType::Invitation) {
-        return Err(AppError::Validation(format!(
+        return Err(Refused::NotInvited(format!(
             "the presented credential is a {}, not an invitation",
             credential.type_()
         )));
     }
     if credential.issuer() != room_id {
-        return Err(AppError::Validation(format!(
+        return Err(Refused::NotInvited(format!(
             "the invitation was issued by `{}`, not by room `{room_id}`",
             credential.issuer()
         )));
     }
-    if !is_ours(credential.subject()).await? {
-        return Err(AppError::Validation(format!(
-            "the invitation names `{}`, which is not a persona you may act as here; an \
-             invitation is not transferable, and the member it names is the DID this agent \
-             holds for them, never the client asking",
-            credential.subject()
-        )));
-    }
-
     let now = crate::clock::now();
     let common = credential.credential();
     if common.valid_from() > now {
-        return Err(AppError::Validation(
+        return Err(Refused::NotInvited(
             "the invitation is not valid yet".into(),
         ));
     }
     if let Some(until) = common.valid_until()
         && until < now
     {
-        return Err(AppError::Validation("the invitation has expired".into()));
+        return Err(Refused::NotInvited("the invitation has expired".into()));
     }
 
     // Everything above is a claim until this holds.
     let proof = common
         .proof
         .as_ref()
-        .ok_or_else(|| AppError::Validation("the invitation carries no proof".into()))?;
+        .ok_or_else(|| Refused::NotInvited("the invitation carries no proof".into()))?;
 
     // The proof's key must belong to the **issuer**, and nothing above implies it.
     //
@@ -143,7 +155,7 @@ pub async fn verify(
             signer = %vm_controller,
             "an invitation claiming a room as issuer was signed by another party"
         );
-        return Err(AppError::Validation(format!(
+        return Err(Refused::NotInvited(format!(
             "the invitation says room `{}` issued it but is signed by `{vm_controller}`",
             credential.issuer()
         )));
@@ -153,7 +165,7 @@ pub async fn verify(
     // authorised for assertionMethod (VTI-KEY-022).
     if proof.proof_purpose != "assertionMethod" {
         tracing::warn!("an invitation's proof does not declare proofPurpose assertionMethod");
-        return Err(AppError::Validation(
+        return Err(Refused::NotInvited(
             "the invitation could not be verified".into(),
         ));
     }
@@ -162,7 +174,7 @@ pub async fn verify(
     if !vta_sdk::data_integrity_suites::is_accepted(&proof.cryptosuite) {
         tracing::warn!(cryptosuite = %proof.cryptosuite,
             "an invitation's proof uses a cryptosuite this verifier does not accept");
-        return Err(AppError::Validation(
+        return Err(Refused::NotInvited(
             "the invitation could not be verified".into(),
         ));
     }
@@ -178,31 +190,45 @@ pub async fn verify(
                 error = %e,
                 "could not resolve an invitation's verification method"
             );
-            AppError::Validation("the invitation could not be verified".into())
+            match e {
+                AppError::ServiceError { .. } => Refused::App(e),
+                _ => Refused::NotInvited("the invitation could not be verified".into()),
+            }
         })?;
     credential.verify_proof_with_public_key(&key).map_err(|e| {
         tracing::warn!(error = %e, "an invitation's proof did not verify");
-        AppError::Validation("the invitation could not be verified".into())
+        Refused::NotInvited("the invitation could not be verified".into())
     })?;
 
+    let credential_id = credential
+        .id()
+        .ok_or_else(|| {
+            // Without an id there is nothing to record as consumed, so single-use
+            // cannot be enforced — and an invitation that cannot be spent is one that
+            // can be spent forever.
+            Refused::NotInvited(
+                "the invitation carries no id, so it cannot be recorded as used".into(),
+            )
+        })?
+        .to_string();
+
+    if !is_ours(credential.subject()).await? {
+        return Err(Refused::NotTheSubject(format!(
+            "the invitation names `{}`, which is not a persona you may act as here; an \
+             invitation is not transferable, and the member it names is the DID this agent \
+             holds for them, never the client asking",
+            credential.subject()
+        )));
+    }
+
     Ok(VerifiedInvitation {
-        credential_id: credential
-            .id()
-            .ok_or_else(|| {
-                // Without an id there is nothing to record as consumed, so single-use
-                // cannot be enforced — and an invitation that cannot be spent is one that
-                // can be spent forever.
-                AppError::Validation(
-                    "the invitation carries no id, so it cannot be recorded as used".into(),
-                )
-            })?
-            .to_string(),
+        credential_id,
         subject: credential.subject().to_string(),
     })
 }
 
 /// Accept base64url or bare JSON — the same profile the room verifier reads.
-fn decode(encoded: &str) -> Result<DTGCredential, AppError> {
+fn decode(encoded: &str) -> Result<DTGCredential, Refused> {
     use base64::Engine as _;
     let bytes = if encoded.trim_start().starts_with('{') {
         encoded.as_bytes().to_vec()
@@ -210,7 +236,7 @@ fn decode(encoded: &str) -> Result<DTGCredential, AppError> {
         base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(encoded.trim())
             .map_err(|_| {
-                AppError::Validation(
+                Refused::NotInvited(
                     "the invitation is neither base64url nor JSON; one that cannot be read \
                      cannot be verified"
                         .into(),
@@ -218,7 +244,7 @@ fn decode(encoded: &str) -> Result<DTGCredential, AppError> {
             })?
     };
     serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::Validation(format!("the invitation is not a DTG credential: {e}")))
+        .map_err(|e| Refused::NotInvited(format!("the invitation is not a DTG credential: {e}")))
 }
 
 /// Whether this invitation has already been spent.
@@ -460,6 +486,47 @@ mod tests {
         let err = verify(&vic, &room, is("did:key:zMember"), &DidKeyOnly)
             .await
             .expect_err("an invitation is not transferable");
+        assert!(matches!(err, Refused::NotTheSubject(_)), "{err:?}");
         assert!(format!("{err}").contains("not transferable"), "{err}");
+    }
+
+    /// The subject is asked about only for an invitation the room issued: a forgery is
+    /// `NotInvited` whoever it names, and the store that would answer is not consulted.
+    #[tokio::test]
+    async fn a_forgery_is_refused_before_its_subject_is_looked_up() {
+        let (room, _) = a_party(0x48);
+        let (_, attacker) = a_party(0x49);
+        let forged = an_invitation(&room, &attacker, "did:key:zAnyone", "urn:uuid:i-5").await;
+        let err = verify(
+            &forged,
+            &room,
+            async |_: &str| panic!("a forgery's subject must not be looked up"),
+            &DidKeyOnly,
+        )
+        .await
+        .expect_err("a forged invitation must be refused");
+        assert!(matches!(err, Refused::NotInvited(_)), "{err:?}");
+    }
+
+    /// Being unable to look the room up is not a finding about the invitation.
+    #[tokio::test]
+    async fn an_unreachable_resolver_is_not_a_finding_about_the_invitation() {
+        struct Unreachable;
+        #[async_trait::async_trait]
+        impl vti_rooms_dtg::VerificationKeys for Unreachable {
+            async fn public_key(
+                &self,
+                _: &str,
+                _: vti_common::auth::ProofPurpose,
+            ) -> Result<Vec<u8>, AppError> {
+                Err(vti_common::error::bad_gateway_error("resolver down"))
+            }
+        }
+        let (room, secret) = a_party(0x4a);
+        let vic = an_invitation(&room, &secret, "did:key:zMember", "urn:uuid:i-6").await;
+        let err = verify(&vic, &room, is("did:key:zMember"), &Unreachable)
+            .await
+            .expect_err("unverified is still refused");
+        assert!(matches!(err, Refused::App(_)), "{err:?}");
     }
 }

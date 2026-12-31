@@ -100,7 +100,16 @@ impl<R: PurposeVmResolver + Send + Sync> VerificationKeys for DataIntegrityKeys<
             .0
             .resolve_vm_for_purpose(verification_method, purpose)
             .await
-            .map_err(|e| AppError::NotFound(format!("resolve the verification method: {e}")))?;
+            .map_err(|e| {
+                let why = format!("resolve the verification method: {e}");
+                // Not retrieved is not a verdict on the key, so a caller that must tell an
+                // outage from a refusal can.
+                if vti_common::auth::is_unretrievable(&e) {
+                    vti_common::error::bad_gateway_error(why)
+                } else {
+                    AppError::NotFound(why)
+                }
+            })?;
 
         // Room credentials are signed `eddsa-jcs-2022`. Handing a P-256 key to an Ed25519
         // verifier is not a type error anywhere in the stack — the bytes are the same

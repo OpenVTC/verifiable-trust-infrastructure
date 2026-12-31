@@ -37,6 +37,7 @@ use vti_common::acl::Capability;
 
 use crate::audit;
 use crate::auth::AuthClaims;
+use crate::operations::room_invitation::Refused;
 use crate::operations::{room_groups, room_invitation, room_member};
 use crate::server::AppState;
 
@@ -113,7 +114,17 @@ pub(super) async fn handle_key_package_v0_2(
     let invitation =
         match require_invitation(state, Some(req.invitation.as_str()), &room_id, auth).await {
             Ok(i) => i,
-            Err(e) => return app_error_to_reject(&doc, e),
+            Err(Refused::NotInvited(why)) => {
+                return super::helpers::reject_declared(
+                    &doc,
+                    vti_specs::rooms::keys::key_package::v0_2::error_codes::NOT_INVITED,
+                    why,
+                );
+            }
+            Err(Refused::NotTheSubject(why)) => {
+                return app_error_to_reject(&doc, vti_common::error::AppError::Forbidden(why));
+            }
+            Err(Refused::App(e)) => return app_error_to_reject(&doc, e),
         };
     let member = match room_member::member_as(state, auth, &room_id, invitation.subject()).await {
         Ok(m) => m,
@@ -159,16 +170,28 @@ pub(super) async fn handle_welcome(
 
     // The load-bearing gate. A Welcome carries a group's secrets; without a matching
     // invitation this VTA would be accepting key material for a room nobody agreed to join.
+    let not_invited = |why: String| {
+        super::helpers::reject_declared(
+            &doc,
+            vti_specs::rooms::keys::welcome::v0_1::error_codes::NOT_INVITED,
+            why,
+        )
+    };
     let invitation =
         match verify_invitation(state, req.invitation.as_deref(), &req.room_id, auth).await {
             Ok(i) => i,
-            Err(e) => return app_error_to_reject(&doc, e),
+            // This task's `notInvited` is "no valid, unconsumed invitation from this room
+            // *for this party*", so one naming somebody else is the same refusal here.
+            Err(Refused::NotInvited(why) | Refused::NotTheSubject(why)) => {
+                return not_invited(why);
+            }
+            Err(Refused::App(e)) => return app_error_to_reject(&doc, e),
         };
     // A spent invitation is the join already made — by this request's lost answer, or by
     // another surface finishing the same acceptance. For the member who joined with it,
     // that is `alreadyJoined` (welcome/0.1: a recipient already holding group state for the
     // member the invitation names MUST answer it), which a surface reads as success; for
-    // anyone else it is a used invitation.
+    // anyone else it is a used invitation, which is `notInvited`.
     match room_invitation::is_consumed(&state.room_invitations_ks, invitation.credential_id()).await
     {
         Ok(false) => {}
@@ -196,7 +219,7 @@ pub(super) async fn handle_welcome(
                     ),
                 );
             }
-            return app_error_to_reject(&doc, used_invitation(&invitation));
+            return not_invited(used_invitation(&invitation));
         }
         Err(e) => return app_error_to_reject(&doc, e),
     }
@@ -2354,21 +2377,20 @@ async fn require_invitation(
     encoded: Option<&str>,
     room_id: &str,
     auth: &AuthClaims,
-) -> Result<room_invitation::VerifiedInvitation, vti_common::error::AppError> {
+) -> Result<room_invitation::VerifiedInvitation, Refused> {
     let invitation = verify_invitation(state, encoded, room_id, auth).await?;
     if room_invitation::is_consumed(&state.room_invitations_ks, invitation.credential_id()).await? {
-        return Err(used_invitation(&invitation));
+        // Not one of the reasons key-package/0.2 gives `notInvited` for.
+        return Err(vti_common::error::AppError::Conflict(used_invitation(&invitation)).into());
     }
     Ok(invitation)
 }
 
-fn used_invitation(
-    invitation: &room_invitation::VerifiedInvitation,
-) -> vti_common::error::AppError {
-    vti_common::error::AppError::Conflict(format!(
+fn used_invitation(invitation: &room_invitation::VerifiedInvitation) -> String {
+    format!(
         "invitation `{}` has already been used",
         invitation.credential_id()
-    ))
+    )
 }
 
 /// [`require_invitation`] without the check that it is unspent.
@@ -2377,9 +2399,9 @@ async fn verify_invitation(
     encoded: Option<&str>,
     room_id: &str,
     auth: &AuthClaims,
-) -> Result<room_invitation::VerifiedInvitation, vti_common::error::AppError> {
+) -> Result<room_invitation::VerifiedInvitation, Refused> {
     let encoded = encoded.ok_or_else(|| {
-        vti_common::error::AppError::Validation(format!(
+        Refused::NotInvited(format!(
             "no invitation presented for room `{room_id}`; joining a room is a two-party \
              act and the invitation is the other party's half"
         ))
@@ -2968,19 +2990,46 @@ mod persona_invitation_tests {
 
     /// The room's invitation to `subject`, as JSON text.
     async fn invitation(room: &Party, subject: &str) -> String {
+        invitation_by(&room.did, room, subject, -60, 3600).await
+    }
+
+    /// An invitation saying `issuer` issued it, signed by `signer`, valid from and until so
+    /// many seconds from now.
+    async fn invitation_by(
+        issuer: &str,
+        signer: &Party,
+        subject: &str,
+        from: i64,
+        until: i64,
+    ) -> String {
         let now = crate::clock::now();
+        let at = |secs: i64| {
+            let by = std::time::Duration::from_secs(secs.unsigned_abs());
+            if secs < 0 { now - by } else { now + by }
+        };
         let mut vic = DTGCredential::new_vic(
-            room.did.clone(),
+            issuer.to_string(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
-            now - std::time::Duration::from_mins(1),
-            Some(now + std::time::Duration::from_hours(1)),
+            at(from),
+            Some(at(until)),
         )
         .with_id(format!("urn:uuid:{}", uuid::Uuid::new_v4()));
-        vic.sign(&room.secret, None)
+        vic.sign(&signer.secret, None)
             .await
             .expect("sign the invitation");
         serde_json::to_string(vic.credential()).expect("serialise")
+    }
+
+    async fn welcome(state: &AppState, auth: &AuthClaims, payload: Value) -> Value {
+        body(
+            handle_welcome(
+                state,
+                auth,
+                request(vta_sdk::trust_tasks::TASK_ROOMS_KEYS_WELCOME_0_1, payload),
+            )
+            .await,
+        )
     }
 
     async fn key_package(state: &AppState, auth: &AuthClaims, room: &str, vic: &str) -> Value {
@@ -3096,6 +3145,26 @@ mod persona_invitation_tests {
         // Spent: keyed on the invitation, whoever delivers it next.
         let again = key_package(&state, &caller, &room.did, &vic).await;
         assert!(reason(&again).contains("already been used"), "{again}");
+
+        // A second Welcome under it, once the group it joined is gone, is `notInvited`.
+        room_groups::forget(
+            &state.room_groups_ks,
+            &room_groups::Member::new(&room.did, &alice.did).unwrap(),
+        )
+        .await
+        .unwrap();
+        let second = welcome(
+            &state,
+            &caller,
+            serde_json::json!({
+                "roomId": room.did, "welcome": pending.welcome, "invitation": vic,
+            }),
+        )
+        .await;
+        assert_eq!(
+            second["payload"]["code"], "rooms/keys/welcome:notInvited",
+            "{second}"
+        );
     }
 
     /// A held `did:key` persona in the caller's context is a member like any other.
@@ -3157,6 +3226,9 @@ mod persona_invitation_tests {
             reason(&to_bob).contains("not a persona you may act as"),
             "{to_bob}"
         );
+        // Item 2: the invitation is good; it is the caller who may not act as its subject.
+        assert_eq!(to_bob["payload"]["code"], "permissionDenied", "{to_bob}");
+        assert_eq!(to_nobody["payload"]["code"], "permissionDenied");
         assert_eq!(
             reason(&to_bob),
             reason(&to_nobody).replace(&nobody, &bob.did),
@@ -3172,6 +3244,132 @@ mod persona_invitation_tests {
         )
         .await;
         assert!(ok["payload"]["keyPackage"].is_string(), "{ok}");
+    }
+
+    /// `rooms/keys/key-package/0.2` Recipient item 1 and `rooms/keys/welcome/0.1`: an
+    /// invitation that does not verify, is another room's, or is outside its window is each
+    /// task's `notInvited`, which tells the member to ask for a fresh invitation.
+    /// `malformedRequest` told the surface its own document was wrong, when nothing in it was.
+    #[tokio::test]
+    async fn an_invitation_that_does_not_admit_is_not_invited() {
+        let (state, _dir) = state_with_two_contexts().await;
+        let alice = did_key_persona(&state, "alice", "alice-key").await;
+        let caller = crate::test_support::admin_claims_for_context("alice");
+        let room = Party::new();
+        let other = Party::new();
+
+        let genuine = invitation(&room, &alice.did).await;
+        let edited = |edit: &dyn Fn(&mut Value)| {
+            let mut vic: Value = serde_json::from_str(&genuine).unwrap();
+            edit(&mut vic);
+            vic.to_string()
+        };
+        let cases = [
+            ("another room's", invitation(&other, &alice.did).await),
+            (
+                "forged: signed by somebody else",
+                invitation_by(&room.did, &other, &alice.did, -60, 3600).await,
+            ),
+            (
+                "expired",
+                invitation_by(&room.did, &room, &alice.did, -7200, -3600).await,
+            ),
+            (
+                "not valid yet",
+                invitation_by(&room.did, &room, &alice.did, 3600, 7200).await,
+            ),
+            (
+                "altered after signing",
+                edited(&|v| v["validUntil"] = "2099-01-01T00:00:00Z".into()),
+            ),
+            (
+                "unsigned",
+                edited(&|v| {
+                    v.as_object_mut().unwrap().remove("proof");
+                }),
+            ),
+            (
+                "signed for another purpose",
+                edited(&|v| v["proof"]["proofPurpose"] = "authentication".into()),
+            ),
+            (
+                "signed with an unaccepted cryptosuite",
+                edited(&|v| v["proof"]["cryptosuite"] = "none".into()),
+            ),
+            ("not a credential", "{}".to_string()),
+            ("not readable", "%%%".to_string()),
+            (
+                // Item 1 comes before item 2: what a forgery says about its subject is
+                // nothing the room said.
+                "forged, and naming nobody here",
+                invitation_by(&room.did, &other, &other.did, -60, 3600).await,
+            ),
+        ];
+        for (what, vic) in cases {
+            let out = key_package(&state, &caller, &room.did, &vic).await;
+            assert_eq!(
+                out["payload"]["code"], "rooms/keys/key-package:notInvited",
+                "{what}: {out}"
+            );
+            let out = welcome(
+                &state,
+                &caller,
+                serde_json::json!({ "roomId": room.did, "welcome": "AAAA", "invitation": vic }),
+            )
+            .await;
+            assert_eq!(
+                out["payload"]["code"], "rooms/keys/welcome:notInvited",
+                "{what}: {out}"
+            );
+        }
+        // No invitation at all, which only the Welcome's schema permits.
+        let out = welcome(
+            &state,
+            &caller,
+            serde_json::json!({ "roomId": room.did, "welcome": "AAAA" }),
+        )
+        .await;
+        assert_eq!(
+            out["payload"]["code"], "rooms/keys/welcome:notInvited",
+            "{out}"
+        );
+        assert!(
+            room_groups::holders(&state.room_groups_ks, &room.did)
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing joined"
+        );
+        // The same request with the genuine invitation is served.
+        let ok = key_package(&state, &caller, &room.did, &genuine).await;
+        assert!(ok["payload"]["keyPackage"].is_string(), "{ok}");
+    }
+
+    /// Failing to look the room's DID up is not a verdict on the invitation: `notInvited`
+    /// would have the member ask for another one, which could be checked no better.
+    #[tokio::test]
+    async fn a_room_did_that_cannot_be_looked_up_is_not_a_verdict_on_the_invitation() {
+        let (state, _dir) = state_with_two_contexts().await;
+        let alice = did_key_persona(&state, "alice", "alice-key").await;
+        let caller = crate::test_support::admin_claims_for_context("alice");
+        const ROOM: &str = "did:web:room.invalid";
+        let mut signer = Party::new();
+        signer.secret.id = format!("{ROOM}#key-1");
+        let vic = invitation_by(ROOM, &signer, &alice.did, -60, 3600).await;
+        let minted = key_package(&state, &caller, ROOM, &vic).await;
+        let joined = welcome(
+            &state,
+            &caller,
+            serde_json::json!({ "roomId": ROOM, "welcome": "AAAA", "invitation": vic }),
+        )
+        .await;
+        for out in [minted, joined] {
+            assert_eq!(out["payload"]["code"], "taskFailed", "{out}");
+            assert_eq!(
+                out["payload"]["details"]["reason"], "upstream_unavailable",
+                "{out}"
+            );
+        }
     }
 
     /// An invitation naming the caller's own client key — which is what every invitation had
@@ -3193,6 +3391,7 @@ mod persona_invitation_tests {
             reason(&out).contains("not a persona you may act as"),
             "{out}"
         );
+        assert_eq!(out["payload"]["code"], "permissionDenied", "{out}");
 
         // Nor a Welcome under one: nothing joins.
         let welcome = body(
@@ -3211,6 +3410,10 @@ mod persona_invitation_tests {
         );
         assert!(
             reason(&welcome).contains("not a persona you may act as"),
+            "{welcome}"
+        );
+        assert_eq!(
+            welcome["payload"]["code"], "rooms/keys/welcome:notInvited",
             "{welcome}"
         );
         assert!(
