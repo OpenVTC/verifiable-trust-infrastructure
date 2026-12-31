@@ -171,7 +171,7 @@ The screens and rules of §3.7.
 **Fallback:** until this ships, a linked agent gets a vault entry for the service by hand (§3.7); a lab run proves that
 first. If it fails, sign-in works only for joined communities and Farms.
 
-**As built:** not built. The vault-entry fallback below has no recorded run in the kit.
+**As built:** not built. The vault-entry fallback above has no recorded run in the kit.
 
 ### Step 9: TypeScript sign-in (P1)
 

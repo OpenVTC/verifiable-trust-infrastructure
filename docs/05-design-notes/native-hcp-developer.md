@@ -136,7 +136,8 @@ wallet; an operator running the application's server.
 - **Rust HCP client.** [`vta-hcp-client`](../../vta-hcp-client/README.md) 0.18.0 asks for a grant and reads and writes
   under it over one mediator session, TSP else DIDComm, handing the caller a handle and never the token. It creates
   entries, keeps grants across restarts, asks for persistent ones and renews them, runs the connect scan, and offers one
-  scan with the VTA known or not. Most of its tests run over a scripted wire.
+  scan with the VTA known or not. A renewal the VTA refuses only for now keeps the grant (#3623, after the commit read
+  above). Most of its tests run over a scripted wire.
 - **VTA.** It serves `hcp/*` behind the non-default cargo feature `hcp`, and refuses `hcp/*` over REST
   ([`hcp.md`](hcp.md)). A grant is temporary by default (4 hours, 24 at most). A persistent one is a separate election by
   the person (`hcp/grants/elect`), is renewed by `hcp/grants/renew` with no token, and lapses past the renewal horizon.
