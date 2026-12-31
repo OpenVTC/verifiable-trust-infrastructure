@@ -3744,6 +3744,7 @@ mod p0_9_init_auth_tests {
             store,
             Box::new(ErroringStore),
             Some((&envelope, "password")),
+            PoisonExit::default(),
         )
         .await;
         assert!(started.is_err(), "the envelope is no backup");
