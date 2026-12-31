@@ -330,7 +330,10 @@ fn print_disclosure(shown: &Value, rules: ElectionRules) {
         "  ballot box  {}",
         plain(m["ballotBox"].as_str().unwrap_or_default())
     );
-    tell!("{}", operator_line(d));
+    // Its value is plain, so each line is one of ours.
+    for line in operator_line(d).lines() {
+        tell!("{line}");
+    }
     tell!(
         "  board       {}; a later vote {}",
         plain(m["board"]["visibility"].as_str().unwrap_or_default()),

@@ -2,6 +2,7 @@
 
 use vta_cli_common::commands::webvh;
 use vta_cli_common::confirm::confirm_or_cancel;
+use vta_cli_common::render::shown;
 use vta_sdk::client::VtaClient;
 
 use crate::cli::WebvhCommands;
@@ -264,7 +265,8 @@ async fn cmd_reconcile(
     if report.host_only.is_empty() && report.agent_only.is_empty() {
         println!(
             "`{server_id}` and this VTA agree on all {} DID(s).",
-            report.in_both
+            report.in_both,
+            server_id = shown(server_id)
         );
         return Ok(());
     }
@@ -289,7 +291,12 @@ async fn cmd_reconcile(
         );
         for t in &theirs {
             let how = if t.named_by_host { "" } else { "may be " };
-            println!("  {:<20} {how}{}  (owned by {})", t.slot_id, t.did, t.owner);
+            println!(
+                "  {:<20} {how}{}  (owned by {})",
+                shown(&t.slot_id),
+                shown(&t.did),
+                shown(&t.owner)
+            );
         }
         println!("\n  Leave them: removing one would take the DID away from its owner.");
         if !ours.is_empty() || !newer.is_empty() || !orphans.is_empty() {
@@ -299,20 +306,27 @@ async fn cmd_reconcile(
     if !ours.is_empty() {
         println!(
             "On the host and held by this VTA, but not as `{server_id}`'s — {}, not orphans:",
-            ours.len()
+            ours.len(),
+            server_id = shown(server_id)
         );
         for h in &held {
             let on = match &h.server_id {
                 Some(server) => format!("recorded on `{server}`"),
                 None => "recorded on no server".into(),
             };
-            println!("  {:<20} {}  ({on})", h.slot_id, h.did);
+            println!(
+                "  {:<20} {}  ({on})",
+                shown(&h.slot_id),
+                shown(&h.did),
+                on = shown(&on)
+            );
         }
         println!(
             "\n  One recorded on no server was detached by a restore, or never registered:\n  \
              `pnm did-mgmt dids register --did <did> --server {server_id}` attaches it\n  \
              again. One recorded on another server is a copy; if it is left over,\n  \
-             remove it at the host."
+             remove it at the host.",
+            server_id = shown(server_id)
         );
         if !newer.is_empty() || !orphans.is_empty() {
             println!();
@@ -364,7 +378,12 @@ async fn cmd_reconcile(
                 .map(|d| format!("  [{d}]"))
                 .unwrap_or_default();
             let disabled = if e.disabled { "  (disabled)" } else { "" };
-            println!("  {:<20} {did}{domain}{disabled}", e.slot_id);
+            println!(
+                "  {:<20} {did}{domain}{disabled}",
+                shown(&e.slot_id),
+                did = shown(did),
+                domain = shown(&domain)
+            );
         }
         println!(
             "\n  This VTA has no record of these. A delete whose host call failed leaves\n  \
@@ -382,11 +401,17 @@ async fn cmd_reconcile(
             report.agent_only.len()
         );
         for e in &report.agent_only {
-            println!("  {:<20} {}  (context {})", e.slot_id, e.did, e.context_id);
+            println!(
+                "  {:<20} {}  (context {})",
+                shown(&e.slot_id),
+                shown(&e.did),
+                shown(&e.context_id)
+            );
         }
         println!(
             "\n  Usually a create whose publish never reached the host. `pnm did-mgmt\n  \
-             dids register --did <did> --server {server_id}` re-publishes one."
+             dids register --did <did> --server {server_id}` re-publishes one.",
+            server_id = shown(server_id)
         );
     }
 
@@ -405,17 +430,19 @@ async fn cmd_list_domains(
         println!(
             "No hosting domains available to this VTA on `{server_id}`. \
              Ask the server's admin to grant your VTA's DID an ACL entry \
-             scoped to the domain(s) you need."
+             scoped to the domain(s) you need.",
+            server_id = shown(server_id)
         );
         return Ok(());
     }
     println!(
         "Hosting domains on `{server_id}`:{}",
         if let Some(d) = &domains.default {
-            format!(" (system default: {d})")
+            format!(" (system default: {})", shown(d))
         } else {
             String::new()
-        }
+        },
+        server_id = shown(server_id)
     );
     for entry in &domains.domains {
         let default = if entry.default_domain {
@@ -431,9 +458,15 @@ async fn cmd_list_domains(
         let label = entry
             .label
             .as_ref()
-            .map(|l| format!(" — {l}"))
+            .map(|l| format!(" — {}", shown(l)))
             .unwrap_or_default();
-        println!("  - {}{}{}{}", entry.name, default, status, label);
+        println!(
+            "  - {}{}{}{}",
+            shown(&entry.name),
+            default,
+            status,
+            shown(&label)
+        );
     }
     Ok(())
 }
@@ -459,7 +492,8 @@ async fn prompt_domain_if_interactive(
         Err(e) => {
             eprintln!(
                 "warning: could not list hosting domains on `{server_id}` ({e}); \
-                 falling back to the server's default domain."
+                 falling back to the server's default domain.",
+                server_id = shown(server_id)
             );
             return Ok(None);
         }
@@ -471,7 +505,10 @@ async fn prompt_domain_if_interactive(
         // Single-domain host — no point prompting.
         return Ok(None);
     }
-    println!("Available hosting domains on `{server_id}`:");
+    println!(
+        "Available hosting domains on `{server_id}`:",
+        server_id = shown(server_id)
+    );
     for (i, entry) in domains.domains.iter().enumerate() {
         let default = if entry.default_domain {
             " (default)"
@@ -483,7 +520,7 @@ async fn prompt_domain_if_interactive(
         } else {
             ""
         };
-        println!("  [{}] {}{}{}", i + 1, entry.name, default, status);
+        println!("  [{}] {}{}{}", i + 1, shown(&entry.name), default, status);
     }
     println!("  [0] use server default");
     eprint!(

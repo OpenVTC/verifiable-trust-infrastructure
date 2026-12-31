@@ -28,6 +28,7 @@ use affinidi_messaging_mediator_tui::{App, default_address_book_path};
 use affinidi_secrets_resolver::secrets::Secret;
 use async_trait::async_trait;
 use ratatui::DefaultTerminal;
+use vta_cli_common::render::shown;
 use vta_sdk::client::VtaClient;
 use vta_sdk::did_secrets::select_secret_kid;
 
@@ -95,7 +96,7 @@ pub(crate) async fn run(
                 .unwrap_or_else(|| "unknown".into());
             println!("{target}");
             println!("  account {hash}");
-            println!("  at      {}", console.mediator_did());
+            println!("  at      {}", shown(console.mediator_did()));
             println!("  is now  {recorded}");
             if recorded != grant_role_wire(role) {
                 return Err(format!(
@@ -170,7 +171,7 @@ pub(crate) async fn run(
                 Err(e) => return Err(e.into()),
             };
             println!("account {hash}");
-            println!("  at {}", console.mediator_did());
+            println!("  at {}", shown(console.mediator_did()));
             if already {
                 println!("  was already registered; its permissions were not changed");
             } else {

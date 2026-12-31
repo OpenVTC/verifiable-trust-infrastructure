@@ -87,7 +87,11 @@ pub(crate) fn remember(room: &str, learned: RoomEntry, make_default: bool) {
         save(&p)
     })();
     if let Err(e) = result {
-        eprintln!("warning: could not remember room {room} for later commands: {e}");
+        eprintln!(
+            "warning: could not remember room {room} for later commands: {e}",
+            room = vta_cli_common::render::shown(room),
+            e = vta_cli_common::render::shown(&e.to_string())
+        );
     }
 }
 
@@ -135,14 +139,20 @@ pub(crate) fn cmd_use(
                 p.default_room = None;
             }
             save(&p)?;
-            println!("Forgot room {room}.");
+            println!(
+                "Forgot room {room}.",
+                room = vta_cli_common::render::shown(&room)
+            );
             Ok(())
         }
         Some(room) => {
             p.rooms.entry(room.clone()).or_default().merge(entry);
             p.default_room = Some(room.clone());
             save(&p)?;
-            println!("Default room: {room}");
+            println!(
+                "Default room: {room}",
+                room = vta_cli_common::render::shown(&room)
+            );
             Ok(())
         }
     }
@@ -230,7 +240,10 @@ pub(crate) fn parse_cli() -> Cli {
     let profile = match load() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("warning: room defaults not applied: {e}");
+            eprintln!(
+                "warning: room defaults not applied: {e}",
+                e = vta_cli_common::render::shown(&e.to_string())
+            );
             RoomsProfile::default()
         }
     };

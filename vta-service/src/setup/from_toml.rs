@@ -54,7 +54,7 @@ macro_rules! say {
         $ui.progress("")
     };
     ($ui:expr, $($arg:tt)+) => {
-        $ui.progress(&format!($($arg)+))
+        $ui.progress(&vti_common::own_text!($($arg)+))
     };
 }
 
@@ -2927,7 +2927,9 @@ async fn create_vta_did_webvh_level2(
         ui,
         "  Key assurance level 2: separate attestation, operational, messaging and update keys."
     );
-    say!(ui, "{}", LEVEL_TWO_PEER_WARNING);
+    for line in LEVEL_TWO_PEER_WARNING.lines() {
+        say!(ui, "{line}");
+    }
 
     let canonical = config.store.data_dir.join("did-logs").join("VTA-did.jsonl");
     if let Some(log_path) = ui.did_log_path("VTA", &canonical) {

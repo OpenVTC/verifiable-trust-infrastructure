@@ -10,6 +10,7 @@
 //! Capability gates (server-side): query/get → `VaultRead`, receive →
 //! `VaultWrite`, archive/unarchive/delete/restore/purge → `CredentialWrite`.
 
+use crate::render::shown;
 use serde_json::Value;
 use vta_sdk::client::VtaClient;
 
@@ -19,8 +20,8 @@ fn print_result(label: &str, value: &Value) -> Result<(), Box<dyn std::error::Er
     if is_json_output() {
         print_json(value)?;
     } else {
-        println!("{label}");
-        println!("{}", serde_json::to_string_pretty(value)?);
+        println!("{label}", label = shown(label));
+        print_json(value)?;
     }
     Ok(())
 }
@@ -64,7 +65,10 @@ pub async fn cmd_cred_archive(
     reason: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let result = client.cred_vault_archive(&id, reason.as_deref()).await?;
-    println!("{DIM}Credential {id} archived — restore with `cred-vault unarchive {id}`.{RESET}");
+    println!(
+        "{DIM}Credential {id} archived — restore with `cred-vault unarchive {id}`.{RESET}",
+        id = shown(&id)
+    );
     print_result("Result:", &result)
 }
 
@@ -75,7 +79,7 @@ pub async fn cmd_cred_unarchive(
     reason: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let result = client.cred_vault_unarchive(&id, reason.as_deref()).await?;
-    println!("{DIM}Credential {id} unarchived.{RESET}");
+    println!("{DIM}Credential {id} unarchived.{RESET}", id = shown(&id));
     print_result("Result:", &result)
 }
 
@@ -91,20 +95,26 @@ pub async fn cmd_cred_delete(
         .cred_vault_delete(&id, force, reason.as_deref())
         .await?;
     if force {
-        println!("{DIM}Credential {id} permanently hard-deleted (no recovery).{RESET}");
+        println!(
+            "{DIM}Credential {id} permanently hard-deleted (no recovery).{RESET}",
+            id = shown(&id)
+        );
     } else {
         let grace = result.get("graceUntil").and_then(Value::as_str);
         match grace {
             Some(g) => println!(
-                "{DIM}Credential {id} moved to trash — recoverable with `cred-vault restore {id}` until {g}.{RESET}"
+                "{DIM}Credential {id} moved to trash — recoverable with `cred-vault restore {id}` until {g}.{RESET}",
+                id = shown(&id)
             ),
             None => println!(
-                "{DIM}Credential {id} soft-deleted — recoverable with `cred-vault restore {id}`.{RESET}"
+                "{DIM}Credential {id} soft-deleted — recoverable with `cred-vault restore {id}`.{RESET}",
+                id = shown(&id)
             ),
         }
         // A soft delete is not a complete delete: say how to finish it.
         println!(
-            "{DIM}To delete it immediately and irreversibly, run `cred-vault purge {id}` (or `cred-vault delete {id} --force`).{RESET}"
+            "{DIM}To delete it immediately and irreversibly, run `cred-vault purge {id}` (or `cred-vault delete {id} --force`).{RESET}",
+            id = shown(&id)
         );
     }
     print_result("Result:", &result)
@@ -118,7 +128,10 @@ pub async fn cmd_cred_restore(
     reason: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let result = client.cred_vault_restore(&id, reason.as_deref()).await?;
-    println!("{DIM}Credential {id} restored to active.{RESET}");
+    println!(
+        "{DIM}Credential {id} restored to active.{RESET}",
+        id = shown(&id)
+    );
     print_result("Result:", &result)
 }
 
@@ -130,6 +143,9 @@ pub async fn cmd_cred_purge(
     reason: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let result = client.cred_vault_purge(&id, reason.as_deref()).await?;
-    println!("{DIM}Credential {id} permanently purged (no recovery).{RESET}");
+    println!(
+        "{DIM}Credential {id} permanently purged (no recovery).{RESET}",
+        id = shown(&id)
+    );
     print_result("Result:", &result)
 }

@@ -509,6 +509,46 @@ fn ctx<'a>(
     ))
 }
 
+/// [`ctx`] for a request that writes what it has another party vouch for: a
+/// credential's issuer, or who serves its status, is asked first, and `auth` is
+/// asked about again after it.
+fn ctx_asking<'a>(
+    state: &'a AppState,
+    auth: &'a AuthClaims,
+    policy: &'a vta_hcp::HcpPolicy,
+    origin: &'a RequestOrigin,
+) -> HcpCtx<'a> {
+    ctx(state, policy, origin).with_standing(SenderStanding { state, auth })
+}
+
+/// The standing of `auth`, whom a request is run for.
+struct SenderStanding<'a> {
+    state: &'a AppState,
+    auth: &'a AuthClaims,
+}
+
+#[async_trait::async_trait]
+impl vta_hcp::Standing for SenderStanding<'_> {
+    async fn recheck(&self, by: Option<&ManagementAuthority>) -> Result<(), HcpError> {
+        use vti_common::error::AppError;
+        let changed = || HcpError::NotPermitted(NotPermittedCause::AccessChanged);
+        crate::auth::standing::recheck(self.auth)
+            .await
+            .map_err(|e| match e {
+                AppError::Forbidden(_) | AppError::Unauthorized(_) => changed(),
+                e => HcpError::Internal(format!("the sender's standing: {e}")),
+            })?;
+        let Some(by) = by else {
+            return Ok(());
+        };
+        match enrolled(self.state).await {
+            Ok(e) if e.listed.contains(by.admin()) && e.person == *by.person() => Ok(()),
+            Ok(_) | Err(HcpError::ManagementClientNotConfigured { .. }) => Err(changed()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// `err` on the wire, answering `doc`: through [`HcpError::refusal`], a declared
 /// code with its declared `retryable`, a standard code through the standard
 /// path. Records nothing (the provider recorded its own refusal; this module's
@@ -1450,7 +1490,7 @@ pub(super) async fn handle_entries_create(
     };
     let origin = origin_of(auth, &doc);
     let policy = live_policy(state).await;
-    let ctx = ctx(state, &policy, &origin);
+    let ctx = ctx_asking(state, auth, &policy, &origin);
     if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
         return out;
     }
@@ -1500,7 +1540,7 @@ pub(super) async fn handle_entries_create_0_2(
     };
     let origin = origin_of(auth, &doc);
     let policy = live_policy(state).await;
-    let ctx = ctx(state, &policy, &origin);
+    let ctx = ctx_asking(state, auth, &policy, &origin);
     if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
         return out;
     }
@@ -2850,7 +2890,7 @@ async fn import_as(
     };
     let origin = origin_of(auth, &doc);
     let policy = live_policy(state).await;
-    let ctx = ctx(state, &policy, &origin);
+    let ctx = ctx_asking(state, auth, &policy, &origin);
     let by = match governance(
         state,
         auth,
@@ -3534,7 +3574,7 @@ pub(super) async fn handle_entries_revise_0_2(
     }
     let origin = origin_of(auth, &doc);
     let policy = live_policy(state).await;
-    let ctx = ctx(state, &policy, &origin);
+    let ctx = ctx_asking(state, auth, &policy, &origin);
     let by = match tokenless_management(state, auth, &ctx, &doc).await {
         Ok(by) => by,
         Err(out) => return out,
@@ -3559,7 +3599,7 @@ async fn entries_revise_with_token(
 ) -> TrustTaskOutcome {
     let origin = origin_of(auth, doc);
     let policy = live_policy(state).await;
-    let ctx = ctx(state, &policy, &origin);
+    let ctx = ctx_asking(state, auth, &policy, &origin);
     if let Some(out) = refuse_unbound(state, &ctx, doc).await {
         return out;
     }
@@ -3615,7 +3655,7 @@ pub(super) async fn handle_entries_revise_0_3(
     };
     let origin = origin_of(auth, &doc);
     let policy = live_policy(state).await;
-    let ctx = ctx(state, &policy, &origin);
+    let ctx = ctx_asking(state, auth, &policy, &origin);
     let Some(presented) = payload.access_token.as_ref() else {
         let by = match tokenless_management(state, auth, &ctx, &doc).await {
             Ok(by) => by,
