@@ -803,6 +803,153 @@ pub async fn migrate_room_keys(
     Ok(out)
 }
 
+/// A record [`repair_shared_versions`] gave a version of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Reversioned {
+    /// The room.
+    pub room_id: String,
+    /// The record's key.
+    pub key: String,
+    /// The version it shared with another record.
+    pub from: u64,
+    /// The version it has now.
+    pub to: u64,
+}
+
+/// What [`repair_shared_versions`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SharedVersionRepair {
+    /// Records given a version of their own.
+    pub moved: Vec<Reversioned>,
+    /// Records left as they were, missing from listings, as `(room, key, version)`: their
+    /// bodies do not say at which version they were sealed.
+    pub left: Vec<(String, String, u64)>,
+    /// Rooms it could not finish, each with why. The next run tries them again.
+    pub failed: Vec<String>,
+}
+
+/// Give every record that shares its version with another a new version, and one that is
+/// missing from the room's listings because of it. A host that stopped between a record's
+/// write and the room's counter used that version twice. Each host runs this where it runs
+/// [`migrate_room_keys`]: at boot, and after a restore.
+///
+/// It is a change like a curation: only the record's version changes. Its body, the version
+/// its body was sealed at, and the times of record and room stay, since no member did
+/// anything. All records at a shared version move, not only the one listings leave out: a
+/// member who listed the room between the two writes has either of them, and one who asks
+/// for what is new since then learns of both. The new versions are above every record, the
+/// room's counter and so its last prune. The records at one version move in one batch.
+///
+/// A counter that is not above every record, left by the same stop, is moved there first.
+///
+/// A sealed body that does not record the version it was sealed at (one stored before that
+/// was kept) is left where it is: readers look for that version below the record's own, but
+/// only so far, and moving the record could put its body out of reach. Once the others have
+/// moved it is listed at its version, but a member who asks only for what is new may not
+/// learn of it. Of several such records at one version one is listed; the others are still
+/// read by key, and writing one again lists it.
+///
+/// A mirror is left alone: its versions are the primary's to assign. The primary repairs
+/// its own copy, and the mirror's next pull brings the records at their new versions. The
+/// records of a room its owner archived stay until it is unarchived.
+///
+/// Holds each room's record lock while it works on that room. Safe to stop and run again.
+pub async fn repair_shared_versions(
+    rooms: &KeyspaceHandle,
+    records: &KeyspaceHandle,
+    files: &crate::blobs::BlobHost,
+) -> Result<SharedVersionRepair, AppError> {
+    let mut out = SharedVersionRepair::default();
+    for key in rooms.prefix_keys(ROOMS_PREFIX).await? {
+        let Some(room_id) = key
+            .strip_prefix(ROOMS_PREFIX.as_bytes())
+            .and_then(|id| std::str::from_utf8(id).ok())
+        else {
+            continue;
+        };
+        let _lock = files.records_lock(room_id).await;
+        if let Err(e) = repair_room(rooms, records, room_id, &mut out).await {
+            out.failed.push(format!("{room_id}: {e}"));
+        }
+    }
+    Ok(out)
+}
+
+/// [`repair_shared_versions`] for one room, whose record lock the caller holds.
+async fn repair_room(
+    rooms: &KeyspaceHandle,
+    records: &KeyspaceHandle,
+    room_id: &str,
+    out: &mut SharedVersionRepair,
+) -> Result<(), AppError> {
+    let room = get_room(rooms, room_id).await?;
+    if room.is_mirror() {
+        return Ok(());
+    }
+    let (shared, highest) = index::shared_versions(records, room_id).await?;
+    if highest > 0 && room.next_version <= highest {
+        take_version(rooms, room_id, highest, room.updated_at).await?;
+    }
+    if room.is_frozen() {
+        return Ok(());
+    }
+    let mut next = room.next_version.max(highest.saturating_add(1));
+    for at in shared {
+        let mut batch = vti_common::store::Batch::new();
+        let (mut moved, mut stay) = (Vec::new(), Vec::new());
+        for key in &at.keys {
+            let Some((mut record, raw)) = get_record_with_bytes(records, room_id, key).await?
+            else {
+                continue;
+            };
+            if record.sealed.is_some() && record.sealed_version.is_none() {
+                stay.push(key.as_str());
+                continue;
+            }
+            record.version = next;
+            next += 1;
+            let row = record_key(room_id, key);
+            batch
+                .require_unchanged(row.clone(), raw)
+                .insert(row, &record)?;
+            moved.push(record);
+        }
+        // Of records that stay, the one already listed is still listed.
+        let listed = at
+            .listed
+            .as_deref()
+            .filter(|k| stay.contains(k))
+            .or(stay.last().copied());
+        if !moved.is_empty() || listed != at.listed.as_deref() {
+            index::stage_moved(&mut batch, room_id, at.version, &moved, listed)?;
+            // The counter first: a stop before the records are written leaves a gap, which
+            // costs nothing, and the records as they were for the next run.
+            if let Some(last) = moved.last() {
+                take_version(rooms, room_id, last.version, room.updated_at).await?;
+            }
+            if records.apply_batch(batch).await? != vti_common::store::BatchOutcome::Applied {
+                return Err(AppError::Conflict(
+                    "a record changed while its version was repaired".into(),
+                ));
+            }
+        }
+        out.left.extend(
+            stay.iter()
+                .filter(|k| Some(**k) != listed)
+                .map(|k| (room_id.to_string(), k.to_string(), at.version)),
+        );
+        out.moved.extend(moved.into_iter().map(|r| Reversioned {
+            room_id: room_id.to_string(),
+            key: r.key,
+            from: at.version,
+            to: r.version,
+        }));
+    }
+    Ok(())
+}
+
 /// What [`purge_room_rows`] removed, by kind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PurgedRows {
@@ -1038,7 +1185,7 @@ async fn write_record(
 ) -> Result<(), AppError> {
     let mut batch = vti_common::store::Batch::new();
     batch.insert(record_key(room_id, &record.key), record)?;
-    index::stage(&mut batch, room_id, existing, Some(record))?;
+    index::stage(&mut batch, records, room_id, existing, Some(record)).await?;
     index::apply(records, batch).await
 }
 
@@ -1060,7 +1207,7 @@ async fn write_record_if_unchanged(
         None => batch.require_absent(key.clone()),
     };
     batch.insert(key, record)?;
-    index::stage(&mut batch, room_id, existing, Some(record))?;
+    index::stage(&mut batch, records, room_id, existing, Some(record)).await?;
     match records.apply_batch(batch).await? {
         vti_common::store::BatchOutcome::Applied => Ok(()),
         vti_common::store::BatchOutcome::Refused { .. } => Err(AppError::Conflict(format!(
@@ -1097,7 +1244,7 @@ async fn remove_record(
 ) -> Result<(), AppError> {
     let mut batch = vti_common::store::Batch::new();
     batch.remove(record_key(room_id, &existing.key));
-    index::stage(&mut batch, room_id, Some(existing), None)?;
+    index::stage(&mut batch, records, room_id, Some(existing), None).await?;
     index::apply(records, batch).await
 }
 
