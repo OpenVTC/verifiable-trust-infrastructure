@@ -1992,6 +1992,25 @@ pub async fn run_with(
             }
         }
 
+        // PINs set with browser plugin 0.2.0 get the form today's plugin
+        // proves, before anything is served, and after their salts are
+        // claimed: the salt's record says how far each one got. Runs at every
+        // boot, so a restored older backup is covered.
+        match crate::operations::uv_pin::convert_old_pins(&app_state.acl_ks, &app_state.audit_sink)
+            .await
+        {
+            Ok(c) if c == Default::default() => {}
+            Ok(c) => info!(
+                converted = c.converted,
+                undecided = c.undecided,
+                unfinished = c.unfinished,
+                "uv-pin: looked for PINs set with browser plugin 0.2.0 to convert"
+            ),
+            Err(e) => {
+                warn!(error = %e, "uv-pin: could not convert the PINs set with browser plugin 0.2.0; those PINs are refused until a later boot converts them")
+            }
+        }
+
         // Key records written before owner namespaces get an owner before
         // anything is served (VTI-B084): the creator the audit log names, the
         // VTA otherwise. Idempotent and marked done; a failure is logged and

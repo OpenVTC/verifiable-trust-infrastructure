@@ -829,7 +829,12 @@ async fn authorize_pin_change(
                     if let Some(t) = locked_until {
                         details["lockedUntil"] = json!(t);
                     }
-                    refuse("device:uvPinWrong", "the current PIN is wrong", details)
+                    let message = if uv_pin::is_undecided(acl_ks, current).await {
+                        format!("the current PIN is wrong; {}", uv_pin::OLD_PIN_ADVICE)
+                    } else {
+                        "the current PIN is wrong".to_string()
+                    };
+                    refuse("device:uvPinWrong", &message, details)
                 }
                 PinRefusal::Malformed => refuse(
                     "device:uvKeyChangeProofInvalid",
