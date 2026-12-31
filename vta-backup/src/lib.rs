@@ -34,28 +34,7 @@ mod test_support;
 /// Failures of the store, put in by a test where the store itself cannot be made
 /// to fail.
 #[cfg(test)]
-pub(crate) mod fault {
-    use vti_common::error::AppError;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum At {
-        /// The stage of an import is written, and could not be persisted.
-        Stage,
-        /// The bundle of a committed import could not be recorded as such.
-        BundleRecord,
-    }
-
-    tokio::task_local! {
-        pub(crate) static FAILS: At;
-    }
-
-    pub(crate) fn at(here: At) -> Result<(), AppError> {
-        match FAILS.try_with(|at| *at == here) {
-            Ok(true) => Err(AppError::Internal(format!("injected failure: {here:?}"))),
-            _ => Ok(()),
-        }
-    }
-}
+pub(crate) mod fault;
 
 use vta_sdk::protocols::backup_management::types::BackupEnvironment;
 use vta_support::restore_stage::{self, AnchorBinding, StageState};
