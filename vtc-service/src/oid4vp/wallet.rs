@@ -615,6 +615,14 @@ async fn verify_answer(
             &"its presentations bind different holders",
         ));
     }
+    // Whatever the query's `require_cryptographic_holder_binding` says: a
+    // credential about someone else is never the applicant's evidence.
+    if verified.iter().any(|(_, _, p)| !p.holder_bound) {
+        return Err(invalid(
+            "vp_token",
+            &"a credential is not bound to the key that presented it",
+        ));
+    }
 
     // 4. Status, never assumed.
     let fetcher = crate::join::ops::present::credential_status_fetcher(state);

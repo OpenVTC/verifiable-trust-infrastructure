@@ -191,12 +191,24 @@ pub struct StoredWalletEvidence {
 }
 
 impl StoredWalletEvidence {
-    /// Every recorded credential, each scoped to its own criterion.
+    /// Every recorded credential, each scoped to its own criterion. An
+    /// `ldp_vc` whose subject is not the holder that presented it is left out:
+    /// a session answered today refuses one, and evidence recorded earlier is
+    /// read by the same rule.
     pub fn presented(&self) -> Vec<crate::join::criteria::PresentedCredential> {
         self.items
             .iter()
             .flat_map(|i| {
-                crate::join::criteria::presented_from_wallet(&i.requirements_digest, &i.credentials)
+                let own: Vec<_> = i
+                    .credentials
+                    .iter()
+                    .filter(|c| {
+                        c.format != crate::join::criteria::LDP_VC_FORMAT
+                            || crate::credentials::exchange::subject_is(&c.claims, &i.holder)
+                    })
+                    .cloned()
+                    .collect();
+                crate::join::criteria::presented_from_wallet(&i.requirements_digest, &own)
             })
             .collect()
     }
@@ -421,6 +433,49 @@ mod tests {
 
     fn fresh(applicant: &str) -> JoinRequest {
         JoinRequest::new(applicant, serde_json::json!({"vp":"placeholder"}))
+    }
+
+    /// Recorded evidence is read by the rule a session answers under: an
+    /// `ldp_vc` counts when its subject is the holder that presented it. An
+    /// SD-JWT VC is bound by its confirmation key, whatever its claims say.
+    #[test]
+    fn recorded_wallet_evidence_counts_only_for_its_subject() {
+        use crate::join::criteria::{LDP_VC_FORMAT, SD_JWT_VC_FORMAT};
+        let credential = |format: &str, claims| crate::oid4vp::session::EvidenceCredential {
+            credential_query_id: "q".into(),
+            format: format.into(),
+            issuer: "did:web:issuer.example".into(),
+            vct: Some("EmployeeCredential".into()),
+            claims,
+            issuer_authority_key_ids: Vec::new(),
+        };
+        let counted = |c| {
+            StoredWalletEvidence {
+                items: vec![WalletEvidenceItem {
+                    session_id: "s".into(),
+                    requirements_digest: "zD".into(),
+                    holder: "did:key:zHolder".into(),
+                    credentials: vec![c],
+                    presented_at: vti_rooms::clock::now(),
+                }],
+            }
+            .presented()
+            .len()
+        };
+        let about = |id: &str| serde_json::json!({ "id": id });
+        for (format, claims, expected) in [
+            (LDP_VC_FORMAT, about("did:key:zHolder"), 1),
+            (LDP_VC_FORMAT, about("did:key:zHolder#zHolder"), 1),
+            (LDP_VC_FORMAT, about("did:key:zOther"), 0),
+            (LDP_VC_FORMAT, serde_json::json!({}), 0),
+            (SD_JWT_VC_FORMAT, serde_json::json!({}), 1),
+        ] {
+            assert_eq!(
+                counted(credential(format, claims.clone())),
+                expected,
+                "{format} {claims}"
+            );
+        }
     }
 
     #[tokio::test]

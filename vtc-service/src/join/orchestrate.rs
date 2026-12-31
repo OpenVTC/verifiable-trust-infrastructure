@@ -442,14 +442,12 @@ pub async fn submit_inner(
         crate::oid4vp::session::held_for(&state.oid4vp_sessions_ks, &applicant_did, now).await?;
     let mut credentials =
         criteria::verify_embedded_credentials(state, &applicant_did, &vp, now).await?;
-    for session in &held {
-        if let Some(evidence) = &session.evidence {
-            credentials.extend(criteria::presented_from_wallet(
-                &session.requirements_digest,
-                &evidence.credentials,
-            ));
+    credentials.extend(
+        super::storage::StoredWalletEvidence {
+            items: held.iter().filter_map(|s| s.evidence_item()).collect(),
         }
-    }
+        .presented(),
+    );
     let presented = Presented {
         credentials,
         invitation: invitation.clone(),
