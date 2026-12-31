@@ -666,7 +666,8 @@ impl HcpClient {
     /// A refusal counts only when the VTA signed it for this client: only then
     /// may it end a request, a renewal or a grant. Any other leaves the request
     /// unanswered; what it said is in the error returned. One proof that
-    /// verifies is enough, as for every other reply.
+    /// verifies is enough. The client's other replies are still accepted on the
+    /// transport's proof of the sender, without checking a signature.
     async fn require_signed(
         &self,
         reply: &Value,
