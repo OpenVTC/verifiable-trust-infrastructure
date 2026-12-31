@@ -364,12 +364,13 @@ fn revised_write(prior: &EntryRecord, payload: &impl Revision) -> Result<Value, 
 }
 
 /// The VC Evidence rules on a revised version (HCP 14.6, 14.8): its shape,
-/// then each credential verified and its outcome recorded.
+/// then each credential verified and its outcome recorded. Answers whether
+/// another party was asked for it.
 async fn vet_evidence(
     ctx: &HcpCtx<'_>,
     write: &mut Value,
     writer: vc_evidence::Writer<'_>,
-) -> Result<(), HcpError> {
+) -> Result<bool, HcpError> {
     let shape = vc_evidence::shape(write)?;
     vc_evidence::verify_evidence(ctx, write, &shape, writer).await
 }
@@ -452,12 +453,18 @@ async fn revise_at(
     if let Err(e) = check_write_with_evidence(&write_json) {
         return refused(ctx, kind, grant, e).await;
     }
-    if let Err(e) = vet_evidence(
+    let asked = match vet_evidence(
         ctx,
         &mut write_json,
         vc_evidence::Writer::Client(grant.client()),
     )
     .await
+    {
+        Ok(asked) => asked,
+        Err(e) => return refused(ctx, kind, grant, e).await,
+    };
+    if asked
+        && let Err(e) = crate::check::recheck(ctx, Some(grant), None, &current.categories()).await
     {
         return refused(ctx, kind, grant, e).await;
     }
@@ -813,7 +820,11 @@ async fn revise_managed_at(
     if let Err(e) = check_write_with_evidence(&write_json) {
         return refused_managed(ctx, kind, Some(&id), e).await;
     }
-    if let Err(e) = vet_evidence(ctx, &mut write_json, vc_evidence::Writer::Person).await {
+    let asked = match vet_evidence(ctx, &mut write_json, vc_evidence::Writer::Person).await {
+        Ok(asked) => asked,
+        Err(e) => return refused_managed(ctx, kind, Some(&id), e).await,
+    };
+    if asked && let Err(e) = crate::check::recheck(ctx, None, Some(by), &[]).await {
         return refused_managed(ctx, kind, Some(&id), e).await;
     }
     // The one store holds what fits a memory item only; refused before
