@@ -1601,6 +1601,27 @@ async fn a_waiting_election_needs_its_approvals_to_count_at_each_attempt() {
     assert!(is_created(&tv, "recount").await);
 }
 
+/// A restore would refuse the creation, which ends the action: it is not tried until one completes.
+#[tokio::test]
+async fn a_waiting_election_is_not_tried_while_a_backup_is_restored() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let (chair, approver) = (admin(&tv).await, admin(&tv).await);
+    let id = parked_election(&tv, &chair, "restored").await;
+    bx.up.store(false, Ordering::SeqCst);
+    decide(&tv, &approver, &id, "approve").await;
+    bx.up.store(true, Ordering::SeqCst);
+
+    drop(tv.state.elections.restore().await);
+    next_attempt(&tv, &id).await;
+    assert_eq!(shown_action(&tv, &chair, &id).await["status"], "open");
+
+    tv.state.elections.restore().await.completed();
+    next_attempt(&tv, &id).await;
+    assert_eq!(shown_action(&tv, &chair, &id).await["status"], "completed");
+    assert!(is_created(&tv, "restored").await);
+}
+
 #[tokio::test]
 async fn any_other_refusal_ends_a_waiting_election() {
     let bx = InProcessBox::new();

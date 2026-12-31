@@ -2377,6 +2377,10 @@ const BALLOT_BOX_PASS: Duration = Duration::from_secs(20);
 /// work does not wait for ballot boxes that stay silent. An action not reached
 /// keeps its state, and so is among the first of the next pass.
 async fn ask_ballot_boxes(state: &AppState, now: u64, limit: Duration) -> Result<(), AppError> {
+    // An attempt would be refused, which ends the action: it waits for the restore instead.
+    if state.elections.restore_pending() {
+        return Ok(());
+    }
     let mut due: Vec<(u64, String)> = all(state)
         .await?
         .into_iter()
