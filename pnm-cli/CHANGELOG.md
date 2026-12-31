@@ -2,6 +2,81 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.97.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.96.0...pnm-cli-v0.97.0) — 2026-12-31
+
+
+### Added
+
+- **vta-service**: Serve vta/dids/attest/0.2 ([#3647](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3647))
+
+* feat(vta-service): serve vta/dids/attest/0.2
+
+  Version 0.2 of the task takes DIDs longer than 4,096 characters. The VTA
+  serves it beside 0.1 and checks each request against the limits of the version
+  it names. The SDK's client still sends 0.1.
+
+
+
+### Fixed
+
+- **vta-sdk**: Keep a key that a release lacks and the DID's document lists ([#3639](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3639))
+
+* fix(vta-sdk)!: keep a key that a release lacks and the DID's document lists
+
+  A VTA can release a set of keys that lacks one still in use, by a fault or
+  while a change is unfinished. Destroying that key protects no one and can stop
+  the service. `vta/contexts/secrets/2.0` calls such a release incomplete, and
+  now the SDK does too.
+
+  - `ContextSecretsRelease::withdrawn` names the keys to destroy, or says that
+    the release is incomplete and which keys it lacks. It needs the keys held and
+    the DID's document, so the test cannot be left out.
+  - `integration::startup` can ask for the keys by `vta/contexts/secrets/2.0`:
+    sealed to a key made for the request, checked against the DID's document, and
+    followed by the rules for withdrawn, missing, staged, retiring and revoked
+    keys. Every caller now says how it asks, and there is no default:
+    `KeyRelease::Sealed`, or `KeyRelease::UnsealedForSelfServedDid` for a service
+    that serves its own DID document and cannot resolve it at boot. A refused 2.0
+    request is never repeated as 1.0.
+  - `SessionBackend::load` returns `Zeroizing<String>`: a session holds a private
+    key.
+
+  What users of the SDK change:
+
+  - `ContextSecretsRelease::shows_withdrawn` is gone. Collect the keys held as
+    `HeldKey`, resolve the DID afresh, and call
+    `release.withdrawn(&held, Some(&document))`. On `Err(IncompleteRelease)`,
+    destroy nothing, do not record the `bundleVersion`, send no `adopted`, tell
+    the operator, and ask again later.
+  - `SecretCache` stores and loads `KeptSecrets` instead of `DidSecretsBundle`,
+    and has a new method, `clear`. The bundle is `KeptSecrets::bundle`, and
+    `KeptSecrets::from(bundle)` makes one. What is cached already still reads,
+    and an earlier SDK reads what is cached now. A `load` that finds something
+    unreadable returns an error, not `None`.
+  - `StartupResult` has the new fields `set_aside`, `missing` and `loaded`: empty,
+    empty and `None` where one is built by hand. `StartupResult::from_cache` makes
+    one from a cache.
+  - `VtaServiceConfig::new` and `VtaContextConfig::new` take a `KeyRelease` as
+    their last argument, and `VtaContextConfig` has the field `key_release`. Pass
+    `KeyRelease::Sealed`, unless the service serves its own DID document: then
+    `KeyRelease::UnsealedForSelfServedDid` starts it as before.
+  - An implementation of `SessionBackend::load` ends in `.map(Zeroizing::new)`. A
+    caller reads the value as `&str`, as before.
+  - The feature `integration` now includes `sealed-transfer`.
+
+- Refuse a setup key without a claim window, and restore or delete a suspended entry ([#3631](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3631))
+
+* fix: tell the operator to grant a new setup key, not the deleted one
+
+  A DID whose entry was deleted cannot be granted again in the same scope
+  (VTI-ACL-086). Three refusals during setup still advised `pnm acl delete`
+  followed by `pnm acl create` for the same DID, which is refused. They now
+  say to start the setup again with a new key and grant that one. A context
+  reprovision to a request key that already has an entry no longer offers to
+  reuse that key either.
+
+
+
 ## [0.96.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.95.0...pnm-cli-v0.96.0) — 2026-12-31
 
 

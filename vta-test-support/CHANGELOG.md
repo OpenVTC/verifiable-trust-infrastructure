@@ -2,6 +2,24 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.36.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.36.0...vta-test-support-v0.36.1) — 2026-12-31
+
+
+### Fixed
+
+- Refuse a setup key without a claim window, and restore or delete a suspended entry ([#3631](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3631))
+
+* fix: tell the operator to grant a new setup key, not the deleted one
+
+  A DID whose entry was deleted cannot be granted again in the same scope
+  (VTI-ACL-086). Three refusals during setup still advised `pnm acl delete`
+  followed by `pnm acl create` for the same DID, which is refused. They now
+  say to start the setup again with a new key and grant that one. A context
+  reprovision to a request key that already has an entry no longer offers to
+  reuse that key either.
+
+
+
 ## [0.36.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.35.0...vta-test-support-v0.36.0) — 2026-12-31
 
 

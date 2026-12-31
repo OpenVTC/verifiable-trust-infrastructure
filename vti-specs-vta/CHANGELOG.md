@@ -2,6 +2,34 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.29.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.29.0...vti-specs-vta-v0.29.1) — 2026-12-31
+
+
+### Added
+
+- **vta-service**: Serve vta/dids/attest/0.2 ([#3647](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3647))
+
+* feat(vta-service): serve vta/dids/attest/0.2
+
+  Version 0.2 of the task takes DIDs longer than 4,096 characters. The VTA
+  serves it beside 0.1 and checks each request against the limits of the version
+  it names. The SDK's client still sends 0.1.
+
+
+
+### Fixed
+
+- **vta**: Answer parametersInvalid for a sealed vote's bad voting parameters ([#3640](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3640))
+
+vta/pcs/vote-encrypted 0.6 now declares the code, as vta/pcs/vote does. Such a
+  vote was refused with the framework's taskFailed, which does not tell a client
+  what to correct. Versions 0.3 to 0.5 declare no such code and answer as before.
+
+  The pinned bundles of the task take the registry's current text, which also
+  marks 0.6 as superseded by 0.7.
+
+
+
 ## [0.29.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.28.3...vti-specs-vta-v0.29.0) — 2026-12-31
 
 

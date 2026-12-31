@@ -2,6 +2,24 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.20.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vtc-v0.20.0...vti-specs-vtc-v0.20.1) — 2026-12-31
+
+
+### Added
+
+- **vtc**: Ask administrators to acknowledge a backup imported on the host ([#3641](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3641))
+
+vtc admin import-backup replaces the whole access list with nobody's approval,
+  and until now only the audit log said so. The import now raises an acknowledge
+  item in the community it leaves behind, before it counts as complete, and every
+  administrator of that community is asked (VTI-VTC-023).
+
+  The record is vtc/operator/offline-write/0.3, which has a value for the command.
+  All offline commands are recorded under it; an item stored under 0.1 or 0.2 is
+  shown as 0.3.
+
+
+
 ## [0.20.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vtc-v0.19.1...vti-specs-vtc-v0.20.0) — 2026-12-31
 
 

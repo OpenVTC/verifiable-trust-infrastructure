@@ -2,6 +2,46 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.101.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.100.0...vti-common-v0.101.0) — 2026-12-31
+
+
+### Added
+
+- Stop a VTA or VTC whose store refuses every write ([#3648](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3648))
+
+* feat: stop a VTA or VTC whose store refuses every write
+
+  After a failed flush or journal write fjall refuses every write until the
+  database is reopened, which only a new process does. /livez reports it, but
+  systemd, launchd and plain Docker call no probe, so the service stayed up,
+  unable to write, until someone restarted it.
+
+  The VTA and the VTC now look at their own store every 5 seconds. Once it has
+  been poisoned for 30 seconds they log what happened and what to do, shut down
+  as on SIGTERM, and exit with code 1; a shutdown that takes over 60 seconds is
+  cut short. No other storage failure stops them. A VTA in an enclave or
+  embedded in another application is left running: nothing would restart it.
+
+  The watch has a thread of its own and never waits for the log, so a log held
+  up by the same disk cannot keep the process running.
+
+
+
+### Changed
+
+- **vta**: Remove the step-up that any of several approvers could answer ([#3643](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3643))
+
+* refactor(vta)!: remove the step-up that any of several approvers could answer
+
+  Nothing has created such a step-up since the step-up floors were retired:
+  both places that create one name a single approver. The flag on the stored
+  record, the parameter that set it and the check behind it are removed.
+
+  A step-up is answered only by the approver it was sent to. A stored record
+  that names no approver is answered by nobody.
+
+
+
 ## [0.100.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.99.0...vti-common-v0.100.0) — 2026-12-31
 
 

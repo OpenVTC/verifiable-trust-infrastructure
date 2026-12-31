@@ -2,6 +2,29 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.77.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.77.0...vta-config-v0.77.1) — 2026-12-31
+
+
+### Fixed
+
+- Refuse a backup of a half-restored VTC, and four small fixes ([#3635](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3635))
+
+- vtc/backup/export and backup/initiate-export are refused while a backup
+    import runs or after one that did not finish, and when an import began
+    while the backup was being taken. What is stored then is part of the old
+    community and part of the restored one.
+  - vtc/members/update with `label: null` clears the label, as its
+    specification says. It was read as absent and changed nothing.
+  - `vtc acl list` prints each DID whole, and `vtc acl remove` ends with an
+    error when the DID has no entry. It printed "nothing to remove" and
+    exited 0, also for a DID copied in its short form from the list.
+  - vta-config writes the config file with vti-common's `replace_file`
+    instead of a copy of it. It still writes in place.
+  - The VTA warns at start when its config file holds a secret and group or
+    others can read it, as the VTC does.
+
+
+
 ## [0.77.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.76.0...vta-config-v0.77.0) — 2026-12-31
 
 
