@@ -90,7 +90,7 @@ impl<'a> SmallGroupConfirmation<'a> {
 fn read_line(prompt: &str) -> std::io::Result<String> {
     use std::io::Write as _;
     let mut err = std::io::stderr();
-    write!(err, "{prompt}")?;
+    write!(err, "{}", crate::render::shown(prompt))?;
     err.flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
