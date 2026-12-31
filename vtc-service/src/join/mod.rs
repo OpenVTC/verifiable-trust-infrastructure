@@ -37,6 +37,7 @@ pub use orchestrate::{
     supplement_inner,
 };
 pub use retention::{JoinRequestsConfig, RetentionSweeper, default_retention_days};
+pub(crate) use storage::refuse_excess_credentials;
 pub use storage::{
     CredentialResends, JOIN_REQUEST_EXTENSIONS_MAX_BYTES, JOIN_REQUEST_VP_MAX_BYTES,
     StoredCriterion, StoredVettingFacts, delete_join_request, get_credential_resends,

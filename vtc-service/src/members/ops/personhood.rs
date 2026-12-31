@@ -764,13 +764,9 @@ async fn reject_unaccepted_statements(
     Ok(())
 }
 
-/// The most credentials one assertion may carry. Each can cost a DID resolution
-/// and a status list fetch; an honest assertion carries a few.
-const MAX_CREDENTIALS_PER_ASSERTION: usize = 32;
-
 /// Refuse a presentation past what one assertion may carry: the size and the
-/// number of witness statements a join presentation is held to, and
-/// [`MAX_CREDENTIALS_PER_ASSERTION`]. Reads the document only.
+/// numbers of credentials and of witness statements a join presentation is held
+/// to. Reads the document only.
 fn refuse_oversized(presentation: &JsonValue) -> Result<(), AppError> {
     let size = serde_json::to_vec(presentation)
         .map_err(|e| AppError::Internal(format!("presentation serialize: {e}")))?
@@ -781,20 +777,14 @@ fn refuse_oversized(presentation: &JsonValue) -> Result<(), AppError> {
             crate::join::JOIN_REQUEST_VP_MAX_BYTES
         )));
     }
-    let Some(credentials) = presentation
-        .get("verifiableCredential")
-        .and_then(JsonValue::as_array)
-    else {
-        return Ok(());
-    };
-    if credentials.len() > MAX_CREDENTIALS_PER_ASSERTION {
-        return Err(AppError::Validation(format!(
-            "the presentation carries {} credentials; at most {MAX_CREDENTIALS_PER_ASSERTION} \
-             are accepted in one assertion",
-            credentials.len()
-        )));
-    }
-    crate::credentials::witness::refuse_excess_witness_statements(credentials)
+    crate::join::refuse_excess_credentials([presentation]).map_err(AppError::Validation)?;
+    crate::credentials::witness::refuse_excess_witness_statements(
+        presentation
+            .get("verifiableCredential")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten(),
+    )
 }
 
 /// Whether `vc` names this community as its issuer and was left out because
@@ -2022,10 +2012,7 @@ mod evidence_tests {
         let mut large = check.clone();
         large["note"] = json!("a".repeat(crate::join::JOIN_REQUEST_VP_MAX_BYTES));
         for (credentials, names) in [
-            (
-                vec![check.clone(); MAX_CREDENTIALS_PER_ASSERTION + 1],
-                "33 credentials",
-            ),
+            (vec![check.clone(); 33], "33 credentials"),
             (vec![witnessed; 17], "17 witness statements"),
             (vec![large], "exceeds 262144 bytes"),
         ] {
@@ -2047,9 +2034,7 @@ mod evidence_tests {
                 "{names}: the challenge is not spent"
             );
         }
-        fix.asserts(&vec![check; MAX_CREDENTIALS_PER_ASSERTION])
-            .await
-            .expect("at the limit");
+        fix.asserts(&vec![check; 32]).await.expect("at the limit");
     }
 
     /// The operator is told when the community cannot read its own status list,

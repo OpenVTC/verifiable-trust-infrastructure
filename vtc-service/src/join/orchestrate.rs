@@ -248,6 +248,9 @@ pub async fn submit_inner(
     if let Err(reason) = check_presentation_holder(&applicant_did, &vp) {
         return Err(SubmitRefusal::PresentationInvalid(reason));
     }
+    //     Nor may it carry more credentials than are looked at, counted before
+    //     anything one of them names is fetched.
+    super::refuse_excess_credentials([&vp]).map_err(SubmitRefusal::PresentationInvalid)?;
 
     // 1a'. A current member has nothing to apply for. Refused here, before the
     //     request is stored, rather than by the admit effect's duplicate-ACL
@@ -1315,6 +1318,9 @@ pub async fn supplement_inner(
             });
         }
     }
+
+    // As on submit; the request stays as it was.
+    super::refuse_excess_credentials([&vp]).map_err(AppError::Validation)?;
 
     redecide(state, request, applicant_did, vp, extensions, transport).await
 }

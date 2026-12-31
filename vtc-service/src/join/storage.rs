@@ -20,6 +20,34 @@ pub const JOIN_REQUEST_VP_MAX_BYTES: usize = 256 * 1024;
 /// Hard cap on `JoinRequest.extensions`.
 pub const JOIN_REQUEST_EXTENSIONS_MAX_BYTES: usize = 16 * 1024;
 
+/// The most credentials one presentation may carry, in a join request and in a
+/// personhood assertion. Each can cost a DID resolution and a status list
+/// fetch; an honest presentation carries a few.
+pub(crate) const MAX_CREDENTIALS_PER_PRESENTATION: usize = 32;
+
+/// Refuse `presentations`, the parts of one answer, when together they carry
+/// more than [`MAX_CREDENTIALS_PER_PRESENTATION`] credentials. Reads the
+/// documents only: one with no `verifiableCredential` list is one credential.
+pub(crate) fn refuse_excess_credentials<'a>(
+    presentations: impl IntoIterator<Item = &'a serde_json::Value>,
+) -> Result<(), String> {
+    let count: usize = presentations
+        .into_iter()
+        .map(|p| {
+            p.get("verifiableCredential")
+                .and_then(serde_json::Value::as_array)
+                .map_or(1, Vec::len)
+        })
+        .sum();
+    if count > MAX_CREDENTIALS_PER_PRESENTATION {
+        return Err(format!(
+            "the presentation carries {count} credentials; at most \
+             {MAX_CREDENTIALS_PER_PRESENTATION} are accepted"
+        ));
+    }
+    Ok(())
+}
+
 const PREFIX: &[u8] = b"join_requests:";
 
 fn key(id: Uuid) -> Vec<u8> {

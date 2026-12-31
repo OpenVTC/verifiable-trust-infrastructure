@@ -494,6 +494,11 @@ async fn verify_answer(
         return Err(invalid("state", &"does not echo the session's"));
     }
 
+    // 2a. No more credentials than a submitted presentation may carry, counted
+    //     before anything one of them names is fetched.
+    crate::join::refuse_excess_credentials(response.vp_token.values().flatten())
+        .map_err(|e| invalid("vp_token", &e))?;
+
     // 3. Each presentation, bound to this session's nonce and client_id.
     let mut verified = Vec::new();
     for (query_id, presentations) in &response.vp_token {

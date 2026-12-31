@@ -91,7 +91,8 @@ A credential that arrives as a string (a JWT or an SD-JWT) is not read here.
 
 One assertion carries at most 32 credentials, 16 of them witness statements,
 and 256 KiB. A larger one is refused before anything it names is fetched, and
-its challenge stays good.
+its challenge stays good. A presentation in a join carries at most 32 too, on
+every way in (a submission, a supplement, an answered query, a wallet).
 
 **A policy of your own must not rely on something being absent, nor count
 credentials.** What does not verify is left out before the policy runs, so a

@@ -101,6 +101,13 @@ pub async fn present_and_decide_join(
         )));
     }
 
+    // 0a. No more credentials than a submitted presentation may carry, counted
+    //     before anything one of them names is fetched.
+    crate::join::refuse_excess_credentials(crate::credentials::exchange::flatten_vp_token(
+        vp_token,
+    )?)
+    .map_err(AppError::Validation)?;
+
     // 1. Cryptographically verify every presentation in the vp_token. The holder
     //    is proven (kb-jwt / DI holder proof) and consistent across the set.
     //    did:webvh / did:web issuers + holders resolve through the DID cache.
