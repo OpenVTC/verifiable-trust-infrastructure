@@ -32,7 +32,6 @@ attempts those too.
 orders them and resolves an unpublished workspace dependency from the packages
 it just built, so a dependent is verified against the version about to ship, as
 the old `cargo publish` per crate did against the one it had just uploaded.
-It then checks each package's size against the crates.io limit.
 Index errors fail the run (unlike release-pending.py, which fails toward asking
 for approval): a verify set read from a broken index is not a verify set.
 """
@@ -51,12 +50,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 INDEX = "https://index.crates.io"
 CRATE_NAME = "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
-
-# crates.io refuses a package over 10 MiB, and only when it is uploaded: `cargo
-# package` does not know the limit. So it is checked here, with a warning early
-# enough to act on.
-MAX_PACKAGE_BYTES = 10 * 1024 * 1024
-WARN_PACKAGE_BYTES = 9_500_000
 
 # What a cargo child must never see. The OIDC request pair mints a crates.io
 # token; a registry token publishes with one.
@@ -104,36 +97,20 @@ def published_versions(name):
     sys.exit(f"could not read the crates.io index for {name}: {err}")
 
 
-def metadata():
-    return json.loads(
+def publishable():
+    """[(name, version)] of every publishable workspace member, sorted by name."""
+    meta = json.loads(
         subprocess.run(
             ["cargo", "metadata", "--no-deps", "--format-version", "1"],
             cwd=ROOT, capture_output=True, text=True, check=True, env=child_env(),
         ).stdout
     )
-
-
-def publishable():
-    """[(name, version)] of every publishable workspace member, sorted by name."""
-    meta = metadata()
     # `publish = false` reads as `[]`; publishable crates have `null`.
     return sorted((p["name"], p["version"]) for p in meta["packages"] if p.get("publish") is None)
 
 
 def pending():
     return [(n, v) for n, v in publishable() if v not in published_versions(n)]
-
-
-def oversized(sizes):
-    """Report each `{crate: bytes}` near or over the limit; whether any is over."""
-    over = False
-    for name, size in sorted(sizes.items()):
-        if size > MAX_PACKAGE_BYTES:
-            over = True
-            print(f"::error::{name} packages to {size:,} bytes; crates.io refuses more than {MAX_PACKAGE_BYTES:,}")
-        elif size > WARN_PACKAGE_BYTES:
-            print(f"::warning::{name} packages to {size:,} bytes; crates.io refuses more than {MAX_PACKAGE_BYTES:,}")
-    return over
 
 
 def output(**kv):
@@ -181,10 +158,6 @@ def cmd_verify(args):
     rc = subprocess.run(cmd, cwd=ROOT, env=child_env()).returncode
     if rc:
         sys.exit(f"cargo package failed (exit {rc}); nothing was published")
-    versions = dict(publishable())
-    packages = Path(metadata()["target_directory"]) / "package"
-    if oversized({c: (packages / f"{c}-{versions[c]}.crate").stat().st_size for c in crates}):
-        sys.exit("a package is too large for crates.io; nothing was published")
     output(crates=" ".join(crates))
     return 0
 

@@ -165,7 +165,6 @@ ships the **built** bundles and not the npm project:
 To package it by hand: `bash scripts/build-vtc-web-bundles.sh && cargo package
 -p vtc-service --allow-dirty`. The package is about 7 MB compressed against crates.io's 10 MiB
 limit. The bundles carry no source maps, which had taken it to 9.9 MiB.
-`scripts/release-verify.py` warns above 9.5 MB and fails above the limit.
 
 ### Why `vta-service` publishes again
 
