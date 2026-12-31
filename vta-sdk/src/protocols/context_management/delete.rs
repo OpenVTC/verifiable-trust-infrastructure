@@ -181,7 +181,7 @@ pub fn host_cleanup_failures(err: &crate::error::VtaError) -> Option<Vec<HostCle
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "specs-vta"))]
 mod tests {
     use super::*;
     use crate::error::VtaError;

@@ -1678,9 +1678,9 @@ jobs:
       # `vti-specs-core` + `vti-specs-vta` alone.
       - name: vta-sdk without spec families
         run: |
-          cargo clippy -p vta-sdk --no-default-features -- -D warnings
+          cargo clippy -p vta-sdk --no-default-features --all-targets -- -D warnings
           cargo check -p vti-specs --no-default-features
-          cargo check -p vta-sdk --no-default-features --features integration,provision-client,sealed-transfer,tsp,test-support
+          cargo check -p vta-sdk --no-default-features --all-targets --features integration,provision-client,sealed-transfer,tsp,test-support
 
       - name: vta-sdk one spec family at a time
         run: |
