@@ -355,73 +355,87 @@ pub fn spawn(
             let Some(resolver) = state.did_resolver.as_ref() else {
                 return;
             };
-            // A snapshot: the pass may publish over the network, and the
-            // configuration lock is not held across that.
-            let config = state.config.read().await.clone();
-            let deps = AppendDeps::from_app_state(&state, &config, resolver);
-            // Key-role provisionings' admin rollovers owed after their answer
-            // was recorded: a failed one retried, one nobody attempted
-            // performed after its grace (#3387 review, S1, L1).
-            let provisioning =
-                crate::operations::provision_integration::ProvisionIntegrationDeps::from(&state);
-            if let Err(e) = crate::operations::provision_integration::rollover::settle_pending(
-                &provisioning,
-                system_clock(),
-            )
-            .await
-            {
-                warn!(error = %e, "the owed admin rollovers could not be read this pass");
-            }
-            match reconcile_stalled(&deps, &system_clock).await {
-                Ok(done) => {
-                    // A completed change may have revoked or retired a key a
-                    // collected session holds (#3279 review, L7).
-                    if done.iter().any(|(_, r)| {
-                        matches!(r, Reconciled::Completed { .. } | Reconciled::Adopted { .. })
-                    }) {
-                        state.collection.kick();
-                    }
-                }
-                Err(e) => {
-                    warn!(error = %e, "the key-role change reconciler could not read the plans")
-                }
-            }
-            // Then the rotations delivered to the services that hold the keys
-            // (CONVENTIONS §22.3): what their answers and the clock allow.
-            match super::key_roles_held::run(&state, &deps).await {
-                Ok(done) => {
-                    use super::key_roles_held::Step;
-                    if done
-                        .iter()
-                        .any(|(_, s)| matches!(s, Step::Published { .. }))
-                    {
-                        state.collection.kick();
-                    }
-                    if done.iter().any(|(_, s)| matches!(s, Step::Asked(_))) {
-                        crate::trust_tasks::held_changes::send_due(&state).await;
-                    }
-                }
-                Err(e) => {
-                    warn!(error = %e, "the key changes services were told of could not be read")
-                }
-            }
-            // Then the predecessors whose overlap has ended (CONVENTIONS
-            // §10.2 phase 4): after the stalled plans are settled, so one an
-            // earlier pass left half-applied is finished before another is
-            // planned (`key_roles_auto_retire`).
-            match super::key_roles_auto_retire::auto_retire_due(&state, &deps).await {
-                Ok(done) => {
-                    if done.iter().any(|(_, r)| {
-                        matches!(r, super::key_roles_auto_retire::AutoRetired::Applied { .. })
-                    }) {
-                        // A collected session of the identity drops the key.
-                        state.collection.kick();
-                    }
-                }
-                Err(e) => warn!(error = %e, "the scheduled retirements could not be read"),
-            }
+            pass(&state, resolver).await;
         }
     })
+}
+
+/// One pass: every step the store says is owed, each whatever became of the one
+/// before.
+pub(crate) async fn pass(
+    state: &crate::server::AppState,
+    resolver: &affinidi_did_resolver_cache_sdk::DIDCacheClient,
+) {
+    // A snapshot: the pass may publish over the network, and the
+    // configuration lock is not held across that.
+    let config = state.config.read().await.clone();
+    let deps = AppendDeps::from_app_state(state, &config, resolver);
+    // Key-role provisionings' admin rollovers owed after their answer
+    // was recorded: a failed one retried, one nobody attempted
+    // performed after its grace (#3387 review, S1, L1).
+    let provisioning =
+        crate::operations::provision_integration::ProvisionIntegrationDeps::from(state);
+    if let Err(e) = crate::operations::provision_integration::rollover::settle_pending(
+        &provisioning,
+        system_clock(),
+    )
+    .await
+    {
+        warn!(error = %e, "the owed admin rollovers could not be read this pass");
+    }
+    match reconcile_stalled(&deps, &system_clock).await {
+        Ok(done) => {
+            // A completed change may have revoked or retired a key a
+            // collected session holds (#3279 review, L7).
+            if done.iter().any(|(_, r)| {
+                matches!(r, Reconciled::Completed { .. } | Reconciled::Adopted { .. })
+            }) {
+                state.collection.kick();
+            }
+        }
+        Err(e) => {
+            warn!(error = %e, "the key-role change reconciler could not read the plans")
+        }
+    }
+    // Then the services that hold a key revoked for compromise are told,
+    // where the request that revoked it, or an earlier pass, did not
+    // get to it. Before the rotations: a revocation ends those of its
+    // key.
+    crate::trust_tasks::held_changes::tell_revoked(state).await;
+    // Then the rotations delivered to the services that hold the keys
+    // (CONVENTIONS §22.3): what their answers and the clock allow.
+    match super::key_roles_held::run(state, &deps).await {
+        Ok(done) => {
+            use super::key_roles_held::Step;
+            if done
+                .iter()
+                .any(|(_, s)| matches!(s, Step::Published { .. }))
+            {
+                state.collection.kick();
+            }
+            if done.iter().any(|(_, s)| matches!(s, Step::Asked(_))) {
+                crate::trust_tasks::held_changes::send_due(state).await;
+            }
+        }
+        Err(e) => {
+            warn!(error = %e, "the key changes services were told of could not be read")
+        }
+    }
+    // Then the predecessors whose overlap has ended (CONVENTIONS
+    // §10.2 phase 4): after the stalled plans are settled, so one an
+    // earlier pass left half-applied is finished before another is
+    // planned (`key_roles_auto_retire`).
+    match super::key_roles_auto_retire::auto_retire_due(state, &deps).await {
+        Ok(done) => {
+            if done.iter().any(|(_, r)| {
+                matches!(r, super::key_roles_auto_retire::AutoRetired::Applied { .. })
+            }) {
+                // A collected session of the identity drops the key.
+                state.collection.kick();
+            }
+        }
+        Err(e) => warn!(error = %e, "the scheduled retirements could not be read"),
+    }
 }
 
 /// The audit action of a pending retirement resolved without its plan.

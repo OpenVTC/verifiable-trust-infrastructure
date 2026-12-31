@@ -1412,6 +1412,55 @@ mod holder_records {
         assert!(holder_record::list(stores(&h)).await.unwrap().is_empty());
     }
 
+    /// The log line of an import says who owns the DID's key changes: this
+    /// VTA, until an operator names the owner, or the one already named.
+    #[tokio::test]
+    async fn an_imports_log_line_says_who_owns_the_key_changes() {
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let other = "did:web:other-vta.example";
+        for named in [false, true] {
+            let h = H::new().await;
+            let did = h.level_one().await;
+            if named {
+                let owner = Owner::Vta(other.into());
+                holder_record::set_owner(stores(&h), None, &did, owner, by_operator("moved"))
+                    .await
+                    .unwrap();
+            }
+            let log = Captured::default();
+            let to = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || vti_common::terminal::LogWriter::new(to.clone()))
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            holder_record::record_imported(&h.state.webvh_ks, &did)
+                .await
+                .unwrap();
+            drop(guard);
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert!(log.contains("imported a log signed elsewhere"), "{log}");
+            assert_eq!(
+                log.contains("this VTA counts as the owner"),
+                !named,
+                "{log}"
+            );
+            assert_eq!(log.contains(other), named, "{log}");
+            let row = holder_record::row(&h.state.webvh_ks, &did).await.unwrap();
+            assert_eq!(row.imported_at.is_none(), named, "{row:?}");
+        }
+    }
+
     /// This VTA is never recorded as another party, under any of its names,
     /// and its own identity is never handed over.
     #[tokio::test]
@@ -2037,13 +2086,32 @@ mod offline_profile {
         assert!(audit.contains("vta-cli-offline"), "{audit}");
         // The plan is spent, and the profile is there already.
         assert!(apply(&h, &change).await.is_err());
+        // The refusal is on record, and names the preview its vouched row points to.
+        let preview_id = change.preview["previewId"].as_str().unwrap();
+        let named = format!("previewId={preview_id} ");
+        let refused = h
+            .state
+            .audit_ks
+            .prefix_iter_raw("")
+            .await
+            .unwrap()
+            .iter()
+            .map(|(_, raw)| String::from_utf8_lossy(raw).into_owned())
+            .filter(|row| row.contains("\"did.update\"") && row.contains(&named))
+            .filter(|row| row.contains("denied") || row.contains("failure"))
+            .count();
+        assert_eq!(refused, 1);
         assert!(preview(&h, &did, true).await.is_err());
 
+        // Each attempt to advertise is on record, the refused one too; taking the
+        // profile back vouches for nothing.
+        let vouched = h.audit_text().await.matches(VOUCHED).count();
+        assert_eq!(vouched, 2);
         let back = preview(&h, &did, false).await.unwrap();
         assert!(back.consequence().contains("classically"));
         apply(&h, &back).await.unwrap();
         assert!(!advertises(&h, &did).await);
-        assert_eq!(h.audit_text().await.matches(VOUCHED).count(), 1);
+        assert_eq!(h.audit_text().await.matches(VOUCHED).count(), vouched);
         // Only the profile went: the key is still listed.
         let document = h.head(&did).await.document;
         assert_eq!(

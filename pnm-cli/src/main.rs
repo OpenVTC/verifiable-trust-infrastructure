@@ -458,6 +458,9 @@ async fn main() {
         Commands::DidMgmt {
             command: cli::DidMgmtCommands::KeyChanges { command },
         } => commands::key_changes::run(&client, command).await,
+        Commands::DidMgmt {
+            command: cli::DidMgmtCommands::RoleKeys { command },
+        } => commands::role_keys::run(&client, command).await,
         Commands::DidMgmt { command } => commands::webvh::run(&client, command.into()).await,
         Commands::Webs { command } => commands::webs::run(&client, command).await,
         Commands::Audit { command } => commands::audit::run(&client, command).await,

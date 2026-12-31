@@ -437,4 +437,38 @@ mod tests {
                 .any(|(a, r)| a == "acl.dependant.withdraw" && r == "did:key:zCarrier")
         );
     }
+
+    /// VTI-ACL-078: a suspended entry can be re-established for thirty days.
+    /// Until then the sweep leaves it; after that it is removed, and not
+    /// revoked, so its DID can be granted anew.
+    #[tokio::test]
+    async fn vti_acl_078_a_suspended_entry_is_kept_for_thirty_days() {
+        use vti_common::acl::{get_acl_entry, get_revocation_record};
+        const SERVICE: &str = "did:key:zService";
+        const DAY: u64 = 86_400;
+
+        let (_store, acl_ks, audit, _audit_ks, _dir) = fresh_store().await;
+        let setup = entry("did:key:zSetup", Some(now_epoch() - 1));
+        let service = entry(SERVICE, None).written_by(&setup);
+        for e in [&setup, &service] {
+            store_acl_entry(&acl_ks, e).await.unwrap();
+        }
+        sweep_expired(&acl_ks, &audit).await.unwrap();
+        let mut kept = get_acl_entry(&acl_ks, SERVICE).await.unwrap().unwrap();
+        let s = kept.suspension.clone().expect("suspended with its writer");
+        assert_eq!(s.withdraw_after - s.suspended_at, 30 * DAY);
+
+        // The same entry, that many days later.
+        for (days, there) in [(29, true), (30, false)] {
+            let suspension = kept.suspension.as_mut().unwrap();
+            suspension.suspended_at = s.suspended_at - days * DAY;
+            suspension.withdraw_after = s.withdraw_after - days * DAY;
+            store_acl_entry(&acl_ks, &kept).await.unwrap();
+            sweep_expired(&acl_ks, &audit).await.unwrap();
+            let found = get_acl_entry(&acl_ks, SERVICE).await.unwrap();
+            assert_eq!(found.is_some(), there, "after {days} days");
+        }
+        let revoked = get_revocation_record(&acl_ks, SERVICE).await.unwrap();
+        assert!(revoked.is_none(), "the DID can be granted anew");
+    }
 }

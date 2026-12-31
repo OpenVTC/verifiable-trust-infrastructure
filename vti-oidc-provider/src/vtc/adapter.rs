@@ -12,7 +12,6 @@
 use tokio::sync::Mutex;
 use vta_sdk::did_secrets::DidSecretsBundle;
 use vta_sdk::session::TransportChoice;
-use vta_sdk::trust_task_sign::HolderKey;
 use vtc_client::{MemberRecord, SessionIdentity, VtcClient, VtcError};
 
 use super::source::{Member, MemberSource, SourceError};
@@ -83,27 +82,15 @@ impl ClientSource {
         let choice = self.choice;
         let failed = |e: VtcError| SourceError::Failed(explain_connect_error(choice, &e));
         if self.choice == VtcTransportChoice::Https {
-            // No DID resolution is needed to post signed documents to a URL.
             let base = self.rest_url.as_deref().ok_or_else(|| {
                 SourceError::Failed("transport = \"https\" needs vtc.rest_url".into())
             })?;
-            let entry = self
-                .bundle
-                .secrets
-                .iter()
-                .find(|s| {
-                    matches!(s.key_type, vta_sdk::keys::KeyType::Ed25519)
-                        && s.key_id.ends_with("#key-0")
-                })
-                .or_else(|| {
-                    self.bundle
-                        .secrets
-                        .iter()
-                        .find(|s| matches!(s.key_type, vta_sdk::keys::KeyType::Ed25519))
-                })
-                .ok_or_else(|| SourceError::Failed("the DID holds no Ed25519 key".into()))?;
-            let key = HolderKey::new(entry.key_id.clone(), entry.private_key_multibase.clone())
-                .map_err(|e| SourceError::Failed(e.to_string()))?;
+            // The key the provider's own DID document lists for it, never one by name:
+            // the VTC reads the same document to check the signature.
+            let key = SessionIdentity::Bundle(self.bundle.clone())
+                .holder_key()
+                .await
+                .map_err(failed)?;
             return Ok(VtcClient::with_key(base, &self.vtc_did, key));
         }
         VtcClient::connect_resolved(

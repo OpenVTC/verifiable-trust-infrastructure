@@ -357,12 +357,12 @@ fn audit_row(
 
 /// The most of a request's `reason` an audit row carries (CONVENTIONS §12):
 /// the operator's words for the audit trail, not a channel for anything else.
-const REASON_AUDIT_CHARS: usize = 200;
+pub(super) const REASON_AUDIT_CHARS: usize = 200;
 
 /// `value` as an audit row carries a member the caller wrote (#3279 review,
 /// N4, L9): control characters dropped, so no row is split or forged, and at
 /// most `max` characters, the middle elided.
-fn bounded(value: &str, max: usize) -> String {
+pub(super) fn bounded(value: &str, max: usize) -> String {
     let clean: Vec<char> = value.chars().filter(|c| !c.is_control()).collect();
     if clean.len() <= max {
         return clean.into_iter().collect();

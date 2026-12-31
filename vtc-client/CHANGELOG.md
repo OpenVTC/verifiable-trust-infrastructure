@@ -2,6 +2,110 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.79.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.78.0...vtc-client-v0.79.0) — 2026-12-31
+
+
+### Fixed
+
+- **vtc-client,cnm-cli,vtc-mcp,vtc-service**: Check an action's description against the released ones
+
+A client takes the digest of the description it received and compares it with
+  those of the released descriptions. One that it does not know is named as such:
+  the client asks for an upgrade, shows the payload as it is and does not approve.
+  `cnm` can still decline, and prints the whole payload under every summary.
+
+  A test in vtc-service holds the client's list to the templates it renders.
+- **vtc**: Keep policy names and approval titles to one line of plain text
+
+- `policy/upsert` refuses a name with control characters, line breaks, text
+    direction marks or characters that show nothing, at submission and when an
+    approved change runs. Letters of any script and emoji are allowed. Stored
+    policies keep working and can still be activated.
+  - The title and effect of an action are filled in one pass and shown as plain
+    text by vtc-client, vtc-mcp and the console, for names stored before.
+  - The effect in a consent request marks such a character with U+FFFD.
+- **cli**: Print text from others as plain text
+
+pnm, cnm, vta and vtc print through one filter. The crate roots define
+  `println!` and its kin, and clippy refuses the standard ones, so a new command
+  uses the filter without asking for it.
+
+  - The screens on which somebody approves or confirms, those of the offline
+    commands too, also clean each value (`shown`, `shown_json`) and are printed
+    with `tell!`, which marks the rows a long line goes on in. A row is measured
+    so that it fits terminals that draw a ligature or an emoji with a modifier as
+    separate characters.
+  - `vta_sdk::untrusted_text` holds the one list of characters, with the line and
+    paragraph separators and the characters that show nothing or look blank.
+    Running text keeps the two joiners and the emoji selector.
+  - JSON on stdout stays valid JSON, one-line events and starter files included.
+    A DID log or a calendar file is written to a file or a pipe as it is.
+  - `shown` cuts a value after 8192 characters and says how many more there are.
+    Names in the questions of the prompt library have at most 60.
+
+
+### Security
+
+- **vtc-client**: Require the operational key on replies and choose the signing key by authentication ([#3493](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3493))
+
+* security(vtc-client): verify the proof on every HTTPS reply
+
+  HTTPS replies were not verified before this change. VtcClient posted a
+  signed Trust Task document to {base}/trust-tasks and believed whatever
+  came back: a body that carried no proof, a proof by another DID, or an
+  answer to a different request was parsed and used. Anyone who could
+  answer on the wire (a TLS-terminating proxy, a hostile or misdirected
+  endpoint, a replayed reply) could therefore forge a community's answer,
+  including the refusals the client takes as "not found" or "not
+  supported". The session transports (DIDComm, TSP) were not affected:
+  VtaClient already verifies the reply proof there.
+
+  Every document posted over HTTPS now has its reply checked before it is
+  read (VTI-KEY-022, VTI-KEY-106):
+
+  - a proof must be present (absent, null or an empty set is refused);
+  - every member's cryptosuite must be eddsa-jcs-2022 or mldsa44-jcs-2024,
+    and its proofPurpose authentication, and its verification method must
+    belong to the community DID the client was built with. These are
+    checked before any DID is resolved, so a server cannot make the client
+    resolve a DID of its choosing;
+  - the reply's threadId must be the id of the document that was sent, so
+    a genuine answer to another request is not accepted as this one;
+  - the proof, or every member of a proof set, must verify against the key
+    the verification method resolves to, through
+    vta_sdk::trust_task_proof::verify_trust_task_proof_value (no new
+    cryptography; the SDK's rules for proof sets, key purpose and
+    post-quantum posture apply), and the proven signer must be the
+    community's DID.
+
+  Eddsa-jcs-2022 alone and the hybrid set (eddsa-jcs-2022 with
+  mldsa44-jcs-2024, all members verifying) are accepted. Anything else
+  fails closed with the new VtcError::UnverifiedReply { vtc_did, status,
+  reason }, where reason is a ReplyRefusal (Unsigned, Malformed,
+  UnsupportedSuite, WrongPurpose, WrongSigner, BadProof, KeyUnavailable,
+  NotThisRequest, NotADocument). A failing status is held to the same rule
+  when its body is a Trust Task document, so a forged refusal cannot steer
+  a fallback; a failing status with a body that is not a document (a proxy
+  502 or 429) stays a plain VtcError::Http.
+
+  The check is in every HTTPS call site: post_document, the git-ns
+  posts (which had a one-off signer comparison on one path only, now
+  replaced by this), community elections, the wallet sign-in
+  out-of-band posts and the room posts. VtcClient::with_reply_resolver
+  supplies another DID resolver; the default is the SDK's shared one.
+
+  Not covered here: the role the signing key holds (VTI-KEY-087 and
+  VTI-KEY-088), which the SDK exposes only for approvals, is left to a
+  later change; and replies that are not Trust Task documents (the
+  sign-in config read) and the challenge-response in connect().
+
+  Behaviour change for callers: a community that answers HTTPS without a
+  proof is now refused. room-host's mirror pull needs the primary's DID
+  (primary_did) and a primary that signs its answers; a mirror told of no
+  primary DID now refuses the pull with a message naming the setting
+  rather than checking against a placeholder.
+
+
 ## [0.78.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.77.0...vtc-client-v0.78.0) — 2026-12-30
 
 

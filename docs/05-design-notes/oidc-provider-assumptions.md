@@ -706,9 +706,10 @@ entry is where, the assumption, the reason and a same-tier fallback.
 
 - **Where:** `vtc/adapter.rs`, `Cargo.toml` (`vtc-client` with feature `tsp`, which implies `didcomm`).
 - **Assumption:** the first read connects (`connect_resolved`, with the provider's secrets bundle as the identity; for
-  `transport = "https"`, `with_key`, no resolution) and the client is kept for later reads, so a VTC that is down at
-  start is reached when it returns; `/readyz` (via `VtcMembers::ready`) says not ready until a refresh succeeds. A
-  failed connect is retried on the next read, not cached. The session is closed on drop.
+  `transport = "https"`, `with_key`, with the key the provider's own DID document lists, so that DID is resolved) and the
+  client is kept for later reads, so a VTC that is down at start is reached when it returns; `/readyz`
+  (via `VtcMembers::ready`) says not ready until a refresh succeeds. A failed connect is retried on the next read, not
+  cached. The session is closed on drop.
 - **Reason:** the note's "not ready until the first refresh"; avoids a start-up failure for a transient outage.
 - **Fallback:** connect at start and refuse to start on failure.
 

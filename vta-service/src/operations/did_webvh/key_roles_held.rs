@@ -109,7 +109,7 @@ pub(crate) enum Held {
     Unable(Unable),
 }
 
-fn stores<'a>(deps: &'a AppendDeps<'_>) -> held_change::Stores<'a> {
+pub(super) fn stores<'a>(deps: &'a AppendDeps<'_>) -> held_change::Stores<'a> {
     held_change::Stores {
         webvh_ks: deps.webvh_ks,
         acl_ks: deps.acl_ks,
@@ -306,7 +306,8 @@ pub(crate) async fn view(deps: &AppendDeps<'_>, change: &HeldChange) -> Result<V
                 list.push(one);
             }
         }
-        if let Some(n) = h.notices.iter().max_by_key(|n| n.last_at) {
+        let sent = h.notices.iter().filter(|n| n.last_at > 0);
+        if let Some(n) = sent.max_by_key(|n| n.last_at) {
             view["lastNoticeAt"] = json!(at(n.last_at));
             view["adoptBefore"] = json!(at(n.adopt_before));
         }
@@ -540,13 +541,13 @@ fn joined<'a>(ids: impl Iterator<Item = &'a str>) -> String {
 }
 
 /// `key_id` under the name `did`.
-fn under(did: &str, key_id: &str) -> String {
+pub(super) fn under(did: &str, key_id: &str) -> String {
     let fragment = key_id.split_once('#').map_or(key_id, |(_, f)| f);
     format!("{did}#{fragment}")
 }
 
 /// The DID as the identity's context, and so its holder, names it.
-async fn context_name(
+pub(super) async fn context_name(
     deps: &AppendDeps<'_>,
     context_id: &str,
     log_did: &str,

@@ -677,9 +677,9 @@ When adding a flow, add it here and a line to the root index.
   an `attestation` role, the `VtaAuthorizationCredential` is signed through
   `vta/dids/attest` as the caller, who must hold `sign-attestation` for the
   VTA's own identity (a super-admin, in practice); refused before minting,
-  with the super-admin grant for a setup DID (`pnm acl delete <did>` then
-  `pnm acl create --did <did> --role admin --claim-by 1h`, no
-  `--contexts`) and `pnm acl update <did> --capabilities-all` in the error.
+  with the super-admin grant for a setup DID (`pnm acl delete <did>`, then
+  `pnm acl create --did <new setup DID> --role admin --claim-by 1h`, no
+  `--contexts`: a DID whose grant was removed cannot be granted again) and `pnm acl update <did> --capabilities-all` in the error.
   The SDK's provision runners recognise that refusal and print the same fix
   (`vta_sdk::provision_client::grant`), and `vtc setup` reads the VTA's
   document first and prints the super-admin grant for a key-role VTA. Level 1
@@ -992,7 +992,7 @@ When adding a flow, add it here and a line to the root index.
 - **Delegated identities**: `keys/derive-and-sign*` signs as a path without a
   key record. Super-admin only, confined to `m/26'/9'`, audited with a digest
   of what was signed.
-- **Attestation artefacts** (`vta/dids/attest/0.1`, VTI-VTA-009, Appendix C.2):
+- **Attestation artefacts** (`vta/dids/attest`, VTI-VTA-009, Appendix C.2):
   an `attestation` key signs only through `operations::did_attest` — resolve
   among the identities the caller reaches, authorize by `sign-attestation`,
   parse in the spec's order, sign with **every** active attestation key
@@ -1130,8 +1130,8 @@ When adding a flow, add it here and a line to the root index.
   (`vta/dids/upgrade`), lowering a posture, `vta/dids/keys/add` (it
   publishes a key the holder does not have), `vta/dids/keys/retire` (by
   request), `vta/dids/keys/revoke`, `vta/webvh/dids/rotate-keys/1.0` and a
-  `vta/webvh/dids/update` that drops or replaces a key. Run at the preview and
-  again at the apply; never for the VTA's own identity, never for an
+  `vta/webvh/dids/update` that adds, drops or replaces a key. Run at the preview
+  and again at the apply; never for the VTA's own identity, never for an
   `attestation` or `update` key (never exported), never for an apply resuming
   its own signed entry.
 - **Held** = the `provisioned:` marker (collection), the

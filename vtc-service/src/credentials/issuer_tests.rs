@@ -118,9 +118,7 @@ impl PurposeVmResolver for Published {
         did: &str,
         purpose: ProofPurpose,
     ) -> Result<Vec<KeyType>, DataIntegrityError> {
-        Ok(vta_sdk::trust_task_proof::purpose::published_key_types(
-            &self.doc, did, purpose,
-        ))
+        vta_sdk::trust_task_proof::purpose::read_published_key_types(&self.doc, did, purpose)
     }
 
     fn can_refresh(&self) -> bool {

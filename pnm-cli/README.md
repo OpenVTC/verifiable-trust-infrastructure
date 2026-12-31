@@ -384,7 +384,7 @@ pnm vta tasks --check https://trusttasks.org/spec/acl/list/0.4 --json
 
 ```text
 ✓ rooms/owner/retire/0.1  served
-✓ vta/dids/attest  served at 0.1
+✓ vta/dids/attest  served at 0.1, 0.2
 ✗ trust-task-discovery/0.1  not served (this VTA serves 0.3, 0.4)
 ```
 

@@ -141,6 +141,16 @@ selection, so feature unification is the one above in both.
 `scripts/check-test-split.py` holds the two to that. Locally, one command does
 both.
 
+**One test on a GitHub runner.** `test-one.yml` runs the tests of one crate that
+match a name, on a branch that is pushed:
+
+```sh
+gh workflow run test-one.yml --ref <branch> -f crate=vta-service \
+  -f filter=routes::bootstrap -f features=tee,rest,didcomm -f default_features=false
+```
+
+It is for work in progress and replaces nothing that CI runs on a pull request.
+
 **Tests run under nextest; doctests do not.** `cargo install cargo-nextest`
 (or the prebuilt binary from <https://nexte.st>). `.config/nextest.toml` sets
 `fail-fast = false` — the `--no-fail-fast` rule above, by default — and kills

@@ -1601,12 +1601,38 @@ async fn a_removal_notice_delivery_is_settled_only_by_its_recipient() {
             .unwrap()
     );
     assert!(owed(t0).await.unwrap());
+    let pending = h
+        .stores
+        .removal_notice_for_update("urn:uuid:t")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         management_client::removal_notice_answered(&h.stores, "urn:uuid:t", &Vid::new(OTHER), true)
             .await
             .unwrap()
     );
     assert!(!owed(t0).await.unwrap());
+    // Of two answers the first one recorded stands: a refusal after it, and
+    // one written from what was read before it, change nothing.
+    assert!(
+        management_client::removal_notice_answered(
+            &h.stores,
+            "urn:uuid:t",
+            &Vid::new(OTHER),
+            false
+        )
+        .await
+        .unwrap()
+    );
+    let mut refused = pending.record.clone();
+    refused.state = RemovalNoticeState::Refused;
+    assert!(
+        !h.stores
+            .replace_removal_notice(&pending, &refused)
+            .await
+            .unwrap()
+    );
     let row = h
         .stores
         .removal_notice("urn:uuid:t")
