@@ -41,6 +41,7 @@ pub(crate) use update::{
     HeldKeys, OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
 };
 pub(crate) mod webvh_keys;
+pub mod witnesses;
 
 pub(crate) use host::{
     agent_name_op_on_server, check_agent_name_on_server, delete_log_on_server, host_client,
@@ -71,7 +72,7 @@ pub use update::{
     UpdatePlan, agent_name_op, any_own_rotation_pending, check_agent_name, is_own_log,
     list_agent_names, own_recovery_failed, own_rotation_pending, plan_did_webvh_update,
     recover_staged_rotations, resolve_webvh_did, rotate_did_webvh_keys,
-    rotate_did_webvh_keys_breaking, set_own_rotation_pending, state_from_jsonl_pub,
+    rotate_did_webvh_keys_breaking, set_own_rotation_pending, state_from_jsonl_pub, stored_state,
     update_did_webvh, update_did_webvh_reporting_commit,
 };
 pub(crate) use update::{held_rotation_of, own_head_unconfirmed};

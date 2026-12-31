@@ -129,7 +129,8 @@ export interface ApproverInviteResult {
 }
 
 /** What an approved action waits for before it can run: an election whose
- *  ballot box did not answer. The community asks again by itself. */
+ *  ballot box did not answer, or that a restore from a backup keeps waiting.
+ *  The community tries again by itself. */
 export interface WaitingOn {
   reason: "ballotBoxUnanswered";
   attempts?: number;
@@ -704,7 +705,7 @@ export function describeDecision(resp: DecisionResponse): string {
   switch (resp.status) {
     case "granted":
       if (ext?.actionStatus === "waiting") {
-        return "Approved — the ballot box did not answer, so the election is not created yet. The community asks it again by itself.";
+        return "Approved — the election is not created yet: its ballot box did not answer, or a backup is being restored. The community tries again by itself.";
       }
       return ext?.actionStatus === "failed"
         ? "Approved, but the action failed when it ran."

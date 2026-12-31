@@ -26,7 +26,7 @@ use vta_sdk::did_key::ed25519_multibase_pubkey;
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 use vta_sdk::error::VtaError;
 use vta_sdk::integration::{
-    CachedKeys, FallbackReason, KeptSecrets, KeyRelease, SecretCache, SecretSource,
+    CachedKeys, FallbackReason, KeptSecrets, KeyRelease, SecretCache, SecretSource, StartupResult,
     TransportPreference, VtaIntegrationError, VtaServiceConfig, authenticate, startup,
     startup_with_reason,
 };
@@ -115,6 +115,60 @@ struct Setup {
     config: VtaServiceConfig,
 }
 
+/// Make `call`, and again while the test mediator refuses it for coming too fast:
+/// its limit is per IP address, which every party here shares, and the test
+/// builder cannot set it. Waits as long as the refusal says. Any other error is
+/// the answer.
+///
+/// Safe for a call that must not run twice: the limiter refuses a message before
+/// the mediator takes it, so the VTA never saw the one it refused.
+async fn unhurried<T, E: std::fmt::Display>(
+    mut call: impl AsyncFnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    for _ in 0..30 {
+        let result = call().await;
+        let refusal = match &result {
+            Err(e) => e.to_string(),
+            Ok(_) => return result,
+        };
+        let limited = "rate-limited by mediator (HTTP 429";
+        let Some((_, rest)) = refusal.split_once(limited) else {
+            return result;
+        };
+        let secs = rest
+            .strip_prefix(", retry after ")
+            .and_then(|r| r.split_once('s'))
+            .and_then(|(secs, _)| secs.parse().ok())
+            .unwrap_or(1);
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+    }
+    call().await
+}
+
+/// A client of `config`'s VTA, which is up.
+async fn connected(config: &VtaServiceConfig) -> VtaClient {
+    unhurried(async || authenticate(config).await)
+        .await
+        .expect("connects")
+}
+
+/// [`startup_with_reason`] with the VTA and its mediator up.
+async fn started(
+    config: &VtaServiceConfig,
+    cache: &impl SecretCache,
+) -> Result<(StartupResult, Option<FallbackReason>), VtaIntegrationError> {
+    for _ in 0..30 {
+        let result = unhurried(async || startup_with_reason(config, cache).await).await;
+        // With keys in the cache a start does not return the mediator's refusal,
+        // only that the VTA was not reached. Nothing else keeps it away here.
+        if !matches!(result, Ok((_, Some(FallbackReason::Unreachable)))) {
+            return result;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    startup_with_reason(config, cache).await
+}
+
 /// A VTA, a credential it accepts, and a resolver whose document for the VTA
 /// names these mediators.
 async fn setup(
@@ -184,7 +238,7 @@ fn live(mock: &MockVta) -> Option<String> {
 
 /// Which transport `authenticate` settles on.
 async fn chosen(setup: &Setup) -> SurfaceTransport {
-    let client = authenticate(&setup.config).await.expect("the VTA is up");
+    let client = connected(&setup.config).await;
     let transport = client.trust_task_transport();
     client.shutdown().await;
     transport
@@ -294,32 +348,34 @@ async fn mint_service_did(client: &VtaClient) -> String {
 }
 
 async fn mint_service_did_at(client: &VtaClient, url: &str) -> String {
-    client
-        .create_did_webvh(CreateDidWebvhRequest {
-            context_id: CONTEXT.into(),
-            server_id: None,
-            url: Some(url.into()),
-            path: None,
-            path_mode: None,
-            domain: None,
-            label: None,
-            portable: true,
-            add_mediator_service: false,
-            add_tsp_service: false,
-            additional_services: None,
-            pre_rotation_count: 1,
-            did_document: None,
-            did_log: None,
-            set_primary: true,
-            signing_key_id: None,
-            ka_key_id: None,
-            template: None,
-            template_context: None,
-            template_vars: Default::default(),
-        })
-        .await
-        .expect("mint the service's DID")
-        .did
+    let minted = unhurried(async || {
+        client
+            .create_did_webvh(CreateDidWebvhRequest {
+                context_id: CONTEXT.into(),
+                server_id: None,
+                url: Some(url.into()),
+                path: None,
+                path_mode: None,
+                domain: None,
+                label: None,
+                portable: true,
+                add_mediator_service: false,
+                add_tsp_service: false,
+                additional_services: None,
+                pre_rotation_count: 1,
+                did_document: None,
+                did_log: None,
+                set_primary: true,
+                signing_key_id: None,
+                ka_key_id: None,
+                template: None,
+                template_context: None,
+                template_vars: Default::default(),
+            })
+            .await
+    })
+    .await;
+    minted.expect("mint the service's DID").did
 }
 
 /// Everything a service asks of the VTA holding its keys works with TSP alone:
@@ -330,27 +386,33 @@ async fn mint_service_did_at(client: &VtaClient, url: &str) -> String {
 async fn rotation_and_key_release_work_over_tsp() {
     let mut s = setup(0x38, "tsp", None, |m| (live(m), None)).await;
 
-    let client = authenticate(&s.config).await.expect("connects");
+    let client = connected(&s.config).await;
     assert_eq!(client.trust_task_transport(), SurfaceTransport::Tsp);
     let context = CONTEXT;
     let did = mint_service_did(&client).await;
-    client
-        .rotate_did_webvh_keys_by_did(&did, Default::default())
-        .await
-        .expect("rotates while only the VTA holds the keys");
+    unhurried(async || {
+        client
+            .rotate_did_webvh_keys_by_did(&did, Default::default())
+            .await
+    })
+    .await
+    .expect("rotates while only the VTA holds the keys");
     client.shutdown().await;
 
     s.config.context.id = context.into();
-    let result = startup(&s.config, &NoCache).await.expect("the bundle");
+    let (result, _) = started(&s.config, &NoCache).await.expect("the bundle");
     assert_eq!(result.source, SecretSource::Vta);
     assert_eq!(result.did, did);
     assert!(!result.bundle.secrets.is_empty());
 
-    let client = authenticate(&s.config).await.expect("connects again");
-    let refused = client
-        .rotate_did_webvh_keys_by_did(&did, Default::default())
-        .await
-        .expect_err("the service holds the keys now");
+    let client = connected(&s.config).await;
+    let refused = unhurried(async || {
+        client
+            .rotate_did_webvh_keys_by_did(&did, Default::default())
+            .await
+    })
+    .await
+    .expect_err("the service holds the keys now");
     client.shutdown().await;
     assert!(matches!(refused, VtaError::Conflict(_)), "{refused:?}");
     s.mock.shutdown().await;
@@ -397,7 +459,8 @@ impl LogHost {
 
     /// Serve `did`'s log as the VTA has it now. Its latest document.
     async fn publish(&self, client: &VtaClient, did: &str) -> serde_json::Value {
-        let log = client.get_did_webvh_log(did).await.unwrap().log.unwrap();
+        let served = unhurried(async || client.get_did_webvh_log(did).await).await;
+        let log = served.unwrap().log.unwrap();
         let last: serde_json::Value =
             serde_json::from_str(log.lines().last().expect("an entry")).unwrap();
         *self.log.lock().unwrap() = log;
@@ -436,20 +499,20 @@ async fn a_service_lives_on_sealed_keys() {
     let cache = Memory::default();
     let kept = || cache.0.lock().unwrap().clone();
 
-    let client = authenticate(&s.config).await.expect("connects");
+    let client = connected(&s.config).await;
     let url = format!("http://localhost:{}/service", host.port);
     let did = mint_service_did_at(&client, &url).await;
     client.shutdown().await;
 
     // Nothing is taken on trust: without the document there is no first start.
-    let unpublished = startup(&s.config, &cache).await.map(|_| ()).unwrap_err();
+    let unpublished = started(&s.config, &cache).await.map(|_| ()).unwrap_err();
     assert!(unpublished.to_string().contains(&did), "{unpublished}");
     assert!(kept().is_none());
 
-    let client = authenticate(&s.config).await.expect("connects");
+    let client = connected(&s.config).await;
     host.publish(&client, &did).await;
     client.shutdown().await;
-    let (first, reason) = startup_with_reason(&s.config, &cache).await.unwrap();
+    let (first, reason) = started(&s.config, &cache).await.unwrap();
     assert_eq!((first.source, reason), (SecretSource::Vta, None));
     assert_eq!(first.did, did);
     assert!(first.missing.is_empty());
@@ -460,25 +523,24 @@ async fn a_service_lives_on_sealed_keys() {
 
     // The VTA rotates. Until the new log is served, the new keys are not the
     // document's, and the service goes on with the old ones.
-    let client = authenticate(&s.config).await.expect("connects");
-    let rotate = RotateDidWebvhKeysBody {
+    let client = connected(&s.config).await;
+    let rotate = || RotateDidWebvhKeysBody {
         acknowledge_holder_break: Some(true),
         ..Default::default()
     };
-    client
-        .rotate_did_webvh_keys_by_did(&did, rotate)
+    unhurried(async || client.rotate_did_webvh_keys_by_did(&did, rotate()).await)
         .await
         .expect("rotates");
     client.shutdown().await;
-    let (early, reason) = startup_with_reason(&s.config, &cache).await.unwrap();
+    let (early, reason) = started(&s.config, &cache).await.unwrap();
     assert_eq!(reason, Some(FallbackReason::NotInstalled));
     assert_eq!(early.source, SecretSource::Cache);
     assert_eq!(private_keys(&early.bundle), old);
 
-    let client = authenticate(&s.config).await.expect("connects");
+    let client = connected(&s.config).await;
     host.publish(&client, &did).await;
     client.shutdown().await;
-    let rotated = startup(&s.config, &cache).await.unwrap();
+    let rotated = started(&s.config, &cache).await.unwrap().0;
     assert!(rotated.missing.is_empty(), "{:?}", rotated.missing);
     let newer = rotated.loaded.expect("loaded whole");
     assert!(newer.bundle_version > loaded.bundle_version);
@@ -493,7 +555,7 @@ async fn a_service_lives_on_sealed_keys() {
 
     // A key the service holds and the document lists, and the VTA does not
     // have: a release that lacks it does not end it.
-    let client = authenticate(&s.config).await.expect("connects");
+    let client = connected(&s.config).await;
     let (extra_did, extra) = did_key_from_seed(0x3b);
     let extra_id = format!("{did}#extra");
     let mut document = host.publish(&client, &did).await;
@@ -507,14 +569,13 @@ async fn a_service_lives_on_sealed_keys() {
             "publicKeyMultibase": extra_did.strip_prefix("did:key:").unwrap(),
         }));
     document["capabilityInvocation"] = json!([extra_id]);
-    let update = UpdateDidWebvhBody {
-        document: Some(document),
+    let update = || UpdateDidWebvhBody {
+        document: Some(document.clone()),
         // The service holds this DID's keys, and the VTA cannot give it this one.
         acknowledge_holder_break: Some(true),
         ..Default::default()
     };
-    client
-        .update_did_webvh_by_did(&did, update)
+    unhurried(async || client.update_did_webvh_by_did(&did, update()).await)
         .await
         .expect("lists the key");
     host.publish(&client, &did).await;
@@ -526,7 +587,7 @@ async fn a_service_lives_on_sealed_keys() {
         private_key_multibase: extra.clone(),
     });
     cache.store(&held).await.unwrap();
-    let lacking = startup(&s.config, &cache).await.unwrap();
+    let lacking = started(&s.config, &cache).await.unwrap().0;
     assert_eq!(lacking.source, SecretSource::Vta);
     assert_eq!(lacking.missing, [extra_id]);
     assert!(lacking.loaded.is_none(), "not loaded whole");
@@ -536,11 +597,15 @@ async fn a_service_lives_on_sealed_keys() {
     assert!(private_keys(&stored.bundle).contains(&extra));
 
     // The DID ends, and with it every key the service has.
-    let client = authenticate(&s.config).await.expect("connects");
-    client.clear_context_did(CONTEXT).await.expect("cleared");
-    client.delete_did_webvh(&did).await.expect("deleted");
+    let client = connected(&s.config).await;
+    unhurried(async || client.clear_context_did(CONTEXT).await)
+        .await
+        .expect("cleared");
+    unhurried(async || client.delete_did_webvh(&did).await)
+        .await
+        .expect("deleted");
     client.shutdown().await;
-    let ended = startup(&s.config, &cache).await.map(|_| ()).unwrap_err();
+    let ended = started(&s.config, &cache).await.map(|_| ()).unwrap_err();
     assert!(
         matches!(
             ended,
@@ -864,7 +929,7 @@ async fn a_session_still_closing_does_not_starve_the_next_connect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refusal_over_rest_after_silence_is_not_a_refused_credential() {
     let mut s = setup(0x88, "didcomm", None, |m| (None, live(m))).await;
-    let client = authenticate(&s.config).await.expect("connects");
+    let client = connected(&s.config).await;
     mint_service_did(&client).await;
     client.shutdown().await;
 

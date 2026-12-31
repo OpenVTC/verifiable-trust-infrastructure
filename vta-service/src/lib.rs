@@ -146,7 +146,7 @@ pub use vta_vault as vault;
 /// The WebVH DID-record store, extracted to the `vta-webvh` crate and
 /// re-exported so every `crate::webvh_store::…` path is unchanged.
 #[cfg(feature = "webvh")]
-pub use vta_webvh::webvh_store;
+pub use vta_webvh::{webvh_store, witness_store};
 /// This VTA's self-registered account on a DID hosting service: renewal,
 /// status and expiry notices.
 #[cfg(feature = "webvh")]

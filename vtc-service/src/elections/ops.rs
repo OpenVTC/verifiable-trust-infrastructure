@@ -18,6 +18,7 @@ use vti_voting::{
     steps::ProvenRequests,
 };
 
+use super::gate::Acting;
 use super::link::{BallotBoxChannel, BoxAnswer, LinkError};
 use super::presentation::{Check, Outcome};
 use super::roll;
@@ -284,10 +285,15 @@ pub struct CheckedManifest {
 /// Items 2 – 6, against the community and the clock as they are now — run on the request, and
 /// again when a parked binding creation executes (item 7).
 ///
+/// `acting` is the guard [`create`] then runs under: a backup restored between the two would leave
+/// a check made against another community's members. Take it before anything the manifest is
+/// formed from is read.
+///
 /// # Errors
 /// The first rule broken.
 pub async fn check_create(
     state: &AppState,
+    _acting: &Acting<'_>,
     manifest: &Value,
     now: SystemTime,
 ) -> Result<CheckedManifest, CreateError> {
@@ -333,21 +339,6 @@ pub async fn check_create(
         digest,
         roll_party,
     })
-}
-
-/// Refuse while a backup is being restored, or after a restore that did not finish: until one
-/// completes, the records may lack tickets issued since the backup was taken (VTI-VOT-022). Read
-/// from the store, where a restore records that it runs before it changes anything.
-async fn no_restore_pending(state: &AppState) -> Result<(), AppError> {
-    if crate::backup::import_in_progress(&state.config_ks).await? {
-        return Err(AppError::Conflict(
-            "this community is being restored from a backup, so no ticket is issued and no \
-             election is created. If this does not end, the import has to be completed on the \
-             community's host with `vtc admin import-backup`"
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 /// Ask `rec`'s ballot box whether it already holds the election, before the community records it.
@@ -417,14 +408,13 @@ async fn already_at_box(
 /// [`CreateError::BallotBoxRefused`] when the ballot box refused (the record is discarded).
 pub async fn create(
     state: &AppState,
+    acting: &Acting<'_>,
     requester: &str,
     manifest: &Value,
     checked: CheckedManifest,
     action_id: Option<String>,
     now: SystemTime,
 ) -> Result<ElectionRecord, CreateError> {
-    let restores = state.elections.restores();
-    no_restore_pending(state).await?;
     let m = &checked.manifest;
     let mut rec = ElectionRecord {
         election_id: m.election_id.as_str().to_string(),
@@ -468,31 +458,13 @@ pub async fn create(
     {
         rec.issuance_closed_by_restore = Some(now);
     }
-    {
-        // What the ballot box said is of no use if a restore began since: tickets may have been
-        // issued, and forgotten, between its answer and now (VTI-VOT-022).
-        let _guard = state.elections.issue_lock.lock().await;
-        no_restore_pending(state).await?;
-        if state.elections.restores() != restores {
-            return Err(AppError::Conflict(
-                "this community was restored from a backup while the ballot box was asked about \
-                 this election, so nothing was created; create it again"
-                    .into(),
-            )
-            .into());
-        }
-        if !store::put_new(state.elections.ks(), &rec).await? {
-            return Err(CreateError::ElectionExists);
-        }
+    if !store::put_new(state.elections.ks(), &rec).await? {
+        return Err(CreateError::ElectionExists);
     }
-    match deliver_registration(state, rec, now).await? {
+    match deliver_registration(state, acting, rec, now).await? {
         Delivered::Registered(rec) | Delivered::Pending(rec) => Ok(rec),
         Delivered::Refused { rec, code, message } => {
-            // A restore since may have put another record under this identifier.
-            let _guard = state.elections.issue_lock.lock().await;
-            if state.elections.restores() == restores {
-                store::remove(state.elections.ks(), &rec.election_id).await?;
-            }
+            store::remove(state.elections.ks(), &rec.election_id).await?;
             Err(CreateError::BallotBoxRefused { code, message })
         }
     }
@@ -566,6 +538,7 @@ async fn exchange_with_manifest(
 /// A store failure, or the voting key cannot be derived.
 pub async fn deliver_registration(
     state: &AppState,
+    _acting: &Acting<'_>,
     mut rec: ElectionRecord,
     now: SystemTime,
 ) -> Result<Delivered, AppError> {
@@ -777,10 +750,10 @@ pub async fn issue_ticket(
     ask: TicketAsk<'_>,
     now: SystemTime,
 ) -> Result<Issued, IssueError> {
+    let _acting = state.elections.acting()?;
     let ks = state.elections.ks();
     // Item 9: one critical section for items 7 – 11.
     let _guard = state.elections.issue_lock.lock().await;
-    no_restore_pending(state).await?;
 
     // Item 1: a resend of the document already answered.
     if let Some(t) = store::ticket(ks, ask.election_id, ask.signer).await?
@@ -1026,6 +999,7 @@ async fn resume_issuing(
 /// A store failure.
 pub async fn resolve_close(
     state: &AppState,
+    acting: &Acting<'_>,
     election_id: &str,
     now: SystemTime,
 ) -> Result<Option<&'static str>, AppError> {
@@ -1043,7 +1017,7 @@ pub async fn resolve_close(
     match state_at_box(state, &rec, now).await {
         AtBox::Ended(_) => {
             let first = record_ended(state, election_id, Standing::Closed).await?;
-            checkpoint(state, election_id, true).await;
+            checkpoint(state, acting, election_id, true).await;
             Ok(first.then_some("closedEarly"))
         }
         // Only the community cancels, and it stops issuing before it asks.
@@ -1072,6 +1046,7 @@ pub async fn resolve_close(
 /// As the close specification lists.
 pub async fn close(
     state: &AppState,
+    acting: &Acting<'_>,
     election_id: &str,
     reason: Option<&str>,
     now: SystemTime,
@@ -1124,7 +1099,7 @@ pub async fn close(
         Ok(BoxAnswer::Success { payload, .. }) => {
             record_ended(state, election_id, Standing::Closed).await?;
             // Item 5: keep the final head.
-            checkpoint(state, election_id, true).await;
+            checkpoint(state, acting, election_id, true).await;
             Ok(payload["election"]["state"]
                 .as_str()
                 .unwrap_or("closed")
@@ -1136,7 +1111,7 @@ pub async fn close(
             match state_at_box(state, &rec, now).await {
                 AtBox::Ended(at_box) => {
                     record_ended(state, election_id, Standing::Closed).await?;
-                    checkpoint(state, election_id, true).await;
+                    checkpoint(state, acting, election_id, true).await;
                     return Ok(at_box);
                 }
                 AtBox::Open if only_close => {
@@ -1162,6 +1137,7 @@ pub async fn close(
 /// As the cancel specification lists.
 pub async fn cancel(
     state: &AppState,
+    _acting: &Acting<'_>,
     election_id: &str,
     reason: &str,
     now: SystemTime,
@@ -1232,6 +1208,7 @@ pub async fn record_end(
     reason: &str,
     now: SystemTime,
 ) -> Result<bool, AppError> {
+    let _acting = state.elections.acting()?;
     let ks = state.elections.ks();
     let recorded = store::update(ks, election_id, |rec| {
         if matches!(rec.state(now), "closed" | "tallied" | "cancelled") {
@@ -1262,6 +1239,7 @@ pub async fn record_end(
 /// A store failure.
 pub async fn request_end(
     state: &AppState,
+    acting: &Acting<'_>,
     election_id: &str,
     kind: store::EndKind,
     reason: &str,
@@ -1291,10 +1269,12 @@ pub async fn request_end(
         return Ok(EndAttempt::Settled);
     };
     let outcome = match kind {
-        store::EndKind::Close => close(state, election_id, Some(reason), now)
+        store::EndKind::Close => close(state, acting, election_id, Some(reason), now)
             .await
             .map(|_| ()),
-        store::EndKind::Cancel => cancel(state, election_id, reason, now).await.map(|_| ()),
+        store::EndKind::Cancel => cancel(state, acting, election_id, reason, now)
+            .await
+            .map(|_| ()),
     };
     let (attempt, pending) = match outcome {
         Ok(()) => (EndAttempt::Done, None),
@@ -1325,7 +1305,12 @@ pub async fn request_end(
 /// Read the ballot box's head and keep it, with the signed document that carried it (show item
 /// 5); `final_head` when voting has closed, so it is the head certification ends at. Best effort:
 /// a head that cannot be read is skipped, and the sweeper takes it on a later pass.
-pub async fn checkpoint(state: &AppState, election_id: &str, final_head: bool) {
+pub async fn checkpoint(
+    state: &AppState,
+    _acting: &Acting<'_>,
+    election_id: &str,
+    final_head: bool,
+) {
     let ks = state.elections.ks();
     let Ok(Some(rec)) = store::get(ks, election_id).await else {
         return;
@@ -1368,7 +1353,7 @@ pub async fn checkpoint(state: &AppState, election_id: &str, final_head: bool) {
 /// own signed steps, each proof verified here: a key is kept only when the entry states the key
 /// that replay forms. Nothing the ballot box asserts is believed — a key it holds can only come
 /// from steps no trustee signed, and those do not count.
-pub async fn read_election_key(state: &AppState, election_id: &str) {
+pub async fn read_election_key(state: &AppState, _acting: &Acting<'_>, election_id: &str) {
     let ks = state.elections.ks();
     let Ok(Some(rec)) = store::get(ks, election_id).await else {
         return;
@@ -1419,7 +1404,7 @@ pub async fn read_election_key(state: &AppState, election_id: &str) {
 /// here, and send their digest under the closing head. A trustee's VTA decrypts nothing else, so
 /// a ballot box cannot ask the trustees to open one voter's ballot. Best effort: the sweeper calls
 /// it again until the ballot box has accepted it.
-pub async fn authorize_decryption(state: &AppState, election_id: &str) {
+pub async fn authorize_decryption(state: &AppState, _acting: &Acting<'_>, election_id: &str) {
     let ks = state.elections.ks();
     let Ok(Some(rec)) = store::get(ks, election_id).await else {
         return;
@@ -1699,6 +1684,7 @@ pub async fn verify(
 /// As [`verify`].
 pub async fn verify_and_keep(
     state: &AppState,
+    _acting: &Acting<'_>,
     election_id: &str,
     now: SystemTime,
 ) -> Result<Value, CertifyError> {
@@ -1741,6 +1727,7 @@ pub async fn certify(
     attestations: &[Value],
     now: SystemTime,
 ) -> Result<Certified, CertifyError> {
+    let _acting = state.elections.acting()?;
     let ks = state.elections.ks();
     let Some(rec) = store::get(ks, election_id).await? else {
         return Err(CertifyError::ElectionUnknown);
@@ -1873,7 +1860,7 @@ pub fn probe_due(rec: &ElectionRecord, now: SystemTime) -> bool {
 
 /// Ask the ballot box for a registered election's head without keeping it, to learn that it
 /// still holds the election (before voting opens, when no head is kept). Best effort.
-pub async fn probe(state: &AppState, election_id: &str, now: SystemTime) {
+pub async fn probe(state: &AppState, _acting: &Acting<'_>, election_id: &str, now: SystemTime) {
     let ks = state.elections.ks();
     let Ok(Some(rec)) = store::get(ks, election_id).await else {
         return;
@@ -2039,6 +2026,7 @@ pub async fn ask_box_again(
     election_id: &str,
     now: SystemTime,
 ) -> Result<Value, String> {
+    let acting = state.elections.acting().map_err(|e| e.to_string())?;
     let ks = state.elections.ks();
     let rec = store::get(ks, election_id)
         .await
@@ -2060,7 +2048,7 @@ pub async fn ask_box_again(
                     .map_err(|e| e.to_string())?;
                 reopen(&mut rec);
             }
-            match deliver_registration(state, rec, now)
+            match deliver_registration(state, &acting, rec, now)
                 .await
                 .map_err(|e| e.to_string())?
             {
@@ -2095,7 +2083,7 @@ pub async fn ask_box_again(
             }
         }
         Standing::Registered | Standing::Closed => {
-            probe(state, election_id, now).await;
+            probe(state, &acting, election_id, now).await;
             let rec = store::get(ks, election_id)
                 .await
                 .map_err(|e| e.to_string())?

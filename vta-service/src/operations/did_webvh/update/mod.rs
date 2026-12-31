@@ -82,6 +82,9 @@ pub fn state_from_jsonl_pub(
     state::state_from_jsonl(did_log)
 }
 
+/// [`state::stored_state`]: a stored log together with its witness proofs.
+pub use state::stored_state;
+
 /// [`state::validated_from_jsonl`], for the checks of stored and imported logs.
 pub(in crate::operations::did_webvh) use state::{ValidatedLog, normalized, validated_from_jsonl};
 
