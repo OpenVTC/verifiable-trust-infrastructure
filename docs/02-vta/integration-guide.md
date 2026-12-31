@@ -169,9 +169,16 @@ lacks:
   `cached`. The cached keys were destroyed if this VTA had released them for this
   context. Otherwise they are kept and not used until a release brings them
   again, because a wrong context id gives the same error: **check the id first.**
-  Empty the cache if the service is meant to get another DID.
   `CachedKeys::Unchanged` means that the cache could not be changed: remove the
   keys by hand, or a later start without the VTA uses them.
+- `VtaIntegrationError::OtherDid` means: the context has another DID than the
+  service's, so the context id is a wrong one. Nothing was stored, and the cached
+  keys are as they were. Do not start; in a periodic refresh, keep the keys in use
+  and warn. The service's DID is `config.context.expected_did` or,
+  without that, the one of the cached keys. **Set `expected_did` from the
+  service's own settings where they have its DID:** without a cache nothing else
+  tells a wrong context. To give the service another DID on purpose, set
+  `expected_did` to the new one; its keys then replace the cached ones.
 - `startup_with_reason` gives `FallbackReason::NotInstalled` when the VTA's keys
   were not taken, because they did not match the document, it could not be read,
   or the release is older than the one loaded.
@@ -190,7 +197,8 @@ Such a service cannot resolve that document before it runs. With
 them. Only for it there is `KeyRelease::UnsealedForSelfServedDid`, which asks by
 `vta/contexts/secrets/1.0`: the transport alone protects the keys, nothing checks
 them, they replace what is cached, and the credential needs `key-export`. If the
-document is also served elsewhere, choose `Sealed`.
+document is also served elsewhere, choose `Sealed`. A context with another DID is
+an error (`OtherDid`) here too, before anything is stored.
 
 `startup` never goes from one to the other: a refused 2.0 request is not repeated
 as 1.0.

@@ -553,6 +553,67 @@ async fn a_service_lives_on_sealed_keys() {
     s.mock.shutdown().await;
 }
 
+/// A context that has another DID than the service's, as when its settings name
+/// another service's: nothing of it is stored or used, whichever task gave the
+/// keys, unless the service names that DID as its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_services_context_changes_nothing() {
+    let mut s = setup(0x3c, "tsp", None, |m| (live(m), None)).await;
+    s.config.context.id = CONTEXT.into();
+    let client = authenticate(&s.config).await.expect("connects");
+    let theirs = mint_service_did(&client).await;
+    client.shutdown().await;
+
+    let own = "did:web:service.example";
+    let (_, key) = did_key_from_seed(0x3d);
+    let held = KeptSecrets::from(DidSecretsBundle {
+        did: own.into(),
+        secrets: vec![SecretEntry {
+            key_id: format!("{own}#key-0"),
+            key_type: KeyType::Ed25519,
+            private_key_multibase: key.clone(),
+        }],
+    });
+    let cache = Memory::default();
+    let kept = || cache.0.lock().unwrap().clone();
+    let refused = |e: VtaIntegrationError| {
+        let text = e.to_string();
+        assert!(matches!(e, VtaIntegrationError::OtherDid { .. }), "{e:?}");
+        for named in [CONTEXT, own, &theirs] {
+            assert!(text.contains(named), "{named}: {text}");
+        }
+    };
+    for release in [KeyRelease::Sealed, KeyRelease::UnsealedForSelfServedDid] {
+        s.config.context.key_release = release;
+        // By the cached keys, and without them by the DID the service names.
+        for (cached, expected) in [(Some(&held), None), (None, Some(own))] {
+            *cache.0.lock().unwrap() = cached.cloned();
+            s.config.context.expected_did = expected.map(str::to_string);
+            let e = startup(&s.config, &cache).await.map(|_| ()).unwrap_err();
+            refused(e);
+            let left = kept().map(|kept| private_keys(&kept.bundle));
+            assert_eq!(left, cached.map(|_| vec![key.clone()]));
+        }
+    }
+
+    // On purpose.
+    *cache.0.lock().unwrap() = Some(held);
+    s.config.context.expected_did = Some(theirs.clone());
+    let changed = startup(&s.config, &cache).await.expect("starts");
+    assert_eq!(
+        (changed.did.as_str(), changed.source),
+        (theirs.as_str(), SecretSource::Vta)
+    );
+    assert_eq!(kept().unwrap().bundle.did, theirs);
+
+    // The cached keys of another DID than the expected one are not used either.
+    s.config.context.expected_did = Some(own.into());
+    s.config.context.id = "no-such-context".into();
+    let e = startup(&s.config, &cache).await.map(|_| ()).unwrap_err();
+    assert!(matches!(e, VtaIntegrationError::Vta(_)), "{e:?}");
+    s.mock.shutdown().await;
+}
+
 /// Stands between the clients and a mediator, at the address its DID names, to
 /// count the websockets open to it and to stop answering on them.
 struct Front {

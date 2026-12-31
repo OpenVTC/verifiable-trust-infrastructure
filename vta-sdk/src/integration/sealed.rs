@@ -10,7 +10,8 @@ use tokio::time::Instant;
 use super::cache::{KeptSecrets, ReleasedBy, SecretCache, SetAside, SetAsideKey};
 use super::{
     CLOSE_BOUND, CachedKeys, DEFAULT_STARTUP_TIMEOUT, FallbackReason, LoadedRelease, SecretSource,
-    StartupResult, VtaIntegrationError, VtaServiceConfig, auth, fallback_reason,
+    StartupResult, VtaIntegrationError, VtaServiceConfig, auth, fallback_reason, its_own_did,
+    may_use_cached,
 };
 use crate::client::{
     ContextSecretsRelease, HeldKey, IncompleteRelease, ReleasedKey, ReleasedKeyState, VtaClient,
@@ -21,7 +22,6 @@ use crate::error::VtaError;
 /// A context's keys, sealed to a key made for the request.
 struct SealedSecrets<'a> {
     context: &'a str,
-    did: Option<&'a str>,
 }
 
 impl auth::Ask for SealedSecrets<'_> {
@@ -29,7 +29,7 @@ impl auth::Ask for SealedSecrets<'_> {
 
     async fn ask(&self, client: &VtaClient, _last: bool) -> Result<Self::Answer, VtaError> {
         client
-            .fetch_context_secrets_sealed(self.context, self.did)
+            .fetch_context_secrets_sealed(self.context, None)
             .await
     }
 }
@@ -56,13 +56,11 @@ pub(super) async fn startup(
         }
     };
 
-    let question = SealedSecrets {
-        context,
-        did: held
-            .as_ref()
-            .filter(|h| h.has_keys())
-            .map(|h| h.bundle.did.as_str()),
-    };
+    // Those of another DID stay in the cache until the expected one's replace them.
+    held = held.filter(|held| may_use_cached(&config.context, &held.bundle.did));
+
+    // Which DID it has to be is compared below, to say which one it is.
+    let question = SealedSecrets { context };
     let by = ReleasedBy {
         vta: config.auth.credential.vta_did.clone(),
         context: context.to_string(),
@@ -96,6 +94,9 @@ pub(super) async fn startup(
     };
     let client = live.close(Instant::now() + CLOSE_BOUND).await;
 
+    let before = held.as_ref().filter(|held| held.has_keys());
+    let before = before.map(|held| held.bundle.did.as_str());
+    its_own_did(&config.context, before, release.did())?;
     if held.is_none() && release.is_empty() {
         return Err(VtaIntegrationError::EmptySecretsBundle(context.to_string()));
     }
