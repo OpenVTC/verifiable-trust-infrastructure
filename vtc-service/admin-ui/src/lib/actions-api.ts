@@ -303,7 +303,7 @@ export function coolingOffOf(action: Action): CoolingOff | null {
 }
 
 /** The readable command an operator's offline write ran, by its
- *  `vtc/operator/offline-write/0.2` `command`. */
+ *  `vtc/operator/offline-write/0.3` `command`. */
 export const OPERATOR_COMMAND_TEXT: Readonly<Record<string, string>> = Object.freeze({
   aclAdd: "vtc acl add",
   aclRemove: "vtc acl remove",
@@ -311,6 +311,7 @@ export const OPERATOR_COMMAND_TEXT: Readonly<Record<string, string>> = Object.fr
   createDidKeyAdmin: "vtc create-did-key --admin",
   enrolApprover: "vtc admin enrol-approver",
   emergencyBootstrap: "vtc admin emergency-bootstrap",
+  importBackup: "vtc admin import-backup",
 });
 
 /** The command an operator's offline write ran, readable, or `null`. */

@@ -182,7 +182,9 @@ host, as the user the service runs as:
 
 `vtc admin import-backup` makes the checks the service's own import makes, closes ticket issuance
 on the same elections, and writes the same audit entries, with `system:offline-backup-import` as
-the actor. It needs what the service needs to start: its configuration, its data directory and its
+the actor. It also raises an item in the action list that every administrator of the restored
+community is asked to acknowledge (VTI-VTC-023), since nobody approved the import there. It needs
+what the service needs to start: its configuration, its data directory and its
 secret store. It asks for no step-up, since whoever holds those already holds the community. Keep
 the backup file until it has completed.
 

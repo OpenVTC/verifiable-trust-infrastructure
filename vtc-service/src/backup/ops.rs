@@ -66,23 +66,15 @@ pub(crate) async fn export_inner(
 
 /// The import behind the chunked `backup/finalize-import/0.1`, with the
 /// envelope assembled from `put-chunk`s (`trust_tasks::backup_tasks`).
-/// `actor_did` is the super-administrator the spine authenticated; the audit
-/// row names it.
+/// `by` is the super-administrator the spine authenticated, or the operator on
+/// the host (`server::import_backup_offline`).
 pub(crate) async fn import_inner(
     state: &AppState,
-    actor_did: &str,
+    by: backup::ImportedBy<'_>,
     envelope: &BackupEnvelope,
     password: &str,
     confirm: bool,
 ) -> Result<ImportResult, TaskError> {
     let store = create_secret_store(&*state.config.read().await)?;
-    backup::import_backup_for(
-        state,
-        store.as_ref(),
-        envelope,
-        password,
-        confirm,
-        Some(actor_did),
-    )
-    .await
+    backup::import_backup_for(state, store.as_ref(), envelope, password, confirm, Some(by)).await
 }

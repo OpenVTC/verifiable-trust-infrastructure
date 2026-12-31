@@ -56,9 +56,10 @@
 //! since lost every admin role) acknowledges it, and acknowledging is audited.
 //! An emergency bootstrap wiped the administrators it would have told, so its
 //! item is for whoever administers the community now. Every such item names the
-//! record type `vtc/operator/offline-write/0.2` as its `typeUri`, with the
+//! record type `vtc/operator/offline-write/0.3` as its `typeUri`, with the
 //! record as its payload ([`OPERATOR_OFFLINE_WRITE_URI`]). An item raised
-//! before 0.2 is stored under 0.1 and shown as 0.2 ([`current_offline_write`]).
+//! under 0.1 or 0.2 keeps that version in the store and is shown as 0.3
+//! ([`current_offline_write`]).
 //!
 //! ## The two-administrator cooling-off (VTI-APV-019, §8.2)
 //!
@@ -3622,11 +3623,11 @@ pub struct OperatorWrite {
     pub marker: String,
     /// The command line that wrote it, e.g. `vtc acl add`.
     pub command: String,
-    /// `grant`, `remove`, `approverInvite`, `emergencyBootstrap` or
-    /// `aclMigration`.
+    /// `grant`, `remove`, `approverInvite`, `emergencyBootstrap`,
+    /// `importBackup` or `aclMigration`.
     pub action: String,
     /// The DIDs whose access the write changed, in the order the command
-    /// reports them. Never empty on the record (`offline-write/0.2` `dids`):
+    /// reports them. Never empty on the record (`offline-write/0.3` `dids`):
     /// an emergency bootstrap recorded before its marker carried any is named
     /// by the community's own DID.
     pub dids: Vec<String>,
@@ -3652,7 +3653,7 @@ pub async fn operator_item_raised(state: &AppState, marker: &str) -> Result<bool
     Ok(load(state, &operator_item_id(marker)).await?.is_some())
 }
 
-/// `vtc/operator/offline-write/0.2` — the **record type** an acknowledge item's
+/// `vtc/operator/offline-write/0.3` — the **record type** an acknowledge item's
 /// `typeUri` names for an operator's offline write (VTI-VTC-023). Those
 /// commands run on the host, against the store, and are no Trust Task of their
 /// own; the record gives the action a Type URI to name and its payload a
@@ -3660,29 +3661,36 @@ pub async fn operator_item_raised(state: &AppState, marker: &str) -> Result<bool
 /// arriving at the spine answers `unsupportedType`, like every embedded-only
 /// type (`trust_task_manifest::EMBEDDED_ONLY`).
 pub const OPERATOR_OFFLINE_WRITE_URI: &str =
-    <vti_specs::vtc::operator::offline_write::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+    <vti_specs::vtc::operator::offline_write::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// The record type an operator's write was raised under before
-/// `offline-write/0.2` renamed the record's `at` to `writtenAt`. Items already
-/// stored keep it; they are shown as 0.2 ([`current_offline_write`]).
+/// The record types an operator's write was raised under before: 0.1 named the
+/// record's `writtenAt` `at`, and 0.2 had no `importBackup`. Items already
+/// stored keep theirs and are shown as 0.3 ([`current_offline_write`]).
 const OPERATOR_OFFLINE_WRITE_V0_1_URI: &str = concat!(
     "https://trusttasks.org/spec/",
     "vtc/operator/offline-write/0.1"
 );
+const OPERATOR_OFFLINE_WRITE_V0_2_URI: &str = concat!(
+    "https://trusttasks.org/spec/",
+    "vtc/operator/offline-write/0.2"
+);
 
-/// The `typeUri` and payload an acknowledge item is shown with: an item stored
-/// under `offline-write/0.1` is the same record with `at` named `writtenAt`
-/// (offline-write 0.2 *Changes from 0.1*), so it is shown as 0.2 — the record
-/// type `acknowledge/0.3`'s `_shared/0.3` Action names.
+/// The `typeUri` and payload an acknowledge item is shown with, whichever
+/// version it is stored under. A 0.2 record is a 0.3 record as it stands, and
+/// a 0.1 record is one with `at` named `writtenAt` (offline-write 0.3 *Changes
+/// from 0.2*, *Changes from 0.1 to 0.2*).
 fn current_offline_write(rec: &ActionRecord) -> (String, Value) {
-    if rec.type_uri != OPERATOR_OFFLINE_WRITE_V0_1_URI {
-        return (rec.type_uri.clone(), rec.payload.clone());
-    }
     let mut payload = rec.payload.clone();
-    if let Some(map) = payload.as_object_mut()
-        && let Some(at) = map.remove("at")
-    {
-        map.insert("writtenAt".into(), at);
+    match rec.type_uri.as_str() {
+        OPERATOR_OFFLINE_WRITE_V0_2_URI => {}
+        OPERATOR_OFFLINE_WRITE_V0_1_URI => {
+            if let Some(map) = payload.as_object_mut()
+                && let Some(at) = map.remove("at")
+            {
+                map.insert("writtenAt".into(), at);
+            }
+        }
+        _ => return (rec.type_uri.clone(), payload),
     }
     (OPERATOR_OFFLINE_WRITE_URI.to_string(), payload)
 }
@@ -3697,6 +3705,7 @@ fn offline_write_command(write: &OperatorWrite) -> &'static str {
         "vtc create-did-key --admin" => "createDidKeyAdmin",
         "vtc admin enrol-approver" => "enrolApprover",
         "vtc admin emergency-bootstrap" => "emergencyBootstrap",
+        "vtc admin import-backup" => "importBackup",
         _ => match write.action.as_str() {
             "grant" => "aclAdd",
             "remove" => "aclRemove",
@@ -3706,7 +3715,7 @@ fn offline_write_command(write: &OperatorWrite) -> &'static str {
     }
 }
 
-/// The `offline-write/0.2` record for `write`, held to its published schema.
+/// The `offline-write/0.3` record for `write`, held to its published schema.
 pub(crate) fn offline_write_record(
     write: &OperatorWrite,
     fallback_did: &str,
@@ -3733,7 +3742,7 @@ pub(crate) fn offline_write_record(
         "host": host,
         "writtenAt": clock::secs(write.invoked_at),
     });
-    vti_specs::vtc::operator::offline_write::v0_2::Payload::validate_value(&record).map_err(
+    vti_specs::vtc::operator::offline_write::v0_3::Payload::validate_value(&record).map_err(
         |e| {
             AppError::Internal(format!(
                 "offline-write record rejected by its own schema: {e}"
@@ -3751,7 +3760,7 @@ pub const OPERATOR_ACL_MIGRATION_URI: &str = "urn:openvtc:vtc:operator:acl-migra
 /// raised now. Never subject to the requester limits: an operator's write is
 /// surfaced whatever else is open (VTI-VTC-023).
 ///
-/// The item's `typeUri` is the record type `vtc/operator/offline-write/0.2`
+/// The item's `typeUri` is the record type `vtc/operator/offline-write/0.3`
 /// and its payload that record (`{command, dids, host, writtenAt}`), for every
 /// offline command — the emergency bootstrap included. The boot ACL migration
 /// is not an offline command and keeps [`OPERATOR_ACL_MIGRATION_URI`].
@@ -3761,7 +3770,7 @@ pub async fn raise_operator_item(
 ) -> Result<bool, AppError> {
     let id = operator_item_id(&write.marker);
     // The boot migration to role-based administration is no operator command:
-    // `offline-write/0.2`'s `command` is a closed set of offline commands with
+    // `offline-write/0.3`'s `command` is a closed set of offline commands with
     // no value for it, and no record type is specified for a migration. It
     // keeps its own URN and payload until one is (`vtc-admin-roles.md` §9).
     let migration = write.action == "aclMigration";
