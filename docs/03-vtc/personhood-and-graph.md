@@ -182,6 +182,11 @@ policy does:
 
 > One relationship DID may count for more than one member
 
+**Publishing the relationship is another matter.** The default policy counts a
+VWC only for a relationship credential this community holds. When a member
+publishes one under a relationship DID, the audit trail records which member did
+it, so whoever may read the audit trail can link the two DIDs from there.
+
 **If you uploaded a personhood policy of your own, add that sentence to it, as a
 comment.** The VTC doesn't change your policy. It logs a warning at start while
 the sentence is missing. A shipped default from an earlier release is replaced
