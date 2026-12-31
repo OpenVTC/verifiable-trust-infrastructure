@@ -275,6 +275,35 @@ async fn a_step_that_waited_for_another_party_needs_access_afterwards() {
     }
 }
 
+/// A host registered under an id while another was being looked up for that id stays.
+#[cfg(feature = "webvh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_registered_meanwhile_is_kept() {
+    let hold = ResolutionHold::new(HOSTED);
+    let ctx = Arc::new(world(hold.clone()).await);
+    let caller = did_for_seed(0x76).0;
+    store_acl_entry(&ctx.acl_ks, &AclEntry::new(&caller, Role::Admin, "test"))
+        .await
+        .unwrap();
+    let auth = crate::messaging::auth::auth_from_did(&caller, &ctx.acl_ks, &ctx.state.sessions_ks)
+        .await
+        .unwrap();
+    let request = tokio::spawn({
+        let ctx = ctx.clone();
+        async move {
+            let step = take(Step::Register, &ctx.state, &auth);
+            with_dispatch(&ctx.state, ClaimsSource::Sender, &auth, Vec::new(), step).await
+        }
+    });
+    hold.reached().await;
+    crate::test_support::seed_webvh_server(&ctx.state.webvh_ks, "host", ELSEWHERE).await;
+    hold.release();
+    let done = request.await.unwrap();
+    assert!(matches!(done, Err(AppError::Conflict(_))), "{done:?}");
+    let held = crate::webvh_store::get_server(&ctx.state.webvh_ks, "host").await;
+    assert_eq!(held.unwrap().unwrap().did, ELSEWHERE);
+}
+
 /// A DID is created only while its caller is known to stand: on a task that was
 /// not given its handler's dispatch, nothing is recorded.
 #[cfg(feature = "webvh")]
@@ -772,7 +801,14 @@ async fn a_task_stopped_by_changed_access_says_so_and_keeps_its_report() {
 #[cfg(feature = "webvh")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_context_whose_dids_changed_meanwhile_is_not_deleted() {
-    for changes in ["", "did", "sub-context"] {
+    let cases = [
+        "",
+        "did",
+        "sub-context",
+        #[cfg(feature = "webs")]
+        "did:webs",
+    ];
+    for changes in cases {
         let hold = ResolutionHold::new(HOSTED);
         let ctx = Arc::new(world(hold.clone()).await);
         let state = &ctx.state;
@@ -799,6 +835,14 @@ async fn a_context_whose_dids_changed_meanwhile_is_not_deleted() {
                 let mut record = held.unwrap().unwrap();
                 record.did = format!("{did}:another");
                 crate::webvh_store::store_did(&state.webvh_ks, &record)
+                    .await
+                    .unwrap();
+            }
+            #[cfg(feature = "webs")]
+            "did:webs" => {
+                let (_, mut record) = crate::self_keys::tests::key_role_webs_record();
+                record.context_id = "made".into();
+                crate::webs_store::put(&state.webs_ks, &record)
                     .await
                     .unwrap();
             }
