@@ -18,9 +18,11 @@ pub mod credentials;
 pub mod device;
 pub mod did_key_changes;
 pub mod did_raise;
+pub mod did_role_keys;
 pub mod did_templates;
 pub mod dids;
 pub mod elections;
+mod elections_0_5;
 pub mod elections_confirm;
 pub mod elections_trustee;
 pub mod external;
@@ -51,3 +53,6 @@ pub mod webvh_edit;
 // #2588: every read handler answers in JSON.
 #[cfg(test)]
 mod json_census;
+// A value from another party stays on the line it is shown on.
+#[cfg(test)]
+mod single_values;

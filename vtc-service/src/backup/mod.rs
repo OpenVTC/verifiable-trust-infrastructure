@@ -38,8 +38,8 @@ pub const IMPORT_ERR_DECRYPTION_FAILED: &str =
     vti_specs::vtc::backup::import::v0_1::error_codes::DECRYPTION_FAILED.code;
 use vti_common::store::KeyspaceHandle;
 
-use crate::config::MessagingConfig;
-use crate::keys::seed_store::SecretStore;
+use crate::config::{MessagingConfig, SecretVar};
+use crate::keys::seed_store::{SecretStore, secret_is_in_config};
 use crate::server::AppState;
 use crate::store::{Store, keyspaces};
 
@@ -293,14 +293,35 @@ pub async fn import_backup(
     import_backup_for(state, secret_store, envelope, password, confirm, None).await
 }
 
-/// [`import_backup`], audited as `actor`'s before the import counts as complete.
+/// Who imports a backup into a community that keeps a record of it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ImportedBy<'a> {
+    /// The administrator who signed the request, by DID.
+    Administrator(&'a str),
+    /// Whoever ran `vtc admin import-backup` on the host, where nobody signs.
+    Operator,
+}
+
+impl ImportedBy<'_> {
+    /// Who the audit log names.
+    fn audited_as(&self) -> &str {
+        match self {
+            Self::Administrator(did) => did,
+            Self::Operator => "system:offline-backup-import",
+        }
+    }
+}
+
+/// [`import_backup`], recorded as `by`'s before the import counts as complete:
+/// audited, and an operator's also raised for the restored community's
+/// administrators to acknowledge (VTI-VTC-023).
 pub(crate) async fn import_backup_for(
     state: &AppState,
     secret_store: &dyn SecretStore,
     envelope: &BackupEnvelope,
     password: &str,
     confirm: bool,
-    actor: Option<&str>,
+    by: Option<ImportedBy<'_>>,
 ) -> Result<ImportResult, TaskError> {
     // One restore at a time: a second would clear what the first replays, and take down the
     // sentinel the first still needs.
@@ -315,7 +336,7 @@ pub(crate) async fn import_backup_for(
     } else {
         None
     };
-    let done = import(state, secret_store, envelope, password, confirm, actor).await;
+    let done = import(state, secret_store, envelope, password, confirm, by).await;
     if confirm && done.is_err() {
         config_copy::remove_if_untouched(&state.config.read().await.config_path);
     }
@@ -422,15 +443,23 @@ async fn import(
     envelope: &BackupEnvelope,
     password: &str,
     confirm: bool,
-    actor: Option<&str>,
+    by: Option<ImportedBy<'_>>,
 ) -> Result<ImportResult, TaskError> {
-    let running = state.config.read().await.vtc_did.clone();
+    let (running, secrets) = {
+        let config = state.config.read().await;
+        (config.vtc_did.clone(), config.secrets.clone())
+    };
     let Checked {
         payload,
         counts,
         acl_rows,
         regrant,
     } = check(running.as_deref(), envelope, password)?;
+    check_key_bundle_lasts(
+        &secrets,
+        SecretVar::KeyBundle.value().as_deref(),
+        payload.key_bundle_hex.as_deref(),
+    )?;
 
     if !confirm {
         return Ok(preview_of(&payload, counts, &regrant));
@@ -543,10 +572,10 @@ async fn import(
         }
     }
     // Before the sentinel goes too: a completed import is always in the audit log.
-    if let (Some(actor), Some(writer)) = (actor, state.audit_writer.as_ref()) {
+    if let (Some(by), Some(writer)) = (by, state.audit_writer.as_ref()) {
         writer
             .write(
-                actor,
+                by.audited_as(),
                 None,
                 vtc_audit::AuditEvent::BackupImported(vtc_audit::BackupData {
                     keyspace_count: counts.len() as u32,
@@ -554,6 +583,9 @@ async fn import(
                 }),
             )
             .await?;
+    }
+    if let Some(ImportedBy::Operator) = by {
+        raise_offline_import(state, &stamp, payload.config.vtc_did.clone().or(running)).await?;
     }
 
     // Done — clear the sentinel + flush. Only this import's own: another's says that its
@@ -650,6 +682,32 @@ async fn import(
     })
 }
 
+/// Raise the import the operator ran on the host for every administrator of the
+/// restored community to acknowledge (VTI-VTC-023): it replaced the whole access
+/// list and nobody approved it there. `stamp` is this import's own, so each run
+/// of the command raises one item.
+///
+/// The record names the community and no entry of the list (`offline-write/0.3`
+/// Conformance item 3). Every administrator the restored list has is asked, so
+/// none is recorded by name.
+async fn raise_offline_import(
+    state: &AppState,
+    stamp: &str,
+    community: Option<String>,
+) -> Result<(), AppError> {
+    let write = crate::admin_actions::OperatorWrite {
+        marker: format!("import-backup:{stamp}"),
+        command: "vtc admin import-backup".into(),
+        action: "importBackup".into(),
+        dids: community.into_iter().collect(),
+        operator_host: gethostname::gethostname().to_string_lossy().into_owned(),
+        invoked_at: SystemTime::now(),
+        acknowledgers: None,
+    };
+    crate::admin_actions::raise_operator_item(state, &write).await?;
+    Ok(())
+}
+
 /// Close ticket issuance on every restored election that could have issued a ticket since the
 /// backup was taken, auditing each ([`crate::elections::Elections::close_issuance_after_restore`]).
 async fn close_issuance_after_restore(state: &AppState) -> Result<(), AppError> {
@@ -734,10 +792,10 @@ fn regrant_note(
         crate::acl::migrate::Migrated,
     )],
 ) -> String {
-    let dids: Vec<&str> = rows
+    let dids: Vec<String> = rows
         .iter()
         .filter(|(_, _, how)| matches!(how, crate::acl::migrate::Migrated::NeedsRegrant { .. }))
-        .map(|(_, e, _)| e.did.as_str())
+        .map(|(_, e, _)| vti_common::terminal::one_word(&e.did))
         .collect();
     if dids.is_empty() {
         String::new()
@@ -962,6 +1020,34 @@ async fn clear_keyspace_keeping(ks: &KeyspaceHandle, keep: &[u8]) -> Result<(), 
     Ok(())
 }
 
+/// Refuse a backup whose signing keys this service would not start with: they belong in
+/// `config.toml`, and `variable`, the value of [`SecretVar::KeyBundle`], names others and overrides
+/// the file at every start. Also refuses keys that do not decode.
+fn check_key_bundle_lasts(
+    secrets: &crate::config::SecretsConfig,
+    variable: Option<&str>,
+    key_bundle_hex: Option<&str>,
+) -> Result<(), AppError> {
+    let Some(bundle) = key_bundle_hex else {
+        return Ok(());
+    };
+    let bundle = hex::decode(bundle)
+        .map_err(|e| AppError::Validation(format!("backup: bad key_bundle hex: {e}")))?;
+    let Some(variable) = variable.filter(|_| secret_is_in_config(secrets)) else {
+        return Ok(());
+    };
+    if hex::decode(variable.trim()).is_ok_and(|named| named == bundle) {
+        return Ok(());
+    }
+    Err(AppError::Conflict(format!(
+        "this service takes its signing keys from the environment variable {name}, and the backup \
+         holds others: the service would not use them. Nothing was changed. Move the variable's \
+         value to `secret` under [secrets] in config.toml, unset the variable, restart the service \
+         if it is running, and import again",
+        name = SecretVar::KeyBundle.name()
+    )))
+}
+
 /// Whether the import changes `config.toml`; if so, a copy of it is kept beside
 /// it first ([`config_copy`]).
 ///
@@ -977,7 +1063,10 @@ async fn keep_config(
 ) -> Result<bool, AppError> {
     let (path, is_inline) = {
         let config = state.config.read().await;
-        (config.config_path.clone(), config.secrets.secret.is_some())
+        (
+            config.config_path.clone(),
+            secret_is_in_config(&config.secrets),
+        )
     };
     let contents = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
@@ -1052,7 +1141,7 @@ async fn apply_config(
     // Restore the bundle first. The config-secret backend is read-only
     // at runtime (its bytes live inline in config.toml), so for it we
     // write the hex into the config; every other backend takes a `set`.
-    let is_inline = state.config.read().await.secrets.secret.is_some();
+    let is_inline = secret_is_in_config(&state.config.read().await.secrets);
     if let Some(hex_s) = key_bundle_hex {
         let bundle_bytes = hex::decode(hex_s)
             .map_err(|e| AppError::Validation(format!("backup: bad key_bundle hex: {e}")))?;
@@ -1361,6 +1450,23 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_to_grant_again_is_named_in_one_word() {
+        use crate::acl::{AdminAuthority, VtcAclEntry, VtcRole, migrate::Migrated};
+        let entry = VtcAclEntry::new(
+            "did:key:z6MkA\u{1b}[2J, did:key:z6MkB",
+            VtcRole::Member,
+            AdminAuthority::none(),
+            "test",
+        );
+        let how = Migrated::NeedsRegrant { contexts: vec![] };
+        let said = regrant_note(&[(vec![], entry, how)]);
+        assert!(
+            said.ends_with("acl/update: did:key:z6MkA\\u{1b}[2J,\\u{20}did:key:z6MkB"),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn did_guard_fresh_install_accepts_any() {
         check_vtc_did_compatibility(None, Some("did:key:z6MkAny")).unwrap();
         check_vtc_did_compatibility(Some(""), Some("did:key:z6MkAny")).unwrap();
@@ -1370,6 +1476,32 @@ mod tests {
     #[test]
     fn did_guard_matching_accepted() {
         check_vtc_did_compatibility(Some("did:key:z6MkSame"), Some("did:key:z6MkSame")).unwrap();
+    }
+
+    /// The variable overrides the file at the next start, so keys restored into the file would not
+    /// be used. A backend that keeps its keys elsewhere does not read the variable.
+    #[test]
+    fn keys_the_environment_would_override_are_refused() {
+        use crate::config::{SecretBackend, SecretsConfig};
+        let in_config = SecretsConfig {
+            secret: Some("aa".into()),
+            ..Default::default()
+        };
+        assert!(check_key_bundle_lasts(&in_config, None, Some("bb")).is_ok());
+        assert!(check_key_bundle_lasts(&in_config, Some("bb"), None).is_ok());
+        assert!(check_key_bundle_lasts(&in_config, Some("BB\n"), Some("bb")).is_ok());
+        for named in ["aa", "not hex"] {
+            let refused = check_key_bundle_lasts(&in_config, Some(named), Some("bb")).unwrap_err();
+            let said = refused.to_string();
+            assert!(said.contains("VTC_SECRETS_SECRET"), "{said}");
+            assert!(!said.contains("not hex"), "the value is a secret: {said}");
+        }
+        let elsewhere = SecretsConfig {
+            backend: Some(SecretBackend::Keyring),
+            ..in_config.clone()
+        };
+        assert!(check_key_bundle_lasts(&elsewhere, Some("aa"), Some("bb")).is_ok());
+        assert!(check_key_bundle_lasts(&elsewhere, None, Some("not hex")).is_err());
     }
 
     #[test]

@@ -378,9 +378,9 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
     ),
     (
         "trust_tasks/services.rs",
-        7,
+        9,
         0,
-        "this VTA's services; the document each publishes asks in `update_did_webvh`",
+        "this VTA's services; the document each publishes asks in `update_did_webvh`. Two of them only in a build without DIDComm, which refuses there",
     ),
     (
         "trust_tasks/webvh.rs",

@@ -656,7 +656,51 @@ impl HcpClient {
             .await
             // A transport error can quote what was sent; never let it carry the token.
             .map_err(|e| HcpError::NoAnswer(scrub_text(&e.to_string(), token)))?;
-        self.read_reply(&reply, type_uri, &expected_thread)
+        let read = self.read_reply(&reply, type_uri, &expected_thread)?;
+        if let Reply::Refused(refused) = &read {
+            self.require_signed(&reply, refused, token).await?;
+        }
+        Ok(read)
+    }
+
+    /// A refusal counts only when the VTA signed it for this client: only then
+    /// may it end a request, a renewal or a grant. Any other leaves the request
+    /// unanswered; what it said is in the error returned. One proof that
+    /// verifies is enough. The client's other replies are still accepted on the
+    /// transport's proof of the sender, without checking a signature.
+    async fn require_signed(
+        &self,
+        reply: &Value,
+        refused: &Refusal,
+        token: Option<&str>,
+    ) -> Result<(), HcpError> {
+        let why = match reply.get("recipient") {
+            Some(named) if !named.is_null() && named.as_str() != Some(self.did.as_str()) => {
+                "it names another recipient".to_string()
+            }
+            _ => match vta_sdk::trust_task_proof::verify_trust_task_issuer(
+                reply,
+                self.resolver().await,
+            )
+            .await
+            {
+                Ok(signer) if signer == self.vta_did => return Ok(()),
+                Ok(signer) => format!("it is signed by {signer}"),
+                Err(e) => e.to_string(),
+            },
+        };
+        tracing::warn!(
+            error = %why,
+            "hcp client: a refusal the VTA did not sign for this client changes nothing"
+        );
+        Err(HcpError::UnexpectedReply(scrub_text(
+            &format!(
+                "a refusal came without the VTA's own proof for this client, so the request \
+                 counts as unanswered ({}): {}",
+                refused.code, refused.message
+            ),
+            token,
+        )))
     }
 
     /// Classify a reply to a request of `request_type`: held, answered or

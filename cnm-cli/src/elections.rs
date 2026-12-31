@@ -28,12 +28,13 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 use trust_tasks_rs::validate::ValidatedPayload;
 use vta_cli_common::render::{
-    BOLD, DIM, GREEN, RED, RESET, YELLOW, bin_name, is_json_output, print_json,
+    BOLD, DIM, GREEN, RED, RESET, YELLOW, bin_name, is_json_output, print_json, print_json_text,
 };
 use vta_cli_common::{tell, tell_err};
 use vta_sdk::session::TransportChoice;
 use vtc_client::VtcError;
 use vtc_client::election_disclosure::{self, plain, plain_json};
+use vtc_client::election_rules::{ElectionRules, small_group_warning};
 use vtc_client::elections::{certify, create};
 
 use crate::vtc::{self as vtc_target, Connected, VtcTarget};
@@ -243,6 +244,17 @@ pub fn check_manifest_offline(
     Ok(vti_voting::rules::digest_multibase(&digest))
 }
 
+/// Say of a small group vote, before anything else of it and by itself, that it is one and is not
+/// secret (VTI-VOT-067): to stderr, so that it is seen where stdout carries JSON too.
+fn warn_small_group(manifest: &Value) {
+    if manifest["smallGroup"] == true {
+        tell_err!(
+            "\n{RED}{BOLD}{}{RESET}\n",
+            small_group_warning(manifest).join("\n")
+        );
+    }
+}
+
 /// Run a `cnm elections manifest` command for the community whose DID is `community`. Offline:
 /// nothing is sent and no session is opened.
 pub fn run_manifest(command: ManifestCommands, community: &str) -> CliResult {
@@ -266,11 +278,7 @@ pub fn run_manifest(command: ManifestCommands, community: &str) -> CliResult {
             );
             let text = format!("{}\n", serde_json::to_string_pretty(&m)?);
             let Some(path) = out else {
-                // This program's own file, to redirect or copy: as written.
-                #[allow(clippy::print_stdout)]
-                {
-                    print!("{text}");
-                }
+                print_json_text(&text);
                 return Ok(());
             };
             if path.exists() && !force {
@@ -401,6 +409,9 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
                      registration, and no ticket is issued until it is registered{RESET}"
                 );
             }
+            if let Some(note) = created_note(&serde_json::to_value(&created)?) {
+                tell!("  {YELLOW}{note}{RESET}");
+            }
             Ok(())
         }
         ElectionsCommands::BallotBoxes => {
@@ -482,15 +493,16 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
             Ok(())
         }
         ElectionsCommands::Show { election_id } => {
-            let v = c
-                .elections_show_json(&election_id, &key)
+            let shown = c
+                .elections_show(&election_id, &key)
                 .await
                 .map_err(|e| refusal(vtc, e, &election_id, None))?;
-            election_disclosure::holds_together(&v, &election_id, c.vtc_did())?;
+            let v = shown.answer;
+            warn_small_group(&v["manifest"]);
             if is_json_output() {
                 return Ok(print_json(&v)?);
             }
-            print_election(&election_id, &v);
+            print_election(&election_id, &v, shown.rules);
             Ok(())
         }
         ElectionsCommands::Close {
@@ -589,8 +601,8 @@ fn print_tombstone(election_id: &str, v: &Value) {
     }
 }
 
-/// An election that [`election_disclosure::holds_together`].
-fn print_election(election_id: &str, v: &Value) {
+/// An election as [`VtcClient::elections_show`](vtc_client::VtcClient::elections_show) gave it.
+fn print_election(election_id: &str, v: &Value, rules: ElectionRules) {
     let v = &plain_json(v);
     tell!(
         "{BOLD}{election_id}{RESET}  {}",
@@ -600,6 +612,12 @@ fn print_election(election_id: &str, v: &Value) {
         "  manifest     {}",
         v["manifestDigest"].as_str().unwrap_or_default()
     );
+    if let Some(floor) = rules.crowd_floor() {
+        tell!(
+            "  crowd floor  the community says {floor} — with fewer tickets issued, no ballot, decryption or \
+             result is ever disclosed"
+        );
+    }
     tell!(
         "  ballot box   {}",
         plain(v["manifest"]["ballotBox"].as_str().unwrap_or_default())
@@ -628,12 +646,20 @@ fn print_election(election_id: &str, v: &Value) {
     if let Some(n) = v["ticketsIssued"].as_u64() {
         // VTI-VOT-028: under a credential roll there is no roll size to state.
         tell!("  tickets      {n} issued");
+        if rules.crowd_floor().is_some_and(|floor| n < floor)
+            && matches!(v["state"].as_str(), Some("closed" | "tallied"))
+        {
+            tell!(
+                "  {YELLOW}withheld for good{RESET}: fewer tickets than the crowd floor; \
+                 this protects the voters, and is no fault of the ballot box"
+            );
+        }
     }
     tell!(
         "  checkpoints  {}",
         v["checkpoints"].as_array().map_or(0, Vec::len)
     );
-    // To an elections manager only (show/0.7 items 9 – 10, VTI-VOT-051).
+    // To an elections manager only (show/0.9 items 9 – 10, VTI-VOT-051).
     if let Some(b) = v.get("ballotBox") {
         print_ballot_box(b);
     }
@@ -725,7 +751,7 @@ fn refusal(
     format!("the VTC refused {}: {text}", vtc.client_did).into()
 }
 
-/// What the community has heard from an election's ballot box (`vtc/elections/show/0.7`
+/// What the community has heard from an election's ballot box (`vtc/elections/show/0.9`
 /// `ballotBox`), and what an administrator might do when it needs one.
 fn print_ballot_box(b: &Value) {
     let at = |k: &str| b[k].as_str().map(str::to_string);
@@ -775,9 +801,24 @@ fn print_ballot_box(b: &Value) {
     tell!("    {DIM}cnm actions list{RESET}");
 }
 
+/// What the community tells whoever created an election beyond that it did (`ext`): that nothing
+/// of it may ever be disclosed, say, or that it issues no ticket.
+fn created_note(answer: &Value) -> Option<String> {
+    answer["ext"]["org.openvtc.elections"]["message"]
+        .as_str()
+        .map(plain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_community_adds_to_a_creation_is_shown() {
+        let told = json!({ "ext": { "org.openvtc.elections": { "message": "only 4 may vote" } } });
+        assert_eq!(created_note(&told).as_deref(), Some("only 4 may vote"));
+        assert_eq!(created_note(&json!({ "state": "registered" })), None);
+    }
 
     fn refused(code: &str) -> VtcError {
         VtcError::Refused {
@@ -811,7 +852,15 @@ mod tests {
                 "electionUnknownSince": at, "probedAt": at, "attention": {
                     "reason": "registrationRefused", "code": "notAllowed", "message": "no" } },
         });
-        shows_only_text(&election, |v| print_election("agm", v));
+        for rules in [
+            ElectionRules::Earlier,
+            ElectionRules::V0_5 {
+                crowd_floor: 10,
+                small_group: false,
+            },
+        ] {
+            shows_only_text(&election, |v| print_election("agm", v, rules));
+        }
         let kept = json!({ "manifestDigest": "zD", "ballotBox": "did:web:b", "deletedAt": at,
             "removeAt": at, "checkpoints": [{ "head": { "issuedAt": at, "rootHash": "zR" } }] });
         shows_only_text(&kept, |v| print_tombstone("agm", v));

@@ -32,6 +32,7 @@ use vti_voting::{
     voter::{Ticket, Voter},
 };
 
+use crate::common::second_party::{Gesturer, decide, parked_action, show_action, step_up_request};
 use crate::common::signed::{admin, call, party_with_role, payload, post, signed_to};
 
 // The declared codes, read from the generated bindings.
@@ -430,6 +431,7 @@ impl BallotBoxChannel for InProcessBox {
 
 async fn community(bx: Arc<InProcessBox>) -> TestVtc {
     TestVtc::builder()
+        .with_public_url("https://vtc.example.com")
         .with_signers(true)
         .with_audit(true)
         .with_elections(
@@ -1435,6 +1437,225 @@ async fn a_binding_election_is_not_created_on_the_requesters_word_alone() {
     );
 }
 
+// ─── an approved election whose ballot box does not answer ───────────────
+
+/// A binding election of `chair`, parked for another administrator's consent: its action's id.
+async fn parked_election(tv: &TestVtc, chair: &Party, id: &str) -> String {
+    let mut gesturer = Gesturer::new();
+    gesturer.enrol(tv, &chair.did).await;
+    let doc = signed_to(
+        chair,
+        TEST_VTC_DID,
+        &uri("create"),
+        json!({ "manifest": manifest(id, true) }),
+    )
+    .await;
+    let (_, reply) = post(tv, &doc).await;
+    assert!(step_up_request(&reply).is_some(), "{reply}");
+    gesturer.gesture(tv, chair, &reply).await;
+    let (_, reply) = post(tv, &doc).await;
+    parked_action(&reply).unwrap_or_else(|| panic!("parked: {reply}"))
+}
+
+async fn shown_action(tv: &TestVtc, who: &Party, id: &str) -> Value {
+    let (status, reply) = show_action(tv, who, id).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    payload(&reply)["action"].clone()
+}
+
+/// Change the stored action `id` as `change` does.
+async fn change_action(tv: &TestVtc, id: &str, change: impl FnOnce(&mut Value)) {
+    let key = format!("action:{id}");
+    let ks = &tv.state.admin_actions_ks;
+    let mut rec: Value = ks.get(key.clone()).await.unwrap().expect("the action");
+    change(&mut rec);
+    ks.insert(key, &rec).await.unwrap();
+}
+
+/// One pass of the action sweeper, with the next attempt of `id` due.
+async fn next_attempt(tv: &TestVtc, id: &str) {
+    change_action(tv, id, |rec| rec["ballotBoxWait"]["nextAt"] = json!(0)).await;
+    vtc_service::admin_actions::sweep_once(&tv.state)
+        .await
+        .unwrap();
+}
+
+async fn is_created(tv: &TestVtc, id: &str) -> bool {
+    vtc_service::elections::store::get(tv.state.elections.ks(), id)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+#[tokio::test]
+async fn an_approved_election_waits_for_its_ballot_box_and_is_then_created_once() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let (chair, approver, other) = (admin(&tv).await, admin(&tv).await, admin(&tv).await);
+    let id = parked_election(&tv, &chair, "waits").await;
+
+    bx.up.store(false, Ordering::SeqCst);
+    let (status, ack) = decide(&tv, &approver, &id, "approve").await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    let ack = payload(&ack);
+    assert_eq!(ack["status"], "granted", "{ack}");
+    assert_eq!(
+        ack["ext"]["org.openvtc"]["actionStatus"], "waiting",
+        "{ack}"
+    );
+
+    // Open, with its approval and nobody left to ask.
+    let shown = shown_action(&tv, &other, &id).await;
+    assert_eq!(shown["status"], "open", "{shown}");
+    assert_eq!(shown["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["approversRemaining"], 0);
+    assert!(shown.get("challenge").is_none(), "{shown}");
+    let waiting = &shown["ext"]["org.openvtc"]["waitingOn"];
+    assert_eq!(waiting["reason"], "ballotBoxUnanswered", "{shown}");
+    assert_eq!(waiting["attempts"], 1);
+    assert!(!is_created(&tv, "waits").await);
+
+    // Not asked before its time; asked when due, and it waits longer.
+    bx.up.store(true, Ordering::SeqCst);
+    vtc_service::admin_actions::sweep_once(&tv.state)
+        .await
+        .unwrap();
+    assert!(!is_created(&tv, "waits").await);
+    bx.up.store(false, Ordering::SeqCst);
+    next_attempt(&tv, &id).await;
+    let shown = shown_action(&tv, &chair, &id).await;
+    assert_eq!(shown["ext"]["org.openvtc"]["waitingOn"]["attempts"], 2);
+
+    // An attempt cut off by a restart waits again rather than closing the action.
+    change_action(&tv, &id, |rec| {
+        rec["status"] = json!("executing");
+        rec["executionId"] = json!("exe-of-a-process-that-ended");
+    })
+    .await;
+    let shown = shown_action(&tv, &chair, &id).await;
+    assert_eq!(shown["status"], "open", "{shown}");
+    assert_eq!(shown["ext"]["org.openvtc"]["waitingOn"]["attempts"], 3);
+
+    bx.up.store(true, Ordering::SeqCst);
+    next_attempt(&tv, &id).await;
+    let shown = shown_action(&tv, &chair, &id).await;
+    assert_eq!(shown["status"], "completed", "{shown}");
+    assert_eq!(record(&tv, "waits").await.action_id.as_deref(), Some(&*id));
+    let registered = bx.registered_at.lock().unwrap().len();
+    vtc_service::admin_actions::sweep_once(&tv.state)
+        .await
+        .unwrap();
+    assert_eq!(bx.registered_at.lock().unwrap().len(), registered);
+}
+
+#[tokio::test]
+async fn every_election_waiting_for_an_answer_is_tried_in_one_pass() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let (chair, approver) = (admin(&tv).await, admin(&tv).await);
+    let elections = ["one", "two", "three", "four", "five"];
+    bx.up.store(false, Ordering::SeqCst);
+    for election in elections {
+        let id = parked_election(&tv, &chair, election).await;
+        decide(&tv, &approver, &id, "approve").await;
+        change_action(&tv, &id, |rec| rec["ballotBoxWait"]["nextAt"] = json!(0)).await;
+    }
+    bx.up.store(true, Ordering::SeqCst);
+    vtc_service::admin_actions::sweep_once(&tv.state)
+        .await
+        .unwrap();
+    for election in elections {
+        assert!(is_created(&tv, election).await, "{election}");
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_election_needs_its_approvals_to_count_at_each_attempt() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let (chair, approver, other) = (admin(&tv).await, admin(&tv).await, admin(&tv).await);
+    let id = parked_election(&tv, &chair, "recount").await;
+    bx.up.store(false, Ordering::SeqCst);
+    decide(&tv, &approver, &id, "approve").await;
+
+    vtc_service::acl::delete_acl_entry(&tv.state.acl_ks, &approver.did)
+        .await
+        .unwrap();
+    bx.up.store(true, Ordering::SeqCst);
+    next_attempt(&tv, &id).await;
+    assert!(!is_created(&tv, "recount").await);
+    let shown = shown_action(&tv, &other, &id).await;
+    assert_eq!(shown["status"], "open", "{shown}");
+    assert_eq!(shown["approversRemaining"], 1);
+    assert!(
+        shown["ext"]["org.openvtc"].get("waitingOn").is_none(),
+        "it waits for an approver again: {shown}"
+    );
+
+    let (_, ack) = decide(&tv, &other, &id, "approve").await;
+    assert_eq!(
+        payload(&ack)["ext"]["org.openvtc"]["actionStatus"],
+        "completed",
+        "{ack}"
+    );
+    assert!(is_created(&tv, "recount").await);
+}
+
+#[tokio::test]
+async fn any_other_refusal_ends_a_waiting_election() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let (chair, approver) = (admin(&tv).await, admin(&tv).await);
+    for (election, checked_again) in [("refused", false), ("untrusted", true)] {
+        let id = parked_election(&tv, &chair, election).await;
+        bx.up.store(false, Ordering::SeqCst);
+        decide(&tv, &approver, &id, "approve").await;
+        assert_eq!(shown_action(&tv, &chair, &id).await["status"], "open");
+
+        bx.up.store(true, Ordering::SeqCst);
+        if checked_again {
+            // What the creation is checked against has changed since the approval.
+            tv.state
+                .config
+                .write()
+                .await
+                .voting
+                .trusted_ballot_boxes
+                .clear();
+        } else {
+            bx.refuse.store(true, Ordering::SeqCst);
+        }
+        next_attempt(&tv, &id).await;
+        bx.refuse.store(false, Ordering::SeqCst);
+        assert_eq!(shown_action(&tv, &chair, &id).await["status"], "failed");
+        assert!(!is_created(&tv, election).await);
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_election_can_be_cancelled_and_expires() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let (chair, approver) = (admin(&tv).await, admin(&tv).await);
+    for (election, closes_as) in [("cancelled", "cancelled"), ("expired", "expired")] {
+        bx.up.store(true, Ordering::SeqCst);
+        let id = parked_election(&tv, &chair, election).await;
+        bx.up.store(false, Ordering::SeqCst);
+        decide(&tv, &approver, &id, "approve").await;
+        if closes_as == "expired" {
+            change_action(&tv, &id, |rec| rec["expiresAt"] = json!(1)).await;
+        } else {
+            let (status, reply) =
+                call(&tv, &chair, ACTIONS_CANCEL, json!({ "actionId": id })).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+        }
+        bx.up.store(true, Ordering::SeqCst);
+        next_attempt(&tv, &id).await;
+        assert_eq!(shown_action(&tv, &chair, &id).await["status"], closes_as);
+        assert!(!is_created(&tv, election).await);
+    }
+}
+
 #[tokio::test]
 async fn an_unanswered_registration_is_delivered_again_until_the_ballot_box_answers() {
     let bx = InProcessBox::new();
@@ -1462,6 +1683,7 @@ async fn an_unanswered_registration_is_delivered_again_until_the_ballot_box_answ
 // ─── the ballot box's health ─────────────────────────────────────────────
 
 const ACTIONS_LIST: &str = "https://trusttasks.org/spec/vtc/admin/actions/list/0.3";
+const ACTIONS_CANCEL: &str = "https://trusttasks.org/spec/vtc/admin/actions/cancel/0.3";
 const KIND_BALLOT_BOX_REVIEW: &str = "elections.ballotBox.review";
 
 /// The ballot-box reviews in `view` of `who`'s action list.
@@ -2383,7 +2605,9 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
         DID, KeyType, OneOrMany, PeerKeyRole, PeerService, PeerServiceEndpoint,
         PeerServiceEndpointLong,
     };
-    use vta_cli_common::commands::elections::{VoteTarget, cmd_ticket, cmd_vote_confirming};
+    use vta_cli_common::commands::elections::{
+        SmallGroupConfirmation, VoteTarget, cmd_ticket, cmd_vote_confirming,
+    };
     use vta_cli_common::commands::elections_confirm::{Ask, VoteConfirmation};
     use vta_sdk::client::{CreateContextRequest, CreateKeyRequest};
     use vta_sdk::keys::KeyType as VtaKeyType;
@@ -2554,7 +2778,7 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     let mut relabelled = registered.clone();
     relabelled.manifest["questions"][0]["options"][0]["label"] = json!("Bob");
     relabelled.manifest_digest =
-        vtc_client::election_disclosure::manifest_digest(&relabelled.manifest).unwrap();
+        digest_multibase(&vti_voting::rules::manifest_digest(&relabelled.manifest).unwrap());
     let mut misstated = relabelled.clone();
     misstated.manifest_digest = registered.manifest_digest.clone();
     // Only what it asks changes: the community's count of tickets and the rest stay.
@@ -2570,9 +2794,19 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
         let (client, target) = (&client, target());
         async move {
             let answers = ["chair=alice".to_string()];
-            cmd_vote_confirming(client, target, "e2e-member", &answers, None, now, true, by)
-                .await
-                .map_err(|e| e.to_string())
+            Box::pin(cmd_vote_confirming(
+                client,
+                target,
+                "e2e-member",
+                &answers,
+                None,
+                now,
+                true,
+                SmallGroupConfirmation::never(),
+                by,
+            ))
+            .await
+            .map_err(|e| e.to_string())
         }
     };
     let tickets = || async {
@@ -2633,10 +2867,7 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     //    under the digest it now has; and not without a yes.
     show_as(relabelled.clone()).await;
     let e = vote(false, naming_now()).await.unwrap_err();
-    assert!(
-        e.contains("electionChanged") || e.contains("manifestMismatch"),
-        "{e}"
-    );
+    assert!(e.contains("another manifest"), "{e}");
     show_as(registered.clone()).await;
     let no: Ask<'static> = Box::new(|_| Ok(String::new()));
     vote(false, VoteConfirmation::new(false, None, Some(no)))
@@ -3633,7 +3864,8 @@ async fn the_printed_recovery_of_an_interrupted_import_restores_the_election() {
         for args in [&[][..], &again[..]] {
             let (ok, text) = said(vtc(&config, args));
             assert!(!ok && text.contains("is damaged"), "{left:?}: {text}");
-            let command = text.lines().find(|l| l.starts_with("cp ")).expect(&text);
+            let at = text.find("`cp ").expect(&text) + 1;
+            let command = text[at..].split('`').next().unwrap();
             assert_eq!(std::fs::read_to_string(&config).unwrap(), left);
             if args.is_empty() {
                 continue;
@@ -3720,4 +3952,21 @@ async fn the_printed_recovery_of_an_interrupted_import_restores_the_election() {
             "{event}"
         );
     }
+
+    // VTI-VTC-023: the import that completed, and no refused one, is raised once for the
+    // restored administrators. It names the community and none of its members.
+    let raised: Vec<Value> = store
+        .keyspace(keyspaces::ADMIN_ACTIONS)
+        .unwrap()
+        .prefix_iter_raw(Vec::<u8>::new())
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|(_, v)| serde_json::from_slice(v).ok())
+        .filter(|r: &Value| r["payload"]["command"] == "importBackup")
+        .collect();
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0]["category"], "acknowledge");
+    assert_eq!(raised[0]["payload"]["dids"], json!([did]));
+    assert!(!raised[0].to_string().contains(&chair.did));
 }

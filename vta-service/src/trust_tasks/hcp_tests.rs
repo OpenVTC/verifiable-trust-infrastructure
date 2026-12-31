@@ -1140,6 +1140,62 @@ async fn management_token(vta: &Vta) -> String {
     issued.token.expose().to_owned()
 }
 
+/// hcp.md §4.4: an act of the Management Client that waited for another party is
+/// finished only while that client is the one enrolled.
+#[tokio::test]
+async fn hcp_4_4_a_management_client_enrolled_no_more_finishes_nothing() {
+    use crate::auth::standing::{ClaimsSource, with_dispatch};
+    use vta_hcp::error::NotPermittedCause;
+    use vta_hcp::{HcpError, Standing};
+    const OTHER_ADMIN: u8 = 0xC3;
+    let vta = vta().await;
+    seed_acl_entry(
+        &vta.state.acl_ks,
+        &did(OTHER_ADMIN),
+        crate::acl::Role::Admin,
+        Vec::new(),
+    )
+    .await;
+    vta.state.config.write().await.hcp.management_client = Some(did(ADMIN));
+    let origin = vta_hcp::RequestOrigin::new(
+        vta_hcp::Vid::new(did(ADMIN)),
+        Some(vta_hcp::Vid::new(did(ADMIN))),
+        vta_hcp::Transport::Didcomm,
+        "urn:uuid:00000000-0000-4000-8000-0000000000ae",
+        None,
+    );
+    let enrolled = hcp::enrolled(&vta.state).await.unwrap();
+    let by =
+        vta_hcp::ManagementAuthority::from_listed_key(&origin, &enrolled.listed, &enrolled.person)
+            .unwrap();
+    let auth = crate::messaging::auth::auth_from_did(
+        &did(ADMIN),
+        &vta.state.acl_ks,
+        &vta.state.sessions_ks,
+    )
+    .await
+    .unwrap();
+    let act = async {
+        let sender = hcp::SenderStanding {
+            state: &vta.state,
+            auth: &auth,
+        };
+        sender.recheck(Some(&by)).await.unwrap();
+        vta.state.config.write().await.hcp.management_client = Some(did(OTHER_ADMIN));
+        // Its own access is as it was.
+        sender.recheck(None).await.unwrap();
+        sender.recheck(Some(&by)).await
+    };
+    let done = with_dispatch(&vta.state, ClaimsSource::Sender, &auth, Vec::new(), act).await;
+    assert!(
+        matches!(
+            done,
+            Err(HcpError::NotPermitted(NotPermittedCause::AccessChanged))
+        ),
+        "{done:?}"
+    );
+}
+
 /// HCP 3.2.3, 5.2.2, 5.2.4, 5.2.5, 9.4.2 (hcp.md §4.4, "Management tokens"):
 /// Keyring, presenting a Management Client token, gets, revises and withdraws
 /// the person's entry by its `entryId` over DIDComm, and receives the whole
@@ -2822,6 +2878,18 @@ async fn answer_notice(
     type_uri: &str,
     payload: Value,
 ) -> Vec<u8> {
+    let doc = signed_answer(vta, seed, notice, type_uri, payload);
+    receive_from(vta, seed, &serde_json::to_value(&doc).unwrap()).await
+}
+
+/// A document on the notice's thread, issued and signed by `seed`.
+fn signed_answer(
+    vta: &Vta,
+    seed: u8,
+    notice: &Value,
+    type_uri: &str,
+    payload: Value,
+) -> TrustTask<Value> {
     let mut doc = TrustTask::new(
         format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         type_uri.parse().unwrap(),
@@ -2832,17 +2900,59 @@ async fn answer_notice(
     doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     doc.thread_id = notice["threadId"].as_str().map(str::to_owned);
     sign_as_for(seed, "authentication", &mut doc);
+    doc
+}
+
+/// `doc` arriving over TSP from `seed`.
+async fn receive_from(vta: &Vta, seed: u8, doc: &Value) -> Vec<u8> {
     transport::with_binding(
         "tsp",
         accept_from_proven_sender(
             &vta.state,
             &did(seed),
-            &bytes(&doc),
+            &serde_json::to_vec(doc).unwrap(),
             TransportConfidentiality::EndToEnd,
         ),
     )
     .await
     .body
+}
+
+/// The error `payload` on the notice's thread, arriving from `seed`, in each
+/// form that does not count as `seed`'s word to this VTA: no proof, `null` for
+/// one, changed after it was signed, signed by `other`, and signed for another
+/// recipient.
+fn unproven_errors(
+    vta: &Vta,
+    seed: u8,
+    other: u8,
+    notice: &Value,
+    payload: &Value,
+) -> Vec<(&'static str, Value)> {
+    const ERROR: &str = "https://trusttasks.org/spec/trust-task-error/0.5";
+    let signed =
+        |by| serde_json::to_value(signed_answer(vta, by, notice, ERROR, payload.clone())).unwrap();
+    let mut unsigned = signed(seed);
+    unsigned.as_object_mut().unwrap().remove("proof");
+    let mut null = signed(seed);
+    null["proof"] = Value::Null;
+    let mut changed = signed(seed);
+    changed["payload"]["message"] = json!("another reason");
+    let mut in_anothers_name = signed(other);
+    in_anothers_name["issuer"] = json!(did(seed));
+    let mut for_another = signed_answer(vta, seed, notice, ERROR, payload.clone());
+    for_another.proof = None;
+    for_another.recipient = Some(did(other));
+    sign_as_for(seed, "authentication", &mut for_another);
+    let for_another = serde_json::to_value(for_another).unwrap();
+    vec![
+        ("no proof", unsigned),
+        ("a null proof", null),
+        ("changed after signing", changed),
+        ("another's document", signed(other)),
+        ("another's signature", in_anothers_name),
+        ("for another recipient", for_another),
+    ]
 }
 
 fn notice_id(notice: &Value) -> vta_hcp::model::NoticeId {
@@ -2940,14 +3050,23 @@ async fn hcp_6_2_4_a_clients_non_retryable_error_abandons_the_notice() {
     )
     .await;
     assert!(hcp::notice_still_owed(&vta.state, &notice).await, "retried");
-    answer_notice(
-        &vta,
-        AGENT,
-        &notice,
-        error_type,
-        json!({ "code": "permissionDenied", "message": "no", "retryable": false }),
-    )
-    .await;
+    let refusal = json!({ "code": "permissionDenied", "message": "no", "retryable": false });
+    // An error the client did not sign ends nothing: the notice stays owed.
+    for (what, error) in unproven_errors(&vta, AGENT, OTHER_AGENT, &notice, &refusal) {
+        assert!(
+            receive_from(&vta, AGENT, &error).await.is_empty(),
+            "an error is not answered: {what}"
+        );
+        assert!(
+            matches!(
+                notice_state(&vta, &notice).await,
+                vta_hcp::model::NoticeState::Pending { .. }
+            ),
+            "{what}"
+        );
+        assert!(hcp::notice_still_owed(&vta.state, &notice).await, "{what}");
+    }
+    answer_notice(&vta, AGENT, &notice, error_type, refusal).await;
     assert!(matches!(
         notice_state(&vta, &notice).await,
         vta_hcp::model::NoticeState::Abandoned { .. }
@@ -2959,6 +3078,31 @@ async fn hcp_6_2_4_a_clients_non_retryable_error_abandons_the_notice() {
         .find(|r| r.event.kind == HcpEventKind::RevocationNotified)
         .expect("revocation.notified");
     assert_eq!(row.event.outcome, EventOutcome::Abandoned);
+}
+
+/// A notice whose only answer is an error without a proof is not sent for
+/// ever: it is abandoned 24 hours after its first attempt, as one never
+/// answered is.
+#[tokio::test]
+async fn hcp_6_2_4_a_notice_answered_only_by_an_unsigned_error_ends_after_24_hours() {
+    let vta = vta().await;
+    let (_, _, notice) = granted_queried_revoked(&vta, "urn:uuid:thread-unsigned-only").await;
+    let refusal = json!({ "code": "permissionDenied", "message": "no", "retryable": false });
+    let (_, unsigned) = unproven_errors(&vta, AGENT, OTHER_AGENT, &notice, &refusal).remove(0);
+    receive_from(&vta, AGENT, &unsigned).await;
+    assert!(hcp::notice_still_owed(&vta.state, &notice).await);
+    first_attempt_ago(
+        &vta,
+        &notice,
+        std::time::Duration::from_secs(24 * 60 * 60 + 1),
+    )
+    .await;
+    assert!(!hcp::notice_still_owed(&vta.state, &notice).await);
+    hcp::expire_notices(&vta.state).await;
+    assert!(matches!(
+        notice_state(&vta, &notice).await,
+        vta_hcp::model::NoticeState::Abandoned { .. }
+    ));
 }
 
 /// Move a notice's first attempt `by` into the past, as if that long ago.
@@ -7201,14 +7345,16 @@ async fn hcp_management_client_removal_notice_is_settled_by_its_recipient() {
     )
     .await;
     assert!(owed(to_second.clone()).await, "retried");
-    answer_notice(
-        &vta,
-        SECOND_ADMIN,
-        &to_second,
-        error_type,
-        json!({ "code": "permissionDenied", "message": "no", "retryable": false }),
-    )
-    .await;
+    let refusal = json!({ "code": "permissionDenied", "message": "no", "retryable": false });
+    // An error the key did not sign ends nothing: the notice stays owed.
+    for (what, error) in unproven_errors(&vta, SECOND_ADMIN, ADMIN, &to_second, &refusal) {
+        assert!(
+            receive_from(&vta, SECOND_ADMIN, &error).await.is_empty(),
+            "an error is not answered: {what}"
+        );
+        assert!(owed(to_second.clone()).await, "{what}");
+    }
+    answer_notice(&vta, SECOND_ADMIN, &to_second, error_type, refusal).await;
     assert!(!owed(to_second).await, "refused");
 }
 

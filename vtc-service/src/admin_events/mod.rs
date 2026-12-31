@@ -73,7 +73,13 @@
 //!   lives only in this process. A token from another caller, another process
 //!   (a restart), or older than the history is simply unknown: the stream
 //!   opens with `resumed: false` and the console re-reads everything — never
-//!   an error, so a token cannot be probed (consumer rule 5).
+//!   an error, so a token cannot be probed (consumer rule 5). A token never
+//!   passes a change its stream has not hinted yet: while a `directory` change
+//!   waits its interval, the tokens of other topics' hints stay before it, so a
+//!   stream resumed from one is told of it (and may be told again of a topic it
+//!   was already hinted about). A resumed stream always hints `rooms` and
+//!   `communityRooms`, whose state moves with the clock and leaves no history,
+//!   and hints whatever changed while it was being opened.
 //! - **Caps** ([`MAX_STREAMS_PER_SUBJECT`], [`MAX_STREAMS_TOTAL`]). Counted per
 //!   *subject* — the administrator a console key acts for — so several tabs or
 //!   devices fit and a runaway client does not hold the process's sockets.
@@ -110,6 +116,7 @@ use base64::Engine as _;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::{broadcast, mpsc};
 use trust_tasks_rs::TrustTask;
 use vti_common::error::AppError;
@@ -245,6 +252,9 @@ pub(crate) enum Signal {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Change {
     pub signal: Signal,
+    /// The bus position of this change; for [`Signal::Authority`], of the
+    /// change before it.
+    pub position: u64,
     pub at: SystemTime,
 }
 
@@ -322,11 +332,14 @@ pub fn notify(topic: Topic) {
                 h.dropped_through = p;
             }
         }
+        // Sent under the lock, so that streams read changes in the order of
+        // their positions. `send` never waits.
+        let _ = BUS.tx.send(Change {
+            signal: Signal::Changed(topic),
+            position,
+            at,
+        });
     }
-    let _ = BUS.tx.send(Change {
-        signal: Signal::Changed(topic),
-        at,
-    });
 }
 
 /// [`notify`] for the `rooms` topic — a plain `fn`, so it can be the hook
@@ -355,10 +368,14 @@ pub(crate) fn notify_actions() {
 /// the action list (whose approver sets and expected acknowledgers follow the
 /// administrators) may have changed too.
 pub(crate) fn notify_authority() {
-    let _ = BUS.tx.send(Change {
-        signal: Signal::Authority,
-        at: SystemTime::now(),
-    });
+    {
+        let h = lock_history();
+        let _ = BUS.tx.send(Change {
+            signal: Signal::Authority,
+            position: h.position,
+            at: SystemTime::now(),
+        });
+    }
     notify(Topic::Members);
     // A group manager's appointment is a resource grant on their entry; the
     // `groups` fingerprint drops what changed nothing a recipient manages.
@@ -1245,7 +1262,10 @@ pub(crate) struct Grant {
     wakes: HashMap<Topic, SystemTime>,
     deadline: SystemTime,
     first_id: String,
+    /// Where the stream starts: everything after it arrives on `rx`.
     position: u64,
+    /// The position the caller resumed from, which `backlog` follows.
+    since: u64,
 }
 
 /// What the subscribe handler answers with, the `#response` payload — the
@@ -1288,31 +1308,36 @@ pub(crate) async fn open(
     let rx = BUS.tx.subscribe();
     let position = position();
 
-    let (resumed, backlog) = match since
+    let resumed_from = since
         .and_then(|t| redeem_token(signer, t))
-        .and_then(changed_since)
-    {
-        Some(changed) => (
-            true,
-            changed
-                .into_iter()
-                .filter(|(t, _)| topics.contains(t))
-                .collect(),
-        ),
-        None => (false, Vec::new()),
-    };
+        .and_then(|p| Some((p, changed_since(p)?)));
+    let resumed = resumed_from.is_some();
+    let (since, mut backlog) = resumed_from.unwrap_or((position, Vec::new()));
+    backlog.retain(|(t, _)| topics.contains(t));
 
     let observation = observe(state, standing, &topics)
         .await
         .map_err(Refusal::Internal)?;
     let mut baseline = observation.topics;
+    let now = SystemTime::now();
+    if resumed {
+        // A topic that moves with the clock may have moved while the console was
+        // away with nothing written, so no history says so: always hinted.
+        for topic in topics.iter().filter(|t| t.wakes()) {
+            if !backlog.iter().any(|(t, _)| t == topic) {
+                backlog.push((*topic, now));
+            }
+        }
+        // Changed since the position was read: the baseline may already hold the
+        // change, which would then never be hinted when it arrives on `rx`.
+        forget_changed(&mut baseline, position);
+    }
     // A resumed topic changed while the console was away: its hint goes
     // whatever the stream observes now, so it has no baseline to match.
     for (topic, _) in &backlog {
         baseline.remove(topic);
     }
 
-    let now = SystemTime::now();
     let lifetime = STREAM_LIFETIME;
     let deadline = [Some(now + lifetime), document_expires, standing.expires_at]
         .into_iter()
@@ -1320,7 +1345,9 @@ pub(crate) async fn open(
         .min()
         .unwrap_or(now + lifetime);
 
-    let first_id = mint_token(signer, position, 0);
+    // Before what is still to be hinted, like every later token.
+    let first_position = if backlog.is_empty() { position } else { since };
+    let first_id = mint_token(signer, first_position, 0);
     let response = subscribe_response(&topics, resumed, &first_id).map_err(Refusal::Internal)?;
 
     let vtc_did = state
@@ -1345,8 +1372,21 @@ pub(crate) async fn open(
             deadline,
             first_id,
             position,
+            since,
         },
     })
+}
+
+/// Drop the baseline of every topic changed after `since`, so that its next
+/// hint is sent whatever it shows — every topic, where the history no longer
+/// says which changed.
+fn forget_changed(baseline: &mut HashMap<Topic, Observed>, since: u64) {
+    match changed_since(since) {
+        Some(changed) => changed.iter().for_each(|(topic, _)| {
+            baseline.remove(topic);
+        }),
+        None => baseline.clear(),
+    }
 }
 
 /// The generated `subscribe/0.6#response` payload, serialised.
@@ -1484,11 +1524,23 @@ async fn write(tx: &mpsc::Sender<Bytes>, bytes: Bytes) -> Result<(), Ended> {
     }
 }
 
+/// A topic with a change not hinted yet.
+#[derive(Clone, Copy)]
+struct Pending {
+    /// When it last changed.
+    at: SystemTime,
+    /// The last position before its first change that is not hinted: a token
+    /// past it would hide that change from a stream resumed from it.
+    before: u64,
+}
+
 struct Stream {
     state: AppState,
     grant: Grant,
-    /// Topics with a change not yet hinted, and the latest change time.
-    pending: HashMap<Topic, SystemTime>,
+    /// Topics with a change not yet hinted.
+    pending: HashMap<Topic, Pending>,
+    /// The position of the newest change read from the bus.
+    seen: u64,
     /// When each topic was last hinted.
     last_sent: HashMap<Topic, tokio::time::Instant>,
     /// Re-check standing before the next byte.
@@ -1509,10 +1561,18 @@ async fn run(state: AppState, mut grant: Grant, tx: mpsc::Sender<Bytes>) {
         .iter()
         .map(|(t, at)| (*t, wake_instant(*at)))
         .collect();
+    let pending = backlog
+        .into_iter()
+        .map(|(topic, at)| {
+            let before = grant.since;
+            (topic, Pending { at, before })
+        })
+        .collect();
     let mut stream = Stream {
         state,
+        seen: grant.position,
         grant,
-        pending: backlog.into_iter().collect(),
+        pending,
         last_sent: HashMap::new(),
         recheck: false,
         wakes,
@@ -1536,12 +1596,13 @@ impl Stream {
         tokio::time::Instant::now() + left
     }
 
-    /// When the pending set next becomes sendable.
+    /// When the pending set next becomes sendable. A standing to re-check waits
+    /// for no topic's interval.
     fn next_flush(&self) -> Option<tokio::time::Instant> {
-        if self.pending.is_empty() && !self.recheck {
-            return None;
-        }
         let now = tokio::time::Instant::now();
+        if self.recheck {
+            return Some(now + GATHER);
+        }
         let earliest = self
             .pending
             .keys()
@@ -1550,9 +1611,8 @@ impl Stream {
                     .get(t)
                     .map_or(now, |s| (*s + t.min_hint_interval()).max(now))
             })
-            .min()
-            .unwrap_or(now);
-        Some(earliest.max(now) + GATHER)
+            .min()?;
+        Some(earliest + GATHER)
     }
 
     async fn drive(
@@ -1564,31 +1624,35 @@ impl Stream {
             return Ended::Shutdown;
         }
         let mut beat = tokio::time::Instant::now() + heartbeat();
+        // When the changes gathered so far are due.
+        let mut held: Option<tokio::time::Instant> = None;
         loop {
             // Re-derived every turn: a re-read standing may pull it in.
             let deadline = self.deadline_instant();
-            let flush_at = self.next_flush();
+            // A later change may bring the flush forward, never put it off.
+            let flush_at = self
+                .next_flush()
+                .map(|at| held.map_or(at, |held| at.min(held)));
+            held = flush_at;
             let wake = self.wakes.values().min().copied();
             tokio::select! {
                 biased;
                 _ = tx.closed() => return Ended::ClientGone,
                 _ = shutdown.changed() => return Ended::Shutdown,
                 _ = tokio::time::sleep_until(deadline) => return Ended::Deadline,
-                msg = self.grant.rx.recv() => match msg {
-                    Ok(change) => self.absorb(change),
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Missed some: every topic may have moved.
-                        let now = SystemTime::now();
-                        for t in self.grant.topics.clone() {
-                            self.pending.insert(t, now);
-                        }
-                        self.recheck = true;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return Ended::BusClosed,
-                },
                 _ = async { tokio::time::sleep_until(flush_at.expect("guarded")).await },
                     if flush_at.is_some() =>
                 {
+                    held = None;
+                    // Read what the bus holds first, so that one flush hints
+                    // all of it.
+                    for _ in 0..self.grant.rx.len() {
+                        match self.grant.rx.try_recv() {
+                            Ok(change) => self.absorb(change),
+                            Err(TryRecvError::Lagged(_)) => self.missed_some(),
+                            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                        }
+                    }
                     match self.flush(tx).await {
                         Ok(true) => beat = tokio::time::Instant::now() + heartbeat(),
                         Ok(false) => {}
@@ -1610,8 +1674,7 @@ impl Stream {
                     let now = SystemTime::now();
                     for topic in due {
                         self.wakes.remove(&topic);
-                        let at = self.pending.entry(topic).or_insert(now);
-                        *at = (*at).max(now);
+                        self.changed(topic, now, self.seen);
                     }
                 }
                 _ = tokio::time::sleep_until(beat) => {
@@ -1626,19 +1689,54 @@ impl Stream {
                     }
                     beat = tokio::time::Instant::now() + heartbeat();
                 }
+                // Last, so that a bus which is never quiet holds up nothing
+                // above.
+                msg = self.grant.rx.recv() => match msg {
+                    Ok(change) => self.absorb(change),
+                    Err(RecvError::Lagged(_)) => self.missed_some(),
+                    Err(RecvError::Closed) => return Ended::BusClosed,
+                },
             }
         }
+    }
+
+    /// The bus dropped changes this stream had not read: every topic may have
+    /// moved.
+    fn missed_some(&mut self) {
+        let now = SystemTime::now();
+        for t in self.grant.topics.clone() {
+            self.changed(t, now, self.seen);
+        }
+        self.recheck = true;
     }
 
     fn absorb(&mut self, change: Change) {
         match change.signal {
             Signal::Changed(topic) if self.grant.topics.contains(&topic) => {
-                let at = self.pending.entry(topic).or_insert(change.at);
-                *at = (*at).max(change.at);
+                self.changed(topic, change.at, change.position.saturating_sub(1));
             }
             Signal::Changed(_) => {}
             Signal::Authority => self.recheck = true,
         }
+        self.seen = self.seen.max(change.position);
+    }
+
+    /// Record a change of `topic` to hint, the first of which comes after the
+    /// position `before`.
+    fn changed(&mut self, topic: Topic, at: SystemTime, before: u64) {
+        let held = self.pending.entry(topic).or_insert(Pending { at, before });
+        held.at = held.at.max(at);
+        held.before = held.before.min(before);
+    }
+
+    /// The position the next token may name: everything up to it has been
+    /// hinted, or was nothing to hint.
+    fn hinted_through(&self) -> u64 {
+        self.pending
+            .values()
+            .map(|p| p.before)
+            .min()
+            .map_or(self.seen, |before| before.min(self.seen))
     }
 
     /// Re-read the caller's standing; end the stream if its readable topics
@@ -1713,7 +1811,7 @@ impl Stream {
         };
         let mut wrote = false;
         for topic in due {
-            let Some(at) = self.pending.remove(&topic) else {
+            let Some(Pending { at, .. }) = self.pending.remove(&topic) else {
                 continue;
             };
             let count = if topic.is_fingerprinted() {
@@ -1730,11 +1828,7 @@ impl Stream {
                 None
             };
             self.n = self.n.saturating_add(1);
-            let token = mint_token(
-                &self.grant.signer,
-                position().max(self.grant.position),
-                self.n,
-            );
+            let token = mint_token(&self.grant.signer, self.hinted_through(), self.n);
             let Some(bytes) = self.hint(topic, at, count, &token).await else {
                 continue;
             };
@@ -1930,6 +2024,126 @@ mod tests {
         notify(Topic::Config);
         let changed = changed_since(before).expect("covered");
         assert!(changed.iter().any(|(t, _)| *t == Topic::Config));
-        assert!(changed_since(position() + 1).is_none());
+        assert!(changed_since(u64::MAX).is_none());
+    }
+
+    /// No token of a resumed stream passes a change still to be hinted: not the
+    /// first, and not one sent while another topic waits. The bus is shared with
+    /// other tests, so the stream is fed here, not from it.
+    #[tokio::test]
+    async fn a_resumed_stream_hints_the_rooms_whether_or_not_they_were_written() {
+        let vtc = crate::test_support::TestVtc::builder().build().await;
+        let signer = "did:key:zRooms";
+        let topics: BTreeSet<Topic> = [Topic::Config, Topic::Rooms, Topic::CommunityRooms].into();
+        let standing = Standing {
+            principal: signer.into(),
+            topics: topics.clone(),
+            unrestricted: true,
+            expires_at: None,
+        };
+        let token = mint_token(signer, position(), 0);
+        for (since, hinted) in [(None, false), (Some(token.as_str()), true)] {
+            let Ok(opened) = open(
+                &vtc.state,
+                signer,
+                &standing,
+                &topics,
+                since,
+                "urn:uuid:request".into(),
+                None,
+            )
+            .await
+            else {
+                panic!("the stream opens");
+            };
+            assert_eq!(opened.response["resumed"], hinted);
+            for topic in [Topic::Rooms, Topic::CommunityRooms] {
+                assert_eq!(
+                    opened.grant.backlog.iter().any(|(t, _)| *t == topic),
+                    hinted,
+                    "{topic:?}"
+                );
+                assert_eq!(
+                    opened.grant.baseline.contains_key(&topic),
+                    !hinted,
+                    "{topic:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_topic_changed_while_the_stream_opens_keeps_no_baseline() {
+        let observed = Observed {
+            count: 1,
+            digest: digest(&"seen"),
+        };
+        let mut baseline = HashMap::from([(Topic::Actions, observed), (Topic::Groups, observed)]);
+        let since = position();
+        notify(Topic::Actions);
+        forget_changed(&mut baseline, since);
+        assert!(!baseline.contains_key(&Topic::Actions));
+        forget_changed(&mut baseline, u64::MAX);
+        assert!(baseline.is_empty(), "no history to say what changed");
+    }
+
+    #[tokio::test]
+    async fn a_token_stays_before_what_is_still_to_be_hinted() {
+        let vtc = crate::test_support::TestVtc::builder().build().await;
+        let signer = "did:key:zEvents";
+        let topics: BTreeSet<Topic> = [Topic::Config, Topic::Directory].into();
+        let standing = Standing {
+            principal: signer.into(),
+            topics: topics.clone(),
+            unrestricted: true,
+            expires_at: None,
+        };
+        let since = position();
+        let token = mint_token(signer, since, 0);
+        notify(Topic::Directory);
+        let Ok(opened) = open(
+            &vtc.state,
+            signer,
+            &standing,
+            &topics,
+            Some(&token),
+            "urn:uuid:request".into(),
+            None,
+        )
+        .await
+        else {
+            panic!("the stream opens");
+        };
+        assert_eq!(redeem_token(signer, &opened.grant.first_id), Some(since));
+
+        let mut grant = opened.grant;
+        grant.backlog.clear();
+        let mut stream = Stream {
+            state: vtc.state.clone(),
+            seen: 10,
+            grant,
+            pending: HashMap::new(),
+            last_sent: HashMap::new(),
+            recheck: false,
+            wakes: HashMap::new(),
+            n: 0,
+        };
+        let change = |topic, position| Change {
+            signal: Signal::Changed(topic),
+            position,
+            at: SystemTime::now(),
+        };
+        stream.absorb(change(Topic::Members, 11));
+        assert_eq!(stream.hinted_through(), 11, "not a topic of this stream");
+        stream.absorb(change(Topic::Directory, 12));
+        stream.absorb(change(Topic::Config, 13));
+        stream.absorb(change(Topic::Directory, 14));
+        stream.pending.remove(&Topic::Config);
+        assert_eq!(stream.hinted_through(), 11, "the first of the two waits");
+        stream.pending.remove(&Topic::Directory);
+        assert_eq!(stream.hinted_through(), 14);
+        stream.missed_some();
+        stream.absorb(change(Topic::Config, 90));
+        assert_eq!(stream.hinted_through(), 14, "what was missed came after it");
     }
 }

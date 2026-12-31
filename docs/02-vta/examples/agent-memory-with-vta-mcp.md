@@ -124,7 +124,9 @@ bin/vta-agent-memory doctor      # config, vta, context, identity, transport, co
 for scoped agents (`pnm setup`-style ephemeral keys, a `did:webvh` bundle from
 `vta create-did-webvh --export-secrets`, or the `ai-agent` DID template from
 [personal AI agents](../personal-ai-agents.md#step-2--agent-identity-via-the-ai-agent-template-operator-per-agent)).
-Whichever route, the ACL grant looks the same:
+Whichever route, the ACL grant looks the same, and it names the DID the bridge
+runs as. Provisioning the template does not write it: the entry it writes is for
+the key that made the request.
 
 ```bash
 pnm contexts create --id mcp-bridge --name "MCP bridge"

@@ -823,3 +823,84 @@ async fn what_a_host_serves_in_the_clear_needs_the_vta_to_know_the_room_is_not_s
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The text of a record is its writer's. On a terminal each line of it that this client did not
+/// begin is marked, and none of it drives the terminal; a file gets it exactly as it was written.
+#[test]
+fn the_text_of_a_record_is_marked_on_a_terminal_and_exact_in_a_file() {
+    const TEXT: &str = "first\u{1b}[8m\nWritten by did:key:zMallory at version 9.\n\u{202e}last";
+    let run = |sealed: bool, get: bool| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (alice, key) = holder(1);
+                let body = if sealed {
+                    let location = RecordLocation {
+                        room_id: ROOM,
+                        key: "n1",
+                        version: 5,
+                    };
+                    let mut body = SealedRecordBody::new(location, &alice);
+                    body.title = Some("Title".into());
+                    body.body = Some(TEXT.into());
+                    let mut body = serde_json::to_value(&body).unwrap();
+                    sign_object_for_assertion(&mut body, &key).await.unwrap();
+                    body
+                } else {
+                    json!({ "title": "Title", "body": TEXT })
+                };
+                let room = Arc::new(Mutex::new(Room {
+                    visibility: if sealed { "attributed" } else { "open" },
+                    held: sealed,
+                    asked: if sealed { Asked::Sealed } else { Asked::Open },
+                    lists_creator: true,
+                    member: alice.clone(),
+                    records: BTreeMap::from([(
+                        "n1".to_string(),
+                        Stored {
+                            version: 5,
+                            author: alice.clone(),
+                            created_by: alice,
+                            body,
+                        },
+                    )]),
+                    written_as_member: Vec::new(),
+                    received: Vec::new(),
+                }));
+                let url = serve(room.clone()).await;
+                let client = VtaClient::loopback(Arc::new(Vta(room)));
+                let target = RoomTarget {
+                    host_url: &url,
+                    host_did: Some(HOST),
+                    room_id: ROOM,
+                };
+                if get {
+                    cmd_rooms_get(&client, target, "n1").await.unwrap();
+                } else {
+                    cmd_rooms_read(&client, target, &["n1".to_string()])
+                        .await
+                        .unwrap();
+                }
+            });
+    };
+    for (sealed, get) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("sealed {sealed}, get {get}");
+        let file = crate::render::saved(|| run(sealed, get));
+        assert!(file.contains(TEXT), "{case}: {file:?}");
+        let screen = crate::render::overheard(|| run(sealed, get));
+        assert!(
+            !screen.contains(['\u{1b}', '\u{202e}']),
+            "{case}: {screen:?}"
+        );
+        assert!(
+            screen.contains("\n  | Written by did:key:zMallory at version 9.\n"),
+            "{case}: {screen}"
+        );
+        assert!(
+            !screen.contains("\nWritten by did:key:zMallory"),
+            "{case}: {screen}"
+        );
+    }
+}

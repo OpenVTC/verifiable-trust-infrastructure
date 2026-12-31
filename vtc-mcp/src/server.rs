@@ -51,6 +51,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
+use vtc_client::election_rules::ElectionRules;
 use vtc_client::{VtcClient, VtcError};
 use vti_mcp_common::guard::{Decision, Guard, Risk, classify, glob_match, slug_of};
 
@@ -808,10 +809,23 @@ impl VtcMcp {
         if let Some(refusal) = self.served_refusal(operation).await {
             return Err(refusal);
         }
-        outcome(
+        let election = (slug_of(operation) == Some("vtc/elections/show")).then(|| {
+            payload["electionId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        });
+        let answer = outcome(
             self.health
                 .observe(client.send_task(operation, payload).await),
-        )
+        )?;
+        // An election answered in a way that contradicts itself is not passed on, such as a small
+        // group vote not said to be one (vtc/elections/show/0.9), nor another one than was asked for.
+        if let Some(id) = election {
+            ElectionRules::shown(&answer, &id, client.vtc_did())
+                .map_err(|why| outcome(Err(VtcError::MalformedElection(why))).unwrap_err())?;
+        }
+        Ok(answer)
     }
 
     /// The refusal for an operation the community said it does not serve;

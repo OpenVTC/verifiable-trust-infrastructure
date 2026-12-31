@@ -96,9 +96,7 @@ impl PurposeVmResolver for Published {
         did: &str,
         purpose: ProofPurpose,
     ) -> Result<Vec<KeyType>, DataIntegrityError> {
-        Ok(crate::trust_task_proof::purpose::published_key_types(
-            &self.doc, did, purpose,
-        ))
+        crate::trust_task_proof::purpose::read_published_key_types(&self.doc, did, purpose)
     }
 
     fn can_refresh(&self) -> bool {

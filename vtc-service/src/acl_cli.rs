@@ -12,7 +12,8 @@
 //! (ACL plugin), `cnm`, or the signed `acl/*` Trust Tasks.
 
 use crate::store::keyspaces;
-use vta_sdk::display_name::{NameBook, NameSource, shorten_did};
+use vta_sdk::display_name::{NameBook, NameSource};
+use vti_common::terminal::shown;
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -59,21 +60,36 @@ pub async fn run_acl_list(config_path: Option<PathBuf>) -> CliResult {
     for e in &entries {
         book.insert_opt(&e.did, e.label.as_deref(), NameSource::AclLabel);
     }
-    let show_names = book.names_any(entries.iter().map(|e| e.did.as_str()));
-
-    let now = now_epoch();
-    if show_names {
-        println!(
-            "   {:<24} {:<44} {:<14} {:<12} ADMINISTRATION",
-            "NAME", "DID", "ROLE", "EXPIRES"
-        );
-    } else {
-        println!(
-            "   {:<44} {:<14} {:<12} ADMINISTRATION",
-            "DID", "ROLE", "EXPIRES"
-        );
+    for line in list_lines(&entries, &book, now_epoch()) {
+        println!("{line}");
     }
-    for e in &entries {
+    println!(
+        "\n{} entr{}.",
+        entries.len(),
+        if entries.len() == 1 { "y" } else { "ies" }
+    );
+    Ok(())
+}
+
+/// The table: a heading, then one line per entry. DIDs are printed whole,
+/// because `vtc acl remove --did` takes nothing less.
+fn list_lines(entries: &[VtcAclEntry], book: &NameBook, now: u64) -> Vec<String> {
+    let show_names = book.names_any(entries.iter().map(|e| e.did.as_str()));
+    let did_width = entries
+        .iter()
+        .map(|e| shown(&e.did).chars().count())
+        .max()
+        .unwrap_or(0);
+    let line = |name: &str, did: &str, role: &str, expires: &str, administration: &str| {
+        let name = if show_names {
+            format!("{name:<24} ")
+        } else {
+            String::new()
+        };
+        format!("   {name}{did:<did_width$} {role:<14} {expires:<12} {administration}")
+    };
+    let mut lines = vec![line("NAME", "DID", "ROLE", "EXPIRES", "ADMINISTRATION")];
+    for e in entries {
         let expires = match e.expires_at {
             None => "never".to_string(),
             Some(t) if t <= now => "EXPIRED".to_string(),
@@ -83,34 +99,15 @@ pub async fn run_acl_list(config_path: Option<PathBuf>) -> CliResult {
         // for a community administrator holding its full ceiling, "nothing"
         // for an entry with no administrative role (#746 class: never let two
         // different authorities print alike).
-        let contexts = describe_authority(&e.admin);
-        let did = shorten_did(&e.did);
-        if show_names {
-            let name = book.name_of(&e.did).unwrap_or_else(|| "\u{2014}".into());
-            println!(
-                "   {:<24} {:<44} {:<14} {:<12} {}",
-                name,
-                did,
-                e.role.to_string(),
-                expires,
-                contexts
-            );
-        } else {
-            println!(
-                "   {:<44} {:<14} {:<12} {}",
-                did,
-                e.role.to_string(),
-                expires,
-                contexts
-            );
-        }
+        lines.push(line(
+            &shown(&book.name_of(&e.did).unwrap_or_else(|| "\u{2014}".into())),
+            &shown(&e.did),
+            &e.role.to_string(),
+            &shown(&expires),
+            &shown(&describe_authority(&e.admin)),
+        ));
     }
-    println!(
-        "\n{} entr{}.",
-        entries.len(),
-        if entries.len() == 1 { "y" } else { "ies" }
-    );
-    Ok(())
+    lines
 }
 
 /// `vtc acl add` — create or overwrite the ACL entry for a DID.
@@ -218,9 +215,9 @@ pub async fn run_acl_add(args: AclAddArgs) -> CliResult {
     println!(
         "{} ACL entry for {} (role {}; {}).",
         if existed { "Updated" } else { "Added" },
-        args.did,
-        entry.role,
-        describe_authority(&entry.admin)
+        shown(&args.did),
+        shown(&entry.role.to_string()),
+        shown(&describe_authority(&entry.admin))
     );
     Ok(())
 }
@@ -277,7 +274,8 @@ pub fn describe_authority(admin: &AdminAuthority) -> String {
     }
 }
 
-/// `vtc acl remove` — delete the ACL entry for a DID.
+/// `vtc acl remove` — delete the ACL entry for a DID. An error when there is
+/// none, so that a mistyped or shortened DID never passes for a removal.
 pub async fn run_acl_remove(config_path: Option<PathBuf>, did: String) -> CliResult {
     let config = AppConfig::load(config_path)?;
     // Encrypted keyspaces open under the storage key (SEC-4254), derived from
@@ -296,11 +294,18 @@ pub async fn run_acl_remove(config_path: Option<PathBuf>, did: String) -> CliRes
         Err(_) => true,
     };
     if !present {
-        println!("No ACL entry for {did} — nothing to remove.");
+        let mut refusal = format!(
+            "no ACL entry for {did}, so nothing was removed. The DID has to be whole, as \
+             `vtc acl list` prints it.",
+            did = shown(&did)
+        );
         if let Some(now) = crate::acl::moves::moved_to(&acl_ks, &did).await? {
-            println!("The entry it had has moved to a new key and is now {now}.");
+            refusal.push_str(&format!(
+                " The entry it had has moved to a new key and is now {now}.",
+                now = shown(&now)
+            ));
         }
-        return Ok(());
+        return Err(refusal.into());
     }
     // A departure (VTI-ACL-074): what the entry wrote is suspended in the
     // batch that removes it, for an administrator to re-establish or let lapse.
@@ -309,7 +314,8 @@ pub async fn run_acl_remove(config_path: Option<PathBuf>, did: String) -> CliRes
         println!(
             "Suspended {} dependant(s) {did} wrote; an administrator can re-establish them \
              (acl/suspended/re-establish/0.1) before they are withdrawn.",
-            suspended.len()
+            suspended.len(),
+            did = shown(&did)
         );
     }
     // Their admissions to the community's rooms are owed a removal, which the daemon's
@@ -327,12 +333,58 @@ pub async fn run_acl_remove(config_path: Option<PathBuf>, did: String) -> CliRes
     crate::install::record_offline_acl_write(&store, "vtc acl remove", "remove", &did, None, &[])
         .await?;
     store.persist().await?;
-    println!("Removed ACL entry for {did}.");
+    println!("Removed ACL entry for {did}.", did = shown(&did));
     if owed > 0 {
         println!(
             "{did} is owed removal from {owed} room(s) the community owns; the daemon removes \
-             them when it next runs."
+             them when it next runs.",
+            did = shown(&did)
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_prints_every_did_whole() {
+        let dids = [
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            "did:webvh:QmZ3sJ8kLmN4pQrStUvWxYz1234567890abcdefghijkl:community.example.com:members:alice",
+        ];
+        let mut entries: Vec<VtcAclEntry> = dids
+            .iter()
+            .map(|did| VtcAclEntry {
+                did: (*did).into(),
+                role: VtcRole::Member,
+                label: None,
+                admin: AdminAuthority::none(),
+                delegated_by: None,
+                created_at: 0,
+                created_by: "test".into(),
+                updated_at: None,
+                updated_by: None,
+                expires_at: None,
+                resource_grants: Vec::new(),
+                group_grants: Vec::new(),
+                label_set_by_subject: false,
+                lineage: Default::default(),
+                suspension: None,
+            })
+            .collect();
+        for label in [None, Some("Alice".to_string())] {
+            entries[1].label = label;
+            let mut book = NameBook::new();
+            for e in &entries {
+                book.insert_opt(&e.did, e.label.as_deref(), NameSource::AclLabel);
+            }
+            let lines = list_lines(&entries, &book, 1);
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            for (line, did) in lines[1..].iter().zip(dids) {
+                assert!(line.split_whitespace().any(|w| w == did), "{line}");
+            }
+        }
+    }
 }

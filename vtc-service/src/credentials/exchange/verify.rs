@@ -57,7 +57,11 @@ pub struct VerifiedPresentation {
     pub issuer_did: String,
     /// The proven holder DID — the `did:key` of the `cnf.jwk` key whose kb-jwt
     /// signature verified against `expected_aud` + `expected_nonce`. An
-    /// Ed25519, P-256 (`did:key:zDn…`) or secp256k1 (`did:key:zQ3s…`) key.
+    /// Ed25519, P-256 (`did:key:zDn…`) or secp256k1 (`did:key:zQ3s…`) key. For
+    /// a Data Integrity VP, the DID its holder proof is by. A bbs-2023 proof
+    /// proves no key of the DID it names: one becomes a `VerifiedPresentation`
+    /// only when the document that carried it is signed by that DID, and the
+    /// holder is then that signer.
     pub holder_did: String,
     /// The credential type (`vct`), if present.
     pub vct: Option<String>,
@@ -65,8 +69,9 @@ pub struct VerifiedPresentation {
     pub claims: Value,
     /// Whether the presenter **cryptographically proved control of the holder
     /// key** (so the presenter *is* the subject), versus mere possession of the
-    /// credential. True for SD-JWT-VC (`kb-jwt`), DI VP (holder proof), and
-    /// holder-bound **bbs-2023 pseudonym** proofs; **false** for a basic
+    /// credential. True for SD-JWT-VC (`kb-jwt`), a DI VP's credential whose
+    /// subject is the DID its holder proof is by, and a **bbs-2023 pseudonym**
+    /// proof, which its subject signed the document for; **false** for a basic
     /// (possession-based) bbs-2023 derived proof. A join policy can require this
     /// (see the `holder_bound` fact) for sensitive communities.
     pub holder_bound: bool,
@@ -490,19 +495,48 @@ pub async fn verify_vp_token_with_anchors(
     anchors: &X509TrustAnchors,
     now: SystemTime,
 ) -> Result<VerifiedPresentationSet, AppError> {
+    verify_vp_token_from(
+        vp_token,
+        expected_aud,
+        expected_nonce,
+        did_resolver,
+        anchors,
+        now,
+        None,
+    )
+    .await
+}
+
+/// [`verify_vp_token_with_anchors`] for a `vp_token` that arrived in a document
+/// signed by `document_signer`, the DID whose key was proved for it. Only then
+/// can a bbs-2023 proof count: it proves no key of the DID it names, so that DID
+/// must be the signer. With `None` every bbs-2023 proof is refused.
+pub(crate) async fn verify_vp_token_from(
+    vp_token: &Value,
+    expected_aud: &str,
+    expected_nonce: &str,
+    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    anchors: &X509TrustAnchors,
+    now: SystemTime,
+    document_signer: Option<&str>,
+) -> Result<VerifiedPresentationSet, AppError> {
     // Flatten the vp_token into the individual presentation values to verify.
     let entries = flatten_vp_token(vp_token)?;
+    // Before any is checked: each can cost a DID resolution and a status list fetch.
+    crate::join::refuse_excess_credentials(entries.iter().copied())
+        .map_err(AppError::Validation)?;
 
     let mut presentations = Vec::with_capacity(entries.len());
     let mut holder: Option<String> = None;
     for entry in entries {
-        let verified = verify_presentation_entry(
+        let verified = verify_entry_from(
             entry,
             expected_aud,
             expected_nonce,
             did_resolver,
             anchors,
             now,
+            document_signer,
         )
         .await?;
         for v in verified {
@@ -547,9 +581,40 @@ pub async fn verify_presentation_entry(
     anchors: &X509TrustAnchors,
     now: SystemTime,
 ) -> Result<Vec<VerifiedPresentation>, AppError> {
+    verify_entry_from(
+        entry,
+        expected_aud,
+        expected_nonce,
+        did_resolver,
+        anchors,
+        now,
+        None,
+    )
+    .await
+}
+
+/// [`verify_presentation_entry`] for a document signed by `document_signer`, as
+/// [`verify_vp_token_from`] takes it.
+async fn verify_entry_from(
+    entry: &Value,
+    expected_aud: &str,
+    expected_nonce: &str,
+    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    anchors: &X509TrustAnchors,
+    now: SystemTime,
+    document_signer: Option<&str>,
+) -> Result<Vec<VerifiedPresentation>, AppError> {
     if entry.is_object() {
         if is_bbs_2023_presentation(entry) {
-            verify_bbs_dispatch(entry, expected_aud, expected_nonce, did_resolver, now).await
+            verify_bbs_dispatch(
+                entry,
+                expected_aud,
+                expected_nonce,
+                did_resolver,
+                now,
+                document_signer,
+            )
+            .await
         } else {
             verify_di_vp(entry, expected_aud, expected_nonce, did_resolver, now).await
         }
@@ -782,9 +847,11 @@ pub(super) async fn verify_di_vp_with(
             issuer_did,
             holder_did: holder_did.clone(),
             vct,
-            // A DI VP carries a holder `DataIntegrityProof` — the presenter proved
-            // control of the holder key.
-            holder_bound: true,
+            // The VP's proof shows who presents the credential; its subject says
+            // whom it is about. Bound to the holder only when they are one.
+            holder_bound: vc
+                .get("credentialSubject")
+                .is_some_and(|subject| subject_is(subject, &holder_did)),
             claims: vc.get("credentialSubject").cloned().unwrap_or(Value::Null),
             credential_status,
             task_context,
@@ -796,12 +863,29 @@ pub(super) async fn verify_di_vp_with(
     Ok(out)
 }
 
+/// Whether a W3C `credentialSubject` is `did` ([`same_did`]). A subject without
+/// an `id`, and a list of subjects, is nobody in particular.
+pub(crate) fn subject_is(subject: &Value, did: &str) -> bool {
+    subject
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| same_did(id, did))
+}
+
+/// Whether two references name the same DID: neither a fragment nor the `src` of
+/// a `did:scid` makes another one (VTI-KEY-160). A `did:webvh` and a `did:scid`
+/// are never the same, even for one log (VTI-KEY-164).
+pub(crate) fn same_did(a: &str, b: &str) -> bool {
+    use vta_sdk::did_scid::identity;
+    identity(a) == identity(b)
+}
+
 /// True iff `entry` is a `bbs-2023` derived-proof presentation — a JSON VC whose
 /// `proof.cryptosuite` is `bbs-2023`. Used to route a vp_token entry to the BBS
 /// verifier rather than the eddsa-jcs Data-Integrity VP path. Pure JSON
 /// inspection, so it works (to produce a clean error) even without the `bbs`
 /// feature.
-fn is_bbs_2023_presentation(entry: &Value) -> bool {
+pub(crate) fn is_bbs_2023_presentation(entry: &Value) -> bool {
     entry
         .get("proof")
         .and_then(|p| p.get("cryptosuite"))
@@ -810,23 +894,53 @@ fn is_bbs_2023_presentation(entry: &Value) -> bool {
 }
 
 /// Dispatch a detected bbs-2023 presentation to the verifier, or fail cleanly
-/// when the crate was built without the `bbs` feature.
+/// when the crate was built without the `bbs` feature. Refused unless
+/// `document_signer` is the DID it names, before anything is resolved.
 async fn verify_bbs_dispatch(
     entry: &Value,
     expected_aud: &str,
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
     now: SystemTime,
+    document_signer: Option<&str>,
 ) -> Result<Vec<VerifiedPresentation>, AppError> {
     #[cfg(feature = "bbs")]
     {
+        let holder = document_signer
+            .filter(|signer| {
+                entry
+                    .get("credentialSubject")
+                    .is_some_and(|subject| subject_is(subject, signer))
+            })
+            .ok_or_else(|| {
+                AppError::Validation(
+                    "a bbs-2023 proof does not prove a key of the DID it names: it is accepted \
+                     only in a `credential-exchange/present` signed by that DID"
+                        .into(),
+                )
+            })?;
         Ok(vec![
-            verify_bbs_presentation(entry, expected_aud, expected_nonce, did_resolver, now).await?,
+            verify_bbs_presentation(
+                entry,
+                expected_aud,
+                expected_nonce,
+                did_resolver,
+                now,
+                holder,
+            )
+            .await?,
         ])
     }
     #[cfg(not(feature = "bbs"))]
     {
-        let _ = (entry, expected_aud, expected_nonce, did_resolver, now);
+        let _ = (
+            entry,
+            expected_aud,
+            expected_nonce,
+            did_resolver,
+            now,
+            document_signer,
+        );
         Err(AppError::Validation(
             "a bbs-2023 presentation was received but this VTC was built without the `bbs` \
              feature"
@@ -899,17 +1013,18 @@ fn bbs_inspect_derived_proof(vc: &Value) -> Result<(Vec<u8>, bool), AppError> {
 /// The issuer's BLS12-381 G2 key resolves from its DID (the proof's
 /// `verificationMethod`, bound to `issuer`).
 ///
-/// **Holder semantics — two modes, by proof kind:**
-/// - A **basic** derived proof (`0xd95d03`) carries **no holder-key binding** —
-///   it is unlinkable and possession-based. The applicant (`holder_did`) is taken
-///   to be the **disclosed `credentialSubject.id`** (a mandatory-disclosed claim),
-///   and [`VerifiedPresentation::holder_bound`] is `false`.
-/// - A **pseudonym** derived proof (`0xd95d09`) is holder-bound: the holder proves
-///   knowledge of the link secret committed at issuance, bound to a per-verifier
-///   context. We verify it against `expected_aud` as the `verifier_id` (so the
-///   pseudonym is stable per verifier, unlinkable across verifiers), and
-///   `holder_bound` is `true`. The join policy can require this for sensitive
-///   communities (see the `holder_bound` fact).
+/// **Holder semantics:** neither proof kind proves a key of the DID the
+/// credential names, so `holder` is the DID that signed the document carrying
+/// the proof, and the caller has checked that it is the disclosed
+/// `credentialSubject.id` (a mandatory-disclosed claim). By proof kind:
+/// - A **basic** derived proof (`0xd95d03`) is unlinkable and possession-based:
+///   [`VerifiedPresentation::holder_bound`] is `false`.
+/// - A **pseudonym** derived proof (`0xd95d09`) also proves knowledge of the link
+///   secret committed at issuance, bound to a per-verifier context. We verify it
+///   against `expected_aud` as the `verifier_id` (so the pseudonym is stable per
+///   verifier, unlinkable across verifiers), and `holder_bound` is `true`. The
+///   join policy can require this for sensitive communities (see the
+///   `holder_bound` fact).
 #[cfg(feature = "bbs")]
 async fn verify_bbs_presentation(
     vc: &Value,
@@ -917,6 +1032,7 @@ async fn verify_bbs_presentation(
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
     now: SystemTime,
+    holder: &str,
 ) -> Result<VerifiedPresentation, AppError> {
     use affinidi_bbs::PublicKey;
     use affinidi_data_integrity::bbs_2023_transform;
@@ -981,18 +1097,6 @@ async fn verify_bbs_presentation(
     }
     check_w3c_temporal(vc, now)?;
 
-    let holder_did = vc
-        .get("credentialSubject")
-        .and_then(|s| s.get("id"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| {
-            AppError::Validation(
-                "bbs-2023 presentation discloses no `credentialSubject.id` (the applicant); \
-                 the subject id must be a mandatory-disclosed claim"
-                    .into(),
-            )
-        })?;
     let vct = crate::credentials::ingress::concrete_type(vc);
     let credential_status = extract_credential_status(vc);
     // A derived proof reveals only what the issuer made mandatory-disclosed plus
@@ -1004,7 +1108,7 @@ async fn verify_bbs_presentation(
 
     Ok(VerifiedPresentation {
         issuer_did,
-        holder_did,
+        holder_did: holder.to_string(),
         vct,
         // `true` only for a pseudonym (holder-bound) proof; a basic derived proof
         // is possession-based.

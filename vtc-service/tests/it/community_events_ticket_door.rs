@@ -286,6 +286,11 @@ async fn presentation(holder: &Party, vc: &Value, request: &Value) -> Value {
 async fn present(tv: &TestVtc, session_id: &str, holder: &Party, vc: &Value) -> StatusCode {
     let request = request_object(tv, session_id).await;
     let vp = presentation(holder, vc, &request).await;
+    answer(tv, session_id, &request, vp).await
+}
+
+/// The wallet answers `session_id`'s `request` with `vp`. Returns the HTTP status of the post.
+async fn answer(tv: &TestVtc, session_id: &str, request: &Value, vp: Value) -> StatusCode {
     let body = json!({ "vp_token": { "ticket": [vp] }, "state": request["state"] });
     let key = &request["client_metadata"]["jwks"]["keys"][0];
     let jwe = encrypt_compact(
@@ -793,4 +798,52 @@ async fn vti_evt_195_a_series_ticket_admits_once_per_occurrence() {
         2,
         "one check-in per occurrence"
     );
+}
+
+/// VTI-EVT-170: a ticket admits whoever proves its subject's key. A bbs-2023 document around it
+/// proves no key of the DID it names, so it is no valid ticket.
+#[cfg(feature = "bbs")]
+#[tokio::test]
+async fn vti_evt_170_a_bbs_document_is_no_valid_ticket() {
+    use crate::common::bbs::{Issuer, KINDS};
+    let tv = community().await;
+    let chair = admin(&tv).await;
+    let bbs = Issuer::new();
+    for kind in KINDS {
+        let alice = member(&tv).await;
+        let mut identity = Party::new();
+        identity.did = bbs.did.clone();
+        let id = published(
+            &tv,
+            &chair,
+            json!({ "title": "Gala", "when": when_in(7), "tickets": true }),
+        )
+        .await;
+        give_identity(&tv, &id, &identity).await;
+        going(&tv, &alice, &id, None).await;
+        let entry = entry_of(&tv, &alice).await;
+        let mut vc = ticket(&tv, &id, &entry, &alice, &identity).await;
+        vc["@context"] = json!(["https://www.w3.org/ns/credentials/v2", {
+            "EventTicketCredential": "https://community.example/terms#Ticket",
+            "event": { "@id": "https://community.example/terms#event", "@type": "@json" },
+            "verifiableCredential": {
+                "@id": "https://community.example/terms#credentials", "@type": "@json"
+            },
+        }]);
+        vc.as_object_mut().unwrap().remove("proof");
+        vc["verifiableCredential"] = json!([{ "id": vc["id"] }]);
+
+        let session = open(&tv, &chair, json!({ "eventId": id })).await;
+        let request = request_object(&tv, &session).await;
+        let vp = bbs.presented(
+            kind,
+            vc,
+            request["nonce"].as_str().unwrap(),
+            request["client_id"].as_str().unwrap(),
+        );
+        answer(&tv, &session, &request, vp).await;
+        let (_, doc) = door_status(&tv, &chair, &session).await;
+        assert_eq!(payload(&doc)["state"], "refused", "{kind:?}: {doc}");
+        assert_eq!(payload(&doc)["refusal"], "ticketInvalid", "{kind:?}: {doc}");
+    }
 }

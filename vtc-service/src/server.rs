@@ -502,11 +502,10 @@ pub async fn run(
     store: Store,
     secret_store: Box<dyn SecretStore>,
 ) -> Result<(), AppError> {
-    boot(config, store, secret_store, None).await.map(|_| ())
+    boot(config, store, secret_store, None, PoisonExit::default())
+        .await
+        .map(|_| ())
 }
-
-/// Who the audit log names for an import run on the host, where nobody signs.
-const OFFLINE_IMPORT_ACTOR: &str = "system:offline-backup-import";
 
 /// `vtc admin import-backup`: bring the service up over `store` as [`run`] does, import `envelope`
 /// with what the running service's own import checks, marks and audits, and return without
@@ -523,7 +522,8 @@ pub async fn import_backup_offline(
     envelope: &crate::backup::BackupEnvelope,
     password: &str,
 ) -> Result<crate::backup::ImportResult, AppError> {
-    boot(config, store, secret_store, Some((envelope, password)))
+    let import = Some((envelope, password));
+    boot(config, store, secret_store, import, PoisonExit::default())
         .await?
         .ok_or_else(|| AppError::Internal("the service came up without importing".into()))
 }
@@ -534,6 +534,7 @@ async fn boot(
     store: Store,
     secret_store: Box<dyn SecretStore>,
     import: Option<(&crate::backup::BackupEnvelope, &str)>,
+    poison_exit: PoisonExit,
 ) -> Result<Option<crate::backup::ImportResult>, AppError> {
     // Before anything verifies: retired cryptosuites (VTI-KEY-013).
     config.crypto.apply()?;
@@ -678,6 +679,8 @@ async fn boot(
     let badge_images_ks = at_rest.keyspace(keyspaces::BADGE_IMAGES)?;
     let oid4vp_keys_ks = at_rest.keyspace(keyspaces::OID4VP_KEYS)?;
     let oid4vp_sessions_ks = at_rest.keyspace(keyspaces::OID4VP_SESSIONS)?;
+    #[cfg(feature = "bbs")]
+    crate::oid4vp::session::mark_bound_since(&oid4vp_sessions_ks, vti_rooms::clock::now()).await?;
     let backup_bundles_ks = at_rest.keyspace(keyspaces::BACKUP_BUNDLES)?;
     let schemas_ks = at_rest.keyspace(keyspaces::SCHEMAS)?;
     // Seed the schema store with the built-in catalog Issues types (idempotent;
@@ -1188,6 +1191,10 @@ async fn boot(
     if seeded > 0 {
         info!(seeded, "default join criteria registered");
     }
+    // A warning only: the community may mean to register a predicate later.
+    if let Err(e) = crate::schemas::warn_about_criteria(&schemas_ks, &endorsement_types_ks).await {
+        warn!(error = %e, "could not check what the join criteria ask for");
+    }
 
     // The local GeoIP database, if configured (base design §12.6). Advisory:
     // a file that cannot be read is a warning and every location "unknown",
@@ -1315,7 +1322,7 @@ async fn boot(
     if let Some((envelope, password)) = import {
         let imported = crate::backup::ops::import_inner(
             &state,
-            OFFLINE_IMPORT_ACTOR,
+            crate::backup::ImportedBy::Operator,
             envelope,
             password,
             true,
@@ -2191,6 +2198,11 @@ async fn boot(
             .await;
     }
 
+    // A poisoned store refuses every write until it is reopened: stop with an
+    // error, for the supervisor to start the VTC again.
+    let poison_watch =
+        PoisonWatch::spawn(state.readiness.clone(), poison_exit, shutdown_tx.clone())?;
+
     // Spawn three named OS threads
     let mut rest_shutdown_rx = shutdown_rx.clone();
     let rest_state = state.clone();
@@ -2286,6 +2298,8 @@ async fn boot(
     if any_panic {
         return Err(AppError::Internal("one or more threads panicked".into()));
     }
+
+    poison_watch.outcome()?;
 
     info!("server shut down");
     Ok(None)
@@ -3209,6 +3223,7 @@ async fn build_website_state(
     })
 }
 
+use vti_common::health::{PoisonExit, PoisonWatch};
 use vti_common::runtime::shutdown_signal;
 
 /// How a wait for a background task's published handle ended.
@@ -3286,7 +3301,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                 command: "vtc admin emergency-bootstrap".into(),
                 action: "emergencyBootstrap".into(),
                 // The recovery DID it installed, then the administrators it
-                // wiped (`vtc/operator/offline-write/0.2` `dids`).
+                // wiped (`vtc/operator/offline-write/0.3` `dids`).
                 dids: pending.dids.clone(),
                 operator_host: pending.operator_hostname.clone(),
                 invoked_at: pending.invoked_at,
@@ -3342,6 +3357,17 @@ pub async fn audit_offline_break_glass(state: &AppState) {
         }
     };
     for (key, w) in writes {
+        // A released binding changes nobody's access, so it is no
+        // `offline-write/0.3` and there is nothing to acknowledge: its audit
+        // row is the record, and the marker is kept until that is written.
+        if w.action == crate::members::pseudonym::RELEASE_ACTION {
+            if audit_offline_change(state, &w).await
+                && let Err(e) = state.install_store.clear_break_glass(key).await
+            {
+                error!(error = %e, "could not clear a break-glass marker");
+            }
+            continue;
+        }
         let write = OperatorWrite {
             marker: format!("break-glass:{}", String::from_utf8_lossy(&key)),
             command: w.command.clone(),
@@ -3363,27 +3389,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                     "an offline change (break-glass) was made since the daemon last ran \
                      — auditing now and raising it for every administrator to acknowledge",
                 );
-                if let Some(writer) = state.audit_writer.as_ref()
-                    && let Err(e) = writer
-                        .write(
-                            "did:key:vtc-break-glass",
-                            Some(&w.did),
-                            vtc_audit::AuditEvent::AclBreakGlassWritten(
-                                vtc_audit::BreakGlassAclData {
-                                    command: w.command.clone(),
-                                    action: w.action.clone(),
-                                    did: w.did.clone(),
-                                    role: w.role.clone(),
-                                    contexts: w.contexts.clone(),
-                                    operator_hostname: w.operator_hostname.clone(),
-                                    invoked_at: w.invoked_at,
-                                },
-                            ),
-                        )
-                        .await
-                {
-                    error!(error = %e, "failed to emit AclBreakGlassWritten envelope");
-                }
+                audit_offline_change(state, &w).await;
                 if let Err(e) = raise_operator_item(state, &write).await {
                     error!(error = %e, "could not raise an offline write for acknowledgement; kept for the next boot");
                     continue;
@@ -3398,6 +3404,33 @@ pub async fn audit_offline_break_glass(state: &AppState) {
             error!(error = %e, "could not clear a break-glass marker");
         }
     }
+}
+
+/// Write the audit row of a change an offline command made. Returns whether it
+/// was written.
+async fn audit_offline_change(state: &AppState, w: &crate::install::PendingBreakGlassAcl) -> bool {
+    let Some(writer) = state.audit_writer.as_ref() else {
+        return false;
+    };
+    let written = writer
+        .write(
+            "did:key:vtc-break-glass",
+            Some(&w.did),
+            vtc_audit::AuditEvent::AclBreakGlassWritten(vtc_audit::BreakGlassAclData {
+                command: w.command.clone(),
+                action: w.action.clone(),
+                did: w.did.clone(),
+                role: w.role.clone(),
+                contexts: w.contexts.clone(),
+                operator_hostname: w.operator_hostname.clone(),
+                invoked_at: w.invoked_at,
+            }),
+        )
+        .await;
+    if let Err(e) = &written {
+        error!(error = %e, "failed to emit AclBreakGlassWritten envelope");
+    }
+    written.is_ok()
 }
 
 #[cfg(test)]
@@ -3537,6 +3570,78 @@ mod p0_10_timeout_tests {
 }
 
 #[cfg(test)]
+mod poisoned_store_tests {
+    use super::*;
+    use crate::keys::seed_store::PlaintextSecretStore;
+    use vti_common::config::{FjallTuning, StoreConfig};
+
+    /// The VTC, started as its binary starts it, returns an error once its
+    /// store has been poisoned for the grace time; `main` exits 1 on it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_vtc_with_a_poisoned_store_stops_with_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let mut tuning = FjallTuning::default();
+        tuning.write_buffer = Some(1024 * 1024);
+        let store = Store::open_with(
+            &StoreConfig {
+                data_dir: data_dir.clone(),
+            },
+            &tuning,
+        )
+        .unwrap();
+        let mut config: AppConfig = toml::from_str("").unwrap();
+        config.config_path = root.path().join("config.toml");
+        config.store.data_dir = data_dir.clone();
+        config.server.host = "127.0.0.1".into();
+        // Taken from the kernel and freed again: `boot` binds what it is given.
+        config.server.port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let livez = format!("http://127.0.0.1:{}/livez", config.server.port);
+        let writes = store.keyspace(keyspaces::CONFIG).unwrap();
+
+        let vtc = tokio::spawn(boot(
+            config,
+            store,
+            Box::new(PlaintextSecretStore::new(root.path())),
+            None,
+            PoisonExit {
+                check_every: Duration::from_millis(50),
+                grace: Duration::from_secs(1),
+                // Never within the test: it would end the test runner.
+                shutdown_limit: Duration::from_secs(3600),
+            },
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !reqwest::get(&livez).await.is_ok_and(|r| r.status() == 200) {
+            assert!(!vtc.is_finished(), "the VTC did not start");
+            assert!(std::time::Instant::now() < deadline, "no answer on /livez");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        std::fs::remove_dir_all(&data_dir).unwrap();
+        for n in 0..4_096u32 {
+            if writes
+                .insert_raw(format!("fill:{n}").into_bytes(), vec![7u8; 1024])
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+
+        let ended = tokio::time::timeout(Duration::from_secs(60), vtc)
+            .await
+            .expect("the VTC did not stop")
+            .unwrap();
+        let err = ended.expect_err("a poisoned store is not a clean stop");
+        assert!(err.to_string().contains("poisoned"), "{err}");
+    }
+}
+
+#[cfg(test)]
 mod p0_9_init_auth_tests {
     //! P0.9: a configured-but-broken identity must fail the boot hard, while
     //! a daemon with no `vtc_did` still boots degraded for first-run setup.
@@ -3598,6 +3703,50 @@ mod p0_9_init_auth_tests {
             tuple.0.is_none() && tuple.2.is_none(),
             "degraded boot yields no resolver / jwt keys"
         );
+    }
+
+    /// A start says what the stored join criteria ask for that the community has
+    /// not registered. The import, which the envelope fails, ends the start
+    /// before anything is served.
+    #[tokio::test]
+    async fn a_start_warns_about_a_criterion_with_an_unregistered_predicate() {
+        use crate::schemas::{AcceptsCriterion, Admission, CredentialIssuers, store_accepts};
+        let own = "https://community.example/predicates/at-start/1";
+        let (store, dir) = temp_store();
+        let mut c = AcceptsCriterion::new("residents", Admission::Automatic, "did:key:zAdmin");
+        c.query = Some(serde_json::json!({ "credentials": [{
+            "id": "s", "format": "dc+sd-jwt", "meta": { "vct_values": ["MembershipCredential"] },
+            "claims": [{ "path": ["predicate"], "values": [own] }]
+        }] }));
+        c.credential_issuers = Some(CredentialIssuers::Any);
+        let schemas_ks = store.keyspace(keyspaces::SCHEMAS).unwrap();
+        crate::schemas::seed_default_issues(&schemas_ks)
+            .await
+            .unwrap();
+        store_accepts(&schemas_ks, &c).await.unwrap();
+        let mut config = config_with_did(None);
+        config.store.data_dir = dir.path().to_path_buf();
+        config.config_path = dir.path().join("config.toml");
+        let envelope = serde_json::from_value(serde_json::json!({
+            "version": 0, "format": "none", "createdAt": "2026-01-01T00:00:00Z",
+            "sourceVersion": "0", "includesAudit": false, "ciphertext": "",
+            "kdf": { "algorithm": "none", "salt": "", "mCost": 0, "tCost": 0, "pCost": 0 },
+            "encryption": { "algorithm": "none", "nonce": "" }
+        }))
+        .unwrap();
+
+        let logs = crate::test_support::CapturedWarnings::start();
+        let started = boot(
+            config,
+            store,
+            Box::new(ErroringStore),
+            Some((&envelope, "password")),
+            PoisonExit::default(),
+        )
+        .await;
+        assert!(started.is_err(), "the envelope is no backup");
+        let logs = logs.text();
+        assert!(logs.contains(own), "{logs}");
     }
 
     #[tokio::test]

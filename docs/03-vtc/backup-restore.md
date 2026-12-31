@@ -150,7 +150,19 @@ election created since the community's backup: create it under another one. Keep
 create an election from outside the community, so that you can tell which these are.
 
 From the start of an import until one completes, the community issues no ticket and creates no
-election.
+election, and no backup can be exported from it.
+
+### Signing keys from an environment variable
+
+A backup restores the community's signing keys into the secret backend the service is configured
+with. With the `config` backend they go into `config.toml`, and `VTC_SECRETS_SECRET` overrides that
+file at every start. So where the variable is set and the backup holds other keys, the import is
+refused before anything is changed. Move the variable's value to `secret` under `[secrets]`, unset
+the variable, restart the service if it is running, and import again.
+
+A command run on the host, such as `vtc admin import-backup` or `vtc keys refresh`, sees only the
+environment it is started with. Give it the variables of the service: one that is set only in the
+service's unit or container cannot be noticed.
 
 ### Interrupted imports
 
@@ -170,7 +182,9 @@ host, as the user the service runs as:
 
 `vtc admin import-backup` makes the checks the service's own import makes, closes ticket issuance
 on the same elections, and writes the same audit entries, with `system:offline-backup-import` as
-the actor. It needs what the service needs to start: its configuration, its data directory and its
+the actor. It also raises an item in the action list that every administrator of the restored
+community is asked to acknowledge (VTI-VTC-023), since nobody approved the import there. It needs
+what the service needs to start: its configuration, its data directory and its
 secret store. It asks for no step-up, since whoever holds those already holds the community. Keep
 the backup file until it has completed.
 

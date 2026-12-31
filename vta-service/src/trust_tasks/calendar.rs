@@ -760,7 +760,7 @@ pub(super) async fn handle_receipts_deposit(
         .and_then(|p| p.get("document"))
         .cloned()
         .unwrap_or(Value::Null);
-    match cal::deposit_receipt(state, &ctx, &document, clock::now()).await {
+    match cal::deposit_receipt(state, auth, &ctx, &document, clock::now()).await {
         Ok((receipt, already)) => respond::<t::Response>(
             &doc,
             json!({ "receipt": receipt.to_wire(), "alreadyKept": already }),

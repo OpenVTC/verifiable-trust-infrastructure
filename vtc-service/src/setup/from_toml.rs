@@ -146,9 +146,8 @@ pub(crate) struct VtcWizardInputs {
     /// `"rest"`. Omit for the automatic TSP > DIDComm > REST, which moves on
     /// only when a transport fails to connect. A reply lost after the VTA acted
     /// is final — the setup DID's bootstrap entry is claimed — so force one
-    /// here to avoid a mediator known to drop replies (OpenVTC #501). A
-    /// transport the VTA does not advertise is ignored, and the automatic
-    /// choice used.
+    /// here to avoid a mediator known to drop replies (OpenVTC #501). With
+    /// one the VTA does not advertise, setup fails before anything is sent.
     #[serde(default)]
     pub provision_transport: Option<ProvisionTransport>,
 
@@ -470,7 +469,8 @@ fn validate(inputs: &VtcWizardInputs, level: KeyAssuranceLevel) -> Result<(), Ap
     }
 }
 
-/// `vtc setup --from <file>`: parse → (at level 2) ask the VTA whether it
+/// `vtc setup --from <file>`: parse → refuse a chosen transport the VTA does not
+/// advertise → (at level 2) ask the VTA whether it
 /// serves `vta/dids/attest/0.1` → [`apply`] → terse summary. The
 /// non-interactive counterpart to [`run_setup_wizard`](super::wizard::run_setup_wizard).
 ///
@@ -486,10 +486,16 @@ pub async fn run_setup_from_file(
         file_path.display()
     );
     let plan = parse_from_toml(&file_path, single_admin, key_assurance)?;
-    if plan.inputs.key_assurance >= KeyAssuranceLevel::RoleSeparated {
-        let resolved = vta_sdk::provision_client::resolve_vta(&plan.inputs.vta_did)
+    let level_two = plan.inputs.key_assurance >= KeyAssuranceLevel::RoleSeparated;
+    let resolved = if level_two || plan.inputs.provision_transport.is_some() {
+        vta_sdk::provision_client::resolve_vta(&plan.inputs.vta_did)
             .await
-            .ok();
+            .ok()
+    } else {
+        None
+    };
+    super::wizard::require_chosen_transport(resolved.as_ref(), plan.inputs.provision_transport)?;
+    if level_two {
         let leg = super::wizard::messaging_leg(resolved.as_ref(), &plan.inputs.transports);
         require_shared_leg(&plan, leg)?;
         let attest = super::wizard::probe_attest(
@@ -562,8 +568,11 @@ fn one_line(text: &str) -> String {
 /// + claim code are the actionable outputs.
 fn print_setup_summary_terse(outcome: &SetupOutcome) {
     println!("VTC setup complete.");
-    println!("vtc_did={}", outcome.vtc_did);
-    println!("admin_did={}", outcome.admin_did);
+    println!("vtc_did={}", vti_common::terminal::shown(&outcome.vtc_did));
+    println!(
+        "admin_did={}",
+        vti_common::terminal::shown(&outcome.admin_did)
+    );
     println!("config_path={}", outcome.config_path.display());
     println!("data_dir={}", outcome.data_dir.display());
     println!("install_url={}", outcome.install_url);
@@ -588,7 +597,10 @@ fn print_setup_summary_terse(outcome: &SetupOutcome) {
         Some(AttestationGrant::NotWritten { reason, command }) => {
             println!("attestation_grant=not_written");
             println!("attestation_grant_error={}", one_line(reason));
-            println!("attestation_grant_command={command}");
+            println!(
+                "attestation_grant_command={command}",
+                command = vti_common::terminal::shown(command)
+            );
         }
         None => {}
     }

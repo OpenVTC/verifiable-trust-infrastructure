@@ -1678,6 +1678,46 @@ async fn five_wrong_pins_lock_and_each_lock_after_one_expires_is_twice_as_long()
     assert_eq!(find(&b, "attemptsRemaining"), Some(&json!(4)), "{b}");
 }
 
+/// A PIN set with browser plugin 0.2.0, whose verifier is `K` itself, signs a
+/// grant after the VTA has started; one that could not be converted is told
+/// what to do, under the same code and count.
+#[tokio::test]
+async fn a_pin_of_plugin_0_2_0_signs_after_the_boot_conversion() {
+    use vta_service::operations::uv_pin;
+    // The one in sixteen that can be a public key too (`operations::uv_pin`'s
+    // tests), and one that cannot.
+    let like_a_key: [u8; 32] = URL_SAFE_NO_PAD
+        .decode("kPznYE7ENda_dnokYvuCBRiPGc0Rybq6AHUQfM5Fy6k")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let plain: [u8; 32] = URL_SAFE_NO_PAD
+        .decode("nscw9OqciJT_bmfM1zrOTMJbYnz9xxsoY9njj5Smq2o")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    for (k, converts) in [(plain, true), (like_a_key, false)] {
+        let mut enrolment = pin_enrolment(&k);
+        enrolment["verifier"] = json!(b64(&k));
+        let app = app(Some(enrolment)).await;
+        let done = uv_pin::convert_old_pins(&app.ctx.acl_ks, &app.ctx.state.audit_sink)
+            .await
+            .unwrap();
+        assert_eq!(done.converted, usize::from(converts));
+        assert_eq!(done.undecided, usize::from(!converts));
+
+        let g = grant(&app);
+        let (s, b) = sign_with_consent(&app, &g, pin_consent(&app, &g, &k).await).await;
+        if converts {
+            assert_signed(s, &b, "assertionMethod");
+        } else {
+            assert_refused(s, &b, "oobUvPinWrong");
+            assert_eq!(find(&b, "attemptsRemaining"), Some(&json!(4)), "{b}");
+            assert!(b.to_string().contains("connect the browser again"), "{b}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_pin_verifier_never_leaves_the_vta() {
     let app = app(None).await;

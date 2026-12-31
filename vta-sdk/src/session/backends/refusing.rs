@@ -17,7 +17,7 @@ impl SessionBackend for RefusingBackend {
     /// There is genuinely nothing stored, so `None` is the truthful answer —
     /// but it is the answer that hid this whole class of failure, so it is not
     /// given silently.
-    fn load(&self, _key: &str) -> Option<String> {
+    fn load(&self, _key: &str) -> Option<zeroize::Zeroizing<String>> {
         eprintln!("error: cannot read session — {}", self.reason);
         None
     }

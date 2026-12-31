@@ -85,6 +85,7 @@ use super::key_role_append::{
 };
 use super::key_roles::{APPLY_LEASE_SECS, derived_protection, role_key_view};
 use super::key_roles_held::RetireGate;
+use super::key_roles_revoke::{REASON_AUDIT_CHARS, bounded};
 use super::key_roles_rotate::is_own_identity;
 use crate::acl::Role;
 use crate::auth::AuthClaims;
@@ -449,7 +450,7 @@ pub(crate) fn audit_row(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let role = &seen.role;
-    Some(match outcome {
+    let (result, mut detail) = match outcome {
         Ok(KeyRoleRetire::Applied(r)) => (
             "success",
             format!(
@@ -503,7 +504,14 @@ pub(crate) fn audit_row(
             "failure",
             format!("role={role} verificationMethod={vm} notDue={why}"),
         ),
-    })
+    };
+    // The caller's words (CONVENTIONS §12), last and under a name of their own:
+    // `reason=` above is the VTA's.
+    if let Some(reason) = raw.get("reason").and_then(Value::as_str) {
+        detail.push_str(" statedReason=");
+        detail.push_str(&bounded(reason, REASON_AUDIT_CHARS));
+    }
+    Some((result, detail))
 }
 
 /// The request, read.

@@ -56,6 +56,7 @@ export function CriterionEditor({
   criterion,
   existingIds,
   statementTypes,
+  hiddenVetting = false,
   onDone,
 }: {
   /** The criterion being changed, or `null` to add one. */
@@ -63,6 +64,8 @@ export function CriterionEditor({
   /** Ids already taken, so a new criterion does not silently replace one. */
   existingIds: readonly string[];
   statementTypes: readonly EndorsementType[];
+  /** Hidden vetting is on for the criterion being changed. */
+  hiddenVetting?: boolean;
   onDone: () => void;
 }) {
   const queryClient = useQueryClient();
@@ -95,7 +98,7 @@ export function CriterionEditor({
     },
   });
 
-  const problems = criterionProblems(draft, isNew ? existingIds : []);
+  const problems = criterionProblems(draft, isNew ? existingIds : [], hiddenVetting);
   const savable = criterionSavable(problems);
   const requirements = draft.vets ? draftToRequirements(draft.requirements) : null;
 

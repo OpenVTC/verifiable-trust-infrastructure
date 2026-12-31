@@ -135,6 +135,35 @@ async fn full_state_roundtrip_restores_rows_and_bundle() {
     );
 }
 
+/// The restored keys go to the backend that is named, not to `[secrets] secret` because a value is
+/// still there.
+#[tokio::test]
+async fn restored_keys_go_to_the_backend_in_use() {
+    let a = TestVtc::builder().vtc_did(VTC_DID).build().await;
+    let a_store = PlaintextSecretStore::new(a.data_dir());
+    a_store.set(b"signing-bundle-A").await.unwrap();
+    let envelope = export_backup(&a.state, &a_store, PW, false).await.unwrap();
+
+    let b = TestVtc::builder().vtc_did(VTC_DID).build().await;
+    let path = b.data_dir().join("config.toml");
+    set_config_path(&b.state, path.clone()).await;
+    {
+        let mut config = b.state.config.write().await;
+        config.secrets.backend = Some(vtc_service::config::SecretBackend::Plaintext);
+        config.secrets.secret = Some("aa".into());
+        config.save().unwrap();
+    }
+    let b_store = PlaintextSecretStore::new(b.data_dir());
+    b_store.set(b"signing-bundle-B").await.unwrap();
+
+    import_backup(&b.state, &b_store, &envelope, PW, true)
+        .await
+        .unwrap();
+    assert_eq!(b_store.get().await.unwrap().unwrap(), b"signing-bundle-A");
+    let written: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(written["secrets"]["secret"].as_str(), Some("aa"));
+}
+
 /// An import copies the configuration file before it changes anything, stops when it cannot, and
 /// leaves the file alone when it already says what the backup does.
 #[cfg(unix)]
@@ -755,4 +784,54 @@ async fn the_export_task_answers_with_the_code_its_spec_declares() {
         client.shutdown().await;
         mock.shutdown().await;
     }
+}
+
+/// Records left at one version are told apart when a backup of them is imported.
+#[tokio::test]
+async fn an_import_gives_records_that_share_a_version_one_each() {
+    use vti_rooms::storage;
+    async fn listed(state: &AppState, id: &str) -> Vec<(String, u64)> {
+        storage::list_records_page(&state.room_records_ks, id, None, None, None, None)
+            .await
+            .unwrap()
+            .records
+            .iter()
+            .map(|r| (r.key.clone(), r.version))
+            .collect()
+    }
+    let a = TestVtc::builder().vtc_did(VTC_DID).build().await;
+    set_config_path(&a.state, a.data_dir().join("config.toml")).await;
+    let a_store = PlaintextSecretStore::new(a.data_dir());
+    a_store.set(b"signing-bundle-A").await.unwrap();
+    let id = "did:web:example.com:shared";
+    let room: vti_rooms::Room = serde_json::from_value(serde_json::json!({
+        "roomId": id, "ownerDid": "did:key:zOwner", "visibility": "open", "epoch": 1,
+        "nextVersion": 2, "retentionDays": 30, "createdAt": 0, "updatedAt": 0,
+    }))
+    .unwrap();
+    storage::create_room(&a.state.rooms_ks, &room)
+        .await
+        .unwrap();
+    for key in ["a", "b"] {
+        let record = serde_json::json!({ "key": key, "version": 1, "epoch": null,
+            "status": "active", "cleartext": { "body": key }, "updatedAt": 1 });
+        a.state
+            .room_records_ks
+            .insert(storage::record_storage_key(id, key), &record)
+            .await
+            .unwrap();
+    }
+    assert_eq!(listed(&a.state, id).await, [("b".to_string(), 1)]);
+    let envelope = export_backup(&a.state, &a_store, PW, true).await.unwrap();
+
+    let b = TestVtc::builder().vtc_did(VTC_DID).build().await;
+    set_config_path(&b.state, b.data_dir().join("config.toml")).await;
+    let b_store = PlaintextSecretStore::new(b.data_dir());
+    import_backup(&b.state, &b_store, &envelope, PW, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed(&b.state, id).await,
+        [("a".to_string(), 2), ("b".to_string(), 3)]
+    );
 }

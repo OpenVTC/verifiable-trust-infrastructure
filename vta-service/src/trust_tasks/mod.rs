@@ -241,6 +241,7 @@ pub(crate) use step_up::wake_devices_in_context;
 // Used only by the auto-retire sweep, which is behind `webvh`.
 /// An entry's own step-up requirement, for the REST routes kept as declared
 /// exceptions (VTI-ACL-002, VTI-CTX-036).
+#[cfg(any(feature = "rest", feature = "webvh"))]
 pub(crate) use entry_step_up::require_for_rest as require_entry_step_up_for_rest;
 #[cfg(feature = "webvh")]
 pub(crate) use policy_gate::{ScheduledRefusal, decide_scheduled};
@@ -2089,18 +2090,27 @@ async fn accept_proven(
                     Some(format!("{code}: {message}"))
                 })
                 .unwrap_or_else(|| "<unreadable payload>".to_string());
-            // A mediator this VTA just asked to wake a device, refusing the
-            // task: an older mediator. Expected, and the fallback (the device
-            // collects on its next connection) is today's behaviour, so it is
-            // consumed quietly and the mediator is not asked again for a while
-            // (`messaging::mediator_wake`, #2663).
+            // What an error may end or change, it does only when its sender
+            // signed it ([`error_is_proven`]).
+            //
             // A client refusing an HCP revocation notice: a non-retryable
             // error ends its delivery as abandoned (hcp.md §8).
             #[cfg(feature = "hcp")]
             if boxed_task(|| hcp::notice_error(state, sender_vid, body)).await {
                 return silent();
             }
-            if crate::messaging::mediator_wake::note_refusal(sender_vid) {
+            // A failed request should fail now rather than sit out its timeout.
+            // First, so that an error which answers a waiting request is never
+            // taken for a wake refusal.
+            let delivered = deliver(state, body).await;
+            // A mediator this VTA just asked to wake a device, refusing the
+            // task: an older mediator. Expected, and the fallback (the device
+            // collects on its next connection) is today's behaviour, so it is
+            // consumed quietly and the mediator is not asked again for a while
+            // (`messaging::mediator_wake`, #2663).
+            if !delivered
+                && crate::messaging::mediator_wake::refused_by(state, sender_vid, body).await
+            {
                 tracing::debug!(
                     sender = %sender_vid,
                     %reason,
@@ -2113,8 +2123,6 @@ async fn accept_proven(
                 %reason,
                 "inbound trust-task error from a peer — terminal, not answered"
             );
-            // A failed request should fail now rather than sit out its timeout.
-            deliver(state, body).await;
             silent()
         }
         // Threaded, so it *may* answer something we sent — but threading alone
@@ -2314,6 +2322,77 @@ pub(crate) async fn verified_issuer(
 fn issuer_if_signer(doc: &TrustTask<Value>, signer: &str) -> Option<String> {
     let signer = signer.split('#').next().unwrap_or(signer);
     (doc.issuer.as_deref() == Some(signer)).then(|| signer.to_string())
+}
+
+/// Whether `error`, received from `sender`, counts as signed by `sender`: its
+/// proof verifies as its `issuer`, that is `sender`, and there is a proof under
+/// every algorithm `sender` publishes for the purpose and this VTA accepts. An
+/// error that names a `recipient` other than this VTA does not count either.
+///
+/// It says who wrote the error and for whom, not what it answers: the caller
+/// compares the thread and the party asked. An error that does not count is
+/// logged and changes nothing (Trust Tasks conventions,
+/// `vta/dids/_shared/0.7` §21.5 item 7): what it answers stays open, and ends by
+/// its own time limit. Asked only of an error that would change something, as
+/// the check may read `sender`'s DID document.
+#[cfg(any(feature = "didcomm", feature = "tsp", feature = "hcp"))]
+pub(crate) async fn error_is_proven(state: &AppState, sender: &str, error: &Value) -> bool {
+    let sender = sender.split('#').next().unwrap_or(sender);
+    let proven = match TrustTask::<Value>::deserialize(error) {
+        Ok(doc) => {
+            names_no_other_recipient(state, &doc).await
+                && verified_issuer(state, error, &doc).await.as_deref() == Some(sender)
+                && carries_every_published_proof(state, sender, error).await
+        }
+        Err(_) => false,
+    };
+    if !proven {
+        tracing::warn!(
+            sender = %sender,
+            signed = error.get("proof").is_some_and(|p| !p.is_null()),
+            "an error that is not fully signed by its sender for this VTA changes nothing"
+        );
+    }
+    proven
+}
+
+/// Whether `doc` names this VTA as its `recipient`, or names none.
+#[cfg(any(feature = "didcomm", feature = "tsp", feature = "hcp"))]
+async fn names_no_other_recipient(state: &AppState, doc: &TrustTask<Value>) -> bool {
+    let Some(recipient) = doc.recipient.as_deref() else {
+        return true;
+    };
+    let recipient = recipient.split('#').next().unwrap_or(recipient);
+    let config = state.config.read().await;
+    config
+        .vta_did
+        .as_deref()
+        .is_some_and(|own| vta_sdk::did_scid::same_reference(recipient, own))
+}
+
+/// Whether `received`, whose proofs verify as `signer`'s, has one under every
+/// algorithm `signer` publishes for their purpose and this VTA accepts. A
+/// `did:key` publishes one. `false` where `signer`'s document cannot be read.
+#[cfg(any(feature = "didcomm", feature = "tsp", feature = "hcp"))]
+async fn carries_every_published_proof(state: &AppState, signer: &str, received: &Value) -> bool {
+    use vta_sdk::trust_task_proof::{ProofPurpose, PurposeVmResolver as _, proof_set};
+    let Some(Ok(proofs)) = received.get("proof").map(proof_set::proof_set) else {
+        return false;
+    };
+    let Some(Ok(purpose)) = proofs
+        .first()
+        .map(|p| ProofPurpose::parse(&p.proof_purpose))
+    else {
+        return false;
+    };
+    match state
+        .trust_task_vm_resolver()
+        .published_key_types(signer, purpose)
+        .await
+    {
+        Ok(published) => proof_set::require_published_algorithms(&proofs, &published).is_ok(),
+        Err(_) => false,
+    }
 }
 
 /// Hand a reply to its waiter, if the peer the request went to signed it.
@@ -3365,14 +3444,16 @@ async fn dispatch_claimed(
             Ok(now) => {
                 let auth = &now.with_delegated_authority(&delegated_contexts);
                 standing::with_dispatch(state, source, auth, delegated_contexts, async {
-                    if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
-                        let mut doc = doc;
+                    let mut doc = doc;
+                    let head = head_of(&mut doc);
+                    let outcome = if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
                         wire_v0_2::downconvert_request(&mut doc.payload, spec);
                         let outcome = dispatch_typed(state, auth, doc).await;
                         wire_v0_2::upconvert_response(outcome, spec)
                     } else {
                         dispatch_typed(state, auth, doc).await
-                    }
+                    };
+                    answer_for(auth, &head, &type_uri, outcome).await
                 })
                 .await
             }
@@ -3388,6 +3469,60 @@ async fn dispatch_claimed(
     }
 
     outcome
+}
+
+/// `doc` without its payload, to answer it with once the handler has taken it.
+fn head_of(doc: &mut TrustTask<Value>) -> TrustTask<Value> {
+    let payload = std::mem::take(&mut doc.payload);
+    let head = doc.clone();
+    doc.payload = payload;
+    head
+}
+
+/// `outcome`, the handler's answer to `head`, as `auth` gets it now
+/// ([`standing::before_answer`]).
+///
+/// The one question that covers every task that only reads: whatever its handler
+/// waited for, nothing is handed to a caller whose access ended meanwhile, so
+/// such a handler needs no question of its own before it answers. A task that
+/// acts is not covered, and asks before it acts: refused here it would hide what
+/// it did. Where one failed because a question inside it was refused, that is
+/// what it says, with what its handler reported kept.
+async fn answer_for(
+    auth: &AuthClaims,
+    head: &TrustTask<Value>,
+    type_uri: &str,
+    outcome: TrustTaskOutcome,
+) -> TrustTaskOutcome {
+    use crate::policy::{Discloses, SideEffectLevel};
+    use trust_tasks_rs::{StandardCode, TrustTaskCode};
+    let reads = class_for(type_uri).is_some_and(|class| {
+        class.side_effects == SideEffectLevel::None && class.exposure.discloses != Discloses::None
+    });
+    let failed = !outcome.status.is_success();
+    let Err(e) = standing::before_answer(auth, reads, failed).await else {
+        return outcome;
+    };
+    if reads {
+        return no_longer_admitted(head, e);
+    }
+    let reported: Value = serde_json::from_slice(&outcome.body).unwrap_or(Value::Null);
+    let reported = &reported["payload"];
+    let refused = no_longer_admitted(head, e);
+    let denied = StandardCode::PermissionDenied;
+    if reported["code"].as_str() == Some(&TrustTaskCode::Standard(denied).to_string()) {
+        return outcome;
+    }
+    let message = format!(
+        "the caller's access changed while this request was under way; it had reported: {}: {}",
+        reported["code"].as_str().unwrap_or("taskFailed"),
+        reported["message"].as_str().unwrap_or_default(),
+    );
+    let details = reported.get("details").filter(|d| d.is_object()).cloned();
+    let mut answer =
+        helpers::reject_with_code(head, TrustTaskCode::Standard(denied), message, details);
+    answer.status = refused.status;
+    answer
 }
 
 /// The answer to a caller that lost its access while its request was under way.
@@ -4069,11 +4204,10 @@ dispatch_table! {
         [ Destructive None false ],
     // A read. `None` side-effect and no step-up: gated on `require_manage`
     // like `acl/list`, because "what has my agent issued" is the same category
-    // of question as "who may act at it". What it discloses is the issuer's
-    // holder set rather than any one credential's claims — bodies are never
-    // returned — so the exposure class stays `None` too.
+    // of question as "who may act at it". It discloses who holds what this agent
+    // issued, never a credential's body: metadata.
     vta_sdk::trust_tasks::TASK_VTA_CREDENTIALS_LIST_0_2 => credentials::handle_list
-        [ None None false ],
+        [ None Metadata false ],
     // ─── Agent-memory slice (spec/vta/memory/*) ──────────────────
     // Per-context key/value store; gated on context access (require_context),
     // NOT operator step-up.
@@ -4153,6 +4287,8 @@ dispatch_table! {
         [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_2 => pcs::handle_voter_register
         [ Mutating Metadata true ],
+    vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_READ_0_9 => pcs::handle_voter_read
+        [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_READ_0_8 => pcs::handle_voter_read
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_READ_0_7 => pcs::handle_voter_read
@@ -5079,6 +5215,10 @@ dispatch_table! {
     // through. Mutating (the signing record), acting as the subject.
     vta_sdk::trust_tasks::TASK_VTA_DIDS_ATTEST_0_1 => dids_attest::handle_attest
         [ Mutating None true ],
+    // 0.2 admits an 8,192-character `did`; same handler, which reads the
+    // request at the version asked.
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_ATTEST_0_2 => dids_attest::handle_attest
+        [ Mutating None true ],
     // A key-role identity's non-key members (key-roles plan, step 8b): one
     // did:webvh log entry, which also moves the update key to its committed
     // successor — the specification's `destructive`, as the level-1 update
@@ -5946,6 +6086,12 @@ mod tests {
             proxy.exposure.acts_as_subject,
             "proxy-login acts as the subject"
         );
+
+        // Who holds what this agent issued, never a credential's body.
+        let list = class_for(vta_sdk::trust_tasks::TASK_VTA_CREDENTIALS_LIST_0_2)
+            .expect("credentials/list is classified");
+        assert_eq!(list.side_effects, SideEffectLevel::None);
+        assert_eq!(list.exposure.discloses, Discloses::Metadata);
 
         let export = class_for(vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_1)
             .expect("key export is classified");
@@ -9365,40 +9511,162 @@ mod didcomm_sender_binding {
     }
 
     /// #2663: a mediator that predates `messaging/wake/request` refuses it with
-    /// a `trust-task-error`. That refusal is consumed quietly and answered with
-    /// nothing; the device collects on its next connection, as before.
+    /// a `trust-task-error`. That refusal, signed by the mediator, is consumed
+    /// quietly and answered with nothing; the device collects on its next
+    /// connection, as before.
     #[cfg(feature = "didcomm")]
     #[tokio::test]
     async fn an_older_mediators_wake_refusal_is_consumed_quietly() {
-        let (state, _dir, victim, _attacker, _vta_did) = setup().await;
-        // This VTA just asked `victim` (standing in for a mediator) to wake a
-        // device.
-        let _ = crate::messaging::mediator_wake::send_once(
-            &state,
-            "did:example:addressee",
-            &victim.did,
-            "urn:example:stored-id-for-refusal-test",
-        )
-        .await;
-        let body = serde_json::to_vec(&serde_json::json!({
-            "id": "urn:uuid:wake-refusal",
-            "type": framework_error_type_uri().to_string(),
-            "threadId": "urn:uuid:wake-request",
-            "payload": { "code": "unsupportedType", "message": "not served" },
-        }))
-        .unwrap();
-        let outcome = accept_from_proven_sender(
-            &state,
-            &victim.did,
-            &body,
-            transport::TransportConfidentiality::EndToEnd,
-        )
-        .await;
-        assert!(outcome.body.is_empty());
+        use crate::messaging::mediator_wake::{WakeSend, send_once};
+        let (state, _dir, _victim, attacker, vta_did) = setup().await;
+        // A mediator no other test asks: the record is the process's.
+        let mediator = party(0x7A);
+        let ask = |id: &'static str| send_once(&state, "did:example:addressee", &mediator.did, id);
+        // Claimed; no session in a unit test, so nothing is sent.
+        assert_eq!(ask("stored-id-refusal-1").await, WakeSend::NoMessaging);
+
+        let error = |issuer: &str, payload: Value| {
+            serde_json::json!({
+                "id": "urn:uuid:wake-refusal",
+                "type": framework_error_type_uri().to_string(),
+                "issuer": issuer,
+                "recipient": vta_did,
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                "threadId": "urn:uuid:wake-request",
+                "payload": payload,
+            })
+        };
+        let not_served = serde_json::json!({ "code": "unsupportedType", "message": "not served" });
+        let refusal = |issuer: &str| error(issuer, not_served.clone());
+        let signed_by = |mut doc: Value, signer: Party| async move {
+            let proof = affinidi_data_integrity::DataIntegrityProof::sign(
+                &doc,
+                &signer.secret,
+                affinidi_data_integrity::SignOptions::new(),
+            )
+            .await
+            .unwrap();
+            doc["proof"] = serde_json::to_value(proof).unwrap();
+            doc
+        };
+        let receive = |doc: Value| {
+            let (state, sender) = (&state, &mediator.did);
+            async move {
+                accept_from_proven_sender(
+                    state,
+                    sender,
+                    &serde_json::to_vec(&doc).unwrap(),
+                    transport::TransportConfidentiality::EndToEnd,
+                )
+                .await
+                .body
+            }
+        };
+
+        // A refusal the mediator did not sign is not answered, and changes
+        // nothing: the mediator is asked for the next message.
+        assert!(receive(refusal(&mediator.did)).await.is_empty());
+        assert_eq!(ask("stored-id-refusal-2").await, WakeSend::NoMessaging);
+        let anothers = signed_by(refusal(&attacker.did), attacker).await;
+        assert!(receive(anothers).await.is_empty());
+        assert_eq!(ask("stored-id-refusal-3").await, WakeSend::NoMessaging);
+
+        // Nor does a signed one that does not say the task is not served.
+        for (id, payload) in [
+            (
+                "stored-id-refusal-4",
+                serde_json::json!({ "code": "unavailable", "message": "busy", "retryable": true }),
+            ),
+            (
+                "stored-id-refusal-5",
+                serde_json::json!({ "code": "unavailable", "message": "busy" }),
+            ),
+            (
+                "stored-id-refusal-6",
+                serde_json::json!({
+                    "code": "unsupportedType", "message": "not yet", "retryable": true,
+                }),
+            ),
+            (
+                "stored-id-refusal-7",
+                serde_json::json!({ "code": "permissionDenied", "message": "not this one" }),
+            ),
+        ] {
+            let other = signed_by(error(&mediator.did, payload), party(0x7A)).await;
+            assert!(receive(other).await.is_empty());
+            assert_eq!(ask(id).await, WakeSend::NoMessaging, "{id}");
+        }
+
+        // The same refusal, of a request this VTA waits on, is that request's
+        // answer and says nothing about waking.
+        let mut waiting = state
+            .pending_replies
+            .register("urn:uuid:another-request", &mediator.did);
+        let mut answer = refusal(&mediator.did);
+        answer["threadId"] = "urn:uuid:another-request".into();
         assert!(
-            !crate::messaging::mediator_wake::note_refusal(&victim.did),
-            "the refusal was already taken by the spine"
+            receive(signed_by(answer, party(0x7A)).await)
+                .await
+                .is_empty()
         );
+        assert!(waiting.try_recv().is_ok(), "it was delivered");
+        assert_eq!(ask("stored-id-refusal-8").await, WakeSend::NoMessaging);
+
+        let signed = signed_by(refusal(&mediator.did), party(0x7A)).await;
+        assert!(receive(signed).await.is_empty());
+        assert_eq!(ask("stored-id-refusal-9").await, WakeSend::NotAsked);
+    }
+
+    /// `vta/dids/_shared/0.7` §21.5 item 7: an error from a sender that
+    /// publishes an Ed25519 and an ML-DSA key counts as signed only with a proof
+    /// under each. With one of the two it verifies, and still counts as unsigned.
+    #[cfg(any(feature = "didcomm", feature = "tsp", feature = "hcp"))]
+    #[tokio::test]
+    async fn an_error_counts_as_signed_only_with_every_published_proof() {
+        use vta_sdk::did_peer::{PqSignatureLevel, mint_pq_client_peer_with, pq_client_holder_key};
+        let (state, _dir, _victim, attacker, vta_did) = setup().await;
+        for level in [PqSignatureLevel::MlDsa65, PqSignatureLevel::MlDsa87] {
+            let peer = mint_pq_client_peer_with(None, level, false).unwrap();
+            let holder = pq_client_holder_key(&peer).unwrap();
+            let signed = async |recipient: Option<&str>| {
+                let mut doc = TrustTask::new(
+                    "urn:uuid:an-error".to_string(),
+                    framework_error_type_uri(),
+                    serde_json::json!({ "code": "permissionDenied", "message": "no" }),
+                );
+                doc.issuer = Some(peer.did.clone());
+                doc.recipient = recipient.map(str::to_owned);
+                doc.issued_at = Some(trust_tasks_rs::issued_at_now());
+                doc.thread_id = Some("urn:uuid:a-request".to_string());
+                vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &holder)
+                    .await
+                    .unwrap();
+                serde_json::to_value(&doc).unwrap()
+            };
+            let counts = async |doc: &Value| error_is_proven(&state, &peer.did, doc).await;
+
+            let full = signed(Some(&vta_did)).await;
+            assert_eq!(full["proof"].as_array().map(Vec::len), Some(2));
+            assert!(counts(&full).await, "{level:?}: both proofs");
+            for keep in [0, 1] {
+                let mut one = full.clone();
+                let proof = full["proof"][keep].clone();
+                one["proof"] = proof;
+                let doc = TrustTask::<Value>::deserialize(&one).unwrap();
+                assert_eq!(
+                    verified_issuer(&state, &one, &doc).await.as_deref(),
+                    Some(peer.did.as_str()),
+                    "{level:?}: the one proof verifies"
+                );
+                assert!(!counts(&one).await, "{level:?}: only proof {keep}");
+            }
+
+            assert!(counts(&signed(None).await).await, "no recipient named");
+            assert!(
+                !counts(&signed(Some(&attacker.did)).await).await,
+                "for another recipient"
+            );
+        }
     }
 
     fn public_task(issuer: &str, vta_did: &str) -> Vec<u8> {

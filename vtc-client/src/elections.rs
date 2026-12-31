@@ -1,4 +1,4 @@
-//! Community elections: `vtc/elections/create/0.5`, `list/0.6`, `show/0.7`,
+//! Community elections: `vtc/elections/create/0.5`, `list/0.6`, `show/0.9`,
 //! `{close,cancel,certify}/0.1`, `vtc/elections/tickets/issue/0.3` and
 //! `vtc/elections/ballot-boxes/list/0.1` (VTI-VOT-001 – 100).
 //!
@@ -16,9 +16,11 @@
 //! Requests are validated against the published schema before they are sent, and replies are
 //! decoded into the generated `Response` types.
 
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use trust_tasks_rs::validate::ValidatedPayload;
 
+use crate::election_rules::ElectionRules;
 use crate::{HolderKey, VtcClient, VtcError};
 
 /// The generated wire types, re-exported so a caller names the reply types without depending
@@ -26,9 +28,21 @@ use crate::{HolderKey, VtcClient, VtcError};
 pub use vti_specs::vtc::elections::{
     ballot_boxes::list::v0_1 as ballot_boxes_list, cancel::v0_1 as cancel,
     certify::v0_1 as certify, close::v0_1 as close, create::v0_5 as create, list::v0_6 as list,
-    show::v0_7 as show, tickets::issue::v0_3 as tickets_issue,
+    show::v0_9 as show, tickets::issue::v0_3 as tickets_issue,
     tombstones::show::v0_1 as tombstone_show,
 };
+
+use vti_specs::vtc::elections as vtc_elections;
+
+/// One election as its community shows it ([`VtcClient::elections_show`]).
+#[derive(Debug, Clone)]
+pub struct ShownElection {
+    /// The answer as received. JSON, so that the manifest keeps the bytes its digest is taken
+    /// over, and an earlier election beyond the bounds of the 0.9 manifest can still be read.
+    pub answer: Value,
+    /// The rules it runs under.
+    pub rules: ElectionRules,
+}
 
 /// The Type URI of each task, read off the generated payloads.
 pub mod task {
@@ -38,6 +52,9 @@ pub mod task {
     pub const LIST: &str = <super::list::Payload as Payload>::TYPE_URI;
     #[allow(deprecated)] // superseded by 0.8, which a community from before it does not serve
     pub const SHOW: &str = <super::show::Payload as Payload>::TYPE_URI;
+    /// Read from a community from before 0.9 alone.
+    #[allow(deprecated)]
+    pub const SHOW_0_7: &str = <super::vtc_elections::show::v0_7::Payload as Payload>::TYPE_URI;
     pub const CLOSE: &str = <super::close::Payload as Payload>::TYPE_URI;
     pub const CANCEL: &str = <super::cancel::Payload as Payload>::TYPE_URI;
     pub const CERTIFY: &str = <super::certify::Payload as Payload>::TYPE_URI;
@@ -91,38 +108,52 @@ impl VtcClient {
         self.acl_task(task::LIST, payload, key, &[]).await
     }
 
-    /// `vtc/elections/show/0.7` — one election, with its parameters and disclosure, read without
+    /// `vtc/elections/show/0.9` — one election, with its parameters and disclosure, read without
     /// a presentation. To a caller holding `vtc.elections.manage`, also whether its ballot box is
-    /// answering for it (`ballotBox`, VTI-VOT-051).
+    /// answering for it (`ballotBox`, VTI-VOT-051). A community that does not serve this version
+    /// is read at 0.7: it can hold no election of the newer rules. Nothing else is asked again.
+    ///
+    /// Show a person [`crate::election_rules::small_group_warning`] first, by itself, where
+    /// [`ElectionRules::small_group`] is true (VTI-VOT-067). Where it is not, say nothing of
+    /// secrecy: the answer promises none.
     ///
     /// # Errors
     /// `electionUnknown` for an election the caller may not see; `indeterminate` (retryable)
     /// when a check the community makes could not be completed; the VTC's refusal otherwise.
-    #[allow(deprecated)] // superseded by 0.8, which a community from before it does not serve
+    /// [`VtcError::MalformedElection`] for an answer that contradicts itself or is about another
+    /// election ([`ElectionRules::shown`]).
     pub async fn elections_show(
         &self,
         election_id: &str,
         key: &HolderKey,
-    ) -> Result<show::Response, VtcError> {
+    ) -> Result<ShownElection, VtcError> {
         let payload = checked::<show::Payload>(json!({ "electionId": election_id }))?;
-        self.acl_task(task::SHOW, payload, key, show::ERROR_CODES)
-            .await
+        let answer: Value = self
+            .newest(task::SHOW, task::SHOW_0_7, payload, key, show::ERROR_CODES)
+            .await?;
+        let rules = ElectionRules::shown(&answer, election_id, &self.vtc_did)
+            .map_err(VtcError::MalformedElection)?;
+        Ok(ShownElection { answer, rules })
     }
 
-    /// [`Self::elections_show`], with the answer as received: the manifest keeps the JSON its
-    /// digest is taken over, for [`crate::election_disclosure::holds_together`].
-    ///
-    /// # Errors
-    /// As [`Self::elections_show`].
-    #[allow(deprecated)] // superseded by 0.8, which a community from before it does not serve
-    pub async fn elections_show_json(
+    /// `type_uri`, and `older` only where the community does not serve it.
+    async fn newest<R: DeserializeOwned>(
         &self,
-        election_id: &str,
+        type_uri: &str,
+        older: &str,
+        payload: Value,
         key: &HolderKey,
-    ) -> Result<Value, VtcError> {
-        let payload = checked::<show::Payload>(json!({ "electionId": election_id }))?;
-        self.acl_task(task::SHOW, payload, key, show::ERROR_CODES)
+        declared: &[trust_tasks_rs::DeclaredErrorCode],
+    ) -> Result<R, VtcError> {
+        match self
+            .acl_task(type_uri, payload.clone(), key, declared)
             .await
+        {
+            Err(e) if e.is_unsupported_version() => {
+                self.acl_task(older, payload, key, declared).await
+            }
+            other => other,
+        }
     }
 
     /// `vtc/elections/tombstones/show/0.1` — what the community keeps of an election on a deleted
@@ -273,6 +304,21 @@ impl VtcClient {
     }
 }
 
+impl VtcError {
+    /// Whether the community refused the task because it does not serve that version of it. Read
+    /// off the refusal's own `code`, never its text.
+    #[must_use]
+    pub fn is_unsupported_version(&self) -> bool {
+        let document = match self {
+            Self::Http { body, .. } => body,
+            Self::Refused { document } => document,
+            _ => return false,
+        };
+        serde_json::from_str::<Value>(document)
+            .is_ok_and(|d| d["payload"]["code"] == "unsupportedVersion")
+    }
+}
+
 /// `payload`, once it validates against `P`'s published schema.
 fn checked<P: ValidatedPayload>(payload: Value) -> Result<Value, VtcError> {
     P::validate_value(&payload).map_err(|e| VtcError::InvalidPayload(e.to_string()))?;
@@ -292,5 +338,144 @@ mod tests {
         assert!(checked::<show::Payload>(json!({ "electionId": "has space" })).is_err());
         assert!(checked::<cancel::Payload>(json!({ "electionId": "agm" })).is_err());
         assert!(checked::<create::Payload>(json!({ "manifest": {} })).is_err());
+    }
+
+    #[test]
+    fn only_the_refusal_code_says_a_version_is_not_served() {
+        let http = |body: &str| VtcError::Http {
+            status: 400,
+            body: body.into(),
+        };
+        let refusal =
+            |code: &str, message: &str| json!({ "payload": { "code": code, "message": message } });
+        let unsupported = refusal("unsupportedVersion", "").to_string();
+        assert!(http(&unsupported).is_unsupported_version());
+        assert!(
+            VtcError::Refused {
+                document: unsupported
+            }
+            .is_unsupported_version()
+        );
+        for other in [
+            refusal("electionUnknown", "unsupportedVersion").to_string(),
+            refusal("unsupportedType", "").to_string(),
+            "unsupportedVersion".to_string(),
+        ] {
+            assert!(!http(&other).is_unsupported_version(), "{other}");
+        }
+    }
+
+    /// A community that answers each request with what `answers` says: a refusal's code, or a
+    /// payload. Hands back the task URIs it was sent.
+    async fn community(
+        answers: Vec<Result<Value, &'static str>>,
+    ) -> (VtcClient, HolderKey, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let vtc = crate::test_support::FakeVtc::classical().await;
+        let (did, secret, _) = vta_sdk::did_key::generate_did_key().unwrap();
+        let vm = format!("{did}#{}", did.trim_start_matches("did:key:"));
+        let key = HolderKey::new(vm, secret).unwrap();
+        let client = vtc.trusted_by(VtcClient::with_key(&base, &vtc.did, key.clone()));
+        let did = vtc.did.clone();
+        let served = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for mut answer in answers {
+                // The election is this community's, under its whole manifest's digest.
+                if let Ok(shown) = &mut answer
+                    && shown["manifest"].is_object()
+                {
+                    shown["manifest"]["community"] = json!(did);
+                    shown["manifestDigest"] =
+                        json!(crate::election_rules::digest_of(&shown["manifest"]).unwrap());
+                }
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let doc: Value = loop {
+                    let mut chunk = [0u8; 4096];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "the request ended early");
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        && let Ok(doc) = serde_json::from_slice(&buf[at + 4..])
+                    {
+                        break doc;
+                    }
+                };
+                let uri = doc["type"].as_str().unwrap().trim_end_matches("#request");
+                let id = doc["id"].as_str().unwrap();
+                asked.push(uri.to_string());
+                let (status, body) = match answer {
+                    Ok(payload) => (200, vtc.answer(uri, id, payload).await),
+                    Err(code) => {
+                        let mut doc = vtc.reply(uri, id, json!({ "code": code, "message": "no" }));
+                        doc["type"] = json!("https://trusttasks.org/spec/trust-task-error/0.5");
+                        (400, vtc.sign(doc).await)
+                    }
+                };
+                let body = body.to_string();
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).await.unwrap();
+                sock.write_all(body.as_bytes()).await.unwrap();
+                sock.shutdown().await.ok();
+            }
+            asked
+        });
+        (client, key, served)
+    }
+
+    /// An earlier election: its digest is the whole manifest's.
+    fn earlier() -> Value {
+        use crate::election_rules::tests::{answer, manifest};
+        answer(&manifest(), "")
+    }
+
+    /// Only a community that does not serve 0.9 is read at 0.7, and only for that reason.
+    #[tokio::test]
+    async fn an_election_is_read_at_0_9_and_at_0_7_only_where_that_is_not_served() {
+        let (client, key, served) = community(vec![Ok(earlier())]).await;
+        let shown = client.elections_show("agm", &key).await.unwrap();
+        assert!(shown.rules.is_earlier());
+        assert_eq!(served.await.unwrap(), [task::SHOW]);
+
+        let answers = vec![Err("unsupportedVersion"), Ok(earlier())];
+        let (client, key, served) = community(answers).await;
+        client.elections_show("agm", &key).await.unwrap();
+        assert_eq!(served.await.unwrap(), [task::SHOW, task::SHOW_0_7]);
+
+        let (client, key, served) = community(vec![Err("permissionDenied")]).await;
+        client.elections_show("agm", &key).await.unwrap_err();
+        assert_eq!(served.await.unwrap(), [task::SHOW]);
+
+        // Another election than the one asked for.
+        let (client, key, _) = community(vec![Ok(earlier())]).await;
+        assert!(matches!(
+            client.elections_show("agm-2", &key).await,
+            Err(VtcError::MalformedElection(_))
+        ));
+    }
+
+    /// `vtc/elections/show/0.9`: an answer that contradicts itself is an error, at any version.
+    #[tokio::test]
+    async fn vti_vot_067_a_malformed_answer_is_an_error() {
+        let mut said = earlier();
+        said["disclosure"]["ballotSecrecy"] = json!(false);
+        let mut unsaid = earlier();
+        unsaid["manifest"]["smallGroup"] = json!(true);
+        for answers in [
+            vec![Ok(said)],
+            vec![Ok(unsaid.clone())],
+            vec![Err("unsupportedVersion"), Ok(unsaid)],
+        ] {
+            let (client, key, served) = community(answers).await;
+            let e = client.elections_show("agm", &key).await.unwrap_err();
+            assert!(matches!(e, VtcError::MalformedElection(_)), "{e}");
+            served.await.unwrap();
+        }
     }
 }

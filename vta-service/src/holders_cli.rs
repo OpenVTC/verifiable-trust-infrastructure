@@ -6,8 +6,8 @@
 //! refuses it while the VTA is up. Not for TEE deployments.
 //!
 //! - `list [<did>]`: every DID held outside this VTA or owned by another
-//!   party — its owner, each holder with what it last proved it loaded, and
-//!   the evidence that names nobody.
+//!   party — its owner, each holder with what it last proved it loaded, the
+//!   evidence that names nobody, and each revocation a holder has not answered.
 //! - `clear <did> [--credential <did>] --reason <text>`: forget holders that
 //!   are gone.
 //! - `confirm <did> --change <id> --holder <did> --gate <gate> --reason <text>`:
@@ -18,15 +18,18 @@
 //!   <text>`: hand the DID's key changes over, or take them back.
 
 use std::path::PathBuf;
+use vti_common::own_text;
+use vti_common::terminal::{OwnText, print_own, shown};
 
 use vta_key_roles::plan::PlanSubject;
 
 use crate::cli_store::{BREAK_GLASS_ACTOR, BREAK_GLASS_CHANNEL, CliStore};
 use crate::config::AppConfig;
 use crate::operations::did_webvh::holder_guard::{self, Evidence, GuardStores};
-use crate::operations::dids::held_change::{self, Advance, Gate, StepRefusal};
+use crate::operations::dids::held_change::{self, Advance, Gate, HeldChange, StepRefusal};
 use crate::operations::dids::holder_record::{self, Correction, HolderRecord, Owner};
 use crate::operations::dids::plans::PlanStore;
+use crate::operations::dids::role_keys::{self, OwedRevocation};
 use crate::store::KeyspaceHandle;
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
@@ -72,49 +75,99 @@ fn when(at: u64) -> String {
 }
 
 /// One record, as `list` prints it.
-fn describe(r: &HolderRecord) -> String {
-    let mut out = format!("{}\n  owner:      {}", r.did, r.row.owner);
+fn describe(r: &HolderRecord) -> OwnText {
+    let mut out = own_text!(
+        "{}\n  owner:      {}",
+        shown(&r.did),
+        shown(&r.row.owner.to_string())
+    );
     if let Some(at) = r.row.imported_at {
-        out += &format!(
+        out.add(&own_text!(
             " (assumed: its log was imported, signed elsewhere, at {}; record who owns it with \
              `vta holders set-owner`)",
             when(at)
-        );
+        ));
     }
     for h in &r.entries {
-        out += &format!(
+        out.add(&own_text!(
             "\n  holder:     {} (ACL entry {}, context-secrets-release)",
-            h.subject, h.entry
-        );
+            shown(&h.subject),
+            shown(&h.entry)
+        ));
         if let Some(at) = h.first_released_at {
-            out += &format!("\n    since:    {}", when(at));
+            out.add(&own_text!("\n    since:    {}", when(at)));
         }
-        out += &match &h.confirmed {
-            Some(c) => format!("\n    proved:   {} at {}", c.keys.join(", "), when(c.at)),
-            None => "\n    proved:   nothing yet".to_string(),
-        };
+        out.add(&match &h.confirmed {
+            Some(c) => own_text!(
+                "\n    proved:   {} at {}",
+                shown(&c.keys.join(", ")),
+                when(c.at)
+            ),
+            None => own_text!("\n    proved:   nothing yet"),
+        });
     }
     for t in &r.row.taken {
-        out += &format!(
+        out.add(&own_text!(
             "\n  took keys:  {}{} (through {}; first {}, last {})",
-            t.credential.as_deref().unwrap_or("an unnamed holder"),
+            shown(t.credential.as_deref().unwrap_or("an unnamed holder")),
             t.kind
                 .as_deref()
-                .map(|k| format!(", a {k}"))
+                .map(|k| format!(", a {}", shown(k)))
                 .unwrap_or_default(),
-            t.through,
+            shown(&t.through),
             when(t.first_at),
             when(t.last_at),
-        );
+        ));
     }
     for e in &r.evidence {
-        out += &format!("\n  evidence:   {}", e.describe());
+        out.add(&own_text!("\n  evidence:   {}", shown(&e.describe())));
     }
     if !r.is_held() {
-        out += "\n  held:       by nobody outside this VTA, as far as it is recorded";
+        out.add(&own_text!(
+            "\n  held:       by nobody outside this VTA, as far as it is recorded"
+        ));
     }
     if let Some(at) = r.row.cleared_at {
-        out += &format!("\n  cleared:    by an operator at {}", when(at));
+        out.add(&own_text!("\n  cleared:    by an operator at {}", when(at)));
+    }
+    out
+}
+
+/// The revocations of `r`'s keys whose holders have not all answered, and
+/// those they are still to be told of.
+fn describe_revocations(did: &str, changes: &[HeldChange], owed: &[OwedRevocation]) -> OwnText {
+    let mut out = OwnText::default();
+    for c in changes
+        .iter()
+        .filter(|c| c.is_revocation() && c.state.is_open())
+    {
+        let keys: Vec<&str> = c.remove.iter().map(|k| k.key_id.as_str()).collect();
+        out.add(&own_text!(
+            "\n  revoked:    {} (change {}, since {})",
+            shown(&keys.join(", ")),
+            shown(&c.change_id),
+            when(u64::try_from(c.started_at).unwrap_or_default())
+        ));
+        for h in &c.holders {
+            let said = if h.has_met(Gate::Revoked) {
+                "said that it destroyed it"
+            } else if h.left_at.is_some() {
+                "left without an answer"
+            } else if h.notices.iter().all(|n| n.last_at == 0) {
+                "not told yet"
+            } else {
+                "told, has not answered"
+            };
+            out.add(&own_text!("\n    ACL entry {}: {said}", shown(&h.entry)));
+        }
+    }
+    for o in owed.iter().filter(|o| o.did == did) {
+        let keys: Vec<&str> = o.revoked.iter().map(|k| k.key_id.as_str()).collect();
+        out.add(&own_text!(
+            "\n  revoked:    {} ({}): its holders are still to be told",
+            shown(&keys.join(", ")),
+            when(u64::try_from(o.at).unwrap_or_default())
+        ));
     }
     out
 }
@@ -131,8 +184,21 @@ pub async fn run_list(config_path: Option<PathBuf>, did: Option<String>) -> CliR
     if records.is_empty() {
         println!("No DID is recorded as held outside this VTA.");
     }
+    let keys = cs.keyspace(crate::keyspaces::KEYS)?;
+    let owed = role_keys::owed_revocations(&keys).await?;
+    for (row, why) in &owed.unread {
+        eprintln!(
+            "A revocation whose holders are still to be told cannot be read ({}): {}",
+            row.escape_debug(),
+            why.escape_debug()
+        );
+    }
+    let owed: Vec<OwedRevocation> = owed.rows.into_iter().map(|(o, _)| o).collect();
     for r in &records {
-        println!("{}", describe(r));
+        let changes = held_change::changes(&stores.webvh, &r.did).await?;
+        let mut text = describe(r);
+        text.add(&describe_revocations(&r.did, &changes, &owed));
+        print_own(&text);
     }
     Ok(())
 }
@@ -160,7 +226,8 @@ pub async fn run_clear(
     .await;
     cs.persist().await?;
     let left = result?;
-    println!("Cleared.\n{}", describe(&left));
+    println!("Cleared.");
+    print_own(&describe(&left));
     if !left.entries.is_empty() {
         println!(
             "The holders listed by ACL entry stay: remove the entry's context-secrets-release \
@@ -308,7 +375,7 @@ pub async fn run_set_owner(
     )
     .await;
     cs.persist().await?;
-    println!("{}", describe(&result?));
+    print_own(&describe(&result?));
     if taken_back && !held {
         println!(
             "Warning: this VTA holds no log of {log_did}, so it cannot sign for it, and cannot \

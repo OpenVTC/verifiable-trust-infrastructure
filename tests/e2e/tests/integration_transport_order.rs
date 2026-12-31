@@ -9,11 +9,13 @@
 //! The mock's own `did:peer` is too small to name a mediator DID for TSP, so
 //! each test gives the integration a resolver holding a document that does.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+use affinidi_did_resolver_cache_sdk::{
+    DIDCacheClient, config::DIDCacheConfigBuilder, network_resolvers::HostPolicy,
+};
 use affinidi_messaging_test_mediator::TestMediator;
 use ed25519_dalek::SigningKey;
 use serde_json::json;
@@ -24,10 +26,12 @@ use vta_sdk::did_key::ed25519_multibase_pubkey;
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 use vta_sdk::error::VtaError;
 use vta_sdk::integration::{
-    FallbackReason, SecretCache, SecretSource, TransportPreference, VtaIntegrationError,
-    VtaServiceConfig, authenticate, startup, startup_with_reason,
+    CachedKeys, FallbackReason, KeptSecrets, KeyRelease, SecretCache, SecretSource,
+    TransportPreference, VtaIntegrationError, VtaServiceConfig, authenticate, startup,
+    startup_with_reason,
 };
 use vta_sdk::keys::KeyType;
+use vta_sdk::protocols::did_management::update::{RotateDidWebvhKeysBody, UpdateDidWebvhBody};
 use vta_test_support::MockVta;
 
 mod common;
@@ -37,11 +41,14 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 struct NoCache;
 
 impl SecretCache for NoCache {
-    async fn store(&self, _: &DidSecretsBundle) -> Result<(), BoxError> {
+    async fn store(&self, _: &KeptSecrets) -> Result<(), BoxError> {
         Ok(())
     }
-    async fn load(&self) -> Result<Option<DidSecretsBundle>, BoxError> {
+    async fn load(&self) -> Result<Option<KeptSecrets>, BoxError> {
         Ok(None)
+    }
+    async fn clear(&self) -> Result<(), BoxError> {
+        Ok(())
     }
 }
 
@@ -49,19 +56,23 @@ impl SecretCache for NoCache {
 struct Cached;
 
 impl SecretCache for Cached {
-    async fn store(&self, _: &DidSecretsBundle) -> Result<(), BoxError> {
+    async fn store(&self, _: &KeptSecrets) -> Result<(), BoxError> {
         Ok(())
     }
-    async fn load(&self) -> Result<Option<DidSecretsBundle>, BoxError> {
+    async fn load(&self) -> Result<Option<KeptSecrets>, BoxError> {
         let (did, key) = did_key_from_seed(0x01);
-        Ok(Some(DidSecretsBundle {
+        let bundle = DidSecretsBundle {
             secrets: vec![SecretEntry {
                 key_id: format!("{did}#key"),
                 key_type: KeyType::Ed25519,
                 private_key_multibase: key,
             }],
             did,
-        }))
+        };
+        Ok(Some(bundle.into()))
+    }
+    async fn clear(&self) -> Result<(), BoxError> {
+        Ok(())
     }
 }
 
@@ -144,7 +155,12 @@ async fn setup(
 
     let mut credential = CredentialBundle::new(did, key, mock.vta_did());
     credential.vta_url = vta_url;
-    let mut config = VtaServiceConfig::new(credential, "no-such-context");
+    let mut config = VtaServiceConfig::new(
+        credential,
+        "no-such-context",
+        // The DID these tests mint is served nowhere.
+        KeyRelease::UnsealedForSelfServedDid,
+    );
     config.context.did_resolver = Some(Arc::new(resolver));
     config.context.transport_preference = match allow {
         "auto" => TransportPreference::Auto,
@@ -274,11 +290,15 @@ const CONTEXT: &str = "ctx1";
 
 /// Give [`CONTEXT`] a DID, whose keys the VTA then releases to a service.
 async fn mint_service_did(client: &VtaClient) -> String {
+    mint_service_did_at(client, "https://example.com/integration").await
+}
+
+async fn mint_service_did_at(client: &VtaClient, url: &str) -> String {
     client
         .create_did_webvh(CreateDidWebvhRequest {
             context_id: CONTEXT.into(),
             server_id: None,
-            url: Some("https://example.com/integration".into()),
+            url: Some(url.into()),
             path: None,
             path_mode: None,
             domain: None,
@@ -333,6 +353,203 @@ async fn rotation_and_key_release_work_over_tsp() {
         .expect_err("the service holds the keys now");
     client.shutdown().await;
     assert!(matches!(refused, VtaError::Conflict(_)), "{refused:?}");
+    s.mock.shutdown().await;
+}
+
+/// A cache in memory.
+#[derive(Default)]
+struct Memory(Mutex<Option<KeptSecrets>>);
+
+impl SecretCache for Memory {
+    async fn store(&self, secrets: &KeptSecrets) -> Result<(), BoxError> {
+        *self.0.lock().unwrap() = Some(secrets.clone());
+        Ok(())
+    }
+    async fn load(&self) -> Result<Option<KeptSecrets>, BoxError> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    async fn clear(&self) -> Result<(), BoxError> {
+        *self.0.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+/// Serves the log of one DID over HTTP on a loopback port.
+#[derive(Clone)]
+struct LogHost {
+    log: Arc<Mutex<String>>,
+    port: u16,
+}
+
+impl LogHost {
+    async fn start() -> Self {
+        let log = Arc::new(Mutex::new(String::new()));
+        let served = log.clone();
+        let app = axum::Router::new().fallback(move || {
+            let log = served.lock().unwrap().clone();
+            async move { log }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { log, port }
+    }
+
+    /// Serve `did`'s log as the VTA has it now. Its latest document.
+    async fn publish(&self, client: &VtaClient, did: &str) -> serde_json::Value {
+        let log = client.get_did_webvh_log(did).await.unwrap().log.unwrap();
+        let last: serde_json::Value =
+            serde_json::from_str(log.lines().last().expect("an entry")).unwrap();
+        *self.log.lock().unwrap() = log;
+        last["state"].clone()
+    }
+}
+
+fn private_keys(bundle: &DidSecretsBundle) -> Vec<String> {
+    let keys = bundle.secrets.iter();
+    keys.map(|k| k.private_key_multibase.clone()).collect()
+}
+
+/// A service's life with sealed keys (`vta/contexts/secrets/2.0`) against a
+/// whole VTA, with a DID whose log is really served: the first start, a
+/// rotation before and after its publication, a key the VTA does not have, and
+/// the end of the DID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_lives_on_sealed_keys() {
+    let mut s = setup(0x3a, "tsp", None, |m| (live(m), None)).await;
+    let host = LogHost::start().await;
+
+    // The same view of the VTA, with a resolver that may ask this machine.
+    let known = s.config.context.did_resolver.take().unwrap();
+    let vta_doc = known.resolve(s.mock.vta_did()).await.unwrap().doc;
+    let mut resolver = DIDCacheClient::new(
+        DIDCacheConfigBuilder::default()
+            .with_host_policy(HostPolicy::AllowPrivate)
+            .build(),
+    )
+    .await
+    .unwrap();
+    resolver.add_did_document(s.mock.vta_did(), vta_doc).await;
+    s.config.context.did_resolver = Some(Arc::new(resolver));
+    s.config.context.id = CONTEXT.into();
+    s.config.context.key_release = KeyRelease::Sealed;
+    let cache = Memory::default();
+    let kept = || cache.0.lock().unwrap().clone();
+
+    let client = authenticate(&s.config).await.expect("connects");
+    let url = format!("http://localhost:{}/service", host.port);
+    let did = mint_service_did_at(&client, &url).await;
+    client.shutdown().await;
+
+    // Nothing is taken on trust: without the document there is no first start.
+    let unpublished = startup(&s.config, &cache).await.map(|_| ()).unwrap_err();
+    assert!(unpublished.to_string().contains(&did), "{unpublished}");
+    assert!(kept().is_none());
+
+    let client = authenticate(&s.config).await.expect("connects");
+    host.publish(&client, &did).await;
+    client.shutdown().await;
+    let (first, reason) = startup_with_reason(&s.config, &cache).await.unwrap();
+    assert_eq!((first.source, reason), (SecretSource::Vta, None));
+    assert_eq!(first.did, did);
+    assert!(first.missing.is_empty());
+    let loaded = first.loaded.expect("loaded whole");
+    assert_eq!(kept().unwrap().bundle_version, Some(loaded.bundle_version));
+    let old = private_keys(&first.bundle);
+    assert!(!old.is_empty());
+
+    // The VTA rotates. Until the new log is served, the new keys are not the
+    // document's, and the service goes on with the old ones.
+    let client = authenticate(&s.config).await.expect("connects");
+    let rotate = RotateDidWebvhKeysBody {
+        acknowledge_holder_break: Some(true),
+        ..Default::default()
+    };
+    client
+        .rotate_did_webvh_keys_by_did(&did, rotate)
+        .await
+        .expect("rotates");
+    client.shutdown().await;
+    let (early, reason) = startup_with_reason(&s.config, &cache).await.unwrap();
+    assert_eq!(reason, Some(FallbackReason::NotInstalled));
+    assert_eq!(early.source, SecretSource::Cache);
+    assert_eq!(private_keys(&early.bundle), old);
+
+    let client = authenticate(&s.config).await.expect("connects");
+    host.publish(&client, &did).await;
+    client.shutdown().await;
+    let rotated = startup(&s.config, &cache).await.unwrap();
+    assert!(rotated.missing.is_empty(), "{:?}", rotated.missing);
+    let newer = rotated.loaded.expect("loaded whole");
+    assert!(newer.bundle_version > loaded.bundle_version);
+    let new = private_keys(&rotated.bundle);
+    assert!(!new.is_empty() && new.iter().all(|k| !old.contains(k)));
+    let stored = kept().unwrap();
+    assert!(
+        stored
+            .held()
+            .all(|k| !old.contains(&k.private_key_multibase.to_string()))
+    );
+
+    // A key the service holds and the document lists, and the VTA does not
+    // have: a release that lacks it does not end it.
+    let client = authenticate(&s.config).await.expect("connects");
+    let (extra_did, extra) = did_key_from_seed(0x3b);
+    let extra_id = format!("{did}#extra");
+    let mut document = host.publish(&client, &did).await;
+    document["verificationMethod"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": extra_id,
+            "type": "Multikey",
+            "controller": did,
+            "publicKeyMultibase": extra_did.strip_prefix("did:key:").unwrap(),
+        }));
+    document["capabilityInvocation"] = json!([extra_id]);
+    let update = UpdateDidWebvhBody {
+        document: Some(document),
+        ..Default::default()
+    };
+    client
+        .update_did_webvh_by_did(&did, update)
+        .await
+        .expect("lists the key");
+    host.publish(&client, &did).await;
+    client.shutdown().await;
+    let mut held = kept().unwrap();
+    held.bundle.secrets.push(SecretEntry {
+        key_id: extra_id.clone(),
+        key_type: KeyType::Ed25519,
+        private_key_multibase: extra.clone(),
+    });
+    cache.store(&held).await.unwrap();
+    let lacking = startup(&s.config, &cache).await.unwrap();
+    assert_eq!(lacking.source, SecretSource::Vta);
+    assert_eq!(lacking.missing, [extra_id]);
+    assert!(lacking.loaded.is_none(), "not loaded whole");
+    assert!(private_keys(&lacking.bundle).contains(&extra));
+    let stored = kept().unwrap();
+    assert_eq!(stored.bundle_version, Some(newer.bundle_version));
+    assert!(private_keys(&stored.bundle).contains(&extra));
+
+    // The DID ends, and with it every key the service has.
+    let client = authenticate(&s.config).await.expect("connects");
+    client.clear_context_did(CONTEXT).await.expect("cleared");
+    client.delete_did_webvh(&did).await.expect("deleted");
+    client.shutdown().await;
+    let ended = startup(&s.config, &cache).await.map(|_| ()).unwrap_err();
+    assert!(
+        matches!(
+            ended,
+            VtaIntegrationError::KeysWithdrawn {
+                cached: CachedKeys::Destroyed,
+                ..
+            }
+        ),
+        "{ended:?}"
+    );
+    assert!(kept().is_none(), "nothing is left to start on");
     s.mock.shutdown().await;
 }
 
@@ -484,7 +701,11 @@ async fn nobody_behind(
     resolver
         .add_did_document(&vta_did, serde_json::from_value(doc).unwrap())
         .await;
-    let mut config = VtaServiceConfig::new(CredentialBundle::new(did, key, vta_did), "ctx1");
+    let mut config = VtaServiceConfig::new(
+        CredentialBundle::new(did, key, vta_did),
+        "ctx1",
+        KeyRelease::UnsealedForSelfServedDid,
+    );
     config.context.did_resolver = Some(Arc::new(resolver));
     config.context.transport_preference = TransportPreference::Allow(allow.parse().unwrap());
     config

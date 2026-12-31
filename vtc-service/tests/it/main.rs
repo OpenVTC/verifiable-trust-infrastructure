@@ -48,6 +48,8 @@ mod authcrypt_only_census;
 mod backup;
 mod backup_didcomm;
 mod badges;
+#[cfg(feature = "bbs")]
+mod bbs_present;
 mod board_tasks;
 mod booking;
 mod booking_team;
@@ -121,6 +123,7 @@ mod operation_budget;
 mod passkey_state;
 mod passkey_step_up;
 mod personhood;
+mod personhood_cli;
 mod policies;
 mod policy_canonical;
 mod policy_spine;

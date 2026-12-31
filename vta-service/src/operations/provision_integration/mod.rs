@@ -17,21 +17,21 @@
 //!    VTA issues; see [`vta_sdk::provision_integration::credential`])
 //!    using the VTA's `{vta_did}#key-0` signing key (see
 //!    `vta_keys::load_vta_vc_issuance_signer`).
-//! 5. Register the holder (`client_did`) as admin of the target context
-//!    via `super::acl::create_acl`.
-//! 6. Assemble the [`TemplateBootstrapPayload`](vta_sdk::provision_integration::TemplateBootstrapPayload)
+//! 5. Assemble the [`TemplateBootstrapPayload`](vta_sdk::provision_integration::TemplateBootstrapPayload)
 //!    and seal it to the holder's X25519 (derived from `client_did`)
 //!    via `sealed_transfer::seal_payload`. Producer assertion is
 //!    `DidSigned` by `{vta_did}#sealed-transfer-0` (a purpose-specific
 //!    key, distinct from `#key-0`) unless the caller overrides to
 //!    `PinnedOnly` via [`AssertionMode`](crate::operations::provision_integration::AssertionMode)
 //!    (dev-only escape hatch).
+//! 6. Register the holder (`client_did`) as admin of the target context
+//!    via `super::acl::create_acl`.
 //! 7. Armor and return, plus a summary for the CLI/HTTP response.
 //!
-//! Everything persistent (admin ACL row, minted key records, webvh log
-//! entry) lands atomically as part of the `create_did_webvh` +
-//! `create_acl` calls — the sealed bundle is derived from that state
-//! rather than being a separate source of truth.
+//! Minted key records and the webvh log entry land with `create_did_webvh`,
+//! and the sealed bundle is derived from them. The admin ACL row lands last,
+//! with `create_acl`: a run that fails before it leaves the caller's entry as
+//! it was.
 //!
 //! Internal layout:
 //! - `mod.rs` (this file) — public types, main orchestrator, tests
@@ -367,16 +367,28 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     webs_hosts: &W,
 ) -> Result<ProvisionIntegrationOutput, AppError> {
     let context = params.context.clone();
+    let request = params.request.clone();
     let mut committed: Option<String> = None;
     let result = provision_integration_inner(state, auth, params, webs_hosts, &mut committed).await;
     if let (Err(e), Some(did)) = (&result, &committed) {
+        // The same request seals it, unless the holder can no longer hand over.
+        let next = if require_claim_window(state, auth, &request, &context)
+            .await
+            .is_ok()
+        {
+            "resubmit the same provisioning request to seal it, or deactivate the DID"
+        } else {
+            "the same request is refused now, since the holder's entry carries no claim window: \
+             remove the DID from its context, delete it, and set up again with a new setup key \
+             granted with a claim window"
+        };
         warn!(
             did = %did,
             context = %context,
             caller = %auth.did,
             error = %e,
-            "a key-role integration DID was created and committed, and no bundle was sealed for \
-             it; resubmit the same provisioning request to seal it, or deactivate the DID"
+            next,
+            "a key-role integration DID was created and committed, and no bundle was sealed for it"
         );
         vta_audit::record_with_detail_best_effort(
             &state.audit,
@@ -387,8 +399,7 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
             Some("provision-integration"),
             Some(&context),
             Some(&format!(
-                "integration DID committed, no bundle sealed (resubmit the same request to \
-                 resume): {e}"
+                "integration DID committed, no bundle sealed ({next}): {e}"
             )),
         )
         .await;
@@ -435,6 +446,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
     // like any other; without one the holder is given an entry itself. Asked
     // before anything is minted.
     if preconditions::extract_admin_template(request.ask()).is_some() {
+        require_claim_window(state, auth, &request, &context).await?;
         super::acl_move::require_may_move(
             &state.acl_ks,
             &client_did,
@@ -470,6 +482,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
         request.ask(),
         vta_sdk::provision_integration::BootstrapAsk::AdminRotation(_)
     ) {
+        seal::require_suite(&recipient)?;
         return provision_admin_rotation(
             state,
             auth,
@@ -690,6 +703,9 @@ async fn provision_integration_inner<W: WebsHostSource>(
     } else if !use_did_peer && !use_did_key {
         templates::require_bundle_shape(&template_name, &integration_template)?;
     }
+    // Only now, so that a bundle recorded before the floor was raised is still
+    // given again above.
+    seal::require_suite(&recipient)?;
     // The key-role integration's keys by role, read back below.
     let mut key_role_minted: Option<super::did_webvh::key_roles::ProvisionedKeyRoleIdentity> = None;
 
@@ -1299,7 +1315,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
     //
     // The VTA's DID document + log. Read here because the VTA's DID may have
     // to be looked up, and the caller is asked about again after that: the
-    // step below may replace the caller's own entry.
+    // step after the seal may replace the caller's own entry.
     let config = state.config.read().await;
     let vta_did = config
         .vta_did
@@ -1308,6 +1324,22 @@ async fn provision_integration_inner<W: WebsHostSource>(
         .clone();
     drop(config);
     let vta_trust = vta_keys::load_vta_trust_bundle(state, auth, &vta_did).await?;
+
+    if admin_did != client_did && auth.did == client_did {
+        refuse_rollover_without_claim_window(state, &client_did, &context).await?;
+    }
+    // What the seal needs comes first, and nothing is signed or handed on without
+    // it: refused after the hand-over, the caller is left with neither entry nor
+    // bundle.
+    let producer_assertion = seal::prepare_seal(
+        state,
+        &vta_did,
+        assertion_mode,
+        bundle_id,
+        &client_x25519_pub,
+        &recipient,
+    )
+    .await?;
 
     // ── 5. Build + sign the VTA authorization VC ────────────────────
     //
@@ -1342,40 +1374,16 @@ async fn provision_integration_inner<W: WebsHostSource>(
     let vc_value =
         vta_keys::issue_authorization_credential(state, auth, &vta_did, vc_params, origin).await?;
 
-    // ── 6. Register the (possibly rolled-over) admin as admin ──────
-    //
-    // ACL principal is `admin_did`: equals `client_did` when no
-    // rollover, equals the freshly-minted VTA-derived DID when
-    // rollover. The ephemeral `client_did` is never written to the
-    // ACL when rollover is in effect — its only role is opening the
-    // bundle.
-    let template_kind =
-        templates::resolve_template_kind(&state.did_templates_ks, &template_name, &context)
-            .await
-            .unwrap_or_else(|_| "integration".to_string());
-
-    // A key-role provisioning keeps its answer for a resubmission, so its
-    // holder's bootstrap entry is claimed only once that answer is recorded
-    // (#3387 review, S1): here the claim is checked in full and nothing is
-    // written.
-    let deferred_claim = register_admin(
-        state,
-        auth,
-        &client_did,
-        &admin_did,
-        request.label().map(str::to_string),
-        allowed_contexts_for(admin_scope, &context),
-        &context,
-        AdminGrant::for_template_kind(&template_kind),
-        use_key_roles,
-    )
-    .await?;
-
     // The ephemeral `client_did` is retired after an admin rollover only
     // once the bundle is sealed (step 8.5, `retire_after_seal`), and on the
     // key-role path handed off or retired only once the answer is recorded
     // (`rollover`): until then a failure leaves the holder able to send the
     // same request again.
+
+    let template_kind =
+        templates::resolve_template_kind(&state.did_templates_ks, &template_name, &context)
+            .await
+            .unwrap_or_else(|_| "integration".to_string());
 
     // Template side outputs: today we always ship the webvh log for the
     // integration DID if create_did_webvh produced one. Future template
@@ -1476,13 +1484,14 @@ async fn provision_integration_inner<W: WebsHostSource>(
         })),
     };
 
-    // ── 8. Seal ─────────────────────────────────────────────────────
+    // ── 6. Seal ─────────────────────────────────────────────────────
     //
     // A key-role provisioning records its bundle as the request's answer
     // before the nonce is spent (#3378 re-review, L-A, R2.1): dying after the
     // seal and before the record leaves the nonce unspent, and dying after
     // the record leaves the bundle to send again. Every other path spends the
-    // nonce in the seal, as before.
+    // nonce in the seal, as before; its caller still holds its entry, and can
+    // sign a new request if the step after the seal refuses.
     let spend = if use_key_roles {
         seal::SpendNonce::AfterRecording
     } else {
@@ -1494,13 +1503,39 @@ async fn provision_integration_inner<W: WebsHostSource>(
         digest_multibase,
     } = seal::seal_provision_payload_spending(
         state,
-        &vta_did,
-        assertion_mode,
+        producer_assertion,
         bundle_id,
-        &client_x25519_pub,
         &recipient,
         payload,
         spend,
+    )
+    .await?;
+
+    // ── 8. Register the (possibly rolled-over) admin as admin ──────
+    //
+    // ACL principal is `admin_did`: equals `client_did` when no
+    // rollover, equals the freshly-minted VTA-derived DID when
+    // rollover. The ephemeral `client_did` is never written to the
+    // ACL when rollover is in effect — its only role is opening the
+    // bundle.
+    //
+    // A key-role provisioning keeps its answer for a resubmission, so its
+    // holder's bootstrap entry is claimed only once that answer is recorded
+    // (#3387 review, S1): here the claim is checked in full and nothing is
+    // written.
+    //
+    // After the seal, which can fail: the bundle goes nowhere should this
+    // refuse, and once the entry is handed on nothing is left that can fail.
+    let deferred_claim = register_admin(
+        state,
+        auth,
+        &client_did,
+        &admin_did,
+        request.label().map(str::to_string),
+        allowed_contexts_for(admin_scope, &context),
+        &context,
+        AdminGrant::for_template_kind(&template_kind),
+        use_key_roles,
     )
     .await?;
     let bundle_id_hex = hex_lower(&bundle_id);
@@ -1616,9 +1651,9 @@ async fn provision_integration_inner<W: WebsHostSource>(
     // this VTA).
     //
     // After the seal, not before it (#3378 re-review, L-D): a failure before
-    // the seal leaves the holder its grant, so the same request can be sent
-    // again — to resume a key-role creation, or simply to retry — and the
-    // failure audit's "resubmit the same request" is true. Remote-First
+    // the seal leaves the holder its grant, so a request can be sent again —
+    // the same one to resume a key-role creation — and the failure audit's
+    // "resubmit the same request" is true. Remote-First
     // (R2.1) holds: the rotation is the local half that follows the bundle;
     // dying before it leaves the ephemeral its operator-granted row until
     // that row's own expiry, and a key-role resubmission retires it then.
@@ -1814,7 +1849,7 @@ impl AdminGrant {
     }
 }
 
-/// A key-role provisioning's claim rotation, checked before the seal and
+/// A key-role provisioning's claim rotation, checked after the seal and
 /// committed once the answer is recorded ([`rollover`]): the successor, and
 /// the bootstrap entry it was checked against.
 struct DeferredClaim {
@@ -1834,7 +1869,7 @@ struct DeferredClaim {
 ///   ephemeral's capability narrowing, additive capabilities included.
 /// - **Anyone else** (an operator, a relayer, or an ephemeral with no marker):
 ///   an ordinary grant, bounded by the caller's own entry (VTI-ACL-053). An
-///   expiring ephemeral without a claim window is refused here with the
+///   expiring ephemeral without a claim window is refused before the seal with the
 ///   re-grant that fixes it, and the ephemeral is retired afterwards by
 ///   [`retire_ephemeral_after_rollover`].
 ///
@@ -1872,8 +1907,8 @@ async fn register_admin(
         };
         if defer_claim {
             // Checked in full, written after the answer is recorded
-            // (`rollover`; #3387 review, S1): refused here, before the seal,
-            // exactly as the commit would refuse it.
+            // (`rollover`; #3387 review, S1): refused here exactly as the
+            // commit would refuse it.
             super::acl::check_claim_rotation(
                 &state.acl_ks,
                 &state.audit,
@@ -1908,7 +1943,7 @@ async fn register_admin(
         return Ok(None);
     }
     if rolling_over_itself {
-        refuse_unmarked_expiring_rollover(state, client_did, context).await?;
+        refuse_rollover_without_claim_window(state, client_did, context).await?;
     }
     // Also where the row below turns out to exist, and nothing is written: what
     // follows seals the integration's keys.
@@ -1963,17 +1998,36 @@ async fn register_admin(
     }
 }
 
-/// Refuse an ephemeral that rolls itself over with an expiring entry and no
-/// claim window, with an error that names the fix.
+/// [`refuse_rollover_without_claim_window`] where `request` asks for a new
+/// administrator and its holder is the caller, whose entry then gives way.
+/// Asked before anything is created for the request, its context included.
+pub(crate) async fn require_claim_window(
+    state: &ProvisionIntegrationDeps,
+    auth: &AuthClaims,
+    request: &VerifiedBootstrapRequest,
+    context: &str,
+) -> Result<(), AppError> {
+    if preconditions::extract_admin_template(request.ask()).is_none()
+        || auth.did != request.holder()
+    {
+        return Ok(());
+    }
+    refuse_rollover_without_claim_window(state, &auth.did, context).await
+}
+
+/// Refuse a holder that hands over to a new administrator with an entry that
+/// carries no claim window, with an error that names the fix.
 ///
-/// The long-term row is permanent, so an ordinary grant from an expiring caller
-/// is refused by VTI-ACL-053 anyway, but its generic text ("give it an expiry
-/// no later than yours") points the operator at the wrong remedy: what is
-/// missing is a bootstrap entry — a short `claimBy` beside the grant's real
-/// life (VTI-CLT-014) — which the provisioning rotates onto the long-term
-/// admin. `claimBy` is set only at creation, so the fix is a re-grant, and the
-/// message prints it.
-async fn refuse_unmarked_expiring_rollover(
+/// Its own entry cannot be rotated onto the successor (VTI-CLT-014), so the
+/// successor would be written by the holder and suspended as its dependant the
+/// moment the holder's entry is retired (VTI-ACL-075): the bundle would name an
+/// administrator that confers nothing. An expiring entry could not write a
+/// permanent successor either (VTI-ACL-053). `claimBy` is set only at
+/// creation, so the fix is a new grant, and the message prints it.
+///
+/// Asked by [`require_claim_window`] first, again before the seal, which spends
+/// the request's nonce, and at the hand-over.
+async fn refuse_rollover_without_claim_window(
     state: &ProvisionIntegrationDeps,
     client_did: &str,
     context: &str,
@@ -1981,9 +2035,9 @@ async fn refuse_unmarked_expiring_rollover(
     let Some(entry) = get_acl_entry(&state.acl_ks, client_did).await? else {
         return Ok(());
     };
-    let Some(expires_at) = entry.expires_at else {
+    if entry.is_unclaimed() {
         return Ok(());
-    };
+    }
     // Re-grant exactly the scope it holds; an unrestricted admin takes no
     // `--contexts`, and a row authorized nowhere is shown the context it
     // asked to provision into.
@@ -2011,11 +2065,15 @@ async fn refuse_unmarked_expiring_rollover(
     // `pnm acl delete` takes the DID positionally; `pnm acl create` takes it
     // as `--did`.
     Err(AppError::Forbidden(format!(
-        "{client_did}'s entry expires at {expires_at} and carries no claim window \
-         (claimBy), so it cannot be rotated onto the permanent long-term admin \
-         (VTI-ACL-053, VTI-CLT-014). The claim window is set only when the entry is created \
-         — re-grant it, then retry: `pnm acl delete {client_did}` then `pnm acl create \
-         --did {client_did} --role admin{contexts} --claim-by 1h{capabilities}`"
+        "{client_did}'s entry carries no claim window (claimBy), so it cannot be rotated onto \
+         the long-term admin this request asks for (VTI-CLT-014), and an admin it granted \
+         instead would be suspended with it (VTI-ACL-075). If {client_did} is a setup key: the \
+         claim window is set only when the entry is created — remove the grant \
+         (`pnm acl delete {client_did}`), start again with a new setup key, since a DID whose \
+         grant was removed cannot be granted again, and grant that one: `pnm acl create \
+         --did <new setup DID> --role admin{contexts} --claim-by 1h{capabilities}`. If it is an \
+         administrator's long-term entry, keep it: another administrator can run the \
+         provisioning, or the entry moves to a new key with acl/swap-key"
     )))
 }
 
@@ -2265,6 +2323,22 @@ async fn provision_admin_rotation(
     drop(config);
     let vta_trust = vta_keys::load_vta_trust_bundle(state, auth, &vta_did).await?;
 
+    if admin_did != client_did && auth.did == client_did {
+        refuse_rollover_without_claim_window(state, client_did, context).await?;
+    }
+    // What the seal needs comes first, and nothing is signed or handed on without
+    // it: refused after the hand-over, the caller is left with neither entry nor
+    // bundle.
+    let producer_assertion = seal::prepare_seal(
+        state,
+        &vta_did,
+        assertion_mode,
+        bundle_id,
+        client_x25519_pub,
+        recipient,
+    )
+    .await?;
+
     // ── 2. Build + sign the VTA authorization VC ────────────────────
     //
     // Before the caller's own entry is replaced, as on the TemplateBootstrap
@@ -2287,7 +2361,37 @@ async fn provision_admin_rotation(
     let vc_value =
         vta_keys::issue_authorization_credential(state, auth, &vta_did, vc_params, origin).await?;
 
-    // ── 3. Register admin in ACL ────────────────────────────────────
+    // AdminRotation always mints a fresh admin DID, so the ephemeral
+    // `client_did` is always swapped out — once the bundle is sealed (step
+    // 5.5), as on the TemplateBootstrap path.
+
+    let vta_url = state.config.read().await.public_url.clone();
+
+    // ── 3. Build payload ───────────────────────────────────────────
+    let payload = vta_sdk::sealed_transfer::AdminRotationPayload {
+        authorization: vc_value,
+        admin: minted.material.clone(),
+        vta_url,
+        vta_trust,
+    };
+
+    // ── 4. Seal ─────────────────────────────────────────────────────
+    let seal::SealedProvisionBundle {
+        armored,
+        digest,
+        digest_multibase,
+    } = seal::seal_provision_payload(
+        state,
+        producer_assertion,
+        bundle_id,
+        recipient,
+        SealedPayloadV1::AdminRotation(Box::new(payload)),
+    )
+    .await?;
+
+    // ── 5. Register admin in ACL ────────────────────────────────────
+    //
+    // After the seal, as on the TemplateBootstrap path (8).
     //
     // Re-run safety: a second AdminRotation against the same admin_did
     // hits a Conflict — same handling as the TemplateBootstrap path.
@@ -2305,36 +2409,6 @@ async fn provision_admin_rotation(
         // No answer is kept for an admin rotation, so nothing could be
         // fetched after a deferred claim: it is claimed here, as before.
         false,
-    )
-    .await?;
-
-    // AdminRotation always mints a fresh admin DID, so the ephemeral
-    // `client_did` is always swapped out — once the bundle is sealed (step
-    // 5.5), as on the TemplateBootstrap path.
-
-    let vta_url = state.config.read().await.public_url.clone();
-
-    // ── 4. Build payload ───────────────────────────────────────────
-    let payload = vta_sdk::sealed_transfer::AdminRotationPayload {
-        authorization: vc_value,
-        admin: minted.material.clone(),
-        vta_url,
-        vta_trust,
-    };
-
-    // ── 5. Seal ─────────────────────────────────────────────────────
-    let seal::SealedProvisionBundle {
-        armored,
-        digest,
-        digest_multibase,
-    } = seal::seal_provision_payload(
-        state,
-        &vta_did,
-        assertion_mode,
-        bundle_id,
-        client_x25519_pub,
-        recipient,
-        SealedPayloadV1::AdminRotation(Box::new(payload)),
     )
     .await?;
     let bundle_id_hex = hex_lower(&bundle_id);
@@ -4057,15 +4131,110 @@ mod tests {
         .unwrap()
         .verify()
         .unwrap();
-        let plain = AclEntry::new(&holder, Role::Admin, "test").with_contexts(vec![CONTEXT.into()]);
-        for entry in [
-            plain.clone(),
-            plain.with_claim_by(Some(vti_common::auth::session::now_epoch() + 3600)),
-        ] {
+        let entry = AclEntry::new(&holder, Role::Admin, "test")
+            .with_contexts(vec![CONTEXT.into()])
+            .with_claim_by(Some(vti_common::auth::session::now_epoch() + 3600));
+        for request in [&rotation, &integration] {
+            let (_, ctx) = crate::test_support::build_provisionable_test_app().await;
+            let state = &ctx.state;
+            store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+            let auth =
+                crate::messaging::auth::auth_from_did(&holder, &state.acl_ks, &state.sessions_ks)
+                    .await
+                    .unwrap();
+            let deps = ProvisionIntegrationDeps::from(state);
+            let asked = provision_integration(
+                &deps,
+                &auth,
+                ProvisionIntegrationParams {
+                    origin_id: None,
+                    origin_task: None,
+                    request: request.clone(),
+                    context: CONTEXT.into(),
+                    admin_scope: AdminScope::Context,
+                    assertion_mode: AssertionMode::PinnedOnly,
+                    vc_validity: None,
+                },
+            );
+            let given = with_dispatch(state, ClaimsSource::Sender, &auth, Vec::new(), asked)
+                .await
+                .expect("the holder is given its bundle");
+            assert!(!given.armored.is_empty());
+            let mine = get_acl_entry(&state.acl_ks, &holder).await.unwrap();
+            assert!(mine.is_none(), "its entry went to the new administrator");
+            let admin = get_acl_entry(&state.acl_ks, &given.summary.admin_did).await;
+            assert!(admin.unwrap().is_some());
+        }
+    }
+
+    /// A bundle that cannot be sealed, for want of the key that signs it, as its
+    /// request was answered before, or as the holder's key is below the suite this
+    /// VTA seals to, is refused while the holder still has its entry, and no
+    /// administrator is added. A holder below that suite is refused before a key is
+    /// made for it.
+    #[tokio::test]
+    async fn a_holder_keeps_its_entry_when_no_bundle_can_be_sealed() {
+        use crate::acl::{AclEntry, Role, get_acl_entry, store_acl_entry};
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        use vta_sdk::sealed_transfer::NonceStore as _;
+        const CONTEXT: &str = "ctx1";
+        let rotation = signed_admin_rotation_request("vta-admin", CONTEXT).await;
+        let holder = rotation.holder().to_string();
+        let ask = BootstrapAsk::TemplateBootstrap(TemplateBootstrapAsk {
+            context_hint: Some(CONTEXT.into()),
+            template: DidTemplateRef {
+                name: "didcomm-mediator".into(),
+                vars: mediator_template_vars(),
+            },
+            admin_template: Some(DidTemplateRef {
+                name: "vta-admin".into(),
+                vars: BTreeMap::new(),
+            }),
+            note: None,
+        });
+        let integration = vta_sdk::provision_integration::BootstrapRequest::sign(
+            &[7u8; 32],
+            &holder,
+            [1u8; 16],
+            std::time::Duration::from_secs(600),
+            None,
+            ask,
+        )
+        .await
+        .unwrap()
+        .verify()
+        .unwrap();
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Lacks {
+            Key,
+            Nonce,
+            Suite,
+        }
+        for lacks in [Lacks::Key, Lacks::Nonce, Lacks::Suite] {
             for request in [&rotation, &integration] {
                 let (_, ctx) = crate::test_support::build_provisionable_test_app().await;
                 let state = &ctx.state;
+                let deps = ProvisionIntegrationDeps::from(state);
+                if lacks == Lacks::Nonce {
+                    crate::sealed_nonce_store::PersistentNonceStore::new(
+                        deps.sealed_nonces_ks.clone(),
+                    )
+                    .check_and_record(&request.decode_nonce().unwrap())
+                    .await
+                    .unwrap();
+                } else if lacks == Lacks::Key {
+                    let vta = deps.config.read().await.vta_did.clone().unwrap();
+                    let key = crate::keys::store_key(&format!("{vta}#sealed-transfer-0"));
+                    assert!(deps.keys_ks.get_raw(key.clone()).await.unwrap().is_some());
+                    deps.keys_ks.remove(key).await.unwrap();
+                }
+                // With a claim window, or it is refused for that before the seal.
+                let entry = AclEntry::new(&holder, Role::Admin, "test")
+                    .with_contexts(vec![CONTEXT.into()])
+                    .with_claim_by(Some(vti_common::auth::session::now_epoch() + 3600));
                 store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+                let entries = state.acl_ks.prefix_keys("acl:").await.unwrap();
+                let keys = deps.keys_ks.prefix_keys("").await.unwrap();
                 let auth = crate::messaging::auth::auth_from_did(
                     &holder,
                     &state.acl_ks,
@@ -4073,7 +4242,6 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let deps = ProvisionIntegrationDeps::from(state);
                 let asked = provision_integration(
                     &deps,
                     &auth,
@@ -4083,18 +4251,27 @@ mod tests {
                         request: request.clone(),
                         context: CONTEXT.into(),
                         admin_scope: AdminScope::Context,
-                        assertion_mode: AssertionMode::PinnedOnly,
+                        assertion_mode: AssertionMode::DidSigned,
                         vc_validity: None,
                     },
                 );
-                let given = with_dispatch(state, ClaimsSource::Sender, &auth, Vec::new(), asked)
+                let floor = if lacks == Lacks::Suite { 3 } else { 1 };
+                let asked = with_dispatch(state, ClaimsSource::Sender, &auth, Vec::new(), asked);
+                let refused = seal::FLOOR
+                    .scope(floor, asked)
                     .await
-                    .expect("the holder is given its bundle");
-                assert!(!given.armored.is_empty());
+                    .map(|given| given.summary.admin_did)
+                    .expect_err("no bundle can be sealed");
+                assert!(!matches!(refused, AppError::Forbidden(_)), "{refused:?}");
+                if lacks == Lacks::Suite {
+                    assert!(matches!(refused, AppError::Validation(_)), "{refused:?}");
+                    let left = deps.keys_ks.prefix_keys("").await.unwrap();
+                    assert_eq!(left, keys, "no key is made");
+                }
                 let mine = get_acl_entry(&state.acl_ks, &holder).await.unwrap();
-                assert!(mine.is_none(), "its entry went to the new administrator");
-                let admin = get_acl_entry(&state.acl_ks, &given.summary.admin_did).await;
-                assert!(admin.unwrap().is_some());
+                assert!(mine.is_some(), "the holder keeps its entry ({lacks:?})");
+                let left = state.acl_ks.prefix_keys("acl:").await.unwrap();
+                assert_eq!(left, entries, "nobody was added ({lacks:?})");
             }
         }
     }
@@ -4399,15 +4576,12 @@ mod tests {
         assert!(after.iter().any(|entry| entry.did == client_did));
     }
 
-    /// An ephemeral granted a time-boxed row (`pnm contexts create
-    /// --admin-expires 1h`) that is itself the authenticated caller cannot
-    /// roll over to a permanent successor: nothing it writes may outlive it
-    /// (VTI-ACL-053). The row carries no claim window (`claimBy`) that tells a
-    /// bootstrap entry apart from any other time-boxed admin, and exempting the
-    /// rollover would let every time-boxed admin make itself permanent. The
-    /// grant is refused before anything is minted, and the ephemeral keeps its
-    /// row. Grant the ephemeral without an expiry (the rollover retires it), or
-    /// have an operator whose own entry does not expire run the provisioning.
+    /// A setup key granted a time-boxed entry (`pnm contexts create
+    /// --admin-expires 1h`) and no claim window (`claimBy`) cannot hand over to
+    /// a permanent administrator: its entry cannot be rotated (VTI-CLT-014),
+    /// nothing it writes may outlive it (VTI-ACL-053), and what it writes is
+    /// suspended with it (VTI-ACL-075). Refused before anything is minted, and
+    /// the setup key keeps its entry.
     #[tokio::test]
     async fn an_expiring_ephemeral_cannot_roll_over_to_a_permanent_successor() {
         use crate::acl::{AclEntry, Role, store_acl_entry};
@@ -4420,6 +4594,7 @@ mod tests {
 
         let request = signed_admin_rotation_request("vta-admin", "ctx-eph").await;
         let client_did = request.holder().to_string();
+        let nonce = request.decode_nonce().unwrap();
         let expires = vti_common::auth::session::now_epoch() + 3600;
         let ephemeral_row = AclEntry::new(client_did.clone(), Role::Admin, "operator")
             .with_contexts(vec!["ctx-eph".into()])
@@ -4450,7 +4625,7 @@ mod tests {
         .err()
         .expect("a permanent successor would outlive its granter");
         assert!(
-            matches!(&err, AppError::Forbidden(m) if m.contains("VTI-ACL-053")),
+            matches!(&err, AppError::Forbidden(m) if m.contains("VTI-ACL-075")),
             "{err:?}"
         );
         // The refusal names the fix — the missing claim window, re-granted at
@@ -4466,10 +4641,18 @@ mod tests {
             "{msg}"
         );
         assert!(
-            msg.contains(&format!(
-                "pnm acl create --did {client_did} --role admin --contexts ctx-eph --claim-by 1h`"
-            )),
+            msg.contains(
+                "pnm acl create --did <new setup DID> --role admin --contexts ctx-eph \
+                 --claim-by 1h`"
+            ),
             "an entry with no capabilities is not told to take any: {msg}"
+        );
+
+        let nonces =
+            crate::sealed_nonce_store::PersistentNonceStore::new(deps.sealed_nonces_ks.clone());
+        assert!(
+            !nonces.is_spent(&nonce).await.unwrap(),
+            "the same request can be sent again"
         );
 
         let kept = crate::acl::get_acl_entry(&deps.acl_ks, &client_did)
@@ -4530,10 +4713,10 @@ mod tests {
             panic!("{err:?}")
         };
         assert!(
-            msg.contains(&format!(
-                "pnm acl create --did {client_did} --role admin --contexts ctx-eph --claim-by 1h \
-                 --capabilities persona-holder`"
-            )),
+            msg.contains(
+                "pnm acl create --did <new setup DID> --role admin --contexts ctx-eph \
+                 --claim-by 1h --capabilities persona-holder`"
+            ),
             "{msg}"
         );
     }

@@ -2110,6 +2110,7 @@ fn receipt_type(ty: &str) -> bool {
 /// See [`ReceiptError`].
 pub async fn deposit_receipt(
     state: &AppState,
+    auth: &AuthClaims,
     ctx: &str,
     document: &Value,
     now: SystemTime,
@@ -2120,7 +2121,7 @@ pub async fn deposit_receipt(
             "`{ty}` is not a community's reply about a registration"
         )));
     }
-    keep_receipt(state, ctx, document, now).await
+    keep_receipt(state, auth, ctx, document, now).await
 }
 
 /// The reply types a host of a person's event answers an invitee's registration with
@@ -2145,6 +2146,7 @@ fn host_receipt_type(ty: &str) -> bool {
 /// See [`ReceiptError`].
 pub async fn deposit_host_receipt(
     state: &AppState,
+    auth: &AuthClaims,
     ctx: &str,
     document: &Value,
     now: SystemTime,
@@ -2155,11 +2157,12 @@ pub async fn deposit_host_receipt(
             "`{ty}` is not a host's reply about a registration"
         )));
     }
-    keep_receipt(state, ctx, document, now).await
+    keep_receipt(state, auth, ctx, document, now).await
 }
 
 async fn keep_receipt(
     state: &AppState,
+    auth: &AuthClaims,
     ctx: &str,
     document: &Value,
     now: SystemTime,
@@ -2194,6 +2197,10 @@ async fn keep_receipt(
             "the proof is not the issuer's".into(),
         ));
     }
+    // The issuer was looked up meanwhile.
+    crate::auth::standing::recheck(auth)
+        .await
+        .map_err(ReceiptError::Store)?;
     let bytes = serde_json::to_vec(document).map_err(|e| ReceiptError::Store(e.into()))?;
     let digest = hex_digest(&bytes);
     let ks = &state.calendar_ks;

@@ -1159,6 +1159,33 @@ impl HcpStores {
             .await?)
     }
 
+    /// A removal notice's delivery, read for
+    /// [`replace_removal_notice`](Self::replace_removal_notice).
+    pub async fn removal_notice_for_update(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<Read<RemovalNoticeDelivery>>, HcpError> {
+        Ok(read_raw(&self.holds, removal_notice_key(thread_id))
+            .await?
+            .map(|(raw, record)| Read { raw, record }))
+    }
+
+    /// Replace the delivery `read` with `new` only if it is unchanged since it
+    /// was read (compare and set).
+    pub async fn replace_removal_notice(
+        &self,
+        read: &Read<RemovalNoticeDelivery>,
+        new: &RemovalNoticeDelivery,
+    ) -> Result<bool, HcpError> {
+        replace_if_unchanged(
+            &self.holds,
+            removal_notice_key(&read.record.thread_id),
+            read.raw.clone(),
+            new,
+        )
+        .await
+    }
+
     /// Every removal notice delivery.
     pub async fn removal_notices(&self) -> Result<Vec<RemovalNoticeDelivery>, HcpError> {
         all_under(&self.holds, REMOVAL_NOTICE_PREFIX).await
