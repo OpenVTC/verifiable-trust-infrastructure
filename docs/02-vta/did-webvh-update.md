@@ -343,6 +343,39 @@ every change of the plan (`addKey`, `retireKey`, `rotateUpdateKey`,
 to ten minutes). A refusal is printed with its code. SDK:
 `VtaClient::upgrade_did(&UpgradeRequest)`.
 
+**Replacing a key a service holds itself.** A VTC at level 2 holds its
+`operational` and its `messaging` key. Give it a second key before the first one
+goes, so that it can always sign and read:
+
+```sh
+pnm did-mgmt role-keys add --did <did> operational --key-type ed25519   # or: messaging --key-type x25519
+# On the VTC host: `vtc keys request`, then `vtc keys refresh --take-newest`.
+pnm did-mgmt role-keys retire --did <did> operational --key <old key id> --acknowledge-holder-break
+```
+
+`add` publishes the new key last in its role, so most senders go on using the
+old one. After each change, give the new log to whoever serves it. `retire` takes
+the old key out of the role and the document. The VTA cannot see which key the
+service uses, so without `--acknowledge-holder-break` it refuses a DID whose keys
+are held elsewhere (`vta/dids:heldElsewhere`), and `pnm` says what to do first.
+With the flag, `pnm` asks whether the service already uses the new key and sends
+your answer as the reason. In a script, give it with the flag:
+`--acknowledge-holder-break=switched` or `=not-switched`.
+
+Retire the old `operational` key as soon as the service runs with the new one.
+Over TSP a receiver checks a signature against the first Ed25519 key the
+document lists, so until the old key is gone others refuse what the service
+sends over TSP. DIDComm is not affected.
+
+Use `role-keys revoke --key <key id> --compromised-since <time>` instead of
+`retire` only for a key that may have leaked. It publishes that claim: the
+document keeps the key, marked as possibly in other hands since that time. It
+cannot be undone.
+
+All three show the preview first and wait for your approval. SDK:
+`VtaClient::add_role_key`, `VtaClient::retire_role_key`,
+`VtaClient::revoke_role_key`.
+
 **The step-up, answered in pnm.** The apply is held for a step-up bound to
 the plan (`auth/step-up/approve-request/0.6` in the next step's hint). When it
 asks this client's own DID and accepts `didSigned`, `dids upgrade` and `dids

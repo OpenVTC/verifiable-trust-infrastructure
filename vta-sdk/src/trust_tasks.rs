@@ -4351,10 +4351,19 @@ pub const TASK_VTA_PCS_VOTER_READ_0_7: &str = spec_uri!(
 
 /// `vta/pcs/voter/read/0.8` — [`TASK_VTA_PCS_VOTER_READ_0_7`] whose `show` is
 /// `vtc/elections/show/0.8`.
+#[allow(deprecated)] // superseded by vta/pcs/voter/read/0.9, and still served
 pub const TASK_VTA_PCS_VOTER_READ_0_8: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::voter::read::v0_8::Payload,
     "https://trusttasks.org/spec/vta/pcs/voter/read/0.8"
+);
+
+/// `vta/pcs/voter/read/0.9` — [`TASK_VTA_PCS_VOTER_READ_0_8`] whose `show` is
+/// `vtc/elections/show/0.9`, the first that can answer a small group vote (VTI-VOT-067).
+pub const TASK_VTA_PCS_VOTER_READ_0_9: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::read::v0_9::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/read/0.9"
 );
 
 /// `vta/pcs/member/enrol-request/0.1` — blinded requests for the community's event classes,
@@ -6340,6 +6349,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_PCS_VOTER_READ_0_6,
     TASK_VTA_PCS_VOTER_READ_0_7,
     TASK_VTA_PCS_VOTER_READ_0_8,
+    TASK_VTA_PCS_VOTER_READ_0_9,
     TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1,
     TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_2,
     TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1,

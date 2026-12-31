@@ -1415,6 +1415,10 @@ jobs:
       - name: Python scripts compile
         run: python3 -m py_compile scripts/*.py
 
+      # What test-one.yml does with the values somebody typed.
+      - name: Single test run self-test
+        run: python3 scripts/ci-one-test.py --self-test
+
       # The two halves of Test (workspace) and the guard on them; the guard
       # itself runs in `test-unit`, after the build whose output it reads.
       - name: Test split guard self-test
@@ -1626,6 +1630,17 @@ jobs:
       # the same reason as the steps above.
       - name: vta-service hcp
         run: cargo clippy -p vta-service --features hcp --all-targets -- -D warnings
+
+      # The narrow builds that steps above name, without `--all-targets`. The
+      # test targets' dev-dependencies turn features on again, so those steps
+      # lint the tests but not the build itself: TSP without DIDComm sat broken
+      # behind one. REST alone is a `check`, because some helpers have no caller
+      # there.
+      - name: vta-service narrow builds as they are named
+        run: |
+          cargo check -p vta-service --no-default-features --features rest
+          cargo clippy -p vta-service --no-default-features --features setup,keyring,rest,tsp,cli-synthesis -- -D warnings
+          cargo clippy -p vta-service --no-default-features --features setup,keyring,rest,didcomm,cli-synthesis -- -D warnings
 
   features-vta-service-tests:
     # The vta-service steps that RUN tests under a non-default feature set.

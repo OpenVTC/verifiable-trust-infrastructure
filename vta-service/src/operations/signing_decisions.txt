@@ -880,6 +880,7 @@ vta/pcs/voter/read/0.3
 vta/pcs/voter/read/0.6
 vta/pcs/voter/read/0.7
 vta/pcs/voter/read/0.8 = a member's client asks its own VTA to make a read of the community; it only reads
+vta/pcs/voter/read/0.9 = a member's client asks its own VTA to make a read of the community; it only reads
 vta/pcs/voter/receipt/0.1
 vta/pcs/voter/receipt/0.2 = a member's client asks its own VTA to check a receipt; it only reads
 vta/pcs/voter/receipts/list/0.1
@@ -1066,6 +1067,7 @@ vtc/elections/show/0.3
 vtc/elections/show/0.6
 vtc/elections/show/0.7
 vtc/elections/show/0.8 = a request to read an election; it only reads
+vtc/elections/show/0.9 = a request to read an election; it only reads
 vtc/elections/tickets/issue/0.1
 vtc/elections/tickets/issue/0.3
 vtc/elections/tombstones/show/0.1

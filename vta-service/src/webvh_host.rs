@@ -493,6 +493,7 @@ impl<'a> WebvhHostClient<'a> {
 
         let mut outbound = crate::operations::outbound::Outbound::from_parts(
             self.resolver,
+            #[cfg(feature = "didcomm")]
             self.bridge,
             #[cfg(feature = "tsp")]
             self.tsp.clone(),
