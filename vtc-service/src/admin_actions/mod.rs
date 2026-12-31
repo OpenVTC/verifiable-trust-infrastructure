@@ -2474,8 +2474,9 @@ pub(crate) enum Decided {
         completed: bool,
         message: Option<String>,
     },
-    /// The threshold was met, and the election's ballot box did not answer:
-    /// nothing was created, and the community asks it again by itself.
+    /// The threshold was met, and the election could not be created yet: its
+    /// ballot box did not answer, or a restore keeps it waiting. The community
+    /// tries again by itself.
     WaitingForBallotBox {
         action_id: String,
         payload_digest: String,
@@ -2809,8 +2810,8 @@ fn begin_execution(rec: &mut ActionRecord, now: u64) {
     rec.execution_id = Some(execution_id);
 }
 
-/// Return `rec`, whose ballot box did not answer, to `open` with its approvals
-/// and the time of its next attempt.
+/// Return `rec`, whose election could not be created yet, to `open` with its
+/// approvals and the time of its next attempt.
 fn wait_for_ballot_box(rec: &mut ActionRecord, now: u64) -> u64 {
     let wait = BallotBoxWait::after(rec.ballot_box_wait.as_ref(), now);
     let next_at = wait.next_at;
@@ -2828,7 +2829,7 @@ enum Ran {
         completed: bool,
         message: Option<String>,
     },
-    /// Still open: its ballot box did not answer, and is asked again then.
+    /// Still open: the election could not be created yet, and is tried again then.
     WaitingForBallotBox { next_attempt_at: u64 },
 }
 
@@ -3043,7 +3044,7 @@ async fn retry_ballot_box(state: &AppState, id: &str) -> Result<(), AppError> {
     };
     let approvers = rec.approvals.iter().map(|a| a.did.clone()).collect();
     if let Ran::Closed { completed, .. } = run_and_close(state, rec, None, approvers).await? {
-        info!(action = %id, completed, "an election's ballot box answered and its creation ran");
+        info!(action = %id, completed, "an approved election that had to wait was tried again");
     }
     Ok(())
 }
