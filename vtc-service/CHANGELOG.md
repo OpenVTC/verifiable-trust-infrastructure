@@ -7,11 +7,224 @@ Notable changes to the published crates. Generated from conventional commits by
 
 ### Fixed
 
-- Check what joins and personhood rest on, ask again after waits, and print others' text plainly (#3627)
+- **vtc-client,cnm-cli,vtc-mcp,vtc-service**: Check an action's description against the released ones
 
-* fix(vtc-service): a witness credential counts toward a join criterion only on the host's verdict
+A client takes the digest of the description it received and compares it with
+  those of the released descriptions. One that it does not know is named as such:
+  the client asks for an upgrade, shows the payload as it is and does not approve.
+  `cnm` can still decline, and prints the whole payload under every summary.
 
-  A `witnessed/1` statement counts on the host's full verdict: a trusted
+  A test in vtc-service holds the client's list to the templates it renders. The new
+  function and type of vtc-client are hidden from its documentation.
+- **cli**: Mark every line break that a value brings, on a terminal alone
+
+The print macros count the line breaks of their format string. If a finished
+  line has more, a value brought one: each further line begins with a bar. Text of
+  several lines of our own is built with `own_text!`.
+
+  - What goes to a file or a pipe is the text as it is. Each of stdout and stderr
+    is looked at by itself. A log is cleaned wherever it goes, and has no colours.
+  - A signing request, a policy module, an event log and a DID log are written
+    without the mark on a terminal as well, since a person copies them.
+  - The services report the error that ends them to their log. The exit code stays
+    1.
+  - The SDK refuses a bundled DID log if any entry names witnesses, in whatever
+    form.
+  - A test over the sources lists each place that goes around the macros, with its
+    reason.
+- **cli**: Print every line of pnm, cnm, vta and vtc as plain text
+
+The print macros of the programs go through one filter. The line-based listings,
+  the status of the services and the set-up dialogues show each name, label, DID
+  and description on one line. A report of an error keeps no colours, and its
+  further lines begin with a bar.
+
+  JSON keeps its values; DID logs, QR codes and generated files are written as
+  they are.
+- **cli**: Say first what `bootstrap open` verified
+
+`pnm bootstrap open` and `vta bootstrap open` check a bundle and say the result
+  before the contents of the bundle.
+
+  - With a pinned VTA DID, the bundle's producer has to be that VTA, and its
+    signature has to verify under the sealed-transfer key of the VTA's DID
+    document. A bundle that is refused, also with `--out`, is not shown.
+  - `verify_template_bootstrap` of `vta-sdk` works the VTA's DID document out from
+    its DID: it replays the did:webvh log that the bundle carries, and derives the
+    document of a did:key. It refuses a DID method whose document cannot be
+    checked offline.
+  - Where the producer cannot be checked offline, as for a did:key VTA or a DID
+    with witnesses, the commands say so, and only the checked digest vouches for
+    the bundle. Without the digest there is a warning first and nothing is called
+    verified.
+  - `cnm bootstrap open` says first when a bundle's credential or digest was not
+    checked, and names a digest to install with only if it was checked.
+
+  The administrators listed before `vta bootstrap-admin`, and the DID that a backup
+  names, are shown each on its own line. A row is measured so that it fits
+  terminals that draw a ligature or an emoji with a modifier as separate
+  characters.
+
+  The documentation says what an offline check covers.
+- **cli**: Show approvals and confirmations as plain text
+
+- The approval, consent, disclosure, deletion, key choice, backup and step-up
+    screens of pnm and cnm, and those of the offline commands of vta and vtc, show
+    each value as plain text, and mark the rows a long line goes on in.
+  - `policy/upsert` refuses a name with control characters, line breaks or text
+    direction marks, at submission and when an approved change runs. Stored
+    policies keep working and can still be activated.
+  - The title and effect of an action are filled in one pass and shown as plain
+    text by vtc-client, vtc-mcp and the console, for names stored before. The
+    effect in a consent request marks such a character with U+FFFD.
+
+  No public function is added or changed.
+- **vtc-service**: Keep the signing keys in the store that is configured
+
+A backup import, `vtc keys refresh` and `vtc setup` choose the store for the
+  signing keys as the service does at start, and refuse where VTC_SECRETS_SECRET
+  would override them. At the start, the VTC warns about a `[secrets] secret`
+  in its file that it does not read.
+- **vtc-service**: Show a join policy only credentials about the presenter
+
+Over `credential-exchange/present`, a credential that neither is bound to the
+  holder nor names the holder as its subject is left out of the facts, as in a
+  submitted join request.
+- **vtc-service**: Count a wallet answer's credentials as they are unpacked
+
+An entry of the answer may be a map of presentations. The limit of 32 counts
+  the credentials in it, as the verifier reads them.
+- **vtc**: Take a bbs-2023 proof only from the DID that signed the document
+
+A bbs-2023 derived proof, basic or pseudonym, counts over
+  `credential-exchange/present` when the DID that signed the document is the
+  credential's subject; any other is refused before a request is recorded.
+  Recognition, wallet sessions and directory cards take none, so a verified
+  presentation always has a proven holder.
+
+  A build without the `bbs` feature is unchanged.
+- **vtc**: Keep a member's personhood bindings with them when their DID changes
+
+A binding names its member by DID. It moves to the new DID in the batch that
+  moves the member record, whether by vtc/members/rotate or acl/swap-key, and
+  when an interrupted move is completed. The person stays known as one member.
+
+  A pseudonym is bound only while its member is still there under that DID.
+  vtc personhood list finds a member's identity checks under the DIDs they had
+  before.
+
+  A binding left behind by an earlier release is released on the host with
+  vtc personhood release --did <old did> --all.
+- **vtc**: Bound the credentials a join presentation carries
+
+A presentation in a join carries at most 32 credentials, as one in a
+  personhood assertion does, however it arrives: submitted, as a supplement,
+  in answer to a query or from a wallet. A larger one is refused before
+  anything it names is fetched.
+- **vtc**: Spend a personhood challenge once, and bound an assertion
+
+A challenge is read and removed in one step, so it is good for one assertion.
+
+  An assertion carries at most 32 credentials, and what a join presentation
+  may: 16 witness statements and 256 KiB. A larger one is refused before
+  anything it names is fetched, and its challenge stays good.
+
+  The log names the community's own status list when it cannot be read: no
+  identity check the community issued counts until it can.
+- **vtc**: List what personhood marks rest on, and release a binding, on the host
+
+`vtc personhood list` shows, with the daemon stopped, every member with a
+  personhood mark or a pseudonym binding, and the community's own identity
+  checks of them, under the type each release recorded them as.
+
+  `vtc personhood release` removes a member's binding. The daemon audits the
+  release at its next start.
+- **vtc**: Keep event resume tokens before the changes still to be hinted
+
+A token names the last position before the oldest change its stream has not
+  hinted, also the first token of a resumed stream. A console that resumes may be
+  told again of a topic it already re-read.
+- **vtc**: Verify every credential presented in a personhood assertion
+
+The personhood policy is handed only credentials that verify, by the check a
+  credential in a join request gets: the issuer's proof, the validity window, the
+  revocation status, and that the member is its subject. One that fails is left
+  out and logged.
+
+  A witness statement is held to the same check, so its subject must be the DID
+  the member asserts with.
+- **vtc**: Send admin event hints on time while other changes keep coming
+
+An open admin event stream gathers changes for 150 ms before it sends their
+  hints. The time to send is set once per burst: a later change can bring it
+  forward but not put it off. A re-check of the caller's standing follows the
+  usual 150 ms, whatever the interval of a topic whose hint is waiting.
+
+  Reading the bus comes after the stream's timers, so a bus that is never quiet
+  holds up neither hints, re-checks nor heartbeats. Changes already on the bus are
+  taken in before a flush, so that a hint's resume token does not pass them over.
+- **vtc**: Hold a predicate shown in any credential to the community's list
+
+A credential of any type that shows a `predicate` counts only if the community
+  has registered that predicate, and a statement only if it shows one. It is one
+  rule for `credential-exchange/present`, a wallet, recorded evidence, a
+  credential embedded in a join request or its supplement, and a personhood
+  assertion. A deferred request is read by the list as it is when it is decided
+  again.
+
+  The VTC also warns, at start and at registration, about a criterion that asks
+  for a statement and leaves its predicate open.
+- **vtc-service**: One reading of a W3C credential's subject in a join
+
+- A subject named with the `src` of a `did:scid` is the same DID as one named
+    without it, for a presented and for an embedded credential (VTI-KEY-160). A
+    `did:webvh` and a `did:scid` stay different (VTI-KEY-164).
+  - A claim path of an `ldp_vc` query starts at the credential, so
+    `credentialSubject` is its subject, also where the subject has a claim of
+    that name.
+  - In a build with the `bbs` feature, the applicant presents a W3C credential
+    again that an earlier version recorded from a wallet.
+  - The guide states the rules for a wallet's credential in one place.
+- **vtc-service**: A presented statement counts only under a registered predicate
+
+- A statement presented over `credential-exchange/present` or by a wallet
+    counts only under a predicate the community has registered, and only if it
+    shows one. Evidence recorded earlier is read by the same rule.
+  - The predicate is read from every place a criterion's query can read one from,
+    also from a list and from under `vc`. So is the predicate whose profile
+    requires a `taskContext`.
+  - The VTC warns at start, and when a join criterion is registered or replaced,
+    about a criterion that asks for a predicate that is not registered. The
+    criterion is still stored.
+- **vtc-service**: A wallet's W3C credential is readable under `credentialSubject`
+
+A claim path of an `ldp_vc` query starts at the credential, so it begins with
+  `credentialSubject`. `credential-exchange/present` and a wallet session read
+  such a path the same way, recorded evidence included. A path that starts at the
+  claim itself still matches.
+
+  The operator guide states what a wallet's credential must be bound by.
+- **vtc-service**: A presented credential counts toward a join criterion only for its subject
+
+A Data Integrity presentation proves who presents a credential; the
+  credential's `credentialSubject.id` says whom it is about. A credential counts
+  only when the two are one, embedded in a join request, over
+  `credential-exchange/present` and in a wallet session:
+
+  - `holder_bound` of a Data Integrity credential is true only when its subject
+    is the DID the holder proof is by. A credential that names no subject, or a
+    list of them, is bound to nobody.
+  - A wallet's answer carrying a credential that is not bound to the key that
+    presented it is refused, whatever the query's
+    `require_cryptographic_holder_binding` says. Evidence recorded earlier is
+    read by the same rule.
+
+  A directory card keeps its own, wider rule: a credential that names no DID
+  still answers a field, and one about another DID does not. SD-JWT VCs, bound
+  by their confirmation key, count as before.
+- **vtc-service**: A witness credential counts toward a join criterion only on the host's verdict
+
+A `witnessed/1` statement counts on the host's full verdict: a trusted
   witness, a completed session, an edge held here. On every path it is known by
   its predicate. A wallet session carries no outcome evidence, so such a
   credential answers no query there and counts toward no criterion, evidence

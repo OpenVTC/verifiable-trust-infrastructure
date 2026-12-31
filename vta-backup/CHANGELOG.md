@@ -7,17 +7,29 @@ Notable changes to the published crates. Generated from conventional commits by
 
 ### Fixed
 
-- Check what joins and personhood rest on, ask again after waits, and print others' text plainly (#3627)
+- **vta**: A restore that failed is not applied by the next boot
 
-* fix(vtc-service): a witness credential counts toward a join criterion only on the host's verdict
+A restore is staged, sealed under the restored seed, before that seed is put
+  in place. The stage goes with an import that failed. It stays where the seed
+  store may have taken the seed: the store is read back after an error, and if it
+  holds the restored seed the import has succeeded. If not, the error says that
+  the restore is applied should the seed be in place after all. A boot under any
+  other seed discards the stage, as before.
 
-  A `witnessed/1` statement counts on the host's full verdict: a trusted
-  witness, a completed session, an edge held here. On every path it is known by
-  its predicate. A wallet session carries no outcome evidence, so such a
-  credential answers no query there and counts toward no criterion, evidence
-  recorded earlier included.
+  - An import is refused while a committed restore waits for its boot, while a
+    stage is there that the import's own seed does not open, and into a VTA whose
+    seed store cannot be read. The same backup can be imported again without a
+    restart.
+  - A new stage replaces an earlier one in a single write, so a write that fails
+    leaves one of the two whole.
+  - A restored seed that is in place already is not written again.
 
-  Other statements count as before.
+  `RestoreCommitter::before_commit` is new and has a default that keeps the stage.
+- **vta**: A committed import is reported as committed
+
+Where the bundle's own record cannot be updated after the restore was
+  committed, the answer says that the restore is committed, with a warning, and
+  the VTA restarts.
 
 
 ## [0.47.4](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.47.3...vta-backup-v0.47.4) — 2026-12-30

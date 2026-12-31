@@ -7,17 +7,28 @@ Notable changes to the published crates. Generated from conventional commits by
 
 ### Fixed
 
-- Check what joins and personhood rest on, ask again after waits, and print others' text plainly (#3627)
+- **vtc-client,cnm-cli,vtc-mcp,vtc-service**: Check an action's description against the released ones
 
-* fix(vtc-service): a witness credential counts toward a join criterion only on the host's verdict
+A client takes the digest of the description it received and compares it with
+  those of the released descriptions. One that it does not know is named as such:
+  the client asks for an upgrade, shows the payload as it is and does not approve.
+  `cnm` can still decline, and prints the whole payload under every summary.
 
-  A `witnessed/1` statement counts on the host's full verdict: a trusted
-  witness, a completed session, an edge held here. On every path it is known by
-  its predicate. A wallet session carries no outcome evidence, so such a
-  credential answers no query there and counts toward no criterion, evidence
-  recorded earlier included.
+  A test in vtc-service holds the client's list to the templates it renders. The new
+  function and type of vtc-client are hidden from its documentation.
+- **cli**: Show approvals and confirmations as plain text
 
-  Other statements count as before.
+- The approval, consent, disclosure, deletion, key choice, backup and step-up
+    screens of pnm and cnm, and those of the offline commands of vta and vtc, show
+    each value as plain text, and mark the rows a long line goes on in.
+  - `policy/upsert` refuses a name with control characters, line breaks or text
+    direction marks, at submission and when an approved change runs. Stored
+    policies keep working and can still be activated.
+  - The title and effect of an action are filled in one pass and shown as plain
+    text by vtc-client, vtc-mcp and the console, for names stored before. The
+    effect in a consent request marks such a character with U+FFFD.
+
+  No public function is added or changed.
 
 
 ## [0.49.3](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.49.2...vtc-client-v0.49.3) — 2026-12-29

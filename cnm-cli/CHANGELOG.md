@@ -7,17 +7,78 @@ Notable changes to the published crates. Generated from conventional commits by
 
 ### Fixed
 
-- Check what joins and personhood rest on, ask again after waits, and print others' text plainly (#3627)
+- **vtc-client,cnm-cli,vtc-mcp,vtc-service**: Check an action's description against the released ones
 
-* fix(vtc-service): a witness credential counts toward a join criterion only on the host's verdict
+A client takes the digest of the description it received and compares it with
+  those of the released descriptions. One that it does not know is named as such:
+  the client asks for an upgrade, shows the payload as it is and does not approve.
+  `cnm` can still decline, and prints the whole payload under every summary.
 
-  A `witnessed/1` statement counts on the host's full verdict: a trusted
-  witness, a completed session, an edge held here. On every path it is known by
-  its predicate. A wallet session carries no outcome evidence, so such a
-  credential answers no query there and counts toward no criterion, evidence
-  recorded earlier included.
+  A test in vtc-service holds the client's list to the templates it renders. The new
+  function and type of vtc-client are hidden from its documentation.
+- **cli**: Mark every line break that a value brings, on a terminal alone
 
-  Other statements count as before.
+The print macros count the line breaks of their format string. If a finished
+  line has more, a value brought one: each further line begins with a bar. Text of
+  several lines of our own is built with `own_text!`.
+
+  - What goes to a file or a pipe is the text as it is. Each of stdout and stderr
+    is looked at by itself. A log is cleaned wherever it goes, and has no colours.
+  - A signing request, a policy module, an event log and a DID log are written
+    without the mark on a terminal as well, since a person copies them.
+  - The services report the error that ends them to their log. The exit code stays
+    1.
+  - The SDK refuses a bundled DID log if any entry names witnesses, in whatever
+    form.
+  - A test over the sources lists each place that goes around the macros, with its
+    reason.
+- **cli**: Print every line of pnm, cnm, vta and vtc as plain text
+
+The print macros of the programs go through one filter. The line-based listings,
+  the status of the services and the set-up dialogues show each name, label, DID
+  and description on one line. A report of an error keeps no colours, and its
+  further lines begin with a bar.
+
+  JSON keeps its values; DID logs, QR codes and generated files are written as
+  they are.
+- **cli**: Say first what `bootstrap open` verified
+
+`pnm bootstrap open` and `vta bootstrap open` check a bundle and say the result
+  before the contents of the bundle.
+
+  - With a pinned VTA DID, the bundle's producer has to be that VTA, and its
+    signature has to verify under the sealed-transfer key of the VTA's DID
+    document. A bundle that is refused, also with `--out`, is not shown.
+  - `verify_template_bootstrap` of `vta-sdk` works the VTA's DID document out from
+    its DID: it replays the did:webvh log that the bundle carries, and derives the
+    document of a did:key. It refuses a DID method whose document cannot be
+    checked offline.
+  - Where the producer cannot be checked offline, as for a did:key VTA or a DID
+    with witnesses, the commands say so, and only the checked digest vouches for
+    the bundle. Without the digest there is a warning first and nothing is called
+    verified.
+  - `cnm bootstrap open` says first when a bundle's credential or digest was not
+    checked, and names a digest to install with only if it was checked.
+
+  The administrators listed before `vta bootstrap-admin`, and the DID that a backup
+  names, are shown each on its own line. A row is measured so that it fits
+  terminals that draw a ligature or an emoji with a modifier as separate
+  characters.
+
+  The documentation says what an offline check covers.
+- **cli**: Show approvals and confirmations as plain text
+
+- The approval, consent, disclosure, deletion, key choice, backup and step-up
+    screens of pnm and cnm, and those of the offline commands of vta and vtc, show
+    each value as plain text, and mark the rows a long line goes on in.
+  - `policy/upsert` refuses a name with control characters, line breaks or text
+    direction marks, at submission and when an approved change runs. Stored
+    policies keep working and can still be activated.
+  - The title and effect of an action are filled in one pass and shown as plain
+    text by vtc-client, vtc-mcp and the console, for names stored before. The
+    effect in a consent request marks such a character with U+FFFD.
+
+  No public function is added or changed.
 
 
 ## [0.60.4](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.60.3...cnm-cli-v0.60.4) — 2026-12-29
